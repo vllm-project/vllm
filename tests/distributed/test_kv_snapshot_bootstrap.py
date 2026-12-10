@@ -79,7 +79,7 @@ def test_restated_block_with_unknown_parent_is_left_out():
     snap.apply([store([1]), remove([1])])
     snap.apply([update])
     assert consume(wire(snap.export())) == Counter()
-    assert 99 not in snap._records
+    assert not any(99 in s.hashes for s in snap._stores.values())
 
 
 def test_duplicate_references_survive_one_remove():
@@ -104,6 +104,30 @@ def test_reset_keeps_cpu_dependencies():
     assert consume(wire(snap.export())) == Counter({("CPU", None, 1): 1})
 
 
+def age(snap, start):
+    """Apply enough batches for dead stores to leave the ring."""
+    for h in range(start, start + KVCacheSnapshot.RING_BATCHES):
+        snap.apply([store([h]), remove([h])])
+
+
+@pytest.mark.parametrize("shared", [[1], [1, 2]], ids=["one_shared", "two_shared"])
+def test_reset_of_two_gpu_groups_releases_each_block_once(shared):
+    """One reset clears both GPU groups. A block held in both still leaves the
+    store that taught it only once, so the store stays while block 3 is on
+    CPU and goes after that."""
+    second_group = store(shared, tokens=[])
+    second_group.group_idx = 1
+    snap = KVCacheSnapshot()
+    snap.apply([store([1, 2, 3]), second_group, store([3], medium="CPU", tokens=[])])
+    snap.apply([remove([3])])
+    snap.apply([AllBlocksCleared()])
+    age(snap, 1000)
+    assert consume(wire(snap.export())) == Counter({("CPU", None, 3): 1})
+    snap.apply([remove([3], medium="CPU")])
+    age(snap, 2000)
+    assert not any(3 in s.hashes for s in snap._stores.values())
+
+
 def test_offload_bytes_resolve_integer_gpu_hash(monkeypatch):
     monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "1")
     snap = KVCacheSnapshot()
@@ -124,5 +148,9 @@ def test_residency_scopes_are_preserved(field):
     snap.apply([store([1]), event, other, remove([1])])
     snap.apply([remove([1], medium="CPU")])
     exported = wire(snap.export())
-    assert {getattr(e, field) for e in exported} == {"REMOTE"}
+    scoped: Counter = Counter()
+    for e in exported:
+        sign = 1 if isinstance(e, BlockStored) else -1
+        scoped.update({(e.medium, getattr(e, field), h): sign for h in e.block_hashes})
+    assert +scoped == Counter({("CPU", "REMOTE", 1): 1})
     assert consume(exported) == Counter({("CPU", None, 1): 1})

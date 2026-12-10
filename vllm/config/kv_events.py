@@ -85,9 +85,9 @@ class KVEventsConfig(PublisherConfig, _KVEventsToggle):
     """
 
     snapshot_max_blocks: int = 1_000_000
-    """The most block records the snapshot recorder keeps, and separately the
-    most live block references across all tiers. Going over either stops
-    snapshots until the engine restarts.
+    """The most blocks the snapshot recorder keeps, counted over the stored events
+    it keeps, and separately the most live block references across all tiers.
+    Going over either stops snapshots until the engine restarts.
     """
 
     snapshot_max_response_bytes: int = 256 * 1024 * 1024

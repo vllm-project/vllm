@@ -60,9 +60,8 @@ Without `snapshot_endpoint`, nothing changes. With it:
   reply with a sequence of 0 or more and no chunks.
 - The whole snapshot comes back as one multipart reply. The publisher ignores
   any request other than `snapshot`.
-- Chunks use the live encoding and data-parallel rank. Their stores carry each
-  block's tokens, extra keys, lookahead tokens, LoRA, group, locality and
-  ownership, and no `session_id`.
+- Chunks use the live encoding and data-parallel rank. Stores that teach
+  blocks are the live stores as published, without `session_id`.
 
 ## Load a snapshot and follow live events
 
@@ -90,33 +89,35 @@ caller decides when its own index is ready.
 
 ## How a snapshot is built
 
-The recorder keeps one record per block hash: parent, tokens and hash inputs,
-plus a reference count per scope (medium, KV cache group, locality,
-ownership). It keeps a record while the block is resident anywhere, while a
-kept record names it as parent, and for 64 event-carrying batches after the
-block was last resident, because an offload store can land after the GPU copy
-is gone.
+The publisher encodes each event once. The recorder keeps a reference count
+per scope (medium, KV cache group, locality, ownership) and block hash, and
+the published bytes of every store that gives each of its blocks a token
+span. It keeps such a store while it is the latest store of its KV cache spec
+to teach a resident block, while a kept store names one of its blocks as
+parent, and for 64 event-carrying batches after that, because an offload store
+can land after the GPU copy is gone.
 
-A snapshot replays the records as events:
+A snapshot replays them as events:
 
-1. Store every block it can rebuild, parents first, with its tokens: a live
-   block in one of its live scopes, a dead block in its group's GPU scope.
-2. Remove the dead blocks.
-3. Store each live block again by hash, without tokens, until every scope has
-   its exact count.
-4. Remove the first store of each live block.
+1. Every kept store, as published and in publish order, so parents come
+   first.
+2. Remove the kept stores' blocks that are no longer resident.
+3. Store each resident block again by hash, without tokens, until every scope
+   has its exact count.
+4. Remove the kept stores' references to resident blocks.
 
 A consumer that counts references per scope and hash ends with the exact live
 state, also when it forgets a hash once nothing holds it. `AllBlocksCleared`
 from the GPU block pool clears GPU residency; offloaded blocks and their
 metadata stay. Consumers must treat the live stream the same way.
 
-KV cache groups with the same block size share one record per hash. Groups
+KV cache groups of one cache spec share one teaching store per hash. Groups
 that skip null or masked blocks, such as sliding-window or Mamba groups, list
 fewer hashes than their token span. Their stores only add residency to blocks
 another store taught, and a snapshot restores that residency with token-less
-stores. Offload stores can omit `extra_keys` and `lookahead_token_ids`; the
-recorder compares them once a store states them.
+stores. A hash restated with other inputs, for example by an offload store
+that omits `extra_keys` and `lookahead_token_ids`, is taught as the stream last
+stated it.
 
 ## Limits, cost and failures
 
@@ -125,19 +126,19 @@ recorder compares them once a store states them.
   a time. A requester that stops reading cannot block it.
 - Its input queue holds 4,096 batches. When the queue is full, the publisher
   waits up to one second for room.
-- Records and live references are each capped at `snapshot_max_blocks` (one
-  million by default), recently dead records at 65,536 (the oldest leave
-  first), and replies at `snapshot_max_response_bytes` (256 MiB by default).
+- Blocks of kept stores and live references are each capped at
+  `snapshot_max_blocks` (one million by default), blocks of recently dead
+  stores at 65,536 (the oldest leave first), and replies at
+  `snapshot_max_response_bytes` (256 MiB by default).
   The example caps buffered bootstrap data at 64 MiB.
 - The recorder shares the engine's Python GIL, so the engine slows down while a
   snapshot is built, for about as long as the build takes. A snapshot of 375K
-  blocks takes about one second under load. Request a snapshot only when a
-  consumer needs to catch up.
-- Snapshots are best effort. A block cannot be rebuilt when no store taught its
-  tokens, for example a store whose parent or own record is already gone, or a
-  store that skips blocks no other store taught. A hash restated with other
-  inputs cannot be rebuilt either; KV cache groups with different block sizes
-  do this. A snapshot leaves such blocks and their descendants out, and
+  blocks took about 0.65 s under load on one H100 with Python 3.14. Request a
+  snapshot only when a consumer needs to catch up.
+- Snapshots are best effort. A block cannot be rebuilt when no kept store
+  teaches its tokens, for example when an offload store lands after its
+  block's store left, when its store's parent was unknown, or when only a
+  store that skips blocks named it. A snapshot leaves such blocks out, and
   consumers learn them when they are stored again.
 - A queue that stays full for one second, an unsupported event, or an exceeded
   limit stops the recorder. It logs, frees its state and answers `-2` until the

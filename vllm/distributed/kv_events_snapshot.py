@@ -8,29 +8,29 @@ state, plus the sequence of the last live batch it covers.
 
 How it works:
 
-- The publisher thread hands every batch it publishes to
-  `KVEventSnapshotRecorder.record()`, which queues it.
-- The recorder thread folds queued batches into a `KVCacheSnapshot`: one
-  record per block hash with its parent, tokens and hash inputs, and a live
-  reference count per scope (medium, KV cache group, locality, ownership).
+- The publisher thread encodes each event of a batch once, publishes the
+  batch built from those bytes, and hands the batch and the bytes to
+  `KVEventSnapshotRecorder.record()`, which queues them.
+- The recorder thread folds queued batches into a `KVCacheSnapshot`: a live
+  reference count per scope (medium, KV cache group, locality, ownership) and
+  hash, and the published bytes of the stores that teach blocks' hash inputs.
 - On a request, the recorder folds everything queued so far and replies with
   the last folded sequence, the publisher identity, and event batches that
-  rebuild the live state. The router applies them like live events, then
-  follows the live stream from the next sequence.
+  rebuild the live state: the kept stores as they were published, then
+  generated removals and token-less stores. The router applies them like live
+  events, then follows the live stream from the next sequence.
 
-A record stays while its block is resident in any scope, while a retained
-record names it as parent, and for `RING_BATCHES` event-carrying batches after
-its last residency ends, because an offload store can complete after its GPU
-copy was evicted.
+A store is kept while it is the latest store of its cache spec to teach a
+live block, while a kept store names one of its blocks as parent, and for
+`RING_BATCHES` event-carrying batches after that, because an offload store can
+complete after its GPU copy was evicted.
 
-Snapshots are best effort. A block cannot be rebuilt when no store taught its
-tokens: a token-less offload store that lands after the block's record left, or
+Snapshots are best effort. A block cannot be rebuilt when no kept store teaches
+its tokens: a token-less offload store that lands after its block's store left,
 a store that skips blocks (sliding window, Mamba) for a hash no other store
-taught. A hash restated with other inputs by groups of one cache spec, as by KV
-cache groups with different block sizes, cannot be rebuilt either. The export
-leaves such blocks and their descendants out, and routers learn them when they
-are stored again. Across cache specs the widest span stated for a hash sets its
-inputs, and a group stating a narrower one only adds residency.
+taught, or a store whose parent no kept store teaches. The export leaves such
+blocks out, and routers learn them when they are stored again. A hash restated
+with other inputs is taught as the stream last stated it.
 
 Any recorder error, including a full input queue or an exceeded limit, stops
 the recorder: it logs, frees its state, and answers every request as
@@ -41,10 +41,10 @@ import queue
 import threading
 import time
 import uuid
-from array import array
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import suppress
+from itertools import count
 from typing import Any
 
 import msgspec
@@ -71,72 +71,70 @@ SNAPSHOT_REQUEST = b"snapshot"
 SNAPSHOT_UNAVAILABLE_SEQ = -2
 # medium, group_idx, locality, ownership
 _Scope = tuple[str | None, int | None, str | None, str | None]
-_BlockKey = tuple[_Scope, ExternalBlockHash]
+# kv_cache_spec_kind, sliding window
+_Spec = tuple[str | None, int | None]
 
 
-class _Record(msgspec.Struct, gc=False):  # type: ignore[call-arg]
-    """Hash inputs of one block and the reasons it is retained.
+class _Store(msgspec.Struct, gc=False):  # type: ignore[call-arg]
+    """A published store that states one token span per block.
 
-    Records name other blocks by hash only, so they cannot form reference
-    cycles and stay out of the cyclic garbage collector.
+    A store names another store only as its parent's teacher, an older store,
+    so stores cannot form reference cycles and stay out of the cyclic garbage
+    collector.
     """
 
-    # The group whose GPU scope teaches the block while it is dead.
-    group: int | None
-    parent: ExternalBlockHash | None = None
-    # Packed unsigned token ids. Without tokens the record is a placeholder
-    # for a hash whose inputs were never seen.
-    tokens: bytes = b""
-    block_size: int = 0
-    extra_key: Any = None
-    # Offload stores can omit extra keys; they are compared once stated.
-    extra_known: bool = False
-    # Tokens after the block that its hash covers, when lookahead hashing is
-    # on. Offload stores omit them; they are compared once stated.
-    lookahead: tuple[int, ...] | None = None
-    lora_id: int | None = None
-    lora_name: str | None = None
-    # Live residency references across all scopes.
+    key: int
+    # The event as the publisher encoded it.
+    encoded: bytes
+    scope: _Scope
+    spec: _Spec
+    hashes: tuple[ExternalBlockHash, ...]
+    # The kept store that taught this store's parent.
+    parent: "_Store | None"
+    # Live blocks this store is the latest teacher of in its cache spec.
     live: int = 0
-    # Retained records that name this block as their parent.
+    # Kept stores whose parent this store taught.
     children: int = 0
     # Ring generation while recently dead, else 0.
     death: int = 0
-    # The hash was restated with other inputs.
-    conflict: bool = False
-    # One group of each other cache spec that stated the same inputs. The
-    # block is taught in each, as a consumer may index only some kinds.
-    spec_groups: tuple[int | None, ...] = ()
 
 
 class KVCacheSnapshot:
-    """Live residency and the block records needed to reconstruct it."""
+    """Live residency and the published stores needed to reconstruct it."""
 
     # A block's offload store can complete after its GPU eviction: reusing a
     # block flushes its pending store in the same scheduler step, and the
     # completion is published with that step's or the next step's batch. A
     # GPU-only prefix cache reset does not flush pending stores, so they can
-    # land tens of batches later. Dead records are kept for this many batches
-    # that carry events, at most MAX_RING_BLOCKS of them; beyond that the
-    # oldest leave early.
+    # land tens of batches later. Dead stores are kept for this many batches
+    # that carry events, at most MAX_RING_BLOCKS blocks of them; beyond that
+    # the oldest leave early.
     RING_BATCHES = 64
     MAX_RING_BLOCKS = 65_536
 
     def __init__(self, max_blocks: int = 1_000_000) -> None:
-        # Limits block records and, separately, live residency references.
+        # Limits blocks of kept stores and, separately, live references.
         self.max_blocks = max_blocks
-        self._live: dict[_BlockKey, int] = {}
-        self._records: dict[ExternalBlockHash, _Record] = {}
+        self._live: dict[_Scope, dict[ExternalBlockHash, int]] = {}
+        # Each live block's references summed over all scopes.
+        self._total: dict[ExternalBlockHash, int] = {}
+        # Per cache spec, the latest kept store that taught each hash.
+        self._teachers: dict[_Spec, dict[ExternalBlockHash, _Store]] = {}
+        # Kept stores in publish order.
+        self._stores: dict[int, _Store] = {}
         # group_idx -> (kv_cache_spec_kind, sliding window) as last announced.
-        self._groups: dict[int | None, tuple[str | None, int | None]] = {}
-        self._ring: deque[tuple[ExternalBlockHash, int, int]] = deque()
+        self._groups: dict[int | None, _Spec] = {}
+        self._ring: deque[tuple[int, int, int]] = deque()
         self._ring_size = 0
         self._generation = 0
         self._batch = 0
         self._references = 0
+        self._blocks = 0
+        self._keys = count()
+        self._encoder = msgspec.msgpack.Encoder()
 
     def __len__(self) -> int:
-        return len(self._live)
+        return sum(len(live) for live in self._live.values())
 
     @staticmethod
     def _hash(h: ExternalBlockHash) -> ExternalBlockHash:
@@ -145,26 +143,58 @@ class KVCacheSnapshot:
             return maybe_convert_block_hash(BlockHash(h))
         return h
 
-    def apply(self, events: list[Any]) -> None:
-        """Fold one published batch. Retention is decided after the batch.
+    def apply(self, events: list[Any], encoded: list[bytes] | None = None) -> None:
+        """Fold one published batch, given each event as it was published.
 
-        Heartbeats carry no events and do not age the ring.
+        Retention is decided after the batch. Heartbeats carry no events and
+        do not age the ring.
         """
         if not events:
             return
+        if encoded is None:
+            encoded = [self._encoder.encode(event) for event in events]
         self._batch += 1
-        for event in events:
+        for event, raw in zip(events, encoded):
             if isinstance(event, BlockStored):
-                self._store(event)
+                self._store(event, raw)
             elif isinstance(event, BlockRemoved):
-                scope = self._scope(event)
-                for h in event.block_hashes:
-                    self._remove((scope, self._hash(h)))
+                live = self._live.get(self._scope(event))
+                if not live:
+                    continue
+                total = self._total
+                for h in self._hashes(event.block_hashes):
+                    refs = live.get(h)
+                    if refs is None:
+                        continue
+                    self._references -= 1
+                    if refs > 1:
+                        live[h] = refs - 1
+                    else:
+                        del live[h]
+                    n = total[h]
+                    if n > 1:
+                        total[h] = n - 1
+                    else:
+                        del total[h]
+                        self._release(h)
             elif isinstance(event, AllBlocksCleared):
-                for key in [k for k in self._live if k[0][0] in (MEDIUM_GPU, None)]:
-                    count = self._live.pop(key)
-                    self._references -= count
-                    self._release_live(key[1], count)
+                cleared = [
+                    self._live.pop(s)
+                    for s in [s for s in self._live if s[0] in (MEDIUM_GPU, None)]
+                ]
+                total = self._total
+                for live in cleared:
+                    self._references -= sum(live.values())
+                    for h, refs in live.items():
+                        n = total[h] - refs
+                        if n:
+                            total[h] = n
+                        else:
+                            del total[h]
+                # A block held in several GPU groups is released once.
+                for h in dict.fromkeys(h for live in cleared for h in live):
+                    if h not in total:
+                        self._release(h)
             else:
                 raise ValueError(f"Unsupported KV event: {type(event).__name__}")
         self._collect()
@@ -173,7 +203,7 @@ class KVCacheSnapshot:
     def _scope(event: BlockStored | BlockRemoved) -> _Scope:
         return (event.medium, event.group_idx, event.locality, event.ownership)
 
-    def _store(self, event: BlockStored) -> None:
+    def _store(self, event: BlockStored, raw: bytes) -> None:
         if not event.block_hashes:
             return
         if event.kv_cache_spec_kind is not None:
@@ -181,350 +211,174 @@ class KVCacheSnapshot:
                 event.kv_cache_spec_kind,
                 event.kv_cache_spec_sliding_window,
             )
-        hashes = [self._hash(h) for h in event.block_hashes]
+        hashes = tuple(self._hashes(event.block_hashes))
         if self._references + len(hashes) > self.max_blocks:
             raise ValueError("Snapshot reference budget exceeded")
+        # A token-less offload store, or a store that skips null or masked
+        # blocks (sliding window, Mamba), does not give each block its own
+        # token span. It only adds residency to blocks other stores taught.
+        taught = None
         if event.block_size > 0 and len(event.token_ids) == event.block_size * len(
             hashes
         ):
-            self._learn_inputs(event, hashes)
-        else:
-            # A token-less offload store, or a store that skips null or masked
-            # blocks (sliding window, Mamba), does not give each block its own
-            # token span. It adds residency to blocks other stores taught.
-            for h in hashes:
-                if h not in self._records:
-                    self._new_record(h, event.group_idx)
-        scope = self._scope(event)
+            taught = self._teach(event, raw, hashes)
+        live = self._live.setdefault(self._scope(event), {})
+        total = self._total
+        # Blocks that were not live in any scope.
+        born = []
         for h in hashes:
-            self._add_live((scope, h))
+            live[h] = live.get(h, 0) + 1
+            n = total.get(h, 0)
+            total[h] = n + 1
+            if not n:
+                born.append(h)
+        self._references += len(hashes)
+        for spec, teachers in self._teachers.items():
+            if taught is not None and spec == taught.spec:
+                # A new store teaches every block it stores.
+                taught.live += len(born)
+                continue
+            for h in born:
+                if (store := teachers.get(h)) is not None:
+                    store.live += 1
+                    if store.death:
+                        store.death = 0
+                        self._ring_size -= len(store.hashes)
 
-    def _learn_inputs(
-        self, event: BlockStored, hashes: list[ExternalBlockHash]
-    ) -> None:
-        """Record each block's hash inputs from a store with one span per block.
+    def _hashes(self, hashes: list[ExternalBlockHash]) -> list[ExternalBlockHash]:
+        if hashes and isinstance(hashes[0], bytes):
+            return [self._hash(h) for h in hashes]
+        return hashes
 
-        A block's first store with tokens sets its inputs. A later store with
-        the same inputs fills in the optional ones and, for a group of another
-        cache spec, adds that spec. A store of an already stated spec with other
-        inputs marks the hash as conflicting; one of another spec names the
-        hash for a span of its own (a sliding window with smaller blocks). The
-        widest span sets the inputs in either store order, and the narrower
-        store only adds residency.
+    def _teach(
+        self, event: BlockStored, raw: bytes, hashes: tuple[ExternalBlockHash, ...]
+    ) -> _Store | None:
+        """Keep a store as the latest teacher of its blocks in its cache spec.
+
+        A store whose parent no kept store teaches cannot be rebuilt, nor can
+        its blocks' descendants. It is not kept, and its blocks are no longer
+        taught in its cache spec, as the stream last stated them with that
+        parent.
         """
-        parent = (
-            None
-            if event.parent_block_hash is None
-            else self._hash(event.parent_block_hash)
-        )
-        token_bytes = array("I", event.token_ids).tobytes()
-        span = event.block_size * array("I").itemsize
-        for i, h in enumerate(hashes):
-            tokens = token_bytes[i * span : (i + 1) * span]
-            extra_key = event.extra_keys[i] if event.extra_keys else None
-            lookahead = (
-                None
-                if event.lookahead_token_ids is None
-                else tuple(event.lookahead_token_ids[i])
+        spec = self._groups.get(event.group_idx, (None, None))
+        teachers = self._teachers.setdefault(spec, {})
+        parent = None
+        if event.parent_block_hash is not None:
+            p = self._hash(event.parent_block_hash)
+            parent = teachers.get(p) or next(
+                (t[p] for t in self._teachers.values() if p in t), None
             )
-            record = self._records.get(h)
-            if record is None:
-                record = self._new_record(h, event.group_idx)
-            if not record.tokens:
-                self._set_inputs(record, parent, tokens, event, extra_key, lookahead)
-            elif self._same_inputs(record, parent, tokens, event, extra_key, lookahead):
-                if event.extra_keys is not None and not record.extra_known:
-                    record.extra_key = extra_key
-                    record.extra_known = True
-                if record.lookahead is None:
-                    record.lookahead = lookahead
-                if not self._spec_stated(record, event.group_idx):
-                    record.spec_groups += (event.group_idx,)
-            elif self._spec_stated(record, event.group_idx):
-                record.conflict = True
-            elif event.block_size > record.block_size:
-                old, record.spec_groups = record.parent, ()
-                self._set_inputs(record, parent, tokens, event, extra_key, lookahead)
-                if old is not None:
-                    self._records[old].children -= 1
-                    self._drop(old, self._records[old])
-            parent = h
-
-    @staticmethod
-    def _same_inputs(
-        record: _Record,
-        parent: ExternalBlockHash | None,
-        tokens: bytes,
-        event: BlockStored,
-        extra_key: Any,
-        lookahead: tuple[int, ...] | None,
-    ) -> bool:
-        """Optional inputs (extra keys, lookahead) count once both sides state
-        them, since offload stores omit them."""
-        return (
-            (
-                record.parent,
-                record.tokens,
-                record.block_size,
-                record.lora_id,
-                record.lora_name,
-            )
-            == (parent, tokens, event.block_size, event.lora_id, event.lora_name)
-            and not (
-                event.extra_keys is not None
-                and record.extra_known
-                and record.extra_key != extra_key
-            )
-            and not (
-                lookahead is not None
-                and record.lookahead is not None
-                and record.lookahead != lookahead
-            )
-        )
-
-    def _spec_stated(self, record: _Record, group: int | None) -> bool:
-        """Whether a group of this group's cache spec stated the inputs."""
-        spec = self._groups.get(group)
-        return any(
-            spec == self._groups.get(g) for g in (record.group, *record.spec_groups)
-        )
-
-    def _new_record(self, h: ExternalBlockHash, group: int | None) -> _Record:
-        if len(self._records) >= self.max_blocks:
-            raise ValueError("Snapshot record budget exceeded")
-        record = self._records[h] = _Record(group)
-        return record
-
-    def _set_inputs(
-        self,
-        record: _Record,
-        parent: ExternalBlockHash | None,
-        tokens: bytes,
-        event: BlockStored,
-        extra_key: Any,
-        lookahead: tuple[int, ...] | None,
-    ) -> None:
-        record.parent = parent
-        record.tokens = tokens
-        record.block_size = event.block_size
-        record.extra_key = extra_key
-        record.extra_known = event.extra_keys is not None
-        record.lookahead = lookahead
-        record.lora_id = event.lora_id
-        record.lora_name = event.lora_name
-        record.group = event.group_idx
+            if parent is None:
+                for h in hashes:
+                    previous = teachers.pop(h, None)
+                    if previous is not None and h in self._total:
+                        self._release_store(previous)
+                return None
+        if self._blocks + len(hashes) > self.max_blocks:
+            raise ValueError("Snapshot block budget exceeded")
+        if event.session_id is not None:
+            # session_id attributes the request, not the block.
+            raw = self._encoder.encode(msgspec.structs.replace(event, session_id=None))
         if parent is not None:
-            parent_record = self._records.get(parent)
-            if parent_record is None:
-                parent_record = self._new_record(parent, event.group_idx)
-            parent_record.children += 1
+            parent.children += 1
+        store = _Store(next(self._keys), raw, self._scope(event), spec, hashes, parent)
+        self._stores[store.key] = store
+        self._blocks += len(hashes)
+        for h in hashes:
+            previous = teachers.get(h)
+            if previous is store:
+                continue
+            teachers[h] = store
+            if h in self._total:
+                store.live += 1
+                if previous is not None:
+                    self._release_store(previous)
+        return store
 
-    def _add_live(self, key: _BlockKey) -> None:
-        self._live[key] = self._live.get(key, 0) + 1
-        self._references += 1
-        record = self._records[key[1]]
-        record.live += 1
-        if record.death:
-            record.death = 0
-            self._ring_size -= 1
+    def _release(self, h: ExternalBlockHash) -> None:
+        """Called when the last reference to a block in any scope goes."""
+        for teachers in self._teachers.values():
+            if (store := teachers.get(h)) is not None:
+                self._release_store(store)
 
-    def _remove(self, key: _BlockKey) -> None:
-        count = self._live.get(key)
-        if count is None:
-            return
-        if count > 1:
-            self._live[key] = count - 1
-        else:
-            del self._live[key]
-        self._references -= 1
-        self._release_live(key[1], 1)
-
-    def _release_live(self, h: ExternalBlockHash, count: int) -> None:
-        record = self._records[h]
-        record.live -= count
-        if record.live == 0:
+    def _release_store(self, store: _Store) -> None:
+        store.live -= 1
+        if store.live == 0:
             self._generation += 1
-            record.death = self._generation
-            self._ring.append((h, self._generation, self._batch))
-            self._ring_size += 1
+            store.death = self._generation
+            self._ring.append((store.key, self._generation, self._batch))
+            self._ring_size += len(store.hashes)
 
     def _collect(self) -> None:
         oldest = self._batch - self.RING_BATCHES
         while self._ring and (
             self._ring[0][2] <= oldest or self._ring_size > self.MAX_RING_BLOCKS
         ):
-            h, generation, _ = self._ring.popleft()
-            record = self._records.get(h)
-            if record is None or record.death != generation:
+            key, generation, _ = self._ring.popleft()
+            store = self._stores.get(key)
+            if store is None or store.death != generation:
                 continue
-            record.death = 0
-            self._ring_size -= 1
-            self._drop(h, record)
-        # Revived and dropped records leave stale entries behind.
-        if len(self._ring) > 2 * self._ring_size + 1024:
+            store.death = 0
+            self._ring_size -= len(store.hashes)
+            self._drop(store)
+        # Revived and dropped stores leave stale entries behind.
+        if len(self._ring) > 2 * len(self._stores) + 1024:
             self._ring = deque(
-                (h, g, b)
-                for h, g, b in self._ring
-                if (r := self._records.get(h)) is not None and r.death == g
+                (k, g, b)
+                for k, g, b in self._ring
+                if (s := self._stores.get(k)) is not None and s.death == g
             )
 
-    def _drop(self, h: ExternalBlockHash, record: _Record) -> None:
-        while not (record.live or record.children or record.death):
-            del self._records[h]
-            if record.parent is None:
-                return
-            h = record.parent
-            record = self._records[h]
-            record.children -= 1
+    def _drop(self, store: _Store | None) -> None:
+        while store is not None and not (store.live or store.children or store.death):
+            del self._stores[store.key]
+            self._blocks -= len(store.hashes)
+            teachers = self._teachers[store.spec]
+            for h in store.hashes:
+                if teachers.get(h) is store:
+                    del teachers[h]
+            store = store.parent
+            if store is not None:
+                store.children -= 1
 
     def export(
         self, max_blocks_per_event: int = 1024
-    ) -> Iterator[BlockStored | BlockRemoved]:
-        """Teach every retained block, clear the dead, then set live residency.
+    ) -> Iterator[msgspec.Raw | BlockStored | BlockRemoved]:
+        """Teach every kept block, clear the dead, then set live residency.
 
-        Each rebuildable block is stored with its tokens, parents first, once
-        per cache spec that stated them, in a group of that spec: a live scope
-        of the group if there is one, else the group's GPU scope. Dead blocks
-        are removed again. Token-less stores then bring every live scope to its
-        exact count, and a last removal drops the teaching store of each live
-        block. The consumer counts references per scope and hash, so that
-        removal never evicts, a live block keeps its engine hash resolvable
-        throughout, and a dead block the consumer keys like a live one is
-        removed before the live residency is set. Blocks that cannot be
-        rebuilt, and their descendants, are left out.
+        Kept stores come first, as published and in publish order, so a
+        store's parent is taught before it. Removals then drop their blocks
+        that are no longer live. Token-less stores bring every live scope of a
+        taught block to its exact count, and a last removal drops the kept
+        stores' references to live blocks. The consumer counts references per
+        scope and hash, so that removal never evicts, a live block keeps its
+        engine hash resolvable throughout, and a dead block the consumer keys
+        like a live one is removed before the live residency is set.
         """
-        # Most blocks have one child, so only branch points allocate a list.
-        first_child: dict[ExternalBlockHash, ExternalBlockHash] = {}
-        more_children: dict[ExternalBlockHash, list[ExternalBlockHash]] = {}
-        roots: list[ExternalBlockHash] = []
-        for h, record in self._records.items():
-            if record.parent is None:
-                roots.append(h)
-            elif record.parent not in first_child:
-                first_child[record.parent] = h
-            else:
-                more_children.setdefault(record.parent, []).append(h)
-        # A block is taught only in groups whose stores stated its tokens, as
-        # a consumer can ignore the stores of a group's kind (sliding window,
-        # Mamba).
-        live_scope: dict[tuple[ExternalBlockHash, int | None], _Scope] = {}
-        for live_key in self._live:
-            h, group = live_key[1], live_key[0][1]
-            record = self._records[h]
-            if group == record.group or group in record.spec_groups:
-                live_scope.setdefault((h, group), live_key[0])
-        live = {h for _, h in self._live}
-
-        def buildable(h: ExternalBlockHash) -> bool:
-            record = self._records[h]
-            return bool(record.tokens) and not record.conflict
-
-        def scopes(h: ExternalBlockHash) -> tuple[_Scope, ...]:
-            record = self._records[h]
-            return tuple(
-                live_scope.get((h, group)) or (MEDIUM_GPU, group, None, None)
-                for group in (record.group, *record.spec_groups)
-            )
-
-        def attrs(h: ExternalBlockHash) -> tuple:
-            record = self._records[h]
-            return (
-                scopes(h),
-                record.block_size,
-                record.lora_id,
-                record.lora_name,
-                record.lookahead is None,
-            )
-
-        def segments(blocks: list[ExternalBlockHash]) -> Iterator[BlockStored]:
-            first = self._records[blocks[0]]
-            tokens = array("I")
-            extra: list[Any] = []
-            lookahead: list[list[int]] | None = None if first.lookahead is None else []
-            for h in blocks:
-                record = self._records[h]
-                tokens.frombytes(record.tokens)
-                extra.append(record.extra_key)
-                if lookahead is not None:
-                    lookahead.append(list(record.lookahead or ()))
-            token_ids = tokens.tolist()
-            for medium, group, locality, ownership in scopes(blocks[0]):
-                kind, window = self._groups.get(group, (None, None))
-                yield BlockStored(
-                    block_hashes=blocks,
-                    parent_block_hash=first.parent,
-                    token_ids=token_ids,
-                    block_size=first.block_size,
-                    lora_id=first.lora_id,
-                    medium=medium,
-                    lora_name=first.lora_name,
-                    extra_keys=extra,
-                    group_idx=group,
-                    kv_cache_spec_kind=kind,
-                    kv_cache_spec_sliding_window=window,
-                    locality=locality,
-                    ownership=ownership,
-                    lookahead_token_ids=lookahead,
-                )
-
-        def removals(hashes: Iterator[ExternalBlockHash]) -> Iterator[BlockRemoved]:
-            scoped: dict[_Scope, list[ExternalBlockHash]] = {}
-            for h in hashes:
-                for scope in scopes(h):
-                    scoped.setdefault(scope, []).append(h)
-            for (medium, group, locality, ownership), blocks in scoped.items():
-                for start in range(0, len(blocks), max_blocks_per_event):
-                    yield BlockRemoved(
-                        block_hashes=blocks[start : start + max_blocks_per_event],
-                        medium=medium,
-                        group_idx=group,
-                        locality=locality,
-                        ownership=ownership,
-                    )
-
-        included: set[ExternalBlockHash] = set()
-        stack = [h for h in reversed(roots) if buildable(h)]
-        while stack:
-            h = stack.pop()
-            blocks = [h]
-            key = attrs(h)
-            while True:
-                included.add(h)
-                child = first_child.get(h)
-                if child is None:
-                    break
-                if h in more_children:
-                    stack.extend(
-                        c for c in reversed([child, *more_children[h]]) if buildable(c)
-                    )
-                    break
-                if not buildable(child):
-                    break
-                if attrs(child) != key or len(blocks) == max_blocks_per_event:
-                    stack.append(child)
-                    break
-                blocks.append(child)
-                h = child
-            yield from segments(blocks)
-
-        yield from removals(h for h in included if h not in live)
-
+        stores = list(self._stores.values())
+        yield from (msgspec.Raw(store.encoded) for store in stores)
+        live_anywhere = self._total
+        yield from self._removals(
+            (
+                (s.scope, [h for h in s.hashes if h not in live_anywhere])
+                for s in stores
+            ),
+            max_blocks_per_event,
+        )
+        specs = list(self._teachers.values())
+        taught = specs[0] if len(specs) == 1 else set().union(*specs)
         # Every live scope reaches its exact count, one reference per round.
-        refs: dict[_Scope, list[tuple[ExternalBlockHash, int]]] = {}
-        for (live_scope_key, h), count in self._live.items():
-            if h in included:
-                refs.setdefault(live_scope_key, []).append((h, count))
-        for (medium, group, locality, ownership), owed in refs.items():
+        for (medium, group, locality, ownership), live in self._live.items():
             kind, window = self._groups.get(group, (None, None))
-            round_ = 0
+            owed = [h for h in live if h in taught]
+            round_ = 1
             while owed:
-                hashes = [h for h, _ in owed]
-                for start in range(0, len(hashes), max_blocks_per_event):
+                for start in range(0, len(owed), max_blocks_per_event):
                     # The shape of an offloading placeholder store: the
                     # consumer resolves each hash. The group's kind lets a
                     # consumer that has not seen the group classify it.
                     yield BlockStored(
-                        block_hashes=hashes[start : start + max_blocks_per_event],
+                        block_hashes=owed[start : start + max_blocks_per_event],
                         parent_block_hash=None,
                         token_ids=[],
                         block_size=0,
@@ -537,10 +391,30 @@ class KVCacheSnapshot:
                         locality=locality,
                         ownership=ownership,
                     )
+                owed = [h for h in owed if live[h] > round_]
                 round_ += 1
-                owed = [(h, count) for h, count in owed if count > round_]
+        yield from self._removals(
+            ((s.scope, [h for h in s.hashes if h in live_anywhere]) for s in stores),
+            max_blocks_per_event,
+        )
 
-        yield from removals(h for h in live if h in included)
+    @staticmethod
+    def _removals(
+        scoped: Iterable[tuple[_Scope, list[ExternalBlockHash]]], max_blocks: int
+    ) -> Iterator[BlockRemoved]:
+        merged: dict[_Scope, list[ExternalBlockHash]] = {}
+        for scope, hashes in scoped:
+            if hashes:
+                merged.setdefault(scope, []).extend(hashes)
+        for (medium, group, locality, ownership), blocks in merged.items():
+            for start in range(0, len(blocks), max_blocks):
+                yield BlockRemoved(
+                    block_hashes=blocks[start : start + max_blocks],
+                    medium=medium,
+                    group_idx=group,
+                    locality=locality,
+                    ownership=ownership,
+                )
 
 
 class KVEventSnapshotRecorder:
@@ -570,8 +444,8 @@ class KVEventSnapshotRecorder:
         self._dp_rank = data_parallel_rank
         self._max_response_bytes = max_response_bytes
         self.publisher_id = uuid.uuid4().bytes
-        self._inbox: queue.Queue[tuple[int, EventBatch]] = queue.Queue(
-            self.MAX_PENDING_BATCHES
+        self._inbox: queue.Queue[tuple[int, EventBatch, list[bytes] | None]] = (
+            queue.Queue(self.MAX_PENDING_BATCHES)
         )
         # None once the recorder has stopped.
         self._snapshot: KVCacheSnapshot | None = KVCacheSnapshot(max_blocks)
@@ -593,12 +467,14 @@ class KVEventSnapshotRecorder:
         )
         self._thread.start()
 
-    def record(self, seq: int, batch: EventBatch) -> None:
-        """Queue a published batch, waiting a bounded time for room."""
+    def record(
+        self, seq: int, batch: EventBatch, encoded: list[bytes] | None = None
+    ) -> None:
+        """Queue a published batch and its encoded events, waiting for room."""
         if self._failed.is_set():
             return
         try:
-            self._inbox.put((seq, batch), timeout=self.MAX_RECORD_WAIT_S)
+            self._inbox.put((seq, batch, encoded), timeout=self.MAX_RECORD_WAIT_S)
         except queue.Full:
             logger.error(
                 "KV snapshot recorder is %d batches behind at sequence %d; "
@@ -626,11 +502,11 @@ class KVEventSnapshotRecorder:
     def _drain(self) -> None:
         # A finite cut: batches published while folding wait for the next call.
         for _ in range(self._inbox.qsize()):
-            seq, batch = self._inbox.get_nowait()
+            seq, batch, encoded = self._inbox.get_nowait()
             if self._snapshot is None:
                 continue
             try:
-                self._snapshot.apply(batch.events)
+                self._snapshot.apply(batch.events, encoded)
             except Exception:
                 logger.exception(
                     "KV snapshot fold failed at sequence %d; snapshots are "
@@ -680,7 +556,7 @@ class KVEventSnapshotRecorder:
     def _encode_chunks(self, snapshot: KVCacheSnapshot) -> Iterator[bytes]:
         encoder = msgspec.msgpack.Encoder()
         ts = time.time()
-        events: list[BlockStored | BlockRemoved] = []
+        events: list[msgspec.Raw | BlockStored | BlockRemoved] = []
         for event in snapshot.export(self.BLOCKS_PER_EVENT):
             events.append(event)
             if len(events) == self.EVENTS_PER_CHUNK:
@@ -692,7 +568,7 @@ class KVEventSnapshotRecorder:
             yield encoder.encode(self._chunk(ts, events))
 
     def _chunk(
-        self, ts: float, events: list[BlockStored | BlockRemoved]
+        self, ts: float, events: list[msgspec.Raw | BlockStored | BlockRemoved]
     ) -> KVEventBatch:
         return KVEventBatch(
             ts=ts,

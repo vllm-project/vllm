@@ -347,8 +347,9 @@ class ZmqEventPublisher(EventPublisher):
             KV cache state. When enabled, live and replay batches are
             `IdentifiedKVEventBatch`, and idle publishers emit empty batches. See
             `vllm.distributed.kv_events_snapshot`.
-        snapshot_max_blocks: Most block records the snapshot recorder retains, and
-            separately most live block references across all tiers.
+        snapshot_max_blocks: Most blocks the snapshot recorder keeps, counted over
+            the stored events it keeps, and separately most live block references
+            across all tiers.
         snapshot_max_response_bytes: Most encoded bytes in one snapshot reply.
         buffer_steps: Number of past batches to keep for replay.
         hwm: ZeroMQ high-water-mark for PUB socket.
@@ -609,13 +610,16 @@ class ZmqEventPublisher(EventPublisher):
                 if self._snapshot_recorder is None:
                     payload = self._pack.encode(event)
                 else:
+                    # Each event is encoded once; the recorder keeps the bytes
+                    # of stores that a snapshot sends again.
+                    encoded = [self._pack.encode(e) for e in event.events]
                     # Record before sending so that any batch a subscriber has
                     # received is covered by the next snapshot it requests.
-                    self._snapshot_recorder.record(seq, event)
+                    self._snapshot_recorder.record(seq, event, encoded)
                     payload = self._pack.encode(
                         IdentifiedKVEventBatch(
                             ts=event.ts,
-                            events=event.events,
+                            events=[msgspec.Raw(e) for e in encoded],
                             data_parallel_rank=event.data_parallel_rank,
                             publisher_id=self._snapshot_recorder.publisher_id,
                         )

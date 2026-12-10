@@ -87,6 +87,33 @@ def wire(events):
     return msgspec.msgpack.decode(batch, type=KVEventBatch).events
 
 
+def kept(snap):
+    return {h for store in snap._stores.values() for h in store.hashes}
+
+
+def assert_counts_are_consistent(snap):
+    """Rebuild the recorder's counts from its maps. A consumer only sees a
+    wrong count once a store is dropped too early, or never."""
+    total: Counter = Counter()
+    for live in snap._live.values():
+        total.update(live)
+    assert snap._total == total
+    assert snap._references == total.total()
+    taught = Counter(
+        store.key
+        for teachers in snap._teachers.values()
+        for h, store in teachers.items()
+        if h in total
+    )
+    children = Counter(s.parent.key for s in snap._stores.values() if s.parent)
+    for key, store in snap._stores.items():
+        assert (store.live, store.children) == (taught[key], children[key])
+    assert snap._blocks == sum(len(s.hashes) for s in snap._stores.values())
+    assert snap._ring_size == sum(
+        len(s.hashes) for s in snap._stores.values() if s.death
+    )
+
+
 def random_batches(seed, n=400):
     rng = random.Random(seed)
     live: Counter = Counter()
@@ -116,6 +143,7 @@ def test_snapshot_references_match_full_history(seed):
     for i, events in enumerate(random_batches(seed)):
         counts(events, expected)
         snap.apply(events)
+        assert_counts_are_consistent(snap)
         if i % 31 == 0:
             assert counts(wire(snap.export())) == expected
     assert counts(wire(snap.export())) == expected
@@ -127,7 +155,7 @@ def test_dead_records_are_retained_for_recent_batches(monkeypatch):
     for h in range(1, 101):
         snap.apply([stored([h]), BlockRemoved(block_hashes=[h], medium="GPU")])
     window = range(101 - KVCacheSnapshot.RING_BATCHES, 101)
-    assert set(snap._records) == set(window)
+    assert kept(snap) == set(window)
     snap.apply([stored([window[0]], medium="CPU")])
     assert counts(wire(snap.export())) == Counter({("CPU", None, window[0]): 1})
 
@@ -146,7 +174,7 @@ def test_ring_budget_drops_oldest_dead_records_early(monkeypatch):
     monkeypatch.setattr(snap, "MAX_RING_BLOCKS", 10)
     for h in range(1, 13):
         snap.apply([stored([h]), BlockRemoved(block_hashes=[h], medium="GPU")])
-    assert set(snap._records) == set(range(3, 13))
+    assert kept(snap) == set(range(3, 13))
 
 
 def test_ancestors_of_live_blocks_are_retained(monkeypatch):
@@ -157,11 +185,11 @@ def test_ancestors_of_live_blocks_are_retained(monkeypatch):
         if h > 1:
             snap.apply([BlockRemoved(block_hashes=[h - 1], medium="GPU")])
     assert len(snap) == 1
-    assert len(snap._records) == 1500
+    assert len(kept(snap)) == 1500
     exported = wire(snap.export())
     assert counts(exported) == Counter({("GPU", None, 1500): 1})
     snap.apply([BlockRemoved(block_hashes=[1500], medium="GPU")])
-    assert not snap._records
+    assert not snap._stores
 
 
 def test_delayed_transfer_preserves_metadata():
@@ -182,7 +210,7 @@ def test_child_of_unknown_parent_is_left_out(monkeypatch):
     snap.apply([BlockRemoved(block_hashes=[2], medium="GPU")])
     for h in range(10, 10 + KVCacheSnapshot.RING_BATCHES):
         snap.apply([stored([h])])
-    assert 1 not in snap._records and 2 not in snap._records
+    assert not {1, 2} & kept(snap)
 
 
 def test_store_after_ring_window_is_left_out(monkeypatch):
@@ -192,7 +220,7 @@ def test_store_after_ring_window_is_left_out(monkeypatch):
     monkeypatch.setattr(snap, "RING_BATCHES", 1)
     snap.apply([stored([1]), BlockRemoved(block_hashes=[1], medium="GPU")])
     snap.apply([stored([9]), BlockRemoved(block_hashes=[9], medium="GPU")])
-    assert set(snap._records) == {9}
+    assert kept(snap) == {9}
     snap.apply([stored([1], medium="CPU"), stored([2])])
     assert counts(wire(snap.export())) == Counter({("GPU", None, 2): 1})
 
@@ -214,41 +242,6 @@ def test_store_after_ring_window_returns_when_restated(monkeypatch):
             (("gpu", None, None, None), 9): 1,
         }
     )
-
-
-def test_conflicting_metadata_is_left_out(monkeypatch):
-    monkeypatch.setattr(KVCacheSnapshot, "RING_BATCHES", 8)
-    snap = KVCacheSnapshot()
-    snap.apply([stored([1]), stored([2], parent=1)])
-    restated = stored([1])
-    restated.token_ids[0] += 1
-    snap.apply([restated])
-    # The child of a block that cannot be rebuilt cannot be either.
-    assert counts(wire(snap.export())) == Counter()
-    snap.apply([BlockRemoved(block_hashes=[1, 1, 2], medium="GPU")])
-    for h in range(10, 10 + KVCacheSnapshot.RING_BATCHES):
-        snap.apply([stored([h])])
-    assert 1 not in snap._records
-    # A group with twice the block size names the second block's hash for
-    # both blocks' tokens.
-    snap = KVCacheSnapshot()
-    snap.apply([stored([1, 2], group=0)])
-    coarse = stored([1, 2], group=1)
-    snap.apply(
-        [
-            BlockStored(
-                block_hashes=[2],
-                parent_block_hash=None,
-                token_ids=coarse.token_ids,
-                block_size=8,
-                lora_id=None,
-                lora_name=None,
-                medium="GPU",
-                group_idx=1,
-            )
-        ]
-    )
-    assert counts(wire(snap.export())) == Counter({("GPU", 0, 1): 1})
 
 
 def test_groups_share_block_records():
@@ -298,46 +291,30 @@ def test_store_skipping_blocks_needs_another_store():
     assert counts(wire(snap.export())) == expected
 
 
-def test_omitted_extra_keys_do_not_conflict():
-    """Offload stores can omit extra keys. The recorder keeps keys a store
-    stated, learns them from a later store, and compares them once known."""
-    salted = stored([1], extra_keys=[("salt",)])
-    offloaded = stored([1], medium="CPU", tokens=True)
-    snap = KVCacheSnapshot()
-    snap.apply([salted, offloaded])
-    assert wire(snap.export())[0].extra_keys == [("salt",)]
-
-    snap = KVCacheSnapshot()
-    snap.apply([offloaded])
-    snap.apply([salted])
-    assert wire(snap.export())[0].extra_keys == [("salt",)]
-    snap.apply([stored([1], extra_keys=[("other",)])])
-    assert counts(wire(snap.export())) == Counter()
-
-
-def test_lookahead_tokens_are_kept_and_compared():
-    """Lookahead tokens are hash inputs, and offload stores omit them. The
-    recorder learns them from a later store and compares them once known."""
-    offloaded = stored([1, 2], medium="CPU", tokens=True)
-    snap = KVCacheSnapshot()
-    snap.apply([offloaded])
-    snap.apply([stored([1, 2], lookahead=[[9], [10]])])
-    assert wire(snap.export())[0].lookahead_token_ids == [[9], [10]]
-    snap.apply([stored([1, 2], lookahead=[[9], [11]])])
-    assert counts(wire(snap.export())) == Counter(
-        {("GPU", None, 1): 2, ("CPU", None, 1): 1}
-    )
-
-
-def test_records_are_not_tracked_by_the_garbage_collector():
+def test_stores_are_not_tracked_by_the_garbage_collector():
+    """Kept stores cannot form reference cycles, so the cyclic garbage collector
+    does not scan the tens of thousands a large cache keeps."""
     snap = KVCacheSnapshot()
     snap.apply([stored([1, 2], extra_keys=[("salt",), None])])
-    for record in snap._records.values():
-        assert not gc.is_tracked(record) and not gc.is_tracked(record.tokens)
+    snap.apply([stored([3], parent=2)])
+    gc.collect()
+    for store in snap._stores.values():
+        assert not gc.is_tracked(store) and not gc.is_tracked(store.hashes)
+
+
+def test_kept_stores_carry_no_session_id():
+    """`session_id` attributes the request that stored a block, not the block."""
+    event = stored([1])
+    event.session_id = "session"
+    snap = KVCacheSnapshot()
+    snap.apply([event])
+    exported = wire(snap.export())
+    assert exported[0].token_ids and exported[0].session_id is None
+    assert counts(exported) == Counter({("GPU", None, 1): 1})
 
 
 def test_offloaded_history_exports_live_state():
-    """A full CPU tier keeps records for evicted GPU stores, not the events."""
+    """A full CPU tier keeps the evicted GPU stores that teach its blocks."""
     rng = random.Random(0)
     snap = KVCacheSnapshot()
     expected: Counter = Counter()
@@ -455,6 +432,56 @@ class RouterModel:
         return frozenset((h, self.keys.get(h)) for _, h in +self.refs)
 
 
+def restated_histories():
+    coarse = stored([1, 2], group=1)
+    coarse = BlockStored(
+        block_hashes=[2],
+        parent_block_hash=None,
+        token_ids=coarse.token_ids,
+        block_size=8,
+        lora_id=None,
+        lora_name=None,
+        medium="GPU",
+        group_idx=1,
+    )
+    restated = stored([1])
+    restated.token_ids[0] += 1
+    salted = stored([1], extra_keys=[("salt",)])
+    offloaded = stored([1], medium="CPU", tokens=True)
+    return {
+        "tokens": [[stored([1]), stored([2], parent=1)], [restated]],
+        # A group with twice the block size names the second block's hash for
+        # both blocks' tokens.
+        "block_size": [[stored([1, 2], group=0)], [coarse]],
+        # Offload stores can omit extra keys and lookahead tokens.
+        "extra_keys": [[salted, offloaded], [stored([1], extra_keys=[("other",)])]],
+        "extra_keys_later": [[offloaded], [salted]],
+        "lookahead": [
+            [stored([1, 2], medium="CPU", tokens=True)],
+            [stored([1, 2], lookahead=[[9], [10]])],
+            [stored([1, 2], lookahead=[[9], [11]])],
+        ],
+    }
+
+
+@pytest.mark.parametrize("name", restated_histories())
+def test_restated_inputs_are_taught_as_last_stated(name):
+    """A hash restated with other inputs is taught as the stream last stated
+    it, so a consumer that loads the snapshot resolves it like one that read
+    the stream, with the same residency. Entries the stream keyed by earlier
+    inputs are not rebuilt."""
+    history = restated_histories()[name]
+    reference, snap = RouterModel(forget=False), KVCacheSnapshot()
+    for events in history:
+        reference.apply(events)
+        snap.apply(events)
+    consumer = RouterModel(forget=False)
+    consumer.apply(wire(snap.export()))
+    assert consumer.resolved() == reference.resolved()
+    assert +consumer.refs == +reference.refs
+    assert counts(wire(snap.export())) == counts(e for b in history for e in b)
+
+
 def test_dead_alias_does_not_remove_live_block():
     """Hashes whose inputs differ only where the consumer does not look
     share a consumer key; removing the dead one must not evict the live one."""
@@ -543,17 +570,20 @@ def test_block_is_taught_in_each_cache_spec_that_stated_it():
     assert counts(wire(snap.export())) == counts(e for b in history for e in b)
 
 
+@pytest.mark.parametrize("parent", [7, 1], ids=["unknown_parent", "known_parent"])
 @pytest.mark.parametrize("window_first", [False, True])
-def test_window_group_naming_a_block_does_not_conflict(window_first):
+def test_window_group_naming_a_block_does_not_conflict(window_first, parent):
     """A sliding window group with smaller blocks can name a block's hash for
-    a token span of its own that happens to be one of its blocks. Inputs
-    differ only across cache specs there, so the block keeps the widest span
-    stated, in either store order, and the window store adds residency."""
+    a token span of its own that happens to be one of its blocks. Each cache
+    spec keeps its own latest store of the hash, so a window store whose parent
+    is taught when it lands is replayed as published, and a router that drops
+    the window group resolves the block from the full attention store in either
+    store order."""
     full = stored([1, 2], group=0)
     full.kv_cache_spec_kind = "full_attention"
     window = BlockStored(
         block_hashes=[2],
-        parent_block_hash=7,
+        parent_block_hash=parent,
         token_ids=[90, 91],
         block_size=2,
         lora_id=None,
@@ -566,7 +596,9 @@ def test_window_group_naming_a_block_does_not_conflict(window_first):
     snap = KVCacheSnapshot()
     for event in (window, full) if window_first else (full, window):
         snap.apply([event])
-    assert counts(wire(snap.export())) == counts([full, window])
+    exported = wire(snap.export())
+    assert counts(exported) == counts([full, window])
+    assert (window in exported) == (parent == 1 and not window_first)
     tail = [stored([3], parent=2, group=0)]
     reference = RouterModel(ignored_groups={1})
     reference.apply([full, window, *tail])
@@ -577,8 +609,7 @@ def test_window_group_naming_a_block_does_not_conflict(window_first):
 
 
 def test_residency_stores_name_their_group_kind():
-    """Groups of one cache spec teach a block once. The other groups only get
-    token-less residency stores, which carry the group's kind so a joining
+    """Token-less residency stores carry the group's kind, so a joining
     consumer that learns kinds from stores can classify them."""
     history = []
     for group in (0, 1):
@@ -590,15 +621,11 @@ def test_residency_stores_name_their_group_kind():
     exported = wire(snap.export())
     assert counts(exported) == counts(history)
     kinds = {
-        (e.group_idx, bool(e.token_ids), e.kv_cache_spec_kind)
+        (e.group_idx, e.kv_cache_spec_kind)
         for e in exported
-        if isinstance(e, BlockStored)
+        if isinstance(e, BlockStored) and not e.token_ids
     }
-    assert kinds == {
-        (0, True, "full_attention"),
-        (0, False, "full_attention"),
-        (1, False, "full_attention"),
-    }
+    assert kinds == {(0, "full_attention"), (1, "full_attention")}
 
 
 def cache_history(
@@ -777,6 +804,7 @@ def test_snapshot_then_live_follows_the_full_stream(variant, seed):
     for n, cut in enumerate(carrying):
         for events in history[carrying[n - 1] + 1 if n else 0 : cut + 1]:
             snap.apply(events)
+        assert_counts_are_consistent(snap)
         exported = wire(snap.export(max_blocks_per_event=5))
         exact, router = RouterModel(forget=False), RouterModel(strict=False)
         exact.apply(exported)
@@ -806,6 +834,7 @@ def test_short_ring_leaves_out_what_it_cannot_rebuild(monkeypatch, seed):
     for events in cache_history(seed, lag=5):
         reference.apply(events)
         snap.apply(events)
+        assert_counts_are_consistent(snap)
         consumer = RouterModel()
         consumer.apply(wire(snap.export()))
         assert consumer.entries <= reference.entries
@@ -885,8 +914,8 @@ def test_record_happens_before_send(publisher, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     record = pub._snapshot_recorder.record
 
-    def blocked(seq, payload):
-        record(seq, payload)
+    def blocked(*args):
+        record(*args)
         entered.set()
         assert release.wait(5)
 
@@ -929,7 +958,7 @@ def test_record_waits_for_room(idle_recorder, monkeypatch):
     idle_recorder._drain()
     waiting.join(5)
     assert not waiting.is_alive() and not idle_recorder._failed.is_set()
-    assert [seq for seq, _ in idle_recorder._inbox.queue] == [1]
+    assert [seq for seq, *_ in idle_recorder._inbox.queue] == [1]
 
 
 def test_recorder_that_stays_behind_fails_without_losing_live_batch(
@@ -1001,6 +1030,19 @@ def test_configured_budget_fails_closed(random_port, limit):
         pub.shutdown()
 
 
+def test_budget_counts_dead_blocks_of_kept_stores():
+    """Block 1 keeps its store, so one reference keeps four blocks, and a
+    fifth block exceeds `snapshot_max_blocks`."""
+    history = [
+        [stored([1, 2, 3, 4]), BlockRemoved(block_hashes=[2, 3, 4], medium="GPU")],
+        [stored([5])],
+    ]
+    snap = KVCacheSnapshot(max_blocks=4)
+    snap.apply(history[0])
+    with pytest.raises(ValueError, match="block budget"):
+        snap.apply(history[1])
+
+
 def test_concurrent_requests(publisher):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1062,8 +1104,9 @@ def test_replay_carries_publisher_identity(random_port):
 
 @pytest.mark.parametrize("snapshots", [False, True])
 def test_live_frames_keep_the_existing_format(random_port, snapshots):
-    """Sequence frames stay 8 bytes and a `KVEventBatch` decoder reads every
-    payload. Without snapshots the payload has no identity element."""
+    """Sequence frames stay 8 bytes, a `KVEventBatch` decoder reads every
+    payload, and the payload is the encoding of the whole batch. Without
+    snapshots the payload has no identity element."""
     live = f"inproc://snapshot-live-{random_port}"
     pub = ZmqEventPublisher(
         0,
@@ -1084,6 +1127,19 @@ def test_live_frames_keep_the_existing_format(random_port, snapshots):
         decoded = msgspec.msgpack.decode(payload, type=KVEventBatch)
         assert counts(decoded.events) == Counter({("GPU", None, 1): 1})
         assert len(msgspec.msgpack.decode(payload)) == (4 if snapshots else 3)
+        batch = KVEventBatch(
+            ts=decoded.ts,
+            events=[stored([1])],
+            data_parallel_rank=decoded.data_parallel_rank,
+        )
+        if snapshots:
+            batch = IdentifiedKVEventBatch(
+                ts=batch.ts,
+                events=batch.events,
+                data_parallel_rank=batch.data_parallel_rank,
+                publisher_id=pub._snapshot_recorder.publisher_id,
+            )
+        assert msgspec.msgpack.encode(batch) == payload
     finally:
         pub.shutdown()
 
@@ -1105,14 +1161,14 @@ def test_drain_takes_finite_cut(idle_recorder, monkeypatch):
     snapshot = idle_recorder._snapshot
     apply = snapshot.apply
 
-    def replenishing(events):
+    def replenishing(*args):
         idle_recorder.record(1, empty)
-        apply(events)
+        apply(*args)
 
     monkeypatch.setattr(snapshot, "apply", replenishing)
     idle_recorder._drain()
     assert idle_recorder._seq == 0
-    assert [seq for seq, _ in idle_recorder._inbox.queue] == [1]
+    assert [seq for seq, *_ in idle_recorder._inbox.queue] == [1]
 
 
 def test_midstream_bootstrap_converges(publisher):
