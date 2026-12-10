@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
+use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::{multispace0 as ws0, multispace1 as ws1};
 use winnow::combinator::{alt, delimited, opt, peek, seq};
 use winnow::error::{ContextError, ErrMode};
@@ -14,7 +14,10 @@ use super::utils::{
     Attributed, AttributedExt, Marker, MarkerScanState, MarkerStream, MarkerToken, Scan,
     incomplete, parse_buffered_event_attributed, safe_text_len, scan_markers, take_until_marker,
 };
-use super::{JsonStyle, OpenToolCall, Result, ToolParser, ToolParserError, ToolParserOutput};
+use super::{
+    JsonStyle, OpenToolCall, Result, ToolParser, ToolParserContext, ToolParserError,
+    ToolParserOutput,
+};
 use crate::tool::Tool;
 use crate::utils::recursion::ParserRecursionGuard;
 
@@ -313,16 +316,13 @@ impl MinimaxM3ToolParser {
         }
         Ok(())
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer.as_ref())))
+    }
 }
 
 impl ToolParser for MinimaxM3ToolParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools, tokenizer.as_ref())))
-    }
-
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
         self.buffer.append(chunk);
 

@@ -11,7 +11,7 @@ from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
 
 
 def test_nemotron_h_lm_head_receives_quant_config():
-    from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
+    from vllm.models.nemotron_h.common.model import NemotronHForCausalLM
 
     quant_config = Fp8Config()
 
@@ -30,16 +30,15 @@ def test_nemotron_h_lm_head_receives_quant_config():
     mock_pp_group.is_last_rank = True
 
     with (
-        patch("vllm.model_executor.models.nemotron_h.NemotronHModel") as MockModel,
-        patch("vllm.model_executor.models.nemotron_h.ParallelLMHead") as MockLMHead,
-        patch("vllm.model_executor.models.nemotron_h.LogitsProcessor"),
+        patch("vllm.models.nemotron_h.common.model.NemotronHModel") as MockModel,
+        patch("vllm.models.nemotron_h.common.model.ParallelLMHead") as MockLMHead,
+        patch("vllm.models.nemotron_h.common.model.LogitsProcessor"),
         patch(
-            "vllm.model_executor.models.nemotron_h.get_pp_group",
+            "vllm.models.nemotron_h.common.model.get_pp_group",
             return_value=mock_pp_group,
         ),
         patch(
-            "vllm.model_executor.models.nemotron_h."
-            "get_tensor_model_parallel_world_size",
+            "vllm.models.nemotron_h.common.model.get_tensor_model_parallel_world_size",
             return_value=1,
         ),
     ):
@@ -62,7 +61,7 @@ def make_nemotron_h(quant_config, groupings):
     """A NemotronHForCausalLM whose Mamba2 mixer `layers.<i>.mixer` has the in_proj
     groups `groupings[i]`."""
     from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
-    from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
+    from vllm.models.nemotron_h.common.model import NemotronHForCausalLM
 
     mixers = [
         (f"layers.{i}.mixer", Mock(spec=MambaMixer2, in_proj_groups=groups))
@@ -74,16 +73,15 @@ def make_nemotron_h(quant_config, groupings):
     )
     mock_vllm_config.model_config.dtype = None
     with (
-        patch("vllm.model_executor.models.nemotron_h.NemotronHModel") as MockModel,
-        patch("vllm.model_executor.models.nemotron_h.ParallelLMHead"),
-        patch("vllm.model_executor.models.nemotron_h.LogitsProcessor"),
+        patch("vllm.models.nemotron_h.common.model.NemotronHModel") as MockModel,
+        patch("vllm.models.nemotron_h.common.model.ParallelLMHead"),
+        patch("vllm.models.nemotron_h.common.model.LogitsProcessor"),
         patch(
-            "vllm.model_executor.models.nemotron_h.get_pp_group",
+            "vllm.models.nemotron_h.common.model.get_pp_group",
             return_value=Mock(is_last_rank=True),
         ),
         patch(
-            "vllm.model_executor.models.nemotron_h."
-            "get_tensor_model_parallel_world_size",
+            "vllm.models.nemotron_h.common.model.get_tensor_model_parallel_world_size",
             return_value=1,
         ),
     ):
@@ -161,7 +159,7 @@ def test_nemotron_h_rejects_per_slice_in_proj_with_one_format_for_all_slices():
 
 
 def test_relu2_fp8_fusion_uses_registry():
-    from vllm.model_executor.models.nemotron_h import NemotronHMLP
+    from vllm.models.nemotron_h.common.model import NemotronHMLP
 
     projected = torch.empty((1, 1), dtype=torch.bfloat16)
     fused = Mock()
@@ -175,7 +173,7 @@ def test_relu2_fp8_fusion_uses_registry():
     mlp.act_fn = act_fn
 
     with patch(
-        "vllm.model_executor.models.nemotron_h.maybe_fused_act_quant",
+        "vllm.models.nemotron_h.common.model.maybe_fused_act_quant",
         return_value=fused,
     ) as maybe_fused:
         result = mlp(Mock())

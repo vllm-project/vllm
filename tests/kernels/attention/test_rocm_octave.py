@@ -4,6 +4,8 @@
 vllm/v1/attention/ops/rocm_octave.py."""
 
 import math
+import struct
+from pathlib import Path
 
 import pytest
 import torch
@@ -131,6 +133,71 @@ def test_slot_bytes_match_kernel_layout(cache_dtype, slot_bytes):
     """The cache is sized from the Python format; the kernels index it with
     octave::Format in csrc/attention/octave_format.cuh."""
     assert _format(cache_dtype).slot_bytes == slot_bytes
+
+
+def _kernel_scratch(elf: bytes, target: str, keep: str) -> dict[str, int]:
+    """private_segment_fixed_size of each kernel descriptor (.kd) whose name
+    contains `keep`."""
+    shoff = struct.unpack_from("<Q", elf, 0x28)[0]
+    shentsize, shnum = struct.unpack_from("<HH", elf, 0x3A)
+    secs = [
+        struct.unpack_from("<IIQQQQIIQQ", elf, shoff + i * shentsize)
+        for i in range(shnum)
+    ]
+    out = {}
+    for _, sh_type, _, _, off, size, link, *_ in secs:
+        if sh_type not in (2, 11):  # SHT_SYMTAB, SHT_DYNSYM
+            continue
+        strtab = secs[link][4]
+        for i in range(size // 24):
+            st_name, _, _, shndx, value, _ = struct.unpack_from(
+                "<IBBHQQ", elf, off + 24 * i
+            )
+            start = strtab + st_name
+            name = elf[start : elf.index(b"\0", start)].decode()
+            if name.endswith(".kd") and keep in name:
+                addr, sec_off = secs[shndx][3], secs[shndx][4]
+                kd = sec_off + value - addr
+                out[f"{target} {name}"] = struct.unpack_from("<I", elf, kd + 4)[0]
+    return out
+
+
+def test_kernels_have_no_scratch():
+    """A spill to scratch has produced NaN output on gfx11, and it only shows
+    up per target and compiler, so check the Octave kernels of every built
+    target that ROCM_OCTAVE runs on. Other targets of a multi-arch build carry
+    them unused."""
+    import vllm._C
+
+    data = Path(vllm._C.__file__).read_bytes()
+    magic = b"__CLANG_OFFLOAD_BUNDLE__"
+    scratch: dict[str, int] = {}
+    pos = data.find(magic)
+    while pos >= 0:
+        num = struct.unpack_from("<Q", data, pos + len(magic))[0]
+        p = pos + len(magic) + 8
+        for _ in range(num if num < 64 else 0):
+            off, size, id_len = struct.unpack_from("<QQQ", data, p)
+            target = data[p + 24 : p + 24 + id_len].decode()
+            p += 24 + id_len
+            if not target.startswith("hip"):
+                continue
+            arch = target.split("--")[-1].split(":")[0]
+            if arch.startswith("gfx11") or arch == "gfx942":
+                keep = "octave"
+            elif arch.startswith("gfx12"):
+                keep = "octave_rdna4"
+            else:
+                continue
+            elf = data[pos + off : pos + off + size]
+            scratch.update(_kernel_scratch(elf, target, keep))
+        pos = data.find(magic, pos + 1)
+    assert scratch, (
+        "no Octave kernels found in vllm/_C; compressed offload bundles "
+        "(--offload-compress) are not supported by this check"
+    )
+    spills = {k: v for k, v in scratch.items() if v}
+    assert not spills, f"Octave kernels with scratch (bytes/lane): {spills}"
 
 
 @pytest.mark.parametrize("cache_dtype", CACHE_DTYPES)
