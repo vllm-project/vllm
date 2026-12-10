@@ -408,7 +408,7 @@ def _cpu_scheduler(kv_cache_config: KVCacheConfig) -> KVChecksumScheduler:
     )
     return KVChecksumScheduler(
         vllm_cfg,  # type: ignore[arg-type]
-        kv_cache_config,
+        SimpleNamespace(kv_cache_config=kv_cache_config),  # type: ignore[arg-type]
         connector=None,  # type: ignore[arg-type]
     )
 
@@ -772,6 +772,54 @@ def test_hybrid_model_skips_mamba_and_verifies_attention(connector, corrupt):
     request = create_request(1, NUM_TOKENS, do_remote_prefill=True)
     errors = _error_ids(_load(producer, consumer, request, transfer, corrupt))
     assert errors == (set() if corrupt is None else {request.request_id})
+
+
+@pytest.mark.cpu_test
+def test_loads_reported_failed_are_not_verified():
+    """A load the connector reports failed, by request or by its blocks, is
+    left to the scheduler's own handling, even if it finishes in a later step."""
+    sched = _cpu_scheduler(_kv_cache_config(HEADS, LAYERS))
+    for req_id, block_ids in (
+        ("invalid", [1, 2]),
+        ("unverified", [3, 4]),
+        ("failed", [5, 6]),
+    ):
+        sched._recvs[req_id] = _Pending(
+            KVChecksumBlocks(num_tokens=2 * BLOCK_SIZE, groups={0: (0, block_ids)})
+        )
+    output = KVConnectorOutput(invalid_block_ids={2}, failed_recving={"failed"})
+    sched.update_from_output(output)
+    assert output.failed_recving == {"failed"}
+    output = KVConnectorOutput(finished_recving={"invalid", "unverified", "failed"})
+    sched.update_from_output(output)
+    assert output.failed_recving == {"unverified"}
+
+
+@_NEEDS_TRITON
+def test_deferred_load_is_checksummed_once():
+    """A load whose start waits for in-flight steps is checksummed like any
+    other, although the connector only learns of it later."""
+    producer = _Engine("kv_producer")
+    consumer = _Engine("kv_consumer")
+    transfer = _prefill(producer, create_request(1, NUM_TOKENS, do_remote_decode=True))
+    scheduler = consumer.scheduler
+    scheduler.defer_block_free = scheduler.defer_async_loads = True
+    scheduler.sched_step_seq += 1
+
+    request = create_request(1, NUM_TOKENS, do_remote_prefill=True)
+    request.kv_transfer_params = {**transfer.params, "do_remote_prefill": True}
+    scheduler.add_request(request)
+    output = consumer.schedule()
+    assert request.request_id in scheduler.deferred_loads
+    start, block_ids = _block_ids(output, request.request_id, send=False)
+
+    scheduler.processed_step_seq += 1
+    scheduler._drain_deferred_loads()
+    assert not scheduler.deferred_loads
+    output = consumer.schedule()
+    assert output.kv_checksum_scheduled is None
+    _copy_blocks(producer, consumer, transfer, start, block_ids)
+    assert not _error_ids(consumer.finish_step(output, {request.request_id}))
 
 
 @_NEEDS_TRITON

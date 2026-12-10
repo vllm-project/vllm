@@ -102,7 +102,8 @@ class KVConnector:
     def add_kv_checksums(
         self, output: ModelRunnerOutput | AsyncModelRunnerOutput
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        """`output` with the KV checksums of the last `post_forward`."""
+        """`output`, made to wait for the KV checksums of the last
+        `post_forward`, which its KV connector output carries."""
         return output
 
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
@@ -307,6 +308,7 @@ class ActiveKVConnector(KVConnector):
                 self._kv_checksums = KVChecksumCopy(
                     pending, current_stream(), self._output_copy_stream
                 )
+                output.kv_checksums = [self._kv_checksums.record]
         if not defer_finalize:
             self.kv_connector.clear_connector_metadata()
         return output

@@ -13,7 +13,7 @@ send them in their own messages. A consumer uses the checksums in its
 request's kv_transfer_params, or those its connector received with the load.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -37,13 +37,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.engine import FinishReason
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 
@@ -210,13 +211,15 @@ class KVChecksumScheduler:
     def __init__(
         self,
         vllm_config: "VllmConfig",
-        kv_cache_config: KVCacheConfig,
+        kv_cache_manager: "KVCacheManager",
         connector: KVConnectorBase_V1,
     ):
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
         parallel_config = vllm_config.parallel_config
         self._connector = connector
+        self._kv_cache_manager = kv_cache_manager
+        kv_cache_config = kv_cache_manager.kv_cache_config
         self._tp_size = parallel_config.tensor_parallel_size
         self._num_workers = self._tp_size * parallel_config.pipeline_parallel_size
         self._groups = {
@@ -225,97 +228,59 @@ class KVChecksumScheduler:
         }
         self._sends: dict[str, _Pending] = {}
         self._recvs: dict[str, _Pending] = {}
-        # Consumer requests whose KV load has not started yet.
-        self._remote_prefills: set[str] = set()
+        # For the next step's output.
+        self._reqs_to_recv: dict[str, KVChecksumBlocks] = {}
         self._to_send: dict[str, bytes] = {}
-        self._scheduled = KVChecksumScheduled()
 
     @classmethod
     def create(
         cls,
         vllm_config: "VllmConfig",
-        kv_cache_config: KVCacheConfig,
+        kv_cache_manager: "KVCacheManager",
         connector: KVConnectorBase_V1 | None,
     ) -> "KVChecksumScheduler | None":
         if connector is None or not kv_checksum_enabled(vllm_config):
             return None
-        return cls(vllm_config, kv_cache_config, connector)
+        return cls(vllm_config, kv_cache_manager, connector)
 
-    def on_new_request(self, request: "Request") -> None:
-        """Note a consumer request, before its connector starts its load (and
-        may clear `do_remote_prefill`).
+    def add_recv(
+        self, request: "Request", num_tokens: int, num_external_tokens: int
+    ) -> None:
+        """Checksum the blocks an async load of `request` writes, once it
+        finishes, if it loads from the request's producer.
+
+        Call this before the connector's `update_state_after_alloc`, which
+        clears `do_remote_prefill`. A cache tier's load (e.g. by an offloading
+        connector in a `MultiConnector`) is not planned yet then, so it does
+        not count as `CacheHitSource.P2P` even if it comes from a peer.
 
         A request that also has `do_remote_decode` is a producer reloading
         its consumer's KV of an earlier turn (NIXL's bidirectional transfer):
         not checksummed.
+
+        Args:
+            request: The request, with its blocks allocated.
+            num_tokens: Its computed tokens once loaded.
+            num_external_tokens: How many of them, the last ones, are loaded.
+
         """
         params = request.kv_transfer_params
         if (
-            params
-            and params.get("do_remote_prefill")
-            and not params.get("do_remote_decode")
+            not params
+            or not params.get("do_remote_prefill")
+            or params.get("do_remote_decode")
+            or self._connector.get_external_cache_hit_sources(
+                request, num_external_tokens
+            ).keys()
+            != {CacheHitSource.P2P}
         ):
-            self._remote_prefills.add(request.request_id)
-
-    def add_send(
-        self,
-        request: "Request",
-        num_scheduled_tokens: int,
-        kv_cache_manager: "KVCacheManager",
-    ) -> None:
-        """Checksum a producer request's KV if this step, which schedules
-        `num_scheduled_tokens` of it, finishes its prompt, for its consumer
-        to verify after loading it.
-        `request.num_computed_tokens` must already include this step's tokens.
-        """
-        num_tokens = request.num_computed_tokens
-        num_prompt_tokens = request.num_prompt_tokens
-        if not num_tokens - num_scheduled_tokens < num_prompt_tokens <= num_tokens:
             return
-        params = request.kv_transfer_params
-        if not params or not params.get("do_remote_decode"):
-            return
-        blocks = kv_cache_manager.get_blocks(request.request_id)
-        checksum_blocks = self._blocks(blocks, 0, num_tokens)
-        # A new prefill (after a preemption) replaces an earlier one.
-        self._sends[request.request_id] = _Pending(checksum_blocks)
-        self._scheduled.reqs_to_send[request.request_id] = checksum_blocks
-
-    def add_recv(
-        self,
-        request: "Request",
-        blocks: "KVCacheBlocks",
-        num_external_tokens: int,
-    ) -> None:
-        """Schedule checksum verification for a remote KV load.
-
-        Call this method when a consumer starts a load for `request`.
-        Once the load finishes, workers checksum the blocks that hold the
-        last `num_external_tokens` tokens of `request.num_computed_tokens`.
-        This method checks only producer loads and skips loads from cache
-        tiers (such as an offload connector in a `MultiConnector`).
-
-        Args:
-            request: Consumer request whose `num_computed_tokens` already
-                includes the loaded tokens.
-            blocks: KV cache blocks allocated for `request`.
-            num_external_tokens: Number of externally loaded tokens.
-
-        """
-        if request.request_id not in self._remote_prefills:
-            return
-        self._remote_prefills.discard(request.request_id)
-        sources = self._connector.get_external_cache_hit_sources(
-            request, num_external_tokens
+        blocks = self._blocks(
+            self._kv_cache_manager.get_blocks(request.request_id),
+            num_tokens - num_external_tokens,
+            num_tokens,
         )
-        if sources.keys() != {CacheHitSource.P2P}:
-            return
-        num_tokens = request.num_computed_tokens
-        checksum_blocks = self._blocks(
-            blocks, num_tokens - num_external_tokens, num_tokens
-        )
-        pending = _Pending(checksum_blocks)
-        params = request.kv_transfer_params or {}
+        pending = _Pending(blocks)
         if (encoded := params.get(KV_TRANSFER_PARAMS_KEY)) is not None:
             try:
                 data = base64.b64decode(encoded)
@@ -323,33 +288,44 @@ class KVChecksumScheduler:
                 data = b""  # Not a payload either.
             pending.set_expected(request.request_id, data)
         self._recvs[request.request_id] = pending
-        self._scheduled.reqs_to_recv[request.request_id] = checksum_blocks
+        self._reqs_to_recv[request.request_id] = blocks
 
-    def build_checksum_meta(self) -> KVChecksumScheduled | None:
-        """The requests this step's workers checksum; resets them."""
-        scheduled = self._scheduled
-        if not scheduled.reqs_to_send and not scheduled.reqs_to_recv:
-            return None
-        self._scheduled = KVChecksumScheduled()
-        return scheduled
+    def on_scheduled(
+        self, scheduler_output: "SchedulerOutput", requests: Mapping[str, "Request"]
+    ) -> None:
+        """Set this step's blocks to checksum, and the checksums to send of
+        producer requests finished since the last step.
 
-    def update_from_output(
-        self,
-        kv_connector_output: "KVConnectorOutput | None",
-        skip_req_ids: set[str],
-    ) -> set[str]:
-        """Collect the workers' checksums and verify the finished loads.
-
-        Args:
-            kv_connector_output: The step's aggregated connector output.
-            skip_req_ids: Requests whose load already failed; not verified.
-
-        Returns:
-            The requests whose load fails verification.
-
+        Call this before the connector's `build_connector_meta`, and before
+        the scheduler advances `num_computed_tokens`.
         """
-        if kv_connector_output is None:
-            return set()
+        reqs_to_send: dict[str, KVChecksumBlocks] = {}
+        for req_id, num_scheduled in scheduler_output.num_scheduled_tokens.items():
+            request = requests[req_id]
+            num_computed = request.num_computed_tokens
+            num_tokens = num_computed + num_scheduled
+            # Only the step that finishes the prompt.
+            if not num_computed < request.num_prompt_tokens <= num_tokens:
+                continue
+            params = request.kv_transfer_params
+            if params and params.get("do_remote_decode"):
+                blocks = self._blocks(
+                    self._kv_cache_manager.get_blocks(req_id), 0, num_tokens
+                )
+                # A new prefill (after a preemption) replaces an earlier one.
+                self._sends[req_id] = _Pending(blocks)
+                reqs_to_send[req_id] = blocks
+        if reqs_to_send or self._reqs_to_recv:
+            scheduler_output.kv_checksum_scheduled = KVChecksumScheduled(
+                reqs_to_send, self._reqs_to_recv
+            )
+            self._reqs_to_recv = {}
+        scheduler_output.kv_checksums_to_send = self._to_send
+        self._to_send = {}
+
+    def update_from_output(self, kv_connector_output: "KVConnectorOutput") -> None:
+        """Collect the workers' checksums and verify the finished loads, adding
+        those that fail to `kv_connector_output.failed_recving`."""
         for record in kv_connector_output.kv_checksums or ():
             worker = (record.pp_rank, record.tp_rank)
             for req_id, groups in record.checksums.items():
@@ -361,28 +337,34 @@ class KVChecksumScheduler:
                 if pending is not None and pending.expected is None:
                     pending.set_expected(req_id, data)
 
-        failed: set[str] = set()
+        # Loads known to have failed are not verified, whenever they finish.
+        failed_req_ids = kv_connector_output.failed_recving
+        for req_id in failed_req_ids:
+            self._recvs.pop(req_id, None)
+        if invalid_block_ids := kv_connector_output.invalid_block_ids:
+            self._recvs = {
+                req_id: pending
+                for req_id, pending in self._recvs.items()
+                if all(
+                    invalid_block_ids.isdisjoint(block_ids)
+                    for _, block_ids in pending.blocks.groups.values()
+                )
+            }
         for req_id in kv_connector_output.finished_recving or ():
             pending = self._recvs.pop(req_id, None)
-            if (
-                pending is not None
-                and req_id not in skip_req_ids
-                and not self._verify(req_id, pending)
-            ):
-                failed.add(req_id)
-        return failed
+            if pending is not None and not self._verify(req_id, pending):
+                failed_req_ids.add(req_id)
 
     def request_finished(
         self, request: "Request", kv_transfer_params: dict[str, Any] | None
     ) -> None:
         """Send a producer request's checksums: added to the
         kv_transfer_params it returns, if any, and given to the connector
-        (see `take_kv_checksums_to_send`).
+        (`SchedulerOutput.kv_checksums_to_send`).
 
         Called for every finished request, after the connector's
         `request_finished`; drops the request's state.
         """
-        self._remote_prefills.discard(request.request_id)
         self._recvs.pop(request.request_id, None)
         pending = self._sends.pop(request.request_id, None)
         if (
@@ -397,12 +379,6 @@ class KVChecksumScheduler:
         if kv_transfer_params is not None:
             encoded = base64.b64encode_as_string(data)
             kv_transfer_params[KV_TRANSFER_PARAMS_KEY] = encoded
-
-    def take_kv_checksums_to_send(self) -> dict[str, bytes]:
-        """The checksums of producer requests finished since the last call,
-        for connectors that send them in their own messages."""
-        to_send, self._to_send = self._to_send, {}
-        return to_send
 
     def _blocks(
         self, blocks: "KVCacheBlocks", start_token: int, end_token: int

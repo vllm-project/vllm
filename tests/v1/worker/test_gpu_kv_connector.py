@@ -17,7 +17,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
+from vllm.v1.outputs import (
+    EMPTY_MODEL_RUNNER_OUTPUT,
+    AsyncModelRunnerOutput,
+    KVConnectorOutput,
+)
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
@@ -178,6 +182,28 @@ def test_polling_only_while_loads_pending(monkeypatch: pytest.MonkeyPatch):
     assert connector.next_poll_time() is None
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     assert connector.next_poll_time() is not None
+
+
+def test_failed_output_keeps_kv_checksums(monkeypatch: pytest.MonkeyPatch):
+    """The KV output salvaged from a step whose output fails carries the
+    step's checksums, already copied to host memory."""
+    kv_copy = Mock(record="record")
+    monkeypatch.setattr(kv_connector_module, "KVChecksumCopy", lambda *_args: kv_copy)
+    monkeypatch.setattr(kv_connector_module, "current_stream", Mock())
+    checksum_worker = Mock(post_forward=Mock(return_value="pending"))
+    connector = _make_connector(monkeypatch, [], checksum_worker=checksum_worker)
+    connector.pre_forward(_scheduler_output(False))
+    kv_output = connector.post_forward(set())
+
+    failed_output = Mock(spec=AsyncModelRunnerOutput)
+    failed_output.get_output.side_effect = RuntimeError("bad step")
+    failed_output.get_kv_connector_output.return_value = kv_output
+    output = connector.add_kv_checksums(failed_output)
+    with pytest.raises(RuntimeError, match="bad step"):
+        output.get_output()
+    kv_copy.copy_event.synchronize.assert_called_once_with()
+    salvaged = output.get_kv_connector_output()
+    assert salvaged is not None and salvaged.kv_checksums == ["record"]
 
 
 def test_polling_disabled_when_kv_checksum_worker_active(

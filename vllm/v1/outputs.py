@@ -400,6 +400,9 @@ class ModelRunnerOutput:
         output.ec_connector_output = ec_connector_output
         return output
 
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.kv_connector_output
+
 
 # ModelRunnerOutput wrapper for async scheduling.
 class AsyncModelRunnerOutput(ABC):

@@ -79,7 +79,7 @@ class KVChecksumScheduled:
 
     # Scheduled to be checksummed after this step's forward, when their KV is final.
     reqs_to_send: dict[str, KVChecksumBlocks] = field(default_factory=dict)
-    # Scheduled to be checksummed once the KV load started this step finishes.
+    # Scheduled to be checksummed once the KV load admitted this step finishes.
     reqs_to_recv: dict[str, KVChecksumBlocks] = field(default_factory=dict)
 
 

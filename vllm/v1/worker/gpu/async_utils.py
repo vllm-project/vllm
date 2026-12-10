@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
 from collections.abc import Callable, Generator
-from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -331,18 +330,11 @@ class KVChecksumCopy:
             self.record = pending.enqueue_async_cpu_copy()
             self.copy_event.record(copy_stream)
 
-    def add_to_output(self, output: ModelRunnerOutput) -> None:
-        """Wait for the copy and add the checksums to `output`, which must
-        not be the shared empty output."""
-        if output.kv_connector_output is None:
-            output.kv_connector_output = KVConnectorOutput()
-        self.copy_event.synchronize()
-        output.kv_connector_output.kv_checksums = [self.record]
-
 
 class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
-    """A step's output with its KV checksums, which are copied to host memory
-    on their own event so that the output's own copy need not wait for them."""
+    """An output carrying the record of `kv_checksums`, which are copied to host
+    memory on their own event so that the output's own copy need not wait for
+    them."""
 
     def __init__(
         self,
@@ -353,18 +345,16 @@ class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
         self.kv_checksums = kv_checksums
 
     def get_output(self) -> ModelRunnerOutput:
-        if isinstance(self.output, AsyncModelRunnerOutput):
-            output = self.output.get_output()
-        else:
-            # A copy, as this may be the shared empty output.
-            output = copy(self.output)
-        self.kv_checksums.add_to_output(output)
-        return output
+        try:
+            if isinstance(self.output, AsyncModelRunnerOutput):
+                return self.output.get_output()
+            return self.output
+        finally:
+            # Also on failure, as the KV output is then salvaged.
+            self.kv_checksums.copy_event.synchronize()
 
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
-        if isinstance(self.output, AsyncModelRunnerOutput):
-            return self.output.get_kv_connector_output()
-        return self.output.kv_connector_output
+        return self.output.get_kv_connector_output()
 
 
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:

@@ -16,7 +16,7 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumBlocks,
     KVChecksumScheduled,
 )
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import (
     AsyncKVChecksumOutput,
     AsyncOutput,
@@ -129,9 +129,12 @@ def test_copy_is_ordered_after_checksums_for_any_reader():
         worker.bind(KVChecksumScheduled(reqs_to_send={"req": BLOCKS}))
         pending = worker.post_forward(_results(), set())
         assert pending is not None
+        kv_copy = KVChecksumCopy(pending, main_stream, copy_stream)
         async_output = AsyncKVChecksumOutput(
-            EMPTY_MODEL_RUNNER_OUTPUT,
-            KVChecksumCopy(pending, main_stream, copy_stream),
+            ModelRunnerOutput.with_kv_conn_output_only(
+                KVConnectorOutput(kv_checksums=[kv_copy.record])
+            ),
+            kv_copy,
         )
     finally:
         torch.cuda.set_stream(torch.cuda.default_stream())
@@ -140,7 +143,6 @@ def test_copy_is_ordered_after_checksums_for_any_reader():
     reader = threading.Thread(target=lambda: outputs.append(async_output.get_output()))
     reader.start()
     reader.join()
-    assert EMPTY_MODEL_RUNNER_OUTPUT.kv_connector_output is None
     kv_output = outputs[0].kv_connector_output
     assert kv_output is not None and kv_output.kv_checksums is not None
     [record] = kv_output.kv_checksums
@@ -182,9 +184,11 @@ def test_sampled_output_carries_kv_checksums():
         )
         pending = worker.post_forward(_results("recv"), set())
         assert pending is not None
-        async_output = AsyncKVChecksumOutput(
-            sampled_output, KVChecksumCopy(pending, main_stream, copy_stream)
+        kv_copy = KVChecksumCopy(pending, main_stream, copy_stream)
+        sampled_output.model_runner_output.kv_connector_output = KVConnectorOutput(
+            kv_checksums=[kv_copy.record]
         )
+        async_output = AsyncKVChecksumOutput(sampled_output, kv_copy)
     finally:
         torch.cuda.set_stream(torch.cuda.default_stream())
 
