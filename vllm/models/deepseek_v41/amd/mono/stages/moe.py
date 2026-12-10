@@ -165,6 +165,12 @@ DOWN_PIPE_PICKS = 72
 # tuned, past DOWN_PIPE_PICKS: a CTA of this many down tasks pipelines its rounds
 # through LDS (``down_rounds_pipe``)
 DOWN_PIPE_N = (2,)
+# tuned TP8, one token tile: a down CTA's (task, slot) weight sets of every
+# round issued before its first round's wait, up to this many (``down_rounds_hoisted``)
+DOWN_HOIST_SETS = 6
+# The TPs whose tuned builds use the wide route stage / the hoisted down rounds.
+ROUTE_WIDE_TPS = (4, 8)
+DOWN_HOIST_TPS = (8,)
 # tuned: the shared down rows of the two-task CTAs' tiles are computed by the
 # next one-task CTAs to arrive and handed over through SDX (``dsh_offload``)
 DSH_UNITS = 2 * (DOWN_TASKS - BLOCKS)
@@ -466,6 +472,128 @@ def _score(x):
 
 @traced
 def stage_route(c, t):
+    """VLLM's topk_hash_softplus_sqrt for token t on wave 0 (f32 logits)."""
+    rs = c["rs"]
+    if const_expr(rs.tuned and rs.tp in ROUTE_WIDE_TPS and rs.experts <= THREADS):
+        stage_route_wide(c, t)
+    else:
+        stage_route_wave(c, t)
+
+
+def _heads(lists, pad):
+    """Each list's slot 0, its pad past its end (plain Python, not traced)."""
+    return [arr[0] if len(arr) > 0 else pv for arr, pv in zip(lists, pad)]
+
+
+def _shift_won(won, lists, pad, keep):
+    """The winner lane's lists a slot down, `keep` slots each (plain Python)."""
+    out = []
+    for arr, pv in zip(lists, pad):
+        nxt = []
+        for i in range(keep):
+            here = arr[i] if i < len(arr) else pv
+            up = arr[i + 1] if i + 1 < len(arr) else pv
+            nxt.append(won.select(up, here))
+        out.append(nxt)
+    return out
+
+
+@traced
+def stage_route_wide(c, t):
+    """`stage_route_wave`, its elementwise part (logit sums, scores, bias, NaN
+    guards: an expert a thread) over the CTA's waves through LDS ``red``,
+    then the same per-lane sort and picks on wave 0. Every value is computed
+    by the same expressions as there, so the picks, weights and their order
+    are the same bits. A round's winner lane is the ballot's lowest lane (the
+    pick's id there, its weight read from that lane at once): the same lane
+    the wave's id compare found, one readlane less in the rounds' chain."""
+    lane, wave, tid = c["lane"], c["wave"], c["tid"]
+    experts, topk = c["rs"].experts, c["rs"].topk
+    a, red = c["args"], c["red"]
+    ept = experts // 64
+    assert ROUTER_PARTS == 4
+    neg = fx.Float32(float("-inf"))
+    if tid < experts:
+        e = tid
+        b = ld_f32(a["bias"], e)
+        got = c["poll"](
+            [(c["logit"], (t * experts + e) * ROUTER_PARTS + h, 2) for h in (0, 2)]
+        )
+        parts = got[0] + got[1]
+        tot = fx.Float32(0.0)
+        for p in range_constexpr(ROUTER_PARTS):
+            tot = tot + parts[p].bitcast(fx.Float32)
+        sc = _score(tot)
+        o = fx.Float32(fx.isnan(sc).select(fx.Float32(0.0), sc))
+        val = fx.max(sc + b, neg)
+        val = fx.Float32(fx.isnan(val).select(neg, val))
+        fx.ptr_store(val, red + e)
+        fx.ptr_store(o, red + (experts + e))
+    gpu.barrier()
+    if wave == 0:
+        vals, orig, idxs = [], [], []
+        for i in range_constexpr(ept):
+            vals.append(fx.Float32(fx.ptr_load(red + (lane + 64 * i))))
+            orig.append(fx.Float32(fx.ptr_load(red + (experts + lane + 64 * i))))
+            idxs.append(fx.Int32(lane + 64 * i))
+        for p, q in c["rs"].sort_net:
+            sw = vals[p] < vals[q]
+            vals[p], vals[q] = sw.select(vals[q], vals[p]), sw.select(vals[p], vals[q])
+            orig[p], orig[q] = sw.select(orig[q], orig[p]), sw.select(orig[p], orig[q])
+            idxs[p], idxs[q] = sw.select(idxs[q], idxs[p]), sw.select(idxs[p], idxs[q])
+        cursor = fx.Int32(0)
+        total = fx.Float32(0.0)
+        my_w, my_id = fx.Float32(0.0), fx.Int32(0)
+        # a lane's unpicked sorted values from slot 0 on: the winner's lists
+        # shift down a slot (an exhausted lane's head is the -inf / 0 / 0 the
+        # cursor walk read past its end); only the slots a later round can
+        # reach are kept
+        pad = (fx.Float32(float("-inf")), fx.Int32(0), fx.Float32(0.0))
+        for k in range_constexpr(topk):
+            cv, ci, co = _heads((vals, idxs, orig), pad)
+            best = butterfly(cv, (32, 16, 8, 4, 2, 1), fx.max)
+            # topk <= ept: a lane has won at most k < ept times before round k,
+            # so its cursor is below ept (the guard is always true)
+            live = (cv == best) if topk <= ept else (cv == best) & (cursor < ept)
+            ball = ballot(live)
+            win = fx.Int32(
+                (ball == fx.Int64(0)).select(fx.Int32(0), fx.Int32(fmath.cttz(ball)))
+            )
+            win_id = fx.Int32(rocdl.readlane(T.i32, ci.ir_value(), win.ir_value()))
+            w = fx.Int32(
+                rocdl.readlane(T.i32, co.bitcast(fx.Int32).ir_value(), win.ir_value())
+            ).bitcast(fx.Float32)
+            won = (lane == win) if topk <= ept else (cursor < ept) & (lane == win)
+            if const_expr(topk > ept):
+                cursor = cursor + won.select(1, 0)
+            vals, idxs, orig = _shift_won(
+                won, (vals, idxs, orig), pad, min(ept, topk - 1 - k)
+            )
+            total = total + w
+            my_w = (lane == k).select(w, my_w)
+            my_id = (lane == k).select(win_id, my_id)
+        scale = fx.Float32(SCALE) / fx.max(total, fx.Float32(1e-20))
+        if const_expr(ROUTE_COPIES * topk <= 64):
+            # a (copy, k) a lane: two puts a lane, not 2 ROUTE_COPIES in series
+            # on topk lanes (the same words: lane k's id and weight x scale)
+            k_src = umod(lane, topk)
+            g_id = lane_gather(my_id, k_src)
+            g_w = lane_gather((my_w * scale).bitcast(fx.Int32), k_src)
+            if lane < ROUTE_COPIES * topk:
+                at = (udiv(lane, topk) * c["S"] + t) * 2 * topk + k_src
+                c["put"](c["route"], at, g_id)
+                c["put"](c["route"], at + topk, g_w.bitcast(fx.Float32))
+        else:
+            if lane < topk:
+                for r in range_constexpr(ROUTE_COPIES):
+                    at = (r * c["S"] + t) * 2 * topk + lane
+                    c["put"](c["route"], at, my_id)
+                    c["put"](c["route"], at + topk, my_w * scale)
+    gpu.barrier()
+
+
+@traced
+def stage_route_wave(c, t):
     """VLLM's topk_hash_softplus_sqrt for token t on wave 0 (f32 logits)."""
     lane, wave = c["lane"], c["wave"]
     experts, topk = c["rs"].experts, c["rs"].topk
@@ -1732,6 +1860,16 @@ def stage_down(c, tasks, dsh_rank=None):
         down_rounds_pipe(c, tasks, nu, sl, sw, slots, per_round)
         down_sums(c, tasks, dsh_rank)
         return
+    hoist = -(-c["rs"].max_u // per_round)
+    if const_expr(
+        c["rs"].tuned
+        and c["d"].tp in DOWN_HOIST_TPS
+        and s <= TILE
+        and n * slots * hoist <= DOWN_HOIST_SETS
+    ):
+        down_rounds_hoisted(c, tasks, nu, sl, sw, slots, per_round, hoist)
+        down_sums(c, tasks, dsh_rank)
+        return
     for rnd in range(0, (nu + per_round - 1) // per_round, 1):
         # the round's slots of U (wave, wave + WAVES, ...), every load of them
         # and of every task in flight before the first wait: the weights and
@@ -1781,6 +1919,48 @@ def stage_down(c, tasks, dsh_rank=None):
                                 us[i] < nu,
                             )
     down_sums(c, tasks, dsh_rank)
+
+
+@traced
+def down_rounds_hoisted(c, tasks, nu, sl, sw, slots, per_round, rounds):
+    """`stage_down`'s rounds (one token tile) with every round's weights and
+    scale blocks issued up front (a slot past U loads nothing): a round past
+    the first waits on its ug flags and MID rows only, not on HBM again. The
+    same MFMAs on the same words in the same order."""
+    ws = [
+        down_weight_loads(c, tasks, down_experts(c, r, slots, nu))
+        for r in range(rounds)
+    ]
+    for rnd in range_constexpr(rounds):
+        if const_expr(rnd == 0) or rnd * per_round < nu:
+            down_round_hoisted(c, tasks, nu, sl, sw, slots, rnd, ws[rnd])
+
+
+def down_round_hoisted(c, tasks, nu, sl, sw, slots, rnd, w):
+    wave, tab = c["wave"], c["tab"]
+    n = len(tasks)
+    svs, avs = w
+    us = [wave + WAVES * (slots * rnd + i) for i in range(slots)]
+    ucs = [fx.min(u, nu - 1) for u in us]
+    firsts = [c["rs"].slot_first(tab, u) for u in ucs]
+    c["poll"]([(c["ugf"], f, 1) for f in down_ug_flags(c, ucs)])
+    counts = [c["rs"].slot_first(tab, u + 1) - f for u, f in zip(ucs, firsts)]
+    mids = [mid_operands(c, f, k) for f, k in zip(firsts, counts)]
+    for q in range_constexpr(len(svs)):
+        scale_block_store(c, svs[q], sl + q * sw)
+    for i in range_constexpr(slots):
+        for j in range_constexpr(n):
+            down_mfma(
+                c,
+                j,
+                tasks[j],
+                sl + (j * slots + i) * sw,
+                mids[i],
+                firsts[i],
+                counts[i],
+                avs[j * slots + i],
+                us[i] < nu,
+            )
 
 
 def down_sums(c, tasks, dsh_rank):

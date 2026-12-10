@@ -30,6 +30,7 @@ from .attention.device import (
     BLOCKS,
     CM_DEV,
     THREADS,
+    DualBase,
     gstore,
     kernel_symbol,
     memrealtime,
@@ -520,6 +521,14 @@ def _k1_body(
     c["index"] = key.index
     c["qx"] = key.index and not GFX942  # K1 emits the MXFP8 qr bytes (gfx950)
     amb = Mailbox(tag)
+    if const_expr(DUAL and key.tuned_seam and tp in DUAL_TPS):
+        # K1's seam chain (slice -> gate -> norm) on the same dual zone
+        _enable_dual(amb, layout, scratch, bid, only=("lin", "pmix"))
+        if const_expr(_dual_offs(layout) is not None and "qkvp" in c):
+            zone, local = amb.dual[0], amb.dual[1]
+            for r in ("qkvp", "qrdy", "fxrdy"):
+                if const_expr(DUAL_SRC.get(r, r) in c):
+                    c[DUAL_SRC.get(r, r)] = DualBase(zone, local, _dual_offs(layout)[r])
     if const_expr(tid is None):
         tid = fx.thread_idx.x
     ca = {
@@ -869,6 +878,79 @@ def _seam_lds(s, tuned=False, stride=seam.KT):
     return SeamLds
 
 
+# ---------------------------------------------------------------- per-IOD dual copies
+# MI355X homes each 8 KiB run of a 2 MiB page on one of the two I/O dies, alternating;
+# a poll of a line homed on the far die costs ~1.5x. The K2 FFN seam's chain regions
+# keep two copies, one per die (`Mailbox.enable_dual`): the puts write both, a poll
+# reads the one homed on its CTA's die (XCD = bid % 8; dies = XCDs 0-3 / 4-7). Which
+# copy is homed on which die depends on the page: the runner calibrates it once
+# (`common.numa.numa_k`) into the word past the layout; a wrong value costs speed only.
+DUAL = True
+# The TPs the dual-copy mailbox serves.
+DUAL_TPS = (4, 8)
+DUAL_REGIONS = (
+    "lin",
+    "pmix",
+    "logit",
+    "route",
+    "x8rdy",
+    "xrdy",
+    "mid",
+    "mids",
+    "smid",
+    "smq",
+    "smc",
+    "sdo",
+    "qkvp",
+    "qrdy",
+    "srdy",
+    "crdy",
+    "ardy",
+    "fxrdy",
+)
+# a dual region's layout name where it differs (K2's MoE XRDY, K1 front's XRDY)
+DUAL_SRC = {"xrdy": "xrdy_moe", "fxrdy": "xrdy"}
+ZONE_ALIGN = 2 << 20
+DUAL_EXTRA = 64 + 2 * ZONE_ALIGN  # bytes the scratch holds past its layout
+
+
+def _dual_offs(layout):
+    """Dual region -> its logical byte offset in the zone; None when a wide
+    step's regions do not fit one page's copies."""
+    offs, x = {}, 0
+    for r in DUAL_REGIONS:
+        if DUAL_SRC.get(r, r) not in layout:
+            continue  # a build without the region (e.g. no down_y)
+        n = layout[DUAL_SRC.get(r, r)][1]
+        offs[r] = x
+        x += -(-n // 256) * 256
+    return offs if x <= (1 << 20) else None
+
+
+def _enable_dual(amb, layout, scratch, bid, only=None):
+    end = max(o + n for o, n in layout.values())
+    offs = _dual_offs(layout)
+    if offs is None:
+        return
+    kaddr = scratch + fx.Int64(end)
+    zone = (kaddr + fx.Int64(64 + ZONE_ALIGN - 1)) & fx.Int64(-ZONE_ALIGN)
+    k = fx.Int32(bo.buffer_load(rsrc(kaddr), 0, vec_width=1, dtype=T.i32)) & fx.Int32(1)
+    # the die this CTA runs on: XCC_ID 0-3 / 4-7 (the CTA -> XCD map is not bid % 8)
+    xcc = fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [],
+            "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID)",
+            "=s",
+            has_side_effects=True,
+        )
+    )
+    local = ((xcc >> fx.Int32(2)) & fx.Int32(1)) ^ k
+    if only is not None:
+        offs = {r: o for r, o in offs.items() if r in only}
+    amb.enable_dual(zone, local, offs)
+
+
 @_reread_cached
 @traced
 def run_ffn(
@@ -927,6 +1009,8 @@ def run_ffn(
 
     sl = lds.seam.peek()
     scratch = a["scratch"]
+    if const_expr(DUAL and key.tuned_seam and tp in DUAL_TPS):
+        _enable_dual(amb, layout, scratch, bid)
     seam_args = (
         "res_in",
         "post_in",
@@ -1140,6 +1224,15 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
         own = A["sym"] + par
         c["mb"] = mb_back.Mailbox(tag)
     amb = Mailbox(tag)
+    if const_expr(
+        DUAL and key.tuned_seam and tp in DUAL_TPS and _dual_offs(layout) is not None
+    ):
+        # the attention back's ready flags on the dual zone too
+        dmb = Mailbox(tag)
+        _enable_dual(dmb, layout, scratch, fx.block_idx.x, only=())
+        for r in ("srdy", "crdy", "ardy"):
+            if const_expr(r in c):
+                c[r] = DualBase(dmb.dual[0], dmb.dual[1], _dual_offs(layout)[r])
 
     if const_expr(key.dense_seam):
         dshift = dense_shift(tp, ep)
