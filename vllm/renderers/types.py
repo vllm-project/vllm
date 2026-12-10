@@ -3,9 +3,14 @@
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, get_args
+from typing import TYPE_CHECKING, Any
 
-from vllm.renderers.params import ChatParams, ReasoningEffort, map_reasoning_effort
+from vllm.exceptions import VLLMValidationError
+from vllm.renderers.params import (
+    ChatParams,
+    map_reasoning_effort,
+    validate_reasoning_effort_map,
+)
 
 if TYPE_CHECKING:
     from vllm.renderers.chat_utils.types import ChatTemplateContentFormatOption
@@ -50,23 +55,7 @@ class ChatTemplateConfig:
         self.chat_template = chat_template
         self._validate_content_format(self.chat_template_content_format)
 
-        effort_map = self.reasoning_effort_map
-        if effort_map is None:
-            return
-        if not isinstance(effort_map, dict) or not all(
-            isinstance(key, str) and isinstance(value, str)
-            for key, value in effort_map.items()
-        ):
-            raise ValueError(
-                "Error: --reasoning-effort-map must be a JSON object mapping "
-                "reasoning efforts to strings."
-            )
-        efforts = get_args(ReasoningEffort)
-        if unknown := sorted(effort_map.keys() - set(efforts)):
-            raise ValueError(
-                f"Error: --reasoning-effort-map has unknown efforts {unknown}; "
-                f"keys must be one of {list(efforts)}."
-            )
+        validate_reasoning_effort_map(reasoning_effort_map)
 
     @classmethod
     def resolve_offline_chat_template_config(

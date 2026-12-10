@@ -26,10 +26,10 @@ from vllm.entrypoints.launchers.utils.constants import (
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm.logger import init_logger
 from vllm.renderers.chat_utils import (
-    ChatTemplateConfig,
     ChatTemplateContentFormatOption,
     validate_chat_template,
 )
+from vllm.renderers.params import validate_reasoning_effort_map
 from vllm.tool_parsers import ToolParserManager
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevelName
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -567,7 +567,7 @@ def validate_parsed_serve_args(args: argparse.Namespace):
         )
 
     validate_grpc_port_arg(args)
-    ChatTemplateConfig(reasoning_effort_map=getattr(args, "reasoning_effort_map", None))
+    validate_reasoning_effort_map(getattr(args, "reasoning_effort_map", None))
 
     # Enable auto tool needs a tool call parser to be valid
     if args.enable_auto_tool_choice and not args.tool_call_parser:
