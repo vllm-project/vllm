@@ -96,7 +96,7 @@ class ECMooncakeScheduler:
         self._store_candidates: list[tuple[str, str, TensorSpec]] = []
         self._cross_encoder_cache = config.cross_encoder_cache
         self._store_loading: StoreLoadScheduler | None = None
-        self._encoder_cache_allocator: Callable[..., Any] | None = None
+        self._encoder_cache_allocator: EncoderCacheAllocator | None = None
         self._encoder_cache_query: Callable[[Any, int], int | None] = (
             lambda request, index: None
         )
@@ -436,21 +436,27 @@ class ECMooncakeScheduler:
                 ):
                     self._prepare_push_spec(request, index)
         if self._store_loading is not None:
+            input_ids = (
+                self._encoder_cache_allocator.select_inputs(
+                    request, num_computed_tokens
+                )
+                if self._encoder_cache_allocator is not None
+                else []
+            )
             expected = {
-                feature.identifier: self._encoder_output_spec(request, index)
-                for index, feature in enumerate(request.mm_features)
-                if feature.modality == "image"
-                and feature.mm_position.offset + feature.mm_position.length
-                > num_computed_tokens
+                request.mm_features[index].identifier: self._encoder_output_spec(
+                    request, index
+                )
+                for index in input_ids
+                if request.mm_features[index].modality == "image"
                 and (
-                    self._store_loading.pending(feature.identifier)
+                    self._store_loading.pending(request.mm_features[index].identifier)
                     or self._encoder_cache_query(request, index)
                     != request.get_num_encoder_embeds(index)
                 )
             }
             indices = {
-                feature.identifier: index
-                for index, feature in enumerate(request.mm_features)
+                request.mm_features[index].identifier: index for index in input_ids
             }
 
             def reserve(
@@ -462,6 +468,7 @@ class ECMooncakeScheduler:
                     request,
                     [indices[key] for key in identifiers],
                     num_computed_tokens,
+                    input_end=input_ids[-1],
                 )
 
             if not self._store_loading.ensure(request.request_id, expected, reserve):

@@ -541,9 +541,9 @@ class ECMooncakeWorker:
                 if key in outputs and key not in encoder_cache
             }
             if self._store_loader is not None:
-                for token, read_spec in metadata.store_loads.items():
+                for load_id, read_spec in metadata.store_loads.items():
                     self._store_loader.submit(
-                        token,
+                        load_id,
                         read_spec,
                         self._buffer_device,
                         lookup_hint=hints.get(read_spec.identifier),

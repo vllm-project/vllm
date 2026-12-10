@@ -84,9 +84,9 @@ class ECMooncakeWorkerMetadata(ECConnectorWorkerMetadata):
             pending_saves=self.pending_saves or other.pending_saves,
             failed_saves=self.failed_saves | other.failed_saves,
             store_read_results={
-                token: hit and other.store_read_results[token]
-                for token, hit in self.store_read_results.items()
-                if token in other.store_read_results
+                load_id: hit and other.store_read_results[load_id]
+                for load_id, hit in self.store_read_results.items()
+                if load_id in other.store_read_results
             },
             store_copy_done=self.store_copy_done & other.store_copy_done,
         )

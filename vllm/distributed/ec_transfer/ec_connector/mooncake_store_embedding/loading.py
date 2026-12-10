@@ -95,6 +95,7 @@ class StoreLookupPrefetcher:
         }
         for key in expected:
             entry.expected.pop(key, None)
+            result.pop(key, None)
         if not entry.expected:
             self.cancel(tag)
         return hints
@@ -139,7 +140,7 @@ class StoreLoadSpec:
 
 @dataclass
 class _Read:
-    token: str
+    load_id: str
     spec: StoreLoadSpec
     waiters: set[str] = field(default_factory=set)
     releases: dict[str, Callable[[bool], None]] = field(default_factory=dict)
@@ -152,18 +153,60 @@ class EncoderCacheAllocator:
         self._manager = manager
         self._compute_budget = compute_budget
 
+    def select_inputs(self, request: Request, num_computed_tokens: int) -> list[int]:
+        """Choose an input prefix that fits current cache capacity, including hits."""
+        manager = self._manager
+        available = manager.num_freeable_slots
+        selected = []
+        seen: set[str] = set()
+        for i, feature in enumerate(request.mm_features):
+            if (
+                feature.mm_position.offset + feature.mm_position.length
+                <= num_computed_tokens
+            ):
+                continue
+            identifier = feature.identifier
+            size = request.get_num_encoder_embeds(i)
+            recorded = manager.num_embeds_by_hash.get(identifier)
+            if recorded is not None and recorded != size:
+                break
+            if identifier in seen:
+                selected.append(i)
+                continue
+            seen.add(identifier)
+            if manager.get_cached_num_encoder_embeds(request, i) is not None:
+                # Earlier hits must survive admission of the missing pictures.
+                if identifier in manager.freeable:
+                    if size > available:
+                        break
+                    available -= size
+                selected.append(i)
+                continue
+            if feature.modality != "image":
+                break
+            if recorded is None:
+                if size > available or size > self._compute_budget:
+                    break
+                available -= size
+            selected.append(i)
+        return selected
+
     def __call__(
         self,
         request: Request,
         input_ids: list[int],
         num_computed_tokens: int,
+        input_end: int | None = None,
     ) -> dict[str, Callable[[bool], None]] | None:
         """Use normal cache accounting, retaining I/O references until completion."""
         manager = self._manager
+        if not input_ids:
+            return {}
         remaining = [
             i
             for i, feature in enumerate(request.mm_features)
-            if feature.mm_position.offset + feature.mm_position.length
+            if (input_end is None or i <= input_end)
+            and feature.mm_position.offset + feature.mm_position.length
             > num_computed_tokens
         ]
         missing = {
@@ -276,6 +319,9 @@ class StoreLoadScheduler:
         reserve: Callable[[set[str]], dict[str, Callable[[bool], None]] | None],
     ) -> bool:
         """Admit a GPU group, then dispatch reads as CPU ranges become available."""
+        # Keep this request's active prefix intact until its I/O completes.
+        if any(request_id in entry.waiters for entry in self._entries.values()):
+            return False
         new: dict[str, _Read] = {}
         tried = self._tried.setdefault(request_id, set())
         shared = set(expected) & self._entries.keys()
@@ -293,10 +339,10 @@ class StoreLoadScheduler:
             size = _MOONCAKE_TENSOR_HEADER.size + output.nbytes
             if len(self._entries) >= self._max_items or size > self._buffer_bytes:
                 continue
-            token = str(self._sequence)
+            load_id = str(self._sequence)
             self._sequence += 1
             spec = StoreLoadSpec(identifier, output, -1, request_id)
-            self._entries[identifier] = _Read(token, spec, {request_id})
+            self._entries[identifier] = _Read(load_id, spec, {request_id})
             new[identifier] = self._entries[identifier]
         # Admit each group once, including groups made entirely of shared reads.
         if new or (
@@ -323,10 +369,10 @@ class StoreLoadScheduler:
     def complete(self, results: Mapping[str, bool], copied: set[str]) -> set[str]:
         loaded = set()
         for identifier, entry in tuple(self._entries.items()):
-            if entry.token in copied:
+            if entry.load_id in copied:
                 self._drop(identifier, success=True)
                 loaded.add(identifier)
-            elif entry.token in results and not results[entry.token]:
+            elif entry.load_id in results and not results[entry.load_id]:
                 self._drop(identifier)
         return loaded
 
@@ -346,9 +392,9 @@ class StoreLoadScheduler:
                     release(False)
             entry.waiters.discard(request_id)
             if not entry.waiters and (
-                entry.spec.offset < 0 or entry.token in self._starts
+                entry.spec.offset < 0 or entry.load_id in self._starts
             ):
-                self._starts.pop(entry.token, None)
+                self._starts.pop(entry.load_id, None)
                 self._drop(identifier)
 
     def _dispatch(self) -> None:
@@ -373,7 +419,7 @@ class StoreLoadScheduler:
             if offset + size > self._buffer_bytes:
                 break
             entry.spec = replace(entry.spec, offset=offset)
-            self._starts[entry.token] = entry.spec
+            self._starts[entry.load_id] = entry.spec
             active.append(entry)
             active.sort(key=lambda item: item.spec.offset)
 
@@ -406,7 +452,7 @@ class StoreLoadWorker:
 
     def submit(
         self,
-        token: str,
+        load_id: str,
         spec: StoreLoadSpec,
         device: torch.device | str,
         *,
@@ -414,7 +460,7 @@ class StoreLoadWorker:
     ) -> None:
         if self._closed:
             raise RuntimeError("Store loader is closed")
-        if token in self._reads:
+        if load_id in self._reads:
             return
         size = _MOONCAKE_TENSOR_HEADER.size + spec.output.nbytes
         for other, future in self._reads.values():
@@ -429,9 +475,9 @@ class StoreLoadWorker:
         except (EmbeddingStoreOperationError, OSError):
             rejected: Future[bool] = Future()
             rejected.set_result(False)
-            self._reads[token] = spec, rejected
+            self._reads[load_id] = spec, rejected
             return
-        self._reads[token] = spec, self._executor.submit(self._run, spec, lookup_hint)
+        self._reads[load_id] = spec, self._executor.submit(self._run, spec, lookup_hint)
 
     def _run(self, spec: StoreLoadSpec, hint: bool | None) -> bool:
         key = make_embedding_key(self._namespace, spec.identifier)
@@ -448,32 +494,32 @@ class StoreLoadWorker:
         on_loaded: Callable[[torch.Tensor, str], None] | None = None,
     ) -> tuple[dict[str, bool], set[str]]:
         copied: set[str] = set()
-        for token, copy in tuple(self._copying.items()):
+        for load_id, copy in tuple(self._copying.items()):
             if self._client.copy_completed(copy) and cache is not None:
-                spec, _ = self._reads[token]
+                spec, _ = self._reads[load_id]
                 cache[spec.identifier] = copy.tensor
                 if on_loaded is not None:
                     on_loaded(copy.tensor, spec.identifier)
-                del self._copying[token]
-                del self._reads[token]
-                copied.add(token)
+                del self._copying[load_id]
+                del self._reads[load_id]
+                copied.add(load_id)
         results = {
-            token: future.result()
-            for token, (_, future) in self._reads.items()
+            load_id: future.result()
+            for load_id, (_, future) in self._reads.items()
             if future.done()
         }
-        for token, success in results.items():
+        for load_id, success in results.items():
             if not success:
-                del self._reads[token]
+                del self._reads[load_id]
         return results, copied
 
     def consume(
         self,
-        tokens: set[str],
+        load_ids: set[str],
         device: torch.device | str,
     ) -> None:
-        for token in tokens - self._copying.keys():
-            spec, future = self._reads[token]
+        for load_id in load_ids - self._copying.keys():
+            spec, future = self._reads[load_id]
             if not future.done() or not future.result():
                 raise RuntimeError("Store input was admitted before its read completed")
             copy = self._client.copy_tensor_from_buffer(
@@ -482,7 +528,7 @@ class StoreLoadWorker:
                 spec.offset,
                 torch.device(device),
             )
-            self._copying[token] = copy
+            self._copying[load_id] = copy
 
     def progress(
         self,
@@ -492,8 +538,8 @@ class StoreLoadWorker:
     ) -> tuple[dict[str, bool], set[str]]:
         self.consume(
             {
-                token
-                for token, (_, future) in self._reads.items()
+                load_id
+                for load_id, (_, future) in self._reads.items()
                 if future.done() and future.result()
             },
             device,
