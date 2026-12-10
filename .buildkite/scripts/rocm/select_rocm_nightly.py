@@ -5,14 +5,17 @@
 
 build.sh runs this on the build host with its python3, so it uses the standard
 library only. It takes the newest nightly of docker/Dockerfile.rocm_base's torch
-release and prints the stack's build args as one line of JSON.
+release that has every wheel the stack installs (a nightly is uploaded over
+hours) and prints the stack's build args as one line of JSON.
 """
 
 import argparse
+import functools
 import http.client
 import io
 import json
 import sys
+import urllib.error
 import urllib.request
 import zipfile
 from urllib.parse import unquote, urljoin
@@ -20,6 +23,8 @@ from urllib.parse import unquote, urljoin
 INDEX_URL = "https://nightly.repo.amd.com/rocm/whl-next/"
 # 75 (a fetch failed) retries the step.
 EXIT_FETCH_FAILED = 75
+# How many of the newest nightlies to try.
+NIGHTLIES = 7
 
 
 def dockerfile_args(path: str) -> dict[str, str]:
@@ -42,6 +47,27 @@ def wheel_urls(project: str) -> dict[str, str]:
         unquote(href.partition("#")[0].rpartition("/")[2]): urljoin(page, href)
         for href in hrefs
     }
+
+
+@functools.cache
+def versions(project: str, python: str) -> dict[str, str]:
+    """{version: URL} of a project's sdists and Linux x86_64 wheels for python."""
+    try:
+        files = wheel_urls(project)
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        return {}
+    found = {}
+    for name, url in files.items():
+        if name.endswith(".tar.gz"):
+            found[name.removesuffix(".tar.gz").rpartition("-")[2]] = url
+        elif name.endswith("linux_x86_64.whl") and name.split("-")[-3] in (
+            python,
+            "py3",
+        ):
+            found[name.split("-")[1]] = url
+    return found
 
 
 class _RemoteFile(io.RawIOBase):
@@ -80,56 +106,86 @@ class _RemoteFile(io.RawIOBase):
         return len(data)
 
 
-def pinned_version(wheel_url: str, project: str) -> str:
-    """The version a remote wheel pins project to (Requires-Dist: project==v)."""
+def pins(wheel_url: str, extras: set[str]) -> dict[str, str]:
+    """{project: version} a remote wheel pins with `==`, itself or in extras."""
     with zipfile.ZipFile(io.BufferedReader(_RemoteFile(wheel_url), 1 << 20)) as z:
         name = next(n for n in z.namelist() if n.endswith(".dist-info/METADATA"))
-        for line in z.read(name).decode().splitlines():
-            spec = line.removeprefix("Requires-Dist:").partition(";")[0]
-            pinned, eq, version = spec.replace(" ", "").partition("==")
-            if line.startswith("Requires-Dist:") and eq and pinned == project:
-                return version
-    raise LookupError(f"{wheel_url} pins no {project}")
+        lines = z.read(name).decode().splitlines()
+    found = {}
+    for line in lines:
+        if not line.startswith("Requires-Dist:"):
+            continue
+        spec, _, marker = line.removeprefix("Requires-Dist:").partition(";")
+        project, eq, version = spec.replace(" ", "").partition("==")
+        extra = marker.replace(" ", "").partition('extra=="')[2].rstrip('"')
+        if eq and (not extra or extra in extras):
+            found[project.partition("[")[0].lower().replace("_", "-")] = version
+    return found
 
 
-def select(date: str = "") -> dict[str, str]:
-    """The build args of the newest nightly (or the one dated date, YYYYMMDD)."""
+def select(date: str = "") -> tuple[dict[str, str], list[str]]:
+    """The build args of the newest complete nightly (or the one dated date,
+    YYYYMMDD), and the newer nightlies it skipped."""
     args = dockerfile_args("docker/Dockerfile.rocm_base")
     base = {
         p: args[f"{p.upper()}_VERSION"].partition("+")[0]
         for p in ("torch", "torchvision", "torchaudio")
     }
     python = "cp" + args["PYTHON_VERSION"].replace(".", "")
-    head, tail = f"torch-{base['torch']}+rocm", f"-{python}-{python}-linux_x86_64.whl"
-    torches = {
-        name[len(head) : -len(tail)]: url
-        for name, url in wheel_urls("torch").items()
-        if name.startswith(head) and name.endswith(tail)
+    arches = args["PYTORCH_ROCM_ARCH"].split(";")
+    extras = {f"device-{arch}" for arch in arches}
+
+    def day(sdk: str) -> str:
+        return sdk.rpartition("a")[2]
+
+    sdks = {
+        version.partition("+rocm")[2]
+        for version in versions("torch", python)
+        if version.startswith(f"{base['torch']}+rocm")
     }
-    nightlies = [s for s in torches if s.rpartition("a")[2] == date or not date]
-    if not nightlies:
-        raise LookupError(f"No {head}<nightly {date or 'any'}>{tail} at {INDEX_URL}")
-    sdk = max(nightlies, key=lambda s: s.rpartition("a")[2])
-    return {
-        "ROCM_RELEASE_WHEELS_MULTIARCH_URL": INDEX_URL,
-        "ROCM_SDK_VERSION": sdk,
-        **{f"{p.upper()}_VERSION": f"{v}+rocm{sdk}" for p, v in base.items()},
-        "TRITON_VERSION": pinned_version(torches[sdk], "triton"),
-        "ROCM_RUNTIME": "sdk",
-    }
+    nightlies = [s for s in sdks if day(s).isdigit() and date in ("", day(s))]
+
+    def missing(wanted: dict[str, str]) -> list[str]:
+        return [f"{p}=={v}" for p, v in wanted.items() if v not in versions(p, python)]
+
+    skipped = []
+    for sdk in sorted(nightlies, key=day, reverse=True)[:NIGHTLIES]:
+        wanted = {p: f"{v}+rocm{sdk}" for p, v in base.items()}
+        wanted |= {f"rocm-sdk-{p}": sdk for p in ("core", "libraries", "devel")}
+        wanted |= {f"rocm-sdk-device-{arch}": sdk for arch in arches}
+        if not (lacking := missing(wanted)):
+            for p in ("torch", "torchvision"):
+                wanted |= pins(versions(p, python)[wanted[p]], extras)
+            lacking = missing(wanted)
+        if not lacking:
+            stack = {
+                "ROCM_RELEASE_WHEELS_MULTIARCH_URL": INDEX_URL,
+                "ROCM_SDK_VERSION": sdk,
+                **{f"{p.upper()}_VERSION": wanted[p] for p in (*base, "triton")},
+                "ROCM_RUNTIME": "sdk",
+            }
+            return stack, skipped
+        skipped.append(f"{sdk}: no {', '.join(lacking)}")
+    raise LookupError(
+        f"No complete nightly of torch {base['torch']} {date} at {INDEX_URL}"
+        + "".join(f"\n  {line}" for line in skipped)
+    )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date", default="", help="YYYYMMDD: this nightly only")
     try:
-        print(json.dumps(select(parser.parse_args().date)))
+        stack, skipped = select(parser.parse_args().date)
     except (OSError, http.client.HTTPException) as error:
         print(f"Reading the nightly index failed: {error}", file=sys.stderr)
         return EXIT_FETCH_FAILED
     except LookupError as error:
         print(error, file=sys.stderr)
         return 1
+    for line in skipped:
+        print(f"Skipped incomplete nightly {line}", file=sys.stderr)
+    print(json.dumps(stack))
     return 0
 
 

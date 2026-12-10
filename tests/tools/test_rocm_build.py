@@ -1007,7 +1007,7 @@ def test_rocm_tot_refuses_trusted_release_and_aiter_nightly_builds(tmp_path, mod
     assert calls == []
 
 
-def test_rocm_nightly_is_the_newest_of_mains_torch_release(monkeypatch):
+def test_rocm_nightly_is_the_newest_complete_one(monkeypatch):
     path = ROOT / ".buildkite/scripts/rocm/select_rocm_nightly.py"
     spec = importlib.util.spec_from_file_location("select_rocm_nightly", path)
     assert spec and spec.loader
@@ -1015,20 +1015,53 @@ def test_rocm_nightly_is_the_newest_of_mains_torch_release(monkeypatch):
     spec.loader.exec_module(resolver)
     monkeypatch.chdir(ROOT)
     args = resolver.dockerfile_args("docker/Dockerfile.rocm_base")
-    torch = args["TORCH_VERSION"].partition("+")[0]
     py = "cp" + args["PYTHON_VERSION"].replace(".", "")
-    names = [
-        f"torch-{torch}+rocm10.3.0a20261201-{py}-{py}-linux_x86_64.whl",
-        f"torch-{torch}+rocm10.4.0a20261202-{py}-{py}-linux_x86_64.whl",
-        # Newer, but another torch release or platform.
-        f"torch-9.9.0+rocm10.4.0a20261203-{py}-{py}-linux_x86_64.whl",
-        f"torch-{torch}+rocm10.4.0a20261203-{py}-{py}-win_amd64.whl",
-    ]
-    monkeypatch.setattr(resolver, "wheel_urls", lambda _: {n: n for n in names})
-    monkeypatch.setattr(resolver, "pinned_version", lambda url, _: f"triton@{url}")
+    base = {
+        p: args[f"{p.upper()}_VERSION"].partition("+")[0]
+        for p in ("torch", "torchvision", "torchaudio")
+    }
+    files: dict[str, list[str]] = {}
 
-    stack = resolver.select()
-    assert stack["ROCM_SDK_VERSION"] == "10.4.0a20261202"
-    assert stack["TORCH_VERSION"] == f"{torch}+rocm10.4.0a20261202"
-    assert stack["TRITON_VERSION"] == f"triton@{names[1]}"
-    assert resolver.select("20261201")["ROCM_SDK_VERSION"] == "10.3.0a20261201"
+    def add(project, version, tag=f"{py}-{py}"):
+        name = f"{project.replace('-', '_')}-{version}-{tag}-linux_x86_64.whl"
+        files.setdefault(project, []).append(name)
+
+    for sdk in ("10.3.0a20261201", "10.4.0a20261202"):
+        for project, version in base.items():
+            add(project, f"{version}+rocm{sdk}")
+        for part in ("core", "libraries", "devel"):
+            add(f"rocm-sdk-{part}", sdk, "py3-none")
+        for arch in args["PYTORCH_ROCM_ARCH"].split(";"):
+            add(f"rocm-sdk-device-{arch}", sdk, "py3-none")
+        add("triton", f"3.9.0+rocm{sdk}")
+        # The newest nightly is still uploading: torch's gfx942 wheel is there for
+        # another Python only.
+        tag = "cp311-cp311" if sdk.endswith("1202") else f"{py}-{py}"
+        add("amd-torch-device-gfx942", f"{base['torch']}+rocm{sdk}", tag)
+    # Newer, but another torch release.
+    add("torch", "9.9.0+rocm10.4.0a20261203")
+
+    def wheel_urls(project):
+        if project not in files:
+            raise resolver.urllib.error.HTTPError(project, 404, "", None, None)
+        return {name: name for name in files[project]}
+
+    def pins(url, extras):
+        sdk = url.split("+rocm")[1].split("-")[0]
+        if not url.startswith("torch-") or "device-gfx942" not in extras:
+            return {}
+        return {
+            "triton": f"3.9.0+rocm{sdk}",
+            "amd-torch-device-gfx942": f"{base['torch']}+rocm{sdk}",
+        }
+
+    monkeypatch.setattr(resolver, "wheel_urls", wheel_urls)
+    monkeypatch.setattr(resolver, "pins", pins)
+
+    stack, skipped = resolver.select()
+    assert stack["ROCM_SDK_VERSION"] == "10.3.0a20261201"
+    assert stack["TRITON_VERSION"] == "3.9.0+rocm10.3.0a20261201"
+    (line,) = skipped
+    assert line.startswith("10.4.0a20261202: no amd-torch-device-gfx942==")
+    with pytest.raises(LookupError):
+        resolver.select("20261202")

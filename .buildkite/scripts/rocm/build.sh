@@ -21,7 +21,7 @@
 # Stack: rocm (TheRock ROCm 10). Force a stack rebuild: bump ARG REFRESH
 #        in docker/Dockerfile.rocm_base
 # ROCm tip-of-tree (ROCM_TOT=1, an untrusted scheduled build of main): base builds the stack from
-#   TheRock's newest nightly (select_rocm_nightly.py; ROCM_TOT_DATE=YYYYMMDD pins one).
+#   TheRock's newest complete nightly (select_rocm_nightly.py; ROCM_TOT_DATE=YYYYMMDD pins one).
 #
 # Trust: ROCM_CI_REPO is set by ci-infra (CI) or release-pipeline.yaml (release).
 #   Trusted main builds: rocm/vllm-ci
