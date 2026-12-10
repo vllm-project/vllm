@@ -143,6 +143,14 @@ partitioned automatically between processes.
 
 The coordinator process also runs in this scenario, co-located with the DP rank 0 engine.
 
+With `--data-parallel-multi-port-external-lb` across multiple nodes, set a
+positive `--shutdown-timeout` on every node to drain a fixed-size MoE deployment
+using the multiprocessing backend during a rolling update. When one supervisor
+receives a termination signal, all ranks stop accepting new requests. The
+engines stay available to finish active frontend requests, including streaming
+responses, until the group drains or the timeout expires. This coordination
+applies when elastic EP and expert parallel fault tolerance are disabled.
+
 <figure markdown="1">
 ![DP External LB Diagram](../assets/deployment/dp_external_lb.png)
 </figure>

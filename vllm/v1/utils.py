@@ -567,6 +567,9 @@ class _SubprocessWrapper:
     def terminate(self):
         self._proc.terminate()
 
+    def kill(self):
+        self._proc.kill()
+
     def join(self, timeout=None):
         with contextlib.suppress(Exception):
             self._proc.wait(timeout=timeout)

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import argparse
+import os
 import signal
 import time
 
@@ -18,6 +19,7 @@ from vllm.entrypoints.common.cli_args import (
 from vllm.entrypoints.common.stale_rust_frontend import warn_if_rust_frontend_stale
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.entrypoints.launchers.api_server.entry import run_server, setup_server
+from vllm.entrypoints.launchers.dp_drain import DPGroupDrain
 from vllm.entrypoints.launchers.dp_supervisor import run_dp_supervisor
 from vllm.entrypoints.launchers.frontend_selection import select_frontend
 from vllm.entrypoints.launchers.launcher import create_server_socket
@@ -424,7 +426,19 @@ def run_multi_api_server(args: argparse.Namespace):
         engine_launch.watched_frontend_processes = api_server_manager.processes
 
     # Wait for API servers.
+    dp_drain = None
     try:
+        if getattr(args, "coordinate_dp_drain", False):
+            dp_drain = DPGroupDrain.for_config(vllm_config)
+            if dp_drain:
+
+                def on_peer_shutdown() -> None:
+                    if dp_drain.peer_failed.is_set():
+                        for proc in api_server_manager.processes:
+                            proc.kill()
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+                dp_drain.watch(on_peer_shutdown)
         wait_for_completion_or_failure(
             api_server_manager=api_server_manager,
             engine_manager=local_engine_manager,
@@ -442,7 +456,27 @@ def run_multi_api_server(args: argparse.Namespace):
                 deadline if deadline is None else max(deadline - time.monotonic(), 0.0)
             )
 
+        if dp_drain:
+            if shutdown_by is None:
+                dp_drain.stop_watching()
+                dp_drain.fail()
+            else:
+                try:
+                    dp_drain.begin()
+                except RuntimeError:
+                    logger.warning("Lost the DP coordination store during shutdown")
+                    shutdown_by = time.monotonic()
+            timeout = to_timeout(shutdown_by)
         api_server_manager.shutdown(timeout=timeout)
+        if dp_drain and shutdown_by is not None:
+            try:
+                dp_drain.wait_for_peers(shutdown_by)
+            except (RuntimeError, TimeoutError) as exc:
+                logger.warning("Ending the DP drain: %s", exc)
+                shutdown_by = time.monotonic()
+                dp_drain.fail()
+            finally:
+                dp_drain.stop_watching()
         if local_engine_manager:
             local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
         if coordinator:

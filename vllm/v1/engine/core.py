@@ -1625,10 +1625,11 @@ class EngineCoreProc(EngineCore):
                 ready_msg["parallel_config_hash"] = hash_config(
                     vllm_config.parallel_config
                 )
-            if vllm_config.parallel_config.enable_elastic_ep:
+            if vllm_config.parallel_config._coord_store_port:
                 ready_msg["coord_store_port"] = (
                     vllm_config.parallel_config._coord_store_port
                 )
+            if vllm_config.parallel_config.enable_elastic_ep:
                 ready_msg["elastic_ep_max_dp_size"] = (
                     vllm_config.parallel_config.elastic_ep_max_dp_size
                 )

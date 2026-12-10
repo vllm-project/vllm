@@ -1323,6 +1323,12 @@ def launch_core_engines(
             host, 0, is_master=True, world_size=-1, wait_for_workers=False
         )
         parallel_config._coord_store_port = coord_store.port
+        if (
+            coordinator is not None
+            and parallel_config.data_parallel_external_lb
+            and vllm_config.shutdown_timeout > 0
+        ):
+            coordinator._coord_store = coord_store
 
     if parallel_config.data_parallel_backend == "ray":
         logger.info("Starting ray-based data parallel backend")
