@@ -565,3 +565,134 @@ def test_humming_activation_matches_framework(
         atol=get_default_atol(expected),
         rtol=get_default_rtol(expected),
     )
+
+
+NON_CONTIGUOUS_ACTIVATION_OPS = [
+    pytest.param(
+        "silu_and_mul",
+        True,
+        lambda o, x: torch.ops._C.silu_and_mul(o, x),
+        id="silu_and_mul",
+    ),
+    pytest.param(
+        "silu_and_mul_with_clamp",
+        True,
+        lambda o, x: torch.ops._C.silu_and_mul_with_clamp(o, x, 7.0, 1.0, 0.0),
+        id="silu_and_mul_with_clamp",
+    ),
+    pytest.param(
+        "mul_and_silu",
+        True,
+        lambda o, x: torch.ops._C.mul_and_silu(o, x),
+        id="mul_and_silu",
+    ),
+    pytest.param(
+        "gelu_and_mul",
+        True,
+        lambda o, x: torch.ops._C.gelu_and_mul(o, x),
+        id="gelu_and_mul",
+    ),
+    pytest.param(
+        "gelu_tanh_and_mul",
+        True,
+        lambda o, x: torch.ops._C.gelu_tanh_and_mul(o, x),
+        id="gelu_tanh_and_mul",
+    ),
+    pytest.param(
+        "fatrelu_and_mul",
+        True,
+        lambda o, x: torch.ops._C.fatrelu_and_mul(o, x, 0.5),
+        id="fatrelu_and_mul",
+    ),
+    pytest.param(
+        "swigluoai_and_mul",
+        True,
+        lambda o, x: torch.ops._C.swigluoai_and_mul(o, x, 1.702, 7.0),
+        id="swigluoai_and_mul",
+    ),
+    pytest.param(
+        "situ_and_mul",
+        True,
+        lambda o, x: torch.ops._C.situ_and_mul(o, x, 1.5, 2.0),
+        id="situ_and_mul",
+    ),
+    pytest.param(
+        "gelu_new", False, lambda o, x: torch.ops._C.gelu_new(o, x), id="gelu_new"
+    ),
+    pytest.param(
+        "gelu_fast", False, lambda o, x: torch.ops._C.gelu_fast(o, x), id="gelu_fast"
+    ),
+    pytest.param(
+        "gelu_quick", False, lambda o, x: torch.ops._C.gelu_quick(o, x), id="gelu_quick"
+    ),
+    pytest.param(
+        "relu_squared",
+        False,
+        lambda o, x: torch.ops._C.relu_squared(o, x),
+        id="relu_squared",
+    ),
+]
+
+
+@pytest.mark.parametrize(("name", "is_gated", "op"), NON_CONTIGUOUS_ACTIVATION_OPS)
+@torch.inference_mode()
+def test_activation_rejects_non_contiguous(name: str, is_gated: bool, op) -> None:
+    """CUDA activation/gating kernels assume dense row-major buffers and must
+    reject non-contiguous inputs and strided output views without writing to
+    the output parent buffer."""
+    device = CUDA_DEVICES[0]
+    num_tokens, d = 8, 64
+    in_width = 2 * d if is_gated else d
+
+    x_non_contig = torch.randn(
+        num_tokens, 2 * in_width, dtype=torch.bfloat16, device=device
+    )[:, ::2]
+    assert not x_non_contig.is_contiguous()
+    out = torch.empty(num_tokens, d, dtype=torch.bfloat16, device=device)
+    with pytest.raises(RuntimeError, match="input must be contiguous"):
+        op(out, x_non_contig)
+
+    x_contig = x_non_contig.contiguous()
+    parent = torch.full((num_tokens, 2 * d), 7.0, dtype=torch.bfloat16, device=device)
+    out_strided = parent[:, ::2]
+    assert not out_strided.is_contiguous()
+    with pytest.raises(RuntimeError, match="out must be contiguous"):
+        op(out_strided, x_contig)
+    assert torch.all(parent == 7.0), f"{name} mutated parent buffer on strided out"
+
+
+@torch.inference_mode()
+def test_masked_moe_activation_rejects_non_contiguous() -> None:
+    """masked_moe_activation must reject non-contiguous input, output, or
+    valid_token_counts without mutating the output parent buffer."""
+    device = CUDA_DEVICES[0]
+    num_experts, max_num_tokens, d = 2, 4, 32
+    counts = torch.tensor([2, 4], dtype=torch.int32, device=device)
+
+    x_non_contig = torch.randn(
+        num_experts, max_num_tokens, 4 * d, dtype=torch.bfloat16, device=device
+    )[:, :, ::2]
+    out = torch.empty(
+        num_experts, max_num_tokens, d, dtype=torch.bfloat16, device=device
+    )
+    with pytest.raises(RuntimeError, match="input must be contiguous"):
+        torch.ops._C.masked_moe_activation(
+            out, x_non_contig, counts, "silu", 0.0, 1.0, 0.0, 1.0, -1.0
+        )
+
+    x_contig = x_non_contig.contiguous()
+    parent = torch.full(
+        (num_experts, max_num_tokens, 2 * d), 7.0, dtype=torch.bfloat16, device=device
+    )
+    out_strided = parent[:, :, ::2]
+    with pytest.raises(RuntimeError, match="out must be contiguous"):
+        torch.ops._C.masked_moe_activation(
+            out_strided, x_contig, counts, "silu", 0.0, 1.0, 0.0, 1.0, -1.0
+        )
+    assert torch.all(parent == 7.0)
+
+    counts_strided = torch.tensor([2, 0, 4, 0], dtype=torch.int32, device=device)[::2]
+    with pytest.raises(RuntimeError, match="valid_token_counts must be contiguous"):
+        torch.ops._C.masked_moe_activation(
+            out, x_contig, counts_strided, "silu", 0.0, 1.0, 0.0, 1.0, -1.0
+        )
