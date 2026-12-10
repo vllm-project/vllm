@@ -489,9 +489,11 @@ class NixlEPAll2AllManager(All2AllManagerBase):
         assert NixlEPAll2AllManager._buffer is None, (
             "NIXL EP buffer already initialized"
         )
+        timeout_s = parallel_config.all2all_timeout_seconds
         buffer = Buffer(
             rank=self.rank,
             tcp_store_group=self.tcp_store_group.store,
+            **({} if timeout_s is None else {"timeout_ms": timeout_s * 1000}),
         )
         buffer.update_memory_buffers(
             num_ranks=max_num_ep_ranks,
@@ -896,10 +898,12 @@ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
             device=torch.accelerator.current_device_index(),
             process_group=self.cpu_group,
         )
+        timeout_s = get_current_vllm_config().parallel_config.all2all_timeout_seconds
         config = NVLinkOneSidedConfig(
             extra_payload_bytes_per_token=extra_payload_bytes_per_token,
             use_low_precision_combine=envs.VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE,
             comm_backend=CustomCommunicator(self.cpu_group),
+            **({} if timeout_s is None else {"timeout_sec": timeout_s}),
         )
         if communication is not None:
             # Growth happens during model initialization, before graph capture.
@@ -1240,6 +1244,7 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
         use_fp8_dispatch: bool,
     ) -> dict:
         allow_hybrid_mode = envs.VLLM_DEEPEP_V2_ALLOW_HYBRID_MODE
+        timeout_s = get_current_vllm_config().parallel_config.all2all_timeout_seconds
         return dict(
             group=self._device_group
             if self._device_group is not None
@@ -1254,6 +1259,7 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
             prefer_overlap_with_compute=envs.VLLM_DEEPEP_V2_PREFER_OVERLAP,
             allow_multiple_reduction=(envs.VLLM_DEEPEP_V2_ALLOW_MULTIPLE_REDUCTION),
             explicitly_destroy=True,
+            **({} if timeout_s is None else {"num_gpu_timeout_secs": timeout_s}),
         )
 
     def _check_gin_support(self, group) -> None:

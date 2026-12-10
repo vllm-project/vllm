@@ -1283,6 +1283,7 @@ def test_connector_finish_registers_partial_tail_before_cleanup():
     scheduler = object.__new__(Scheduler)
     connector = _Connector()
     scheduler.connector = connector
+    scheduler.kv_checksum = None
     scheduler.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_producer=True)
     )
