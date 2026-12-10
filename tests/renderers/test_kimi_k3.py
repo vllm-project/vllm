@@ -57,7 +57,9 @@ class XtmlTokenizer(StubTokenizer):
             role = message["role"]
             if role == "tool" and "tool" not in message and not tool_calls:
                 raise ValueError("Kimi K3 tool messages need a resolvable tool name")
-            body = "".join(part["text"] for part in message["content"])
+            body = message["content"]
+            if not isinstance(body, str):
+                body = "".join(part["text"] for part in body)
             if role == "assistant":
                 tool_calls = message.get("tool_calls")
                 reasoning = message.get("reasoning_content") or ""
