@@ -174,6 +174,7 @@ def _humming_fp8_weight_schema(
 
 
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
+    kept_constants = ("locks",)
     quant_config: "HummingMoEQuantConfig"
 
     @staticmethod

@@ -611,8 +611,9 @@ def test_mirror_buffer_falls_back(loader, reason):
         (lambda p, w: p.copy_(w.split([2, 4])[1]), (6, 4), (4, 4)),
         (lambda p, w: p.copy_(w.t().contiguous()[1:3]), (4, 6), (2, 4)),
         (lambda p, w: p.__setitem__(1, w), (4,), (2, 4)),
+        (lambda p, w: p.copy_(w.detach()), (6, 4), (6, 4)),
     ],
-    ids=["unflatten", "split", "contiguous", "setitem"],
+    ids=["unflatten", "split", "contiguous", "setitem", "detach"],
 )
 def test_view_ops_stay_direct(loader, shape, param_shape):
     make, shapes = _single(loader, shape=shape, param_shape=param_shape)
