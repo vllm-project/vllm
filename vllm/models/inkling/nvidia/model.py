@@ -658,15 +658,15 @@ def _load_inkling_weights(
     local_ids = set(config.local_layer_ids)
 
     disperse_n2o: dict[int, torch.Tensor] | None = None
+    vllm_cfg = get_current_vllm_config()
     ep_size = _inkling_moe_ep_size()
-    moe_layer_ids = [
-        lid for mname in moe_modules if (lid := _layer_id(f"{mname}.")) is not None
-    ]
-    if ep_size > 1 and moe_layer_ids:
-        vllm_cfg = get_current_vllm_config()
-        model_dir = vllm_cfg.model_config.model_weights or vllm_cfg.model_config.model
+    if vllm_cfg.parallel_config.eplb_config.pclb.predict_load and ep_size > 1:
+        moe_layer_ids = [
+            lid for mname in moe_modules if (lid := _layer_id(f"{mname}.")) is not None
+        ]
         perms = build_init_disperse_permutations(
-            model_dir=model_dir,
+            model_dir=vllm_cfg.model_config.model_weights
+            or vllm_cfg.model_config.model,
             gate_key_template="model.llm.layers.{}.mlp.gate.weight",
             layer_ids=moe_layer_ids,
             num_routed_experts=config.n_routed_experts,
@@ -711,8 +711,6 @@ def _load_inkling_weights(
                     loaded.add(f"{moe_match.group('mlp')}.{rel}")
                 continue
 
-            # Initial EP dispersion: permute routed rows of gate.weight /
-            # gate.bias (leaving trailing shared-sink rows untouched).
             if disperse_n2o is not None:
                 gate_match = _MOE_GATE_WEIGHT_RE.match(name)
                 if gate_match is not None and gate_match.group("mlp") in moe_modules:
