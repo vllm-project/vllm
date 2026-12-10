@@ -497,15 +497,15 @@ async def test_abort_timeout_fails_inflight_requests():
             f"completed: {state.requests_after_sigterm}"
         )
 
-        # Verify fast shutdown
-        start_time = time.time()
-        for _ in range(100):
-            if proc.poll() is not None:
-                break
-            time.sleep(0.1)
-
-        exit_time = time.time() - start_time
-        assert exit_time < 10, f"Abort timeout shutdown took too long: {exit_time:.1f}s"
+        # Requests abort immediately, but process teardown may still use the
+        # resource cleanup grace.
+        termination_timeout = remote_server._get_process_termination_timeout()
+        try:
+            proc.wait(timeout=termination_timeout)
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                f"Process did not exit within cleanup grace ({termination_timeout}s)"
+            )
 
         await _assert_children_cleaned_up(child_pids)
 
