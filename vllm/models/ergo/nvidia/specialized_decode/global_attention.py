@@ -690,19 +690,11 @@ class ErgoGlobalAttnKernel:
                 # i + 1, which needs this tile's P, so its parity cannot alias.
                 cute.arch.mbarrier_wait(o_done_mbar + ((i - 1) % 2), ((i - 1) // 2) & 1)
                 tcgen05.fence_after_thread_sync()
-                o_frag = cute.make_rmem_tensor(cute.make_layout((32,)), Float32)
                 for c in cutlass.range_constexpr(4):
-                    o_vals = tcgen05.ld(
-                        tmem_lane0, tbase + TMEM_O + 32 * c, "32x32b", 32
-                    )
+                    o_col = tbase + TMEM_O + 32 * c
+                    o_vals = tcgen05.ld(tmem_lane0, o_col, "32x32b", 32)
                     tcgen05.wait_ld()
-                    for e in cutlass.range_constexpr(0, 32, 2):
-                        o_frag[e], o_frag[e + 1] = cute.arch.mul_packed_f32x2(
-                            (o_vals[e], o_vals[e + 1]), (c_scale, c_scale)
-                        )
-                    tcgen05.st(
-                        tmem_lane0, tbase + TMEM_O + 32 * c, "32x32b", 32, o_frag
-                    )
+                    tcgen05.st(tmem_lane0, o_col, "32x32b", 32, o_vals * c_scale)
                 tcgen05.wait_st()
         return delta, neg_max, row_sum
 
