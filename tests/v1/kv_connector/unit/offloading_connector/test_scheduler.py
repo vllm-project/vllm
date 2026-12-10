@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import mmap
+import threading
 import weakref
 from collections.abc import Callable, Iterable
 from dataclasses import replace
@@ -123,6 +125,7 @@ from vllm.v1.kv_offload.base import (
     OffloadPolicy,
     ReqContext,
     RequestOffloadingContext,
+    ScheduleEndContext,
     StepEndContext,
     StepResult,
     StoreTrigger,
@@ -136,6 +139,10 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
+from vllm.v1.kv_offload.tiering.manager import (
+    CPUPrimaryTierOffloadingManager,
+    TieringOffloadingManager,
+)
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -2262,6 +2269,152 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
 
     manager.complete_store(keys[-1:], producer, trigger=trigger)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
+
+
+@pytest.mark.cpu_test
+def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
+    """A zero-hit lookup after a deferred commit releases committed pins."""
+    vllm_config = _make_vllm_config()
+    vllm_config.speculative_config = None
+    vllm_config.num_hash_lookahead_tokens = 0
+    vllm_config.kv_events_config = None
+    kv_config = _make_kv_cache_config()
+    kv_config.cache_hit_alignment_tokens = None
+
+    page = mmap.PAGESIZE
+    region = SharedOffloadRegion(
+        engine_id="zero-hit-release-test",
+        num_chunks=8,
+        rank=None,
+        kv_bytes_per_chunk=page,
+        cpu_page_size=page,
+        populate=False,
+        mmap_path=str(tmp_path / "primary.mmap"),
+    )
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=region)
+    manager = TieringOffloadingManager(
+        lock=threading.RLock(),
+        primary_tier=primary,
+        secondary_tiers=[],
+    )
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_config))
+    spec.manager = manager
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_config)
+
+    try:
+        request = create_request(num_tokens=48, block_size=16, max_tokens=1)
+        scheduler.on_new_request(request)
+        req_status = scheduler._req_status[request.request_id]
+        keys = list(req_status.group_states[0].offload_keys)
+        assert len(keys) == 3
+
+        producer = ReqContext("producer")
+        trigger = StoreTrigger.ON_COMPUTE
+        manager.on_new_request(producer)
+        for key in keys:
+            assert manager.prepare_store([key], producer, trigger=trigger) is not None
+        # Leave k0 and k2 pending while k1 is readable so step 1 commits all
+        # three and pins k1, then defers on HIT_PENDING.
+        manager.complete_store(keys[1:2], producer, trigger=trigger, success=True)
+
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        assert req_status.load_sources
+        assert not primary.is_evictable(keys[1])
+        scheduler._release_step()
+
+        # Failing k0 turns the next lookup into a zero-hit while k2 stays pending.
+        manager.complete_store(keys[:1], producer, trigger=trigger, success=False)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert req_status.load_sources == {}
+        assert req_status.partial_tail_boundary is None
+        assert primary.is_evictable(keys[1])
+        scheduler._release_step()
+
+        manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=(),
+                preempted_req_ids=(),
+                live_plan_req_ids=(),
+            )
+        )
+        manager.complete_store(keys[2:], producer, trigger=trigger, success=True)
+        assert primary.is_evictable(keys[2])
+        manager.on_request_finished(producer)
+    finally:
+        scheduler._release_step()
+        manager.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_skip_reading_after_deferred_commit_releases_commit():
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    )
+    manager = scheduler.manager
+    scheduler._lookup = lambda rs, max_new=None, *, probe: 10  # type: ignore[method-assign]
+    _as_mock(manager.commit_hits).return_value = {
+        make_offload_key(b"h3", 0): CacheHitSource.HOST
+    }
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    assert req_status.load_sources
+
+    request.skip_reading_external_kv = True
+    req_status.partial_tail_boundary = 10
+    _as_mock(manager.commit_hits).reset_mock()
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    _as_mock(manager.commit_hits).assert_called_once_with((), req_status.req_context)
+    assert req_status.load_sources == {}
+    assert req_status.partial_tail_boundary is None
+
+
+@pytest.mark.cpu_test
+def test_empty_commit_keys_after_deferred_commit_releases_commit():
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    )
+    manager = scheduler.manager
+    commit_key = make_offload_key(b"h3", 0)
+    scheduler._lookup = lambda rs, max_new=None, *, probe: 10  # type: ignore[method-assign]
+    _as_mock(manager.commit_hits).return_value = {commit_key: CacheHitSource.HOST}
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    assert req_status.load_sources
+
+    scheduler._keys_to_commit = lambda rs, num_cached: []  # type: ignore[method-assign]
+    _as_mock(manager.commit_hits).reset_mock()
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    _as_mock(manager.commit_hits).assert_called_once_with((), req_status.req_context)
+    assert req_status.load_sources == {}
+    assert req_status.partial_tail_boundary is None
+
+
+@pytest.mark.cpu_test
+def test_cold_zero_hit_and_deferred_none_preserve_commit_contract():
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    )
+    manager = scheduler.manager
+
+    # Cold zero-hit lookup does not call commit_hits.
+    scheduler._lookup = lambda rs, max_new=None, *, probe: 0  # type: ignore[method-assign]
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    _as_mock(manager.commit_hits).assert_not_called()
+
+    # Pending commit followed by deferred None keeps committed plan intact.
+    commit_sources = {make_offload_key(b"h3", 0): CacheHitSource.HOST}
+    scheduler._lookup = lambda rs, max_new=None, *, probe: 10  # type: ignore[method-assign]
+    _as_mock(manager.commit_hits).return_value = commit_sources
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+
+    _as_mock(manager.commit_hits).reset_mock()
+    scheduler._lookup = lambda rs, max_new=None, *, probe: None  # type: ignore[method-assign]
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    _as_mock(manager.commit_hits).assert_not_called()
+    assert req_status.load_sources == commit_sources
 
 
 def _stub_prefix_hits(num_hits: int | None):
