@@ -34,6 +34,10 @@ from .params import ChatParams, TokenizeParams
 _K3_MEDIA_IO_DEFAULTS: dict[str, dict[str, Any]] = {"image": {"image_mode": None}}
 _K3_THINKING_EFFORTS = ("low", "high", "max")
 _K31_THINKING_EFFORTS = ("low", "medium", "high", "max")
+# Closing markers of an assistant message that ends in its response channel,
+# and the empty response channel that follows its think channel.
+_K3_MESSAGE_END = "<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>"
+_K3_EMPTY_RESPONSE = "<|close|>think<|sep|><|open|>response<|sep|>"
 
 
 def _merge_k3_media_io_kwargs(
@@ -264,11 +268,52 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         if params.response_format is not None:
             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
         kwargs["tokenize"] = True
+        final_message = None
+        if kwargs.pop("continue_final_message", False) and conversation:
+            # The encoder ignores continue_final_message, so the final message
+            # is rendered on its own and left open.
+            kwargs["add_generation_prompt"] = False
+            *conversation, final_message = conversation
         try:
-            return tokenizer.apply_chat_template(conversation, **kwargs)
+            token_ids = tokenizer.apply_chat_template(conversation, **kwargs)
+            if final_message is not None:
+                token_ids = token_ids + self._render_open_message(
+                    final_message, kwargs.get("thinking", True)
+                )
+            return token_ids
         except AssertionError as e:
             # The checkpoint's encoder asserts on request values it rejects.
             raise VLLMValidationError(str(e)) from e
+
+    def _render_open_message(
+        self, message: dict[str, Any], thinking: bool
+    ) -> list[int]:
+        """Render an assistant message without its closing markers.
+
+        With an empty response, its think channel is left open instead.
+        """
+        tokenizer = self.get_tokenizer()
+        # Without thinking_effort=None the tokenizer adds its default
+        # thinking-effort system message.
+        token_ids = tokenizer.apply_chat_template(
+            [message],
+            tokenize=True,
+            add_generation_prompt=False,
+            thinking=thinking,
+            thinking_effort=None,
+        )
+        end_ids = tokenizer.encode(_K3_MESSAGE_END, add_special_tokens=False)
+        if token_ids[-len(end_ids) :] != end_ids:
+            raise VLLMValidationError(
+                "continue_final_message needs a final assistant message "
+                "without tool calls.",
+                parameter="continue_final_message",
+            )
+        token_ids = token_ids[: -len(end_ids)]
+        empty_ids = tokenizer.encode(_K3_EMPTY_RESPONSE, add_special_tokens=False)
+        if token_ids[-len(empty_ids) :] == empty_ids:
+            token_ids = token_ids[: -len(empty_ids)]
+        return token_ids
 
     def _tokenize_prompt(
         self,

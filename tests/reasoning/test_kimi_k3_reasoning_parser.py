@@ -560,12 +560,15 @@ class StructuralTokenizer(DummyTokenizer):
         return markers.get(text) or super().encode(text)
 
 
-def _parse_pieces(pieces: list[str], *, streaming: bool) -> tuple[str, str]:
+def _parse_pieces(
+    pieces: list[str], *, streaming: bool, prompt: list[int] = OPEN_IDS
+) -> tuple[str, str]:
     """Run model output pieces, one token-id chunk each, through the parser."""
     tokenizer = StructuralTokenizer()
     parser = ReasoningOnlyParser(cast(TokenizerLike, tokenizer))
     request = ChatCompletionRequest(model="test-model", messages=[])
     if not streaming:
+        parser.set_prompt_token_ids(prompt)
         reasoning, content, _ = parser.parse(
             "".join(pieces),
             request,
@@ -578,7 +581,7 @@ def _parse_pieces(pieces: list[str], *, streaming: bool) -> tuple[str, str]:
             delta_text=piece,
             delta_token_ids=tokenizer.encode(piece),
             request=request,
-            prompt_token_ids=OPEN_IDS,
+            prompt_token_ids=prompt,
             finished=i == len(pieces) - 1,
         )
         if delta is not None:
@@ -625,3 +628,48 @@ def test_end_detection_and_token_count_follow_implicit_think_exits():
     # A skipped-channel reply holds no reasoning tokens.
     assert parser.count_reasoning_tokens([*reply, *closer]) == 0
     assert parser.count_reasoning_tokens([*reply, *opener, *reply]) == len(reply)
+
+
+def _structural_ids(*pieces: str) -> list[int]:
+    return [i for piece in pieces for i in StructuralTokenizer().encode(piece)]
+
+
+# continue_final_message ends the prompt inside the final message's response
+# channel; a closed message ends it after the response closer.
+CONTINUED_PROMPT = _structural_ids(
+    THINK_OPEN, THINK_CLOSE, RESPONSE_OPEN, "Conclusion: "
+)
+CLOSED_PROMPT = [*CONTINUED_PROMPT, *_structural_ids(RESPONSE_CLOSE, MESSAGE_CLOSE)]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full", "streaming"])
+@pytest.mark.parametrize(
+    "tail", [[], [RESPONSE_CLOSE, MESSAGE_CLOSE]], ids=["truncated", "closed"]
+)
+def test_prompt_ending_in_the_response_channel_continues_the_reply(tail, streaming):
+    pieces = ["it lets ", "clients upgrade.", *tail]
+
+    assert _parse_pieces(pieces, streaming=streaming, prompt=CONTINUED_PROMPT) == (
+        "",
+        "it lets clients upgrade.",
+    )
+
+
+def test_prompt_ending_in_a_closed_message_keeps_the_think_channel():
+    """Only an open response channel, not a closed message, starts in content."""
+    pieces = [THINK_OPEN, "step", THINK_CLOSE, RESPONSE_OPEN, "answer", RESPONSE_CLOSE]
+
+    assert _parse_pieces(pieces, streaming=False, prompt=CLOSED_PROMPT) == (
+        "step",
+        "answer",
+    )
+
+
+def test_count_reasoning_tokens_follows_the_prompt_channel():
+    parser = ReasoningOnlyParser(cast(TokenizerLike, StructuralTokenizer()))
+    reply = _ids("it lets clients upgrade.")
+
+    parser.set_prompt_token_ids(CONTINUED_PROMPT)
+    assert parser.count_reasoning_tokens(reply) == 0
+    parser.set_prompt_token_ids(OPEN_IDS)
+    assert parser.count_reasoning_tokens(reply) == len(reply)
