@@ -10,6 +10,7 @@ import torch
 
 import vllm.v1.hisparse.binding as hisparse_binding
 import vllm.v1.worker.gpu.attn_utils as attn_utils
+from vllm.config import AttentionConfig, HiSparseConfig
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend
 from vllm.v1.worker.gpu_worker import Worker
 
@@ -72,8 +73,8 @@ def test_mrv2_kv_pool_only_wraps_backing_allocation(monkeypatch, hisparse) -> No
         monkeypatch.setattr(hisparse_binding, "bind_hisparse_kv_caches", bind_hisparse)
 
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(
-            hisparse_config=object() if hisparse else None
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig() if hisparse else None
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=1),
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: None),

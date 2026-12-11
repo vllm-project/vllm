@@ -121,7 +121,7 @@ def unsupported_platform(vllm_config, overrides: dict[str, str]) -> list[str]:
                     backend not in (None, AttentionBackendEnum.FLASHINFER_MLA_SPARSE),
                     "attention backends other than FLASHINFER_MLA_SPARSE",
                 ),
-                (attention.hisparse_config is not None, "HiSparse"),
+                (attention.runs_hisparse, "HiSparse"),
             )
             return [reason for failed, reason in checks if failed] + _kda_restrictions(
                 vllm_config
@@ -141,7 +141,7 @@ def _supports_sm90_dsa(vllm_config) -> bool:
     backend = attention.backend_per_kind.get("mla_attention", attention.backend)
     return (
         backend in (None, AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM90)
-        and attention.hisparse_config is None
+        and not attention.runs_hisparse
         and FlashInferMLASparseSM90Backend.supports_kv_cache_dtype(cache.cache_dtype)
         and (
             not cache.user_specified_block_size

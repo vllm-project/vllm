@@ -782,7 +782,7 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
         device_capability: DeviceCapability,
     ) -> str | None:
         vllm_config = get_current_vllm_config_or_none()
-        if vllm_config is None or vllm_config.attention_config.hisparse_config is None:
+        if vllm_config is None or not vllm_config.attention_config.runs_hisparse:
             return None
         return cls.hisparse_unsupported_reason(
             head_size, dtype, kv_cache_dtype, has_sink
@@ -915,7 +915,7 @@ class ROCMAiterMLASparseMetadataBuilder(
         # HiSparse attends on the hot buffer through the Triton kernel too.
         self._use_persistent_metadata = (
             self.dcp_world_size == 1
-            and vllm_config.attention_config.hisparse_config is None
+            and not vllm_config.attention_config.runs_hisparse
             and all(
                 getattr(attention_context[name].impl, "sinks", None) is None
                 and not getattr(

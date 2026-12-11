@@ -278,6 +278,16 @@ class AttentionConfig:
                 f"{self.indexer_kv_dtype!r}"
             )
 
+    @property
+    def runs_hisparse(self) -> bool:
+        """Whether HiSparse decode hot-buffering runs on this engine."""
+        return self.hisparse_config is not None
+
+    @property
+    def plans_hisparse_kv_cache(self) -> bool:
+        """Whether this engine groups and sizes its KV cache as HiSparse does."""
+        return self.hisparse_config is not None
+
     def resolve_indexer_kv_dtype(
         self, default: IndexerKVDType | str
     ) -> IndexerKVDType | str:

@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import AttentionConfig
 from vllm.platforms import current_platform
 
 if not current_platform.is_rocm():
@@ -146,7 +147,7 @@ def _make_builder(max_num_batched_tokens: int = 8):
 
     builder.device = torch.device("cpu")
     builder.vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
     builder.kv_cache_spec = SimpleNamespace(block_size=1)

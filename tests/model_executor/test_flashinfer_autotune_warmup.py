@@ -16,7 +16,7 @@ import torch
 
 import vllm.model_executor.warmup.kernel_warmup as warmup
 import vllm.utils.flashinfer as fi_utils
-from vllm.config import MultiModalConfig
+from vllm.config import AttentionConfig, HiSparseConfig, MultiModalConfig
 from vllm.config.utils import hash_config, hash_factors
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     _flashinfer_mm_encoder_autotune_hash,
@@ -182,7 +182,7 @@ def _make_runner(modules, *, max_tokens: int = 8192):
         scheduler_config=SimpleNamespace(max_num_batched_tokens=max_tokens),
         vllm_config=SimpleNamespace(
             model_config=None,
-            attention_config=SimpleNamespace(hisparse_config=None),
+            attention_config=AttentionConfig(),
             parallel_config=SimpleNamespace(
                 enable_elastic_ep=False,
                 nnodes=1,
@@ -308,7 +308,9 @@ def test_flashinfer_autotune_lifecycle(
     use_v2 = has_v2 and not elastic_ep and node_count == 1 and world_size == 1
     runner = _make_runner([])
     runner.vllm_config.parallel_config.enable_elastic_ep = elastic_ep
-    runner.vllm_config.attention_config.hisparse_config = object() if hisparse else None
+    runner.vllm_config.attention_config.hisparse_config = (
+        HiSparseConfig() if hisparse else None
+    )
     model = runner.get_model()
     cache_path = tmp_path / "autotune.json"
     rank_cache_path = cache_path.with_name(f"autotune_dp0_rank{rank}.json")

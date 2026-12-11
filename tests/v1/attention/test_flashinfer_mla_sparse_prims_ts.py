@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.config import AttentionConfig
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_prims_ts_sparse_mla
 
@@ -441,7 +442,7 @@ def test_select_kernel():
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
         ),
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
         parallel_config=SimpleNamespace(
             use_ubatching=False, decode_context_parallel_size=8
         ),

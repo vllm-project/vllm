@@ -35,7 +35,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
-from vllm.config.attention import HiSparseConfig
+from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.distributed.kv_events import (
@@ -185,7 +185,7 @@ def test_hisparse_host_pool_must_fit_max_model_len(monkeypatch, extra_blocks, ok
         ),
     }
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
+        attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(index_topk=128), max_model_len=64 * 4
         ),
@@ -353,7 +353,7 @@ def test_hisparse_rejects_deepseek_v4():
         )
     }
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
+        attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=512)),
         cache_config=SimpleNamespace(num_gpu_blocks_override=7, kv_cache_layout=None),
     )

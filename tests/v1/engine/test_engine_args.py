@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit import utils as connector_utils
-from vllm.config import ModelConfig
+from vllm.config import AttentionConfig, ModelConfig
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.engine.arg_utils import EngineArgs
@@ -432,7 +432,7 @@ def test_extensible_kv_cache_off_with_elastic_ep(monkeypatch, requested):
             kv_cache_memory_bytes=None,
             num_gpu_blocks_override=None,
         ),
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
         parallel_config=SimpleNamespace(enable_elastic_ep=True),
         kv_transfer_config=None,
     )
@@ -618,7 +618,7 @@ def _nixl_config_for_extensible_kv_cache(
             kv_cache_memory_bytes=None,
             num_gpu_blocks_override=None,
         ),
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
         parallel_config=SimpleNamespace(enable_elastic_ep=False),
         kv_transfer_config=transfer,
     )
@@ -729,7 +729,7 @@ def test_extensible_kv_cache_off_with_lmcache_mp(monkeypatch, multi, requested):
             kv_cache_memory_bytes=None,
             num_gpu_blocks_override=None,
         ),
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
         parallel_config=SimpleNamespace(enable_elastic_ep=False),
         kv_transfer_config=transfer,
     )
