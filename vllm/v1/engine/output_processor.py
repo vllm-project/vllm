@@ -282,7 +282,9 @@ class RequestState:
 
         # The prefill worker's count overrides decode cache hits
         if self.remote_prefill_cached_tokens is not None:
-            self.num_cached_tokens = self.remote_prefill_cached_tokens
+            self.num_cached_tokens = min(
+                max(self.remote_prefill_cached_tokens, 0), self.prompt_len
+            )
         elif stats is not None:
             self.num_cached_tokens = stats.num_cached_tokens
 
