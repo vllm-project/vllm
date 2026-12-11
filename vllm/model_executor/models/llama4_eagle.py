@@ -24,7 +24,6 @@ import torch.nn as nn
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -48,9 +47,6 @@ from .utils import (
     maybe_prefix,
     process_eagle_weight,
 )
-
-logger = init_logger(__name__)
-
 
 if TYPE_CHECKING:
 

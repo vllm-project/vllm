@@ -37,9 +37,9 @@ pub use kv_cache_residency::{
 pub use kv_connector::KvConnectorHandles;
 use kv_connector::KvConnectorMetrics;
 pub use kv_connector::{
-    KvConnectorStats, MooncakeRecord, MooncakeStats, MooncakeTransferStats, MultiConnectorStats,
-    NixlStats, OffloadingSample, OffloadingStats, SimpleCpuOffloadData, SimpleCpuOffloadStats,
-    UmbpOperationCounts, UmbpStats,
+    HiSparseStats, KvConnectorStats, MooncakeRecord, MooncakeStats, MooncakeTransferStats,
+    MultiConnectorStats, NixlStats, OffloadingSample, OffloadingStats, SimpleCpuOffloadData,
+    SimpleCpuOffloadStats, UmbpOperationCounts, UmbpStats,
 };
 pub use log_stats::{
     CudagraphLogKey, CudagraphStats, SchedulerLogStatsAccumulator, SchedulerLogStatsInterval,
@@ -56,6 +56,18 @@ pub use state::{
     KvFetchReqsByStage, KvFetchStageLabels, SchedulerStateHandles, SchedulerStateMetrics,
     WaitingReasonLabels,
 };
+
+/// What an engine reports at startup that decides which scheduler series
+/// exist before its first stats, as Python's stat logger decides from its
+/// `VllmConfig`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SchedulerSeriesConfig<'a> {
+    /// The configured KV connectors, by `kv_connector` name, with a
+    /// `MultiConnector`'s children in its place.
+    pub kv_connectors: &'a [String],
+    /// Whether `--kv-cache-metrics` enables the KV-cache residency metrics.
+    pub kv_cache_metrics: bool,
+}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct EngineLabels {
@@ -91,7 +103,7 @@ impl SchedulerMetrics {
             spec_decode: SpecDecodeMetrics::register(registry),
             perf: PerfMetrics::register(registry),
             kv_cache_residency: KvCacheResidencyMetrics::register(registry, buckets),
-            kv_connector: KvConnectorMetrics::register(registry),
+            kv_connector: KvConnectorMetrics::register(registry, buckets),
             log_stats: Family::default(),
             kv_cache_device: OnceLock::new(),
         }
@@ -109,12 +121,19 @@ impl SchedulerMetrics {
         self.kv_cache_device.get().map_or("GPU", String::as_str)
     }
 
-    /// Resolve all fixed-label scheduler metrics for one engine.
-    pub fn resolve_handles(&self, model_name: &str, engine: u32) -> SchedulerStatsHandles {
+    /// Resolve all fixed-label scheduler metrics for one engine, creating the
+    /// series Python creates at startup for the engine's configuration.
+    pub fn resolve_handles(
+        &self,
+        model_name: &str,
+        engine: u32,
+        config: SchedulerSeriesConfig<'_>,
+    ) -> SchedulerStatsHandles {
         let labels = EngineLabels {
             model_name: model_name.to_string(),
             engine,
         };
+        self.kv_connector.create_series(&labels, config);
         SchedulerStatsHandles {
             state: self.state.resolve(&labels),
             engine_sleep_state: self.engine_state.resolve(&labels),
@@ -122,7 +141,9 @@ impl SchedulerMetrics {
             spec_decode: self.spec_decode.resolve(&labels),
             log_stats: self.log_stats.get_or_create_owned(&labels),
             perf: self.perf.resolve(&labels),
-            kv_cache_residency: self.kv_cache_residency.resolve(&labels),
+            kv_cache_residency: config
+                .kv_cache_metrics
+                .then(|| self.kv_cache_residency.resolve(&labels)),
             kv_connector: KvConnectorHandles {
                 metrics: self.kv_connector.clone(),
                 labels,
@@ -139,7 +160,9 @@ pub struct SchedulerStatsHandles {
     pub prefix_cache: PrefixCacheHandles,
     pub spec_decode: SpecDecodeHandles,
     pub perf: PerfHandles,
-    pub kv_cache_residency: KvCacheResidencyHandles,
+    /// Only with `--kv-cache-metrics`, without which the engine samples no
+    /// evictions.
+    pub kv_cache_residency: Option<KvCacheResidencyHandles>,
     pub kv_connector: KvConnectorHandles,
 
     // Non-Prometheus interval accumulator for periodic text-log helpers.

@@ -15,7 +15,7 @@ Engines then load from the daemons with:
     vllm serve /path/to/model --tensor-parallel-size 4 --load-format ipc_cache
 
 Tensor, expert and data parallelism are supported, including across nodes;
-see vllm/model_executor/model_loader/weight_cache/daemon.py for the rank
+see vllm/preload/daemon.py for the rank
 layout and rendezvous details.
 
 A second replica's daemons can instead pull their weights from a loaded
@@ -41,14 +41,11 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.logger import init_logger
-from vllm.model_executor.model_loader.weight_cache.protocol import (
-    check_ipc_platform_support,
-)
-from vllm.model_executor.model_loader.weight_cache.weight_seed.utils import (
+from vllm.preload.protocol import check_ipc_platform_support
+from vllm.preload.weight_seed.utils import (
     SeedAddress,
     mirror_device_indices,
     parse_seed_addresses,
-    peer_cache_config,
     seed_address,
 )
 from vllm.usage.usage_lib import UsageContext
@@ -179,9 +176,7 @@ class PreloadSubcommand(CLISubcommand):
 
     @staticmethod
     def add_cli_args(parser: FlexibleArgumentParser) -> None:
-        from vllm.model_executor.model_loader.weight_cache.ipc_backends import (
-            IPC_BACKENDS,
-        )
+        from vllm.preload.ipc_backends import IPC_BACKENDS
 
         EngineArgs.add_cli_args(parser)
         parser.add_argument(
@@ -289,34 +284,30 @@ class PreloadSubcommand(CLISubcommand):
     @staticmethod
     def cmd(args: argparse.Namespace) -> None:
         # Imported here so `vllm --help` and friends stay free of torch.
-        from vllm.model_executor.model_loader.weight_cache.daemon import (
+        from vllm.preload.daemon import (
             _run_daemon,
             daemon_serves_model,
             get_draft_daemon_config,
             plan_local_ranks,
         )
-        from vllm.model_executor.model_loader.weight_cache.transport import SeedConfig
-        from vllm.model_executor.model_loader.weight_cache.utils import (
-            format_daemon_role,
-        )
-        from vllm.model_executor.model_loader.weight_cache.weight_seed.seed import (
-            WEIGHT_COPY_LEASE_TIMEOUT_S,
-        )
+        from vllm.preload.transport import SeedConfig
+        from vllm.preload.utils import format_daemon_role
+        from vllm.preload.weight_seed.seed import WEIGHT_COPY_LEASE_TIMEOUT_S
 
         engine_args = EngineArgs.from_cli_args(args)
         # Warmup context for flashinfer autotune.
         usage_context = (
             UsageContext.OPENAI_API_SERVER
-            if engine_args.kernel_config.enable_flashinfer_autotune is not False
+            if engine_args.enable_flashinfer_autotune is not False
+            and engine_args.kernel_config.enable_flashinfer_autotune is not False
             else None
         )
         vllm_config = engine_args.create_engine_config(usage_context=usage_context)
-        load_format = vllm_config.load_config.load_format
-        if load_format in ("ipc_cache", "peer_cache"):
+        if vllm_config.load_config.load_format == "ipc_cache":
             raise ValueError(
-                f"--load-format {load_format} is not accepted here: the "
-                "weight cache daemon loads from disk by default, and "
-                "--weight-cache-seed switches it to peer_cache internally"
+                "--load-format ipc_cache is not accepted here: the weight "
+                "cache daemon loads from disk by default, or from a peer "
+                "replica with --weight-cache-seed"
             )
         # Config-only so it can fail before any model loading; the quant
         # method check needs the created model and runs in
@@ -426,8 +417,6 @@ class PreloadSubcommand(CLISubcommand):
             # source node.
             port_offset = group_index * world_size
             role = format_daemon_role(is_draft)
-            if seed_addresses:
-                config = peer_cache_config(config, is_draft=is_draft)
             for local_rank, global_rank in enumerate(local_ranks):
                 offset = port_offset + global_rank
                 source = seed_address(
@@ -448,6 +437,7 @@ class PreloadSubcommand(CLISubcommand):
                     ),
                     source=source,
                     token=args.seed_token,
+                    seed_weights=bool(seed_addresses),
                 )
                 proc: BaseProcess = ctx.Process(
                     target=_run_daemon,

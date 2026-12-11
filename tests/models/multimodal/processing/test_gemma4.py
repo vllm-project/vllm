@@ -537,11 +537,10 @@ def test_video_cache_is_independent_of_image_kwargs(
 
 
 @pytest.mark.usefixtures("default_vllm_config")
-def test_mm_device_do_normalize():
+@pytest.mark.parametrize("model_id", [GEMMA4_MODEL_ID, DIFFUSION_GEMMA_MODEL_ID])
+def test_mm_device_do_normalize(model_id: str):
     device = current_platform.device_type
-    ctx = build_model_context(
-        GEMMA4_MODEL_ID, limit_mm_per_prompt={"image": 2, "video": 1}
-    )
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 2, "video": 1})
     assert ctx.model_config.multimodal_config.mm_device_do_normalize
 
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
@@ -634,6 +633,28 @@ def test_limit_mm_per_prompt(
             mm_items=processor.info.parse_mm_data(mm_data),
             hf_processor_mm_kwargs={},
         )
+
+
+@pytest.mark.parametrize(
+    ("architectures", "error"),
+    [
+        (None, "Gemma4ForCausalLM"),
+        (["Gemma4ForCausalLM"], None),
+    ],
+)
+def test_checkpoint_without_vision_config(architectures, error):
+    """A text-only checkpoint (`vision_config: null`) fails at config time with
+    a pointer to the text-only architecture, and loads once overridden to it."""
+    hf_overrides = {"vision_config": None}
+    if architectures is not None:
+        hf_overrides["architectures"] = architectures
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            ModelConfig(GEMMA4_MODEL_ID, hf_overrides=hf_overrides)
+    else:
+        model_config = ModelConfig(GEMMA4_MODEL_ID, hf_overrides=hf_overrides)
+        assert model_config.architecture == "Gemma4ForCausalLM"
 
 
 # Regression guard for PR #43169 follow-up: the batched Gemma4 vision encoder
@@ -766,10 +787,9 @@ def test_encoder_cudagraph_config_respects_max_soft_tokens(mm_processor_kwargs):
 def test_ple_cache_follows_inputs_device(model_cls):
     """A model built on meta (or moved after init) gets one zeroed cache on the
     inputs' device, which later steps reuse."""
-    model = object.__new__(model_cls)  # type: ignore[type-abstract]
+    model = object.__new__(model_cls)
     torch.nn.Module.__init__(model)
     model.per_layer_embeddings = torch.zeros(8, 2, 4, device="meta")
-    model._full_attn_layer_idxs = ()
     seen = []
 
     def backbone(*args, per_layer_inputs, **kwargs):
