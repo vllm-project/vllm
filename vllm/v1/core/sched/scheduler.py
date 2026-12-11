@@ -23,6 +23,7 @@ from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
+from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumScheduler
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
@@ -206,11 +207,13 @@ class Scheduler(SchedulerInterface):
             self.recompute_kv_load_failures = kv_load_failure_policy == "recompute"
 
             # With overlapping batches (async scheduling or PP), a step may
-            # still be writing a freed request's KV blocks. A consumer KV
-            # Connector can reallocate and fill those blocks via a load that
+            # still be writing a freed request's KV blocks. A connector that
+            # receives KV can reallocate and fill those blocks via a load that
             # isn't ordered against that write, so defer freeing them.
             multiple_inflight_batches = self.vllm_config.max_concurrent_batches > 1
-            if multiple_inflight_batches and kv_transfer_config.is_kv_consumer:
+            if multiple_inflight_batches and (
+                kv_transfer_config.is_kv_consumer or self.connector.has_unordered_loads
+            ):
                 self.defer_block_free = True
             # HiSparse keeps reading a released page until the pool reuses it,
             # so a load into a reused page must also wait for in-flight steps.
@@ -414,6 +417,9 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+        self.kv_checksum = KVChecksumScheduler.create(
+            self.vllm_config, self.kv_cache_manager, self.connector
+        )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
@@ -777,6 +783,7 @@ class Scheduler(SchedulerInterface):
 
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
+        running_encoder_evictions: dict[str, list[tuple[str, int]]] = {}
         num_scheduled_encoder_inputs = 0
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
@@ -873,6 +880,10 @@ class Scheduler(SchedulerInterface):
             encoder_inputs_to_schedule = None
             external_load_encoder_input: list[int] = []
             duplicate_encoder_inputs: list[int] = []
+            publication_inputs: list[int] | None = (
+                [] if self.is_mm_encoder_only else None
+            )
+            evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
             if request.has_encoder_inputs:
                 (
@@ -881,12 +892,14 @@ class Scheduler(SchedulerInterface):
                     new_encoder_compute_budget,
                     external_load_encoder_input,
                     duplicate_encoder_inputs,
-                ) = self._try_schedule_encoder_inputs(
+                    evictions,
+                ) = self._plan_encoder_inputs(
                     request,
                     request.num_computed_tokens,
                     num_new_tokens,
                     encoder_compute_budget,
                     shift_computed_tokens=self.num_prefill_lookahead,
+                    publication_inputs=publication_inputs,
                 )
 
             # Multi-module MTP: avoid ending a prefill chunk within
@@ -969,6 +982,13 @@ class Scheduler(SchedulerInterface):
 
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
+                            if (
+                                self.ec_connector is not None
+                                and not self.is_encoder_decoder
+                            ):
+                                self.encoder_cache_manager.rollback_pending_loads(
+                                    preempted_req, self.ec_connector.cancel_pending_load
+                                )
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
@@ -1047,6 +1067,13 @@ class Scheduler(SchedulerInterface):
                 request.spec_token_ids = []
 
             # Encoder-related.
+            if publication_inputs and self.ec_connector is not None:
+                self.ec_connector.commit_cache_publication(
+                    request,
+                    publication_inputs,
+                    request.num_computed_tokens,
+                    request.num_computed_tokens + num_new_tokens,
+                )
             if encoder_inputs_to_schedule:
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
@@ -1055,9 +1082,13 @@ class Scheduler(SchedulerInterface):
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 self._allocate_encoder_inputs(
                     request,
-                    (encoder_inputs_to_schedule or []) + external_load_encoder_input,
+                    encoder_inputs_to_schedule or [],
+                    external_load_encoder_input,
                     duplicate_encoder_inputs,
+                    evictions,
                 )
+                if self.policy == SchedulingPolicy.PRIORITY and evictions:
+                    running_encoder_evictions[request_id] = evictions
 
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.
@@ -1069,6 +1100,18 @@ class Scheduler(SchedulerInterface):
                 if req.lora_request and req.lora_request.lora_int_id > 0
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
+
+        max_loras = self.lora_config.max_loras if self.lora_config else 0
+
+        def waiting_lora_blocked(request: Request) -> bool:
+            return (
+                request.lora_request is not None
+                and len(scheduled_loras) == max_loras
+                and request.lora_request.lora_int_id not in scheduled_loras
+            )
+
+        if self.lora_config and self.ec_connector is not None:
+            self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
 
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
@@ -1145,14 +1188,7 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 # Check that adding the request still respects the max_loras constraint.
-                if (
-                    self.lora_config
-                    and request.lora_request
-                    and (
-                        len(scheduled_loras) == self.lora_config.max_loras
-                        and request.lora_request.lora_int_id not in scheduled_loras
-                    )
-                ):
+                if self.lora_config and waiting_lora_blocked(request):
                     # Scheduling would exceed max_loras, skip.
                     skip_request(request_queue)
                     continue
@@ -1199,6 +1235,10 @@ class Scheduler(SchedulerInterface):
                         if request.skip_reading_external_kv:
                             ext_tokens, load_kv_async = 0, False
 
+                        if self.ec_connector is not None and request.mm_features:
+                            self.ec_connector.set_waiting_kv_lookup_blocked(
+                                request, ext_tokens is None
+                            )
                         if ext_tokens is None:
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
@@ -1302,6 +1342,12 @@ class Scheduler(SchedulerInterface):
                         effective_computed_tokens = max(
                             0, num_computed_tokens - self.prefix_replay_tokens
                         )
+                    if (
+                        num_new_local_computed_tokens > 0
+                        and self.kv_cache_manager.defers_hit(new_computed_blocks)
+                    ):
+                        skip_request(request_queue)
+                        continue
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
                         continue
@@ -1334,6 +1380,8 @@ class Scheduler(SchedulerInterface):
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
                 duplicate_encoder_inputs = []
+                publication_inputs = [] if self.is_mm_encoder_only else None
+                evictions = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
 
@@ -1453,12 +1501,14 @@ class Scheduler(SchedulerInterface):
                             new_encoder_compute_budget,
                             external_load_encoder_input,
                             duplicate_encoder_inputs,
-                        ) = self._try_schedule_encoder_inputs(
+                            evictions,
+                        ) = self._plan_encoder_inputs(
                             request,
                             num_computed_tokens,
                             num_new_tokens,
                             encoder_compute_budget,
                             shift_computed_tokens=self.num_prefill_lookahead,
+                            publication_inputs=publication_inputs,
                         )
 
                     # Multi-module MTP: avoid ending a prefill chunk within
@@ -1475,13 +1525,22 @@ class Scheduler(SchedulerInterface):
                         and num_new_tokens < request.num_tokens - num_computed_tokens
                     ):
                         # Encoder cache pressure must not split a prompt that
-                        # requires full prefill. Release references acquired by hits.
-                        self.encoder_cache_manager.free(request)
+                        # requires full prefill.
                         num_new_tokens = 0
 
                     if num_new_tokens == 0:
-                        # The request cannot be scheduled. Requeue it so it does
-                        # not stall the requests behind it.
+                        # The request cannot be scheduled. Release any encoder
+                        # cache hits pinned before num_new_tokens dropped to 0,
+                        # unless queued for mismatch error cleanup.
+                        # Encoder-decoder models skip check_and_update_cache and
+                        # their free() unconditionally adds slots.
+                        if (
+                            request.has_encoder_inputs
+                            and not self.is_encoder_decoder
+                            and request_id not in self.encoder_cache_mismatch_reqs
+                        ):
+                            self.encoder_cache_manager.free(request)
+                        # Requeue it so it does not stall the requests behind it.
                         skip_request(request_queue)
                         continue
 
@@ -1543,8 +1602,8 @@ class Scheduler(SchedulerInterface):
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache
-                    # manager
-                    if request.has_encoder_inputs:
+                    # manager. Encoder-decoder models allocate only after scheduling.
+                    if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
                     break
@@ -1554,6 +1613,10 @@ class Scheduler(SchedulerInterface):
                 # This information is used to determine if a load is
                 # needed for this request.
                 if self.connector is not None:
+                    if load_kv_async and self.kv_checksum is not None:
+                        self.kv_checksum.add_recv(
+                            request, num_computed_tokens, num_external_computed_tokens
+                        )
                     defer_load = (
                         load_kv_async
                         and self.defer_async_loads
@@ -1676,6 +1739,13 @@ class Scheduler(SchedulerInterface):
                     self._inflight_prefills.add(request)
                 self._unreserve_parked(request)
                 # Encoder-related.
+                if publication_inputs and self.ec_connector is not None:
+                    self.ec_connector.commit_cache_publication(
+                        request,
+                        publication_inputs,
+                        num_computed_tokens,
+                        num_computed_tokens + num_new_tokens,
+                    )
                 if encoder_inputs_to_schedule:
                     scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                     if iteration_details is not None:
@@ -1684,9 +1754,10 @@ class Scheduler(SchedulerInterface):
                 if encoder_inputs_to_schedule or external_load_encoder_input:
                     self._allocate_encoder_inputs(
                         request,
-                        (encoder_inputs_to_schedule or [])
-                        + external_load_encoder_input,
+                        encoder_inputs_to_schedule or [],
+                        external_load_encoder_input,
                         duplicate_encoder_inputs,
+                        evictions,
                     )
 
             # re-queue requests skipped in this pass ahead of older skipped items.
@@ -1706,6 +1777,16 @@ class Scheduler(SchedulerInterface):
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
         if not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
+
+        self.encoder_cache_manager.restore_unused_evictions(
+            {
+                mm_hash: size
+                for request in preempted_reqs
+                for mm_hash, size in running_encoder_evictions.get(
+                    request.request_id, ()
+                )
+            }
+        )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -1728,6 +1809,9 @@ class Scheduler(SchedulerInterface):
                 req_to_new_blocks[req.request_id].get_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
+                # Recomputing a failed KV load can roll a request back below them.
+                strip_computed_prompt_embeds=self.connector is None
+                or not self.recompute_kv_load_failures,
             )
             for req in scheduled_new_reqs
         ]
@@ -1839,6 +1923,8 @@ class Scheduler(SchedulerInterface):
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
         if self.connector is not None:
+            if self.kv_checksum is not None:
+                self.kv_checksum.on_scheduled(scheduler_output, self.requests)
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
@@ -1851,6 +1937,12 @@ class Scheduler(SchedulerInterface):
 
         # Build the connector meta for ECConnector
         if self.ec_connector is not None:
+            # Local encodes can be removed by same-step priority preemption.
+            # Reserve their connector saves only after the batch is final.
+            for req_id, input_ids in scheduled_encoder_inputs.items():
+                request = self.requests[req_id]
+                for input_id in input_ids:
+                    self.ec_connector.commit_local_encode(request, input_id)
             ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(
                 scheduler_output
             )
@@ -1858,6 +1950,7 @@ class Scheduler(SchedulerInterface):
 
         # Connector-only block state must not be dispatched to workers.
         scheduler_output.kv_connector_block_state = None
+        scheduler_output.kv_checksums_to_send = None
 
         # Advance the fence only for non-empty steps (those that actually
         # write KV and have their output processed later in update_from_output).
@@ -2159,16 +2252,47 @@ class Scheduler(SchedulerInterface):
     def _allocate_encoder_inputs(
         self,
         request: Request,
-        input_ids: list[int],
+        local_input_ids: list[int],
+        external_load_ids: list[int],
         duplicate_input_ids: list[int],
+        pending_evictions: list[tuple[str, int]],
     ) -> None:
-        for input_id in input_ids:
-            self.encoder_cache_manager.allocate(request, input_id)
-            if self.ec_connector is not None:
-                self.ec_connector.update_state_after_alloc(request, input_id)
+        self.encoder_cache_manager.commit_evictions(pending_evictions)
+        for input_ids, external_load in (
+            (external_load_ids, True),
+            (local_input_ids, False),
+        ):
+            for input_id in input_ids:
+                self.encoder_cache_manager.allocate(request, input_id)
+                if self.ec_connector is not None:
+                    self.ec_connector.on_encoder_cache_allocated(
+                        request, input_id, external_load=external_load
+                    )
 
         for input_id in duplicate_input_ids:
             self.encoder_cache_manager.check_and_update_cache(request, input_id)
+
+    def _plan_encoder_inputs(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        encoder_compute_budget: int,
+        shift_computed_tokens: int,
+        *,
+        publication_inputs: list[int] | None = None,
+    ) -> tuple[list[int], int, int, list[int], list[int], list[tuple[str, int]]]:
+        with self.encoder_cache_manager.plan_evictions() as evictions:
+            inputs = self._try_schedule_encoder_inputs(
+                request,
+                num_computed_tokens,
+                num_new_tokens,
+                encoder_compute_budget,
+                shift_computed_tokens=shift_computed_tokens,
+                pending_evictions=evictions,
+                publication_inputs=publication_inputs,
+            )
+        return (*inputs, evictions)
 
     def _try_schedule_encoder_inputs(
         self,
@@ -2177,6 +2301,9 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         encoder_compute_budget: int,
         shift_computed_tokens: int = 0,
+        *,
+        pending_evictions: list[tuple[str, int]] | None = None,
+        publication_inputs: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
         """Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -2332,6 +2459,23 @@ class Scheduler(SchedulerInterface):
             if curr_embeds_start == curr_embeds_end:
                 continue
 
+            if publication_inputs is not None and self.ec_connector is not None:
+                publication_num_embeds = self.ec_connector.get_cache_publication_rows(
+                    request, i
+                )
+                if publication_num_embeds is not None:
+                    if self._reject_on_encoder_cache_embed_mismatch(
+                        request,
+                        i,
+                        item_identifier,
+                        publication_num_embeds,
+                        num_encoder_embeds,
+                    ):
+                        return [], 0, encoder_compute_budget, [], []
+                    publication_inputs.append(i)
+                    mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
+                    continue
+
             # Earlier allocations may evict a runner hit. If the connector
             # still needs to fetch it, retry admission on the next step.
             needs_readmission = (
@@ -2339,8 +2483,18 @@ class Scheduler(SchedulerInterface):
                 and self.ec_connector is not None
                 and self.ec_connector.requires_encoder_cache_readmission(request, i)
             )
+            load_from_connector = (
+                not needs_readmission
+                and self.ec_connector is not None
+                and self.ec_connector.has_cache_item(item_identifier)
+            )
+            # External loads need cache space but consume no encoder compute.
             if needs_readmission or not self.encoder_cache_manager.can_allocate(
-                request, i, encoder_compute_budget, num_embeds_to_schedule
+                request,
+                i,
+                num_encoder_embeds if load_from_connector else encoder_compute_budget,
+                num_embeds_to_schedule,
+                pending_evictions=pending_evictions,
             ):
                 # The encoder cache is full or the encoder budget is exhausted.
                 # NOTE(woosuk): We assume that the encoder input tokens should
@@ -2361,9 +2515,7 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens = 0
                 break
 
-            if self.ec_connector is not None and self.ec_connector.has_cache_item(
-                item_identifier
-            ):
+            if load_from_connector:
                 mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
                 external_load_encoder_input.append(i)
                 num_embeds_to_schedule += num_encoder_embeds
@@ -2462,6 +2614,9 @@ class Scheduler(SchedulerInterface):
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
+        if kv_connector_output and self.kv_checksum is not None:
+            # Adds the loads that fail verification to failed_recving.
+            self.kv_checksum.update_from_output(kv_connector_output)
         if kv_connector_output and kv_connector_output.failed_recving:
             failed_kv_load_req_ids.update(
                 self._handle_failed_recving(kv_connector_output.failed_recving)
@@ -2840,10 +2995,10 @@ class Scheduler(SchedulerInterface):
 
         # collect KV cache events from connector
         if self.connector is not None:
-            connector_events = self.connector.take_events()
+            connector_events = list(self.connector.take_events())
             if connector_events:
                 if events is None:
-                    events = list(connector_events)
+                    events = connector_events
                 else:
                     events.extend(connector_events)
 
@@ -3096,15 +3251,17 @@ class Scheduler(SchedulerInterface):
         scheduled_encoder_inputs: dict[str, list[int]],
     ) -> dict[str, dict[int, MultiModalKwargsItem | None]]:
         # Installations (including resume/streaming) replace worker features.
-        # SHM descriptors follow the processor cache's separate ACK protocol;
-        # EngineCore cannot replay their resolved tensors.
+        # SHM descriptors and their aliases retain their worker-side payload;
+        # EngineCore cannot replay the resolved tensors.
         for new_request in new_requests:
             if not new_request.mm_features:
                 continue
             self._pending_encoder_input_ids[new_request.req_id] = {
                 i
                 for i, feature in enumerate(new_request.mm_features)
-                if feature.data is not None and "address" not in feature.data
+                if feature.data is not None
+                and "address" not in feature.data
+                and feature.shm_encoder_input_source is None
             }
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
@@ -3117,11 +3274,13 @@ class Scheduler(SchedulerInterface):
             if not pending and not encoding:
                 continue
             for input_id in encoding:
-                data = request.mm_features[input_id].data
+                feature = request.mm_features[input_id]
+                data = feature.data
                 if (
                     input_id not in pending
                     and data is not None
                     and "address" not in data
+                    and feature.shm_encoder_input_source is None
                 ):
                     # A running request may rewind without being reinstalled.
                     updates.setdefault(req_id, {})[input_id] = data
@@ -3784,6 +3943,8 @@ class Scheduler(SchedulerInterface):
                 **kv_xfer_params,
                 MROPE_POSITION_DELTA_KEY: request.mrope_position_delta,
             }
+        if self.kv_checksum is not None:
+            self.kv_checksum.request_finished(request, kv_xfer_params)
         return delay_free or partial_tail_delay, kv_xfer_params
 
     def _request_remaining_blocks(self, request: Request) -> int:
