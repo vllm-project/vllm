@@ -211,7 +211,7 @@ async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
             boxed_test_future(generate_hello_until_aborted(dealer, push))
         })
         .await;
-    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), Some(1024));
     let mut request = TextRequest::for_test();
     request.prompt = Prompt::Text("hello".to_string());
     request.decode_options.stop_strings = Some(vec!["ll".to_string()]);

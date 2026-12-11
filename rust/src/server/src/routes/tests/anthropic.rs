@@ -499,7 +499,7 @@ async fn messages_render_matches_the_prompt_messages_prefills() {
         model: "backend-model".to_string(),
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: None,
-        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), None),
         chat: ChatRequestProcessor::new(backend.clone(), None, None),
         lora_modules: Vec::new(),
     }));
