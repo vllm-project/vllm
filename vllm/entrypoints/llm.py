@@ -126,7 +126,7 @@ class LLM(
         enable_extensible_kv_cache: Reserve the KV cache address range with
             device virtual memory and commit physical pages after warmup, so
             the cache is sized from the memory actually free after CUDA graph
-            capture. Defaults to on for CUDA and ROCm.
+            capture. Defaults to on for CUDA and ROCm (off on XPU).
         cpu_offload_gb: The size (GiB) of CPU memory to use for offloading
             the model weights. This virtually increases the GPU memory space
             you can use to hold the model weights, at the cost of CPU-GPU data
@@ -860,6 +860,10 @@ class LLM(
         return self.llm_engine.reset_prefix_cache(
             reset_running_requests, reset_connector
         )
+
+    def reset_encoder_cache(self) -> None:
+        """Drop cached encoder outputs, e.g. after a weight update."""
+        self.llm_engine.reset_encoder_cache()
 
     def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True

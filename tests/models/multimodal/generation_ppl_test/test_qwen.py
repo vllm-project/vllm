@@ -47,6 +47,40 @@ MODELS = [
         32,
         {"enable_prefix_caching": False},
     ),
+    # hf_ppl comes from the HF model on the inputs vLLM processes.
+    (
+        GenerateModelInfo(
+            "rednote-hilab/dots.ocr",
+            trust_remote_code=True,
+            image_token_id=151665,
+            image_placeholder="<|img|><|imgpad|><|endofimg|>",
+            hf_ppl=21.422902558055817,
+        ),
+        28,
+        {},
+    ),
+    (
+        GenerateModelInfo(
+            "xlangai/OpenCUA-7B",
+            revision="refs/pr/10",
+            trust_remote_code=True,
+            image_token_id=151664,
+            image_placeholder="<|media_begin|>image<|media_content|><|media_placeholder|><|media_end|>",
+            hf_ppl=35.174631611564386,
+        ),
+        28,
+        {},
+    ),
+    (
+        GenerateModelInfo(
+            "LiquidAI/LFM3-VL-2B",
+            image_token_id=125030,
+            image_placeholder="<|vision_start|><|image|><|vision_end|>",
+            hf_ppl=16.04661055057125,
+        ),
+        32,
+        {},
+    ),
 ]
 
 

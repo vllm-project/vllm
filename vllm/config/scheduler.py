@@ -12,6 +12,7 @@ from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 if TYPE_CHECKING:
+    from vllm.config.speculative import SpeculativeConfig
     from vllm.v1.core.sched.interface import SchedulerInterface
 
 logger = init_logger(__name__)
@@ -249,6 +250,30 @@ class SchedulerConfig:
     already-admitted prompt, so a long prompt can take up to N times as many
     steps to finish prefilling."""
 
+    enable_prefill_hold: bool = False
+    """Hold prefills across data-parallel MoE ranks and release them together.
+
+    With DP attention + EP all ranks step in lockstep, so a prefill on any rank
+    slows every rank's decodes. When enabled, all ranks coordinate to hold
+    prefills briefly and run them in the same steps.
+
+    Requires data parallelism on a MoE model, cannot be combined with
+    `prefill_schedule_interval`, and performs a per-step DP CPU all-reduce
+    (overriding `dp_sync_interval`)."""
+
+    prefill_hold_ttft_weight: float = Field(default=1.0, gt=0)
+    """Weight of waiting requests' TTFT against running decodes' stall time
+    under `enable_prefill_hold`; the main control of how long prefills are
+    held. At 1.0 (the default), the hold targets end-to-end latency. Higher
+    values hold less (favouring TTFT, including at low arrival rates); lower
+    values hold longer (favouring ITL)."""
+
+    prefill_hold_max_wait: float = Field(default=1.0, gt=0)
+    """Longest a hold under `enable_prefill_hold` may last, in seconds. A
+    backstop: holds usually end sooner on `prefill_hold_ttft_weight`. A prompt
+    that takes several steps to prefill can be held this long before each of
+    them."""
+
     cache_aware_admission_window: int = Field(default=0, ge=0)
     """Look-ahead window for cache-aware admission. Within the first N waiting
     requests, those whose prefix is already in the KV cache are admitted ahead
@@ -364,6 +389,9 @@ class SchedulerConfig:
             "scheduler_reserve_full_isl",
             "watermark",
             "prefill_schedule_interval",
+            "enable_prefill_hold",
+            "prefill_hold_ttft_weight",
+            "prefill_hold_max_wait",
             "async_scheduling",
             "stream_interval",
         }
@@ -396,7 +424,40 @@ class SchedulerConfig:
                 self.max_num_batched_tokens,
             )
 
+        if self.enable_prefill_hold and self.prefill_schedule_interval > 1:
+            raise ValueError(
+                "enable_prefill_hold cannot be combined with "
+                "prefill_schedule_interval > 1."
+            )
+
         self.verify_max_model_len(max_model_len)
+
+    def max_unchunked_prompt_len(
+        self,
+        speculative_config: "SpeculativeConfig | None" = None,
+        is_mm_encoder_only: bool = False,
+    ) -> int | None:
+        """Longest prompt that fits in one scheduling step, or None when
+        prompts may be split across steps.
+
+        The step also reserves the draft slots of speculative decoding.
+        `long_prefill_token_threshold` does not lower this limit: the scheduler
+        applies it only with chunked prefill. The scheduler does not hold back
+        multimodal encoder-only requests, so they have no limit.
+        """
+        if self.enable_chunked_prefill or is_mm_encoder_only:
+            return None
+        num_draft_slots = (
+            speculative_config.max_num_new_slots_for_drafting
+            if speculative_config is not None
+            else 0
+        )
+        budget = (
+            self.max_num_scheduled_tokens
+            if self.max_num_scheduled_tokens is not None
+            else self.max_num_batched_tokens
+        )
+        return min(budget, self.max_num_batched_tokens - num_draft_slots)
 
     def verify_max_model_len(self, max_model_len: int) -> Self:
         if (
