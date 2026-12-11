@@ -14,7 +14,6 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Collection, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from enum import IntEnum
 from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Any, Final
 
@@ -50,9 +49,28 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetric,
     PromMetricT,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
+    LeaseHeartbeat,
+    MooncakeConnectorMetadata,
+    PullReqMeta,
+    PushReqMeta,
+    ReqId,
+    SendBlockMeta,
+    TransferId,
+    WorkerKey,
+    _get_kv_lease_duration,
+    _get_layerwise_transfer_interval,
+    _use_layerwise,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import (
     MooncakeBootstrapServer,
     RegisterWorkerPayload,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
+    MooncakeLeaseHeartbeat,
+    MooncakeXferMetadata,
+    MooncakeXferResponse,
+    MooncakeXferResponseStatus,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.stats import (
     MooncakeKVConnectorStats,
@@ -154,7 +172,6 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
     from vllm.v1.request import Request
 
-WorkerKey = tuple[str, int, int, int]
 BlockRuns = dict[tuple[int, tuple[int, ...]], tuple[np.ndarray, ...]]
 
 
@@ -165,9 +182,6 @@ def _concat_transfer_arrays(chunks: list[NDArray[np.uint64]]) -> NDArray[np.uint
         return chunks[0]
     return np.concatenate(chunks)
 
-
-ReqId = str  # Internal scheduler request ID
-TransferId = str  # KV transfer coordination ID (shared by P/D)
 
 # Follow NIXL (`nixl/base_worker.py`): HMA packed pages can put more than one
 # KV group on a single allocation. group_index=-1 flattens every group's block
@@ -678,207 +692,12 @@ def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
     return None
 
 
-class MooncakeXferMetadata(
-    msgspec.Struct,
-    omit_defaults=True,  # type: ignore[call-arg]
-):
-    remote_hostname: str
-    remote_port: int
-    remote_tp_size: int
-    remote_tp_rank: int
-    req_blocks: dict[ReqId, tuple[TransferId, list[list[int]]]]
-    kv_caches_base_addr: list[int]
-    block_lens: list[int]
-    kv_block_lens: list[int]
-    registered_layer_names: list[str] = msgspec.field(default_factory=list)
-    registered_layer_indices: list[int] = msgspec.field(default_factory=list)
-    registered_group_indices: list[int] = msgspec.field(default_factory=list)
-    # Parallel to registered regions. Each entry is the groups that share
-    # that region. Empty means the peer did not send the field.
-    registered_shared_group_ids: list[list[int]] = msgspec.field(default_factory=list)
-    # Byte offset of each registered view from its block row. -1 means the
-    # peer did not send the field, so the run must not be promoted.
-    registered_row_offsets: list[int] = msgspec.field(default_factory=list)
-    remote_pp_size: int = 1
-    # Random per register_kv_caches, so ids never repeat across restarts.
-    # 0 means the peer sends the layout on every pull.
-    layout_id: int = 0
-    requires_draft_context_kv: bool = False
-
-    remote_engine_id: str = ""
-    remote_pp_rank: int = 0
-    remote_pcp_rank: int = 0
-    remote_pcp_size: int = 1
-    cache_specs: dict[str, str] = msgspec.field(default_factory=dict)
-    logical_block_size: int = 0
-    kernel_block_size: int = 0
-    protocol_version: int = 0
-    # Per-request token counts assigned to this connector by D's scheduler.
-    # Independent of layout caching; zero means a release-only notification.
-    req_num_external_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
-
-    @property
-    def worker_key(self) -> WorkerKey:
-        return (
-            self.remote_engine_id,
-            self.remote_tp_rank,
-            self.remote_pp_rank,
-            self.remote_pcp_rank,
-        )
-
-
-class MooncakeXferResponseStatus(IntEnum):
-    # Transfer finished
-    FINISH = 0
-    # Continue to receive
-    CONTINUE = 1
-    # Something wrong, see err_msg
-    ERROR = 2
-    # P does not hold the layout for this layout_id; resend it.
-    # Only sent for pulls with a nonzero layout_id and no layout.
-    LAYOUT_MISS = 3
-
-
-class MooncakeXferResponse(
-    msgspec.Struct,
-    omit_defaults=True,  # type: ignore[call-arg]
-):
-    status: MooncakeXferResponseStatus
-    ok_reqs: list[ReqId] | None = None
-    err_reqs: list[ReqId] | None = None
-    err_msg: str | None = None
-    # The pull's layout_id once P holds that layout. D omits the layout only
-    # after seeing it, so a P that predates this field always gets it.
-    layout_id: int = 0
-    covered_layers: list[str] = msgspec.field(default_factory=list)
-    # Producer KV checksums of ok_reqs, keyed by decode req id.
-    kv_checksums: dict[ReqId, bytes] | None = None
-
-
-class MooncakeLeaseHeartbeat(
-    msgspec.Struct,
-    omit_defaults=True,  # type: ignore[call-arg]
-):
-    """Sent by D to renew P's lease on KV blocks that D has not pulled yet.
-
-    It shares P's side channel with pulls. A pull decodes as a heartbeat with
-    no transfer ids, because msgspec skips the fields it does not know.
-    """
-
-    lease_transfer_ids: list[TransferId] = msgspec.field(default_factory=list)
-
-
-@dataclass(slots=True)
-class LeaseHeartbeat:
-    """Transfers that one P engine holds for this D engine under a lease."""
-
-    remote_bootstrap_addr: str
-    transfer_ids: list[TransferId]
-
-
-def _get_kv_lease_duration(kv_transfer_config: KVTransferConfig) -> float | None:
-    """Return `kv_lease_duration` in seconds, or None when leases are off."""
-    duration = kv_transfer_config.get_from_extra_config("kv_lease_duration", None)
-    if duration is None:
-        return None
-    duration = float(duration)
-    if duration <= 0:
-        raise ValueError(f"kv_lease_duration must be positive, got {duration}.")
-    return duration
-
-
-@dataclass(slots=True)
-class PullReqMeta:
-    d_req_id: ReqId
-    transfer_id: TransferId
-    local_block_ids: list[list[int]]
-    remote_engine_id: EngineId
-    remote_bootstrap_addr: str
-    # Set expire time to avoid infinitely sending requests.
-    expire_time: float = float("inf")
-    # Designed for one D pairing to multiple P
-    pull_tasks_count: int = 0
-    # A failure is sticky; still settle later peer results before releasing
-    # destination blocks to prevent write-after-free from delayed peer writes.
-    failed: bool = False
-    num_external_tokens: int = 0
-
-
-@dataclass(slots=True)
-class SendBlockMeta:
-    p_req_id: ReqId
-    transfer_id: TransferId
-    local_block_ids: list[list[int]]
-    ready: asyncio.Event
-    expire_time: float = float("inf")
-    need_send: int = 0
-    sent: int = 0
-    sending: int = 0
-    kv_checksums: bytes | None = None
-
-
-class MooncakeConnectorMetadata(KVConnectorMetadata):
-    def __init__(self):
-        # Use (engine_id, dp_rank) to group reqs with same dp.
-        # See comments in MooncakeBootstrapServer.
-        self.reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]] = defaultdict(dict)
-        self.reqs_to_send: dict[ReqId, tuple[TransferId, list[list[int]]]] = {}
-        self.reqs_not_processed: set[TransferId] = set()
-        # KV checksums of finished reqs_to_send, sent to D with their KV.
-        self.kv_checksums: dict[ReqId, bytes] = {}
-        # D side: lease renewals to send this step, by remote P engine.
-        self.lease_heartbeats: dict[EngineId, LeaseHeartbeat] = {}
-        self.requests: tuple[PushReqMeta, ...] = ()
-        self.aborted_reqs: dict[ReqId, TransferId] = {}
-        self.finished_req_ids: set[str] = set()
-        self.preempted_req_ids: set[str] = set()
-
-    def add_new_req(
-        self,
-        request_id: ReqId,
-        local_block_ids: list[list[int]],
-        kv_transfer_params: dict[str, Any],
-        load_remote_cache: bool = True,
-        num_external_tokens: int = 0,
-    ):
-        transfer_id = kv_transfer_params["transfer_id"]
-        if load_remote_cache:
-            remote_engine_id = kv_transfer_params["remote_engine_id"]
-            self.reqs_to_recv[remote_engine_id][request_id] = PullReqMeta(
-                d_req_id=request_id,
-                local_block_ids=local_block_ids,
-                remote_engine_id=remote_engine_id,
-                remote_bootstrap_addr=kv_transfer_params["remote_bootstrap_addr"],
-                transfer_id=transfer_id,
-                num_external_tokens=num_external_tokens,
-            )
-        else:
-            self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
-
-
 def _drain(items: set[ReqId]) -> set[ReqId]:
     """Empty a set that other threads may be adding to."""
     drained: set[ReqId] = set()
     while items:
         drained.add(items.pop())
     return drained
-
-
-def _use_layerwise(config: KVTransferConfig | None) -> bool:
-    assert config is not None
-    mode = config.get_from_extra_config("transfer_mode", "request")
-    if mode not in ("request", "layerwise"):
-        raise ValueError("Mooncake transfer_mode must be request or layerwise")
-    return mode == "layerwise"
-
-
-def _get_layerwise_transfer_interval(config: KVTransferConfig) -> int:
-    interval = config.get_from_extra_config("layerwise_transfer_interval", 1)
-    if type(interval) is not int or interval < 1:
-        raise ValueError(
-            "Mooncake layerwise_transfer_interval must be a positive integer"
-        )
-    return interval
 
 
 def _validate_layerwise_config(
@@ -997,16 +816,6 @@ def _build_state_block_slice(
     if len(src) < len(dst):
         raise ValueError("Producer is missing required recurrent state slots")
     return _BlockSlice(src[-len(dst) :] if dst else (), dst, token_end)
-
-
-@dataclass(frozen=True)
-class PushReqMeta:
-    req_id: str
-    transfer_id: str
-    block_ids: tuple[tuple[int, ...], ...]
-    scheduled_end_tokens: int
-    num_prompt_tokens: int
-    num_computed_tokens: int = 0
 
 
 @dataclass(frozen=True)
