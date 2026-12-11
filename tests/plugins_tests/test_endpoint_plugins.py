@@ -617,19 +617,22 @@ def test_non_positive_stop_timeout_is_refused(timeout: str):
     [
         pytest.param(("--endpoint-plugin-drain-timeout=-1",), id="negative"),
         pytest.param(
-            ("--shutdown-timeout=2", "--endpoint-plugin-drain-timeout=3"),
-            id="above_shutdown_timeout",
+            ("--shutdown-timeout=2", "--endpoint-plugin-drain-timeout=2"),
+            id="equal_to_shutdown_timeout",
+        ),
+        pytest.param(
+            ("--endpoint-plugin-drain-timeout=0",), id="zero_shutdown_timeout"
         ),
     ],
 )
 def test_drain_timeout_outside_shutdown_timeout_is_refused(cli_args: tuple[str, ...]):
-    """The server refuses a drain time limit that is negative or exceeds
-    `--shutdown-timeout` before it loads the model."""
+    """The server refuses a drain time limit that is negative or leaves engine
+    shutdown no time before it loads the model."""
     args = _build_args(*cli_args)
     with pytest.raises(
         ValueError,
-        match="--endpoint-plugin-drain-timeout must be between 0 and "
-        "--shutdown-timeout",
+        match="--endpoint-plugin-drain-timeout requires a positive "
+        "--shutdown-timeout and must be at least 0 and less than it",
     ):
         validate_parsed_serve_args(args)
 
@@ -1699,16 +1702,21 @@ async def test_ready_returning_a_coroutine_is_not_ready_and_closed(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_non_bool_ready_result_is_not_ready_and_logged_once(
-    monkeypatch, plugin_logs
+@pytest.mark.parametrize(
+    "result, problem",
+    [
+        pytest.param(1, "must return a bool", id="non-bool"),
+        pytest.param(RuntimeError("x"), "raised RuntimeError", id="raises"),
+    ],
+)
+async def test_failed_ready_is_not_ready_and_logged_once(
+    monkeypatch, plugin_logs, result, problem
 ):
-    name = "truthy_ready_plugin"
-    assert await _probe_ready(monkeypatch, _ReadyPlugin(1, name)) == [503, 503]
+    """`ready` runs for every probe, so a failure is reported once per plugin."""
+    name = f"failed_ready_plugin_{type(result).__name__}"
+    assert await _probe_ready(monkeypatch, _ReadyPlugin(result, name)) == [503, 503]
     assert _messages(plugin_logs, name) == [
-        (
-            f"Endpoint plugin {name}: `ready` must return a bool; "
-            "treating the plugin as not ready"
-        )
+        f"Endpoint plugin {name}: `ready` {problem}; treating the plugin as not ready"
     ]
 
 
@@ -1795,8 +1803,7 @@ async def test_drain_timeout_isolates_errors_and_settles_peers(
     assert events.index("settled:healthy") < events.index("settled:hanging")
     assert events.index("settled:hanging") < events.index("engine_shutdown")
     assert events.index("engine_shutdown") < events.index("stop:error")
-    assert engine.shutdown_allowance is not None
-    assert 0 < engine.shutdown_allowance <= 0.5
+    assert engine.shutdown_allowance == 0.5
     assert _messages(plugin_logs, "deadline") == [
         (
             "Endpoint plugin drain deadline expired; cancelling drains still "
@@ -1810,7 +1817,7 @@ async def test_drain_past_half_the_shutdown_timeout_leaves_engine_the_rest(
     monkeypatch,
 ):
     """Plugin drains get the first half of `--shutdown-timeout`: a drain still
-    running then is cancelled, and engine shutdown gets the remainder."""
+    running then is cancelled, and engine shutdown gets the other half."""
     events: list[str] = []
     plugin = _DrainPlugin(events)
     engine = _ServingEngineClient(events, shutdown_timeout=1)
@@ -1820,15 +1827,14 @@ async def test_drain_past_half_the_shutdown_timeout_leaves_engine_the_rest(
         await _wait_closed(task)
     assert not plugin.release.is_set()
     assert events == ["drain:drain", "settled:drain", "engine_shutdown", "stop:drain"]
-    assert engine.shutdown_allowance is not None
-    assert 0 < engine.shutdown_allowance <= 0.5
+    assert engine.shutdown_allowance == 0.5
 
 
 @pytest.mark.asyncio
 async def test_drain_past_the_drain_timeout_leaves_engine_the_rest(monkeypatch):
     """`--endpoint-plugin-drain-timeout` replaces the half split: a drain still
     running after 1 of 3 seconds is cancelled, and engine shutdown gets the
-    remaining 2 seconds rather than 1.5."""
+    other 2 seconds rather than 1.5."""
     events: list[str] = []
     plugin = _DrainPlugin(events)
     engine = _ServingEngineClient(events, shutdown_timeout=3)
@@ -1843,8 +1849,7 @@ async def test_drain_past_the_drain_timeout_leaves_engine_the_rest(monkeypatch):
         await _wait_closed(task)
     assert not plugin.release.is_set()
     assert events == ["drain:drain", "settled:drain", "engine_shutdown", "stop:drain"]
-    assert engine.shutdown_allowance is not None
-    assert 1.5 < engine.shutdown_allowance <= 2
+    assert engine.shutdown_allowance == 2
 
 
 @pytest.mark.asyncio
@@ -1853,7 +1858,8 @@ async def test_drain_deadline_warning_is_logged_before_drains_settle(
 ):
     """The warning names the drains still running when the deadline expires,
     before they are cancelled, so a drain that ignores cancellation is named
-    while it holds shutdown."""
+    while it holds shutdown. Settling after the whole `--shutdown-timeout`
+    still leaves engine shutdown its share."""
     events: list[str] = []
     release = asyncio.Event()
 
@@ -1878,11 +1884,13 @@ async def test_drain_deadline_warning_is_logged_before_drains_settle(
                 while _messages(plugin_logs, "deadline") != [warning]:
                     await asyncio.sleep(0.01)
             assert events == []
+            await asyncio.sleep(0.5)
             release.set()
             await _wait_closed(task)
     finally:
         release.set()
     assert events == ["settled:ignores", "engine_shutdown", "stop:ignores"]
+    assert engine.shutdown_allowance == 0.5
 
 
 @pytest.mark.asyncio

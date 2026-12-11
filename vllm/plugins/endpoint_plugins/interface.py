@@ -238,7 +238,6 @@ async def init_endpoint_plugins_state(
     engine (see `init_render_app_state`). Plugins must handle a `None`
     `engine_client` themselves (see `EndpointPlugin.init_state`).
     """
-    state.draining = False
     for plugin in getattr(state, "endpoint_plugins", []):
         await plugin.init_state(engine_client, state, args)
 
@@ -477,8 +476,14 @@ def _endpoint_plugin_ready(plugin: SupportsReady, name: str, state: State) -> bo
     start = time.perf_counter()
     try:
         result = plugin.ready(state)
-    except Exception:
-        logger.exception("Endpoint plugin %s readiness failed", name)
+    except Exception as e:
+        logger.error_once(
+            "Endpoint plugin %s: `ready` raised %s; treating the plugin as not ready",
+            name,
+            type(e).__name__,
+            scope="process",
+        )
+        logger.debug("Endpoint plugin %s: `ready` failed", name, exc_info=True)
         return False
     if time.perf_counter() - start > _SLOW_READY_MS / 1000:
         logger.warning_once(
@@ -501,12 +506,17 @@ def _endpoint_plugin_ready(plugin: SupportsReady, name: str, state: State) -> bo
     return False
 
 
-async def drain_endpoint_plugins(state: State, deadline: float) -> None:
-    """Close plugin admission and drain concurrently against a monotonic deadline."""
-    state.draining = True
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return
+async def drain_endpoint_plugins(state: State, shutdown_timeout: float) -> float:
+    """Run plugin drains concurrently in their share of `shutdown_timeout`, once
+    the caller has set `state.draining`. Return the seconds left for engine
+    shutdown, never less than the engine's share."""
+    start = time.monotonic()
+    drain_timeout = getattr(
+        getattr(state, "args", None), "endpoint_plugin_drain_timeout", None
+    )
+    if drain_timeout is None:
+        drain_timeout = shutdown_timeout / 2
+    deadline = start + drain_timeout
 
     async def drain(plugin: SupportsDrain, name: str) -> None:
         try:
@@ -514,19 +524,20 @@ async def drain_endpoint_plugins(state: State, deadline: float) -> None:
         except Exception:
             logger.exception("Endpoint plugin %s failed to drain", name)
 
-    plugins: list[EndpointPlugin] = getattr(state, "started_endpoint_plugins", [])
+    plugins: list[EndpointPlugin] = (
+        getattr(state, "started_endpoint_plugins", []) if drain_timeout > 0 else []
+    )
     tasks = {
         asyncio.create_task(drain(plugin, plugin.name)): plugin.name
         for plugin in plugins
         if isinstance(plugin, SupportsDrain)
     }
-    if not tasks:
-        return
     cancelled = False
-    try:
-        await asyncio.wait(tasks, timeout=remaining)
-    except asyncio.CancelledError:
-        cancelled = True
+    if tasks:
+        try:
+            await asyncio.wait(tasks, timeout=drain_timeout)
+        except asyncio.CancelledError:
+            cancelled = True
     pending = [task for task in tasks if not task.done()]
     if pending and not cancelled:
         logger.warning(
@@ -545,6 +556,8 @@ async def drain_endpoint_plugins(state: State, deadline: float) -> None:
         pending = [task for task in pending if not task.done()]
     if cancelled:
         raise asyncio.CancelledError
+    elapsed = time.monotonic() - start
+    return max(shutdown_timeout - drain_timeout, shutdown_timeout - elapsed)
 
 
 # Plugin tasks whose `stop` outlived the time limit, referenced until they end.
@@ -609,7 +622,7 @@ async def stop_endpoint_plugins(state: State) -> None:
                 # Repeated lifespan cancellations must not release session owners.
                 pass
             except Exception:
-                logger.exception("Endpoint plugin shutdown failed")
+                logger.exception("API server shutdown failed before plugin stop")
     started: list[EndpointPlugin] = getattr(state, "started_endpoint_plugins", [])
     lifecycles: list[_PluginLifecycle | None] = getattr(
         state, "endpoint_plugin_lifecycles", []

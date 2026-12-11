@@ -574,8 +574,8 @@ class VllmConfig:
     remaining requests are aborted once the timeout is reached. Endpoint plugin
     drains still running after `--endpoint-plugin-drain-timeout` seconds
     (default half of this time) are cancelled; the engine gets the time that
-    remains. A drain that ignores cancellation can delay engine
-    shutdown until the process is killed.
+    remains, and at least the part not given to drains. A drain that ignores
+    cancellation can delay engine shutdown until the process is killed.
     """
 
     def compile_factors(self, include_version: bool = True) -> CompileFactors:

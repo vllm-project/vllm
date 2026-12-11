@@ -413,9 +413,9 @@ class FrontendArgs(BaseFrontendArgs):
     during shutdown. Must be positive."""
     endpoint_plugin_drain_timeout: int | None = None
     """Total seconds that endpoint plugin drains may run during shutdown, out of
-    `--shutdown-timeout`. Must be between 0 and `--shutdown-timeout`. If unset,
-    drains get half of `--shutdown-timeout`. Engine shutdown gets the time that
-    remains."""
+    `--shutdown-timeout`. Must be at least 0 and less than `--shutdown-timeout`.
+    If unset, drains get half of `--shutdown-timeout`. Engine shutdown gets the
+    time that remains, and at least the part not given to drains."""
 
     @classmethod
     def _customize_cli_kwargs(
@@ -603,11 +603,11 @@ def validate_parsed_serve_args(args: argparse.Namespace):
 
     drain_timeout = getattr(args, "endpoint_plugin_drain_timeout", None)
     if drain_timeout is not None and not (
-        0 <= drain_timeout <= getattr(args, "shutdown_timeout", 0)
+        0 <= drain_timeout < getattr(args, "shutdown_timeout", 0)
     ):
         raise ValueError(
-            "Error: --endpoint-plugin-drain-timeout must be between 0 and "
-            "--shutdown-timeout."
+            "Error: --endpoint-plugin-drain-timeout requires a positive "
+            "--shutdown-timeout and must be at least 0 and less than it."
         )
 
     if getattr(args, "enable_per_request_metrics", False) and getattr(

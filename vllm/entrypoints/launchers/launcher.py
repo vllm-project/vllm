@@ -5,7 +5,6 @@ import asyncio
 import contextlib
 import signal
 import socket
-import time
 from collections.abc import Callable, Generator, MutableSequence
 from functools import partial
 from typing import Any
@@ -305,32 +304,9 @@ async def serve_http(
             else getattr(app.state, "vllm_config", None)
         )
         timeout = vllm_config.shutdown_timeout if vllm_config is not None else 0
-        start = time.monotonic()
-        deadline = start + timeout
-        # Plugin drains get the first part (by default half); engine shutdown
-        # gets the rest.
-        drain_timeout = getattr(
-            getattr(app.state, "args", None), "endpoint_plugin_drain_timeout", None
-        )
-        if drain_timeout is None:
-            drain_timeout = timeout / 2
-        drain_deadline = start + min(max(drain_timeout, 0), timeout)
-        drain = loop.create_task(drain_endpoint_plugins(app.state, drain_deadline))
-        cancelled = False
-        # Like a TaskGroup, defer repeated cancellation until the drain settles.
-        while not drain.done():
-            try:
-                await asyncio.wait((drain,))
-            except asyncio.CancelledError:
-                if not cancelled:
-                    drain.cancel()
-                cancelled = True
-        if cancelled:
-            raise asyncio.CancelledError
-        drain.result()
+        remaining = await drain_endpoint_plugins(app.state, timeout)
 
         if engine_client is not None:
-            remaining = max(0.0, deadline - time.monotonic())
             mode = "abort" if remaining == 0 else "drain"
 
             logger.info(
