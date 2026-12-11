@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
 )
@@ -101,9 +100,8 @@ def _mega_moe_block(
     """An SM100 MiniMax-M3.1 MoE block on MegaMoE with an MXFP8 shared expert."""
     if not current_platform.is_device_capability_family(100):
         pytest.skip("DeepGEMM NVFP4 MegaMoE requires SM100")
-    from vllm.config.eplb import EPLBConfig
-
     from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+    from vllm.config.eplb import EPLBConfig
     from vllm.config.kernel import KernelConfig
     from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
     from vllm.models.minimax_m3.nvidia.model import MiniMaxM3MoE
@@ -297,10 +295,9 @@ def test_mega_moe_block_matches_the_qat_reference(
 def test_mega_moe_block_with_eplb_redundant_experts_matches_reference(dist_init):
     """Enabling EPLB with redundant experts loads both primary and replica
     slots, records token loads on replicas, and preserves exact output."""
+    from vllm.distributed.eplb.eplb_state import EplbState
     from vllm.third_party.deep_gemm.utils import per_token_cast_to_fp8
     from vllm.third_party.deep_gemm.utils.nvfp4 import per_token_cast_to_nvfp4
-
-    from vllm.distributed.eplb.eplb_state import EplbState
 
     torch.manual_seed(7)
     num_redundant = 2
@@ -385,14 +382,13 @@ def test_minimax_m3_causal_lm_and_vl_register_with_eplb(dist_init, tmp_path):
     """`MiniMaxM3SparseForCausalLM` and `MiniMaxM3SparseForConditionalGeneration`
     expose `MixtureOfExperts` under `--enable-eplb`."""
     from transformers import MiniMaxM3VLConfig, MiniMaxM3VLTextConfig
-    from vllm.config.eplb import EPLBConfig
-
     from vllm.config import (
         ModelConfig,
         ParallelConfig,
         VllmConfig,
         set_current_vllm_config,
     )
+    from vllm.config.eplb import EPLBConfig
     from vllm.config.kernel import KernelConfig
     from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
     from vllm.model_executor.models.interfaces import (
@@ -487,3 +483,61 @@ def test_minimax_m3_causal_lm_and_vl_register_with_eplb(dist_init, tmp_path):
         MiniMaxM3SparseForCausalLM(vllm_config=vcfg_elastic)
     with pytest.raises(NotImplementedError):
         lm_on.update_physical_experts_metadata(12, 12)
+
+
+def test_minimax_m3_fused_moe_allows_uneven_ep_when_eplb_disabled(
+    dist_init, monkeypatch
+):
+    """FusedMoE allows `num_experts % ep_size != 0` when `--enable-eplb` is off,
+    and rejects it via `FusedMoEFactory` only when `--enable-eplb` is on."""
+    import vllm.distributed.parallel_state as parallel_state
+    from transformers import MiniMaxM3VLTextConfig
+    from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+    from vllm.models.minimax_m3.nvidia.model import MiniMaxM3MoE
+
+    from tests.single_rank_group import SingleRankGroup
+
+    class _ThreeRankEpGroup(SingleRankGroup):
+        world_size = 3
+        rank_in_group = 2
+        is_first_rank = False
+
+        def rank(self) -> int:
+            return 2
+
+        def size(self) -> int:
+            return 3
+
+    ep_group = _ThreeRankEpGroup()
+    monkeypatch.setattr(parallel_state, "_EP", ep_group)
+    monkeypatch.setattr(parallel_state, "_DP", ep_group)
+
+    text_cfg = MiniMaxM3VLTextConfig(
+        hidden_size=512,
+        intermediate_size=256,
+        num_local_experts=8,
+        num_experts_per_tok=2,
+    )
+
+    def make_moe(enable_eplb: bool) -> MiniMaxM3MoE:
+        vcfg = VllmConfig(
+            parallel_config=ParallelConfig(
+                data_parallel_size=3,
+                enable_expert_parallel=True,
+                enable_eplb=enable_eplb,
+            )
+        )
+        vcfg.scheduler_config.max_num_batched_tokens = 256
+        with set_current_vllm_config(vcfg), torch.device("meta"):
+            return MiniMaxM3MoE(text_cfg, layer_id=0, use_mega_moe=False)
+
+    moe_off = make_moe(enable_eplb=False)
+    assert moe_off.n_physical_experts == 8
+    assert (
+        moe_off.n_local_physical_experts
+        == moe_off.experts.routed_experts.local_num_experts
+        == 2
+    )
+
+    with pytest.raises(ValueError, match="even distribution of experts"):
+        make_moe(enable_eplb=True)

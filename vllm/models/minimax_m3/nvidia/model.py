@@ -23,12 +23,7 @@ from transformers import PreTrainedConfig
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import (
-    CacheConfig,
-    ParallelConfig,
-    VllmConfig,
-    get_current_vllm_config,
-)
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -299,27 +294,6 @@ def _row_parallel_reduce_scatter(
 MEGA_MOE_FC2_INPUT_SCALE = 1.0 / 16.0
 
 
-def mega_moe_expert_counts(
-    num_experts: int,
-    ep_size: int,
-    parallel_config: ParallelConfig,
-) -> tuple[int, int, int]:
-    """Redundant, physical and per-EP-rank expert counts for a MoE layer."""
-    num_redundant = (
-        (parallel_config.eplb_config.num_redundant_experts or 0)
-        if parallel_config.enable_eplb
-        else 0
-    )
-    num_physical = num_experts + num_redundant
-    if num_physical % ep_size != 0:
-        raise ValueError(
-            f"MiniMax M3 physical experts {num_physical} "
-            f"(num_experts={num_experts} + num_redundant_experts="
-            f"{num_redundant}) must be divisible by EP size {ep_size}."
-        )
-    return num_redundant, num_physical, num_physical // ep_size
-
-
 def _mega_moe_expert_params_mapping(
     num_experts: int,
 ) -> list[tuple[str, str, int, str]]:
@@ -557,6 +531,17 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.gate",
         )
 
+        parallel_config = get_current_vllm_config().parallel_config
+        self.n_logical_experts = config.num_local_experts
+        self.n_routed_experts = config.num_local_experts
+        self.n_shared_experts = getattr(config, "n_shared_experts", 1) or 0
+        self.n_redundant_experts = (
+            (parallel_config.eplb_config.num_redundant_experts or 0)
+            if parallel_config.enable_eplb
+            else 0
+        )
+        self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
+
         self.shared_experts: MiniMaxM3MLP | None = None
         if self.use_mega_moe:
             self._init_mega_moe_experts(config, quant_config, prefix)
@@ -569,19 +554,6 @@ class MiniMaxM3MoE(nn.Module):
             reduce_results=False,
             prefix=f"{prefix}.shared_experts",
         )
-
-        parallel_config = get_current_vllm_config().parallel_config
-        ep_size = (
-            get_ep_group().world_size if parallel_config.enable_expert_parallel else 1
-        )
-        self.n_logical_experts = config.num_local_experts
-        self.n_routed_experts = config.num_local_experts
-        self.n_shared_experts = getattr(config, "n_shared_experts", 1) or 0
-        (
-            self.n_redundant_experts,
-            self.n_physical_experts,
-            self.n_local_physical_experts,
-        ) = mega_moe_expert_counts(config.num_local_experts, ep_size, parallel_config)
 
         self.experts = FusedMoEFactory(
             num_experts=config.num_local_experts,
@@ -612,6 +584,7 @@ class MiniMaxM3MoE(nn.Module):
             ckpt_names=("w1", "w2", "w3"),
             prefix=f"{prefix}.experts",
         )
+        self.n_local_physical_experts = self.experts.routed_experts.local_num_experts
 
     def _init_mega_moe_experts(
         self,
@@ -640,21 +613,18 @@ class MiniMaxM3MoE(nn.Module):
         with torch.device("meta"):
             shared_experts = replicated_shared_experts()
         ep_group = get_ep_group()
-        vllm_config = get_current_vllm_config()
         num_experts = config.num_local_experts
-        self.n_logical_experts = num_experts
-        self.n_routed_experts = num_experts
-        self.n_shared_experts = getattr(config, "n_shared_experts", 1) or 0
-        (
-            self.n_redundant_experts,
-            self.n_physical_experts,
-            num_local_experts,
-        ) = mega_moe_expert_counts(
-            num_experts, ep_group.world_size, vllm_config.parallel_config
-        )
+        if self.n_physical_experts % ep_group.world_size != 0:
+            raise ValueError(
+                f"MiniMax M3 MegaMoE needs physical experts "
+                f"{self.n_physical_experts} (num_experts={num_experts} + "
+                f"num_redundant_experts={self.n_redundant_experts}) "
+                f"divisible by the EP size {ep_group.world_size}."
+            )
+        num_local_experts = self.n_physical_experts // ep_group.world_size
         self.n_local_physical_experts = num_local_experts
         self.experts = DeepGemmMegaMoEExperts(
-            vllm_config,
+            get_current_vllm_config(),
             num_experts=self.n_physical_experts,
             num_local_experts=num_local_experts,
             experts_start_idx=ep_group.rank_in_group * num_local_experts,
