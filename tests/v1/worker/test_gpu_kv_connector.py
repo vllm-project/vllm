@@ -299,35 +299,34 @@ def _checksum_connector(
 def test_polled_checksums_stay_with_their_loads(monkeypatch: pytest.MonkeyPatch):
     """With KV checksums, polls pause while a step is bound, and the loads a
     poll finds are applied with the latest step's output, which carries their
-    checksums and whose reader waits for their copy; an earlier pending output
-    takes neither."""
+    checksums and whose reader waits for their copy, even when the next step
+    runs before that output is taken."""
     connector, channel, copies = _checksum_connector(
         monkeypatch,
         KVConnectorTransferResults(),
-        KVConnectorTransferResults(),
         KVConnectorTransferResults(finished_recving={"a"}),
+        KVConnectorTransferResults(),
+        KVConnectorTransferResults(finished_recving={"b"}),
     )
-    earlier_take = connector.transfer_results_taker()
-    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-    connector.post_forward(set())
-    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-    assert connector.next_poll_time() is None
-    take = connector.transfer_results_taker()
-    assert earlier_take is not None and take is not None
-    connector.post_forward(set())
-    assert connector.next_poll_time() is not None
-    connector.poll()
+    takes = []
+    for _ in range(2):
+        connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+        assert connector.next_poll_time() is None
+        take = connector.transfer_results_taker()
+        assert take is not None
+        takes.append(take)
+        connector.post_forward(set())
+        assert connector.next_poll_time() is not None
+        connector.poll()
 
-    earlier = _empty_output()
-    earlier_take(earlier)
-    assert earlier.kv_connector_output == KVConnectorOutput()
-    output = _empty_output()
-    take(output)
-    kv_output = output.kv_connector_output
-    assert kv_output is not None and kv_output.kv_checksums == [copies[0].record]
-    copies[0].copy_event.synchronize.assert_called_once()
-    [report] = channel.take(kv_output.kv_report_fence)
-    assert report.finished_recving == {"a"}
+    for take, kv_copy, recving in zip(takes, copies, ({"a"}, {"b"})):
+        output = _empty_output()
+        take(output)
+        kv_output = output.kv_connector_output
+        assert kv_output is not None and kv_output.kv_checksums == [kv_copy.record]
+        kv_copy.copy_event.synchronize.assert_called_once()
+        [report] = channel.take(kv_output.kv_report_fence)
+        assert report.finished_recving == recving
 
 
 def test_failed_output_keeps_polled_checksums(monkeypatch: pytest.MonkeyPatch):
