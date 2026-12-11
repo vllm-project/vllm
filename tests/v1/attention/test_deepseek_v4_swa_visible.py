@@ -432,9 +432,10 @@ def test_combine_topk_swa_with_image_spans(cfg):
 
 
 @requires_accelerator
+@pytest.mark.parametrize("v41", [False, True])
 @pytest.mark.parametrize("cfg", COMBINE_CASES)
 @pytest.mark.parametrize("query_len", [24, 20])
-def test_v41_combine_topk_swa_stops_at_replay_start(cfg, query_len):
+def test_combine_topk_swa_stops_at_replay_start(cfg, query_len, v41):
     """SWA bounded replay: the gathered buffer starts at replay_start, so the
     window never indexes below it."""
     from vllm.models.deepseek_v41.common.ops.cache_utils import (
@@ -451,7 +452,7 @@ def test_v41_combine_topk_swa_stops_at_replay_start(cfg, query_len):
         spans=[[], []],
         with_image=False,
         replay_starts=[16, 0],
-        combine_fn=combine_v41,
+        combine_fn=combine_v41 if v41 else combine_topk_swa_indices,
         in_range_topk=True,
     )
     assert lens.cpu().tolist() == exp_lens
@@ -790,10 +791,13 @@ def test_builder_replaying_group_builds_without_replay_start():
 
 
 @requires_accelerator
-def test_v41_flashinfer_mixed_sparse_indices_respect_replay_start():
+@pytest.mark.parametrize("v41", [False, True])
+def test_flashinfer_mixed_sparse_indices_respect_replay_start(v41):
     from vllm.models.deepseek_v41.common.ops.cache_utils import (
         build_flashinfer_mixed_sparse_indices as build_v41,
     )
+
+    build = build_v41 if v41 else build_flashinfer_mixed_sparse_indices
 
     device = torch.device(DEVICE_TYPE)
     # 1 decode token (req 0) + two prefill requests; req 1 resumes at 16.
@@ -822,10 +826,10 @@ def test_v41_flashinfer_mixed_sparse_indices_respect_replay_start():
         compress_ratio=1,
         topk=0,
     )
-    plain, _ = build_v41(
+    plain, _ = build(
         replay_start=torch.zeros(3, dtype=torch.int32, device=device), **kwargs
     )
-    bounded, _ = build_v41(
+    bounded, _ = build(
         replay_start=torch.tensor(replay_starts, dtype=torch.int32, device=device),
         **kwargs,
     )

@@ -439,6 +439,7 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
 
         query_start_loc = swa_metadata.query_start_loc[: num_reqs + 1]
         seq_lens = swa_metadata.seq_lens[:num_reqs]
+        replay_start = swa_metadata.replay_start
         assert seq_lens.dtype == torch.int32
         # cache for SWA-only and C128A that build the same mixed sparse indices
         # C4A stays uncached.
@@ -477,6 +478,9 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
                 # getattr for tests that bypass __init__ via object.__new__.
                 max_image_tokens=getattr(self, "max_image_tokens", 0),
                 num_rows=num_rows,
+                replay_start=(
+                    None if replay_start is None else replay_start[:num_reqs]
+                ),
             )
             if not cache_key.startswith("c4a"):
                 swa_metadata.flashinfer_sparse_index_cache[cache_key] = (

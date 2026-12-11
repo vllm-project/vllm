@@ -59,8 +59,10 @@ class SavePartialStatesKernel(
         # Skip padded / invalid tokens (slot_id == -1 is the PAD sentinel used
         # by vLLM).  During CUDA graph replay the batch may contain padding
         # tokens whose slot_mapping is -1; writing to kv_state[-1] would be an
-        # illegal memory access.
-        if slot_id < 0:
+        # illegal memory access. Also skip block 0, the null block every cache
+        # group overlays: SWA bounded replay maps the replayed tokens below
+        # this group's own window there, and no request owns it.
+        if slot_id < block_size:
             return
 
         block_idx = slot_id // block_size
@@ -171,7 +173,8 @@ class SavePartialStatesKernel(
     ) -> LaunchSpec:
         """Write packed [kv, score+ape] partial states into the compressor cache.
 
-        One program per token; pads (slot_id == -1) are skipped.
+        One program per token; pads (slot_id == -1) and null-block slots are
+        skipped.
         """
         num_actual = slot_mapping.shape[0]
         head_size = kv.shape[-1]
