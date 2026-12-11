@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import atexit
 import contextlib
 import queue
 import sys
@@ -872,6 +873,10 @@ class MPClient(EngineCoreClient):
         if engine_manager is None:
             # No engine processes to monitor
             return
+
+        # Shut down before the engine manager's finalizer at exit (weakref
+        # finalizers run newest first), else the monitor reports a failure.
+        atexit.register(self._finalizer)
 
         self_ref = weakref.ref(self)
 
