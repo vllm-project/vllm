@@ -8,6 +8,7 @@ from enum import Enum
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+from vllm import envs
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
@@ -555,6 +556,22 @@ print(hash_factors(envs.compile_factors()))
         "HOME relocation changed the compile-cache env hash - a "
         "location-only derived var is leaking into the key"
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("VLLM_SHM_WAIT_BACKEND", "stock"),
+        ("VLLM_SHM_READ_LINGER", "off"),
+        ("VLLM_WAKEUP_EVENTS", "off"),
+        ("VLLM_ENGINE_STEP_WAIT_SLICE", "off"),
+    ],
+)
+def test_wait_settings_are_not_compile_factors(monkeypatch, name, value):
+    # The wait settings only change how processes wait, so switching one must
+    # reuse the same compile cache.
+    monkeypatch.setenv(name, value)
+    assert name not in envs.compile_factors()
 
 
 def test_get_attr_docs_rejects_non_class():

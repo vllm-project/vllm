@@ -17,8 +17,14 @@ from typing import Any
 import msgspec
 import zmq
 
+import vllm.envs as envs
 from vllm.config.ec_events import ECEventsConfig
 from vllm.config.kv_events import KVEventsConfig, PublisherConfig
+from vllm.distributed.device_communicators.shm_doorbell import (
+    DoorbellQueue,
+    new_doorbell,
+    poll_with_doorbell,
+)
 from vllm.logger import init_logger
 from vllm.utils.network_utils import (
     get_ip,
@@ -355,7 +361,19 @@ class ZmqEventPublisher(EventPublisher):
     ) -> None:
         # Storage
         super().__init__(data_parallel_rank, config)
-        self._event_queue = Queue[EventBatch | None](maxsize=max_queue_size)
+        # With a doorbell rung on every put, the publisher thread sleeps until an
+        # event or a replay request arrives instead of waking every 100 ms. The
+        # doorbell follows the wait backend: the stock backend keeps the poll.
+        self._doorbell = (
+            new_doorbell(envs.VLLM_SHM_WAIT_BACKEND, fd=True)
+            if envs.VLLM_WAKEUP_EVENTS == "auto"
+            else None
+        )
+        self._event_queue: Queue[EventBatch | None] = (
+            Queue(maxsize=max_queue_size)
+            if self._doorbell is None
+            else DoorbellQueue(self._doorbell, maxsize=max_queue_size)
+        )
         self._buffer = deque[tuple[int, bytes]](maxlen=buffer_steps)
 
         # ZMQ sockets
@@ -519,6 +537,14 @@ class ZmqEventPublisher(EventPublisher):
 
         assert self._pub is not None  # narrows type for mypy
 
+        doorbell = self._doorbell
+        poller = zmq.Poller()
+        if doorbell is not None:
+            poller.register(doorbell.fileno(), zmq.POLLIN)
+            if self._replay is not None:
+                poller.register(self._replay, zmq.POLLIN)
+        seen = 0
+
         while self._running or self._event_queue.qsize() > 0:
             # --- replay (non-critical) ---------------------------------
             if self._replay is not None and self._replay.poll(0):
@@ -529,10 +555,19 @@ class ZmqEventPublisher(EventPublisher):
 
             # --- main queue (critical) ---------------------------------
             try:
-                event = self._event_queue.get(timeout=0.1)
+                if doorbell is None:
+                    event = self._event_queue.get(timeout=0.1)
+                else:
+                    # Read the doorbell before checking the queue: a put after
+                    # the check rings it, so the wait below cannot miss it.
+                    seen = doorbell.value()
+                    event = self._event_queue.get_nowait()
                 if event is None:
                     break  # Sentinel received, exit thread
             except queue.Empty:
+                if doorbell is not None:
+                    # Sleep until an event or a replay request arrives.
+                    poll_with_doorbell(poller, doorbell, seen, None)
                 continue
 
             try:

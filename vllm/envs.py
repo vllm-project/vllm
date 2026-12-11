@@ -17,6 +17,10 @@ if TYPE_CHECKING:
     VLLM_USE_MODELSCOPE: bool = False
     VLLM_USE_FASTOKENS: bool = False
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
+    VLLM_SHM_WAIT_BACKEND: Literal["auto", "stock", "futex"] = "auto"
+    VLLM_SHM_READ_LINGER: Literal["auto", "off"] = "auto"
+    VLLM_WAKEUP_EVENTS: Literal["auto", "off"] = "auto"
+    VLLM_ENGINE_STEP_WAIT_SLICE: Literal["auto", "off"] = "auto"
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
     VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE: int = 256
@@ -776,7 +780,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`hf`, `deepseek_v32`, `deepseek_v4`, …). The `fastokens`
     # Python package (>= 0.3.6) must be installed.
     "VLLM_USE_FASTOKENS": lambda: bool(int(os.getenv("VLLM_USE_FASTOKENS", "0"))),
-    # Interval in seconds to log a warning message when the ring buffer is full
+    # Interval in seconds to log a message while a shared-memory message queue
+    # keeps waiting: a writer on a full ring buffer, or a reader with no message.
+    # With the futex VLLM_SHM_WAIT_BACKEND, a value <= 0 turns the message off.
     "VLLM_RINGBUFFER_WARNING_INTERVAL": lambda: int(
         os.environ.get("VLLM_RINGBUFFER_WARNING_INTERVAL", "60")
     ),
@@ -2514,8 +2520,40 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_LORA_ENABLE_DUAL_STREAM", "0"))
     ),
     # If set to 1, use Python spinloop extension to poll in a more efficient
-    # way when using the mp backend.
+    # way when using the mp backend. It applies to the stock VLLM_SHM_WAIT_BACKEND.
     "VLLM_USE_SPINLOOP_EXT": lambda: bool(int(os.getenv("VLLM_USE_SPINLOOP_EXT", "0"))),
+    # How a multi-process engine's processes wait on their local shared-memory
+    # message queues. "auto" sleeps on futexes where supported (64-bit Linux
+    # x86_64/aarch64, GIL-enabled CPython, vLLM built with vllm._shm_wait) and
+    # otherwise uses "stock", logging why. "stock" is the polling wait; "futex"
+    # fails where it is unsupported. See docs/design/futex_message_queue.md.
+    "VLLM_SHM_WAIT_BACKEND": env_with_choices(
+        "VLLM_SHM_WAIT_BACKEND", "auto", ["auto", "stock", "futex"]
+    ),
+    # Step-queue linger for the workers of a KV-producing instance (kv_role
+    # kv_producer or kv_both). 'auto' (the default) caps the first 8 waits of
+    # each step read at the slice policy's linger slice (vllm.utils.wait_slice),
+    # then waits as before; the writer's wake ends it. 'off' opts out.
+    # kv_consumer instances, instances without KV transfer and other queues
+    # never linger. Reader-local.
+    "VLLM_SHM_READ_LINGER": env_with_choices(
+        "VLLM_SHM_READ_LINGER", "auto", ["auto", "off"]
+    ),
+    # Idle wake-ups. "auto": with the futex wait backend (VLLM_SHM_WAIT_BACKEND),
+    # an idle engine core waiting only on grammar compilation or streaming input,
+    # and the KV-events publisher, sleep until the event that gives them work
+    # instead of polling on a timer. "off", or the stock backend: the polling.
+    "VLLM_WAKEUP_EVENTS": env_with_choices(
+        "VLLM_WAKEUP_EVENTS", "auto", ["auto", "off"]
+    ),
+    # The engine core's park while a step runs (futex backend, local output
+    # reader). "auto" (the default): each park lasts at most the slice policy's
+    # step slice (vllm.utils.wait_slice), keeping the CPU out of deep idle
+    # states; "off": one park per wait. Idle waits between requests are not
+    # sliced.
+    "VLLM_ENGINE_STEP_WAIT_SLICE": env_with_choices(
+        "VLLM_ENGINE_STEP_WAIT_SLICE", "auto", ["auto", "off"]
+    ),
     # Comma-separated GPU_BDF=NIC_BDF pairs for RDMA NIC selection.
     # Must be set together with VLLM_NIC_SELECTION_VARS.
     "VLLM_GPU_NIC_PCIE_MAPPING": lambda: os.getenv("VLLM_GPU_NIC_PCIE_MAPPING", ""),
@@ -2700,6 +2738,12 @@ def compile_factors() -> dict[str, object]:
         "VLLM_VIDEO_LOADER_BACKEND",
         "VLLM_MEDIA_CONNECTOR",
         "VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME",
+        # Shared-memory queue wait policy: changes how processes wait for queue
+        # messages, never the compiled graphs.
+        "VLLM_SHM_WAIT_BACKEND",
+        "VLLM_SHM_READ_LINGER",
+        "VLLM_WAKEUP_EVENTS",
+        "VLLM_ENGINE_STEP_WAIT_SLICE",
         "VLLM_ASSETS_CACHE",
         "VLLM_ASSETS_CACHE_MODEL_CLEAN",
         "VLLM_WORKER_MULTIPROC_METHOD",

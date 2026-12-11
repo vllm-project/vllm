@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import copy
 import gc
+import queue
 import time
 import uuid
 from collections import deque
@@ -43,6 +45,7 @@ from vllm.v1.engine.core import (
     EngineCoreProc,
     EngineShutdownState,
 )
+from vllm.v1.engine.core_client import EngineCoreClient
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
@@ -603,6 +606,78 @@ def test_engine_core_invalid_request_id_type():
     assert len(scheduler.running) == 0
 
 
+@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.parametrize("async_scheduling", [True, False])
+async def test_idle_engine_answers_a_dropped_streaming_update(
+    monkeypatch: pytest.MonkeyPatch, async_scheduling: bool
+):
+    """A paused session's update that would exceed max_model_len gets its empty
+    LENGTH reply, also when it reaches an idle engine core that the futex
+    backend lets sleep until an input arrives."""
+    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "futex")
+    envs.disable_envs_cache()
+    vllm_config = EngineArgs(
+        model=MODEL_NAME,
+        enforce_eager=True,
+        max_model_len=128,
+        distributed_executor_backend="mp",
+        async_scheduling=async_scheduling,
+        enable_logging_iteration_details=True,
+    ).create_engine_config()
+    with set_default_torch_num_threads(1):
+        client = EngineCoreClient.make_client(
+            multiprocess_mode=True,
+            asyncio_mode=True,
+            vllm_config=vllm_config,
+            executor_class=Executor.get_class(vllm_config),
+            collect_stats=True,
+        )
+
+    def chunk(prompt_token_ids: list[int]) -> EngineCoreRequest:
+        return EngineCoreRequest(
+            request_id="session",
+            external_req_id="session",
+            prompt_token_ids=prompt_token_ids,
+            mm_features=None,
+            sampling_params=SamplingParams(max_tokens=2, ignore_eos=True),
+            pooling_params=None,
+            arrival_time=time.time(),
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+            resumable=True,
+        )
+
+    async def next_outputs(match, timeout: float):
+        async def first_match():
+            while True:
+                outputs = await client.get_output_async()
+                if match(outputs):
+                    return outputs
+
+        return await asyncio.wait_for(first_match(), timeout)
+
+    def turn_end(outputs) -> bool:
+        return any(output.finish_reason is not None for output in outputs.outputs)
+
+    def idle(outputs) -> bool:
+        stats = outputs.scheduler_stats
+        return stats is not None and bool(stats.engine_idle)
+
+    try:
+        await client.add_request_async(chunk(PROMPT_TOKENS))
+        await next_outputs(turn_end, timeout=60)
+        # Send the update once the engine core has stopped stepping.
+        await next_outputs(idle, timeout=60)
+        await client.add_request_async(chunk(PROMPT_TOKENS * 16))
+        outputs = await next_outputs(turn_end, timeout=30)
+    finally:
+        client.shutdown()
+    (reply,) = outputs.outputs
+    assert reply.finish_reason == FinishReason.LENGTH
+    assert not reply.new_token_ids
+
+
 @create_new_process_for_each_test()
 @pytest.mark.parametrize(
     ("ec_role", "gpu_memory_utilization", "enable_prefix_caching"),
@@ -756,7 +831,12 @@ def _cadenced_dp_engine_core(
     core.step_counter = 0
     core.pending_pause = False
     core.ignore_start_dp_wave = False
-    core.scheduler = MagicMock(**{"collect_dp_state.return_value": None})
+    # No input waiting and an unpaused scheduler: the vote's last check finds nothing.
+    core.scheduler = MagicMock(
+        pause_state=PauseState.UNPAUSED, **{"collect_dp_state.return_value": None}
+    )
+    core._deferred_inputs = deque()
+    core.input_queue = queue.Queue()
     synced: list[int] = []
 
     def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
@@ -855,6 +935,62 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
     assert not core.ignore_start_dp_wave
     assert core.engines_running
     assert core._has_global_unfinished_reqs(False)
+
+
+@pytest.mark.parametrize(
+    "where,kinds,pending_pause,pause_state,voted",
+    [
+        pytest.param(
+            "queue", ["ADD"], False, PauseState.UNPAUSED, True, id="add-queued"
+        ),
+        pytest.param(
+            "deferred", ["ADD"], False, PauseState.UNPAUSED, True, id="add-deferred"
+        ),
+        pytest.param("queue", [], False, PauseState.UNPAUSED, False, id="empty"),
+        pytest.param(
+            "queue",
+            ["ABORT", "UTILITY", "START_DP_WAVE"],
+            False,
+            PauseState.UNPAUSED,
+            False,
+            id="no-add",
+        ),
+        pytest.param(
+            "queue", ["ADD"], True, PauseState.UNPAUSED, False, id="pause-pending"
+        ),
+        pytest.param(
+            "queue", ["ADD"], False, PauseState.PAUSED_NEW, False, id="paused"
+        ),
+    ],
+)
+def test_dp_idle_vote_counts_a_waiting_add(
+    monkeypatch, where, kinds, pending_pause, pause_state, voted
+):
+    """The wave-complete vote checks for new requests last, just before the
+    all-reduce: an ADD that arrived during the step or its dummy batch keeps
+    the wave running instead of ending it and restarting it through the
+    coordinator. Other inputs, a pending pause and a paused scheduler leave
+    the vote as it was."""
+    core, _ = _cadenced_dp_engine_core(monkeypatch, [])
+    votes: list[bool] = []
+
+    def record(dp_group, has_unfinished, pending_pause, scheduler_state=None):
+        votes.append(has_unfinished)
+        return has_unfinished, False, None
+
+    monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(record))
+    core.pending_pause = pending_pause
+    core.scheduler.pause_state = pause_state
+    for kind in kinds:
+        item = (EngineCoreRequestType[kind], None)
+        if where == "queue":
+            core.input_queue.put(item)
+        else:
+            core._deferred_inputs.append(item)
+    assert DPEngineCoreProc._has_global_unfinished_reqs(core, False) is voted
+    assert votes == [voted]
+    # The vote reads the inputs; it consumes none.
+    assert core.input_queue.qsize() + len(core._deferred_inputs) == len(kinds)
 
 
 @pytest.mark.parametrize(

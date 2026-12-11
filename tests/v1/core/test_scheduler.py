@@ -11329,3 +11329,101 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert (request.request_id in output.num_scheduled_tokens) == expect_scheduled
     assert (request in scheduler.waiting) != expect_scheduled
     assert manager.num_free_slots == cache_size
+
+
+def test_idle_until_wakeup_only_while_grammars_or_streaming_inputs_block():
+    """The engine core may sleep until an input arrives only when every pending
+    request waits for something posted to its input queue."""
+    scheduler = create_scheduler()
+    assert not scheduler.is_idle_until_wakeup()  # nothing pending
+
+    blocked, ready = create_requests(num_requests=2)
+    blocked.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    scheduler.add_request(blocked)
+    output = scheduler.schedule()
+    assert not output.scheduled_new_reqs
+    assert scheduler.is_idle_until_wakeup()
+
+    # Work that a step can advance needs steps again.
+    scheduler.add_request(ready)
+    assert not scheduler.is_idle_until_wakeup()
+    output = scheduler.schedule()
+    assert [req.req_id for req in output.scheduled_new_reqs] == [ready.request_id]
+    assert not scheduler.is_idle_until_wakeup()
+
+
+def test_idle_until_wakeup_is_false_with_a_connector():
+    """Connectors (transfers, delayed frees) are polled by steps."""
+    scheduler = create_scheduler()
+    (request,) = create_requests(num_requests=1)
+    request.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    scheduler.add_request(request)
+    assert scheduler.is_idle_until_wakeup()
+    scheduler.connector = Mock()
+    assert not scheduler.is_idle_until_wakeup()
+
+
+@pytest.mark.parametrize("compiles", [True, False])
+def test_idle_until_wakeup_ends_when_the_grammar_is_ready(compiles: bool):
+    """A finished compilation needs a step, to start the request or to send its
+    error, also when the wake-up that the compilation posted was taken."""
+    scheduler = create_scheduler()
+    sampling_params = SamplingParams(
+        max_tokens=16,
+        structured_outputs=StructuredOutputsParams(json='{"type": "object"}'),
+    )
+    sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+    request = Request(
+        request_id="grammar",
+        prompt_token_ids=[0, 1],
+        sampling_params=sampling_params,
+        pooling_params=None,
+    )
+    assert request.structured_output_request is not None
+    compilation: Future[StructuredOutputGrammar] = Future()
+    request.structured_output_request.grammar = compilation
+    scheduler.add_request(request)
+    assert not scheduler.schedule().scheduled_new_reqs
+    assert scheduler.is_idle_until_wakeup()
+
+    if compiles:
+        compilation.set_result(Mock(spec=StructuredOutputGrammar))
+    else:
+        compilation.set_exception(RuntimeError("forced compilation error"))
+    assert not scheduler.is_idle_until_wakeup()
+    output = scheduler.schedule()
+    if compiles:
+        assert [req.req_id for req in output.scheduled_new_reqs] == ["grammar"]
+    else:
+        scheduler.update_from_output(output, ModelRunnerOutput(req_ids=[]))
+        assert request.status == RequestStatus.FINISHED_ERROR
+
+
+def test_idle_until_wakeup_is_false_until_a_dropped_update_is_answered():
+    """A paused session's update that would exceed max_model_len is dropped,
+    and the empty reply that ends it is sent by the next step's output."""
+    stop_token = 7
+    scheduler = create_scheduler(max_model_len=64)
+    (session,) = create_requests(
+        num_requests=1, num_tokens=4, stop_token_ids=[stop_token], req_ids=["s"]
+    )
+    session.resumable = True
+    scheduler.add_request(session)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=["s"], sampled_token_ids=[[stop_token]]),
+    )
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert scheduler.is_idle_until_wakeup()
+
+    (update,) = create_requests(num_requests=1, num_tokens=64, req_ids=["s"])
+    update.resumable = True
+    scheduler.add_request(update)
+    assert scheduler.dropped_streaming_updates == [session]
+    assert not scheduler.is_idle_until_wakeup()
+    outputs = scheduler.update_from_output(
+        scheduler.schedule(), ModelRunnerOutput(req_ids=[])
+    )
+    (reply,) = outputs[0].outputs
+    assert reply.finish_reason == FinishReason.LENGTH and not reply.new_token_ids
+    assert scheduler.is_idle_until_wakeup()

@@ -6,6 +6,7 @@ import importlib.util
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -1133,6 +1134,12 @@ class precompiled_wheel_utils:
                             "vllm/cumem_allocator.abi3.so",
                             "vllm/spinloop.abi3.so",
                             "vllm/fs_io_C.abi3.so",
+                            "vllm/_shm_wait"
+                            + (
+                                sysconfig.get_config_var("EXT_SUFFIX")
+                                if is_freethreaded()
+                                else ".abi3.so"
+                            ),
                             # ROCm-specific libraries
                             "vllm/_rocm_C.abi3.so",
                         }
@@ -1561,6 +1568,9 @@ def get_rocm_device_requirements() -> list[str]:
 
 ext_modules = []
 
+if sys.platform.startswith("linux") and platform.machine() in ("x86_64", "aarch64"):
+    ext_modules.append(CMakeExtension(name="vllm._shm_wait"))
+
 if _is_cuda() or _is_hip():
     ext_modules.append(CMakeExtension(name="vllm.cumem_allocator"))
     # Optional since this doesn't get built (produce an .so file). This is just
@@ -1615,8 +1625,6 @@ if _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.tml_fa4", optional=True))
 
 if _is_cpu():
-    import platform
-
     if platform.machine() in ("x86_64", "AMD64"):
         ext_modules.append(CMakeExtension(name="vllm._C"))
         ext_modules.append(CMakeExtension(name="vllm._C_AVX512"))
