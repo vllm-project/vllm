@@ -51,6 +51,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from .data import MooncakeStoreConnectorMetadata
+from .layerwise import parse_layerwise_config, validate_layerwise_config
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
 from .worker import MooncakeStoreWorker
@@ -137,6 +138,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return True
 
     @classmethod
+    def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
+        use_layerwise, _, _ = parse_layerwise_config(extra_config)
+        return use_layerwise
+
+    @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         extra_config = kv_transfer_config.kv_connector_extra_config
         if extra_config.get("reuse_pd_transfer_engine") is True:
@@ -190,6 +196,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError(
                 "MooncakeStoreConnector does not support: " + "; ".join(unsupported)
             )
+        validate_layerwise_config(vllm_config, kv_cache_config)
 
     def __init__(
         self,
@@ -206,6 +213,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert kv_cache_config is not None, "kv_cache_config is required"
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        parse_layerwise_config(extra_config)
         save_decode_cache = extra_config.get("save_decode_cache", False)
         # Capacity-only: contributes its segment to the store pool but transfers
         # no KV, so the KV-cache-shape invariants below cannot be reached.
@@ -390,6 +398,17 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.restore_kv_caches()
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        if self.connector_worker is not None:
+            assert isinstance(connector_metadata, MooncakeStoreConnectorMetadata)
+            self.connector_worker.bind_connector_metadata(connector_metadata)
+
+    def clear_connector_metadata(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.clear_connector_metadata()
+        super().clear_connector_metadata()
+
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
         assert self.connector_worker is not None
         metadata = self._get_connector_metadata()
@@ -397,8 +416,8 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker.start_load_kv(metadata)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
-        # No layerwise support - no-op
-        return
+        if self.connector_worker is not None:
+            self.connector_worker.wait_for_layer_load(layer_name)
 
     def save_kv_layer(
         self,
@@ -407,8 +426,8 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         attn_metadata: AttentionMetadata,
         **kwargs: Any,
     ) -> None:
-        # No layerwise support - no-op
-        return
+        if self.connector_worker is not None:
+            self.connector_worker.save_kv_layer(layer_name)
 
     def wait_for_save(self):
         assert self.connector_worker is not None
