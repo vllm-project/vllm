@@ -22,8 +22,6 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::Json;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::sse::Event;
@@ -48,16 +46,16 @@ use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, StreamDeltaLog, assistant_output_text};
 use crate::state::AppState;
 use crate::utils::{
-    EventExt as _, InstrumentStreamExt as _, resolve_request_context, sse_response, unix_timestamp,
+    EventExt as _, InstrumentStreamExt as _, Json, resolve_request_context, sse_response,
+    unix_timestamp,
 };
 
 /// Create one response (`POST /v1/responses`).
 pub async fn create_responses(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<ResponsesRequest>, JsonRejection>,
+    Json(body): Json<ResponsesRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body?;
     let stream_requested = body.stream.unwrap_or(false);
     let request_context = resolve_request_context(&headers, "resp_", body.request_id.as_deref())?;
     let lora_resolution = state
