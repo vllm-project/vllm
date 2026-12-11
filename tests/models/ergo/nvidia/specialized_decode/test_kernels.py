@@ -285,7 +285,7 @@ def _run_requests(m, seq_lens, num_ctas=None):
     from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
 
     scale, k_scale, v_scale = 128.0**-0.5, 0.5, 0.25
-    cases = []
+    cases, launches = [], []
     for i, lens in enumerate((seq_lens, seq_lens[::-1])):
         # One _global_case per request, its pages offset into one cache.
         reqs = [_global_case(m, max(n, 1), 100 * i + r) for r, n in enumerate(lens)]
@@ -299,10 +299,11 @@ def _run_requests(m, seq_lens, num_ctas=None):
         kv = torch.cat([r[1] for r in reqs])
         lens_t = torch.tensor(lens, dtype=torch.int32)
         out = torch.full_like(q, float("nan"))
-        ga.ergo_global_attn(
-            q, kv, bt.cuda(), lens_t.cuda(), out, scale, k_scale, v_scale, num_ctas
-        )
+        launches.append((q, kv, bt.cuda(), lens_t.cuda(), out))
         cases.append((lens, reqs, out))
+    # Inputs first, so the second main kernel directly follows the first merge.
+    for q, kv, bt, lens_t, out in launches:
+        ga.ergo_global_attn(q, kv, bt, lens_t, out, scale, k_scale, v_scale, num_ctas)
     for lens, reqs, out in cases:
         for r, (n, (q_r, _, _, kv_seq)) in enumerate(zip(lens, reqs)):
             rows = out[r * m : (r + 1) * m]

@@ -70,10 +70,16 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
         vllm_config.get_decode_cudagraph_query_lens(q),
         decode_cudagraph_capture_max_tokens(compilation),
     )
+    rows = tuple(n * q for n, query_len in shapes if query_len == q)
+    from .qkv_front import MAX_ROWS
+
+    if not any(b <= MAX_ROWS for b in rows):
+        raise ValueError(
+            f"Ergo specialized decode needs a captured decode graph of at most "
+            f"{MAX_ROWS} rows (requests * {q} tokens); captured rows: {rows}"
+        )
     return DecodeConfig(
-        tp=vllm_config.parallel_config.tensor_parallel_size,
-        q=q,
-        rows=tuple(n * q for n, query_len in shapes if query_len == q),
+        tp=vllm_config.parallel_config.tensor_parallel_size, q=q, rows=rows
     )
 
 
