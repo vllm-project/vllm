@@ -10,7 +10,13 @@ import transformers.configuration_utils
 from huggingface_hub import ResolvedRevision
 from transformers import AutoConfig, GenerationConfig, Llama4TextConfig
 
-from vllm.config import AttentionConfig, CacheConfig, ModelConfig, VllmConfig
+from vllm.config import (
+    AttentionConfig,
+    CacheConfig,
+    KVTransferConfig,
+    ModelConfig,
+    VllmConfig,
+)
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.kv_identity import (
     ATTENTION_FACTORS_OUTSIDE_KV,
@@ -21,6 +27,7 @@ from vllm.v1.kv_identity import (
 )
 
 MODEL = "facebook/opt-125m"
+MM_MODEL = "Qwen/Qwen2.5-VL-3B-Instruct"
 
 
 def _identity(model: str = MODEL, **cache_kwargs) -> str:
@@ -36,7 +43,10 @@ def _identity(model: str = MODEL, **cache_kwargs) -> str:
 
 def test_factors_outside_kv_name_config_fields():
     """A renamed field would silently rejoin the identity."""
-    assert {f.name for f in dataclasses.fields(ModelConfig)} >= MODEL_FACTORS_OUTSIDE_KV
+    model_factors = ModelConfig(MM_MODEL).compile_factors().keys()
+    assert {
+        f.name for f in dataclasses.fields(ModelConfig)
+    } | model_factors >= MODEL_FACTORS_OUTSIDE_KV
     assert {f.name for f in dataclasses.fields(CacheConfig)} >= CACHE_FACTORS_OUTSIDE_KV
     assert {
         f.name for f in dataclasses.fields(AttentionConfig)
@@ -75,6 +85,23 @@ def test_settings_outside_kv_keep_identity(kwargs):
 )
 def test_settings_that_change_kv_change_identity(kwargs):
     assert _identity(**kwargs) != _identity()
+
+
+def test_kv_roles_keep_multimodal_identity():
+    """A multimodal KV consumer accepts embedding inputs and its producer does
+    not, yet both compute the same KV."""
+    digests = {
+        kv_config_digest(
+            VllmConfig(
+                model_config=ModelConfig(MM_MODEL),
+                kv_transfer_config=KVTransferConfig(
+                    kv_connector="NixlConnector", kv_role=role
+                ),
+            )
+        )
+        for role in ("kv_producer", "kv_consumer")
+    }
+    assert len(digests) == 1
 
 
 def test_transformers_upgrade_keeps_identity(monkeypatch):

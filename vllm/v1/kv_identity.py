@@ -32,6 +32,8 @@ MODEL_FACTORS_OUTSIDE_KV = frozenset(
         "enable_nccl_comm_suspend",
         "enable_cumem_allocator",
         "renderer_num_workers",
+        # Multimodal KV consumers turn it on to accept embedding inputs.
+        "mm_enable_mm_embeds",
     }
 )
 # Block size and layout place the KV bytes without changing them. NIXL checks
