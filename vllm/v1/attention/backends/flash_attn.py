@@ -11,7 +11,11 @@ import numpy as np
 import torch
 
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.warmup.jit_warmup import VllmJitKernel, WarmupChoices
+from vllm.model_executor.warmup.jit_warmup import (
+    VllmJitKernel,
+    WarmupChoices,
+    zip_inputs,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     PIN_MEMORY,
@@ -24,6 +28,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.fa_utils import (
+    FA4_SM90_FP8_HEAD_SIZES,
     flash_attn_supports_kv_cache_dtype,
     flash_attn_supports_quant_query_input,
     get_flash_attn_version,
@@ -31,7 +36,9 @@ from vllm.v1.attention.backends.fa_utils import (
     is_flash_attn_varlen_func_available,
 )
 from vllm.v1.attention.backends.utils import (
+    build_doc_range_segments,
     fill_mm_prefix_query_ranges,
+    find_attention_impl_variant,
     get_dcp_local_seq_lens,
     get_num_attention_heads_from_layers,
 )
@@ -63,7 +70,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.logger import init_logger
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.math_utils import round_up
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     AttentionMetadataBuilder,
@@ -73,6 +80,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
     KVQuantMode,
+    get_kv_quant_mode,
     is_quantized_kv_cache,
 )
 from vllm.v1.worker.cp_utils import (
@@ -88,16 +96,22 @@ FA4_DENSE_FLOAT_DTYPES = (torch.bfloat16, torch.float16)
 FA4_DENSE_Q_TILE = 128
 FA4_DENSE_NUM_BLOCKS = 256
 FA4_DENSE_MAX_SEQLEN_K = 8192
+# Two splits of 64 KV blocks admit SplitKV S ping-pong.
+FA4_DENSE_LONG_SEQLEN_K = 16384
+# One KV head of head size 512 over this many keys outgrows Hopper's L2.
+FA4_DENSE_KV_CLUSTER_SEQLEN_K = 65536
 
 
 class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"]):
-    """Warm paged, causal FA4 on Blackwell and Hopper."""
+    """Warm paged FA4 on Blackwell and Hopper, causal or with segment masks."""
 
     @dataclass(frozen=True, slots=True)
     class CompileKey:
         q_stage: int
         dtype: torch.dtype
         qhead_per_kvhead: int
+        # The SplitKV combine kernel keys on the layer's query heads.
+        num_qo_heads: int
         head_dim: int
         page_size: int
         has_window_left: bool
@@ -105,6 +119,12 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         softcap: float
         is_single_batch: bool
         num_splits: int
+        is_static_persistent: bool
+        use_batch_lookup: bool
+        variant: str
+        seqlen_k_capacity: int
+        # "causal", or "noncausal" or "dynamic" for document-range segments.
+        mask: str = "causal"
 
     @staticmethod
     def kernel(*args: Any, **kwargs: Any) -> Any:
@@ -122,13 +142,19 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         page_size: int,
         window_size: tuple[int, int],
         softcap: float,
+        seqlen_k_capacity: int = FA4_DENSE_MAX_SEQLEN_K,
         is_single_batch: bool = True,
         num_splits: int = 1,
+        is_static_persistent: bool = True,
+        use_batch_lookup: bool = False,
+        variant: str = "",
+        mask: str = "causal",
     ) -> CompileKey:
         return self.CompileKey(
             q_stage=q_stage,
             dtype=dtype,
             qhead_per_kvhead=num_qo_heads // num_kv_heads,
+            num_qo_heads=num_qo_heads,
             head_dim=head_dim,
             page_size=page_size,
             has_window_left=window_size[0] >= 0,
@@ -136,6 +162,16 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             softcap=softcap,
             is_single_batch=is_single_batch,
             num_splits=num_splits,
+            # SplitKV is never statically persistent. The longer query of a
+            # non-persistent key still changes FA4's GQA packing, but only
+            # within one Q stage.
+            is_static_persistent=(
+                is_static_persistent or (num_splits > 1 and q_stage > 1)
+            ),
+            use_batch_lookup=use_batch_lookup,
+            variant=variant,
+            seqlen_k_capacity=seqlen_k_capacity,
+            mask=mask,
         )
 
     def get_warmup_keys(
@@ -145,6 +181,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         kv_cache_spec: AttentionSpec,
         num_qo_heads: int,
         window_size: tuple[int, int],
+        doc_segments: bool = False,
     ) -> list[CompileKey]:
         capability = current_platform.get_device_capability()
         major = capability.major if capability is not None else None
@@ -153,6 +190,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             or vllm_config.model_config.rswa_window is not None
             or kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
             or kv_cache_spec.dtype not in FA4_DENSE_FLOAT_DTYPES
+            or kv_cache_spec.head_size_v not in (None, kv_cache_spec.head_size)
         ):
             return []
         head_dim = kv_cache_spec.head_size
@@ -163,25 +201,104 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             )
             or 0
         )
-        if major in (10, 11) and head_dim == 256:
-            q_stages = WarmupChoices(1, 2)
-            single_batches = WarmupChoices(True, False)
+        single_batches = WarmupChoices(False)
+        split_counts = WarmupChoices(1)
+        batch_lookups = WarmupChoices(False)
+        masks = WarmupChoices("causal")
+        seqlen_k_capacity = FA4_DENSE_MAX_SEQLEN_K
+        if major in (10, 11) and (8 <= head_dim <= 128 or head_dim == 256):
+            from vllm.vllm_flash_attn.cute.interface import BIN_BATCH_SEARCH_THRESH
+
+            max_model_len = vllm_config.model_config.max_model_len
+            # SwapAB splits per sequence by block-table capacity.
+            seqlen_k_capacity = max(max_model_len, FA4_DENSE_MAX_SEQLEN_K)
+            if head_dim == 256:
+                # Two Q stages exceed TMEM at head_dim 256.
+                rows: list[dict[str, Any]] = [
+                    dict(q_stage=1, is_static_persistent=True),
+                    dict(q_stage=1, is_static_persistent=False),
+                    # Past FA4's hd256 2CTA batch admission.
+                    dict(q_stage=1, is_static_persistent=True, variant="large_batch"),
+                ]
+                if FA4_DENSE_Q_TILE % (num_qo_heads // kv_cache_spec.num_kv_heads):
+                    # FA4 packs these GQA ratios only within one Q tile.
+                    rows.append(
+                        dict(
+                            q_stage=1, is_static_persistent=False, variant="packed_tile"
+                        )
+                    )
+            else:
+                rows = [
+                    dict(q_stage=1, is_static_persistent=True),
+                    dict(q_stage=2, is_static_persistent=True),
+                    dict(q_stage=2, is_static_persistent=False),
+                ]
+                kv_reach = max_model_len
+                if window_size[0] >= 0:
+                    kv_reach = min(kv_reach, window_size[0])
+                if kv_reach >= FA4_DENSE_LONG_SEQLEN_K:
+                    rows.append(
+                        dict(q_stage=1, is_static_persistent=True, variant="long_kv")
+                    )
+            # SwapAB decode kernel.
+            rows.append(dict(q_stage=1, is_static_persistent=True, variant="decode"))
+            q_tiles = zip_inputs(*(dict(variant="") | row for row in rows))
             split_counts = WarmupChoices(1, 2)
+            if vllm_config.scheduler_config.max_num_seqs > BIN_BATCH_SEARCH_THRESH:
+                batch_lookups = WarmupChoices(False, True)
         elif (
             major == 9 and head_dim == 512 and window_size == (-1, -1) and softcap == 0
         ):
+            from vllm.vllm_flash_attn.cute.cute_dsl_utils import get_l2_cache_bytes
+
             # SM90 forward has split/non-split variants; its transitive
             # combine specializes at 32/64/128/256 splits.
-            q_stages = WarmupChoices(1)
-            single_batches = WarmupChoices(False)
+            rows = [dict(q_stage=1, is_static_persistent=True)]
+            # An unsplit prefill pairs CTAs on each K/V load when a KV head has
+            # at most two query heads, or when the K/V outgrows L2.
+            num_kv_heads = kv_cache_spec.num_kv_heads
+            kv_bytes = (
+                num_kv_heads
+                * vllm_config.model_config.max_model_len
+                * 2
+                * head_dim
+                * kv_cache_spec.dtype.itemsize
+            )
+            assert capability is not None
+            l2_bytes = get_l2_cache_bytes(
+                torch.accelerator.current_device_index(), capability.to_int()
+            )
+            if num_qo_heads // num_kv_heads <= 2 or (
+                l2_bytes is not None and kv_bytes > l2_bytes
+            ):
+                rows.append(
+                    dict(q_stage=1, is_static_persistent=True, variant="kv_cluster")
+                )
+            q_tiles = zip_inputs(*(dict(variant="") | row for row in rows))
             split_counts = WarmupChoices(1, 32, 64, 128, 256)
+            if doc_segments:
+                masks = WarmupChoices("causal", "noncausal", "dynamic")
         else:
             return []
 
         return self._trace_dispatch(self.dispatch)(
-            q_stage=q_stages,
+            q_tiles,
             is_single_batch=single_batches,
             num_splits=split_counts,
+            use_batch_lookup=batch_lookups,
+            # SplitKV schedules with a tile semaphore, not the batch lookup.
+            _when=lambda *, num_splits, use_batch_lookup, variant, mask: (
+                (
+                    (num_splits > 1) == (variant == "long_kv")
+                    or variant in ("", "decode")
+                )
+                and (
+                    not use_batch_lookup
+                    or (num_splits == 1 and variant in ("", "packed_tile"))
+                )
+                # One split variant covers the forward kernel for each mask.
+                and (mask == "causal" or num_splits in (1, 32))
+            ),
             dtype=vllm_config.model_config.dtype,
             num_qo_heads=num_qo_heads,
             num_kv_heads=kv_cache_spec.num_kv_heads,
@@ -189,12 +306,54 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             page_size=page_size,
             window_size=WarmupChoices(window_size),
             softcap=softcap,
+            seqlen_k_capacity=seqlen_k_capacity,
+            mask=masks,
         )
 
     def compile(self, compile_key: CompileKey) -> None:
         assert compile_flash_attn_varlen_func_from_specs is not None
-        max_seqlen_q = FA4_DENSE_Q_TILE + 1 if compile_key.q_stage == 2 else 1
-        batch_size = 1 if compile_key.is_single_batch else 2
+        from vllm.vllm_flash_attn.cute.interface import BIN_BATCH_SEARCH_THRESH
+
+        capability = current_platform.get_device_capability()
+        is_sm100_family = capability is not None and capability.major in (10, 11)
+        if compile_key.variant == "decode":
+            max_seqlen_q = 1
+        elif compile_key.variant in ("packed_tile", "kv_cluster"):
+            # kv_cluster: more than one 64-row tile per KV head.
+            max_seqlen_q = FA4_DENSE_Q_TILE
+        else:
+            # One packed row past q_stage - 1 tiles selects the Q stage. A key
+            # without static persistence adds a tile of rows, which crosses
+            # the boundary whether or not FA4 packs the GQA heads.
+            max_seqlen_q = (
+                compile_key.q_stage - 1
+            ) * FA4_DENSE_Q_TILE // compile_key.qhead_per_kvhead + 1
+            if not compile_key.is_static_persistent:
+                max_seqlen_q += FA4_DENSE_Q_TILE
+            if is_sm100_family:
+                # One query row selects SwapAB.
+                max_seqlen_q = max(max_seqlen_q, 2)
+        # Serving passes num_splits=0; one KV block resolves it to one split.
+        auto_unsplit = (
+            is_sm100_family
+            and compile_key.num_splits == 1
+            and compile_key.variant != "decode"
+        )
+        if auto_unsplit:
+            max_seqlen_k = FA4_DENSE_Q_TILE
+        elif compile_key.variant == "long_kv":
+            max_seqlen_k = FA4_DENSE_LONG_SEQLEN_K
+        elif compile_key.variant == "kv_cluster":
+            max_seqlen_k = FA4_DENSE_KV_CLUSTER_SEQLEN_K
+        else:
+            max_seqlen_k = FA4_DENSE_MAX_SEQLEN_K
+        num_splits = 0 if auto_unsplit else min(compile_key.num_splits, 2)
+        if compile_key.use_batch_lookup:
+            batch_size = BIN_BATCH_SEARCH_THRESH + 1
+        elif compile_key.variant == "large_batch":
+            batch_size = BIN_BATCH_SEARCH_THRESH
+        else:
+            batch_size = 1 if compile_key.is_single_batch else 2
         kv_shape = (
             FA4_DENSE_NUM_BLOCKS,
             compile_key.page_size,
@@ -222,43 +381,70 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             seqused_k_shape=(batch_size,),
             page_table_shape=(
                 batch_size,
-                FA4_DENSE_MAX_SEQLEN_K // compile_key.page_size,
+                cdiv(compile_key.seqlen_k_capacity, compile_key.page_size),
             ),
             max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=FA4_DENSE_MAX_SEQLEN_K,
-            causal=True,
+            max_seqlen_k=max_seqlen_k,
+            causal=compile_key.mask != "noncausal",
+            dynamic_causal_shape=(
+                (batch_size,) if compile_key.mask == "dynamic" else None
+            ),
             window_size=[
-                1 if compile_key.has_window_left else -1,
+                (max_seqlen_k if compile_key.variant == "long_kv" else 1)
+                if compile_key.has_window_left
+                else -1,
                 1 if compile_key.has_window_right else -1,
             ],
             softcap=compile_key.softcap,
-            num_splits=2 if compile_key.num_splits > 1 else 1,
+            num_splits=num_splits,
             fa_version=4,
             return_softmax_lse=False,
         )
         if compile_key.head_dim == 512 and compile_key.num_splits > 1:
             from torch._subclasses.fake_tensor import FakeTensorMode
 
+            from vllm.vllm_flash_attn.cute.cute_dsl_utils import (
+                get_num_sms_for_selection,
+            )
             from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd_combine
 
             # FA4's forward compile-only entry returns before its transitive
             # SplitKV combine. Call the native combine entry in FakeTensorMode:
-            # it populates the native cache without launching the kernel.
+            # it populates the native cache without launching the kernel. The
+            # combine keys on the layer's query heads. After the SM90 head size
+            # 512 forward it also keys on its count of 8-row tiles: it uses
+            # 16-, 32- or 64-wide column blocks while tiles * 512 / width fits
+            # in the SMs, else 128-wide ones. Warm the most rows each width
+            # takes, and one row count past them.
+            num_heads = compile_key.num_qo_heads
+            assert capability is not None
+            num_sms = get_num_sms_for_selection(
+                torch.accelerator.current_device_index(), capability.to_int()
+            )
+            row_counts = {
+                num_sms // (512 // width) * 8 // num_heads for width in (16, 32, 64)
+            } | {cdiv((num_sms // 8 + 1) * 8, num_heads)}
             with FakeTensorMode():
-                _flash_attn_fwd_combine(
-                    torch.empty(
-                        (compile_key.num_splits, 2, 1, 512),
-                        dtype=torch.float32,
-                        device="cuda",
-                    ),
-                    torch.empty(
-                        (compile_key.num_splits, 2, 1),
-                        dtype=torch.float32,
-                        device="cuda",
-                    ),
-                    torch.empty((2, 1, 512), dtype=compile_key.dtype, device="cuda"),
-                    cu_seqlens=torch.empty((3,), dtype=torch.int32, device="cuda"),
-                )
+                for rows in sorted(row_counts - {0}):
+                    _flash_attn_fwd_combine(
+                        torch.empty(
+                            (compile_key.num_splits, rows, num_heads, 512),
+                            dtype=torch.float32,
+                            device="cuda",
+                        ),
+                        torch.empty(
+                            (compile_key.num_splits, rows, num_heads),
+                            dtype=torch.float32,
+                            device="cuda",
+                        ),
+                        torch.empty(
+                            (rows, num_heads, 512),
+                            dtype=compile_key.dtype,
+                            device="cuda",
+                        ),
+                        cu_seqlens=torch.empty((2,), dtype=torch.int32, device="cuda"),
+                        hd512_combine=True,
+                    )
 
     def __call__(
         self,
@@ -292,9 +478,9 @@ class FlashAttentionBackend(AttentionBackend):
             if vllm_config is None or vllm_config.model_config is None:
                 return None
             head_size = vllm_config.model_config.get_head_size()
-            uses_fp8_kv = vllm_config.cache_config.cache_dtype in (
-                "fp8",
-                "fp8_e4m3",
+            uses_fp8_kv = (
+                get_kv_quant_mode(vllm_config.cache_config.cache_dtype)
+                == KVQuantMode.FP8_PER_TENSOR
             )
         else:
             if not isinstance(kv_cache_spec, AttentionSpec):
@@ -471,7 +657,11 @@ class FlashAttentionBackend(AttentionBackend):
                 has_sinks=has_sink,
             )
         ):
-            return "FP8 KV requires FA3 (SM90), equal-d512 FA4 (SM90), or FA4 (SM100)."
+            head_sizes = ", ".join(map(str, FA4_SM90_FP8_HEAD_SIZES))
+            return (
+                f"FP8 KV requires FA3 (SM90), FA4 with equal head sizes {head_sizes} "
+                "or 512 (SM90), or FA4 (SM100)."
+            )
         if (
             use_mm_prefix
             and get_flash_attn_version(
@@ -679,23 +869,35 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.block_size = kv_cache_spec.block_size
 
         self.max_num_splits = 0  # No upper bound on the number of splits.
-        head_size_v = getattr(kv_cache_spec, "head_size_v", None)
-        fa_version = get_flash_attn_version(
-            head_size=self.headdim,
-            head_size_v=head_size_v,
-        )
-        self.aot_schedule = fa_version == 3
+        # Use the FA versions the layers' impls run: they also account for
+        # softcap and sinks, which can keep a layer on FA3.
+        layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
+        fa_versions = {
+            impl.vllm_flash_attn_version
+            for layer in layers.values()
+            if (impl := find_attention_impl_variant(layer.impl, FlashAttentionImpl))
+            is not None
+        }
+        if not fa_versions:  # No registered layers, e.g. in unit tests.
+            fa_versions = {
+                get_flash_attn_version(
+                    head_size=self.headdim,
+                    head_size_v=getattr(kv_cache_spec, "head_size_v", None),
+                    fp8_kv_cache=(
+                        kv_cache_spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+                    ),
+                )
+            }
+        # FA3 layers need the AOT scheduler metadata under full CUDA graphs.
+        self.aot_schedule = 3 in fa_versions
 
-        if (
-            vllm_config.kernel_config.enable_jit_warmup
-            and self.model_config.hf_config.model_type in ("gemma4", "gemma4_unified")
-            and fa_version == 4
-        ):
+        self.use_doc_segments = any(
+            getattr(layer, "doc_range_segments", False) for layer in layers.values()
+        )
+
+        if vllm_config.kernel_config.enable_jit_warmup and fa_versions == {4}:
             window_sizes = {
-                getattr(layer.impl, "sliding_window", None)
-                for layer in get_layers_from_vllm_config(
-                    vllm_config, Attention, layer_names
-                ).values()
+                getattr(layer.impl, "sliding_window", None) for layer in layers.values()
             }
             if len(window_sizes) == 1:
                 _FA4_DENSE_ATTENTION_KERNEL.register_warmup(
@@ -703,6 +905,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     kv_cache_spec=kv_cache_spec,
                     num_qo_heads=self.num_heads_q,
                     window_size=window_sizes.pop() or (-1, -1),
+                    doc_segments=self.use_doc_segments,
                 )
 
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
@@ -778,7 +981,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.mm_prefix_query_ranges_cpu: torch.Tensor | None = None
         self.mm_prefix_query_ranges_np: np.ndarray | None = None
         self.mm_prefix_query_ranges_gpu: torch.Tensor | None = None
-        if self.model_config.is_mm_prefix_lm:
+        if self.model_config.is_mm_prefix_lm and not self.use_doc_segments:
             max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             self.mm_prefix_query_ranges_cpu = torch.empty(
                 (max_num_tokens, 2), dtype=torch.int32, pin_memory=PIN_MEMORY
@@ -797,6 +1000,10 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         """fast_build disables AOT scheduling, used when there will be few
         iterations i.e. spec-decode
         """
+        if self.use_doc_segments and (
+            segments := build_doc_range_segments(common_attn_metadata)
+        ):
+            common_attn_metadata = segments
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         max_query_len = common_attn_metadata.max_query_len
@@ -1079,6 +1286,8 @@ class FlashAttentionImpl(AttentionImpl):
             requires_alibi=alibi_slopes is not None,
             head_size=head_size,
             has_sinks=sinks is not None,
+            requires_softcap=bool(self.logits_soft_cap),
+            fp8_kv_cache=self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR,
         )
         logger.info_once(
             "Using FlashAttention version %s",
@@ -1116,7 +1325,8 @@ class FlashAttentionImpl(AttentionImpl):
         uses_sm90_fa4_fp8_kv_dequant = (
             self.vllm_flash_attn_version == 4
             and current_platform.is_device_capability_family(90)
-            and self.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and head_size == 512
+            and self.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
         )
         self.supports_quant_query_input = flash_attn_supports_quant_query_input() and (
             not uses_sm90_fa4_fp8_kv_dequant
@@ -1147,11 +1357,13 @@ class FlashAttentionImpl(AttentionImpl):
     def _descale(
         self, scale: torch.Tensor, scale_float: float, shape: tuple[int, int]
     ) -> torch.Tensor | None:
-        # FA4 reads a missing descale as 1.0, and it copies every expanded view
-        # into a contiguous tensor: three copy kernels per layer and step. The
-        # scales are fixed once weights are loaded, so a per-tensor scale of 1.0
-        # (FP8 KV cache without calibrated scales) needs none. Per-head scales
-        # keep their tensor: their float mirror holds only the maximum.
+        # FA4 reads a missing descale as 1.0. Except on the SM90 native FP8 path
+        # (FP8 Q), which reads broadcast descales in place, the FA4 wrapper copies
+        # every expanded view into a contiguous tensor: three copy kernels per
+        # layer and step. The scales are fixed once weights are loaded, so a
+        # per-tensor scale of 1.0 (FP8 KV cache without calibrated scales) needs
+        # none. Per-head scales keep their tensor: their float mirror holds only
+        # the maximum.
         if (
             self.vllm_flash_attn_version == 4
             and scale.numel() == 1
@@ -1310,6 +1522,7 @@ class FlashAttentionImpl(AttentionImpl):
             mm_aux = None
             if (
                 mm_prefix_query_ranges is not None
+                and layer.use_mm_prefix
                 and not is_dynamic_causal
                 and causal is True
                 and self.vllm_flash_attn_version == 4
@@ -1364,10 +1577,13 @@ class FlashAttentionImpl(AttentionImpl):
 
             dynamic_causal = None
             if isinstance(causal, torch.Tensor):
-                if self.vllm_flash_attn_version != 4:
+                fa_version = self.vllm_flash_attn_version
+                if fa_version != 4 and not (
+                    current_platform.is_xpu() and fa_version == 2
+                ):
                     raise NotImplementedError(
-                        "Per-sequence causal requires FA4. Current version: "
-                        f"FA{self.vllm_flash_attn_version}"
+                        "Per-sequence causal requires FA4 or XPU FA2. "
+                        f"Current version: FA{fa_version}"
                     )
                 dynamic_causal = causal
                 has_window = (
@@ -1484,6 +1700,7 @@ class FlashAttentionImpl(AttentionImpl):
                 k_descale=k_descale,
                 v_descale=v_descale,
                 num_splits=attn_metadata.max_num_splits,
+                s_aux=self.sinks,
             )
             return output
 
@@ -1509,7 +1726,7 @@ class FlashAttentionImpl(AttentionImpl):
             (
                 dcp_context_out_tokens,
                 self.num_heads * self.dcp_world_size,
-                self.head_size,
+                output.shape[-1],
             ),
             self._dcp_dtype,
         )
@@ -1584,6 +1801,8 @@ class FlashAttentionImpl(AttentionImpl):
         )
         context_lse_cor = context_lse_cor.transpose(0, 1).contiguous()
 
+        # Include sinks only in the new-token partition so the merged
+        # softmax denominator counts each sink once.
         query_attn_out, query_lse = flash_attn_varlen_func(
             q=query,
             k=key,
@@ -1604,6 +1823,7 @@ class FlashAttentionImpl(AttentionImpl):
             k_descale=k_descale,
             v_descale=v_descale,
             num_splits=attn_metadata.max_num_splits,
+            s_aux=self.sinks,
         )
         assert context_attn_out_cor.shape == query_attn_out.shape
         assert context_lse_cor.shape == query_lse.shape

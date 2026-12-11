@@ -22,7 +22,6 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
     fp8_w8a8_moe_quant_config,
-    int8_w8a8_moe_quant_config,
     mxfp4_w4a8_moe_quant_config,
     mxfp4_w4a16_moe_quant_config,
     ocp_mx_moe_quant_config,
@@ -35,7 +34,6 @@ from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     select_fp8_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.int8 import (
-    Int8MoeBackend,
     convert_to_int8_moe_kernel_format,
     make_int8_moe_kernel,
     make_int8_moe_quant_config,
@@ -50,6 +48,7 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
+    _user_moe_activation_override,
     backend_to_kernel_cls,
     convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
     convert_weight_to_mxfp4_moe_kernel_format,
@@ -73,6 +72,7 @@ from vllm.model_executor.layers.quantization.quark.utils import (
     parse_w4a16_int4_weight_config,
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    dequantize_fp8_moe_weights,
     validate_fp8_block_shape_moe,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
@@ -259,7 +259,7 @@ class QuarkMoEMethod(FusedMoEMethodBase):
 
     @staticmethod
     def get_moe_method(
-        quant_config: "QuarkConfig",  # type: ignore # noqa E501 # noqa F821
+        quant_config: "QuarkConfig",  # noqa E501 # noqa F821
         module: RoutedExperts,
         method_cls: type["QuarkMoEMethod"],
         weight_quant_key: QuantKey | None,
@@ -280,10 +280,10 @@ class QuarkMoEMethod(FusedMoEMethodBase):
                 module.moe_config, weight_quant_key, activation_quant_key
             )
         elif method_cls is QuarkOCP_MX_MoEMethod:
-            # All OCP MX schemes (W4A16, W4A8, etc.) handled by QuarkOCP_MX_MoEMethod
-            # Backend selection happens inside via oracle
             return QuarkOCP_MX_MoEMethod(
-                module.moe_config, weight_quant_key, activation_quant_key
+                module.moe_config,
+                weight_quant_key,
+                activation_quant_key,
             )
         elif method_cls is QuarkW8A8Mxfp8MoEMethod:
             return QuarkW8A8Mxfp8MoEMethod(
@@ -335,7 +335,7 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
         weight_config: dict[str, Any],
         pack_method: str,
         moe: FusedMoEConfig,
-        quant_config: "QuarkConfig | None" = None,  # type: ignore # noqa F821
+        quant_config: "QuarkConfig | None" = None,  # noqa F821
     ):
         super().__init__(moe, weight_quant_key, activation_quant_key)
 
@@ -508,6 +508,7 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
             backend=self.wna16_backend,
             routing_tables=layer._expert_routing_tables(),
         )
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
@@ -864,6 +865,23 @@ class QuarkW8A8Fp8MoEMethod(QuarkMoEMethod):
         else:
             layer.w13_bias, layer.w2_bias = None, None
 
+    def dequantize_weight(
+        self, layer: torch.nn.Module
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        """Yield `(experts, w13, w2)` dequantized FP8 experts, for online
+        requantization."""
+        return dequantize_fp8_moe_weights(
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+            weight_key=self.weight_quant_key,
+            num_w13_shards=self.moe.w13_num_shards,
+            weight_block_size=self.weight_block_size,
+            static_input_scales=self.static_input_scales,
+            out_dtype=layer.orig_dtype,
+        )
+
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         # Fp8 moe kernels require a single activation scale.
         # We take the max of all the scales in case they differ.
@@ -953,7 +971,7 @@ class QuarkW8A8Fp8MoEMethod(QuarkMoEMethod):
 
     def _setup_kernel(self, layer: RoutedExperts) -> None:
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=layer.w13_weight,
             w2=layer.w2_weight,
@@ -1062,24 +1080,21 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
 
         self.moe_quant_config: FusedMoEQuantConfig | None = None
         self.moe_kernel: mk.FusedMoEKernel | None = None
-        self.int8_backend: Int8MoeBackend | None = None
-        self.experts_cls: type[mk.FusedMoEExperts] | None = None
-
-        # Dynamic-activation INT8 MoE goes through the oracle + modular kernel.
-        # The modular TritonExperts kernel consumes float activations and
-        # quantizes them to int8 itself, so it cannot apply a loaded static
-        # activation scale (this matches CompressedTensorsW8A8Int8MoEMethod).
-        # TODO: Static-activation INT8 therefore stays on the legacy fused_experts
-        # path (see apply()) for now, preserving pre-refactor behavior.
-        # Needs to be migrated to expert backend.
-        if not self.static_input_scales:
-            # Map the Quark weight scheme to oracle quant keys. Per-channel
-            # weights pair with dynamic per-token activations; per-tensor
-            # weights with dynamic per-tensor activations.
-            self.int8_backend, self.experts_cls = select_int8_moe_backend(
-                config=moe,
-                weight_key=self.weight_quant_key,
-                activation_key=self.activation_quant_key,
+        self.int8_backend, self.experts_cls = select_int8_moe_backend(
+            config=self.moe,
+            weight_key=self.weight_quant_key,
+            activation_key=self.activation_quant_key,
+        )
+        if (
+            self.static_input_scales
+            and self.experts_cls.executed_activation_key(
+                self.weight_quant_key, self.activation_quant_key
+            )
+            != self.activation_quant_key
+        ):
+            raise NotImplementedError(
+                "Quark static INT8 MoE requires a backend that preserves "
+                "static INT8 activation quantization."
             )
 
     def create_weights(
@@ -1163,7 +1178,7 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
         # INPUT_SCALES
         if self.static_input_scales:
             # Static activations: the per-expert scales are loaded from the
-            # checkpoint (used by the legacy fused_experts path).
+            # checkpoint.
             w13_input_scale = torch.nn.Parameter(
                 torch.ones(num_experts, dtype=torch.float32),
                 requires_grad=False,
@@ -1248,7 +1263,7 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Loaded zero points stay registered; the INT8 fused MoE kernel ignores them.
         # For static input scales, collapse the per-expert scales to a single
-        # value (the legacy fused_experts path expects one scale per layer).
+        # value shared by the layer's experts.
         if self.static_input_scales:
             if layer.w13_input_scale is None or layer.w2_input_scale is None:
                 raise ValueError(
@@ -1304,34 +1319,32 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
 
             replace_parameter(layer, "w13_weight_scale", max_w13_scales)
 
-        # Dynamic activations run through the oracle's modular kernel; static
-        # activations use the legacy fused_experts path in apply().
-        if not self.static_input_scales:
-            assert self.int8_backend is not None
-            assert self.experts_cls is not None
-            w13, w2 = convert_to_int8_moe_kernel_format(
-                int8_backend=self.int8_backend,
-                w13=layer.w13_weight,
-                w2=layer.w2_weight,
-                layer=layer,
-                w13_scale=layer.w13_weight_scale,
-            )
-            replace_parameter(layer, "w13_weight", w13)
-            replace_parameter(layer, "w2_weight", w2)
+        w13, w2 = convert_to_int8_moe_kernel_format(
+            int8_backend=self.int8_backend,
+            w13=layer.w13_weight,
+            w2=layer.w2_weight,
+            layer=layer,
+            w13_scale=layer.w13_weight_scale,
+        )
+        replace_parameter(layer, "w13_weight", w13)
+        replace_parameter(layer, "w2_weight", w2)
 
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
         assert self.moe_quant_config is not None
 
-        if not self.static_input_scales:
-            assert self.int8_backend is not None
-            assert self.experts_cls is not None
-            self.moe_kernel = make_int8_moe_kernel(
-                int8_backend=self.int8_backend,
-                moe_quant_config=self.moe_quant_config,
-                moe_config=self.moe,
-                experts_cls=self.experts_cls,
-                routing_tables=layer._expert_routing_tables(),
-            )
+        self.moe_kernel = make_int8_moe_kernel(
+            int8_backend=self.int8_backend,
+            moe_quant_config=self.moe_quant_config,
+            moe_config=self.moe,
+            experts_cls=self.experts_cls,
+            routing_tables=layer._expert_routing_tables(),
+            activation_key=self.activation_quant_key,
+            input_dtype=(
+                self.moe.in_dtype
+                if self.activation_quant_key == kInt8StaticTensorSym
+                else None
+            ),
+        )
 
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
@@ -1343,19 +1356,6 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
         per_act_token_quant = activation_quant_key.scale.group_shape.is_per_token()
         per_out_ch_quant = self.weight_quant_key.scale.group_shape.is_per_channel()
 
-        # Static-activation INT8 has no oracle backend (it uses the legacy
-        # fused_experts path); build its config directly.
-        if self.int8_backend is None:
-            return int8_w8a8_moe_quant_config(
-                w1_scale=layer.w13_weight_scale,
-                w2_scale=layer.w2_weight_scale,
-                a1_scale=layer.w13_input_scale,
-                a2_scale=layer.w2_input_scale,
-                w1_bias=getattr(layer, "w13_bias", None),
-                w2_bias=getattr(layer, "w2_bias", None),
-                per_act_token_quant=per_act_token_quant,
-                per_out_ch_quant=per_out_ch_quant,
-            )
         return make_int8_moe_quant_config(
             int8_backend=self.int8_backend,
             w1_scale=layer.w13_weight_scale,
@@ -1378,25 +1378,8 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
-        if self.moe_kernel is not None:
-            return self.moe_kernel.apply(
-                hidden_states=x,
-                w1=layer.w13_weight,
-                w2=layer.w2_weight,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                activation=layer.activation,
-                global_num_experts=layer.global_num_experts,
-                apply_router_weight_on_input=layer.apply_router_weight_on_input,
-                expert_map=layer.expert_map,
-                shared_experts_input=shared_experts_input,
-            )
-
-        # Static-activation INT8 MoE: legacy monolithic path (the modular kernel
-        # quantizes activations dynamically and cannot apply a loaded scale).
-        from vllm.model_executor.layers.fused_moe import fused_experts
-
-        return fused_experts(
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply(
             hidden_states=x,
             w1=layer.w13_weight,
             w2=layer.w2_weight,
@@ -1406,7 +1389,8 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             global_num_experts=layer.global_num_experts,
             expert_map=layer.expert_map,
-            quant_config=self.moe_quant_config,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
         )
 
 
@@ -1595,6 +1579,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         activation_quant_key: QuantKey | None,
     ):
         super().__init__(moe, weight_quant_key, activation_quant_key)
+        self.moe_activation_override = _user_moe_activation_override()
         self.weight_dtype = next(
             dtype
             for dtype, quant_key in _WEIGHT_QUANT_KEY_MAP.items()
@@ -1634,21 +1619,6 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
 
         self.static_input_scales = activation_quant_key == kFp8StaticTensorSym
 
-        # Select backend based on OCP MX scheme
-        if self.ocp_mx_scheme == "w_mxfp4":
-            # W4A16: weight-only MXFP4
-            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(moe)
-        elif self.ocp_mx_scheme == "w_mxfp4_a_fp8" and self.static_input_scales:
-            # W4A8: MXFP4 weights + static FP8 activations
-            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
-                moe, activation_key=kFp8StaticTensorSym
-            )
-        elif self.ocp_mx_scheme == "w_mxfp4_a_mxfp4":
-            # W4A4: MXFP4 weights + MXFP4 activations
-            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
-                moe, activation_key=kMxfp4Dynamic
-            )
-
         # Validation for unsupported schemes
         if any(
             self.ocp_mx_scheme.endswith(a_scheme)
@@ -1670,6 +1640,11 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         self.model_type = getattr(
             get_current_vllm_config().model_config.hf_config, "model_type", None
         )
+
+        if self.ocp_mx_scheme in ("w_mxfp4", "w_mxfp4_a_mxfp4", "w_mxfp4_a_fp8"):
+            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
+                moe, activation_key=activation_quant_key
+            )
 
         # If no native backend available, use emulation.
         if self.mxfp4_backend is Mxfp4MoeBackend.NONE:
@@ -1848,10 +1823,13 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 w2_bias=w2_bias,
                 w13_input_scale=layer.w13_input_scale,
                 w2_input_scale=layer.w2_input_scale,
+                activation=self.moe.activation,
+                activation_quant_key=self.moe_activation_override,
             )
         else:
             converted_weights = convert_weight_to_mxfp4_moe_kernel_format(
                 mxfp4_backend=self.mxfp4_backend,
+                experts_cls=self.experts_cls,
                 layer=layer,
                 w13_weight=layer.w13_weight,
                 w2_weight=layer.w2_weight,
@@ -1859,7 +1837,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 w2_weight_scale=layer.w2_weight_scale,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
-                activation=self.moe.activation,
+                activation_quant_key=self.moe_activation_override,
             )
         w13, w2, w13_scale, w2_scale, w13_bias, w2_bias = converted_weights
 
@@ -1926,6 +1904,8 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
                 gemm1_beta=getattr(layer, "swiglu_beta", None),
                 swiglu_limit=getattr(layer, "swiglu_limit", None),
                 layer=layer,
+                moe_config=self.moe,
+                activation_key=self.activation_quant_key,
             )
 
         # Emulation and other schemes
@@ -2116,7 +2096,7 @@ class QuarkW8A8Mxfp8MoEMethod(QuarkMoEMethod):
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         layer.weight_block_size = self.weight_block_size
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.mxfp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=layer.w13_weight,
             w2=layer.w2_weight,
@@ -2140,6 +2120,7 @@ class QuarkW8A8Mxfp8MoEMethod(QuarkMoEMethod):
             experts_cls=self.experts_cls,
             routing_tables=layer._expert_routing_tables(),
         )
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
         self.moe_kernel.fused_experts.keep_constants(layer)
 
     def get_fused_moe_quant_config(
@@ -2220,7 +2201,7 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
     def __init__(
         self,
         moe: FusedMoEConfig,
-        quant_config: "QuarkConfig",  # type: ignore # noqa E501 # noqa F821
+        quant_config: "QuarkConfig",  # noqa E501 # noqa F821
         activation_quant_key: QuantKey | None,
     ):
         super().__init__(moe, kNvfp4Static, activation_quant_key)
