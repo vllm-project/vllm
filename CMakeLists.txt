@@ -287,7 +287,8 @@ endif()
 #
 if(VLLM_GPU_LANG STREQUAL "HIP")
   list(APPEND VLLM_GPU_FLAGS "--offload-compress")
-  
+endif()
+
 # Enable the SM100 CUTLASS paths for SM107 targets (see the header).
 #
 if(VLLM_GPU_LANG STREQUAL "CUDA")
