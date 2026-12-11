@@ -348,12 +348,13 @@ fn multimodal_backend_with_limits(
     limit_mm_per_prompt: MmLimitPerPrompt,
 ) -> Arc<dyn ChatTextBackend> {
     Arc::new(FakeMultimodalBackend {
-        model_info: qwen_multimodal_model_info(limit_mm_per_prompt),
+        model_info: qwen_multimodal_model_info(limit_mm_per_prompt, &Default::default()),
     })
 }
 
 fn qwen_multimodal_model_info(
     limit_mm_per_prompt: MmLimitPerPrompt,
+    mm_processor_kwargs: &std::collections::HashMap<String, serde_json::Value>,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
     let config_path = std::env::temp_dir().join(format!(
         "vllm-grpc-qwen-config-{}.json",
@@ -373,7 +374,7 @@ fn qwen_multimodal_model_info(
         },
         Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID)),
         limit_mm_per_prompt,
-        &std::collections::HashMap::new(),
+        mm_processor_kwargs,
         &Default::default(),
         &crate::builtin_registry().multimodal,
     )
@@ -3021,6 +3022,77 @@ async fn control_reports_server_and_model_info() {
     assert!(!model.supports_multimodal);
     assert!(model.reasoning_parser.is_empty());
     assert!(model.tool_call_parser.is_empty());
+    assert_eq!(model.media_settings, None);
+
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn control_reports_media_settings_beyond_the_checkpoint() {
+    let mm_processor_kwargs = std::collections::HashMap::from([
+        ("max_pixels".to_string(), serde_json::json!(12_544)),
+        ("videos_kwargs".to_string(), serde_json::json!({"fps": 1.0})),
+    ]);
+    let backend = Arc::new(FakeMultimodalBackend {
+        model_info: qwen_multimodal_model_info(Default::default(), &mm_processor_kwargs),
+    });
+    let (generate_service, control_service, engine_health, _engine_task) =
+        setup_grpc_service_with_engine_script(
+            b"engine-grpc-media".to_vec(),
+            default_ready_response(),
+            backend,
+            None,
+            |_, _| boxed_test_future(async {}),
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        generate_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+
+    let model = ControlClient::new(channel)
+        .get_model_info(pb::GetModelInfoRequest {})
+        .await
+        .expect("get model info")
+        .into_inner();
+    expect_test::expect![[r#"
+        Some(
+            MediaSettings {
+                image: Some(
+                    ModalitySettings {
+                        config_patches_json: {
+                            "preprocessor_config.json": "{\"max_pixels\":12544}",
+                        },
+                        stages: [],
+                        inexact: false,
+                    },
+                ),
+                video: Some(
+                    ModalitySettings {
+                        config_patches_json: {
+                            "preprocessor_config.json": "{\"max_pixels\":12544,\"fps\":1.0}",
+                        },
+                        stages: [],
+                        inexact: false,
+                    },
+                ),
+                audio: Some(
+                    ModalitySettings {
+                        config_patches_json: {
+                            "preprocessor_config.json": "{\"max_pixels\":12544}",
+                        },
+                        stages: [],
+                        inexact: false,
+                    },
+                ),
+            },
+        )
+    "#]]
+    .assert_debug_eq(&model.media_settings);
 
     server_task.abort();
 }

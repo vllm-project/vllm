@@ -147,6 +147,9 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
+    /// The merge patches that `--mm-processor-kwargs` applies to the
+    /// checkpoint files of each modality's processor config, by file name.
+    config_patches: HashMap<MmModality, BTreeMap<String, Value>>,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -427,20 +430,45 @@ pub struct MultimodalConfigFiles<'a> {
 /// A modality's processor config as the checkpoint writes it, kept as JSON
 /// until startup options are merged in, so they use the checkpoint's own key
 /// names (`resample`, not the parsed config's `resampling`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct CheckpointProcessorConfig {
-    /// Where the config came from, for parse errors.
-    source: String,
+    /// The checkpoint file that holds the config.
+    file: &'static str,
+    /// The section of `processor_config.json` that holds the config.
+    section: Option<&'static str>,
     config: serde_json::Map<String, Value>,
+}
+
+impl CheckpointProcessorConfig {
+    /// Where the config came from, for parse errors.
+    fn source(&self) -> String {
+        match self.section {
+            Some(section) => format!("{section} from {}", self.file),
+            None => self.file.to_owned(),
+        }
+    }
+
+    /// Startup options as merge patches on the checkpoint file that holds the
+    /// config, by file name.
+    fn config_patches(&self, overrides: Value) -> BTreeMap<String, Value> {
+        if overrides.as_object().is_some_and(serde_json::Map::is_empty) {
+            return BTreeMap::new();
+        }
+        let patch = match self.section {
+            Some(section) => serde_json::json!({ section: overrides }),
+            None => overrides,
+        };
+        BTreeMap::from([(self.file.to_owned(), patch)])
+    }
 }
 
 /// Load a modality's section from the combined processor config, falling back
 /// to its legacy standalone file.
 fn load_preprocessor_config(
     dedicated_path: Option<&Path>,
-    dedicated_name: &str,
+    dedicated_name: &'static str,
     processor_config_path: Option<&Path>,
-    processor_section: &str,
+    processor_section: &'static str,
 ) -> Result<Option<CheckpointProcessorConfig>> {
     if let Some(path) = processor_config_path {
         let text = fs::read_to_string(path)
@@ -451,7 +479,11 @@ fn load_preprocessor_config(
             let source = format!("{processor_section} from processor_config.json");
             let config = serde_json::from_value(processor.clone())
                 .map_err(|error| multimodal!("failed to parse {source}: {error}"))?;
-            return Ok(Some(CheckpointProcessorConfig { source, config }));
+            return Ok(Some(CheckpointProcessorConfig {
+                file: "processor_config.json",
+                section: Some(processor_section),
+                config,
+            }));
         }
     }
     let Some(path) = dedicated_path else {
@@ -462,17 +494,19 @@ fn load_preprocessor_config(
     let config = parse_checkpoint_json(&text)
         .map_err(|error| multimodal!("failed to parse {dedicated_name}: {error}"))?;
     Ok(Some(CheckpointProcessorConfig {
-        source: dedicated_name.to_owned(),
+        file: dedicated_name,
+        section: None,
         config,
     }))
 }
 
-/// Resolve startup options into an effective config.
+/// Resolve startup options into an effective config, and the merge patches
+/// they apply to the checkpoint files.
 fn resolve_processor_config_overrides(
     checkpoint: CheckpointProcessorConfig,
     kwargs: &HashMap<String, Value>,
     scope: &str,
-) -> Result<PreProcessorConfig> {
+) -> Result<(PreProcessorConfig, BTreeMap<String, Value>)> {
     if kwargs.get("text_kwargs").is_some_and(|value| {
         !value.is_null() && !value.as_object().is_some_and(|values| values.is_empty())
     }) {
@@ -488,16 +522,19 @@ fn resolve_processor_config_overrides(
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<serde_json::Map<_, _>>();
-    let mut effective = Value::Object(checkpoint.config);
-    merge_processor_config(&mut effective, &Value::Object(flat));
+    let mut overrides = Value::Object(flat);
+    let mut effective = Value::Object(checkpoint.config.clone());
+    merge_processor_config(&mut effective, &overrides);
     if let Some(scoped) = kwargs.get(scope).filter(|value| !value.is_null()) {
         if !scoped.is_object() {
             bail_multimodal!("mm_processor_kwargs.{scope} must be an object");
         }
         merge_processor_config(&mut effective, scoped);
+        merge_processor_config(&mut overrides, scoped);
     }
-    PreProcessorConfig::from_value(effective)
-        .map_err(|error| multimodal!("failed to parse {}: {error}", checkpoint.source))
+    let config = PreProcessorConfig::from_value(effective)
+        .map_err(|error| multimodal!("failed to parse {}: {error}", checkpoint.source()))?;
+    Ok((config, checkpoint.config_patches(overrides)))
 }
 
 /// Recursively merge mappings; other values replace the checkpoint value.
@@ -601,7 +638,11 @@ impl MultimodalModelInfo {
         )?;
         let has_media_config =
             image_config.is_some() || video_config.is_some() || audio_config.is_some();
-        let preprocessor_config = image_config.unwrap_or_default();
+        let preprocessor_config = image_config.unwrap_or(CheckpointProcessorConfig {
+            file: "preprocessor_config.json",
+            section: None,
+            config: Default::default(),
+        });
         let video_preprocessor_config = video_config.unwrap_or_else(|| preprocessor_config.clone());
         let audio_preprocessor_config = audio_config.unwrap_or_else(|| preprocessor_config.clone());
 
@@ -626,28 +667,39 @@ impl MultimodalModelInfo {
             return Ok(None);
         };
 
-        Self::from_loaded(
+        let (image, image_patches) = resolve_processor_config_overrides(
+            preprocessor_config,
+            mm_processor_kwargs,
+            "images_kwargs",
+        )?;
+        let (video, video_patches) = resolve_processor_config_overrides(
+            video_preprocessor_config,
+            mm_processor_kwargs,
+            "videos_kwargs",
+        )?;
+        let (audio, audio_patches) = resolve_processor_config_overrides(
+            audio_preprocessor_config,
+            mm_processor_kwargs,
+            "audio_kwargs",
+        )?;
+        let mut info = Self::from_loaded(
             context,
             model_spec,
-            resolve_processor_config_overrides(
-                preprocessor_config,
-                mm_processor_kwargs,
-                "images_kwargs",
-            )?,
-            resolve_processor_config_overrides(
-                video_preprocessor_config,
-                mm_processor_kwargs,
-                "videos_kwargs",
-            )?,
-            resolve_processor_config_overrides(
-                audio_preprocessor_config,
-                mm_processor_kwargs,
-                "audio_kwargs",
-            )?,
+            image,
+            video,
+            audio,
             limit_mm_per_prompt,
             media_access,
             registry,
-        )
+        )?;
+        if let Some(info) = &mut info {
+            info.config_patches = HashMap::from([
+                (MmModality::Image, image_patches),
+                (MmModality::Video, video_patches),
+                (MmModality::Audio, audio_patches),
+            ]);
+        }
+        Ok(info)
     }
 
     /// Resolve multimodal support from an assembled context and parsed
@@ -765,6 +817,7 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
+            config_patches: HashMap::new(),
         }))
     }
 
@@ -890,6 +943,12 @@ impl MultimodalModelInfo {
             Modality::Audio => self.audio.as_ref()?.placeholder.token.as_str().into(),
             Modality::ImageEmbeds => None,
         }
+    }
+
+    /// The merge patches that `--mm-processor-kwargs` applies to the
+    /// checkpoint files of `modality`'s processor config, by file name.
+    pub fn config_patches(&self, modality: MmModality) -> Option<&BTreeMap<String, Value>> {
+        self.config_patches.get(&modality)
     }
 
     /// Rewrite the text a chat template writes for each media item to the
@@ -1407,7 +1466,7 @@ impl MultimodalModelInfo {
     /// GLM-5.3-Flash keeps 32 evenly-spread frames and resamples at the
     /// configured `fps`). `None` when the model has no video lane; the
     /// tracker then keeps its connector defaults.
-    fn video_sampling_policy(&self) -> Option<(FrameSampling, Option<f64>)> {
+    pub fn video_sampling_policy(&self) -> Option<(FrameSampling, Option<f64>)> {
         let video = self.video.as_ref()?;
         let config = &video.config;
         Some((
@@ -2391,13 +2450,15 @@ mod tests {
         }))
         .unwrap();
         let checkpoint = CheckpointProcessorConfig {
-            source: "preprocessor_config.json".to_owned(),
+            file: "preprocessor_config.json",
+            section: None,
             config: serde_json::from_value(json!({"custom_options": {"checkpoint": true}}))
                 .unwrap(),
         };
         let config = |scope| {
             resolve_processor_config_overrides(checkpoint.clone(), &kwargs, scope)
                 .unwrap()
+                .0
                 .extra
         };
         let configs = json!({
@@ -2429,13 +2490,37 @@ mod tests {
         let kwargs = serde_json::from_value(json!({"resample": 3})).unwrap();
         for checkpoint in [json!({"resample": 2}), json!({})] {
             let checkpoint = CheckpointProcessorConfig {
-                source: "preprocessor_config.json".to_owned(),
+                file: "preprocessor_config.json",
+                section: None,
                 config: serde_json::from_value(checkpoint).unwrap(),
             };
-            let config =
+            let (config, _) =
                 resolve_processor_config_overrides(checkpoint, &kwargs, "images_kwargs").unwrap();
             assert_eq!(config.resampling, Some(3));
         }
+    }
+
+    #[test]
+    fn processor_kwargs_become_merge_patches_on_the_file_that_holds_the_config() {
+        let checkpoint = CheckpointProcessorConfig {
+            file: "processor_config.json",
+            section: Some("image_processor"),
+            config: serde_json::from_value(json!({"max_pixels": 4096})).unwrap(),
+        };
+        let patches = |kwargs: Value| {
+            let kwargs = serde_json::from_value(kwargs).unwrap();
+            resolve_processor_config_overrides(checkpoint.clone(), &kwargs, "images_kwargs")
+                .unwrap()
+                .1
+        };
+        assert_eq!(patches(json!({})), BTreeMap::new());
+        assert_eq!(
+            patches(json!({"max_pixels": 1024, "images_kwargs": {"min_pixels": 256}})),
+            BTreeMap::from([(
+                "processor_config.json".to_owned(),
+                json!({"image_processor": {"max_pixels": 1024, "min_pixels": 256}}),
+            )])
+        );
     }
 
     #[test]
