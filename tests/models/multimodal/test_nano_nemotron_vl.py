@@ -1213,11 +1213,19 @@ def test_quantized_vision_layers_load_from_checkpoint(
             "vocab_size": 128,
             "hidden_size": 64,
             "intermediate_size": 128,
-            "num_hidden_layers": 1,
-            "hybrid_override_pattern": "*",
+            "num_hidden_layers": 2,
+            "hybrid_override_pattern": "M*",
             "num_attention_heads": 2,
             "num_key_value_heads": 2,
             "head_dim": 32,
+            "mamba_num_heads": 2,
+            "mamba_head_dim": 32,
+            "ssm_state_size": 16,
+            "n_groups": 1,
+            "conv_kernel": 4,
+            "use_conv_bias": True,
+            "use_bias": False,
+            "mamba_hidden_act": "silu",
         },
         force_image_size=224,
         patch_size=16,
@@ -1252,10 +1260,24 @@ def test_quantized_vision_layers_load_from_checkpoint(
         "language_model.backbone.layers.0.norm.weight": torch.ones(
             64, dtype=torch.bfloat16
         ),
-        "language_model.backbone.layers.0.mixer.q_proj.weight": rand(64, 64),
-        "language_model.backbone.layers.0.mixer.k_proj.weight": rand(64, 64),
-        "language_model.backbone.layers.0.mixer.v_proj.weight": rand(64, 64),
-        "language_model.backbone.layers.0.mixer.o_proj.weight": rand(64, 64),
+        # Mamba: in_proj = [z, x, B, C, dt], conv over [x, B, C].
+        "language_model.backbone.layers.0.mixer.in_proj.weight": rand(162, 64),
+        "language_model.backbone.layers.0.mixer.conv1d.weight": rand(96, 1, 4),
+        "language_model.backbone.layers.0.mixer.conv1d.bias": rand(96),
+        "language_model.backbone.layers.0.mixer.A_log": torch.zeros(2),
+        "language_model.backbone.layers.0.mixer.D": torch.ones(2),
+        "language_model.backbone.layers.0.mixer.dt_bias": torch.zeros(2),
+        "language_model.backbone.layers.0.mixer.norm.weight": torch.ones(
+            64, dtype=torch.bfloat16
+        ),
+        "language_model.backbone.layers.0.mixer.out_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.norm.weight": torch.ones(
+            64, dtype=torch.bfloat16
+        ),
+        "language_model.backbone.layers.1.mixer.q_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.mixer.k_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.mixer.v_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.mixer.o_proj.weight": rand(64, 64),
         "vision_model.radio_model.model.patch_generator.embedder.weight": rand(
             384, 3 * 16 * 16
         ),
@@ -1326,6 +1348,7 @@ def test_quantized_vision_layers_load_from_checkpoint(
         max_model_len=256,
         max_num_seqs=1,
         kv_cache_memory_bytes=16 << 20,
+        gpu_memory_utilization=0.5,
         limit_mm_per_prompt={"image": 1, "video": 0},
         mm_processor_kwargs={"max_num_tiles": 1},
     ) as llm:
