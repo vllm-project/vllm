@@ -65,23 +65,35 @@
 /vllm/entrypoints/llm.py @DarkLight1337
 
 /tests/entrypoints @robertgshaw2-redhat @aarnphm @NickLucche @AndreasKaratzas
-/tests/entrypoints/anthropic @mgoin @DarkLight1337
-/tests/entrypoints/cohere @DarkLight1337
-/tests/entrypoints/cli @hmellor @mgoin @DarkLight1337
-/tests/entrypoints/openai/chat_completion @chaunceyjiang @DarkLight1337
-/tests/entrypoints/openai/completion @chaunceyjiang @DarkLight1337
-/tests/entrypoints/openai/models @chaunceyjiang @DarkLight1337
-/tests/entrypoints/openai/parser @aarnphm @chaunceyjiang @sfeng33
-/tests/entrypoints/openai/responses @aarnphm @chaunceyjiang @sfeng33
-/tests/entrypoints/pooling @noooop @DarkLight1337 @taneem-ibrahim
-/tests/entrypoints/rl @aoshen02 @njhill
-/tests/entrypoints/scale_out @noooop @DarkLight1337 @hickeyma
-/tests/entrypoints/speech_to_text @NickLucche
-/tests/entrypoints/speech_to_text/realtime @njhill @NickLucche
-/tests/entrypoints/serve @njhill
-/tests/entrypoints/serve/sagemaker @DarkLight1337
-/tests/entrypoints/llm @DarkLight1337
-/tests/entrypoints/llm/test_struct_output_generate.py @mgoin @aarnphm @arpera
+/tests/entrypoints/unit_tests/anthropic @mgoin @DarkLight1337
+/tests/entrypoints/e2e/anthropic @mgoin @DarkLight1337
+/tests/entrypoints/unit_tests/cohere @DarkLight1337
+/tests/entrypoints/e2e/cohere @DarkLight1337
+/tests/entrypoints/unit_tests/cli @hmellor @mgoin @DarkLight1337
+/tests/entrypoints/unit_tests/openai/chat_completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/chat_completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/unit_tests/openai/completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/models @chaunceyjiang @DarkLight1337
+/tests/entrypoints/unit_tests/openai/parser @aarnphm @chaunceyjiang @sfeng33
+/tests/entrypoints/unit_tests/openai/responses @aarnphm @chaunceyjiang @sfeng33
+/tests/entrypoints/e2e/openai/responses @aarnphm @chaunceyjiang @sfeng33
+/tests/entrypoints/unit_tests/pooling @noooop @DarkLight1337 @taneem-ibrahim
+/tests/entrypoints/e2e/pooling @noooop @DarkLight1337 @taneem-ibrahim
+/tests/entrypoints/unit_tests/rl @aoshen02 @njhill
+/tests/entrypoints/e2e/rl @aoshen02 @njhill
+/tests/entrypoints/unit_tests/scale_out @noooop @DarkLight1337 @hickeyma
+/tests/entrypoints/e2e/scale_out @noooop @DarkLight1337 @hickeyma
+/tests/entrypoints/unit_tests/speech_to_text @NickLucche
+/tests/entrypoints/e2e/speech_to_text @NickLucche
+/tests/entrypoints/unit_tests/speech_to_text/realtime @njhill @NickLucche
+/tests/entrypoints/e2e/speech_to_text/realtime @njhill @NickLucche
+/tests/entrypoints/unit_tests/serve @njhill
+/tests/entrypoints/e2e/serve @njhill
+/tests/entrypoints/unit_tests/serve/sagemaker @DarkLight1337
+/tests/entrypoints/e2e/serve/sagemaker @DarkLight1337
+/tests/entrypoints/unit_tests/llm @DarkLight1337
+/tests/entrypoints/unit_tests/llm/test_struct_output_generate.py @mgoin @aarnphm @arpera
 
 # Rust Frontend
 /rust/ @BugenZhao @njhill
@@ -105,7 +117,8 @@
 /tests/renderers @DarkLight1337 @njhill @hickeyma
 /tests/reasoning @aarnphm @chaunceyjiang @sfeng33 @bbrowning
 /tests/tool_parsers @aarnphm @chaunceyjiang @sfeng33 @bbrowning
-/tests/tool_use @aarnphm @chaunceyjiang @sfeng33 @bbrowning
+/tests/entrypoints/unit_tests/tool_use @aarnphm @chaunceyjiang @sfeng33 @bbrowning
+/tests/entrypoints/e2e/tool_use @aarnphm @chaunceyjiang @sfeng33 @bbrowning
 
 # vLLM V1
 /vllm/v1/attention @LucasWilkinson @MatthewBonanni
