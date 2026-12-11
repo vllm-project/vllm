@@ -656,6 +656,23 @@ def test_moe_layer_matches_reference(dist_init, fmt: str, tokens: int):
     torch.testing.assert_close(out, ref, atol=1e-2 * scale, rtol=2e-2)
 
 
+def test_moe_loads_trainer_dtypes(dist_init):
+    """A trainer's fp32 router and E8M0 MXFP8 scales load like the
+    checkpoint's bf16 router and uint8 scales."""
+    weights = _random_moe_weights("mxfp8")
+    trainer_weights = {
+        n: w.view(torch.float8_e8m0fnu)
+        if w.dtype == torch.uint8
+        else w.float()
+        if w.dtype == torch.bfloat16
+        else w
+        for n, w in weights.items()
+    }
+    x = torch.randn(5, 512, device="cuda").bfloat16()
+    out = _build_moe("mxfp8", trainer_weights)(x)
+    torch.testing.assert_close(out, _build_moe("mxfp8", weights)(x), atol=0, rtol=0)
+
+
 @pytest.mark.skipif(
     _is_rocm or current_platform.is_device_capability_family(120),
     reason="Hopper Humming experts",

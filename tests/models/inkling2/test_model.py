@@ -647,6 +647,47 @@ RELEASED_QUANTIZATION_CONFIGS = {
 }
 
 
+def _update_layer0(worker, dtype: torch.dtype) -> bool:
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+
+    torch.manual_seed(0)
+    weights = {
+        "model.layers.0.mlp.gate.weight": torch.randn(16, 512),
+        "model.layers.0.mlp_sconv.weight": torch.randn(512, 1, 4),
+    }
+    with set_current_vllm_config(worker.vllm_config):
+        model = worker.get_model()
+        start_reload(model)
+        model.load_weights(
+            (n.replace("model.", "model.llm.", 1), w.to(dtype))
+            for n, w in weights.items()
+        )
+        finish_reload(model, worker.model_config, worker.device)
+        return all(
+            torch.equal(model.get_parameter(n).cpu(), w.bfloat16())
+            for n, w in weights.items()
+        )
+
+
+@requires_hopper_or_blackwell
+def test_weight_update_in_trainer_dtypes(tmp_path, monkeypatch):
+    """A weight update in a trainer's fp32 (router, short convolution) loads
+    as the checkpoint's bf16."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    llm = LLM(
+        model=_write_model(tmp_path, TINY_CONFIG),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        gpu_memory_utilization=0.035,
+        max_model_len=2048,
+        enforce_eager=True,
+        limit_mm_per_prompt={"image": 0},
+    )
+    assert llm.collective_rpc(_update_layer0, args=(torch.float32,)) == [True]
+
+
 @pytest.mark.parametrize("quant_algo", ["NVFP4", "MXFP8"])
 @requires_hopper_or_blackwell
 def test_released_checkpoint_quant_config(tmp_path, quant_algo):
