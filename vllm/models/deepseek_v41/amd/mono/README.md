@@ -19,7 +19,10 @@ new, reading vLLM's KV records and weights as loaded.
   vLLM's Engram running before K1). On the index sources (2, 8, 14, 20 with
   their compressor; 24, 28, 32, 36) K1 also hands out its normed input and bf16
   qr, vLLM's compressor and indexer run between K1 and K2, and K2 builds the
-  key table from that top-k. The FFN launch serves a layer outside these (an
+  key table from that top-k. At TP8 on plain fp8 rows K1 also runs the index
+  source's kv_score and weights_proj GEMVs on its normed input (`stages/ixp.py`,
+  between the q / kv norms and wq_b), and the compressor and the indexer's query
+  chain take those outputs. The FFN launch serves a layer outside these (an
   MXFP8 KV cache, another indexer). The DSpark draft's three layers run the same
   K1 / K2 on a runner of their own (128 experts / top-3, window-only attention over
   the block's non-causal SWA rows).
