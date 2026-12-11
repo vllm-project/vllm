@@ -2379,7 +2379,7 @@ class MooncakeStoreWorker:
                 seen_storage_ptrs.add(base_addr)
                 region_len = cache_storage.nbytes()
                 if register_kv:
-                    ret = self.store.register_buffer(base_addr, region_len)
+                    ret = self._get_store().register_buffer(base_addr, region_len)
                     if ret != 0:
                         logger.error(
                             "register_buffer failed for addr %#x len %d: %d",
@@ -2466,7 +2466,7 @@ class MooncakeStoreWorker:
                 registered_len = registered_buffers.get(base_addr)
                 if registered_len is None:
                     if register_kv:
-                        ret = self.store.register_buffer(base_addr, region_len)
+                        ret = self._get_store().register_buffer(base_addr, region_len)
                         if ret != 0:
                             mem_kind = "host" if is_host_resident else "device"
                             raise RuntimeError(
@@ -2576,14 +2576,14 @@ class MooncakeStoreWorker:
     def unregister_kv_caches(self) -> None:
         """Unregister device KV buffers after the engine has drained transfers."""
         for addr in self._device_regions.keys() - self._released_regions:
-            if self.store.unregister_buffer(addr) != 0:
+            if self._get_store().unregister_buffer(addr) != 0:
                 raise RuntimeError(f"Mooncake unregister_buffer failed for {addr:#x}")
             self._released_regions.add(addr)
 
     def restore_kv_caches(self) -> None:
         """Register the released regions again: same addresses, new pages."""
         for addr in list(self._released_regions):
-            if self.store.register_buffer(addr, self._device_regions[addr]) != 0:
+            if self._get_store().register_buffer(addr, self._device_regions[addr]) != 0:
                 raise RuntimeError(f"Mooncake register_buffer failed for {addr:#x}")
             self._released_regions.discard(addr)
 
@@ -2803,7 +2803,7 @@ class MooncakeStoreWorker:
             return MooncakeLookupResult(0)
 
         exists_fn = (
-            self.store.batch_is_exist
+            self._get_store().batch_is_exist
             if self._selective_lease is None
             else self._selective_lease.probe
         )
@@ -2966,6 +2966,11 @@ class MooncakeStoreWorker:
     def group_tp_replication_factors(self) -> tuple[int, ...]:
         return self._group_tp_replication_factors
 
+    def _get_store(self):
+        # close() sets store to None
+        assert self.store is not None, "Mooncake store is closed"
+        return self.store
+
     def close(self) -> None:
         """Release the MooncakeDistributedStore handle on teardown.
 
@@ -3063,7 +3068,9 @@ class LookupKeyServer:
                         # flat key space, clearing every (group_id, hash) entry.
                         if self.store_worker.kv_send_thread is not None:
                             self.store_worker.kv_send_thread.request_queue.join()
-                        self.store_worker.store.remove_all(force=True)
+                        store = self.store_worker.store
+                        assert store is not None
+                        store.remove_all(force=True)
                         logger.info("Mooncake store reset via remove_all succeeded.")
                         self.socket.send(RESP_OK)
                     except Exception as e:
