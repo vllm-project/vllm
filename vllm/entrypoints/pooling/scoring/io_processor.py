@@ -11,7 +11,7 @@ from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
 from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.media.connector import merge_media_io_kwargs
-from vllm.renderers import TokenizeParams, merge_kwargs
+from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormat,
     ChatTemplateContentFormatOption,
@@ -30,7 +30,6 @@ from vllm.tasks import PoolingTask
 from vllm.transformers_utils.config import (
     get_sentence_transformers_chat_template_kwargs,
 )
-from vllm.utils.mistral import is_mistral_tokenizer
 
 from ..base.io_processor import PoolingIOProcessor
 from ..pooling.protocol import PoolingCompletionRequest
@@ -510,7 +509,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        if is_mistral_tokenizer(self.tokenizer):
+        if self.renderer.is_mistral_tokenizer:
             raise ValueError("MistralTokenizer not supported for cross-encoding")
 
         from vllm.model_executor.model_loader import get_model_cls
@@ -530,12 +529,12 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 )
             except ValueError:
                 # An explicit chat template takes precedence anyway.
-                if self.chat_template is None:
+                if self.chat_template_config.chat_template is None:
                     raise
 
         if (
             getattr(self.model_config.hf_config, "is_original_qwen3_reranker", False)
-            and self.chat_template is None
+            and self.chat_template_config.chat_template is None
             and self.saved_chat_template is None
         ):
             suggested_template = (
@@ -578,7 +577,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 f"the checkpoint has no {name or 'default'!r} chat template."
             )
 
-        if self.chat_template is None:
+        if self.chat_template_config.chat_template is None:
             logger.info_once(
                 "Scoring with the %r chat template declared by the Sentence "
                 "Transformers config. Its suffix is not restored after "
@@ -628,8 +627,10 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 tok_params=chat_tok_params
                 if isinstance(data_1[i], list)
                 else cmpl_tok_params,
-                chat_template=self.chat_template,
-                chat_template_content_format=self.chat_template_content_format,
+                chat_template=self.chat_template_config.chat_template,
+                chat_template_content_format=(
+                    self.chat_template_config.chat_template_content_format
+                ),
                 max_tokens_per_query=max_tokens_per_query,
                 max_tokens_per_doc=max_tokens_per_doc,
                 prompt_extras=prompt_extras,
@@ -687,7 +688,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                     data_1=data_1[i],
                     data_2=data_2[i],
                     chat_template=(
-                        self.chat_template
+                        self.chat_template_config.chat_template
                         if ctx.chat_template is None
                         else ctx.chat_template
                     ),
@@ -813,14 +814,21 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         model_config = self.model_config
         tokenizer = self.tokenizer
 
-        chat_template_kwargs = merge_kwargs(self.template_kwargs, chat_template_kwargs)
+        chat_template_kwargs = self.renderer.resolve_chat_params(
+            ChatParams(),
+            template_config=self.chat_template_config,
+            template_kwargs=chat_template_kwargs,
+        ).chat_template_kwargs
         if chat_template is None and self.saved_chat_template is not None:
             chat_template = self.saved_chat_template
             chat_template_kwargs = merge_kwargs(
                 self.saved_chat_template_kwargs, chat_template_kwargs
             )
 
-        given_format = chat_template_content_format or self.chat_template_content_format
+        given_format = (
+            chat_template_content_format
+            or self.chat_template_config.chat_template_content_format
+        )
         content_format: ChatTemplateContentFormat = "string"
         if chat_template is not None:
             content_format = (

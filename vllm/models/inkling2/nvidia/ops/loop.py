@@ -10,6 +10,7 @@ the sublayer's RMSNorm, applied in the same kernel.
 
 import torch
 
+import vllm.envs as envs
 from vllm.triton_utils import tl, tldevice, triton
 
 from .norm import rsqrt
@@ -63,6 +64,15 @@ def pair_rms_norm(dest: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
+def _blend(Dest, Message, GainForget, cols, D: tl.constexpr):
+    mask = cols < D
+    gain = tldevice.tanh(tl.load(GainForget + cols, mask, other=0))
+    forget = tldevice.tanh(tl.load(GainForget + D + cols, mask, other=0))
+    dest = tl.load(Dest + cols, mask, other=0)
+    return (1.0 - forget) * dest + gain * tl.load(Message + cols, mask, other=0)
+
+
+@triton.jit
 def _blend_rms_norm_kernel(
     Dest,
     Message,
@@ -74,24 +84,32 @@ def _blend_rms_norm_kernel(
     T,
     norm_eps,
     D: tl.constexpr,
-    BLOCK: tl.constexpr,
 ):
+    # A power-of-two head and a masked tail instead of one padded block: D is
+    # 9 * 2^k, so the tail is exact and its mask folds away.
+    HEAD: tl.constexpr = triton.next_power_of_2(D + 1) // 2
     s = tl.program_id(0).to(tl.int64)
     t = tl.program_id(1).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    mask = cols < D
     row = s * T + t
-    dest = tl.load(Dest + s * stride_dest_s + t * D + cols, mask, other=0)
-    message = tl.load(Message + row * D + cols, mask, other=0)
-    gain = tldevice.tanh(tl.load(GainForget + row * (2 * D) + cols, mask, other=0))
-    forget = tldevice.tanh(
-        tl.load(GainForget + row * (2 * D) + D + cols, mask, other=0)
-    )
-    x = (1.0 - forget) * dest + gain * message
-    rstd = rsqrt(tl.div_rn(tl.sum(x * x), D) + norm_eps)
-    y = x * rstd
-    y = y * tl.load(NormW + s * stride_w_s + cols, mask, other=0).to(tl.float32)
-    tl.store(Out + row * D + cols, y.to(Out.dtype.element_ty), mask)
+    Dest += s * stride_dest_s + t * D
+    Message += row * D
+    GainForget += row * (2 * D)
+    NormW += s * stride_w_s
+    Out += row * D
+    head = tl.arange(0, HEAD)
+    x = _blend(Dest, Message, GainForget, head, D)
+    sum_sq = tl.sum(x * x)
+    if D > HEAD:
+        tail = HEAD + tl.arange(0, triton.next_power_of_2(D - HEAD))
+        x_tail = _blend(Dest, Message, GainForget, tail, D)
+        sum_sq += tl.sum(x_tail * x_tail)
+    rstd = rsqrt(tl.div_rn(sum_sq, D) + norm_eps)
+    y = x * rstd * tl.load(NormW + head).to(tl.float32)
+    tl.store(Out + head, y.to(Out.dtype.element_ty))
+    if D > HEAD:
+        mask = tail < D
+        w = tl.load(NormW + tail, mask, other=0).to(tl.float32)
+        tl.store(Out + tail, (x_tail * rstd * w).to(Out.dtype.element_ty), mask)
 
 
 def blend_rms_norm(
@@ -124,8 +142,14 @@ def blend_rms_norm(
             num_tokens,
             norm_eps,
             D=d,
-            BLOCK=triton.next_power_of_2(d),
-            num_warps=8,
+            # Few rows are latency-bound and gain from more warps per row. The
+            # warp count sets the reduction order, so it stays fixed in
+            # batch-invariant mode.
+            num_warps=(
+                16
+                if num_streams * num_tokens <= 256 and not envs.VLLM_BATCH_INVARIANT
+                else 8
+            ),
             # The blend is unfused (no FMA), as the reference.
             enable_fp_fusion=False,
         )

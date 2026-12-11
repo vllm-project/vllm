@@ -132,7 +132,7 @@ class M3Glue:
         # padded M -> True, or None when refused
         self._sp_ok: dict[int, bool | None] = {}
         self.shared: dict[int, object] = {}  # layer id -> SharedWeights
-        self.shared_fused: str | None = None  # "mxfp8" / "bf16": inside the MoE
+        self.shared_fused: str | None = None  # "mxfp8": inside the MoE
         self._tls = threading.local()
         self._moe: dict[int, object] = {}  # layer id -> AiterMoe (lazy, host only)
         # width -> (tuned row, activation dtype), or None when refused
@@ -172,8 +172,11 @@ class M3Glue:
                 moe, lid = layer.block_sparse_moe, layer.layer_id
                 mlp = moe.shared_experts
                 for lin in (mlp.gate_up_proj, mlp.down_proj):
-                    if lin.weight.element_size() != 1 or not hasattr(
-                        lin, "weight_scale"
+                    # one byte per input element: packed MXFP4 is uint8 too
+                    if (
+                        lin.weight.element_size() != 1
+                        or lin.weight.shape[-1] != lin.input_size_per_partition
+                        or not hasattr(lin, "weight_scale")
                     ):
                         raise ValueError(f"layer {lid}: shared expert is not MXFP8")
                 # what the glue kernel reads through raw pointers
@@ -199,9 +202,9 @@ class M3Glue:
                 "MiniMax-M3 glue paths off: %s", err or "refused on another rank"
             )
             return
-        # the shared expert inside the a16w4 MoE launches when the installed AITER
-        # takes it and the model's SwiGLU is the kernels' (MXFP8 weights when that
-        # AITER reads them, else their bf16 upcast); else separate MXFP8 GEMMs
+        # the shared expert inside the a16w4 MoE launches (on its MXFP8 weights)
+        # when the installed AITER takes it and the model's SwiGLU is the kernels';
+        # else separate MXFP8 GEMMs
         fmts = {
             fused_shared_supported(layer.block_sparse_moe.shared_experts)
             for layer in self.layers

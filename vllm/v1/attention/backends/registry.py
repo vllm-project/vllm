@@ -70,6 +70,7 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
         "vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse.ROCMAiterMLASparseBackend"
     )
     XPU_MLA_SPARSE = "vllm.v1.attention.backends.mla.xpu_mla_sparse.XPUMLASparseBackend"
+    XPU_ATTN = "vllm.v1.attention.backends.xpu_attn.XpuAttentionBackend"
     TORCH_SDPA = ""  # this tag is only used for ViT
     FLASHINFER = "vllm.v1.attention.backends.flashinfer.FlashInferBackend"
     FLASHINFER_TS = "vllm.v1.attention.backends.flashinfer_ts.FlashInferTSBackend"
@@ -151,6 +152,8 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
     NEMOTRON_SHORTCUT_SDSA = (
         "vllm.models.nemotron_shortcut.nvidia.sdsa.backend.SdsaAttentionBackend"
     )
+    # FLASHINFER on FlashInfer's Cake FMHA kernels (see AttentionConfig).
+    CAKE = "vllm.v1.attention.backends.flashinfer.CakeBackend"
     KIMI_K3_KV_BALANCED_MLA = (
         "vllm.models.kimi_k3.nvidia.kv_balanced_mla.backend.KimiK3KvBalancedMLABackend"
     )

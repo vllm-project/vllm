@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib
 
 _CLASS_TO_MODULE: dict[str, str] = {
+    "Alpamayo2EdgeConfig": "vllm.transformers_utils.configs.alpamayo2_edge",
     "Alpamayo2SuperConfig": "vllm.transformers_utils.configs.alpamayo2_super",
     "BagelConfig": "vllm.transformers_utils.configs.bagel",
     "BailingMoeV3TextConfig": "vllm.transformers_utils.configs.bailing_moe_v3_vl",
@@ -21,6 +22,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "BailingMoeV3VLConfig": "vllm.transformers_utils.configs.bailing_moe_v3_vl",
     "BeamConfig": "vllm.transformers_utils.configs.beam",
     "ChatGLMConfig": "vllm.transformers_utils.configs.chatglm",
+    "CohereAsrV2Config": "vllm.transformers_utils.configs.cohere_asr_v2",
     "ColUltraVBertConfig": "vllm.transformers_utils.configs.colultravbert",
     "ColQwen3Config": "vllm.transformers_utils.configs.colqwen3",
     "OpsColQwen3Config": "vllm.transformers_utils.configs.colqwen3",
@@ -32,6 +34,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "K3DSparkConfig": "vllm.transformers_utils.configs.k3_dspark",
     "DotsOCRConfig": "vllm.transformers_utils.configs.dotsocr",
     "EAGLEConfig": "vllm.transformers_utils.configs.eagle",
+    "ErgoConfig": "vllm.models.ergo.configs",
     "FunAudioChatConfig": "vllm.transformers_utils.configs.funaudiochat",
     "FunAudioChatAudioEncoderConfig": "vllm.transformers_utils.configs.funaudiochat",
     "HYV4Config": "vllm.transformers_utils.configs.hy_v4",
@@ -94,6 +97,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
 }
 
 __all__ = [
+    "Alpamayo2EdgeConfig",
     "Alpamayo2SuperConfig",
     "BagelConfig",
     "BailingMoeV3TextConfig",
@@ -101,6 +105,7 @@ __all__ = [
     "BailingMoeV3VLConfig",
     "BeamConfig",
     "ChatGLMConfig",
+    "CohereAsrV2Config",
     "ColUltraVBertConfig",
     "ColQwen3Config",
     "OpsColQwen3Config",
@@ -112,6 +117,7 @@ __all__ = [
     "K3DSparkConfig",
     "DotsOCRConfig",
     "EAGLEConfig",
+    "ErgoConfig",
     "FunAudioChatConfig",
     "FunAudioChatAudioEncoderConfig",
     "HYV4Config",
