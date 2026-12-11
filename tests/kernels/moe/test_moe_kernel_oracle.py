@@ -134,7 +134,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8Dynamic32Sym,
     kInt8DynamicTokenSym,
     kMxfp4Dynamic,
-    kMxfp8Dynamic,
     kNvfp4Dynamic,
     kNvfp4Static,
 )
@@ -1186,6 +1185,7 @@ def test_mxfp4_passthrough_experts_keep_checkpoint_weights(backend):
             backend, experts_cls, torch.nn.Module(), *weights
         )
         assert all(a is b for a, b in zip(converted, weights, strict=True))
+
 
 # `quantization_config.moe.activation` on real `FusedMoEFactory` layers: layers 0
 # and 2 get the request, layer 1 is left alone, through `ignore` (with

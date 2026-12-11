@@ -808,7 +808,9 @@ def select_mxfp4_moe_backend(
             oracle, runner_backend, requested_activation_key
         )
         selection = _select_requested_backend(oracle, requested_backends)
-        _reject_emulated_override(selection[0], activation_key, requested_activation_key)
+        _reject_emulated_override(
+            selection[0], activation_key, requested_activation_key
+        )
         return selection
 
     # Select kernels in order of backend.
