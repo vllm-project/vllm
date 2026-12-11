@@ -243,3 +243,128 @@ def test_silu_and_mul_per_block_quant_vec_matches_scalar(
     ref_out, ref_scales = ops.silu_and_mul_per_block_quant(x_misaligned, **kwargs)
     assert torch.equal(out.view(torch.uint8), ref_out.view(torch.uint8))
     assert torch.equal(scales, ref_scales)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("quant_dtype", QUANT_DTYPES)
+@pytest.mark.parametrize("group_size", GROUP_SIZES)
+@pytest.mark.parametrize("is_scale_transposed", IS_SCALE_TRANSPOSED)
+@torch.inference_mode()
+def test_silu_and_mul_per_block_quant_all_paths_bitwise_match(
+    default_vllm_config,
+    dtype: torch.dtype,
+    quant_dtype: torch.dtype,
+    group_size: int,
+    is_scale_transposed: bool,
+) -> None:
+    """Verify kVec=16 (16B-aligned large grid), kVec=8 (8B-aligned), and
+    scalar fallback (2B-misaligned) produce bitwise identical results,
+    including odd group counts (FastDivmodU32 & tail warps)."""
+    torch.random.manual_seed(0)
+    # 512 x (56 * group_size) triggers kVec=16 when out is 16B-aligned;
+    # 7 x (13 * group_size) exercises odd group counts & partial tail warps.
+    for num_tokens, num_groups in [(7, 13), (512, 56)]:
+        hidden_size = num_groups * group_size
+        x = torch.randn(num_tokens, 2 * hidden_size, dtype=dtype, device="cuda") * 2.0
+        buf_x = torch.empty(x.numel() + 1, dtype=dtype, device="cuda")
+        x_mis = buf_x[1:].view_as(x)
+        x_mis.copy_(x)
+
+        scale_shape = (
+            (num_groups, num_tokens)
+            if is_scale_transposed
+            else (num_tokens, num_groups)
+        )
+        out_v16 = torch.empty(
+            (num_tokens, hidden_size), dtype=quant_dtype, device="cuda"
+        )
+        buf_q8 = torch.empty(
+            num_tokens * hidden_size + 8, dtype=quant_dtype, device="cuda"
+        )
+        off8 = 8 if (buf_q8.data_ptr() % 16 == 0) else 0
+        out_v8 = buf_q8[off8 : off8 + num_tokens * hidden_size].view(
+            num_tokens, hidden_size
+        )
+        out_sca = torch.empty_like(out_v16)
+        s_v16 = torch.empty(scale_shape, dtype=torch.float32, device="cuda")
+        s_v8 = torch.empty_like(s_v16)
+        s_sca = torch.empty_like(s_v16)
+
+        torch.ops._C.silu_and_mul_per_block_quant(
+            out_v16, x, s_v16, group_size, None, is_scale_transposed
+        )
+        torch.ops._C.silu_and_mul_per_block_quant(
+            out_v8, x, s_v8, group_size, None, is_scale_transposed
+        )
+        torch.ops._C.silu_and_mul_per_block_quant(
+            out_sca, x_mis, s_sca, group_size, None, is_scale_transposed
+        )
+
+        assert torch.equal(out_v16.view(torch.uint8), out_v8.view(torch.uint8))
+        assert torch.equal(s_v16, s_v8)
+        assert torch.equal(out_v16.view(torch.uint8), out_sca.view(torch.uint8))
+        assert torch.equal(s_v16, s_sca)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("group_size", GROUP_SIZES)
+@torch.inference_mode()
+def test_silu_and_mul_per_block_quant_empty_and_extreme(
+    default_vllm_config, dtype: torch.dtype, group_size: int
+) -> None:
+    """Verify M=0 empty batch, all-zero inputs, and extreme gate values."""
+    fp8_dtype = current_platform.fp8_dtype()
+    x0 = torch.empty((0, 2 * group_size), dtype=dtype, device="cuda")
+    q0, s0 = ops.silu_and_mul_per_block_quant(x0, group_size, fp8_dtype)
+    assert q0.shape == (0, group_size) and s0.shape == (0, 1)
+
+    for x in (
+        torch.zeros((16, 4 * group_size), dtype=dtype, device="cuda"),
+        -2.0 - 10.0 * torch.rand((16, 4 * group_size), dtype=dtype, device="cuda"),
+        -20.0 - 80.0 * torch.rand((16, 4 * group_size), dtype=dtype, device="cuda"),
+        20.0 + 80.0 * torch.rand((16, 4 * group_size), dtype=dtype, device="cuda"),
+    ):
+        q, s = ops.silu_and_mul_per_block_quant(x, group_size, fp8_dtype)
+        assert not torch.isnan(q.float()).any()
+        assert torch.isfinite(s).all()
+
+
+@pytest.mark.parametrize("group_size", GROUP_SIZES)
+@torch.inference_mode()
+def test_silu_and_mul_per_block_quant_cudagraph_and_batch_invariance(
+    default_vllm_config, group_size: int
+) -> None:
+    """Verify CUDA Graph replay determinism and batch-size invariance across
+    decode (kVec=8) and prefill (kVec=16) launch tiers."""
+    torch.random.manual_seed(0)
+    hidden_size = 7168
+    fp8_dtype = current_platform.fp8_dtype()
+    x = torch.randn((512, 2 * hidden_size), dtype=torch.bfloat16, device="cuda")
+    ref_out, ref_scales = ops.silu_and_mul_per_block_quant(x, group_size, fp8_dtype)
+
+    for m in (1, 16, 64):
+        sub_out, sub_scales = ops.silu_and_mul_per_block_quant(
+            x[:m].contiguous(), group_size, fp8_dtype
+        )
+        assert torch.equal(sub_scales, ref_scales[:m])
+        assert torch.equal(sub_out.view(torch.uint8), ref_out[:m].view(torch.uint8))
+
+    out_g = torch.empty_like(ref_out)
+    scales_g = torch.empty_like(ref_scales)
+    torch.ops._C.silu_and_mul_per_block_quant(
+        out_g, x, scales_g, group_size, None, False
+    )
+    torch.accelerator.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        torch.ops._C.silu_and_mul_per_block_quant(
+            out_g, x, scales_g, group_size, None, False
+        )
+    for _ in range(10):
+        out_g.zero_()
+        scales_g.zero_()
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(scales_g, ref_scales)
+        assert torch.equal(out_g.view(torch.uint8), ref_out.view(torch.uint8))
