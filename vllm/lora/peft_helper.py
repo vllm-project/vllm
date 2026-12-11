@@ -109,8 +109,18 @@ class PEFTHelper:
             raise ValueError(
                 f"LoRA `lora_alpha` must be a number, got {self.lora_alpha!r}."
             )
-        self.rank_pattern = self.rank_pattern or {}
-        self.alpha_pattern = self.alpha_pattern or {}
+        if self.rank_pattern is None:
+            self.rank_pattern = {}
+        elif not isinstance(self.rank_pattern, dict):
+            raise ValueError(
+                f"LoRA `rank_pattern` must be a dict, got {self.rank_pattern!r}."
+            )
+        if self.alpha_pattern is None:
+            self.alpha_pattern = {}
+        elif not isinstance(self.alpha_pattern, dict):
+            raise ValueError(
+                f"LoRA `alpha_pattern` must be a dict, got {self.alpha_pattern!r}."
+            )
         for key, rank in self.rank_pattern.items():
             if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
                 raise ValueError(
