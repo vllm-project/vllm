@@ -19,7 +19,11 @@ from vllm.utils.network_utils import get_open_port
 if not current_platform.is_device_capability(90):
     pytest.skip("NVFP4 MegaMoE runs on SM90", allow_module_level=True)
 
-from tests.models.inkling2.test_moe import dequant_nvfp4  # noqa: E402
+from tests.models.inkling2.test_moe import (  # noqa: E402
+    MOE_CONFIG,
+    _random_moe_weights,
+    dequant_nvfp4,
+)
 from vllm.config import (  # noqa: E402
     KernelConfig,
     VllmConfig,
@@ -167,6 +171,86 @@ def test_mega_moe_matches_humming(dist_init, checkpoint):
 def test_mega_moe_graph_replays_padded_batch(dist_init, checkpoint):
     mega = _layer(checkpoint, "deep_gemm_mega_moe")
     _assert_graph_replays(checkpoint, mega, 5)
+
+
+@pytest.mark.skipif(
+    not hasattr(_import_deep_gemm(), "bf16_nvfp4_mega_moe"),
+    reason="DeepGEMM has no SM90 NVFP4 MegaMoE",
+)
+def test_mega_moe_direct_reload_in_place(dist_init, monkeypatch):
+    """Direct reload keeps the MegaMoE module and every kernel tensor address,
+    so a graph captured before reload replays bitwise like a fresh load of the
+    new weights."""
+    from vllm.model_executor.model_loader.reload.direct import (
+        begin_direct_reload,
+        finish_direct_reload,
+    )
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
+    weights_a = _random_moe_weights("nvfp4")
+    # Roll gate and experts differently so routing changes relative to weights;
+    # view as uint8 because roll has no fp8 kernel.
+    weights_b = {
+        n: (
+            w.view(torch.uint8)
+            .roll(1 if n.startswith("experts.") else 2, 0)
+            .view(w.dtype)
+            if w.element_size() == 1
+            else w.roll(1 if n.startswith("experts.") else 2, 0)
+        )
+        for n, w in weights_a.items()
+    }
+    model_config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False)
+    device = torch.device("cuda")
+
+    def build(weights: dict[str, torch.Tensor]) -> Inkling2MoE:
+        vllm_config = VllmConfig(
+            kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe")
+        )
+        with set_current_vllm_config(vllm_config), torch.device(device):
+            moe = Inkling2MoE(MOE_CONFIG, "nvfp4", prefix="model.llm.layers.0.mlp")
+            for name, param in moe.named_parameters():
+                param.weight_loader(param, weights[name])
+            process_weights_after_loading(moe, model_config, device)  # type: ignore[arg-type]
+        return moe
+
+    def kernel_tensors(mega: Inkling2MegaMoEExperts) -> list[torch.Tensor]:
+        return [
+            mega.w13_weight,
+            mega.w13_weight_scale,
+            mega.w13_weight_scale_2,
+            mega.w2_weight,
+            mega.w2_weight_scale,
+            mega.w2_weight_scale_2,
+        ]
+
+    moe = build(weights_a)
+    mega = moe.experts.mega
+    assert isinstance(mega, Inkling2MegaMoEExperts)
+    before_ptrs = [t.data_ptr() for t in kernel_tensors(mega)]
+
+    torch.manual_seed(0)
+    x = torch.randn(8, MOE_CONFIG.hidden_size, device=device).bfloat16()
+    moe(x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = moe(x)
+    graph.replay()
+    out_a = captured.clone()
+
+    begin_direct_reload(moe)
+    for name, param in moe.named_parameters():
+        param.weight_loader(param, weights_b[name])
+    finish_direct_reload(moe, model_config, device)  # type: ignore[arg-type]
+
+    assert moe.experts.mega is mega
+    assert [t.data_ptr() for t in kernel_tensors(mega)] == before_ptrs
+
+    graph.replay()
+    expected_b = build(weights_b)(x)
+    torch.testing.assert_close(captured, expected_b, atol=0, rtol=0)
+    assert (captured - out_a).abs().max().item() > 1e-2
 
 
 def _check_tensor_parallel(checkpoint) -> None:

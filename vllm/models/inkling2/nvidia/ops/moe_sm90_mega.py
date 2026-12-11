@@ -5,7 +5,6 @@
 import functools
 
 import torch
-from torch import nn
 
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size, get_world_group
@@ -15,6 +14,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
 )
+from vllm.model_executor.utils import refill_derived
 from vllm.utils.deep_gemm import (
     NVFP4Weights,
     transform_nvfp4_weights_for_sm90_mega_moe,
@@ -53,8 +53,6 @@ class Inkling2MegaMoEExperts(DeepGemmMegaMoEExperts):
         l2: NVFP4Weights,
         prefix: str,
     ):
-        l1, l2 = transform_nvfp4_weights_for_sm90_mega_moe(l1, l2)
-        self._kernel_layout_weights = {"w13": l1, "w2": l2}
         num_local_experts, gate_up_size, packed_hidden_size = l1[0].shape
         super().__init__(
             vllm_config,
@@ -70,18 +68,25 @@ class Inkling2MegaMoEExperts(DeepGemmMegaMoEExperts):
             weight_format=MEGA_MOE_NVFP4_SM90,
             prefix=prefix,
         )
+        self.update_weights(l1, l2)
 
     @staticmethod
     def _group() -> GroupCoordinator:
         return mega_rank_group()
 
     def _create_weights(self) -> None:
-        for name, tensors in self._kernel_layout_weights.items():
-            suffixes = ("weight", "weight_scale", "weight_scale_2")
-            for suffix, tensor in zip(suffixes, tensors):
-                param = nn.Parameter(tensor, requires_grad=False)
-                self.register_parameter(f"{name}_{suffix}", param)
-        del self._kernel_layout_weights
+        pass
+
+    def process_weights_after_loading(self) -> None:
+        # Skip the inherited SM100 scale check; Inkling2Experts repacks in place.
+        pass
+
+    def update_weights(self, l1: NVFP4Weights, l2: NVFP4Weights) -> None:
+        l1, l2 = transform_nvfp4_weights_for_sm90_mega_moe(l1, l2)
+        self.w13_weight, self.w13_weight_scale, l1_scale_2 = l1
+        self.w2_weight, self.w2_weight_scale, l2_scale_2 = l2
+        self.w13_weight_scale_2 = refill_derived(self, "w13_weight_scale_2", l1_scale_2)
+        self.w2_weight_scale_2 = refill_derived(self, "w2_weight_scale_2", l2_scale_2)
 
     def _mean_num_tokens(self, num_tokens: int) -> int:
         # About 1 / tp of the tokens' slots land on this rank's experts.

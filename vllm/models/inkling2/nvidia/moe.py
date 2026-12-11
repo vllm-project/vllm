@@ -241,17 +241,26 @@ class Inkling2Experts(nn.Module):
                 global_scale,
             )
         if self.make_mega is not None:
-            self.mega = self.make_mega(weights["w13"], weights["w2"])
-            if self.ep_size > 1:
-                # The launch writes 0 to the rows of tokens with no local expert.
-                self.token_rows = torch.arange(
-                    self.mega.max_num_tokens, dtype=torch.int32, device=self.ones.device
-                )
-            # MegaMoE owns the repacked weights; drop the checkpoint copies.
+            l1, l2 = weights["w13"], weights["w2"]
+            assert l1[2] is not None and l2[2] is not None
+            if self.mega is None:
+                self.mega = self.make_mega(l1, l2)
+                if self.ep_size > 1:
+                    # The launch writes 0 to the rows of tokens with no local expert.
+                    self.token_rows = torch.arange(
+                        self.mega.max_num_tokens,
+                        dtype=torch.int32,
+                        device=self.ones.device,
+                    )
+            else:
+                self.mega.update_weights(l1, l2)
+            # Repacked tensors share the checkpoint parameters' storage so
+            # reloads keep the addresses graphs captured.
             for name in ("w13", "w2"):
                 for suffix in ("weight", "weight_scale"):
-                    param = getattr(self, f"{name}_{suffix}")
-                    param.data = param.data.new_empty((0,))
+                    attr = f"{name}_{suffix}"
+                    replace_parameter(self, attr, getattr(self.mega, attr))
+                    setattr(self.mega, attr, getattr(self, attr).data)
             return
         humming = (
             HummingNVFP4Experts(weights, self.shapes)
