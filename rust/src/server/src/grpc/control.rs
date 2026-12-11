@@ -3,11 +3,13 @@
 
 use std::sync::Arc;
 
+use llm_multimodal::{FrameSampling, VideoFetchConfig};
 use serde_json::Value as JsonValue;
 use thiserror_ext::AsReport as _;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status};
+use vllm_chat::multimodal::{MmModality, MultimodalModelInfo};
 use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::utility::{PauseMode as EnginePauseMode, SleepLevel};
 use vllm_engine_core_client::{EngineCoreClient, Error as EngineCoreClientError};
@@ -163,6 +165,68 @@ fn lora_to_proto(adapter: &LoadedLora) -> pb::LoraAdapter {
     }
 }
 
+fn media_settings_to_proto(info: &MultimodalModelInfo) -> pb::MediaSettings {
+    let modality_settings = |modality| pb::ModalitySettings {
+        config_patches_json: (info.config_patches(modality).into_iter().flatten())
+            .map(|(file, patch)| (file.clone(), patch.to_string()))
+            .collect(),
+        ..Default::default()
+    };
+    let mut video = modality_settings(MmModality::Video);
+    match info.video_sampling_policy().map(video_select_stage) {
+        Some(Some(stage)) => video.stages.push(stage),
+        Some(None) => video.inexact = true,
+        None => {}
+    }
+    pb::MediaSettings {
+        image: Some(modality_settings(MmModality::Image)),
+        video: Some(video),
+        audio: Some(modality_settings(MmModality::Audio)),
+    }
+}
+
+/// The select stage of a video sampling policy, where a wire rule states it.
+fn video_select_stage(
+    (sampling, default_fps): (FrameSampling, Option<f64>),
+) -> Option<pb::MediaStage> {
+    // The media tracker keeps the connector's default frame bounds.
+    let defaults = VideoFetchConfig::default();
+    let fps = default_fps.unwrap_or(defaults.sample_fps);
+    let (rule, params) = match sampling {
+        FrameSampling::EvenRounded => (
+            "uniform",
+            serde_json::json!({
+                "fps": fps,
+                "min_frames": defaults.min_frames,
+                "max_frames": defaults.max_frames,
+                "count": "trunc",
+                "rounding": "round_f64",
+            }),
+        ),
+        FrameSampling::UpTo { max_frames } => {
+            ("up_to", serde_json::json!({ "max_frames": max_frames }))
+        }
+        FrameSampling::RateWalk {
+            max_frames,
+            temporal_patch_size,
+        } => (
+            "rate_walk",
+            serde_json::json!({
+                "fps": fps,
+                "max_frames": max_frames,
+                "step_divisor": temporal_patch_size,
+                "sparse_clip": "keep_all",
+            }),
+        ),
+        _ => return None,
+    };
+    Some(pb::MediaStage {
+        kind: pb::MediaStageKind::Select.into(),
+        rule: rule.to_owned(),
+        params_json: params.to_string(),
+    })
+}
+
 fn load_lora_status(error: LoadLoraError) -> Status {
     let code = match &error {
         LoadLoraError::Disabled(_) => Code::FailedPrecondition,
@@ -257,6 +321,7 @@ impl pb::control_server::Control for ControlServiceImpl {
                 .tool_call_parser_name()
                 .unwrap_or_default()
                 .to_string(),
+            media_settings: self.state.chat.multimodal_model_info().map(media_settings_to_proto),
         }))
     }
 
@@ -624,10 +689,54 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
 
 #[cfg(test)]
 mod tests {
+    use expect_test::expect;
+    use llm_multimodal::FrameSampling;
     use tonic::Code;
 
-    use super::load_lora_status;
+    use super::{load_lora_status, video_select_stage};
     use crate::lora::{LoadLoraError, LoraPathAccessError};
+
+    #[test]
+    fn video_sampling_policies_map_to_select_stages() {
+        let policies = [
+            (FrameSampling::EvenRounded, None),
+            (FrameSampling::UpTo { max_frames: 32 }, None),
+            (
+                FrameSampling::RateWalk {
+                    max_frames: 32,
+                    temporal_patch_size: 2,
+                },
+                Some(2.0),
+            ),
+            (FrameSampling::Interval, None),
+        ];
+        expect![[r#"
+            [
+                Some(
+                    MediaStage {
+                        kind: Select,
+                        rule: "uniform",
+                        params_json: "{\"fps\":2.0,\"min_frames\":4,\"max_frames\":768,\"count\":\"trunc\",\"rounding\":\"round_f64\"}",
+                    },
+                ),
+                Some(
+                    MediaStage {
+                        kind: Select,
+                        rule: "up_to",
+                        params_json: "{\"max_frames\":32}",
+                    },
+                ),
+                Some(
+                    MediaStage {
+                        kind: Select,
+                        rule: "rate_walk",
+                        params_json: "{\"fps\":2.0,\"max_frames\":32,\"step_divisor\":2,\"sparse_clip\":\"keep_all\"}",
+                    },
+                ),
+                None,
+            ]
+        "#]].assert_debug_eq(&policies.map(video_select_stage));
+    }
 
     #[test]
     fn load_lora_reports_missing_adapter_path_as_not_found() {

@@ -102,6 +102,52 @@ message ModelInfo {
   bool supports_multimodal = 23;
   string reasoning_parser = 24;
   string tool_call_parser = 25;
+  // Absent for a text-only model.
+  MediaSettings media_settings = 27;
+}
+
+// What the engine runs beyond the checkpoint's processor files for each media
+// modality, so that a router counts media tokens as the engine does. A reader
+// that meets a file, stage kind, rule or param it does not know routes that
+// modality by text.
+message MediaSettings {
+  ModalitySettings image = 1;
+  ModalitySettings video = 2;
+  ModalitySettings audio = 3;
+}
+
+message ModalitySettings {
+  // Checkpoint file name to a JSON merge patch (RFC 7396) on that file.
+  map<string, string> config_patches_json = 1;
+  // The stages that the engine runs and the checkpoint's processor does not,
+  // in media order.
+  repeated MediaStage stages = 2;
+  // True when the token count depends on something these settings do not
+  // state.
+  bool inexact = 3;
+}
+
+message MediaStage {
+  MediaStageKind kind = 1;
+  // The behavior that the stage runs, such as `up_to`.
+  string rule = 2;
+  // A JSON object of the rule's params.
+  string params_json = 3;
+}
+
+// Where a stage runs on the media path.
+enum MediaStageKind {
+  MEDIA_STAGE_KIND_UNSPECIFIED = 0;
+  // Bytes to frames or samples.
+  MEDIA_STAGE_KIND_DECODE = 1;
+  // The frames or items that the engine keeps.
+  MEDIA_STAGE_KIND_SELECT = 2;
+  // The size of each image or frame before the processor.
+  MEDIA_STAGE_KIND_FIT = 3;
+  // The processor.
+  MEDIA_STAGE_KIND_PROCESS = 4;
+  // The tokens that the engine drops after the processor.
+  MEDIA_STAGE_KIND_REDUCE = 5;
 }
 
 message ShutdownRequest {}
