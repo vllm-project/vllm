@@ -734,3 +734,39 @@ def test_fp32_to_e4m3_sw_matches_pytorch():
     # Saturating, unlike torch's out-of-range -> NaN.
     expected = x.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
     assert torch.equal(out, expected)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Inkling2 NVIDIA ops require CUDA"
+)
+def test_inkling2_large_batch_grid_limit():
+    from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
+    from vllm.models.inkling2.nvidia.ops.dspark import add_softcap
+    from vllm.models.inkling2.nvidia.ops.loop import blend_rms_norm, pair_rms_norm
+
+    t, d = 65536, 64
+    torch.manual_seed(0)
+
+    a = torch.randn((t, d), device=DEVICE, dtype=torch.bfloat16)
+    b = torch.randn((t, d), device=DEVICE, dtype=torch.bfloat16)
+    cap = 30.0
+    out_sc = add_softcap(a, b, cap)
+    ref_sc = ((a + b).float() / cap).tanh().mul(cap).bfloat16()
+    torch.testing.assert_close(out_sc[:8], ref_sc[:8], atol=0, rtol=1e-2)
+    torch.testing.assert_close(out_sc[-8:], ref_sc[-8:], atol=0, rtol=1e-2)
+
+    dest = torch.randn((2, t, d), device=DEVICE, dtype=torch.float32)
+    msg = torch.randn((2, t, d), device=DEVICE, dtype=torch.float32)
+    out_pair = pair_rms_norm(dest, msg)
+    assert out_pair.shape == (2, t, 2 * d) and out_pair.isfinite().all()
+
+    gf = torch.randn((2, t, 2 * d), device=DEVICE, dtype=torch.float32)
+    nw = torch.ones((2, d), device=DEVICE, dtype=torch.bfloat16)
+    out_blend = blend_rms_norm(dest, msg, gf, nw, 1e-6)
+    assert out_blend.shape == (2, t, d) and out_blend.isfinite().all()
+
+    stack = torch.randn((2, t, d), device=DEVICE, dtype=torch.float32)
+    last = torch.randn((t, d), device=DEVICE, dtype=torch.bfloat16)
+    queries = torch.randn((2, d), device=DEVICE, dtype=torch.float32) * (d**-0.5)
+    out_ar = attn_res(stack, last, None, queries, nw, 1e-6, False)
+    assert out_ar.shape == (2, t, d) and out_ar.isfinite().all()
