@@ -211,10 +211,6 @@ class WorkerSentinel:
                 "[FT] scale_down requires EPLB with num_redundant_experts > 0 "
                 "to re-host the dead rank's experts."
             )
-        if not eplb_config.rebalance:
-            raise ValueError(
-                "[FT] scale_down does not support static EPLB (rebalance=False)."
-            )
         tp_size = self.worker.parallel_config.tensor_parallel_size
         pcp_size = self.worker.parallel_config.prefill_context_parallel_size
         dead_dp_ranks = ft_request.params["dead_dp_ranks"]
@@ -259,8 +255,12 @@ class WorkerSentinel:
 
         self._redistribute_experts(dead_ep_ranks)
 
+        groups = [get_dp_group(), get_ep_group()]
+        # Preserve static EPLB scale-down: disk reload needs no transfer group.
+        if eplb_config.rebalance:
+            groups.append(get_eplb_group())
         retired = []
-        for group in (get_dp_group(), get_ep_group(), get_eplb_group()):
+        for group in groups:
             if (cleanup := group.retire_device_collectives()) is not None:
                 retired.append(cleanup)
         self._device_cleanup_executor.submit(self._run_device_cleanup, retired)

@@ -560,15 +560,21 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
 @pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
 @multi_gpu_test(num_gpus=4)
 @pytest.mark.parametrize(
-    ("quantization", "proactive"),
-    [(None, False), ("fp8_per_block", False), (None, True)],
-    ids=["detected", "detected-fp8", "idle-pause"],
+    ("quantization", "proactive", "rebalance"),
+    [
+        (None, False, True),
+        ("fp8_per_block", False, True),
+        (None, True, True),
+        (None, False, False),
+    ],
+    ids=["detected", "detected-fp8", "idle-pause", "static-eplb"],
 )
-def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive):
+def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive, rebalance):
     """Preserve physical expert IDs and reload recovered placement after scale-down.
 
     Survivors keep serving with a smaller DP group, including processed FP8
-    weights whose checkpoint layout differs from their runtime layout.
+    weights whose checkpoint layout differs from their runtime layout. The
+    static EPLB case exercises scale-down without an EPLB transfer group.
 
     SIGKILLing rank 0's worker leaves its EngineCore DEAD while the other ranks
     detect the peer fault and go UNHEALTHY. The orchestrator then sends
@@ -586,6 +592,8 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive):
         "--eplb-config.num_redundant_experts",
         str(NUM_REDUNDANT_EXPERTS),
     ]
+    if not rebalance:
+        eplb_args.append("--eplb-config.rebalance=false")
     if quantization is not None:
         eplb_args.extend(["--quantization", quantization])
     dp_size = 4

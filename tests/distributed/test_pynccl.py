@@ -114,8 +114,13 @@ def retire_faulted_nccl_worker_fn():
         [world.ranks], world.local_rank, "nccl", group_name="dp"
     )
     try:
+        original_device_group = group.device_group
+        assert (
+            torch.distributed.get_group_rank(original_device_group, world.rank)
+            == group.rank_in_group
+        )
         tensor = torch.ones(1, device=world.device)
-        torch.distributed.all_reduce(tensor, group=group.device_group)
+        torch.distributed.all_reduce(tensor, group=original_device_group)
         torch.accelerator.synchronize()
         torch.distributed.barrier(group=group.cpu_group)
         cleanup = group.retire_device_collectives()
@@ -126,6 +131,8 @@ def retire_faulted_nccl_worker_fn():
             group.broadcast(tensor)
         assert group.retire_device_collectives() is None
         cleanup()
+        with pytest.raises(ValueError, match="is not registered"):
+            torch.distributed.get_group_rank(original_device_group, world.rank)
         torch.distributed.barrier(group=group.cpu_group)
         tensor = torch.ones(1, device="cpu")
         group.cpu_all_reduce_(tensor)
@@ -138,6 +145,7 @@ def retire_faulted_nccl_worker_fn():
     torch.accelerator.device_count() < 2, reason="Need at least 2 GPUs to run the test."
 )
 def test_retire_faulted_nccl_rejects_device_collectives_and_preserves_cpu_group():
+    """Release the original NCCL group while preserving CPU collectives."""
     distributed_run(retire_faulted_nccl_worker_fn, 2)
 
 
