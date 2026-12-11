@@ -36,6 +36,7 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
 )
+from vllm.models.muse_spark.amd.ops import skinny_gemm
 from vllm.platforms import current_platform
 
 # Quick all-reduce levels whose error on top of the FP8 GEMMs costs too much accuracy.
@@ -118,6 +119,9 @@ def use_online_fp8(layer: LinearBase, quant_config: QuantizationConfig | None) -
             "quantization on top of FP8 GEMMs collapses accuracy. Use INT8, FP or "
             "NONE."
         )
+    # The skinny GEMMs' placement probe syncs, so it runs here, before any CUDA
+    # graph capture.
+    skinny_gemm.xcd_local_splits(torch.accelerator.current_device_index())
     return True
 
 
@@ -128,6 +132,20 @@ def is_fp8(layer: torch.nn.Module | None) -> bool:
 def takes_fp8_input(layer: torch.nn.Module | None) -> bool:
     """Whether `layer`'s kernel takes per-token FP8 rows (`fp8_input`)."""
     return layer is not None and get_input_quant_key(layer) == kFp8DynamicTokenSym
+
+
+def triton_gemm_weight(layer: torch.nn.Module | None) -> torch.Tensor | None:
+    """`layer`'s `[N, K]` FP8 weight where its GEMM is AITER's Triton per-token
+    FP8 GEMM, which reads it as stored; else None."""
+    kernel = getattr(getattr(layer, "quant_method", None), "fp8_linear", None)
+    if (
+        layer is None
+        or not isinstance(kernel, AiterPerTokenFp8LinearKernel)
+        or not kernel.use_triton
+        or getattr(layer, "bias", None) is not None
+    ):
+        return None
+    return layer.weight
 
 
 def fp8_input(
@@ -141,6 +159,21 @@ def fp8_input(
         orig_shape=xq.shape,
         quant_key=kFp8DynamicTokenSym,
     )
+
+
+def linear_fp8_input(
+    layer: torch.nn.Module, xq: torch.Tensor, xs: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """`layer`'s output for per-token FP8 rows `xq` and scales `xs`: the skinny
+    GEMM where its table covers the weight and row count, else the layer's own
+    kernel."""
+    weight = triton_gemm_weight(layer)
+    cfg = None
+    if weight is not None and dtype == torch.bfloat16:
+        cfg = skinny_gemm.config(weight, xq.shape[0])
+    if cfg is not None:
+        return skinny_gemm.gemm(xq, xs, weight, layer.weight_scale, cfg)
+    return layer(fp8_input(xq, xs, dtype))[0]
 
 
 def require_plain_layout(layer: torch.nn.Module) -> None:
