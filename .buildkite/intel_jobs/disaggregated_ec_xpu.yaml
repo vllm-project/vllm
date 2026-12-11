@@ -19,12 +19,12 @@ steps:
     gpu: 2+
     mem: 16+
   _raw_old_commands:
-  - bash tests/entrypoints/scale_out/ec_integration/run_scale_out_ec_e2e_test.sh
+  - bash tests/entrypoints/e2e/scale_out/ec_integration/run_scale_out_ec_e2e_test.sh
   source_file_dependencies:
   - vllm/distributed/ec_transfer/
   - vllm/entrypoints/scale_out/
-  - tests/entrypoints/scale_out/ec_integration/
+  - tests/entrypoints/e2e/scale_out/ec_integration/
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'bash tests/entrypoints/scale_out/ec_integration/run_scale_out_ec_e2e_test.sh || true'
+    'bash tests/entrypoints/e2e/scale_out/ec_integration/run_scale_out_ec_e2e_test.sh || true'
