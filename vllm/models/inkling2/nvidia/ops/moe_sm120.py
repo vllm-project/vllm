@@ -6,12 +6,22 @@ Weights remain row-major, while activations retain Inkling2's tile-padded
 R8c4/R128c4 layout and its four-or-six quantization and outer row scales.
 """
 
+from collections.abc import Iterator
+from typing import Any
+
 import torch
 
+from vllm.config import VllmConfig
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.triton_utils import tl, triton
 
+from . import eager_token_counts
 from .block_scales import _scale_offsets
-from .trtllm_bmm import ExpertPlan
+from .trtllm_bmm import ExpertPlan, expert_plan
 
 
 @triton.jit
@@ -156,6 +166,130 @@ def _mxfp8_gemm(
     )
 
 
+def _bmm_warmup_inputs(
+    *,
+    vllm_config: VllmConfig,
+    num_local: int,
+    topk: int,
+    nvfp4: bool,
+    shapes: tuple[tuple[int, int], tuple[int, int]],
+) -> Iterator[dict[str, Any]]:
+    """Both projections' GEMMs of the batches the experts run at their exact
+    size (the expert plan varies with it)."""
+    f32 = TritonWarmupTensor(torch.float32)
+    act_dtype, scale_dtype, group = (
+        (torch.uint8, torch.float8_e4m3fn, 16)
+        if nvfp4
+        else (torch.float8_e4m3fn, torch.uint8, 32)
+    )
+    for tokens in eager_token_counts(vllm_config):
+        plan = expert_plan(tokens, topk, num_local, nvfp4, shapes)
+        for n, k in shapes:
+            inputs = dict(
+                act=TritonWarmupTensor(act_dtype),
+                act_scale=TritonWarmupTensor(scale_dtype),
+                weight=TritonWarmupTensor(
+                    act_dtype, shape=(num_local, n, k // 2 if nvfp4 else k)
+                ),
+                weight_scale=TritonWarmupTensor(
+                    scale_dtype, shape=(num_local, n, k // group)
+                ),
+                ones=f32,
+                tiles=TritonWarmupTensor(torch.int32),
+                out=TritonWarmupTensor(torch.bfloat16),
+                plan=plan,
+            )
+            if nvfp4:
+                inputs["row_scale"] = f32
+            yield inputs
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_mxfp8_gemm, warmup_inputs=_bmm_warmup_inputs
+)
+def mxfp8_bmm(
+    act: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    ones: torch.Tensor,
+    tiles: torch.Tensor,
+    out: torch.Tensor,
+    plan: ExpertPlan,
+) -> DispatchSpec:
+    n, k = weight.shape[1:]
+    assert k % 128 == 0
+    if plan.tile <= 16:
+        block_n, block_t, num_warps = 128, 16, 4
+    elif plan.tile <= 64:
+        block_n, block_t, num_warps = 128, 64, 4
+    else:
+        block_n, block_t, num_warps = 256, 128, 8
+    grid = (triton.cdiv(n, block_n), plan.max_ctas * triton.cdiv(plan.tile, block_t))
+    return grid, dict(
+        Act=act,
+        ActScale=act_scale,
+        Weight=weight,
+        WeightScale=weight_scale,
+        ExpertScale=ones,
+        Out=out,
+        Tiles=tiles,
+        MAX_CTAS=plan.max_ctas,
+        N=n,
+        K=k,
+        TILE=plan.tile,
+        BN=block_n,
+        BT=block_t,
+        BK=128,
+        num_warps=num_warps,
+        num_stages=3,
+        launch_pdl=True,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_expert_gemm, warmup_inputs=_bmm_warmup_inputs
+)
+def nvfp4_bmm(
+    act: torch.Tensor,
+    act_scale: torch.Tensor,
+    row_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    ones: torch.Tensor,
+    tiles: torch.Tensor,
+    out: torch.Tensor,
+    plan: ExpertPlan,
+) -> DispatchSpec:
+    n, k = weight.shape[1], weight.shape[2] * 2
+    block_m, block_n, num_warps = 32, 64, 4
+    if plan.tile >= 128 and n == 2304 and k in (1152, 2304):
+        # Mini's prefill tiles reuse each weight load across more routed rows.
+        block_m = 128
+        block_n = 128 if plan.tile >= 256 else 64
+        num_warps = 8
+    grid = (plan.max_ctas, triton.cdiv(plan.tile, block_m), triton.cdiv(n, block_n))
+    return grid, dict(
+        Act=act,
+        ActScale=act_scale,
+        RowScale=row_scale,
+        Weight=weight,
+        WeightScale=weight_scale,
+        ExpertScale=ones,
+        Out=out,
+        Tiles=tiles,
+        MAX_CTAS=plan.max_ctas,
+        N=n,
+        K=k,
+        TILE=plan.tile,
+        BM=block_m,
+        BN=block_n,
+        BK=512,
+        num_warps=num_warps,
+        num_stages=2,
+    )
+
+
 def bmm(
     act: torch.Tensor,
     act_scale: torch.Tensor,
@@ -169,66 +303,14 @@ def bmm(
 ) -> torch.Tensor:
     """Multiply quantized expert rows, returning bf16 `[plan.rows, N]`."""
     del projection
-    if weight.dtype == torch.float8_e4m3fn:
-        n, k = weight.shape[1:]
-        assert k % 128 == 0
-        if plan.tile <= 16:
-            block_n, block_t, num_warps = 128, 16, 4
-        elif plan.tile <= 64:
-            block_n, block_t, num_warps = 128, 64, 4
-        else:
-            block_n, block_t, num_warps = 256, 128, 8
-        out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
-        _mxfp8_gemm[
-            (triton.cdiv(n, block_n), plan.max_ctas * triton.cdiv(plan.tile, block_t))
-        ](
-            act,
-            act_scale,
-            weight,
-            weight_scale,
-            ones,
-            out,
-            tiles,
-            MAX_CTAS=plan.max_ctas,
-            N=n,
-            K=k,
-            TILE=plan.tile,
-            BN=block_n,
-            BT=block_t,
-            BK=128,
-            num_warps=num_warps,
-            num_stages=3,
-            launch_pdl=True,
-        )
-        return out
-    assert weight.dtype == torch.uint8
-    n, k = weight.shape[1], weight.shape[2] * 2
-    block_m, block_n, num_warps = 32, 64, 4
-    if plan.tile >= 128 and n == 2304 and k in (1152, 2304):
-        # Mini's prefill tiles reuse each weight load across more routed rows.
-        block_m = 128
-        block_n = 128 if plan.tile >= 256 else 64
-        num_warps = 8
-    out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
-    _expert_gemm[
-        (plan.max_ctas, triton.cdiv(plan.tile, block_m), triton.cdiv(n, block_n))
-    ](
-        act,
-        act_scale,
-        row_scale,
-        weight,
-        weight_scale,
-        ones,
-        out,
-        tiles,
-        MAX_CTAS=plan.max_ctas,
-        N=n,
-        K=k,
-        TILE=plan.tile,
-        BM=block_m,
-        BN=block_n,
-        BK=512,
-        num_warps=num_warps,
-        num_stages=2,
+    out = torch.empty(
+        (plan.rows, weight.shape[1]), dtype=torch.bfloat16, device=act.device
     )
+    if weight.dtype == torch.float8_e4m3fn:
+        mxfp8_bmm(act, act_scale, weight, weight_scale, ones, tiles, out, plan)
+    else:
+        assert weight.dtype == torch.uint8
+        nvfp4_bmm(
+            act, act_scale, row_scale, weight, weight_scale, ones, tiles, out, plan
+        )
     return out

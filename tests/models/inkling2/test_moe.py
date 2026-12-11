@@ -794,6 +794,119 @@ def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int):
         torch.testing.assert_close(run(tile), expected, atol=0, rtol=0)
 
 
+@requires_nvfp4
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+def test_eager_tiles_round_launched_tiles(dist_init, fmt: str):
+    """`max_ctas` is a constexpr of the routing kernel. At the tiles batches
+    above the captured prefill sizes reach at their exact token count, it is
+    rounded up to a granule, so those batches share a few kernel variants and
+    never launch fewer tiles than they need. Smaller tiles keep the exact
+    count."""
+    experts = _build_moe(fmt, _random_moe_weights(fmt)).experts
+    bmm_module.expert_plan.cache_clear()
+
+    def exact(tokens: int, tile: int) -> int:
+        rows = tokens * experts.topk
+        full = min(experts.num_experts, rows)
+        return full + (rows - full) // tile
+
+    span = 4096
+    below = 0
+    for limit, tile in bmm_module._TILES:
+        granule = bmm_module._CTAS_GRANULES.get(tile, 1)
+        top = min(limit, below + span)
+        seen = set()
+        for tokens in range(below + 1, top + 1, 8):
+            plan = experts.plan(tokens)
+            wanted = exact(tokens, tile)
+            assert plan.tile == tile
+            assert plan.max_ctas % granule == 0
+            assert wanted <= plan.max_ctas < wanted + granule
+            seen.add(plan.max_ctas)
+        if granule > 1:
+            assert len(seen) <= (top - below) * experts.topk // tile // granule + 2
+        below = limit
+    assert bmm_module._CTAS_GRANULES.keys() <= {tile for _, tile in bmm_module._TILES}
+
+
+@requires_nvfp4
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+@torch.inference_mode()
+def test_routing_warmup_covers_eager_batches(dist_init, tmp_path, fmt: str):
+    """Batches above the captured prefill sizes route at their exact token
+    count, whose expert plan sets constexprs of the routing and row scatter
+    kernels: their registered warmups leave none to compile while serving."""
+    import json
+
+    from tests.models.inkling2.test_model import TINY_CONFIG
+    from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
+    from vllm.models.inkling2.nvidia.ops import eager_token_counts
+
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    # Without prefill graphs, every batch runs at its exact size.
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            max_model_len=8192,
+            enforce_eager=True,
+        ),
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=4096, max_model_len=8192, is_encoder_decoder=False
+        ),
+    )
+    moe = _build_moe(fmt, _random_moe_weights(fmt))
+    experts = moe.experts
+    plan_args = dict(
+        vllm_config=config,
+        num_local=experts.num_experts,
+        hidden=512,
+        topk=experts.topk,
+        nvfp4=experts.nvfp4,
+        shapes=experts.shapes,
+    )
+    num_experts = moe.gate.weight.shape[0]
+    kernels = {
+        route_module._route_tokens_kernel: (
+            route_module.route_tokens,
+            dict(plan_args, num_experts=num_experts),
+        ),
+        route_module._scatter_kernel: (
+            route_module.scatter_rows,
+            dict(plan_args, single_warp=False),
+        ),
+        route_module._scatter_nvfp4_kernel: (
+            route_module.scatter_nvfp4_rows,
+            dict(plan_args, single_warp=True),
+        ),
+    }
+    for dispatcher, kwargs in kernels.values():
+        for key in dispatcher.get_warmup_keys(**kwargs):
+            dispatcher.compile(key)
+
+    def compiled_variants() -> dict:
+        return {
+            kernel: {
+                key for caches in kernel.device_caches.values() for key in caches[0]
+            }
+            for kernel in kernels
+        }
+
+    warmed = compiled_variants()
+    assert eager_token_counts(config) == range(1, 4097)
+    # Each side of the dependent launch (256), broadcast (512, 4096) and
+    # single-warp NVFP4 (2048) bounds.
+    for tokens in (17, 300, 2047, 2048, 3001, 4096):
+        x = torch.randn(tokens, 512, device="cuda").bfloat16()
+        # Serving passes the batch's padding mask (VLLM_MOE_SKIP_PADDING).
+        is_padding = torch.zeros(tokens, dtype=torch.bool, device="cuda")
+        _route(moe, x, experts.plan(tokens), is_padding)
+    torch.accelerator.synchronize()
+    assert compiled_variants() == warmed
+
+
 def _nan_filled(empty):
     def wrapper(*args, **kwargs):
         out = empty(*args, **kwargs)

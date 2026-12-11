@@ -11,3 +11,15 @@ def use_sm100_kernels() -> bool:
     from vllm.platforms import current_platform
 
     return current_platform.is_device_capability_family(100)
+
+
+def eager_token_counts(vllm_config) -> range:
+    """Token counts of the batches that run at their exact size: those above
+    the largest captured prefill size, or all without prefill CUDA graphs."""
+    from vllm.config import CUDAGraphMode
+
+    compilation_config = vllm_config.compilation_config
+    first = 1
+    if compilation_config.cudagraph_mode.mixed_mode() != CUDAGraphMode.NONE:
+        first += max(compilation_config.prefill_cudagraph_capture_token_sizes or [0])
+    return range(first, vllm_config.scheduler_config.max_num_batched_tokens + 1)
