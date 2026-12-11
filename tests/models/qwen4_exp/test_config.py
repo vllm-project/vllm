@@ -20,8 +20,14 @@ from vllm.config import (
 )
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import default_breakable_cudagraph_architectures
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+    resolve_fp8_moe_weight_block_shape,
+)
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
 )
 from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
@@ -31,7 +37,6 @@ from vllm.model_executor.models.registry import ModelRegistry
 from vllm.models.qwen4_exp.amd.model_state import (
     Qwen4ExpModelState as AmdQwen4ExpModelState,
 )
-from vllm.models.qwen4_exp.cpu.model import _pad_moe_checkpoint_weights
 from vllm.models.qwen4_exp.cpu.model_state import (
     Qwen4ExpModelState as CpuQwen4ExpModelState,
 )
@@ -667,49 +672,42 @@ def test_cpu_qwen4_exp_registry_and_hc_sp(model_arch: str) -> None:
     assert model_info.supports_replayssm is False
 
 
-def test_cpu_block_fp8_moe_checkpoint_padding_is_aligned_and_idempotent() -> None:
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(
-                moe_intermediate_size=640,
-                shared_expert_intermediate_size=0,
-            )
-        ),
-        parallel_config=ParallelConfig(tensor_parallel_size=2),
-        quant_config=SimpleNamespace(
-            get_name=lambda: "fp8",
-            is_checkpoint_fp8_serialized=True,
-            weight_block_size=[128, 128],
-        ),
-    )
-    weights = [
-        ("model.layers.0.mlp.experts.0.gate_proj.weight", torch.ones(640, 2)),
-        ("model.layers.0.mlp.experts.0.up_proj.weight_scale_inv", torch.ones(5, 1)),
-        ("model.layers.0.mlp.experts.0.down_proj.weight", torch.ones(2, 640)),
-        ("model.layers.0.mlp.experts.0.down_proj.weight_scale_inv", torch.ones(1, 5)),
-        (
-            "model.layers.0.mlp.experts.0.gate_up_proj.weight",
-            torch.cat((torch.ones(640, 2), torch.full((640, 2), 2.0))),
-        ),
-    ]
+def test_cpu_block_fp8_moe_oracle_pads_unaligned_tp_shard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _make_config() -> SimpleNamespace:
+        return SimpleNamespace(
+            moe_backend="auto",
+            tp_size=2,
+            ep_size=1,
+            intermediate_size=640,
+            intermediate_size_per_partition=320,
+            hidden_dim=2560,
+            is_lora_enabled=False,
+            has_bias=False,
+            tp_shard_with_padding=False,
+        )
 
-    padded = dict(_pad_moe_checkpoint_weights(weights, vllm_config))  # type: ignore[arg-type]
-    assert padded["model.layers.0.mlp.experts.0.gate_proj.weight"].shape == (768, 2)
-    assert padded["model.layers.0.mlp.experts.0.up_proj.weight_scale_inv"].shape == (
-        6,
-        1,
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: True)
+    cpu_cfg = _make_config()
+    shape, refine = resolve_fp8_moe_weight_block_shape(
+        cpu_cfg,  # type: ignore[arg-type]
+        [128, 128],
+        kFp8Dynamic128Sym,
+        is_checkpoint_fp8_serialized=True,
     )
-    assert padded["model.layers.0.mlp.experts.0.down_proj.weight"].shape == (2, 768)
-    assert padded["model.layers.0.mlp.experts.0.down_proj.weight_scale_inv"].shape == (
-        1,
-        6,
-    )
-    gate_up = padded["model.layers.0.mlp.experts.0.gate_up_proj.weight"]
-    assert gate_up.shape == (1536, 2)
-    assert torch.count_nonzero(gate_up[640:768]) == 0
-    assert torch.equal(gate_up[768:1408], torch.full((640, 2), 2.0))
-    assert torch.count_nonzero(gate_up[1408:]) == 0
+    assert (shape, refine) == ([128, 128], None)
+    assert cpu_cfg.tp_shard_with_padding is True
+    assert cpu_cfg.intermediate_size_per_partition == 384
 
-    padded_twice = dict(_pad_moe_checkpoint_weights(padded.items(), vllm_config))  # type: ignore[arg-type]
-    for name, tensor in padded.items():
-        assert torch.equal(padded_twice[name], tensor)
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    non_cpu_cfg = _make_config()
+    shape, refine = resolve_fp8_moe_weight_block_shape(
+        non_cpu_cfg,  # type: ignore[arg-type]
+        [128, 128],
+        kFp8Dynamic128Sym,
+        is_checkpoint_fp8_serialized=True,
+    )
+    assert (shape, refine) == ([64, 64], (2, 2))
+    assert non_cpu_cfg.tp_shard_with_padding is False
+    assert non_cpu_cfg.intermediate_size_per_partition == 320

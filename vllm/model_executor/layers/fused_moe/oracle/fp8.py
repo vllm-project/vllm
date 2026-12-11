@@ -390,13 +390,20 @@ def resolve_fp8_moe_weight_block_shape(
     # not even be an FP8 one (the target's), must not choose its layout.
     if (
         is_checkpoint_fp8_serialized
-        and config.moe_backend != "auto"
+        and (config.moe_backend != "auto" or current_platform.is_cpu())
         and Fp8MoEKernelOracle.maybe_skip_for_requantization_source() is None
     ):
-        backend, experts_cls = _resolve_fp8_backend(config.moe_backend)
-        kernel_classes = (
-            [experts_cls] if experts_cls is not None else backend_to_kernel_cls(backend)
-        )
+        if config.moe_backend != "auto":
+            backend, experts_cls = _resolve_fp8_backend(config.moe_backend)
+            kernel_classes = (
+                [experts_cls]
+                if experts_cls is not None
+                else backend_to_kernel_cls(backend)
+            )
+        else:
+            kernel_classes = backend_to_kernel_cls(
+                Fp8MoeBackend.CPU
+            ) + backend_to_kernel_cls(Fp8MoeBackend.CPU_W8A8)
         refined_key = (
             None
             if refined_shape is None
