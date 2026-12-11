@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import copy
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -42,7 +43,7 @@ from vllm.v1.metrics.stats import (
     RequestStateStats,
     SchedulerStats,
 )
-from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 
 if TYPE_CHECKING:
     from vllm.v1.engine.admission_control import SharedAdmissionStats
@@ -242,6 +243,7 @@ class RequestState:
 
         # Routed experts accumulation (prompt + sample chunks)
         self.routed_experts_chunks: list[np.ndarray] = []
+        self.aux_objects: list[tuple[str, int, int]] | None = None
         self.sampling_mask_chunks: list[SamplingMaskLists] = []
         # (weight version, first output-token index) for each span.
         self.weight_version_starts: list[tuple[str, int]] = []
@@ -274,6 +276,24 @@ class RequestState:
         if self.stats is not None:
             self.stats.arrival_time = update.arrival_time
         self.is_prefilling = True
+
+    def observe_prefill(self, output: EngineCoreOutput) -> None:
+        stats = output.prefill_stats
+
+        # The prefill worker's count overrides decode cache hits
+        if self.remote_prefill_cached_tokens is not None:
+            self.num_cached_tokens = self.remote_prefill_cached_tokens
+        elif stats is not None:
+            self.num_cached_tokens = stats.num_cached_tokens
+
+        if stats is None:
+            return
+
+        self.num_cache_creation_tokens = stats.num_cache_creation_tokens
+        if self.parent_req is not None:
+            self.parent_req.observe_prefill(
+                self.num_cached_tokens, self.num_cache_creation_tokens
+            )
 
     @classmethod
     def from_new_request(
@@ -379,6 +399,8 @@ class RequestState:
                 [self._new_pooling_output(pooling_output)],
                 finished,
                 error=error,
+                num_cached_tokens=self.num_cached_tokens,
+                num_cache_creation_tokens=self.num_cache_creation_tokens,
             )
 
         if self.stream_interval > 1:
@@ -405,6 +427,8 @@ class RequestState:
                 self.sent_tokens_offset = self.detokenizer.num_output_tokens()
 
         external_req_id = self.external_req_id
+        num_cached_tokens = self.num_cached_tokens
+        num_cache_creation_tokens = self.num_cache_creation_tokens
 
         output = self._new_completion_output(new_token_ids, finish_reason, stop_reason)
 
@@ -415,6 +439,9 @@ class RequestState:
             if not outputs:
                 return None
             external_req_id = self.parent_req.external_req_id
+            if self.parent_req.num_cached_tokens is not None:
+                num_cached_tokens = self.parent_req.num_cached_tokens
+                num_cache_creation_tokens = self.parent_req.num_cache_creation_tokens
 
         return self._new_request_output(
             external_req_id,
@@ -422,6 +449,8 @@ class RequestState:
             finished,
             kv_transfer_params,
             ec_transfer_params,
+            num_cached_tokens=num_cached_tokens,
+            num_cache_creation_tokens=num_cache_creation_tokens,
         )
 
     def _new_request_output(
@@ -432,6 +461,9 @@ class RequestState:
         kv_transfer_params: dict[str, Any] | None = None,
         ec_transfer_params: dict[str, Any] | None = None,
         error: RequestError | None = None,
+        *,
+        num_cached_tokens: int,
+        num_cache_creation_tokens: int,
     ) -> RequestOutput | PoolingRequestOutput:
         # If prompt embeds were used, put placeholder prompt token ids
         prompt_token_ids = self.prompt_token_ids
@@ -445,7 +477,7 @@ class RequestState:
             return PoolingRequestOutput(
                 request_id=external_req_id,
                 outputs=first_output,
-                num_cached_tokens=self.num_cached_tokens,
+                num_cached_tokens=num_cached_tokens,
                 prompt_token_ids=prompt_token_ids,
                 finished=finished,
                 error=error,
@@ -472,9 +504,9 @@ class RequestState:
             finished=finished,
             kv_transfer_params=kv_transfer_params,
             ec_transfer_params=ec_transfer_params,
-            num_cached_tokens=self.num_cached_tokens,
-            num_cache_creation_tokens=self.num_cache_creation_tokens,
-            metrics=self.stats,
+            num_cached_tokens=num_cached_tokens,
+            num_cache_creation_tokens=num_cache_creation_tokens,
+            metrics=copy.copy(self.stats),
         )
 
     def _new_completion_output(
@@ -524,6 +556,7 @@ class RequestState:
             text=text,
             token_ids=token_ids,
             routed_experts=routed_experts,
+            aux_objects=self.aux_objects,
             sampling_mask=sampling_mask,
             logprobs=logprobs,
             cumulative_logprob=self.logprobs_processor.cumulative_logprob,
@@ -736,6 +769,8 @@ class OutputProcessor:
         engine_core_timestamp: float | None = None,
         iteration_stats: IterationStats | None = None,
         weight_version: str | None = None,
+        packed_logprobs: LogprobsLists | None = None,
+        first_output_idx: int = 0,
     ) -> OutputProcessorOutput:
         """Process the EngineCoreOutputs:
         1) Compute stats for logging
@@ -759,7 +794,9 @@ class OutputProcessor:
         """
         request_outputs: list[RequestOutput | PoolingRequestOutput] = []
         reqs_to_abort: list[str] = []
-        for engine_core_output in engine_core_outputs:
+        for output_idx, engine_core_output in enumerate(
+            engine_core_outputs, first_output_idx
+        ):
             req_id = engine_core_output.request_id
             req_state = self.request_states.get(req_id)
             if req_state is None:
@@ -791,17 +828,11 @@ class OutputProcessor:
                 req_state.routed_experts_chunks.append(
                     engine_core_output.routed_experts
                 )
+            if engine_core_output.aux_objects is not None:
+                req_state.aux_objects = engine_core_output.aux_objects
 
             if req_state.is_prefilling:
-                if engine_core_output.prefill_stats is not None:
-                    req_state.num_cached_tokens = (
-                        engine_core_output.prefill_stats.num_cached_tokens
-                    )
-                    req_state.num_cache_creation_tokens = (
-                        engine_core_output.prefill_stats.num_cache_creation_tokens
-                    )
-                if req_state.remote_prefill_cached_tokens is not None:
-                    req_state.num_cached_tokens = req_state.remote_prefill_cached_tokens
+                req_state.observe_prefill(engine_core_output)
                 req_state.is_prefilling = False
 
             if engine_core_output.spec_decode_metrics is not None:
@@ -844,7 +875,9 @@ class OutputProcessor:
 
                 # 3) Compute sample and prompt logprobs for request,
                 # if required.
-                req_state.logprobs_processor.update_from_output(engine_core_output)
+                req_state.logprobs_processor.update_from_output(
+                    engine_core_output, packed_logprobs, output_idx
+                )
 
             streaming_chunk_boundary = req_state.streaming_input and (
                 finish_reason not in (FinishReason.ABORT, FinishReason.ERROR)
@@ -910,8 +943,6 @@ class OutputProcessor:
         if num_dropped <= 0:
             return
         del output.new_token_ids[num_kept:]
-        if output.new_logprobs is not None:
-            output.new_logprobs = output.new_logprobs.slice_request(0, num_kept)
         if output.new_sampling_mask is not None:
             output.new_sampling_mask = output.new_sampling_mask.slice_request(
                 0, num_kept
