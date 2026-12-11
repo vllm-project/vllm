@@ -26,11 +26,28 @@ def weight_update_active() -> bool:
 def start_reload(model: torch.nn.Module) -> None:
     """Begin a weight update in the configured mode."""
     global _weight_update_active
+    _refuse_unmapped_eplb_experts(model)
     if reloads_directly(model):
         begin_direct_reload(model)
     else:
         initialize_layerwise_reload(model)
     _weight_update_active = True
+
+
+def _refuse_unmapped_eplb_experts(model: torch.nn.Module) -> None:
+    """Raise if EPLB manages an expert layer whose loader ignores EPLB's moves."""
+    for name, module in model.named_modules():
+        state = getattr(module, "eplb_state", None)
+        if (
+            getattr(module, "loads_initial_eplb_placement", False)
+            and getattr(state, "logical_to_physical_map", None) is not None
+        ):
+            raise RuntimeError(
+                "Weight updates are not supported with EPLB for "
+                f"{type(module).__name__} ({name}): its loader writes experts "
+                "into their cold-start slots, which EPLB may have moved "
+                "(RFC #54477 F15)."
+            )
 
 
 def finish_reload(

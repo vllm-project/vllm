@@ -213,8 +213,7 @@ def make_online_process_loader(layer: torch.nn.Module, param_name: str) -> Calla
         )
 
         # Do not online process attention layers, must wait until finalize
-        # Preserve placement remapping until checkpoint iteration finishes:
-        # expert reload wrappers must survive trailing redundant mappings.
+        # Deferred layers (e.g. a fault-tolerance expert reload) process at finalize.
         if info.defer_processing or is_deferred_attention_layer(layer):
             return ret
 

@@ -336,6 +336,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     _symm_buffers: ClassVar[dict[tuple, Any]] = {}
     _synchronized_ep_groups: ClassVar[set[tuple[int, int]]] = set()
+    # The loader fills EPLB's initial placement: weight updates refuse EPLB.
+    loads_initial_eplb_placement: ClassVar[bool] = True
 
     def __init__(
         self,

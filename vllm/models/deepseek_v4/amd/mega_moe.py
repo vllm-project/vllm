@@ -177,6 +177,8 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
     _runtime_cache: dict[tuple, Any] = {}
     # DeepSeek-V4.1 amd_kernels route `fused_ep8` (akr_experts), set at load
     akr: Any = None
+    # The loader fills EPLB's initial placement: weight updates refuse EPLB.
+    loads_initial_eplb_placement = True
 
     def __init__(
         self,
