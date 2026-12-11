@@ -62,8 +62,6 @@ the scale changes only the acceptance rate, not the output distribution.
   graph capture up to `--max-num-batched-tokens` tokens and `--max-num-seqs`
   requests. Explicit flags win.
 - On ROCm, both methods need a BF16 KV cache.
-- With the Rust frontend, `tool_choice` `required` and named tool choice are
-  not constrained by a grammar.
 
 Measure acceptance and latency on your own workload with the
 [acceptance metrics](acceptance_metrics.md) and the

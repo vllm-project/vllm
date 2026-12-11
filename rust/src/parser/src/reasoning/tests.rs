@@ -11,7 +11,7 @@ use super::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, Glm45ReasoningParser,
     KimiReasoningParser, MiniMaxM3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta,
     ReasoningParser, ReasoningParserContext, Result, SeedOssReasoningParser,
-    Step3p5ReasoningParser, ZayaReasoningParser,
+    Step3p5ReasoningParser,
 };
 
 pub(crate) const THINK_START_ID: u32 = 256;
@@ -27,7 +27,6 @@ pub(crate) const SEED_THINK_START_ID: u32 = 265;
 pub(crate) const SEED_THINK_END_ID: u32 = 266;
 pub(crate) const MISTRAL_THINK_START_ID: u32 = 267;
 pub(crate) const MISTRAL_THINK_END_ID: u32 = 268;
-pub(crate) const ZAYA_TOOL_CALL_START_ID: u32 = 269;
 
 pub(crate) fn fake_tokenizer() -> TestTokenizer {
     TestTokenizer::new()
@@ -44,7 +43,6 @@ pub(crate) fn fake_tokenizer() -> TestTokenizer {
         .with_regular_token("</seed:think>", SEED_THINK_END_ID)
         .with_regular_token("[THINK]", MISTRAL_THINK_START_ID)
         .with_regular_token("[/THINK]", MISTRAL_THINK_END_ID)
-        .with_regular_token("<zyphra_tool_call>", ZAYA_TOOL_CALL_START_ID)
 }
 
 /// Decode `chunks` with [`fake_tokenizer`] as the frontend streams them:
@@ -248,12 +246,6 @@ fn delimited_families() -> Vec<FamilyCase> {
         (
             "step3p5",
             Step3p5ReasoningParser::create,
-            THINK_START_ID,
-            "</think>",
-        ),
-        (
-            "zaya",
-            ZayaReasoningParser::create,
             THINK_START_ID,
             "</think>",
         ),

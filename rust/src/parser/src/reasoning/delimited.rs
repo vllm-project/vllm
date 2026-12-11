@@ -3,7 +3,7 @@
 
 use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
 use winnow::Parser;
-use winnow::combinator::{alt, fail, peek};
+use winnow::combinator::alt;
 use winnow::error::ErrMode;
 use winnow::stream::StreamIsPartial;
 use xgrammar_structural_tag::format::Format;
@@ -20,7 +20,6 @@ pub(crate) struct DelimitedReasoningParserBuilder {
     after_start: &'static str,
     before_end: &'static str,
     after_end: &'static str,
-    implicit_end: Option<String>,
 }
 
 impl DelimitedReasoningParserBuilder {
@@ -38,7 +37,6 @@ impl DelimitedReasoningParserBuilder {
             after_start: "",
             before_end: "",
             after_end: "",
-            implicit_end: None,
         }
     }
 
@@ -66,15 +64,6 @@ impl DelimitedReasoningParserBuilder {
         self
     }
 
-    /// Also end reasoning before `token`, which stays in the content, for a
-    /// model that may start that section (such as a tool call) without the
-    /// end marker. The output grammar still leaves reasoning only through the
-    /// end marker.
-    pub(crate) fn with_implicit_end(mut self, token: impl Into<String>) -> Self {
-        self.implicit_end = Some(token.into());
-        self
-    }
-
     /// Create one delimited parser state machine.
     pub(crate) fn build(self) -> Result<DelimitedReasoningParser> {
         let start_token_id = self.tokenizer.token_to_id(&self.start_token).ok_or_else(|| {
@@ -99,13 +88,6 @@ impl DelimitedReasoningParserBuilder {
         let (end, framed_end) = delimiter(self.end_token, end_token_id, self.before_end);
         let preserve_special_tokens = self.tokenizer.is_special_id(start_token_id)
             || self.tokenizer.is_special_id(end_token_id);
-        let implicit_end = self
-            .implicit_end
-            .map(|token| match self.tokenizer.token_to_id(&token) {
-                Some(id) => Ok(Marker::token(&MarkerToken { text: token, id })),
-                None => Err(ReasoningError::MissingToken { token }),
-            })
-            .transpose()?;
 
         Ok(DelimitedReasoningParser {
             tokenizer: self.tokenizer,
@@ -113,7 +95,6 @@ impl DelimitedReasoningParserBuilder {
             framed_start,
             end,
             framed_end,
-            implicit_end,
             start_token_id,
             end_token_id,
             before_start: self.before_start,
@@ -150,9 +131,6 @@ pub(crate) struct DelimitedReasoningParser {
     framed_start: Marker,
     end: Marker,
     framed_end: Marker,
-    /// Ends reasoning without being consumed; see
-    /// [`DelimitedReasoningParserBuilder::with_implicit_end`].
-    implicit_end: Option<Marker>,
     start_token_id: u32,
     end_token_id: u32,
     before_start: &'static str,
@@ -292,32 +270,23 @@ impl DelimitedReasoningParser {
             } else {
                 (&self.start, &self.framed_start)
             };
-            let implicit_end = self.implicit_end.as_ref().filter(|_| self.current_in_reasoning);
             let mut input = attributed_with_markers(&self.buffer, &());
             if finishing {
                 // Partial delimiters at the end of the stream are body text.
                 let _ = input.complete();
             }
-            // The length of a delimiter to consume, or `None` at an implicit end.
-            let boundary = alt((
-                alt((framed_marker, marker)).map(|delimiter: &str| Some(delimiter.len())),
-                |input: &mut _| match implicit_end {
-                    Some(implicit_end) => peek(implicit_end).value(None).parse_next(input),
-                    None => fail.parse_next(input),
-                },
-            ))
-            .parse_next(&mut input);
+            let boundary = alt((framed_marker, marker)).map(str::len).parse_next(&mut input);
             let body_len = match boundary {
                 Ok(boundary_len) => {
                     // Zero-width tokens before the delimiter stay in the current state.
                     let body = self.buffer.drain_prefix(0);
                     self.push_body(&mut delta, body);
-                    let _ = self.buffer.drain_prefix(boundary_len.unwrap_or(0));
+                    let _ = self.buffer.drain_prefix(boundary_len);
                     self.current_in_reasoning = !self.current_in_reasoning;
-                    self.pending_after = match boundary_len {
-                        None => "",
-                        Some(_) if self.current_in_reasoning => self.after_start,
-                        Some(_) => self.after_end,
+                    self.pending_after = if self.current_in_reasoning {
+                        self.after_start
+                    } else {
+                        self.after_end
                     };
                     continue;
                 }
@@ -325,13 +294,7 @@ impl DelimitedReasoningParser {
                 Err(ErrMode::Incomplete(_)) => None,
                 // Body text runs up to the next delimiter that may start; the
                 // rest is held back. Fails only on an empty input.
-                Err(_) => match implicit_end {
-                    Some(implicit_end) => {
-                        safe_text_len_mul(&mut input, &[framed_marker, marker, implicit_end])
-                    }
-                    None => safe_text_len_mul(&mut input, &[framed_marker, marker]),
-                }
-                .ok(),
+                Err(_) => safe_text_len_mul(&mut input, &[framed_marker, marker]).ok(),
             };
             let body = self.buffer.drain_prefix(body_len.unwrap_or(0));
             self.push_body(&mut delta, body);
