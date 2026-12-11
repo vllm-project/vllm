@@ -78,8 +78,8 @@ TINY_CONFIG: dict[str, Any] = {
 }
 
 
-def _mxfp8_quant_config(num_layers: int) -> dict[str, Any]:
-    """Every layer's experts MXFP8 (they default to NVFP4)."""
+def _mixed_quant_config(num_layers: int) -> dict[str, Any]:
+    """Odd layers' experts MXFP8; the rest keep the NVFP4 default."""
     return {
         "quant_method": "inkling2",
         "model": {
@@ -88,7 +88,7 @@ def _mxfp8_quant_config(num_layers: int) -> dict[str, Any]:
                     "compute_dtype": "mxfp8",
                     "tensors": [
                         f"model.llm.layers.{layer}.mlp.experts.{name}"
-                        for layer in range(num_layers)
+                        for layer in range(1, num_layers, 2)
                         for name in ("w13_weight", "w2_weight")
                     ],
                 }
@@ -100,12 +100,10 @@ def _mxfp8_quant_config(num_layers: int) -> dict[str, Any]:
 def _write_model(path, config: dict[str, Any]) -> str:
     (path / "config.json").write_text(json.dumps(config))
     if _is_rocm:
-        # NVFP4 dummy weights have zero denominators that cause NaN in the
-        # outer-scale computation; use MXFP8 for E2E tests. NVFP4 kernel
-        # correctness is covered by test_moe.py.
+        # ROCm runs both expert formats; cover each.
         num_layers = config["text_config"]["num_hidden_layers"]
         (path / "hf_quant_config.json").write_text(
-            json.dumps(_mxfp8_quant_config(num_layers))
+            json.dumps(_mixed_quant_config(num_layers))
         )
     return str(path)
 
