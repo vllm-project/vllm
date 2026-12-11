@@ -8,10 +8,7 @@ from vllm.config import ModelConfig, VllmConfig, replace
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-from vllm.preload.model_share import (
-    ModelShareEngine,
-    get_current_model_share_engine,
-)
+from vllm.preload.model_share import ModelShareEngine
 
 logger = init_logger(__name__)
 
@@ -31,9 +28,7 @@ class ModelShareLoader(BaseModelLoader):
         model_config: ModelConfig,
         prefix: str = "",
     ) -> torch.nn.Module:
-        engine = get_current_model_share_engine()
-        if engine is None or engine.model_config is not model_config:
-            engine = ModelShareEngine.from_config(vllm_config, model_config)
+        engine = ModelShareEngine.from_config(vllm_config, model_config)
         assert vllm_config.model_share_config is not None
         try:
             return engine.load_model(prefix=prefix)

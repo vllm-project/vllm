@@ -105,7 +105,7 @@ class SeedTransport:
         self._seed_config = seed_config
         self._server: socket.socket | None = None
 
-    def fetch(self, seedable: Seedable, ctx: Any = None) -> Any | None:
+    def fetch(self, seedable: Seedable, ctx: Any) -> Any | None:
         """Fetch and validate a seed payload; None on a miss, else raise."""
         response = self.request(
             {"kind": seedable.kind, **seedable.request_params(ctx)},
@@ -243,10 +243,9 @@ class SeedTransport:
         return host, port
 
     def close(self) -> None:
-        server, self._server = self._server, None
-        if server is not None:
-            with contextlib.suppress(OSError):
-                server.close()
+        if self._server is not None:
+            self._server.close()
+            self._server = None
 
     def _serve(self) -> None:
         assert self._server is not None

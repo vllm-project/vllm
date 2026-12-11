@@ -2,9 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unified engine for sharing and loading post-processed model weights."""
 
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable, Iterable
 
 import torch
 
@@ -32,25 +30,6 @@ from vllm.tracing import instrument
 logger = init_logger(__name__)
 
 _WORKER_SHUTDOWN_TIMEOUT_S = 30.0
-
-_current_model_share_engine: ContextVar["ModelShareEngine | None"] = ContextVar(
-    "current_model_share_engine", default=None
-)
-
-
-def get_current_model_share_engine() -> "ModelShareEngine | None":
-    return _current_model_share_engine.get()
-
-
-@contextmanager
-def set_current_model_share_engine(
-    engine: "ModelShareEngine | None",
-) -> Iterator[None]:
-    token = _current_model_share_engine.set(engine)
-    try:
-        yield
-    finally:
-        _current_model_share_engine.reset(token)
 
 
 class ModelShareEngine:
@@ -91,6 +70,8 @@ class ModelShareEngine:
         cls,
         vllm_config: VllmConfig,
         model_config: ModelConfig | None = None,
+        *,
+        export: bool = False,
     ) -> "ModelShareEngine":
         """Create a model share engine from `vllm_config.model_share_config`."""
         config = vllm_config.model_share_config
@@ -103,12 +84,7 @@ class ModelShareEngine:
         check_weight_cache_loader_support(
             vllm_config, target_model_config, is_draft=False
         )
-        loading = (
-            model_config is not None
-            or vllm_config.load_config.load_format == "model_share"
-        )
-        exporting = model_config is None and config.export
-        if exporting and target_model_config.enable_sleep_mode:
+        if export and target_model_config.enable_sleep_mode:
             raise ValueError("model_share export does not support sleep mode")
         dp, pp, tp = get_dp_group(), get_pp_group(), get_tp_group()
         rank = (
@@ -116,11 +92,11 @@ class ModelShareEngine:
         ) * tp.world_size + tp.rank_in_group
         device_index = torch.accelerator.current_device_index()
         source = (
-            config.peer_address(rank, torch.accelerator.device_count())
-            if loading
-            else None
+            None
+            if export
+            else config.peer_address(rank, torch.accelerator.device_count())
         )
-        listen = config.listen_address(rank, device_index) if exporting else None
+        listen = config.listen_address(rank, device_index) if export else None
         seed_config = SeedConfig(
             listen=listen, source=source, token=config.resolve_token()
         )
@@ -142,7 +118,7 @@ class ModelShareEngine:
         check_weight_cache_loader_support(
             self.vllm_config, self.model_config, is_draft=self.is_draft
         )
-        payload = self.transport.fetch(self.seed)
+        payload = self.transport.fetch(self.seed, None)
         assert payload is not None
         manifest, seed = payload["manifest"], payload["seed"]
         device = torch.device(
