@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import Future
 from typing import Protocol
 
 import torch
@@ -27,6 +28,16 @@ class UMBPSchedulerHandle(Protocol):
 
     def clear(self) -> bool:
         """Clear all objects visible to this scheduler handle."""
+
+    def touch_async(self, keys: Sequence[str]) -> Future[int] | None:
+        """Mark keys as just used, off the caller's thread.
+
+        A recency hint for the pool's eviction order: nothing is read, and
+        keys the pool does not hold are skipped. The future resolves to the
+        number of copies touched, or fails with NotImplementedError when the
+        pool cannot touch. None means this handle cannot touch.
+        """
+        return None
 
     def close(self) -> None:
         """Release scheduler-side resources."""
