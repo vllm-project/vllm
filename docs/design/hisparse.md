@@ -104,6 +104,30 @@ QSA P/D with HiSparse requires a separate NIXL integration for mixed host/GPU
 cache registration and transfer-group mapping across P and D. It is not yet
 supported by this implementation.
 
+### Enable the layer-wide hot cache
+
+The experimental layer-wide LRU lets concurrent Qwen4Exp QSA requests reuse
+the same GPU copy of a host KV row within a layer. It is disabled by default.
+Set `layer_hot_cache` to `true` in `kv_connector_extra_config` to opt in.
+
+```bash
+vllm serve QSA_MODEL \
+  --enforce-eager --max-num-seqs 64 --pipeline-parallel-size 1 \
+  --kv-cache-dtype fp8_e4m3 --enable-prefix-caching \
+  --kv-transfer-config '{
+    "kv_connector": "HiSparseConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {"host_pool_gib": 24, "layer_hot_cache": true}
+  }'
+```
+
+The current implementation requires NVIDIA CUDA, eager execution, a pipeline
+parallel size of 1, `max_num_seqs=64`, and speculative decoding disabled. It
+applies to supported QSA decode batches that read KV from the host. Ineligible
+batches use the native per-request resolver. If the shared cache cannot fit a
+step's selected rows, the worker rejects that decode step before returning its
+tokens.
+
 ## Ownership
 
 | Thing | Owner | What “owner” means |
