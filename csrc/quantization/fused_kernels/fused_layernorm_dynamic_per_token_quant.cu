@@ -8,6 +8,7 @@
 #include "quant_conversions.cuh"
 
 #ifndef USE_ROCM
+  #include <atomic>
   #include <cuda_bf16.h>
   #include <cuda_fp16.h>
   #include <cuda_fp8.h>
@@ -714,24 +715,54 @@ rms_norm_dynamic_per_token_quant_reg_kernel(
   #endif
 }
 
+inline bool device_supports_pdl(int device_idx) {
+  #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+  static constexpr int kMaxCachedDevices = 64;
+  static std::atomic<int8_t> cached[kMaxCachedDevices]{};
+  if (device_idx >= 0 && device_idx < kMaxCachedDevices) {
+    int8_t v = cached[device_idx].load(std::memory_order_relaxed);
+    if (v != 0) {
+      return v > 0;
+    }
+    int major = 0;
+    cudaError_t err = cudaDeviceGetAttribute(
+        &major, cudaDevAttrComputeCapabilityMajor, device_idx);
+    int8_t res = (err == cudaSuccess && major >= 9) ? 1 : -1;
+    cached[device_idx].store(res, std::memory_order_relaxed);
+    return res > 0;
+  }
+  int major = 0;
+  cudaError_t err = cudaDeviceGetAttribute(
+      &major, cudaDevAttrComputeCapabilityMajor, device_idx);
+  return err == cudaSuccess && major >= 9;
+  #else
+  (void)device_idx;
+  return false;
+  #endif
+}
+
 template <typename KernelT, typename... Args>
 inline void launch_with_pdl(KernelT kernel, dim3 grid, dim3 block,
-                            cudaStream_t stream, Args... args) {
+                            cudaStream_t stream, bool use_pdl, Args... args) {
   #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-  cudaLaunchConfig_t config = {};
-  config.gridDim = grid;
-  config.blockDim = block;
-  config.dynamicSmemBytes = 0;
-  config.stream = stream;
-  cudaLaunchAttribute attrs[1];
-  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attrs[0].val.programmaticStreamSerializationAllowed = 1;
-  config.numAttrs = 1;
-  config.attrs = attrs;
-  cudaLaunchKernelEx(&config, kernel, args...);
+  if (use_pdl) {
+    cudaLaunchConfig_t config = {};
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.dynamicSmemBytes = 0;
+    config.stream = stream;
+    cudaLaunchAttribute attrs[1];
+    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[0].val.programmaticStreamSerializationAllowed = 1;
+    config.numAttrs = 1;
+    config.attrs = attrs;
+    cudaLaunchKernelEx(&config, kernel, args...);
+    return;
+  }
   #else
-  kernel<<<grid, block, 0, stream>>>(args...);
+  (void)use_pdl;
   #endif
+  kernel<<<grid, block, 0, stream>>>(args...);
 }
 
 inline bool can_use_reg_path_16bit(void const* input, void const* weight,
@@ -934,8 +965,8 @@ void rms_norm_dynamic_per_token_quant_dispatch(
     return;
   }
 
-  const torch::stable::accelerator::DeviceGuard device_guard(
-      input.get_device_index());
+  const int device_idx = input.get_device_index();
+  const torch::stable::accelerator::DeviceGuard device_guard(device_idx);
   const cudaStream_t stream = get_current_cuda_stream();
 
 #ifndef USE_ROCM
@@ -951,6 +982,7 @@ void rms_norm_dynamic_per_token_quant_dispatch(
       int32_t const num_vecs = hidden_size / 8;
       float const inv_hidden_size = 1.0f / static_cast<float>(hidden_size);
       bool const batch_invariant_launch = vllm::vllm_is_batch_invariant();
+      bool const use_pdl = vllm::rms_quant_reg::device_supports_pdl(device_idx);
       dim3 grid(num_tokens);
 
       vllm::rms_quant_reg::dispatch_block_schedule(
@@ -966,7 +998,7 @@ void rms_norm_dynamic_per_token_quant_dispatch(
                         vllm::rms_quant_reg::
                             rms_norm_dynamic_per_token_quant_reg_kernel<
                                 scalar_in_t, scalar_t, has_residual, kBS, kMC>,
-                        grid, dim3(kBS), stream,
+                        grid, dim3(kBS), stream, use_pdl,
                         out.mutable_data_ptr<scalar_t>(),
                         scales.mutable_data_ptr<float>(),
                         input.const_data_ptr<scalar_in_t>(),
@@ -1072,8 +1104,8 @@ void rms_norm_per_block_quant_dispatch(
 
   dim3 grid(num_tokens);
   const bool batch_invariant_launch = vllm::vllm_is_batch_invariant();
-  const torch::stable::accelerator::DeviceGuard device_guard(
-      input.get_device_index());
+  const int device_idx = input.get_device_index();
+  const torch::stable::accelerator::DeviceGuard device_guard(device_idx);
   const cudaStream_t stream = get_current_cuda_stream();
 
   VLLM_STABLE_DISPATCH_FLOATING_TYPES(
@@ -1092,6 +1124,8 @@ void rms_norm_per_block_quant_dispatch(
             int32_t const num_vecs = hidden_size / 8;
             float const inv_hidden_size =
                 1.0f / static_cast<float>(hidden_size);
+            bool const use_pdl =
+                vllm::rms_quant_reg::device_supports_pdl(device_idx);
             int64_t const outer_scale_stride =
                 std::max<int64_t>(scales.stride(1), 1);
             int64_t const scale_rows =
@@ -1118,7 +1152,7 @@ void rms_norm_per_block_quant_dispatch(
                                         rms_norm_per_block_quant_reg_kernel<
                                             scalar_in_t, scalar_t, has_residual,
                                             gs, kBS, kMC>,
-                                    grid, dim3(kBS), stream,
+                                    grid, dim3(kBS), stream, use_pdl,
                                     out.mutable_data_ptr<scalar_t>(),
                                     scales.mutable_data_ptr<float>(),
                                     input.const_data_ptr<scalar_in_t>(),
