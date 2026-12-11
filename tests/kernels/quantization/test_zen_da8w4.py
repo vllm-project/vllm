@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the zentorch DA8W4 (W4A8) int4 linear and MoE paths on Zen CPUs,
-plus the zentorch int8 (W8A8) scaled-mm weight-scale contract.
+plus the zentorch int8 (W8A8) weight-scale contract and the load-time weight
+prepack of both.
 
 The zentorch ops are mocked with reference implementations when zentorch is not
 installed, so the layout and dispatch contracts are covered in CI.
@@ -38,6 +39,8 @@ if not current_platform.is_cpu():
 GROUP_SIZE = 128
 IN_FEATURES = 512
 OUT_FEATURES = 128
+MP = "vllm.model_executor.kernels.linear.mixed_precision.zentorch"
+UT = "vllm.model_executor.kernels.linear.zentorch_utils"
 
 
 def _unpack_s4(packed: torch.Tensor, in_features: int) -> torch.Tensor:
@@ -95,6 +98,26 @@ def _dynamic_quant_matmul(
     return out
 
 
+_TAIL = 64
+
+
+def _block(weight: torch.Tensor) -> torch.Tensor:
+    """Stand-in for a blocked prepack: same shape and strides as `weight`, a
+    different byte order, and spare storage after the visible elements."""
+    storage = torch.zeros(weight.numel() + _TAIL, dtype=weight.dtype)
+    blocked = storage[: weight.numel()].view(weight.shape)
+    blocked.copy_(weight.flip(-1))
+    return blocked
+
+
+def _unblock(weight: torch.Tensor) -> torch.Tensor:
+    return weight.flip(-1)
+
+
+def _has_tail(weight: torch.Tensor) -> bool:
+    return weight.untyped_storage().nbytes() > weight.numel() * weight.element_size()
+
+
 @pytest.fixture
 def mock_zentorch_ops():
     """Register reference zentorch ops when zentorch is not installed."""
@@ -104,8 +127,27 @@ def mock_zentorch_ops():
 
     calls: dict[str, tuple] = {}
 
-    def _dynamic_qlinear(input, weight, weight_scales, bias=None, zentorch_op_name=""):
+    def _dynamic_qlinear(
+        input,
+        weight,
+        weight_scales,
+        bias=None,
+        input_scales=None,
+        is_weight_prepacked=False,
+        zentorch_op_name="",
+    ):
         calls["dynamic_qlinear"] = (input, weight, weight_scales, bias)
+        calls["is_weight_prepacked"] = is_weight_prepacked
+        assert input.is_contiguous()
+        if is_weight_prepacked:
+            weight = _unblock(weight)
+        if weight_scales.dim() == 1:
+            # DA8W8: int8 weight [N, K] with a per-channel scale [N].
+            x_q, x_scale = ref_dynamic_per_token_quant(input.float(), torch.int8)
+            out = (x_q.float() @ weight.float().t()) * x_scale * weight_scales
+            if bias is not None:
+                out = out + bias.float()
+            return out.to(input.dtype)
         in_features = weight.view(torch.int32).shape[1] * 8
         group_size = in_features // weight_scales.shape[0]
         # weight_scales is [G, N]; expand to a [N, K] dequantized weight.
@@ -151,6 +193,7 @@ def mock_zentorch_ops():
     lib_def.define(
         "zentorch_dynamic_qlinear(Tensor input, Tensor weight, "
         "Tensor weight_scales, Tensor? bias=None, *, "
+        "Tensor? input_scales=None, bool is_weight_prepacked=False, "
         "str zentorch_op_name='zentorch::zentorch_dynamic_qlinear') -> Tensor"
     )
     lib_def.define(
@@ -165,6 +208,60 @@ def mock_zentorch_ops():
     lib_impl.impl("zentorch_woq_repack_weight", _repack_s4)
     lib_impl.impl("zentorch_dynamic_qlinear", _dynamic_qlinear)
     lib_impl.impl("zentorch_fused_moe", _fused_moe)
+
+    yield calls
+
+    lib_impl._destroy()
+    lib_def._destroy()
+
+
+@pytest.fixture
+def mock_prepack_ops(mock_zentorch_ops):
+    """Register stand-ins for the zentorch weight prepack ops.
+
+    Yields the call record, or None when zentorch provides the real ops.
+    """
+    if hasattr(torch.ops.zentorch, "zentorch_weight_prepack_for_s4_linear"):
+        yield None
+        return
+
+    calls = mock_zentorch_ops
+
+    def _prepack_s4(weight, group_size, zentorch_op_name=""):
+        assert weight.dtype == torch.int32 and weight.dim() == 2
+        calls["s4_group_size"] = group_size
+        return _block(weight)
+
+    def _prepack_dynamic_qlinear(
+        weight,
+        input_zero_points_defined,
+        per_token_src_scale,
+        zentorch_op_name="",
+    ):
+        assert weight.dtype == torch.int8
+        calls["dynamic_qlinear_prepack_flags"] = (
+            input_zero_points_defined,
+            per_token_src_scale,
+        )
+        return _block(weight)
+
+    lib_def = torch.library.Library("zentorch", "FRAGMENT")
+    lib_def.define(
+        "zentorch_weight_prepack_for_s4_linear(Tensor weight, int group_size, "
+        "str zentorch_op_name='zentorch::zentorch_weight_prepack_for_s4_linear'"
+        ") -> Tensor"
+    )
+    lib_def.define(
+        "zentorch_weight_prepack_for_dynamic_qlinear(Tensor weight, "
+        "bool input_zero_points_defined, bool per_token_src_scale, "
+        "str zentorch_op_name="
+        "'zentorch::zentorch_weight_prepack_for_dynamic_qlinear') -> Tensor"
+    )
+    lib_impl = torch.library.Library("zentorch", "IMPL", "CPU")
+    lib_impl.impl("zentorch_weight_prepack_for_s4_linear", _prepack_s4)
+    lib_impl.impl(
+        "zentorch_weight_prepack_for_dynamic_qlinear", _prepack_dynamic_qlinear
+    )
 
     yield calls
 
@@ -277,9 +374,10 @@ def test_da8w4_process_weights_layout(mock_zentorch_ops, monkeypatch):
 
     assert layer._zentorch_da8w4
     assert layer._zentorch_kind == "compressed_tensors_w4a8_da8w4"
-    # Packed s4 holds two nibbles per byte, and scales transpose to {G, N}.
-    assert layer._zentorch_da8w4_packed.dtype == torch.int8
-    assert layer._zentorch_da8w4_packed.shape == (OUT_FEATURES, IN_FEATURES // 2)
+    # Packed s4 keeps the repack layout, int32 with eight nibbles per word, and
+    # scales transpose to {G, N}.
+    assert layer._zentorch_da8w4_packed.dtype == torch.int32
+    assert layer._zentorch_da8w4_packed.shape == (OUT_FEATURES, IN_FEATURES // 8)
     assert layer._zentorch_da8w4_scale.dtype == torch.bfloat16
     assert layer._zentorch_da8w4_scale.shape == (
         IN_FEATURES // GROUP_SIZE,
@@ -290,6 +388,114 @@ def test_da8w4_process_weights_layout(mock_zentorch_ops, monkeypatch):
     # The repacked tensors live in the checkpoint parameters' storage.
     assert layer._zentorch_da8w4_packed.data_ptr() == layer.weight_packed.data_ptr()
     assert layer._zentorch_da8w4_scale.data_ptr() == layer.weight_scale.data_ptr()
+
+
+def _enable_zen(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.mixed_precision.zentorch."
+        "current_platform.is_zen_cpu",
+        lambda: True,
+    )
+
+
+def test_da8w4_prepack_keeps_the_blocked_storage(mock_prepack_ops, monkeypatch):
+    _enable_zen(monkeypatch)
+    layer, weight_deq = _make_layer()
+    kernel = _make_kernel(_make_config())
+    kernel.process_weights_after_loading(layer)
+
+    assert layer._zentorch_weight_prepacked
+    packed = layer._zentorch_da8w4_packed
+    assert packed.dtype == torch.int32
+    assert packed.shape == (OUT_FEATURES, IN_FEATURES // 8)
+    # The loaded parameter holds the blocked weight with its whole storage; a
+    # copy into the old [N, K/8] buffer would drop the part past the view.
+    assert layer.weight_packed.data_ptr() == packed.data_ptr()
+    assert _has_tail(layer.weight_packed.data)
+    if mock_prepack_ops is not None:
+        assert mock_prepack_ops["s4_group_size"] == GROUP_SIZE
+
+    x = torch.randn(4, IN_FEATURES, dtype=torch.bfloat16)
+    bias = torch.randn(OUT_FEATURES, dtype=torch.bfloat16)
+    out = kernel.apply_weights(layer, x, bias)
+    expected = _dynamic_quant_matmul(x, weight_deq, bias)
+    torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+    if mock_prepack_ops is not None:
+        assert mock_prepack_ops["is_weight_prepacked"]
+
+
+def test_da8w4_apply_makes_a_noncontiguous_input_contiguous(
+    mock_prepack_ops, monkeypatch
+):
+    _enable_zen(monkeypatch)
+    layer, weight_deq = _make_layer()
+    kernel = _make_kernel(_make_config())
+    kernel.process_weights_after_loading(layer)
+
+    x = torch.randn(IN_FEATURES, 4, dtype=torch.bfloat16).t()
+    assert not x.is_contiguous()
+    out = kernel.apply_weights(layer, x, None)
+    expected = _dynamic_quant_matmul(x, weight_deq, None)
+    torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+
+
+def test_da8w4_prepack_off_with_env(mock_prepack_ops, monkeypatch):
+    _enable_zen(monkeypatch)
+    monkeypatch.setattr(f"{UT}.envs.VLLM_ZENTORCH_WEIGHT_PREPACK", False)
+    layer, weight_deq = _make_layer()
+    kernel = _make_kernel(_make_config())
+    kernel.process_weights_after_loading(layer)
+
+    assert not getattr(layer, "_zentorch_weight_prepacked", False)
+    assert not _has_tail(layer.weight_packed.data)
+
+    x = torch.randn(4, IN_FEATURES, dtype=torch.bfloat16)
+    out = kernel.apply_weights(layer, x, None)
+    expected = _dynamic_quant_matmul(x, weight_deq, None)
+    torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+    if mock_prepack_ops is not None:
+        assert not mock_prepack_ops["is_weight_prepacked"]
+
+
+def test_da8w4_prepack_off_under_direct_reload(mock_prepack_ops, monkeypatch):
+    _enable_zen(monkeypatch)
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.direct.direct_reload_enabled",
+        lambda: True,
+    )
+    layer, _ = _make_layer()
+    kernel = _make_kernel(_make_config())
+    kernel.process_weights_after_loading(layer)
+
+    assert layer._zentorch_da8w4
+    assert not getattr(layer, "_zentorch_weight_prepacked", False)
+
+
+def test_da8w4_prepack_off_when_op_missing(mock_zentorch_ops, monkeypatch):
+    """A zentorch build without the s4 prepack op keeps the plain weight."""
+    _enable_zen(monkeypatch)
+    monkeypatch.setattr(
+        f"{UT}.has_zentorch_op",
+        lambda ops: "zentorch_weight_prepack_for_s4_linear" not in ops,
+    )
+    layer, _ = _make_layer()
+    kernel = _make_kernel(_make_config())
+    kernel.process_weights_after_loading(layer)
+
+    assert layer._zentorch_da8w4
+    assert not getattr(layer, "_zentorch_weight_prepacked", False)
+
+
+def test_da8w4_prepacked_layer_rejects_layerwise_reload(mock_prepack_ops, monkeypatch):
+    _enable_zen(monkeypatch)
+    layer, _ = _make_layer()
+    kernel = _make_kernel(_make_config())
+    kernel.process_weights_after_loading(layer)
+    assert layer._zentorch_weight_prepacked
+
+    monkeypatch.setattr(f"{MP}.zentorch_layer_is_reloading", lambda layer: True)
+    with pytest.raises(RuntimeError, match="VLLM_ZENTORCH_WEIGHT_PREPACK=0"):
+        kernel.process_weights_after_loading(layer)
 
 
 def test_da8w4_apply_weights_matches_dequantized_reference(
@@ -465,6 +671,139 @@ def test_zentorch_int8_weight_scale_is_f32(monkeypatch, trailing_one, scale_dtyp
     assert layer.weight.dtype == torch.int8
     assert tuple(layer.weight.shape) == (n, k)
     assert layer.weight.is_contiguous()
+
+
+def _make_int8_kernel_and_layer(n: int = 32, k: int = 64):
+    kernel = ZentorchInt8LinearKernel(
+        Int8LinearLayerConfig(
+            is_channelwise=True,
+            is_static_input_scheme=False,
+            input_symmetric=True,
+        ),
+        layer_param_names=[
+            "weight",
+            "weight_scale",
+            "input_scale",
+            "input_zero_point",
+            "azp_adj",
+        ],
+    )
+    torch.manual_seed(0)
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "weight",
+        torch.nn.Parameter(
+            torch.randint(-127, 127, (n, k), dtype=torch.int8), requires_grad=False
+        ),
+    )
+    layer.register_parameter(
+        "weight_scale",
+        torch.nn.Parameter(torch.rand(n, 1) * 0.02 + 0.01, requires_grad=False),
+    )
+    return kernel, layer
+
+
+def _enable_zen_int8(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.zentorch_utils.current_platform.is_zen_cpu",
+        lambda: True,
+    )
+
+
+def _int8_reference(layer, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    x_q, x_scale = ref_dynamic_per_token_quant(x.float(), torch.int8)
+    return (x_q.float() @ weight.float().t()) * x_scale * layer.weight_scale
+
+
+def test_zentorch_int8_prepack_keeps_the_blocked_storage(mock_prepack_ops, monkeypatch):
+    _enable_zen_int8(monkeypatch)
+    kernel, layer = _make_int8_kernel_and_layer()
+    plain = layer.weight.data.clone()
+    kernel.process_weights_after_loading(layer)
+
+    assert layer._zentorch_weight_prepacked
+    assert layer.weight.dtype == torch.int8
+    assert tuple(layer.weight.shape) == tuple(plain.shape)
+    # `replace_parameter` copies only the visible [N, K] view, so the parameter
+    # has to be rebound to keep the packed part past it.
+    assert _has_tail(layer.weight.data)
+    if mock_prepack_ops is not None:
+        # DA8W8 has no zero point, and the activation scale is per token.
+        assert mock_prepack_ops["dynamic_qlinear_prepack_flags"] == (False, True)
+
+    x = torch.randn(4, plain.shape[1], dtype=torch.bfloat16)
+    out = kernel.apply_weights(layer, x, None)
+    expected = _int8_reference(layer, x, plain)
+    torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+    if mock_prepack_ops is not None:
+        assert mock_prepack_ops["is_weight_prepacked"]
+
+
+def test_zentorch_int8_apply_makes_a_noncontiguous_input_contiguous(
+    mock_prepack_ops, monkeypatch
+):
+    _enable_zen_int8(monkeypatch)
+    kernel, layer = _make_int8_kernel_and_layer()
+    plain = layer.weight.data.clone()
+    kernel.process_weights_after_loading(layer)
+
+    x = torch.randn(plain.shape[1], 4, dtype=torch.bfloat16).t()
+    assert not x.is_contiguous()
+    out = kernel.apply_weights(layer, x, None)
+    torch.testing.assert_close(
+        out.float(), _int8_reference(layer, x, plain), rtol=2e-2, atol=2e-2
+    )
+
+
+def test_zentorch_int8_prepack_off_with_env(mock_prepack_ops, monkeypatch):
+    _enable_zen_int8(monkeypatch)
+    monkeypatch.setattr(f"{UT}.envs.VLLM_ZENTORCH_WEIGHT_PREPACK", False)
+    kernel, layer = _make_int8_kernel_and_layer()
+    kernel.process_weights_after_loading(layer)
+
+    assert not layer._zentorch_weight_prepacked
+    assert not _has_tail(layer.weight.data)
+
+
+def test_zentorch_int8_prepack_off_under_direct_reload(mock_prepack_ops, monkeypatch):
+    _enable_zen_int8(monkeypatch)
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.direct.direct_reload_enabled",
+        lambda: True,
+    )
+    kernel, layer = _make_int8_kernel_and_layer()
+    kernel.process_weights_after_loading(layer)
+
+    assert not layer._zentorch_weight_prepacked
+
+
+def test_zentorch_int8_prepack_off_when_op_missing(mock_zentorch_ops, monkeypatch):
+    """A zentorch build without the DA8W8 prepack op keeps the plain weight."""
+    _enable_zen_int8(monkeypatch)
+    monkeypatch.setattr(
+        f"{UT}.has_zentorch_op",
+        lambda ops: "zentorch_weight_prepack_for_dynamic_qlinear" not in ops,
+    )
+    kernel, layer = _make_int8_kernel_and_layer()
+    kernel.process_weights_after_loading(layer)
+
+    assert not layer._zentorch_weight_prepacked
+
+
+def test_zentorch_int8_prepacked_layer_rejects_layerwise_reload(
+    mock_prepack_ops, monkeypatch
+):
+    _enable_zen_int8(monkeypatch)
+    kernel, layer = _make_int8_kernel_and_layer()
+    kernel.process_weights_after_loading(layer)
+    assert layer._zentorch_weight_prepacked
+
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.int8.zentorch.zentorch_layer_is_reloading",
+        lambda layer: True,
+    )
+    with pytest.raises(RuntimeError, match="VLLM_ZENTORCH_WEIGHT_PREPACK=0"):
+        kernel.process_weights_after_loading(layer)
 
 
 # ---------------------------------------------------------------------------

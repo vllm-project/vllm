@@ -5,6 +5,10 @@
 Selected by `choose_mp_linear_kernel` ahead of the generic oneDNN-backed
 `CPUWNA16LinearKernel`. When `can_implement` rejects a layer, the selector
 falls through to the next kernel in `_POSSIBLE_KERNELS[PlatformEnum.CPU]`.
+
+The DA8W4 weight is prepacked into ZenDNN's blocked layout at load time, so
+the matmul does not reorder it on every call. `VLLM_ZENTORCH_WEIGHT_PREPACK=0`
+keeps the plain s4 weight.
 """
 
 import torch
@@ -12,7 +16,11 @@ from torch.nn import Parameter
 
 from vllm import envs
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
+from vllm.model_executor.kernels.linear.zentorch_utils import (
+    has_zentorch_op,
+    zentorch_layer_is_reloading,
+    zentorch_weight_prepack_enabled,
+)
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
@@ -174,11 +182,12 @@ class ZentorchWNA16LinearKernel(CPUWNA16LinearKernel):
             packed_dim=weight_q.packed_dim,
         )
         # The WOQ repack packs 8 int4 per int32, which on little-endian is the
-        # same byte stream as s4 [N, K/2]; the kernel takes either view.
+        # same byte stream as s4 [N, K/2]; the kernel takes either view, and
+        # the prepack op takes the int32 [N, K/8] one.
         layer._zentorch_da8w4_packed = (
             torch.ops.zentorch.zentorch_woq_repack_weight.default(
                 weight_unpacked.to(torch.int8).contiguous()
-            ).view(torch.int8)
+            )
         )
         # CT stores scales as [N, G]; DA8W4 wants per-group {G, N}.
         layer._zentorch_da8w4_scale = weight_scale.t().to(torch.bfloat16).contiguous()
@@ -197,6 +206,32 @@ class ZentorchWNA16LinearKernel(CPUWNA16LinearKernel):
         )
         return True
 
+    def _prepack_da8w4_weights(self, layer: torch.nn.Module) -> None:
+        """Prepack the DA8W4 weight of `layer` into ZenDNN's blocked layout.
+
+        Runs only on a layer `_maybe_process_da8w4_weights` just repacked, and
+        does nothing when the prepack is off or the op is missing.
+        """
+        if not zentorch_weight_prepack_enabled(
+            ["zentorch_weight_prepack_for_s4_linear"]
+        ):
+            return
+
+        packed = layer._zentorch_da8w4_packed
+        # The scale is [G, N], so one group spans K / G.
+        group_size = (packed.size(1) * 8) // layer._zentorch_da8w4_scale.size(0)
+        prepacked = torch.ops.zentorch.zentorch_weight_prepack_for_s4_linear(
+            packed, group_size
+        )
+        # The blocked result is larger than its [N, K/8] view, so rebind
+        # `.data`: `replace_parameter` would copy only that view.
+        param = getattr(layer, self.w_q_name, None)
+        if isinstance(param, Parameter) and param.data_ptr() == packed.data_ptr():
+            param.data = prepacked
+            prepacked = param.data
+        layer._zentorch_da8w4_packed = prepacked
+        layer._zentorch_weight_prepacked = True
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Repack CT GPTQ weights into the zentorch DA8W4 or WOQ layout.
 
@@ -206,10 +241,19 @@ class ZentorchWNA16LinearKernel(CPUWNA16LinearKernel):
 
         On success, `layer._zentorch_processed_weights` is set to `True`
         """
+        if getattr(layer, "_zentorch_weight_prepacked", False) and (
+            zentorch_layer_is_reloading(layer)
+        ):
+            raise RuntimeError(
+                "Layerwise reload is not supported for a zentorch-prepacked "
+                "DA8W4 weight. Set VLLM_ZENTORCH_WEIGHT_PREPACK=0 before "
+                "loading the model to reload its weights."
+            )
         if getattr(layer, "_zentorch_processed_weights", False):
             return
 
         if self._maybe_process_da8w4_weights(layer):
+            self._prepack_da8w4_weights(layer)
             return
 
         if not self._zentorch_woq_eligible(layer):
@@ -292,12 +336,20 @@ class ZentorchWNA16LinearKernel(CPUWNA16LinearKernel):
     ) -> torch.Tensor:
         if getattr(layer, "_zentorch_da8w4", False):
             # The kernel reads bias through a raw pointer, so it must be
-            # contiguous; the weight and scales already are.
+            # contiguous; the weight and scales already are. It also rejects a
+            # non-contiguous input.
+            extra = (
+                {"is_weight_prepacked": True}
+                if getattr(layer, "_zentorch_weight_prepacked", False)
+                else {}
+            )
+            x = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
             return torch.ops.zentorch.zentorch_dynamic_qlinear.default(
-                x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16),
+                x.contiguous(),
                 layer._zentorch_da8w4_packed,
                 layer._zentorch_da8w4_scale,
                 bias.contiguous() if bias is not None else None,
+                **extra,
             )
 
         if getattr(layer, "_zentorch_processed_weights", False):
