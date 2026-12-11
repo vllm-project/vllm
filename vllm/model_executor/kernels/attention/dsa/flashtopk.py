@@ -6,15 +6,17 @@ deterministic top-k of the FP8 MQA indexer's prefill scores with adaptive key
 pruning.
 
 Uses the external `flashtopk` package from PyPI
-(https://github.com/Tencent-Hunyuan/FlashTopK, Apache-2.0, `flashtopk==0.1.0`).
+(https://github.com/Tencent-Hunyuan/FlashTopK, Apache-2.0).
 
 Each call instantiates a transient `flashtopk.Selector` (CuTe DSL and Triton
 kernels are compiled once and cached inside `flashtopk`), so all workspace buffers
 come from PyTorch's caching allocator and are released on return with zero
-persistent KV-cache cost. `reserve_flashtopk` touches the peak transient workspace
-during the profiling run so it overlaps dense logits and model activations, and
-`FLASHTOPK_WARMUP` compiles and loads the kernels of reserved calls during
-`kernel_warmup`.
+persistent KV-cache cost. Per-slice row counts are sized to keep each slice's
+peak `flashtopk.workspace_bytes(...)` within `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB`
+and rows are split evenly across slices so no trailing short slice drops below
+the adaptive pruning row floor. `reserve_flashtopk` touches peak transient
+scratch during the profiling run, and `FLASHTOPK_WARMUP` compiles and loads the
+kernels during `kernel_warmup`.
 """
 
 import functools
@@ -30,13 +32,11 @@ from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
-FLASHTOPK_VERSION = "0.1.0"
-FLASHTOPK_INSTALL_SPEC = f"flashtopk=={FLASHTOPK_VERSION}"
-
-# FlashTopK prunes keys adaptively from this many keys
-# (`flashtopk.plan.ADAPTIVE_MIN_KEYS`).
+# FlashTopK prunes keys adaptively from this many keys and rows.
 FLASHTOPK_MIN_KEYS = 1 << 17
+_MIN_SLICE_ROWS = 512
 _MAX_SLICE_ROWS = 8192
+_PRUNE_TILE_ROWS = 16
 
 
 @functools.cache
@@ -45,14 +45,10 @@ def import_flashtopk():
     ImportError if `flashtopk` or its runtime dependencies are missing."""
     try:
         import flashtopk
-        import flashtopk.kernels.launch  # noqa: F401
-        import flashtopk.plan  # noqa: F401
     except ImportError as e:
         raise ImportError(
-            "VLLM_FUSED_MQA_TOPK_BACKEND=flashtopk requires the external "
-            "`flashtopk` package (along with nvidia-cutlass-dsl and "
-            "apache-tvm-ffi from requirements/cuda.txt). Install it with:\n"
-            f"  pip install --no-deps {FLASHTOPK_INSTALL_SPEC}"
+            "VLLM_FUSED_MQA_TOPK_BACKEND=flashtopk requires the `flashtopk` "
+            "package (listed in requirements/cuda.txt)."
         ) from e
     return flashtopk
 
@@ -82,22 +78,54 @@ def _device_index(device: torch.device) -> int:
     )
 
 
-@functools.cache
-def _chunk_size(index: int) -> int:
-    """Rows per slice on `cuda:index`: two full waves of 16-row pruning tiles (four
-    waves of 8-row scan/refine tiles), keeping 100% wave efficiency while bounding peak
-    per-call transient workspace below the dense prefill logits budget."""
-    sms = torch.cuda.get_device_properties(index).multi_processor_count
-    return min(_MAX_SLICE_ROWS, max(1024, 32 * sms))
-
-
 def flashtopk_prunes(index: int, rows: int, keys: int) -> bool:
     """Whether a call of `rows` rows and `keys` keys on `cuda:index` has enough key
     length and query rows for FlashTopK's adaptive pruning to activate."""
-    ftk_plan = import_flashtopk().plan
-    if keys < ftk_plan.ADAPTIVE_MIN_KEYS or rows < ftk_plan.ADAPTIVE_MIN_ROWS:
-        return False
-    return ftk_plan.adaptive_threshold(index, False, keys) > 0.0
+    return import_flashtopk().will_prune(rows, keys, device=index)
+
+
+@functools.lru_cache(maxsize=128)
+def _max_slice_rows(index: int, keys: int, topk: int, budget_mb: int) -> int:
+    """Largest slice row count on `cuda:index` whose full peak `workspace_bytes()`
+    fits `budget_mb` MiB, rounded down to a whole 16-row pruning wave (`16 * sms`)
+    when at least one wave fits (else 16-row aligned, at least `_MIN_SLICE_ROWS`)."""
+    ftk = import_flashtopk()
+    budget = max(budget_mb, 1) * 1024 * 1024
+
+    def fits(r: int) -> bool:
+        return (
+            ftk.workspace_bytes(
+                r, keys, topk=topk, chunk_size=r, return_scores=False, device=index
+            )
+            <= budget
+        )
+
+    lo, hi = _MIN_SLICE_ROWS, _MAX_SLICE_ROWS
+    if not fits(lo):
+        return lo
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    sms = torch.cuda.get_device_properties(index).multi_processor_count
+    wave = _PRUNE_TILE_ROWS * sms
+    if lo >= wave:
+        return (lo // wave) * wave
+    return max(_MIN_SLICE_ROWS, (lo // _PRUNE_TILE_ROWS) * _PRUNE_TILE_ROWS)
+
+
+def _slice_chunk_size(index: int, rows: int, keys: int, topk: int) -> int:
+    """Even slice row count for `rows` rows within `_max_slice_rows`, keeping every
+    slice balanced so a trailing slice cannot fall below `_MIN_SLICE_ROWS`."""
+    max_chunk = _max_slice_rows(
+        index, keys, topk, envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+    )
+    if rows <= max_chunk:
+        return rows
+    n_slices = math.ceil(rows / max_chunk)
+    return math.ceil(rows / n_slices)
 
 
 def flashtopk_chunk(
@@ -147,22 +175,23 @@ def flashtopk_takes(
     return flashtopk_chunk(longest, keys, rows, device)
 
 
-@functools.lru_cache(maxsize=64)
 def flashtopk_scratch_bytes(index: int, rows: int, keys: int, topk: int) -> int:
     """Peak transient bytes of one FlashTopK call for up to `rows` rows and `keys`
-    keys (Selector workspace plus adaptive-pruning plan and mask buffers)."""
+    keys (Selector workspace plus adaptive-pruning plan, survivor mask, and SM90 Q
+    operand)."""
     ftk = import_flashtopk()
-    chunk = _chunk_size(index)
-    slice_rows = min(rows, chunk)
-    ws = ftk.workspace_bytes(
-        slice_rows, keys, topk=topk, chunk_size=chunk, return_scores=False
+    max_chunk = _max_slice_rows(
+        index, keys, topk, envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
     )
-    plan_bytes = 0
-    if flashtopk_prunes(index, slice_rows, keys):
-        mask_tiles = 2 * math.ceil(slice_rows / 16)
-        mask_blocks = math.ceil(keys / 128)
-        plan_bytes = mask_tiles * mask_blocks * 16 + slice_rows * 26 * 128 + keys * 4
-    return ws + plan_bytes
+    slice_rows = min(rows, max_chunk)
+    return ftk.workspace_bytes(
+        slice_rows,
+        keys,
+        topk=topk,
+        chunk_size=slice_rows,
+        return_scores=False,
+        device=index,
+    )
 
 
 def flashtopk_mqa_topk_prefill(
@@ -186,11 +215,12 @@ def flashtopk_mqa_topk_prefill(
         return
     ftk = import_flashtopk()
     index, topk = _device_index(q.device), output.shape[1]
+    chunk_size = _slice_chunk_size(index, q.shape[0], k.shape[0], topk)
     selector = ftk.Selector(
         topk=topk,
         dtype=q.dtype,
         device=q.device,
-        chunk_size=_chunk_size(index),
+        chunk_size=chunk_size,
         return_scores=False,
     )
     selector.run(q, k, weights, starts, ends, scales, out=output)
@@ -205,8 +235,6 @@ def reserve_flashtopk(device: torch.device, rows: int, keys: int, topk: int) -> 
     (freed again so it overlaps dense logits and model activations) and records calls
     for warmup."""
     from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
-        FUSED_MQA_TOPK_HEAD_DIM,
-        FUSED_MQA_TOPK_HEADS,
         FUSED_MQA_TOPK_MAX_KEYS,
         FUSED_MQA_TOPK_MAX_ROWS,
     )
@@ -217,9 +245,6 @@ def reserve_flashtopk(device: torch.device, rows: int, keys: int, topk: int) -> 
         return
     index = _device_index(device)
     nbytes = flashtopk_scratch_bytes(index, rows, keys, topk)
-    if torch.cuda.get_device_capability(index)[0] == 9:
-        slice_rows = math.ceil(min(rows, _chunk_size(index)) / 8) * 8
-        nbytes += slice_rows * FUSED_MQA_TOPK_HEADS * FUSED_MQA_TOPK_HEAD_DIM
     _ = torch.empty(nbytes, dtype=torch.uint8, device=device)
     key = (index, topk)
     reserved_rows, reserved_keys = _RESERVED.get(key, (0, 0))
@@ -258,17 +283,17 @@ class FlashTopkWarmup(VllmJitKernel["FlashTopkWarmup.CompileKey"]):
 
         ftk = import_flashtopk()
         index, topk = compile_key.device_index, compile_key.topk
-        arch_major = torch.cuda.get_device_capability(index)[0]
         fp8 = current_platform.fp8_dtype()
-        words_per_head = head_dim * torch.empty((), dtype=fp8).element_size() // 4
-        ftk.kernels.launch.warmup(arch_major, False, topk, words_per_head)
+        device = torch.device("cuda", index)
+        ftk.Selector(topk=topk, dtype=fp8, device=device).plan(0, 0, warmup=True)
 
         reserved_rows, reserved_keys = _RESERVED[(index, topk)]
-        chunk_size = _chunk_size(index)
-        warmup_rows = (chunk_size, chunk_size - 1, 1000, 1)
+        max_chunk = _max_slice_rows(
+            index, reserved_keys, topk, envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+        )
+        warmup_rows = (max_chunk, max_chunk - 1, 1000, 1)
         rows = sorted({min(r, reserved_rows) for r in warmup_rows})
         keys = sorted({min(n, reserved_keys) for n in _WARMUP_KEYS})
-        device = torch.device("cuda", index)
         gen = torch.Generator(device=device).manual_seed(0)
         with torch.inference_mode():
             q = torch.randn(rows[-1], heads, head_dim, device=device, generator=gen).to(
