@@ -187,6 +187,16 @@ def _inkling_gate_select_kernel(
     tl.store(weights_ptr + pid * A + offs_a, weights)
 
 
+def _has_fused_eplb(es: EplbLayerState | None) -> bool:
+    return (
+        es is not None
+        and es.logical_to_physical_map is not None
+        and es.logical_replica_count is not None
+        and es.expert_load_view is not None
+        and es.should_record_tensor is not None
+    )
+
+
 def inkling_gate_select(
     logits: torch.Tensor,  # [T, >=G] fp32 (rows may carry GEMM padding)
     n_gate_experts: int,
@@ -212,25 +222,17 @@ def inkling_gate_select(
     )
     if tokens == 0:
         return topk_weights, topk_ids
-    has_eplb = (
-        eplb_state is not None
-        and eplb_state.logical_to_physical_map is not None
-        and eplb_state.logical_replica_count is not None
-        and eplb_state.expert_load_view is not None
-        and eplb_state.should_record_tensor is not None
-    )
+    has_eplb = _has_fused_eplb(eplb_state)
     if has_eplb:
         assert eplb_state is not None
-        l2p = eplb_state.logical_to_physical_map
-        rep = eplb_state.logical_replica_count
+        assert eplb_state.logical_to_physical_map is not None
+        assert eplb_state.logical_replica_count is not None
+        assert eplb_state.expert_load_view is not None
+        assert eplb_state.should_record_tensor is not None
+        l2p = eplb_state.logical_to_physical_map.contiguous()
+        rep = eplb_state.logical_replica_count.contiguous()
         load = eplb_state.expert_load_view
         rec = eplb_state.should_record_tensor
-        assert l2p is not None and rep is not None and load is not None
-        assert rec is not None
-        if not l2p.is_contiguous():
-            l2p = l2p.contiguous()
-        if not rep.is_contiguous():
-            rep = rep.contiguous()
         unpadded = (
             eplb_state.num_unpadded_tokens_tensors[dbo_current_ubatch_id()]
             if eplb_state.num_unpadded_tokens_tensors is not None
@@ -583,15 +585,7 @@ class InklingMoE(nn.Module):
         if router is None or getattr(router, "capture_fn", None) is not None:
             return None
         es = getattr(router, "eplb_state", None)
-        if (
-            es is None
-            or es.logical_to_physical_map is None
-            or es.logical_replica_count is None
-            or es.expert_load_view is None
-            or es.should_record_tensor is None
-        ):
-            return None
-        return es
+        return es if _has_fused_eplb(es) else None
 
     def _select_routed(
         self,
