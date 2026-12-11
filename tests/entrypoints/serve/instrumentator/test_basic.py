@@ -244,6 +244,18 @@ async def test_health_check_engine_dead_error():
                 "timeout_s": 20.0,
             },
         ),
+        (
+            EngineUnhealthyError(
+                "no progress", reason="stalled", engine_ranks=[0], stall_timeout_s=60.0
+            ),
+            {
+                "status": "not_ready",
+                "reason": "stalled",
+                "message": "no progress",
+                "engine_ranks": [0],
+                "stall_timeout_s": 60.0,
+            },
+        ),
     ],
 )
 async def test_health_generate_response(error, expected_body):
@@ -254,7 +266,8 @@ async def test_health_generate_response(error, expected_body):
     mock_engine_client.check_health_generate.side_effect = error
     mock_request.app.state.engine_client = mock_engine_client
 
-    response = await health_generate(mock_request, timeout_s=20.0)
+    response = await health_generate(mock_request, timeout_s=20.0, stall_timeout_s=30.0)
 
+    mock_engine_client.check_health_generate.assert_awaited_once_with(20.0, 30.0)
     assert response.status_code == 503
     assert json.loads(response.body) == expected_body

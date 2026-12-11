@@ -119,12 +119,22 @@ impl FromStr for CheckpointState {
 }
 
 /// An engine's answer to the `check_health_generate` utility call, as
-/// Python's `EngineHealthState`, sent as its literal string.
+/// Python's `(EngineHealthState, seconds_since_progress)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize_tuple)]
+pub struct EngineHealth {
+    pub state: EngineHealthState,
+    /// For a busy engine, the seconds since its last progress; 0 otherwise.
+    pub seconds_since_progress: f64,
+}
+
+/// An engine's health state, as Python's `EngineHealthState`, sent as its
+/// literal string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr)]
 pub enum EngineHealthState {
     /// The engine was idle and ran a forward probe.
     Ok,
-    /// The engine had work, so its step loop proved it can run the model.
+    /// The engine had work; [`EngineHealth::seconds_since_progress`] says
+    /// whether its steps are making progress.
     Busy,
     /// The engine is sleeping or paused.
     Sleeping,
