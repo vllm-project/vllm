@@ -125,32 +125,24 @@ def _check_staged_rows(main, kv_cache, q_out, gate_out, q, k, v, gate) -> None:
     assert torch.equal(gate_out.flatten(1), gate)
     torch.testing.assert_close(q_out.flatten(1), q, rtol=RTOL, atol=ATOL)
     assert not kv_cache.any()
-    k = k.view(-1, MAIN_HK, MAIN_D)
-    v = v.view(-1, MAIN_HK, MAIN_D)
-    torch.testing.assert_close(
-        stage[valid][..., :MAIN_D], k[valid], rtol=RTOL, atol=ATOL
-    )
-    torch.testing.assert_close(
-        stage[valid][..., MAIN_D:], v[valid], rtol=RTOL, atol=ATOL
-    )
+    rows = torch.cat([x.view(-1, MAIN_HK, MAIN_D) for x in (k, v)], dim=-1)
+    torch.testing.assert_close(stage[valid], rows[valid], rtol=RTOL, atol=ATOL)
     assert stage[~valid].isnan().all()
 
-    unit_scale = torch.ones((), dtype=torch.float32, device=stage.device)
-
-    def write(key, value):
+    def write(rows):
         cache = torch.zeros_like(kv_cache)
-        key_cache, value_cache = cache.split(MAIN_D // 2 + MAIN_D // 16, dim=-1)
+        key, value = rows.split(MAIN_D, dim=-1)
+        unit_scale = torch.ones((), device=stage.device)
         qsa_store_nvfp4_cache_flashinfer(
-            key_cache, value_cache, slots, key, value, unit_scale
+            *cache.split(MAIN_D // 2 + MAIN_D // 16, dim=-1),
+            slots,
+            key,
+            value,
+            unit_scale,
         )
         return cache
 
-    torch.testing.assert_close(
-        write(stage[..., :MAIN_D], stage[..., MAIN_D:]),
-        write(k, v),
-        rtol=0,
-        atol=0,
-    )
+    assert torch.equal(write(stage), write(rows))
 
 
 def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:

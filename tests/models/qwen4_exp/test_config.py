@@ -495,80 +495,6 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
 
 
-def _qwen4_exp_kv_layer_configs(block_size, tp, main_dtypes, ring_size, num_spec):
-    """KV layer configs as Qwen3.8-Flash-Next's layers build them: 36 GDN
-    states, then per QSA layer (one per entry of `main_dtypes`) the main
-    cache, the compressed keys and the raw-key ring."""
-    from vllm.model_executor.layers.mamba.mamba_utils import (
-        MambaStateShapeCalculator,
-    )
-    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSABackend
-    from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        CircularBufferManager,
-        FullAttentionManager,
-        MambaManager,
-    )
-    from vllm.v1.kv_cache_interface import (
-        AttentionSpec,
-        MambaSpec,
-        MLAAttentionSpec,
-        get_kv_quant_mode,
-    )
-
-    gdn = MambaSpec(
-        block_size=block_size,
-        shapes=MambaStateShapeCalculator.gated_delta_net_state_shape(
-            tp, 16, 48, 128, 128, 4, num_spec
-        ),
-        dtypes=(torch.bfloat16, torch.float32),
-    )
-    layer_configs = {
-        f"model.layers.{i}.linear_attn": MambaManager.layer_config(
-            gdn, enable_prefix_caching=True
-        )
-        for i in range(36)
-    }
-    model_config = SimpleNamespace(dtype=torch.bfloat16)
-    for i, kv_cache_dtype in enumerate(main_dtypes):
-        name = f"model.layers.{36 + i}.self_attn"
-        layer_configs[name] = FullAttentionManager.layer_config(
-            Qwen4ExpQSABackend.customize_spec(
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=2 // tp,
-                    head_size=256,
-                    head_size_v=256,
-                    dtype=kv_cache_dtype_str_to_dtype(kv_cache_dtype, model_config),
-                    kv_quant_mode=get_kv_quant_mode(kv_cache_dtype),
-                )
-            )
-        )
-        layer_configs[f"{name}.indexer.compressed_key_cache"] = (
-            FullAttentionManager.layer_config(
-                MLAAttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=128,
-                    dtype=torch.bfloat16,
-                    tokens_per_state=4,
-                )
-            )
-        )
-        layer_configs[f"{name}.indexer.raw_key_cache"] = (
-            CircularBufferManager.layer_config(
-                AttentionSpec(
-                    block_size=ring_size,
-                    num_kv_heads=1,
-                    head_size=128,
-                    head_size_v=0,
-                    dtype=torch.bfloat16,
-                )
-            )
-        )
-    return layer_configs, gdn.page_size_bytes
-
-
 @pytest.mark.parametrize(
     ("tp", "cache_dtype", "mtp", "prefix_caching"),
     [(tp, dtype, None, True) for tp in (1, 2) for dtype in ("auto", "fp8", "nvfp4")]
@@ -588,17 +514,27 @@ def test_qsa_packed_block_keeps_the_planned_gdn_groups(
     shrinks the block to their states, counting an MTP layer with the dtype
     its draft config and `--kv-cache-dtype-skip-layers` give it."""
     from vllm.config.attention import AttentionConfig
+    from vllm.model_executor.layers.mamba.mamba_utils import (
+        MambaStateShapeCalculator,
+    )
     from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerBackend
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSABackend
     from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
     from vllm.v1.core.kv_cache_planning import _get_packed_kv_cache_groups
     from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
         FullAttentionManager,
         MambaManager,
     )
-    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        MambaSpec,
+        MLAAttentionSpec,
+        get_kv_quant_mode,
+    )
 
-    def text_config():
-        return SimpleNamespace(
+    model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(
             layer_types=["linear_attention"] * 36 + ["indexed_attention"] * 12,
             num_hidden_layers=48,
             mtp_num_hidden_layers=1,
@@ -606,17 +542,12 @@ def test_qsa_packed_block_keeps_the_planned_gdn_groups(
             indexer_n_heads=4,
             indexer_head_dim=128,
             indexer_compress_ratio=4,
-        )
-
-    def model_config():
-        return SimpleNamespace(
-            hf_text_config=text_config(),
-            dtype=torch.bfloat16,
-            get_num_kv_heads=lambda parallel_config: 2 // tp,
-        )
-
+        ),
+        dtype=torch.bfloat16,
+        get_num_kv_heads=lambda parallel_config: 2 // tp,
+    )
     vllm_config = SimpleNamespace(
-        model_config=model_config(),
+        model_config=model_config,
         cache_config=SimpleNamespace(
             cache_dtype=cache_dtype,
             block_size=64,
@@ -630,53 +561,90 @@ def test_qsa_packed_block_keeps_the_planned_gdn_groups(
         ),
         attention_config=AttentionConfig(),
         kv_transfer_config=None,
-        speculative_config=None
-        if mtp is None
-        else SimpleNamespace(
-            method="mtp", kv_cache_dtype=None, draft_model_config=model_config()
+        speculative_config=mtp
+        and SimpleNamespace(
+            method="mtp", kv_cache_dtype=None, draft_model_config=model_config
         ),
     )
-    main_dtypes = [cache_dtype] * 12
-    if mtp is not None:
-        main_dtypes.append("auto" if mtp == "skipped" else cache_dtype)
-    ring_size = 4 if mtp is None else 8
-    cache_config = CacheConfig()
-    cache_config.kv_cache_layout = "BLNHC"
+    main_dtypes = [cache_dtype] * 12 + {
+        None: [],
+        "quantized": [cache_dtype],
+        "skipped": ["auto"],
+    }[mtp]
     planner_config = SimpleNamespace(
-        cache_config=cache_config,
+        cache_config=CacheConfig(),
         attention_config=SimpleNamespace(hisparse_config=None),
     )
+    planner_config.cache_config.kv_cache_layout = "BLNHC"
+
+    def main_spec(block_size, kv_cache_dtype):
+        return AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=2 // tp,
+            head_size=256,
+            dtype=kv_cache_dtype_str_to_dtype(kv_cache_dtype, model_config),
+            kv_quant_mode=get_kv_quant_mode(kv_cache_dtype),
+        )
 
     def plan(block_size):
-        layer_configs, state = _qwen4_exp_kv_layer_configs(
-            block_size, tp, main_dtypes, ring_size, 0 if mtp is None else 1
+        """Plan the layers as Qwen3.8-Flash-Next builds them: 36 GDN states,
+        then per QSA layer the main cache, compressed keys and raw-key ring."""
+        gdn = MambaSpec(
+            block_size=block_size,
+            shapes=MambaStateShapeCalculator.gated_delta_net_state_shape(
+                tp, 16, 48, 128, 128, 4, 0 if mtp is None else 1
+            ),
+            dtypes=(torch.bfloat16, torch.float32),
         )
-        groups = _get_packed_kv_cache_groups(planner_config, layer_configs)
+        layers = {
+            f"model.layers.{i}.linear_attn": MambaManager.layer_config(
+                gdn, enable_prefix_caching=True
+            )
+            for i in range(36)
+        }
+        for i, kv_cache_dtype in enumerate(main_dtypes):
+            name = f"model.layers.{36 + i}.self_attn"
+            layers[name] = FullAttentionManager.layer_config(
+                Qwen4ExpQSABackend.customize_spec(main_spec(block_size, kv_cache_dtype))
+            )
+            layers[f"{name}.indexer.compressed_key_cache"] = (
+                FullAttentionManager.layer_config(
+                    MLAAttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=128,
+                        dtype=torch.bfloat16,
+                        tokens_per_state=4,
+                    )
+                )
+            )
+            layers[f"{name}.indexer.raw_key_cache"] = (
+                CircularBufferManager.layer_config(
+                    AttentionSpec(
+                        block_size=4 if mtp is None else 8,
+                        num_kv_heads=1,
+                        head_size=128,
+                        head_size_v=0,
+                        dtype=torch.bfloat16,
+                    )
+                )
+            )
+        groups = _get_packed_kv_cache_groups(planner_config, layers)
         assert groups is not None
-        num_gdn_groups = sum(
-            issubclass(group.manager_cls, MambaManager) for group in groups
-        )
         row = sum(
-            layer_config.spec.page_size_bytes
-            for layer_config in layer_configs.values()
-            if issubclass(layer_config.manager_cls, FullAttentionManager)
+            layer.spec.page_size_bytes
+            for layer in layers.values()
+            if issubclass(layer.manager_cls, FullAttentionManager)
         )
-        return num_gdn_groups, row // block_size, state
+        num_gdn_groups = sum(issubclass(g.manager_cls, MambaManager) for g in groups)
+        return num_gdn_groups, row // block_size, gdn.page_size_bytes
 
     # The one-token page and generic size as `_align_hybrid_block_size` takes
     # them on CUDA: the indexer backend's page, kernel steps of the configured
     # block size (64) and the prefill checkpoint (64 with prefix caching),
     # rounded to the backends' smallest kernel block (16).
     indexer_page = QSAIndexerBackend.customize_spec(
-        AttentionSpec(
-            block_size=1,
-            num_kv_heads=2 // tp,
-            head_size=256,
-            dtype=kv_cache_dtype_str_to_dtype(
-                cache_dtype, SimpleNamespace(dtype=torch.bfloat16)
-            ),
-            kv_quant_mode=get_kv_quant_mode(cache_dtype),
-        )
+        main_spec(1, cache_dtype)
     ).page_size_bytes
     alignment = 64 if prefix_caching else 16
     monkeypatch.setattr(
