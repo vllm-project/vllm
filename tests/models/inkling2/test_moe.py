@@ -882,6 +882,8 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init):
     kernels = [
         route_module._fused_route_kernel,
         route_module._route_tokens_kernel,
+        route_module._route_blocks_kernel,
+        route_module._place_kernel,
         bmm_module._mxfp8_bmm_kernel,
         _activation._situ_quantize_kernel,
     ]
@@ -889,8 +891,9 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init):
     def compiled() -> int:
         return sum(len(cache[0]) for k in kernels for cache in k.device_caches.values())
 
-    # Within each tile: the fused (up to 16 tokens) and the separate routing.
-    for sizes in ([3, 7, 16], [70, 97, 113], [200, 233, 301], [900, 1500, 2047]):
+    # Within each tile: the fused (up to 16 tokens), the per-token and the
+    # per-block routing (4 tokens per block up to 1,024 tokens, then 8).
+    for sizes in ([3, 7, 16], [70, 97, 113], [200, 233, 301], [1100, 1500, 2047]):
         moe(torch.randn(sizes[0], 512, device="cuda").bfloat16())
         torch.accelerator.synchronize()
         before = compiled()
@@ -898,6 +901,72 @@ def test_new_token_counts_reuse_compiled_kernels(dist_init):
             moe(torch.randn(tokens, 512, device="cuda").bfloat16())
         torch.accelerator.synchronize()
         assert compiled() == before, f"recompiled for token counts {sizes[1:]}"
+
+
+def _canonical_routing(out, plan: "ExpertPlan"):
+    """The routing of `route`'s output, independent of the order of rows
+    within an expert: each (token, slot) row's expert, routing weight bits
+    and quantized values, the rows of each expert and the tile count. Also
+    checks that the `tiles` metadata lays the rows out consistently."""
+    (src2dst, gammas, routed, tiles), (values, _) = out
+    src2dst, gammas, routed, tiles = (t.cpu() for t in (src2dst, gammas, routed, tiles))
+    m = plan.max_ctas
+    num_tiles, num_rows = int(tiles[2 * m]), int(tiles[2 * m + 2])
+    assert int(tiles[2 * m + 1]) == num_tiles * plan.tile
+    expert_of_row = {}
+    for t in range(num_tiles):
+        end = int(tiles[m + t])
+        assert t * plan.tile < end <= (t + 1) * plan.tile
+        for r in range(t * plan.tile, end):
+            expert_of_row[r] = int(tiles[t])
+    assert len(expert_of_row) == num_rows
+    assert sorted(routed[:num_rows].tolist()) == sorted(expert_of_row)
+    rows, experts = {}, {}
+    values = values.view(torch.uint8).cpu()
+    for i, d in enumerate(src2dst.tolist()):
+        if d < 0:
+            continue
+        rows[i] = (
+            expert_of_row[d],
+            gammas[d].view(torch.int32).item(),
+            bytes(values[d].numpy()),
+        )
+        experts.setdefault(expert_of_row[d], set()).add(i)
+    return rows, experts, num_tiles
+
+
+@pytest.mark.skipif(not _is_rocm, reason="ROCm routing kernels")
+def test_route_blocks_match_per_token_routing(monkeypatch):
+    """From `ROUTE_BLOCKS_MIN_TOKENS` tokens on, routing counts each block's
+    rows per expert with one atomic per expert (`_route_blocks_kernel`) and
+    lays them out in one pass (`_place_kernel`). It must route like the
+    per-token kernels: the same expert, routing weight and quantized row of
+    every (token, slot), the same rows per expert, a consistent tile layout;
+    with padding tokens too. One `counts` buffer serves every call, in an
+    order that crosses the fused, per-token and per-block paths."""
+    experts, hidden, topk = 128, 2304, 8
+    sizes = (323, 8, 129, 64, 1, 1025, 128, 4097, 17, 200)
+    gen = torch.Generator().manual_seed(29)
+    x_all = torch.randn((max(sizes), hidden), generator=gen).bfloat16().cuda()
+    weight = (torch.randn((experts, hidden), generator=gen) * 0.05).bfloat16().cuda()
+    bias = (torch.randn(experts, generator=gen) * 0.01).cuda()
+    bounds = torch.tensor([0, experts], dtype=torch.int32, device="cuda")
+    counters = torch.zeros(route_module.NUM_COUNTERS, dtype=torch.int32, device="cuda")
+    counts = torch.zeros(experts, dtype=torch.int32, device="cuda")
+    for tokens in sizes:
+        x = x_all[:tokens].contiguous()
+        plan = bmm_module.expert_plan(tokens, topk, experts)
+        for pad in (0, 3):
+            is_padding = None
+            if pad and tokens > pad:
+                is_padding = torch.zeros(tokens, dtype=torch.bool, device="cuda")
+                is_padding[-pad:] = True
+            args = (x, weight, bias, counters, counts, topk, 8.0, bounds, plan)
+            actual = _canonical_routing(route(*args, is_padding), plan)
+            with monkeypatch.context() as m:
+                m.setattr(route_module, "ROUTE_BLOCKS_MIN_TOKENS", 1 << 30)
+                expected = _canonical_routing(route(*args, is_padding), plan)
+            assert actual == expected, f"{tokens} tokens, {pad} padding"
 
 
 @pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")

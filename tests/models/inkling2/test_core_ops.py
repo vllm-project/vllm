@@ -234,12 +234,13 @@ def test_prologue_shears_rel_logits(is_local, split, monkeypatch):
 
 @pytest.mark.parametrize("num_stack,num_q,with_addend", [(1, 1, False), (5, 3, True)])
 @pytest.mark.parametrize("normalize", [True, False])
-# Small batches keep rows in registers; large ones loop over D chunks.
+# Small batches, and every batch up to D 4096, keep rows in registers; large
+# batches of wider rows loop over D chunks.
+@pytest.mark.parametrize("dim", [2304, 4608])
 @pytest.mark.parametrize("tokens", [29, 300])
 def test_attn_res_matches_softmax_mix_then_norm(
-    num_stack, num_q, with_addend, normalize, tokens
+    num_stack, num_q, with_addend, normalize, dim, tokens
 ):
-    dim = 4608
     stack = torch.randn(num_stack, tokens, dim, device=DEVICE).bfloat16()
     last = torch.randn(tokens, dim, device=DEVICE).bfloat16()
     addend = torch.randn(tokens, dim, device=DEVICE).bfloat16() if with_addend else None
