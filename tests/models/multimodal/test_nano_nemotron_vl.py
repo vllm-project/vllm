@@ -1177,7 +1177,7 @@ def test_checkpoint_names_map_to_vision_modules(exclude_modules):
 
 @pytest.mark.core_model
 @pytest.mark.skipif(
-    not is_quant_method_supported("modelopt"),
+    not is_quant_method_supported("modelopt_mixed"),
     reason="ModelOpt FP8 is not supported on this platform.",
 )
 def test_quantized_vision_layers_load_from_checkpoint(tmp_path, dist_init):
@@ -1228,7 +1228,6 @@ def test_quantized_vision_layers_load_from_checkpoint(tmp_path, dist_init):
         norm_std=_NORM_STD,
         quantization_config=recipe,
     ).save_pretrained(tmp_path)
-    (tmp_path / "hf_quant_config.json").write_text(json.dumps(recipe))
     image_tokens = ["<img>", "<image>", "</img>"]
     vocab = {token: i for i, token in enumerate(["[UNK]", *image_tokens])}
     TokenizersBackend(
