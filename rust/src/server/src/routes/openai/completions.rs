@@ -173,7 +173,7 @@ pub async fn completions(
         let text_streams = state
             .chat
             .text()
-            .generate_n(text_request, prepared.n)
+            .generate_n_with_admission(text_request, prepared.n, !prepared.options.prompt_only)
             .instrument(request_span.clone())
             .await
             .map_err(|error| text_request_error("failed to submit completion request", error))?;

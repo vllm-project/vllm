@@ -166,6 +166,7 @@ impl Llm for ExampleLlm {
             prompt_token_ids: request.prompt_token_ids.into(),
             prompt_logprobs: None,
             prompt_token_id_logprobs: None,
+            suffix_corpus_admission: None,
         }));
         // One token per output, as an engine produces them step by step. The
         // last output carries the finish reason and no token.

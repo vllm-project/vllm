@@ -81,6 +81,7 @@ fn decode_request(message: ZmqMessage) -> Result<EngineInput> {
             EngineInput::Utility(request)
         }
         EngineCoreRequestType::StartDpWave => EngineInput::StartDpWave,
+        EngineCoreRequestType::AddSuffixCorpus => bail!("mock engine has no suffix corpus"),
     };
 
     Ok(input)
