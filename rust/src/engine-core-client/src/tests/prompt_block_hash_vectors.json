@@ -5,6 +5,23 @@
   },
   "cases": [
     {
+      "name": "lora_content_digest",
+      "hash_algo": "sha256",
+      "block_size": 3,
+      "num_lookahead_tokens": 0,
+      "lora": {
+        "name": "adapter-a",
+        "path": "/models/adapter-a",
+        "digest": "abababababababababababababababababababababababababababababababab"
+      },
+      "cache_salt": null,
+      "prompt_token_ids": [0, 1, 2, 3, 4, 5],
+      "block_hashes": [
+        "36c802f4241eaaf32a1042eacdaf58ef1a01824187f261cb4ac3c809bb44f0cf",
+        "37f7a2362493951547ab5d7c7ab4e956c31600b0dbc6ca1980806f6d58f591ce"
+      ]
+    },
+    {
       "name": "plain_block_size_16",
       "hash_algo": "sha256",
       "block_size": 16,
@@ -287,6 +304,23 @@
         "7d944508506bd46ef2e2418352849886e2396d3b458ea57f7c7580a5d54a4885",
         "bc54bb8fd64a0b2cb7162b92b9eda3cdb72eadfc675ff66f5f462520cd2495e2",
         "db3c933bf37e992760e0ce1083e9944ea25e218491bf06a75c2dd284e541fe3c"
+      ]
+    },
+    {
+      "name": "lora_content_digest",
+      "hash_algo": "sha256_cbor",
+      "block_size": 3,
+      "num_lookahead_tokens": 0,
+      "lora": {
+        "name": "adapter-a",
+        "path": "/models/adapter-a",
+        "digest": "abababababababababababababababababababababababababababababababab"
+      },
+      "cache_salt": null,
+      "prompt_token_ids": [0, 1, 2, 3, 4, 5],
+      "block_hashes": [
+        "8748704ba97018a499526de20de5a170bfba2bda6ec8924ddb7fb9243fa60193",
+        "055916560ac18dc1798917ff4e112537570a2c3a1e0c163d02abb4d0dbab749a"
       ]
     },
     {

@@ -1612,6 +1612,7 @@ async fn generate_without_engine_stats_exports_only_frontend_observed_metrics() 
         base_model_name: None,
         load_inplace: false,
         is_3d_lora_weight: false,
+        lora_cache_key: None,
     });
     let mut stream = llm.generate(request).await.unwrap();
 

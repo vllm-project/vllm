@@ -21,6 +21,8 @@ class LoRARequest(
         with the same lora_int_id already exists in the cache. This replaces
         the existing adapter in-place. If False (default), only loads if the
         adapter is not already loaded.
+    lora_cache_key: Optional string appended to the LoRA prefix-cache key,
+        such as a digest of the adapter files.
     """
 
     lora_name: str
@@ -35,6 +37,7 @@ class LoRARequest(
     tensors per expert). Only consulted when the engine is started with
     `enable_mixed_moe_lora_format=True`; otherwise it is ignored and the
     on-disk format is inferred from the base model."""
+    lora_cache_key: str | None = None
 
     def __post_init__(self):
         if self.lora_int_id < 1:
