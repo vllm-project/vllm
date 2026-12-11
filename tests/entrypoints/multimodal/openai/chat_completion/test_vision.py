@@ -162,6 +162,7 @@ def server():
         "5",
         "--enforce-eager",
         "--trust-remote-code",
+        "--trust-request-mm-kwargs",
         "--limit-mm-per-prompt",
         json.dumps({"image": MAXIMUM_IMAGES}),
         "--media-io-kwargs",
@@ -233,6 +234,18 @@ def dummy_messages_from_image_url(
             ],
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_invalid_resize_long_edge_returns_bad_request(client):
+    url = encode_image_url(Image.new("RGB", (40, 20)))
+    with pytest.raises(openai.BadRequestError, match="resize_long_edge"):
+        await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=dummy_messages_from_image_url(url),
+            max_completion_tokens=1,
+            extra_body={"media_io_kwargs": {"image": {"resize_long_edge": 0}}},
+        )
 
 
 def describe_image_messages(
