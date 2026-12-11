@@ -5,7 +5,7 @@ meta:
   provider: "Qwen"
   description: "Qwen4 multimodal MoE (35B with 3B active, plus 20B N-gram embeddings and 2B MTP) with a native NVFP4 KV cache, built-in MTP and a 1M-token context window"
   date_added: 2026-12-04
-  date_updated: 2026-12-08
+  date_updated: 2026-12-11
   tasks:
     - multimodal
     - text
@@ -173,6 +173,53 @@ strategy_overrides:
           # Unified memory; leave room for the host.
           - "--gpu-memory-utilization"
           - "0.75"
+
+presets:
+  mi355x_agentic:
+    label: "Agentic multi-turn"
+    hardware: mi355x
+    strategy: single_node_tp
+    variants: [bf16]
+    workload: "Multi-turn agentic coding"
+    description: "One MI355X at TP1: prefill steps up to 8192 tokens replay CUDA graphs, and MTP samples its draft tokens."
+    source: { label: "vLLM #73077", href: "https://github.com/vllm-project/vllm/pull/73077" }
+    image: "vllm/vllm-openai-rocm:qwen4@sha256:f0b1907a237ba8c7b62e537297ed8944944cb94c97496500107182318c57ad5a"
+    select:
+      # The pinned image has no vllm-rs binary.
+      frontend: python
+      features: { spec_decoding: true }
+    json_args:
+      "--compilation-config": { max_prefill_cudagraph_capture_tokens: 8192 }
+      "--speculative-config": { draft_sample_method: "probabilistic" }
+    runbook: |
+      **What changes.** Two settings on the baseline MI355X BF16 command.
+      `max_prefill_cudagraph_capture_tokens: 8192` replays prefill steps of 513
+      to 8192 tokens as CUDA graphs instead of launching each kernel; each turn
+      of a multi-turn session adds such a prefill on top of a cached prefix.
+      `draft_sample_method: probabilistic` makes MTP sample its draft tokens, so
+      more of them are accepted when the request samples.
+
+      **Performance.** Measured on the pinned image with the Python frontend,
+      one MI355X per server and real MTP acceptance; not an InferenceX run.
+      `vllm bench serve`, random 1900 input / 420 output tokens, the
+      checkpoint's default sampling, concurrency 16, 12 runs per arm:
+
+      | | Baseline | Preset |
+      | --- | ---: | ---: |
+      | Total tok/s | 12,888 | 18,622 |
+      | TTFT mean / median (ms) | 184 / 127 | 105 / 73 |
+      | TPOT mean / median (ms) | 6.17 / 5.40 | 4.31 / 4.02 |
+
+      Single-stream TTFT for 600 / 1500 / 3000 / 5000 new tokens: 80 / 89 / 86 /
+      93 ms on the baseline, 21 / 31 / 53 / 77 ms with the preset; from 7000
+      tokens the two are equal.
+
+      **Accuracy.** GSM8K 5-shot through the served path, 4 runs per arm: 0.797
+      baseline and 0.802 preset at temperature 0, 0.712 and 0.712 with the
+      default sampling.
+
+      **Costs.** The prefill graphs take 0.6 GiB, the KV cache holds 0.7% fewer
+      tokens, and startup takes about 5 s longer.
 
 hardware_overrides:
   hopper:
