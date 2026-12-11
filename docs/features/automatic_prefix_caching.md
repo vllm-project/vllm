@@ -76,6 +76,32 @@ With `--mamba-backend triton` (for example on ROCm), ReplaySSM also supports spe
 
 Prefix reuse still requires a shared prefix with a saved Mamba checkpoint. The matching rules for hybrid Mamba models above also apply.
 
+### 8-bit SSM state
+
+`--mamba-ssm-cache-dtype int8` or `fp8` stores the Mamba2 SSM state in 8 bits, with one FP32 scale for each state row.
+The convolution cache and ReplaySSM replay inputs remain in BF16.
+Each Mamba backend declares the SSM state dtypes it supports, and vLLM rejects other combinations at startup.
+Currently, only FlashInfer ReplaySSM decoding declares 8-bit state, with Triton prefill (the default `--mamba-prefill-backend`).
+8-bit state fits more requests in the same cache memory, so it raises throughput when the cache caps the batch below the size where throughput saturates.
+Otherwise, throughput stays close to that of FP16 state.
+
+```bash
+vllm serve nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 \
+    --dtype bfloat16 \
+    --mamba-cache-dtype bfloat16 \
+    --mamba-ssm-cache-dtype int8 \
+    --mamba-backend flashinfer \
+    --use-replayssm \
+    --enable-mamba-cache-stochastic-rounding \
+    --mamba-cache-philox-rounds 5 \
+    --enable-prefix-caching
+```
+
+Replace `int8` with `fp8` for FP8 E4M3FN state.
+The stochastic-rounding options control decode state writes. Prefill conversion uses nearest rounding.
+Quantization can change model output.
+The FlashInfer kernel requires Mamba2 head dimension 64, state size 128, BF16 activations, and the automatic SSU algorithm.
+
 ### Gated DeltaNet ReplaySSM
 
 Qwen3.5 and Qwen4Exp models (Gated DeltaNet hybrids) support ReplaySSM for standard decoding with `--mamba-backend triton`, with or without prefix caching:

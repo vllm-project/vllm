@@ -10,6 +10,7 @@ import regex as re
 import torch
 from torch import nn
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -24,7 +25,7 @@ from .engram import FlashEngram, FlashNgramHashState, loads_dummy_weights
 
 _EXPERT_WEIGHT = re.compile(
     r"(.*)\.experts\.(?:(\d+)\.)?(gate_proj|up_proj|down_proj|gate_up_proj)"
-    r"(\.weight(?:_packed|_scale(?:_inv|_2)?)?|\.input_scale|_scale(?:_inv)?)?"
+    r"(\.weight(?:_packed|_scale(?:_inv|_2)?|_shape)?|\.input_scale|_scale(?:_inv)?)?"
 )
 
 
@@ -42,14 +43,24 @@ class HYV4FlashModelMixin(nn.Module):
     def init_engram(self, vllm_config: VllmConfig, prefix: str) -> None:
         self.loaded_parts: dict[str, set[Any]] = {}
         self.engram_hash: FlashNgramHashState | None = None
+        self.engram_prefetch_stream: torch.cuda.Stream | None = None
         self.local_engram_layer_ids = [
             layer_id
             for layer_id in self.config.engram_layer_ids or ()
             if self.start_layer <= layer_id - 1 < self.end_layer
         ]
         if self.local_engram_layer_ids:
+            engram_config = vllm_config.engram_config
+            if engram_config is None:
+                raise ValueError("HYV4 Flash Engram requires an EngramConfig")
             self.engram_hash = FlashNgramHashState(
                 self.config, dummy=loads_dummy_weights(vllm_config)
+            )
+            # A shared stream serializes host-table reads across Engram layers.
+            self.engram_prefetch_stream = (
+                torch.cuda.Stream(device=vllm_config.device_config.device)
+                if engram_config.cpu_offload
+                else None
             )
             for layer_id in self.local_engram_layer_ids:
                 self.layers[layer_id - 1].engram_layer = FlashEngram(
@@ -57,10 +68,25 @@ class HYV4FlashModelMixin(nn.Module):
                     self.engram_hash.layout,
                     layer_id,
                     f"{prefix}.layers.{layer_id - 1}.engram_layer",
+                    prefetch_stream=self.engram_prefetch_stream,
                 )
         self.token_lookback_depth = (
-            self.config.engram_max_ngram_size - 1 if self.config.engram_layer_ids else 0
+            self.config.engram_max_ngram_size - 1
+            if self.config.engram_layer_ids is not None
+            else 0
         )
+
+    @eager_break_during_capture
+    def prepare_engram_lookups(self, hashes: torch.Tensor, dtype: torch.dtype) -> None:
+        stream = self.engram_prefetch_stream
+        assert stream is not None
+        stream.wait_stream(torch.cuda.current_stream(hashes.device))
+        for hash_index, layer_id in enumerate(self.config.engram_layer_ids):
+            if layer_id not in self.local_engram_layer_ids:
+                continue
+            self.layers[layer_id - 1].engram_layer.prepare_lookup(
+                hashes[hash_index], dtype
+            )
 
     def _record_part(self, name: str, part: Any) -> None:
         parts = self.loaded_parts.setdefault(name, set())
@@ -104,6 +130,17 @@ class HYV4FlashModelMixin(nn.Module):
                     else (projection,)
                 )
                 suffix = (suffix or "").removeprefix(".weight")
+                is_shape = suffix == "_shape"
+                if is_shape and (
+                    expert_id is None
+                    or len(projections) != 1
+                    or value.shape != (2,)
+                    or value.dtype not in (torch.int32, torch.int64)
+                ):
+                    raise ValueError(
+                        f"Flash expert weight_shape requires a per-expert, "
+                        f"unfused projection with two integers: {name}"
+                    )
                 if expert_id is None:
                     if value.ndim != 3 or value.shape[0] != self.config.num_experts:
                         raise ValueError(
@@ -116,10 +153,11 @@ class HYV4FlashModelMixin(nn.Module):
                     if not 0 <= index < self.config.num_experts:
                         raise ValueError(f"Expert index out of range: {name}")
                     tensor = value[index] if expert_id is None else value
-                    # A per-tensor NVFP4 scale is a scalar: one projection takes it all
+                    # A per-tensor NVFP4 scale is a scalar and a compressed-tensors
+                    # weight_shape is an [N, K] vector. Neither is split.
                     pieces = (
                         (tensor,)
-                        if len(projections) == 1
+                        if is_shape or len(projections) == 1
                         else tensor.chunk(len(projections), dim=-2)
                     )
                     for projection, piece in zip(projections, pieces):
