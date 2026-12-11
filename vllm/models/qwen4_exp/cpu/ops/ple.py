@@ -208,6 +208,7 @@ direct_register_custom_op(
     op_func=_ple_ngram_ids,
     mutates_args=["output"],
     fake_impl=_ple_ngram_ids_fake,
+    dispatch_key="CPU",
 )
 
 
@@ -385,6 +386,7 @@ direct_register_custom_op(
     op_func=_ple_gate,
     mutates_args=[],
     fake_impl=_ple_gate_fake,
+    dispatch_key="CPU",
 )
 
 

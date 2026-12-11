@@ -9,6 +9,8 @@
 #include <tuple>
 #include <vector>
 
+#include <ATen/cpu/Utils.h>
+
 #include "common.h"
 #include "vec.h"
 
@@ -716,6 +718,12 @@ void qsa_sparse_attention_cpu(
     const at::Tensor& block_table, const at::Tensor& token_to_req,
     const at::Tensor& query_positions, const at::Tensor& seq_lens,
     int64_t compress_ratio, double scale, at::Tensor& output) {
+  static const bool amx_ready = __builtin_cpu_supports("amx-tile") &&
+                                __builtin_cpu_supports("amx-bf16") &&
+                                at::cpu::init_amx();
+  TORCH_CHECK(amx_ready,
+              "qsa_sparse_attention_cpu requires Intel AMX-BF16 support");
+
   TORCH_CHECK(query.dim() == 3 && key_cache.dim() == 4 &&
                   value_cache.sizes() == key_cache.sizes() &&
                   output.sizes() == query.sizes() &&

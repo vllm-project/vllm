@@ -852,7 +852,7 @@ void topk_transform_512_cpu(
 
   if (out_raw_indices.has_value()) {
     const at::Tensor& raw = out_raw_indices.value();
-    CHECK_LAST_DIM_CONTIGUOUS_INPUT(raw);
+    CHECK_INPUT(raw);
     TORCH_CHECK(raw.scalar_type() == at::kInt && raw.dim() == 2 &&
                     raw.size(0) == batch_size,
                 "out_raw_indices must be a 2D int32 tensor matching scores rows");
