@@ -79,7 +79,18 @@ if current_platform.is_rocm():
     def num_programs(total_tokens):
         return min(total_tokens, num_compute_units())
 
-    @triton.jit
+    # The JIT warmup compiles one variant per layer, so nothing that changes
+    # between steps may select another: the block-table width, and the
+    # alignment of the per-chunk metadata rows the context loop passes (each
+    # is read with one scalar load).
+    @triton.jit(
+        do_not_specialize=["max_block_num"],
+        do_not_specialize_on_alignment=[
+            "cu_seqlens_kv_ptr",
+            "token_to_batch_ptr",
+            "seq_start_ptr",
+        ],
+    )
     def cp_mha_gather_cache_kernel(
         key_cache_ptr,  # [num_blocks, page_size, num_head, head_size]
         value_cache_ptr,  # [num_blocks, page_size, num_head, head_size]
@@ -595,6 +606,122 @@ class AiterFlashAttentionExtendKernel(
 _AITER_FA_EXTEND_KERNEL = AiterFlashAttentionExtendKernel()
 
 
+class AiterFlashAttentionGatherKernel(
+    VllmJitKernel["AiterFlashAttentionGatherKernel.CompileKey"]
+):
+    """Warm `cp_mha_gather_cache_kernel`, which only an extend step launches.
+
+    An extend gathers each request's cached context from the paged cache, so
+    without this the first extend while serving compiles the kernel. Keys are
+    read off each layer's bound cache views at warmup time, the same views
+    `forward` passes: with `--kv-cache-dtype-skip-layers` one model mixes FP8
+    and BF16 caches, and the cache strides and pointer range depend on the
+    allocator, so a key built from the cache config would miss variants.
+    """
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        layout: str
+        dequant: bool
+        cache_dtype: torch.dtype
+        out_dtype: torch.dtype
+        page_size: int
+        num_heads: int
+        head_dim: int
+        k_strides: tuple[int, int, int]
+        v_strides: tuple[int, int, int]
+        cache_ptr_range: int
+
+    @classmethod
+    def key_for(
+        cls,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        *,
+        layout: str,
+        dequant: bool,
+        out_dtype: torch.dtype,
+    ) -> CompileKey:
+        from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+            triton_ptr_range,
+        )
+
+        return cls.CompileKey(
+            layout=layout,
+            dequant=dequant,
+            cache_dtype=key_cache.dtype,
+            out_dtype=out_dtype,
+            page_size=key_cache.shape[1],
+            num_heads=key_cache.shape[2],
+            head_dim=key_cache.shape[3],
+            k_strides=tuple(key_cache.stride()[:3]),
+            v_strides=tuple(value_cache.stride()[:3]),
+            cache_ptr_range=triton_ptr_range(key_cache),
+        )
+
+    def get_warmup_keys(  # type: ignore[override]
+        self, *, layer: torch.nn.Module, model_dtype: torch.dtype
+    ) -> list[CompileKey]:
+        if layer.kv_cache.numel() == 0:
+            return []
+        impl = layer.impl
+        key_cache, value_cache = impl._split_kv_cache(layer.kv_cache, use_typed=True)
+        # `extend_for_sliding_window` always gathers NHD; the other callers
+        # gather in the cache's layout.
+        shuffle = (
+            rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+            and impl.sliding_window[0] == -1
+        )
+        return [
+            self.key_for(
+                key_cache,
+                value_cache,
+                layout="SHUFFLE" if shuffle else "NHD",
+                dequant=is_quantized_kv_cache(impl.kv_cache_dtype),
+                out_dtype=model_dtype,
+            )
+        ]
+
+    def compile(self, compile_key: CompileKey) -> None:
+        from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+            TritonWarmupTensor,
+        )
+
+        key = compile_key
+        element_size = key.cache_dtype.itemsize
+        cache = TritonWarmupTensor(key.cache_dtype, ptr_range_bytes=key.cache_ptr_range)
+        out = TritonWarmupTensor(key.out_dtype)
+        i32 = TritonWarmupTensor(torch.int32)
+        scale = TritonWarmupTensor(torch.float32)
+        cp_mha_gather_cache_kernel.warmup(
+            cache,
+            cache,
+            out,
+            out,
+            i32,
+            i32,
+            i32,
+            i32,
+            scale,
+            scale,
+            key.num_heads,
+            key.head_dim,
+            16 // element_size,
+            1,
+            *key.k_strides,
+            *key.v_strides,
+            DEQUANT=key.dequant,
+            PAGE_SIZE=key.page_size,
+            CACHE_FORMAT=key.layout,
+            BLOCK_SIZE=key.head_dim,
+            grid=(1,),
+        )
+        self._compiled_cache[compile_key] = True
+
+
+_AITER_FA_GATHER_KERNEL = AiterFlashAttentionGatherKernel()
+
+
 class AiterFlashAttentionMetadataBuilder(
     AttentionMetadataBuilder[AiterFlashAttentionMetadata]
 ):
@@ -647,6 +774,9 @@ class AiterFlashAttentionMetadataBuilder(
             sliding_window_configs.add(layer.impl.sliding_window)
             windowed.append(layer.impl.sliding_window[0] != -1)
             if vllm_config.kernel_config.enable_jit_warmup:
+                _AITER_FA_GATHER_KERNEL.register_warmup(
+                    layer=layer, model_dtype=self.model_config.dtype
+                )
                 _AITER_FA_EXTEND_KERNEL.register_warmup(
                     dtype=self.model_config.dtype,
                     head_dim=layer.impl.head_size,
@@ -1022,10 +1152,13 @@ class AiterFlashAttentionMetadataBuilder(
             positions = torch.arange(
                 max_cum_tokens, dtype=torch.int32, device="cpu"
             ).expand(num_chunks, -1)
+            # int32 like the other gather callers' metadata, so the one
+            # signature the JIT warmup compiles is the one launched.
             token_to_batch_tensor = torch.searchsorted(
                 cu_seq_lens_cpu[:, 1:].contiguous(),
                 positions.contiguous(),
                 right=True,
+                out_int32=True,
             )
 
             chunk_context_metadata = AiterChunkContextMetadata(
