@@ -305,6 +305,14 @@ class SecondaryTierManager(ABC):
     # the tier tolerates those calls off the scheduler thread.
     tolerates_off_thread_polling: ClassVar[bool] = False
 
+    # Whether a lookup() HIT means this tier holds the chunk's data itself, so
+    # storing it here again would be redundant. A store that does not fit the
+    # primary tier leaves out chunks that every writable tier receiving the
+    # request's stores reports as a HIT, and only if all of them set this. A
+    # tier that can supply chunks it does not hold (a P2P source, say) keeps
+    # the default.
+    lookup_hit_is_stored: ClassVar[bool] = False
+
     # Direction(s) in which this tier may transfer data. The default keeps an
     # instance built without __init__ (a stub, a test double) readable as
     # readwrite instead of raising; __init__ overrides it from config.
