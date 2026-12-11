@@ -46,12 +46,15 @@ def prepare_build_environment() -> str | None:
 
 
 def rust_extensions(*, optional: bool = False) -> list[RustExtension]:
+    features = ["native-tls-vendored"]
+    if os.getenv("VLLM_RUST_OPENSSL_API_KEY_HASH") == "1":
+        features.append("openssl-api-key-hash")
     return [
         RustExtension(
             target="vllm.vllm-rs",
             path="rust/src/cmd/Cargo.toml",
             args=["--bin", "vllm-rs"],
-            features=["native-tls-vendored"],
+            features=features,
             binding=Binding.Exec,
             optional=optional,
         ),
