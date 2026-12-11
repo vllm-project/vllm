@@ -253,6 +253,18 @@ vllm serve <model> \
 
 The map applies to the effort set through the Chat Completions (`reasoning_effort`), Responses (`reasoning.effort`), Anthropic Messages (`output_config.effort`) and `/tokenize` (`reasoning_effort`) APIs. Efforts that are not listed pass through unchanged, and a `reasoning_effort` set directly in `chat_template_kwargs` is not rewritten. Keys must be one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; values are passed to the chat template as-is. Mapping an effort to `none` disables thinking for templates that honor `enable_thinking`.
 
+#### DeepSeek V4.1 Effort Aliases
+
+With `--tokenizer-mode deepseek_v41`, DeepSeek V4.1 accepts `minimal` as an alias for `low` and `medium` as an alias for `high`, without configuring `--reasoning-effort-map`. The Python and Rust frontends use the same mappings:
+
+| Requested effort | Numeric effort in the thinking prompt |
+| --- | --- |
+| `minimal`, `low` | 50 |
+| `medium`, `high`, `xhigh` | 75 |
+| `max` | 100 |
+
+The default effort remains `high` (75). These numbers are reasoning-effort values rendered into the prompt, not output-token limits. Integer budgets from 1 through 100 remain supported through `chat_template_kwargs.reasoning_effort`.
+
 ### Request-Level Override
 
 Request-level `chat_template_kwargs` always take priority over server defaults. For example, if the server is started with `enable_thinking=false`, a client can still enable it for a specific request:
