@@ -198,8 +198,12 @@ RUN --mount=type=cache,target=/root/.cache/pip cd aiter \
     && pip install -r requirements.txt
 # AITER_USE_SYSTEM_TRITON keeps setup.py from resolving its own triton, which would
 # displace the pinned one already installed in base.
+# Newer hipCUB needs libhipcxx from include/hipccl, which AITER's torch-free JIT
+# modules do not add (TODO: drop once AITER does).
 RUN --mount=type=cache,target=/root/.cache/pip pip install pyyaml && cd aiter \
-    && PREBUILD_KERNELS=1 AITER_USE_SYSTEM_TRITON=1 GPU_ARCHS=${AITER_ROCM_ARCH} python3 setup.py bdist_wheel --dist-dir=dist \
+    && PREBUILD_KERNELS=1 AITER_USE_SYSTEM_TRITON=1 GPU_ARCHS=${AITER_ROCM_ARCH} \
+    HIPCC_COMPILE_FLAGS_APPEND="-isystem ${ROCM_PATH}/include/hipccl" \
+    python3 setup.py bdist_wheel --dist-dir=dist \
     && ls /app/aiter/dist/*.whl
 RUN mkdir -p /app/install && cp /app/aiter/dist/*.whl /app/install
 
