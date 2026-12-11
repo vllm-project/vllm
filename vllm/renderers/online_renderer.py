@@ -942,8 +942,8 @@ class OnlineRenderer:
                 )
                 if should_adjust_request:
                     if not isinstance(
-                    request, ChatCompletionRequest | ResponsesRequest
-                ):
+                        request, ChatCompletionRequest | ResponsesRequest
+                    ):
                         msg = (
                             "Tool usage is only supported "
                             "for Chat Completions API or Responses API requests, "
