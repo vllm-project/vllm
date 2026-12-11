@@ -6,6 +6,7 @@ from http import HTTPStatus
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response
 
+from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
 )
@@ -19,8 +20,36 @@ router = APIRouter()
 OCTET_STREAM = "application/octet-stream"
 
 
-def engine_client(request: Request) -> EngineClient:
+def engine_client(request: Request) -> EngineClient | None:
     return request.app.state.engine_client
+
+
+def _too_large(max_bytes: int) -> HTTPException:
+    return HTTPException(
+        status_code=HTTPStatus.REQUEST_ENTITY_TOO_LARGE.value,
+        detail=(
+            "Request body exceeds VLLM_HTTP_MAX_REQUEST_BODY_SIZE "
+            f"({max_bytes} bytes)."
+        ),
+    )
+
+
+async def _read_payload(request: Request) -> bytes:
+    """Read the request body, bounding it by `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`.
+
+    The Rust frontend caps this route the same way, so both answer `413`
+    instead of handing an unbounded payload to the connector.
+    """
+    max_bytes = envs.VLLM_HTTP_MAX_REQUEST_BODY_SIZE
+    declared = request.headers.get("content-length")
+    if declared is not None and declared.isdigit() and int(declared) > max_bytes:
+        raise _too_large(max_bytes)
+    payload = bytearray()
+    async for chunk in request.stream():
+        payload.extend(chunk)
+        if len(payload) > max_bytes:
+            raise _too_large(max_bytes)
+    return bytes(payload)
 
 
 @router.post("/v1/kv_connector/rpc")
@@ -58,18 +87,20 @@ async def kv_connector_rpc(
             or names an engine this server does not front; or `connector` is
             missing, unknown, or ambiguous for this KV connector.
         404: No KV connector is configured.
+        413: The body exceeds `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`.
+        422: `dp_rank` is not a non-negative integer.
         501: The connector does not implement the RPC hook.
         500: The connector's handler raised.
     """
     client = engine_client(raw_request)
 
-    if client.vllm_config.kv_transfer_config is None:
+    if client is None or client.vllm_config.kv_transfer_config is None:
         raise HTTPException(
             status_code=HTTPStatus.NOT_FOUND.value,
             detail="No KV connector is configured.",
         )
 
-    payload = await raw_request.body()
+    payload = await _read_payload(raw_request)
     try:
         MultiConnector.check_rpc_target(
             client.vllm_config.kv_transfer_config, connector

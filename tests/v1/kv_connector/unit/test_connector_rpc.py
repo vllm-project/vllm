@@ -86,6 +86,15 @@ def test_on_rpc_override_returns_bytes():
     assert _EchoConnector().on_rpc(b"ping") == b"echo:ping"
 
 
+def test_base_on_rpc_to_delegates_without_target():
+    assert _EchoConnector().on_rpc_to(None, b"ping") == b"echo:ping"
+
+
+def test_base_on_rpc_to_rejects_target():
+    with pytest.raises(ValueError, match="configured KV connector is _Echo"):
+        _EchoConnector().on_rpc_to("child", b"ping")
+
+
 def _multi_ktc(names):
     return SimpleNamespace(
         kv_connector="MultiConnector",

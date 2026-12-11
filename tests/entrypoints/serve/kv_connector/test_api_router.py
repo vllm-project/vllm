@@ -28,6 +28,7 @@ from vllm.entrypoints.serve.exception_handling.handlers.exception import (
 from vllm.entrypoints.serve.exception_handling.handlers.http import (
     http_exception_handler,
 )
+from vllm.entrypoints.serve.kv_connector import api_router
 from vllm.entrypoints.serve.kv_connector.api_router import attach_router
 
 URL = "/v1/kv_connector/rpc"
@@ -57,7 +58,7 @@ class _FakeEngineClient:
         return self.result
 
 
-def _build_app(client: _FakeEngineClient) -> FastAPI:
+def _build_app(client: _FakeEngineClient | None) -> FastAPI:
     app = FastAPI()
     attach_router(app)
     app.state.engine_client = client
@@ -67,7 +68,7 @@ def _build_app(client: _FakeEngineClient) -> FastAPI:
     return app
 
 
-def _post(client: _FakeEngineClient, body: bytes = b"payload", params=None):
+def _post(client: _FakeEngineClient | None, body: bytes = b"payload", params=None):
     with TestClient(_build_app(client), raise_server_exceptions=False) as tc:
         return tc.post(URL, content=body, params=params)
 
@@ -93,6 +94,20 @@ def test_none_is_501_not_implemented():
 def test_no_connector_is_404():
     resp = _post(_FakeEngineClient(b"unused", has_connector=False))
     assert resp.status_code == HTTPStatus.NOT_FOUND.value
+
+
+def test_no_engine_client_is_404():
+    # The CPU-only render server attaches this route with no engine client.
+    resp = _post(None)
+    assert resp.status_code == HTTPStatus.NOT_FOUND.value
+
+
+def test_body_above_max_size_is_413(monkeypatch):
+    monkeypatch.setattr(api_router.envs, "VLLM_HTTP_MAX_REQUEST_BODY_SIZE", 4)
+    client = _FakeEngineClient(b"ok")
+    resp = _post(client, body=b"12345")
+    assert resp.status_code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE.value
+    assert client.calls == []
 
 
 def test_handler_exception_is_500():
