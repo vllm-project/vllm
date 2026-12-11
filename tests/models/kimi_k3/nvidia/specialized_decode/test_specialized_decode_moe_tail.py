@@ -61,6 +61,35 @@ class CompileRecorder:
         return object()
 
 
+@pytest.mark.parametrize(
+    "rows,expected",
+    [("0", ()), ("5", ()), ("6", (6, 12, 18, 24, 36, 42, 48, 54)), ("7", (7, 14, 21))],
+)
+def test_verify_row_remap_rows(rows, expected, monkeypatch):
+    """VLLM_KIMI_K3_VERIFY_ROWS=<q>: the q-token verify rows up to 64 that are not
+    multiples of 5 (rows no k = 4 batch has)."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common import policy
+
+    monkeypatch.setenv("VLLM_KIMI_K3_VERIFY_ROWS", rows)
+    remapped = policy._remap_rows()
+    assert remapped[: len(expected)] == expected
+    assert all(r % 5 for r in remapped) and max(remapped, default=0) <= 64
+
+
+def test_verify_row_remap_takes_the_nearest_k4_entry(monkeypatch):
+    """A remapped row takes the entry of the nearest multiple of 5, or none when
+    that row has none; multiples of 5 keep their own entries."""
+    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common import policy
+
+    monkeypatch.setattr(policy, "REMAP_ROWS", (6, 12, 18, 24, 36, 42, 48, 54))
+    table = policy.batch_table("5:1,10:2,20:3,25:4,30:9,35:5,40:6,50:7,55:8")
+    remapped = [table[r] for r in (6, 12, 18, 24, 36, 42, 48, 54)]
+    assert remapped == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert table[30] == 9
+    sparse = policy.batch_table("5:1,12:9,40:2")
+    assert sparse[6] == 1 and 12 not in sparse and 42 in sparse
+
+
 @pytest.mark.parametrize("tp,dcp", [(8, 1), (8, 8), (16, 1), (16, 8), (16, 16)])
 def test_prepared_tail_compiles_the_policy(tp, dcp, monkeypatch):
     """Every batch's compile request through PreparedTail and MoeTailWeights (no
