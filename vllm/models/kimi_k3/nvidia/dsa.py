@@ -28,7 +28,7 @@ from vllm.config import (
     get_current_vllm_config_or_none,
 )
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -307,7 +307,12 @@ class KimiK3DSAIndexer(nn.Module):
         is finalized after block_size setup, ahead of warmup/serving."""
         if self._cp_kv_cache_interleave_size is None:
             value = self._parallel_config.cp_kv_cache_interleave_size
-            if isinstance(get_forward_context().attn_metadata, dict):
+            # KV-cache setup (e.g. the fused indexer's local top-k sizing)
+            # reads this outside any forward pass: return the configured
+            # value there and cache it only once a forward pass sees it.
+            if is_forward_context_available() and isinstance(
+                get_forward_context().attn_metadata, dict
+            ):
                 self._cp_kv_cache_interleave_size = value
             return value
         return self._cp_kv_cache_interleave_size
