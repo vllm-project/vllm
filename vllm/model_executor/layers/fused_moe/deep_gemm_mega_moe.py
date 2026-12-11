@@ -208,7 +208,7 @@ MEGA_MOE_MXFP4_SM90 = replace(
         ScaleDesc(torch.float32, False, GroupShape(1, 128)),
         symmetric=True,
     ),
-    activations=frozenset({"swiglu"}),
+    activations=frozenset({"swiglu", "relu2"}),
     sm90=True,
 )
 # Block-FP8 routed and shared experts on SM90, lossless (no MXFP8 requant).
@@ -218,6 +218,7 @@ MEGA_MOE_FP8_BLOCK_SM90 = replace(
     mma_type="fp8xfp8",
     routed=_FP8_BLOCK_WEIGHT,
     shared=(_FP8_BLOCK_WEIGHT,),
+    activations=frozenset({"swiglu"}),
 )
 
 
@@ -416,13 +417,19 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.fast_math = fast_math
         self.l2_input_scale = l2_input_scale
         self.post_expert_norm_eps = post_expert_norm_eps
-        if post_expert_norm_eps is not None and (
-            weight_format.kernel != "fp8_fp4_mega_moe" or weight_format.sm90
-        ):
-            raise NotImplementedError(
-                "The MegaMoE post-expert norm runs in the SM100 fp8_fp4_mega_moe "
-                f"kernel only, not with {weight_format.name} experts."
-            )
+        if post_expert_norm_eps is not None:
+            if not (math.isfinite(post_expert_norm_eps) and post_expert_norm_eps > 0):
+                raise ValueError(
+                    "post_expert_norm_eps must be finite and > 0; got "
+                    f"{post_expert_norm_eps}."
+                )
+            if weight_format.kernel != "fp8_fp4_mega_moe" or (
+                weight_format.sm90 and weight_format != MEGA_MOE_MXFP4_SM90
+            ):
+                raise NotImplementedError(
+                    "The MegaMoE post-expert norm runs in fp8_fp4_mega_moe on "
+                    f"SM100 or SM90 MXFP4 only, not with {weight_format.name} experts."
+                )
         self._kernel_kwargs = activation.kernel_kwargs()
         self._block_m_from_mean_tokens = self._kernel_takes_block_m_hint()
         self.eplb_state = EplbLayerState()
@@ -438,6 +445,15 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.num_shared_experts, self.shared_spec = self._fusable_shared_experts(
             shared_experts
         )
+        if (
+            weight_format.sm90
+            and self.has_fused_shared_experts
+            and (not activation.is_gated or post_expert_norm_eps is not None)
+        ):
+            raise NotImplementedError(
+                "SM90 MegaMoE with ReLU² or post-expert norm does not fuse "
+                "shared experts."
+            )
         # The FP8 kernel reads BF16 shared-expert inputs from the caller.
         self._shared_takes_x_bf16 = (
             self.shared_spec is not None
@@ -474,7 +490,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self, shared_experts: nn.Module | None
     ) -> tuple[int, MegaMoEWeightSpec | None]:
         """How many shared experts the launch fuses, and in which precision."""
-        if shared_experts is None:
+        if shared_experts is None or (
+            self.weight_format.sm90
+            and (not self.activation.is_gated or self.post_expert_norm_eps is not None)
+        ):
             return 0, None
         gate_up, down = shared_experts.gate_up_proj, shared_experts.down_proj
         hidden, inter = self.hidden_size, self.intermediate_size
@@ -723,7 +742,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if self.weight_format == MEGA_MOE_MXFP4_SM90 and not param.is_meta:
             try:
                 loaded_weight = self._sm90_fp4_shard(
-                    loaded_weight.to(param.device), is_scale
+                    loaded_weight, param.device, is_scale
                 )
             except AssertionError as e:
                 raise ValueError(
@@ -965,8 +984,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
         dst, src = self._kernel_layout_shard(dst, src, shard_id, is_scale, gated)
         dst.copy_(src)
 
-    @staticmethod
-    def _sm90_fp4_shard(src: torch.Tensor, is_scale: bool) -> torch.Tensor:
+    def _sm90_fp4_shard(
+        self, src: torch.Tensor, device: torch.device, is_scale: bool
+    ) -> torch.Tensor:
         """Repack a routed FP4 shard for the SM90 kernel's dequantization.
 
         Raises:
@@ -978,6 +998,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
             transform_fp4_sf_for_sm90_mega_moe,
         )
 
+        src = src.to(device)
         if is_scale:
             # The codes load in a separate call, so rows wider than the kernel
             # range cannot be clamped here and fail the load.
