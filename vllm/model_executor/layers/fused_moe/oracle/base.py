@@ -393,6 +393,7 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         backend: BackendT,
         requested_activation_key: "QuantKey | None",
         executed_activation_key: "QuantKey | None",
+        backend_name: str | None = None,
     ) -> str | None:
         """Why running `requested_activation_key` on `backend` is not acceptable.
 
@@ -406,7 +407,9 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         """
         if executed_activation_key == requested_activation_key:
             return None
-        label = f"{self.name} MoE backend '{backend.value}'"
+        # e.g. the experts class name of a plugin (OOT) backend.
+        name = backend.value if backend_name is None else backend_name
+        label = f"{self.name} MoE backend '{name}'"
         runs = (
             "unquantized"
             if executed_activation_key is None
@@ -465,7 +468,10 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
                 # The single place deciding whether this backend may run instead
                 # of the requested activation.
                 reason = self.check_activation_fallback(
-                    backend, self.activation_key, executed_activation_key
+                    backend,
+                    self.activation_key,
+                    executed_activation_key,
+                    backend_name=backend_name,
                 )
                 if reason is None:
                     return kernel_cls, rejected

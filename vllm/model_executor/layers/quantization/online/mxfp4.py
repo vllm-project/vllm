@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.oracle.base import moe_activation_over
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     TRITON_BACKENDS,
     Mxfp4MoeBackend,
+    _reject_emulated_override,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
@@ -178,6 +179,10 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
 
         self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
             config=self.moe, activation_key=self.activation_quant_key
+        )
+        # Online EMULATION builds a `w_mxfp4_a_mxfp4` config whatever the request.
+        _reject_emulated_override(
+            self.mxfp4_backend, kMxfp4Dynamic, self.activation_quant_key
         )
 
     def maybe_roundup_sizes(
