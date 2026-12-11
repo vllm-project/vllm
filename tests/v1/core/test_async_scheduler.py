@@ -2,16 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict, deque
 from collections.abc import Callable
+from concurrent.futures import Future
 from unittest.mock import Mock
 
 import pytest
 
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
+from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
 from vllm.v1.utils import ConstantList
 
 from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
@@ -905,6 +908,51 @@ def test_pp_microbatch_cap(arrivals: list[list[int]], expected: list[int]):
     while len(steps) < len(expected):
         steps.append(scheduler.schedule().total_num_scheduled_tokens)
     assert steps == expected
+
+
+@pytest.mark.parametrize(
+    ("grammar_state", "expected_tokens"),
+    [
+        ("pending", {"ready": 100}),
+        ("failed", {"ready": 100}),
+        ("compiled", {"structured": 400}),
+    ],
+)
+def test_pp_microbatch_cap_grammar_backlog(
+    grammar_state: str, expected_tokens: dict[str, int]
+):
+    scheduler = _create_async_pp_scheduler(num_spec=0, pp_size=4, num_blocks=1000)
+    _pp_cap(scheduler, 16)
+    (structured,) = create_requests(
+        1,
+        1200,
+        req_ids=["structured"],
+        sampling_params=SamplingParams(
+            max_tokens=1, structured_outputs=StructuredOutputsParams(choice=["a"])
+        ),
+    )
+    structured_output = structured.structured_output_request
+    assert structured_output is not None
+    grammar_future: Future[StructuredOutputGrammar] = Future()
+    structured_output.grammar = grammar_future
+    if grammar_state == "failed":
+        grammar_future.set_exception(ValueError("test compilation error"))
+    elif grammar_state == "compiled":
+        manager = scheduler.structured_output_manager
+        backend = XgrammarBackend(
+            manager.vllm_config,
+            tokenizer=manager.tokenizer,
+            vocab_size=manager.vllm_config.model_config.get_vocab_size(),
+        )
+        grammar_future.set_result(
+            backend.compile_grammar(*structured_output.structured_output_key)
+        )
+
+    (ready,) = create_requests(1, 400, max_tokens=1, req_ids=["ready"])
+    scheduler.add_request(structured)
+    scheduler.add_request(ready)
+
+    assert scheduler.schedule().num_scheduled_tokens == expected_tokens
 
 
 def test_pp_microbatch_cap_cached_backlog(monkeypatch: pytest.MonkeyPatch):
