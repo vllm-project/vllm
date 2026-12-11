@@ -40,6 +40,13 @@ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
     triton_reshape_and_cache_flash_per_token_head_quant,
 )
+from vllm.v1.attention.ops.triton_tree_attention import (
+    commit_accepted_tree_kv as _commit_accepted_tree_kv,
+)
+from vllm.v1.attention.ops.triton_tree_attention import (
+    tree_3d_token_cap,
+    triton_dual_plane_tree_attention,
+)
 from vllm.v1.attention.ops.triton_unified_attention import (
     MAX_3D_QUERY_LEN,
     unified_attention,
@@ -90,6 +97,7 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
+    spec_tree_ancestor_masks: torch.Tensor | None = None
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
@@ -181,11 +189,26 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 2 if speculative_config.speculator_config.parallel_drafting else 1
             )
             max_query_len_3d = min(query_len, MAX_3D_QUERY_LEN)
-        # Scratch is indexed by query token, including verification tokens.
         max_num_seqs_3d = min(
             self.seq_threshold_3D, vllm_config.scheduler_config.max_num_seqs
         )
         max_num_tokens_3d = max_num_seqs_3d * max_query_len_3d
+        if (
+            speculative_config is not None
+            and speculative_config.tree_num_drafts is not None
+            and kv_cache_spec.kv_quant_mode != KVQuantMode.INT4_PER_TOKEN_HEAD
+        ):
+            tree_qlen = 1 + int(speculative_config.tree_num_drafts)
+            cap = tree_3d_token_cap(
+                self.seq_threshold_3D,
+                self.num_heads_kv,
+                self.num_heads_q,
+                headdim_padded,
+            )
+            max_num_tokens_3d = max(
+                max_num_tokens_3d,
+                min(vllm_config.scheduler_config.max_num_seqs * tree_qlen, cap),
+            )
         if self.max_seqs_64_segments > 0:
             self.num_par_softmax_segments = 64
             # build() reuses this scratch at 16 segments with proportionally more rows.
@@ -266,6 +289,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             softmax_segm_output=self.softmax_segm_output,
             softmax_segm_max=self.softmax_segm_max,
             softmax_segm_expsum=self.softmax_segm_expsum,
+            spec_tree_ancestor_masks=common_attn_metadata.spec_tree_ancestor_masks,
         )
         if self.max_seqs_64_segments > 0 and (
             self.max_seqs_64_segments < seq_lens.shape[0]
@@ -352,6 +376,7 @@ class TritonAttentionBackend(AttentionBackend):
         return block_size % 16 == 0
 
     forward_includes_kv_cache_update: bool = False
+    supports_spec_tree_verify: ClassVar[bool] = True
 
     @classmethod
     def supports_non_causal(cls) -> bool:
@@ -598,6 +623,10 @@ class TritonAttentionImpl(AttentionImpl):
                     "tensor-descriptor path is XPU-only."
                 )
         self._set_kv_ptr_range = current_platform.is_rocm()
+        self._tree_k_scratch: torch.Tensor | None = None
+        self._tree_v_scratch: torch.Tensor | None = None
+        self._tree_key_cache_ref: torch.Tensor | None = None
+        self._tree_value_cache_ref: torch.Tensor | None = None
 
     def forward(
         self,
@@ -719,6 +748,54 @@ class TritonAttentionImpl(AttentionImpl):
         if mm_prefix_range_tensor is not None and not layer.use_mm_prefix:
             mm_prefix_range_tensor = None
 
+        if attn_metadata.spec_tree_ancestor_masks is not None:
+            if (
+                output_scale is not None
+                or not attn_metadata.causal
+                or key is None
+                or value is None
+            ):
+                raise ValueError(
+                    "Speculative tree verification requires causal attention with "
+                    "non-None K/V and output_scale=None."
+                )
+            if (
+                self._tree_k_scratch is None
+                or self._tree_v_scratch is None
+                or self._tree_k_scratch.shape[0] < num_actual_tokens
+            ):
+                raise RuntimeError(
+                    f"Tree KV scratch buffers require >= {num_actual_tokens} tokens."
+                )
+            k_act = key[:num_actual_tokens]
+            v_act = value[:num_actual_tokens]
+            triton_dual_plane_tree_attention(
+                q=query[:num_actual_tokens],
+                k_tree=k_act,
+                v_tree=v_act,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                out=output[:num_actual_tokens],
+                block_table=block_table,
+                query_start_loc=cu_seqlens_q,
+                seq_lens=seqused_k,
+                ancestor_masks=attn_metadata.spec_tree_ancestor_masks,
+                max_query_len=max_seqlen_q,
+                softmax_scale=self.scale,
+                softcap=float(self.logits_soft_cap or 0.0),
+                sliding_window=self.sliding_window,
+                seq_threshold_3D=seq_threshold_3D,
+                num_par_softmax_segments=num_par_softmax_segments,
+                softmax_segm_output=softmax_segm_output,
+                softmax_segm_max=softmax_segm_max,
+                softmax_segm_expsum=softmax_segm_expsum,
+            )
+            self._tree_k_scratch[:num_actual_tokens].copy_(k_act)
+            self._tree_v_scratch[:num_actual_tokens].copy_(v_act)
+            self._tree_key_cache_ref = key_cache
+            self._tree_value_cache_ref = value_cache
+            return output
+
         unified_attention(
             q=query[:num_actual_tokens],
             k=key_cache,
@@ -759,6 +836,114 @@ class TritonAttentionImpl(AttentionImpl):
         )
 
         return output
+
+    def validate_spec_tree_verify(
+        self,
+        layer: torch.nn.Module,
+        model_dtype: torch.dtype,
+        *,
+        is_mm_prefix_lm: bool = False,
+        rswa_window: int | None = None,
+    ) -> None:
+        """Fail-closed capability check for speculative tree verification."""
+        expected_cache = "float16" if model_dtype == torch.float16 else "bfloat16"
+        checks = (
+            (self.attn_type != AttentionType.DECODER, f"attn_type={self.attn_type}"),
+            (
+                self._is_per_token_head_quant
+                or is_quantized_kv_cache(self.kv_cache_dtype),
+                f"quantized kv_cache_dtype={self.kv_cache_dtype!r}",
+            ),
+            (
+                model_dtype not in (torch.float16, torch.bfloat16),
+                f"model_dtype={model_dtype}",
+            ),
+            (
+                self.kv_cache_dtype not in ("auto", expected_cache),
+                f"kv_cache_dtype={self.kv_cache_dtype!r} != {expected_cache}",
+            ),
+            (
+                self.kv_sharing_target_layer_name is not None
+                or getattr(layer, "kv_sharing_target_layer_name", None) is not None,
+                "KV-sharing attention layers",
+            ),
+            (
+                is_mm_prefix_lm and getattr(layer, "use_mm_prefix", False),
+                "use_mm_prefix (bidirectional multimodal prefix attention)",
+            ),
+            (self.sinks is not None, "attention sinks"),
+            (self.alibi_slopes is not None, "ALiBi slopes"),
+            (self.chunk_lookback >= 0, f"chunk_lookback={self.chunk_lookback}"),
+            (rswa_window is not None, f"R-SWA (rswa_window={rswa_window})"),
+        )
+        for bad, reason in checks:
+            if bad:
+                raise ValueError(
+                    f"Speculative tree verification does not support {reason}."
+                )
+
+    def tree_scratch_bytes(self, max_num_tokens: int, dtype: torch.dtype) -> int:
+        return (
+            2
+            * max_num_tokens
+            * self.num_kv_heads
+            * self.head_size
+            * get_dtype_size(dtype)
+        )
+
+    def allocate_tree_scratch(
+        self, max_num_tokens: int, dtype: torch.dtype, device: torch.device
+    ) -> None:
+        shape = (max_num_tokens, self.num_kv_heads, self.head_size)
+        if (
+            self._tree_k_scratch is not None
+            and self._tree_v_scratch is not None
+            and self._tree_k_scratch.shape == shape
+            and self._tree_k_scratch.dtype == dtype
+            and self._tree_k_scratch.device == device
+        ):
+            return
+        self._tree_k_scratch = torch.empty(shape, dtype=dtype, device=device)
+        self._tree_v_scratch = torch.empty_like(self._tree_k_scratch)
+
+    def clear_tree_scratch(self) -> None:
+        self._tree_k_scratch = self._tree_v_scratch = None
+        self._tree_key_cache_ref = self._tree_value_cache_ref = None
+
+    def commit_accepted_tree_kv(
+        self,
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        accepted_path: torch.Tensor,
+        accepted_path_len: torch.Tensor,
+    ) -> None:
+        if None in (
+            self._tree_k_scratch,
+            self._tree_v_scratch,
+            self._tree_key_cache_ref,
+            self._tree_value_cache_ref,
+        ):
+            raise RuntimeError(
+                "commit_accepted_tree_kv called with uninitialized bindings."
+            )
+        assert (
+            self._tree_k_scratch is not None
+            and self._tree_v_scratch is not None
+            and self._tree_key_cache_ref is not None
+            and self._tree_value_cache_ref is not None
+        )
+        _commit_accepted_tree_kv(
+            k_tree=self._tree_k_scratch,
+            v_tree=self._tree_v_scratch,
+            key_cache=self._tree_key_cache_ref,
+            value_cache=self._tree_value_cache_ref,
+            block_table=block_table,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
+            accepted_path=accepted_path,
+            accepted_path_len=accepted_path_len,
+        )
 
     def _pth_key_value_caches(
         self, kv_cache: torch.Tensor

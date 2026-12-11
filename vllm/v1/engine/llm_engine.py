@@ -275,6 +275,9 @@ class LLMEngine:
                 )
             request_params = request.params
             if isinstance(request_params, SamplingParams):
+                request_params.validate_tree_spec_decode(
+                    self.vllm_config.speculative_config
+                )
                 # This request object is owned by the engine from here on.
                 self.input_processor.apply_watermarking(
                     request_params,

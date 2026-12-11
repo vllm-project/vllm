@@ -16,9 +16,8 @@ from vllm.v1.worker.gpu.input_batch import (
     get_num_sampled_and_rejected,
 )
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
-from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
-from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.sampler import Sampler, compute_sampler_logprobs
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
@@ -229,16 +228,14 @@ class RejectionSampler:
                 cu_num_generated_tokens = cu_num_logits.clone()
             else:
                 cu_num_generated_tokens = cu_num_logits_np.tolist()
-        return compute_topk_scores(
+        return compute_sampler_logprobs(
+            self.sampler,
             logits,
-            num_logprobs,
+            logits,
             flat_sampled,
+            expanded_idx_mapping,
+            (num_logprobs, max_token_ids),
             cu_num_generated_tokens,
-            logprob_token_ids_state=self.sampler.logprob_token_ids_state,
-            expanded_idx_mapping=expanded_idx_mapping,
-            max_per_req_token_ids=max_token_ids,
-            logits_mode=self.sampler.logprobs_mode
-            in ("raw_logits", "processed_logits"),
         )
 
     def _watermarking_kwargs(

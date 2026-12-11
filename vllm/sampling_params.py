@@ -974,6 +974,66 @@ class SamplingParams(
         self._validate_structured_outputs(
             model_config, structured_outputs_config, tokenizer
         )
+        self.validate_tree_spec_decode(speculative_config)
+
+    def validate_tree_spec_decode(
+        self, speculative_config: SpeculativeConfig | None
+    ) -> None:
+        """Reject path-dependent sampling options when tree verification is active."""
+        if speculative_config is None or speculative_config.tree_num_drafts is None:
+            return
+        checks = (
+            (
+                self.presence_penalty != 0.0,
+                "presence_penalty",
+                self.presence_penalty,
+                "presence_penalty != 0",
+            ),
+            (
+                self.frequency_penalty != 0.0,
+                "frequency_penalty",
+                self.frequency_penalty,
+                "frequency_penalty != 0",
+            ),
+            (
+                self.repetition_penalty != 1.0,
+                "repetition_penalty",
+                self.repetition_penalty,
+                "repetition_penalty != 1",
+            ),
+            (
+                bool(self.bad_words or self.bad_words_token_ids),
+                "bad_words",
+                None,
+                "bad_words",
+            ),
+            (
+                self.thinking_token_budget is not None,
+                "thinking_token_budget",
+                self.thinking_token_budget,
+                "thinking_token_budget",
+            ),
+            (
+                self.structured_outputs is not None
+                and not self.structured_outputs.all_constraints_none(),
+                "structured_outputs",
+                None,
+                "structured_outputs",
+            ),
+            (
+                self.trace_decode_token_ids is not None,
+                "trace_decode_token_ids",
+                None,
+                "trace_decode_token_ids",
+            ),
+        )
+        for bad, param, val, label in checks:
+            if bad:
+                raise VLLMValidationError(
+                    f"{label} is not supported with speculative tree verification.",
+                    parameter=param,
+                    value=val,
+                )
 
     def _validate_logprobs(self, model_config: ModelConfig) -> None:
         max_logprobs = model_config.max_logprobs

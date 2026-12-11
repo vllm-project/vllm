@@ -10,6 +10,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.sampling_params import SamplingParams
+from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.sample.ops.topk_topp_sampler import (
     apply_top_k_top_p,
     flashinfer_sample,
@@ -37,6 +38,35 @@ from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
 from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 from vllm.v1.worker.gpu.sample.trace_replay import TraceReplayState
 from vllm.v1.worker.gpu.states import RequestState
+
+
+def compute_sampler_logprobs(
+    sampler: "Sampler",
+    raw_logits: torch.Tensor,
+    processed_logits: torch.Tensor | None,
+    sampled: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    logprobs_dims: tuple[int, int],
+    cu_num_logits: list[int] | torch.Tensor | None = None,
+) -> LogprobsTensors:
+    """Compute top-k logprobs/logits respecting the sampler's logprobs_mode."""
+    num_logprobs, max_per_req_token_ids = logprobs_dims
+    logprobs_mode = getattr(sampler, "logprobs_mode", "raw_logprobs")
+    logits = (
+        processed_logits
+        if logprobs_mode in PROCESSED_LOGPROBS_MODES and processed_logits is not None
+        else raw_logits
+    )
+    return compute_topk_scores(
+        logits,
+        num_logprobs,
+        sampled,
+        cu_num_logits,
+        logprob_token_ids_state=getattr(sampler, "logprob_token_ids_state", None),
+        expanded_idx_mapping=expanded_idx_mapping,
+        max_per_req_token_ids=max_per_req_token_ids,
+        logits_mode=logprobs_mode in ("raw_logits", "processed_logits"),
+    )
 
 
 class Sampler:
@@ -168,20 +198,15 @@ class Sampler:
             self.trace_replay_state.apply_trace(sampled, idx_mapping)
 
         if logprobs_dims is not None:
-            num_logprobs, max_per_req_token_ids = logprobs_dims
-            if self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
-                logits = processed_logits
             expanded_logits = logits.shape[0] != idx_mapping_np.shape[0]
-            cu_num_logits = cu_num_logits_np.tolist() if expanded_logits else None
-            logprobs_tensors = compute_topk_scores(
+            logprobs_tensors = compute_sampler_logprobs(
+                self,
                 logits,
-                num_logprobs,
+                processed_logits,
                 sampled,
-                cu_num_logits,
-                logprob_token_ids_state=self.logprob_token_ids_state,
-                expanded_idx_mapping=input_batch.expanded_idx_mapping,
-                max_per_req_token_ids=max_per_req_token_ids,
-                logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
+                input_batch.expanded_idx_mapping,
+                logprobs_dims,
+                cu_num_logits_np.tolist() if expanded_logits else None,
             )
         else:
             logprobs_tensors = None
@@ -296,6 +321,7 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
+        allow_fused_sampler: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         processed_logits = self.apply_sampling_params(
             logits,
@@ -312,9 +338,10 @@ class Sampler:
             expanded_idx_mapping, idx_mapping_np
         )
         # Don't use a fused sampler if no requests use top_k/top_p, if there are
-        # any greedy requests or per-request seeds, or if post-processed
-        # logprobs need to be returned for any requests.
-        fused_sampler_eligible = not (
+        # any greedy requests or per-request seeds, if post-processed logprobs
+        # need to be returned, or if the caller requires deterministic
+        # position-keyed Gumbel draws across TP ranks.
+        fused_sampler_eligible = allow_fused_sampler and not (
             (top_k is None and top_p is None)
             or (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
             or self.sampling_states.any_greedy(idx_mapping_np)
