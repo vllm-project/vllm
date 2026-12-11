@@ -13,11 +13,19 @@ import pytest
 import torch
 import torch.nn as nn
 
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    EngramConfig,
+    ParallelConfig,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
+from vllm.v1.engine.core import EngineCore
+from vllm.v1.serial_utils import run_method
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu_worker import Worker
+from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 
 class _RecordingEngine:
@@ -64,6 +72,7 @@ class _RecordingModelRunner:
     def __init__(self) -> None:
         self.seen_config: VllmConfig | None = None
         self.target_hook_calls = 0
+        self.raise_on_target_hook = False
 
     def reload_weights(self, *args) -> None:
         self.seen_config = get_current_vllm_config()
@@ -73,6 +82,8 @@ class _RecordingModelRunner:
 
     def on_target_weights_replaced(self) -> None:
         self.target_hook_calls += 1
+        if self.raise_on_target_hook:
+            raise ValueError("post-hook failed")
 
     def get_draft_model(self) -> nn.Module | None:
         return None
@@ -81,8 +92,11 @@ class _RecordingModelRunner:
 def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker = object.__new__(Worker)
     worker.vllm_config = VllmConfig()
+    worker.parallel_config = worker.vllm_config.parallel_config
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
+    worker._weight_update_attempt_id = "original"
+    worker._loaded_with_ipc_cache = False
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
@@ -155,6 +169,12 @@ def test_start_update_finish_delegates_to_engine():
     assert not Worker.has_incomplete_weight_update(worker)
     assert engine.seen_configs == [worker.vllm_config] * 3
     assert worker.model_runner.target_hook_calls == 1
+    first_generation = worker.get_weight_update_attempt_id()
+    worker.start_weight_update()
+    worker.update_weights({"names": ["w"]})
+    worker.finish_weight_update()
+    assert first_generation is not None
+    assert worker.get_weight_update_attempt_id() not in (None, first_generation)
 
 
 @pytest.mark.parametrize(
@@ -215,10 +235,40 @@ def test_finish_draft_session_skips_the_target_hook(monkeypatch):
     monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
 
     Worker.start_draft_weight_update(worker)
+    assert worker.get_weight_update_attempt_id() is None
     Worker.finish_weight_update(worker)
 
     assert isinstance(worker.model_runner, _RecordingModelRunner)
     assert worker.model_runner.target_hook_calls == 0
+    assert worker.get_weight_update_attempt_id() not in (None, "original")
+
+
+def test_draft_update_cannot_restore_identity_after_custom_ipc(monkeypatch):
+    engine = _RecordingEngine()
+    engine.supports_draft_weight_update = True
+    worker = _make_worker(engine)
+    monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
+    target_weights = torch.ones(2)
+
+    def partial_ipc_update():
+        target_weights[0].zero_()
+
+    monkeypatch.setattr(
+        worker, "update_weights_from_ipc", partial_ipc_update, raising=False
+    )
+    wrapper = WorkerWrapperBase()
+    wrapper.worker = worker
+
+    assert worker.get_weight_update_attempt_id() == "original"
+    assert run_method(wrapper, "update_weights_from_ipc", (), {}) is None
+    assert worker.get_weight_update_attempt_id() is None
+
+    worker.start_draft_weight_update()
+    worker.update_weights({"names": ["draft"]})
+    worker.finish_weight_update()
+
+    assert target_weights.tolist() == [0.0, 1.0]
+    assert worker.get_weight_update_attempt_id() is None
 
 
 def test_refused_draft_start_keeps_weights_complete(monkeypatch):
@@ -249,6 +299,7 @@ def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
     Worker.finish_weight_update(worker)
 
     assert Worker.has_incomplete_weight_update(worker)
+    assert worker.get_weight_update_attempt_id() is None
 
 
 def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
@@ -270,6 +321,13 @@ def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
         Worker.finish_weight_update(worker)
 
     assert Worker.has_incomplete_weight_update(worker)
+    assert worker.get_weight_update_attempt_id() is None
+
+    monkeypatch.setattr(gpu_worker, "restore_quantized_lm_heads", lambda *a, **k: None)
+    Worker.start_draft_weight_update(worker)
+    assert worker.get_weight_update_attempt_id() is None
+    Worker.finish_weight_update(worker)
+    assert worker.get_weight_update_attempt_id() not in (None, "original")
 
 
 def test_double_start_raises():
@@ -296,12 +354,75 @@ def test_update_resets_active_on_error():
     worker = _make_worker(engine)
     Worker.start_weight_update(worker)
 
+    update = {"names": ["w"]}
     with pytest.raises(ValueError, match="boom"):
-        Worker.update_weights(worker, {"names": ["w"]})
+        Worker.update_weights(worker, update)
 
     # A failed update ends the session so the next start is clean.
+    assert worker.get_weight_update_attempt_id() is None
     assert engine.reset_count == 1
     assert worker._weight_update_active is False
+    engine.raise_on_update = False
+    worker.start_weight_update()
+    worker.update_weights(update)
+    worker.finish_weight_update()
+    assert worker.get_weight_update_attempt_id() not in (None, "original")
+
+
+def test_model_loading_cannot_bypass_active_session_guard():
+    worker = _make_worker(_RecordingEngine())
+    worker.start_weight_update()
+
+    with pytest.raises(RuntimeError, match="during an active weight update"):
+        run_method(worker, "load_model", (), {})
+    with pytest.raises(NotImplementedError, match="_load_model"):
+        run_method(worker, "_load_model", (), {"load_dummy_weights": False})
+
+
+def test_dp_shared_engram_identity_is_unavailable():
+    worker = _make_worker(None)
+    assert worker.get_weight_update_attempt_id() == "original"
+
+    worker.vllm_config.engram_config = EngramConfig(dp_shared_memory=True)
+
+    assert worker.get_weight_update_attempt_id() is None
+
+
+def test_checker_snapshot_validates_worker_membership_and_checksums(monkeypatch):
+    core = object.__new__(EngineCore)
+    core.vllm_config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2, distributed_executor_backend="mp"
+        )
+    )
+    rank0, rank1 = "dp0:pp0:pcp0:tp0:", "dp0:pp0:pcp0:tp1:"
+    workers = [(rank0, "a", {rank0 + "w": "1"}), (rank1, "b", {rank1 + "w": "2"})]
+    monkeypatch.setattr(core, "collective_rpc", lambda *args, **kwargs: workers)
+    snapshot = core.get_weight_checker_snapshot(True)
+    assert snapshot is not None
+    assert snapshot["checksums"] == {rank0 + "w": "1", rank1 + "w": "2"}
+
+    workers[1] = (rank1, "c", {rank1 + "w": "2"})
+    changed = core.get_weight_checker_snapshot(True)
+    assert changed is not None
+    assert changed["snapshot_id"] != snapshot["snapshot_id"]
+
+    workers[1] = (rank1, "c", {rank0 + "w": "2"})
+    assert core.get_weight_checker_snapshot(True) is None
+
+    workers[1] = workers[0]
+    assert core.get_weight_checker_snapshot(True) is None
+
+
+def test_failed_target_post_hook_keeps_identity_unavailable():
+    worker = _make_worker(_RecordingEngine())
+    assert isinstance(worker.model_runner, _RecordingModelRunner)
+    worker.model_runner.raise_on_target_hook = True
+    worker.start_weight_update()
+    with pytest.raises(ValueError, match="post-hook failed"):
+        worker.finish_weight_update()
+    assert worker.has_incomplete_weight_update()
+    assert worker.get_weight_update_attempt_id() is None
 
 
 def test_failed_finish_ends_session():

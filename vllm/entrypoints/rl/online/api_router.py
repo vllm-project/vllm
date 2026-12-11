@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import hashlib
 import json
 from http import HTTPStatus
 from typing import Annotated, Any, Literal
@@ -240,11 +241,22 @@ async def weight_info(raw_request: Request):
 @router.post("/weight_checker")
 async def weight_checker(
     raw_request: Request,
-    action: Annotated[Literal["checksum", "reset", "compare"], Body(embed=True)],
+    action: Annotated[
+        Literal["checksum", "reset", "compare", "update_attempt_id"], Body(embed=True)
+    ],
     baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
+    update_attempt_id: Annotated[str | None, Body(embed=True)] = None,
 ) -> JSONResponse:
     """Checksum, reset, or compare model weights against a baseline."""
     client = engine_client(raw_request)
+    if update_attempt_id is not None and action != "compare":
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="'update_attempt_id' requires action='compare'",
+        )
+    if action == "update_attempt_id":
+        snapshot_id, _ = await _weight_checker_snapshot(client)
+        return JSONResponse(content={"update_attempt_id": snapshot_id})
     if action == "reset":
         await client.collective_rpc("reset_weights")
         return JSONResponse(content={"status": "reset"})
@@ -254,11 +266,52 @@ async def weight_checker(
             detail="action='compare' requires a 'baseline' object",
         )
 
-    checksums = await _weight_checksums(client)
+    checksums = (
+        await _weight_checksums(client)
+        if update_attempt_id is None
+        else await _checked_weight_checksums(client, update_attempt_id)
+    )
     if action == "checksum":
         return JSONResponse(content={"checksums": checksums})
     assert baseline is not None
-    return JSONResponse(content=_compare(checksums, baseline))
+    verdict = _compare(checksums, baseline)
+    if update_attempt_id is not None:
+        verdict["update_attempt_id"] = update_attempt_id
+    return JSONResponse(content=verdict)
+
+
+async def _weight_checker_snapshot(
+    client: EngineClient, include_checksums: bool = False
+) -> tuple[str, dict[str, str]]:
+    snapshots = await client.get_weight_checker_snapshot(include_checksums)
+    if not snapshots:
+        raise HTTPException(
+            status_code=HTTPStatus.CONFLICT.value,
+            detail="Weight update attempt identity is unavailable",
+        )
+    identity = hashlib.sha256()
+    checksums: dict[str, str] = {}
+    for snapshot in sorted(snapshots, key=lambda snapshot: snapshot["dp_rank"]):
+        identity.update(f"{snapshot['dp_rank']}:{snapshot['snapshot_id']}\n".encode())
+        checksums.update(snapshot["checksums"])
+    return identity.hexdigest(), checksums
+
+
+async def _checked_weight_checksums(
+    client: EngineClient, expected: str
+) -> dict[str, str]:
+    changed = HTTPException(
+        status_code=HTTPStatus.CONFLICT.value,
+        detail="Weight update attempt identity changed",
+    )
+    before, _ = await _weight_checker_snapshot(client)
+    if before != expected:
+        raise changed
+    during, checksums = await _weight_checker_snapshot(client, include_checksums=True)
+    after, _ = await _weight_checker_snapshot(client)
+    if during != expected or after != expected:
+        raise changed
+    return checksums
 
 
 async def _weight_checksums(client: EngineClient) -> dict[str, str]:
