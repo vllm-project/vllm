@@ -1181,7 +1181,9 @@ def test_checkpoint_names_map_to_vision_modules(exclude_modules):
     ),
     reason="ModelOpt mixed-precision FP8 is not supported on this platform.",
 )
-def test_quantized_vision_layers_load_from_checkpoint(tmp_path, vllm_runner):
+def test_quantized_vision_layers_load_from_checkpoint(
+    tmp_path, vllm_runner, enable_pickle
+):
     """A MIXED_PRECISION recipe that names tower and projector layers loads
     their FP8 checkpoint tensors and runs image generation end to end."""
     recipe = {
@@ -1328,17 +1330,24 @@ def test_quantized_vision_layers_load_from_checkpoint(tmp_path, vllm_runner):
         mm_processor_kwargs={"max_num_tiles": 1},
     ) as llm:
         llm.apply_model(check_model)
-        outputs, logprobs = llm.generate(
-            ["<image>"],
-            SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=1),
-            images=[Image.new("RGB", (224, 224), "red")],
+        _, logprobs = llm.generate(
+            ["<image>", "<image>"],
+            SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=5),
+            images=[
+                Image.new("RGB", (224, 224), "red"),
+                Image.new("RGB", (224, 224), "blue"),
+            ],
             return_logprobs=True,
         )
-    assert len(outputs[0][0][0]) >= 53
-    assert len(logprobs[0]) == 4
+    assert [len(seq) for seq in logprobs] == [4, 4]
     assert all(
-        math.isfinite(lp.logprob) for step in logprobs[0] for lp in step.values()
+        math.isfinite(lp.logprob)
+        for seq in logprobs
+        for step in seq
+        for lp in step.values()
     )
+    first_step = [{tok: lp.logprob for tok, lp in seq[0].items()} for seq in logprobs]
+    assert first_step[0] != first_step[1]
 
 
 def test_extract_audio_from_videos_passes_max_duration():
