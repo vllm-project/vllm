@@ -368,6 +368,49 @@ def test_select_native_launch_config_rejects_invalid_blockscale_shapes(n: int, k
         )
 
 
+@pytest.mark.parametrize(
+    "m,n,k,launch_budget,match",
+    [
+        (8, 1 << 29, 128, 20, "M\\*N"),
+        (8, 128, 1 << 29, 20, "M\\*K"),
+        (1, 1 << 20, 1 << 25, 20, "block scale count"),
+        (1, 128, (1 << 31) - 128, 20, "K loop"),
+        (1, 128, 128, (1 << 31) - 1, "persistent grid stride"),
+        (1, 128, 128, 1 << 31, "launch budget"),
+    ],
+)
+def test_native_metadata_rejects_int_index_overflow(
+    m: int, n: int, k: int, launch_budget: int, match: str
+):
+    # The scalar metadata endpoint rejects these without allocating tensors.
+    with pytest.raises(RuntimeError, match=match):
+        _select_native_launch_config(
+            m=m, n=n, k=k, launch_budget=launch_budget, lds_capacity=65536
+        )
+
+
+@pytest.mark.parametrize(
+    "name,value,match",
+    [
+        ("waves", (1 << 32) + 16, "waves must"),
+        ("y_tile", (1 << 32) + 2, "y_tile must"),
+        ("k_waves", (1 << 32) + 1, "k_waves must"),
+        ("grid_size", (1 << 32) + 1, "grid_size must"),
+        ("staging_code", 1 << 32, "invalid skinny launch staging code"),
+    ],
+)
+def test_configured_native_rejects_int64_launch_aliases(name, value, match):
+    a, w, a_scale, w_scale = _make_case(1, 512, 1024)
+    out = torch.empty((1, 512), device=a.device, dtype=torch.bfloat16)
+    cu = torch.cuda.get_device_properties(a.device).multi_processor_count
+    config = {"waves": 16, "y_tile": 2, "k_waves": 1, "grid_size": 1, "staging_code": 0}
+    config[name] = value
+    with pytest.raises(RuntimeError, match=match):
+        torch.ops._rocm_C.wvSplitKQBlockScaleConfigured(
+            w, a, a_scale, w_scale, out, cu, **config, pipeline=False
+        )
+
+
 @pytest.mark.parametrize("pad_cols", [0, 256])
 @pytest.mark.parametrize(
     "m,n,k",

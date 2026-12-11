@@ -4,7 +4,7 @@
 
 Extends the original graph-replay microbenchmark with:
 
-- direct AITER vs production-AUTO / native-default comparisons
+- direct AITER vs native-AUTO / native-default comparisons
 - provider-selected AUTO / upstream-AUTO / explicit-AITER comparisons
 - isolated mode
 - rotating-weight mode
@@ -442,7 +442,7 @@ def _make_direct_dispatch_spec(
         )
 
     if candidate_id == "AUTO":
-        dispatch_path = "production_auto"
+        dispatch_path = "native_auto"
     elif candidate is None:
         dispatch_path = "native_default"
     else:

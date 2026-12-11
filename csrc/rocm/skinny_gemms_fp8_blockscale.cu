@@ -769,6 +769,24 @@ void dispatch_wvsplitk_blockscale_gfx1151(const SkinnyLaunchConfig& config,
   }
 }
 
+void validate_index_domain(int64_t m, int64_t n, int64_t k,
+                           int64_t launch_budget) {
+  constexpr int64_t limit = std::numeric_limits<int>::max();
+  TORCH_CHECK(m >= 1 && m <= kMaxTokens, "M must be in [1,8]");
+  TORCH_CHECK(n > 0 && k > 0 && n % kGroupK == 0 && k % kGroupK == 0,
+              "N and K must be positive multiples of 128");
+  TORCH_CHECK(n <= limit / m, "M*N exceeds the skinny int index domain");
+  TORCH_CHECK(k <= limit / m, "M*K exceeds the skinny int index domain");
+  TORCH_CHECK(n / kGroupK <= limit / (k / kGroupK),
+              "block scale count exceeds the skinny int index domain");
+  TORCH_CHECK(k <= limit - kWaveSize * kAChunk,
+              "K loop exceeds the skinny int index domain");
+  TORCH_CHECK(launch_budget > 0 && launch_budget <= limit,
+              "invalid skinny launch budget");
+  TORCH_CHECK(n + 128LL * launch_budget <= limit,
+              "persistent grid stride exceeds the skinny int index domain");
+}
+
 SkinnyLaunchConfig prepare_default_launch_config(const at::Tensor& weight,
                                                  const at::Tensor& activation,
                                                  int64_t cu_count) {
@@ -784,6 +802,17 @@ SkinnyLaunchConfig prepare_configured_launch_config(
     const at::Tensor& weight, const at::Tensor& activation, int64_t cu_count,
     int64_t waves, int64_t y_tile, int64_t k_waves, int64_t grid_size,
     int64_t staging_code, bool pipeline) {
+  TORCH_CHECK(waves == 4 || waves == 8 || waves == 16,
+              "waves must be 4, 8 or 16, got ", waves);
+  TORCH_CHECK(y_tile == 2 || y_tile == 4 || y_tile == 8,
+              "y_tile must be 2, 4 or 8, got ", y_tile);
+  TORCH_CHECK(k_waves == 1 || k_waves == 2 || k_waves == 4,
+              "k_waves must be 1, 2 or 4, got ", k_waves);
+  TORCH_CHECK(grid_size > 0 && grid_size <= cu_count,
+              "grid_size must be in [1, launch_budget], got grid_size=",
+              grid_size, " launch_budget=", cu_count);
+  TORCH_CHECK(staging_code >= 0 && staging_code <= 2,
+              "invalid skinny launch staging code=", staging_code);
   const auto lds_capacity = static_cast<size_t>(
       at::cuda::getCurrentDeviceProperties()->sharedMemPerBlock);
   return configured_launch_config(
@@ -799,14 +828,8 @@ SkinnyLaunchConfig prepare_configured_launch_config(
 std::vector<int64_t> wvSplitKQBlockScaleConfig(int64_t m, int64_t n, int64_t k,
                                                int64_t launch_budget,
                                                int64_t lds_capacity) {
-  TORCH_CHECK(m >= 1 && m <= kMaxTokens, "M must be in [1,8]");
-  TORCH_CHECK(n > 0 && k > 0 && n % kGroupK == 0 && k % kGroupK == 0,
-              "N and K must be positive multiples of 128");
-  TORCH_CHECK(n <= std::numeric_limits<int>::max() &&
-                  k <= std::numeric_limits<int>::max() && launch_budget > 0 &&
-                  launch_budget <= std::numeric_limits<int>::max() &&
-                  lds_capacity > 0,
-              "invalid skinny launch dimensions or resource limits");
+  validate_index_domain(m, n, k, launch_budget);
+  TORCH_CHECK(lds_capacity > 0, "invalid skinny LDS capacity");
   const auto config = select_launch_config(
       static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),
       static_cast<int>(launch_budget), static_cast<size_t>(lds_capacity));
@@ -853,12 +876,10 @@ void wvSplitKQBlockScale(const at::Tensor& weight, const at::Tensor& activation,
   const int64_t M = activation.size(0);
   const int64_t K = activation.size(1);
   const int64_t N = weight.size(0);
-  TORCH_CHECK(M >= 1 && M <= kMaxTokens, "M must be in [1,8], got ", M);
-  TORCH_CHECK(K % kGroupK == 0 && weight.size(1) == K,
-              "logical K must be divisible by 128 and match weight.size(1); "
-              "got activation K ",
-              K, " and weight sizes ", weight.sizes());
-  TORCH_CHECK(N % kGroupK == 0, "logical N must be divisible by 128, got ", N);
+  validate_index_domain(M, N, K, CuCount);
+  TORCH_CHECK(weight.size(1) == K,
+              "activation K must match weight.size(1); got activation K ", K,
+              " and weight sizes ", weight.sizes());
   const int64_t KGroups = K / kGroupK;
   const int64_t NGroups = N / kGroupK;
 
@@ -944,12 +965,10 @@ void wvSplitKQBlockScaleConfigured(
   const int64_t M = activation.size(0);
   const int64_t K = activation.size(1);
   const int64_t N = weight.size(0);
-  TORCH_CHECK(M >= 1 && M <= kMaxTokens, "M must be in [1,8], got ", M);
-  TORCH_CHECK(K % kGroupK == 0 && weight.size(1) == K,
-              "logical K must be divisible by 128 and match weight.size(1); "
-              "got activation K ",
-              K, " and weight sizes ", weight.sizes());
-  TORCH_CHECK(N % kGroupK == 0, "logical N must be divisible by 128, got ", N);
+  validate_index_domain(M, N, K, CuCount);
+  TORCH_CHECK(weight.size(1) == K,
+              "activation K must match weight.size(1); got activation K ", K,
+              " and weight sizes ", weight.sizes());
   const int64_t KGroups = K / kGroupK;
   const int64_t NGroups = N / kGroupK;
   TORCH_CHECK(weight.stride(1) == 1 && weight.stride(0) >= K &&
