@@ -379,7 +379,7 @@ class ShortConv(MambaBase, PluggableLayer):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
         spec = super().get_kv_cache_spec(vllm_config)
-        if spec.tp_replicated or len(spec.shapes) != 1:
+        if spec.tp_replicated:
             return spec
         dim_first = is_conv_state_dim_first()
         dim, state_len = spec.shapes[0] if dim_first else spec.shapes[0][::-1]

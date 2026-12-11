@@ -16,7 +16,6 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumBlocks,
     KVChecksumScheduled,
 )
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import (
     AsyncKVChecksumOutput,
@@ -27,15 +26,12 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from .test_kv_checksum import (
     BLOCKS,
-    MAMBA_BLOCKS,
     NUM_BLOCKS,
     _cache,
     _config,
     _group,
     _logical_kv,
-    _mamba_name,
     _name,
-    _pack_mamba2_rank,
     _reference,
     _results,
     _send,
@@ -206,52 +202,3 @@ def test_sampled_output_carries_kv_checksums():
         np.testing.assert_array_equal(
             record.checksums[req_id][0].values[:, 0], expected
         )
-
-
-@pytest.mark.parametrize("dim_first", [True, False])
-def test_triton_kernel_mamba_2_and_4_byte_pieces(dim_first):
-    """The Triton kernel reads 2-byte conv and 4-byte temporal Mamba component
-    pieces as unsigned integers, matching across TP sizes and conv layouts."""
-    gen = torch.Generator().manual_seed(23)
-    # Include values with the sign bit set (high bit 1) to verify unsigned masking.
-    conv_x = torch.randint(
-        -32768, 32768, (NUM_BLOCKS, 8, 3), generator=gen, dtype=torch.int16
-    ).view(torch.bfloat16)
-    conv_b = torch.randint(
-        -32768, 32768, (NUM_BLOCKS, 4, 3), generator=gen, dtype=torch.int16
-    ).view(torch.bfloat16)
-    conv_c = torch.randint(
-        -32768, 32768, (NUM_BLOCKS, 4, 3), generator=gen, dtype=torch.int16
-    ).view(torch.bfloat16)
-    temporal = torch.randint(
-        -(1 << 31), 1 << 31, (NUM_BLOCKS, 4, 2, 4), generator=gen, dtype=torch.int32
-    ).view(torch.float32)
-
-    ref_spec, ref_cache = _pack_mamba2_rank(
-        conv_x, conv_b, conv_c, temporal, 0, 1, dim_first=True, bc_max_tp_shards=None
-    )
-    ref_group = _group(ref_spec, _mamba_name(2), manager_config=MambaManager.config())
-    expected = _send(
-        _worker(_config(ref_group), {_mamba_name(2): ref_cache}), MAMBA_BLOCKS
-    )[0].values[0, 0]
-
-    total = np.uint64(0)
-    with np.errstate(over="ignore"):
-        for rank in range(2):
-            spec, cache = _pack_mamba2_rank(
-                conv_x,
-                conv_b,
-                conv_c,
-                temporal,
-                rank,
-                2,
-                dim_first=dim_first,
-                bc_max_tp_shards=1,
-            )
-            group = _group(spec, _mamba_name(2), manager_config=MambaManager.config())
-            worker = _worker(
-                _config(group), {_mamba_name(2): cache}, tp_rank=rank, tp_size=2
-            )
-            for out in _send(worker, MAMBA_BLOCKS).values():
-                total += out.values.sum(dtype=np.uint64)
-    assert total == expected

@@ -1316,10 +1316,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
         return create_conv_temporal_state_spec(
             spec,
             {"x": x, "B": groups, "C": groups},
-            conv_part_max_tp_shards={
-                "B": self.model_n_groups,
-                "C": self.model_n_groups,
-            },
+            conv_part_max_tp_shards=dict.fromkeys("BC", self.model_n_groups),
         )
 
     @property

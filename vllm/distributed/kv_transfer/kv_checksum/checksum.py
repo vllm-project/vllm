@@ -42,10 +42,10 @@ replica: a partial checksum is keyed by `(replicas, replica_index)` of the
 layers it covers, so each consumer replica can be checked on its own.
 
 Mamba state is not per token: a group's block is the request's state slot, at
-position 0. A layer whose TP split is declared (`MambaSpec.component_specs`)
-uses one slice per global row of each declared component, with unsigned 2- or
-4-byte elements as pieces. Other Mamba layers use one slice per TP shard over
-the leading transferred states, so only equal TP sizes can compare them.
+position 0. Each global head of each of a layer's `MambaSpec.components` is one
+slice, with unsigned 2- or 4-byte elements as pieces. A state that the layer
+does not declare how to split counts as one head per TP shard, so only equal TP
+sizes can compare it.
 """
 
 from dataclasses import dataclass, field

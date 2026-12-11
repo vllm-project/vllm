@@ -39,7 +39,6 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import FinishReason
-from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
@@ -399,19 +398,13 @@ class KVChecksumScheduler:
         groups: dict[int, tuple[int, list[int]]] = {}
         for group_id, group in self._groups.items():
             params = group.manager_config.params
-            if isinstance(params, MambaManager.Params) or any(
-                isinstance(spec, MambaSpec) for spec in group.distinct_specs
-            ):
+            if isinstance(params, MambaManager.Params):
                 block_ids = [
                     b.block_id for b in blocks.blocks[group_id] if not b.is_null
                 ]
-                if block_ids:
-                    num_spec = (
-                        params.num_speculative_blocks
-                        if isinstance(params, MambaManager.Params)
-                        else 0
-                    )
-                    state = clip_ssm_state_blocks(block_ids, num_spec)
+                if state := clip_ssm_state_blocks(
+                    block_ids, params.num_speculative_blocks
+                ):
                     groups[group_id] = (0, state)
                 continue
             block_size = group.block_size
@@ -530,24 +523,6 @@ class KVChecksumScheduler:
             _Unverified: If the group cannot be compared.
 
         """
-        kv_group = self._groups[group_id]
-        mamba_specs = [
-            spec for spec in kv_group.distinct_specs if isinstance(spec, MambaSpec)
-        ]
-        if (
-            any(
-                not spec.component_specs and not spec.tp_replicated
-                for spec in mamba_specs
-            )
-            and expected.tp_size != self._tp_size
-        ):
-            # Without declared components, a rank's share of sharded state
-            # depends on the TP size.
-            raise _Unverified(
-                "Mamba state without TP splits differs between TP sizes",
-                f"group {group_id}: producer TP {expected.tp_size}, "
-                f"consumer TP {self._tp_size}",
-            )
         sent = expected.groups.get(group_id)
         # No worker checksums a group of only drafter layers, as if skipped.
         unchecked = skipped or not pending.group_checksums(group_id)
@@ -562,16 +537,16 @@ class KVChecksumScheduler:
         fingerprint, sent_block_size, sent_start, sent_values = sent
         if fingerprint != pending.fingerprint(group_id):
             raise _Unverified(
-                "a group holds other layers or dtype on the producer",
+                "a group holds other layers, dtypes or states on the producer",
                 f"group {group_id}",
             )
         start, block_ids = pending.blocks.groups[group_id]
-        is_mamba = bool(mamba_specs)
+        group = self._groups[group_id]
+        block_size = group.block_size
+        is_mamba = isinstance(group.manager_config.params, MambaManager.Params)
         if is_mamba:
             # One state per block, not per token.
             block_size = sent_block_size = 1
-        else:
-            block_size = kv_group.block_size
         chunk_size = max(block_size, sent_block_size)
         if chunk_size % min(block_size, sent_block_size):
             raise _Unverified(

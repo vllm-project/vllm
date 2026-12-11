@@ -71,7 +71,7 @@ class LinearAttention(PluggableLayer, MambaBase):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
         spec = super().get_kv_cache_spec(vllm_config)
-        if spec.tp_replicated or len(spec.shapes) != 1:
+        if spec.tp_replicated:
             return spec
         temporal = spec.shapes[0]
         temporal_spec = ComponentSpec(

@@ -32,9 +32,6 @@ from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
-from vllm.model_executor.layers.mamba.mamba_utils import (
-    create_conv_temporal_state_spec,
-)
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -56,6 +53,8 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_group,
+    mamba_layer_spec,
+    mamba_rank_pages,
 )
 
 # KV checksums are computed by a Triton kernel, on CUDA, ROCm or XPU.
@@ -85,42 +84,6 @@ MAMBA_SPEC = MambaSpec(
 )
 MAMBA_STATE_BYTES, MAMBA_PAGE_BYTES = 128, 160
 MAMBA_SPEC_BLOCKS = 1
-
-
-def _split_mamba_spec(tp_size: int) -> MambaSpec:
-    """A Mamba2 layer with one group whose component_specs are declared:
-    conv [x, B, C] (bf16) and temporal (fp32), with B and C replicated."""
-    x, heads = 8 // tp_size, 4 // tp_size
-    base = MambaSpec(
-        block_size=BLOCK_SIZE,
-        shapes=((x + 4, 3), (heads, 2, 4)),
-        dtypes=(torch.bfloat16, torch.float32),
-        mamba_type=MambaAttentionBackendEnum.MAMBA2,
-    )
-    return create_conv_temporal_state_spec(
-        base,
-        {"x": x, "B": 2, "C": 2},
-        dim_first=True,
-        conv_part_max_tp_shards={"B": 1, "C": 1},
-    )
-
-
-def _split_mamba_rank_bytes(
-    global_states: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-    tp_rank: int,
-    tp_size: int,
-) -> torch.Tensor:
-    """One TP rank's packed state bytes for `_split_mamba_spec`."""
-    conv_x, conv_b, conv_c, temporal = global_states
-    x_local = conv_x.chunk(tp_size, dim=0)[tp_rank]
-    temporal_local = temporal.chunk(tp_size, dim=0)[tp_rank]
-    conv_local = torch.cat([x_local, conv_b, conv_c], dim=0).contiguous()
-    return torch.cat(
-        [
-            conv_local.view(torch.uint8).reshape(-1),
-            temporal_local.contiguous().view(torch.uint8).reshape(-1),
-        ]
-    )
 
 
 def _kv_cache_config(
@@ -174,8 +137,8 @@ class _Engine:
         """`extra_group`: None, or whether the workers can checksum a second
         group ("covered"), skip it for lack of a cache ("skipped"), or leave
         it out as it holds a drafter layer ("draft").
-        `mamba`: add a Mamba group, as hybrid models have; "split" for one
-        with declared `component_specs` (`_split_mamba_spec`)."""
+        `mamba`: add a Mamba group, as hybrid models have, of `MAMBA_SPEC` or
+        of the named one of `MAMBA_LAYERS`."""
         vllm_config = create_vllm_config(
             kv_connector=connector,
             kv_role=kv_role,
@@ -191,12 +154,10 @@ class _Engine:
             vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
         stages = [LAYERS[i::pp_size] for i in range(pp_size)]
         has_extra = extra_group is not None
-        self.split_mamba = mamba == "split"
-        mamba_spec = (
-            (_split_mamba_spec(tp_size) if self.split_mamba else MAMBA_SPEC)
-            if mamba
-            else None
-        )
+        self.mamba = mamba
+        mamba_spec = MAMBA_SPEC if mamba else None
+        if isinstance(mamba, str):
+            mamba_spec = mamba_layer_spec(mamba, tp_size, "DS")
         self.tp_size = tp_size
         # Like the engine's, the scheduler's config is the first worker's.
         self.connector = connector
@@ -258,6 +219,12 @@ class _Engine:
                         ),
                     )
                 )
+
+    def write_mamba_layer_state(self, block_id: int) -> None:
+        """Write each rank's part of one global state of `MAMBA_LAYERS`."""
+        for rank, state in enumerate(self.states):
+            _, [page] = mamba_rank_pages(self.mamba, self.tp_size, rank, 1)
+            state[block_id, : len(page)] = page.to(DEVICE)
 
     def schedule(self) -> SchedulerOutput:
         output = self.scheduler.schedule()
@@ -321,8 +288,6 @@ class _Transfer:
     block_ids: list[int]
     # The producer's Mamba state block, if any.
     state_block: int | None = None
-    # The global states of a `_split_mamba_spec` layer, if any.
-    split_states: tuple[torch.Tensor, ...] | None = None
 
 
 def _state_block(
@@ -365,25 +330,8 @@ def _prefill(producer: _Engine, request: Request) -> _Transfer:
             kv[block_id] = torch.randint(
                 0, 256, kv[block_id].shape, generator=gen, dtype=torch.uint8
             )
-    split_states = None
-    if state_block is not None and producer.split_mamba:
-        split_states = (
-            torch.randint(0, 1 << 15, (8, 3), generator=gen, dtype=torch.int16).view(
-                torch.bfloat16
-            ),
-            torch.randint(0, 1 << 15, (2, 3), generator=gen, dtype=torch.int16).view(
-                torch.bfloat16
-            ),
-            torch.randint(0, 1 << 15, (2, 3), generator=gen, dtype=torch.int16).view(
-                torch.bfloat16
-            ),
-            torch.randint(0, 1 << 30, (4, 2, 4), generator=gen, dtype=torch.int32).view(
-                torch.float32
-            ),
-        )
-        for rank, state in enumerate(producer.states):
-            packed = _split_mamba_rank_bytes(split_states, rank, producer.tp_size)
-            state[state_block, : len(packed)] = packed.to(DEVICE)
+    if state_block is not None and isinstance(producer.mamba, str):
+        producer.write_mamba_layer_state(state_block)
     elif state_block is not None:
         for state in producer.states:
             state[state_block, :MAMBA_STATE_BYTES] = torch.randint(
@@ -418,7 +366,7 @@ def _prefill(producer: _Engine, request: Request) -> _Transfer:
                 **{k: v for k, v in params.items() if k != KV_TRANSFER_PARAMS_KEY},
                 "transfer_id": f"xfer-{request.request_id}",
             }
-    return _Transfer(params, sent, block_ids, state_block, split_states)
+    return _Transfer(params, sent, block_ids, state_block)
 
 
 def _copy_blocks(
@@ -472,12 +420,8 @@ def _load(
         else None
     )
     _copy_blocks(producer, consumer, transfer, start, block_ids)
-    if state_block is not None and transfer.split_states is not None:
-        for rank, state in enumerate(consumer.states):
-            packed = _split_mamba_rank_bytes(
-                transfer.split_states, rank, consumer.tp_size
-            )
-            state[state_block, : len(packed)] = packed.to(DEVICE)
+    if state_block is not None and isinstance(consumer.mamba, str):
+        consumer.write_mamba_layer_state(state_block)
     elif state_block is not None and transfer.state_block is not None:
         for rank, state in enumerate(consumer.states):
             src = producer.states[rank % len(producer.states)][transfer.state_block]
@@ -941,11 +885,13 @@ def test_deferred_load_is_checksummed_once():
 @_NEEDS_TRITON
 @pytest.mark.parametrize("producer_tp, consumer_tp", [(1, 2), (2, 1)])
 @pytest.mark.parametrize("corrupt", [None, "mamba"])
-def test_split_mamba_state_compared_across_tp_sizes(producer_tp, consumer_tp, corrupt):
-    """With declared component_specs, Mamba state is verified across different
-    producer and consumer TP sizes, including replicated B/C groups."""
-    producer = _Engine("kv_producer", tp_size=producer_tp, mamba="split")
-    consumer = _Engine("kv_consumer", tp_size=consumer_tp, mamba="split")
+def test_declared_mamba_state_compared_across_tp_sizes(
+    producer_tp, consumer_tp, corrupt
+):
+    """The state of a layer that declares its components, here Mamba2 with B and
+    C replicated, is verified across producer and consumer TP sizes."""
+    producer = _Engine("kv_producer", tp_size=producer_tp, mamba="mamba2-1-group")
+    consumer = _Engine("kv_consumer", tp_size=consumer_tp, mamba="mamba2-1-group")
     transfer = _prefill(producer, create_request(1, NUM_TOKENS, do_remote_decode=True))
     request = create_request(1, NUM_TOKENS, do_remote_prefill=True)
     errors = _error_ids(_load(producer, consumer, request, transfer, corrupt))
@@ -953,7 +899,7 @@ def test_split_mamba_state_compared_across_tp_sizes(producer_tp, consumer_tp, co
 
 
 @_NEEDS_TRITON
-def test_mamba_state_without_splits_is_unverified_across_tp_sizes(caplog_vllm):
+def test_undeclared_mamba_state_is_unverified_across_tp_sizes(caplog_vllm):
     """Without component_specs, TP-sharded Mamba state differs across TP sizes
     and fails closed as unverified."""
     producer = _Engine("kv_producer", tp_size=1, mamba=True)
@@ -962,7 +908,7 @@ def test_mamba_state_without_splits_is_unverified_across_tp_sizes(caplog_vllm):
     request = create_request(1, NUM_TOKENS, do_remote_prefill=True)
     errors = _error_ids(_load(producer, consumer, request, transfer))
     assert errors == {request.request_id}
-    assert "Mamba state without TP splits differs between TP sizes" in caplog_vllm.text
+    assert "a group holds other layers, dtypes or states" in caplog_vllm.text
 
 
 @_NEEDS_TRITON

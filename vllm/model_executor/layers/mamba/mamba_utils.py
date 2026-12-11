@@ -362,22 +362,20 @@ class ConvComponentSpec(MultiComponentSpec):
     state_len: int
     element_bytes: int
     dim_first: bool
-    part_max_tp_shards: tuple[int | None, ...] = ()
+    part_max_tp_shards: tuple[tuple[str, int], ...] = ()
 
     @property
     def components(self) -> dict[str, KVCacheSpec]:
-        max_shards = self.part_max_tp_shards or (None,) * len(self.parts)
+        max_tp_shards = dict(self.part_max_tp_shards)
         return {
             name: ComponentSpec(
                 block_size=self.block_size,
                 num_heads=size,
                 num_kernel_states=self.state_len,
                 state_content_bytes=self.element_bytes,
-                max_tp_shards=part_max_shards,
+                max_tp_shards=max_tp_shards.get(name),
             )
-            for (name, size), part_max_shards in zip(
-                self.parts, max_shards, strict=True
-            )
+            for name, size in self.parts
         }
 
     def get_num_kernel_states(self, kernel_block_size: int) -> int:
@@ -405,7 +403,7 @@ def create_conv_temporal_state_spec(
     spec: MambaSpec,
     conv_parts: dict[str, int],
     dim_first: bool | None = None,
-    conv_part_max_tp_shards: dict[str, int | None] | None = None,
+    conv_part_max_tp_shards: dict[str, int] | None = None,
 ) -> MambaSpec:
     """`spec`, the spec of a (conv, temporal) page, with its states named as
     components that are each sharded across TP: the conv state by the
@@ -431,18 +429,13 @@ def create_conv_temporal_state_spec(
     conv, temporal = spec.shapes
     dim, state_len = conv if dim_first else conv[::-1]
     assert sum(conv_parts.values()) == dim, f"{conv_parts} do not fill {conv}"
-    part_max_tp_shards: tuple[int | None, ...] = ()
-    if conv_part_max_tp_shards is not None:
-        resolved = tuple(conv_part_max_tp_shards.get(name) for name in conv_parts)
-        if any(max_shards is not None for max_shards in resolved):
-            part_max_tp_shards = resolved
     conv_spec = ConvComponentSpec(
         block_size=spec.block_size,
         parts=tuple(conv_parts.items()),
         state_len=state_len,
         element_bytes=spec.dtypes[0].itemsize,
         dim_first=dim_first,
-        part_max_tp_shards=part_max_tp_shards,
+        part_max_tp_shards=tuple((conv_part_max_tp_shards or {}).items()),
     )
     temporal_spec = ComponentSpec(
         block_size=spec.block_size,
