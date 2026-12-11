@@ -299,11 +299,9 @@ connector logs the number of objects it writes per block at startup.
 `store_pp_size` does not support Falcon-H1: an instance that stores more than
 one object per block fails to start.
 
-The connector logs a warning and ignores `store_pp_size` when:
-
-- HiSparse is enabled.
-- Store TP sharing is used with several KV cache groups, Mamba layers, or
-  attention layers with different KV cache specs.
+The connector logs a warning and ignores `store_pp_size` when Store TP sharing
+is used with several KV cache groups, Mamba layers, or attention layers with
+different KV cache specs.
 
 An instance that ignores `store_pp_size` uses the default keys.
 
