@@ -12,15 +12,12 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use llm_multimodal::media::MAX_LONG_SIDE_PIXEL_FACTOR;
-use llm_multimodal::tracker::{
-    MAX_SAMPLE_FPS, MAX_VIDEO_LONG_SIDE, MIN_SAMPLE_FPS, MIN_VIDEO_LONG_SIDE,
-    VIDEO_LONG_SIDE_FACTOR,
-};
 use llm_multimodal::{
     AudioSource, FetchSourceKind, FrameSampling, ImageDetail, ImageFetchConfig, ImageSource,
-    MediaConnector, MediaConnectorError, MediaContentPart, MediaSource, Modality, MultiModalError,
-    RawMedia, TransparencyPolicy, VideoFetchConfig, VideoSource,
+    MAX_LONG_SIDE_PIXEL_FACTOR, MAX_SAMPLE_FPS, MAX_VIDEO_LONG_SIDE, MIN_SAMPLE_FPS,
+    MIN_VIDEO_LONG_SIDE, MediaConnector, MediaConnectorError, MediaContentPart, MediaSource,
+    Modality, MultiModalError, RawMedia, TransparencyPolicy, VIDEO_LONG_SIDE_FACTOR,
+    VideoFetchConfig, VideoSource,
 };
 
 use crate::error::{Result, bail_mm_uuid_reference};
@@ -79,6 +76,7 @@ pub(super) struct AsyncMultiModalTracker {
     image_transparency: TransparencyPolicy,
     video_frame_sampling: FrameSampling,
     default_video_sample_fps: Option<f64>,
+    video_loader_fps: Option<f64>,
 }
 
 impl AsyncMultiModalTracker {
@@ -88,6 +86,7 @@ impl AsyncMultiModalTracker {
             image_transparency: TransparencyPolicy::CompositeOverWhite,
             video_frame_sampling: FrameSampling::default(),
             default_video_sample_fps: None,
+            video_loader_fps: None,
         }
     }
 
@@ -103,6 +102,11 @@ impl AsyncMultiModalTracker {
 
     pub(super) fn with_default_video_sample_fps(mut self, fps: Option<f64>) -> Self {
         self.default_video_sample_fps = fps;
+        self
+    }
+
+    pub(super) fn with_video_loader_fps(mut self, fps: Option<f64>) -> Self {
+        self.video_loader_fps = fps;
         self
     }
 
@@ -130,14 +134,7 @@ impl AsyncMultiModalTracker {
             fetch_plans(
                 video_plans,
                 |s| self.connector.fetch_video_bytes(s),
-                |b, c| {
-                    llm_multimodal::hasher::hash_video_with_sampling(
-                        b,
-                        c.sample_fps,
-                        c.max_long_side_pixel,
-                        c.sampling,
-                    )
-                },
+                llm_multimodal::hasher::hash_video_with_config,
             ),
             fetch_plans(
                 audio_plans,
@@ -223,6 +220,7 @@ impl AsyncMultiModalTracker {
                         self.video_frame_sampling,
                         fps.or(self.default_video_sample_fps),
                         max_long_side_pixel,
+                        self.video_loader_fps,
                     )?),
                 ),
                 MediaContentPart::VideoData { data, uuid, .. } => (
@@ -232,6 +230,7 @@ impl AsyncMultiModalTracker {
                         self.video_frame_sampling,
                         self.default_video_sample_fps,
                         None,
+                        self.video_loader_fps,
                     )?),
                 ),
                 MediaContentPart::AudioUrl { url, uuid } => {
@@ -375,6 +374,7 @@ fn video_fetch_config(
     sampling: FrameSampling,
     sample_fps: Option<f64>,
     max_long_side_pixel: Option<u32>,
+    loader_fps: Option<f64>,
 ) -> Result<VideoFetchConfig> {
     if let Some(value) = max_long_side_pixel
         && (!(MIN_VIDEO_LONG_SIDE..=MAX_VIDEO_LONG_SIDE).contains(&value)
@@ -391,6 +391,7 @@ fn video_fetch_config(
     let mut cfg = VideoFetchConfig {
         sampling,
         max_long_side_pixel,
+        loader_fps,
         ..VideoFetchConfig::default()
     };
     if let Some(value) = sample_fps {
@@ -440,7 +441,7 @@ mod tests {
 
     #[test]
     fn long_side_pixel_bounds_match_upstream() {
-        let vid = |cap| video_fetch_config(FrameSampling::default(), None, Some(cap));
+        let vid = |cap| video_fetch_config(FrameSampling::default(), None, Some(cap), None);
         let img = |cap| image_fetch_config(None, Some(cap), TransparencyPolicy::CompositeOverWhite);
 
         for bad in [28, 28_000, 151] {

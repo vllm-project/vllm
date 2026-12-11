@@ -165,7 +165,11 @@ pub(super) mod tests {
     }
 
     fn test_replacement() -> PromptReplacement {
-        PromptReplacement::repeated(Modality::Image, "<|image_pad|>", 151_655, 2)
+        PromptReplacement::sequence(
+            llm_multimodal::Modality::Image,
+            "<|image_pad|>",
+            vec![151_655; 2],
+        )
     }
 
     fn test_item(value: i64) -> MmKwargsItem {
@@ -398,7 +402,7 @@ pub(super) mod tests {
             Modality::ImageEmbeds => unreachable!(),
         };
         let ph = info.placeholder_token(m).unwrap();
-        let repl = Arc::new(PromptReplacement::repeated(m, ph, tok as i32, 2));
+        let repl = Arc::new(PromptReplacement::sequence(m, ph, vec![tok as i32; 2]));
         let sent = cache.put_or_inline(key, entry(test_item(1), repl), NonZeroUsize::MIN).data;
         assert!(is_address_item(&sent));
         (sent, tok)
@@ -420,12 +424,21 @@ pub(super) mod tests {
         let shm = test_shm_cache();
         let info = muse_spark_info();
         let (img, img_t) = seed(&info, &shm, "uuid:img-1", Modality::Image);
-        let (vid, vid_t) = seed(&info, &shm, "uuid:vid-1@fps=1", Modality::Video);
+        let video_key = format!(
+            "uuid:{}",
+            hasher::hash_video_with_sampling(
+                b"vid-1",
+                1.0,
+                None,
+                info.video_sampling_policy().unwrap().0,
+            )
+        );
+        let (vid, vid_t) = seed(&info, &shm, &video_key, Modality::Video);
         let (aud, aud_t) = seed(&info, &shm, "uuid:aud-1", Modality::Audio);
         let tokens = [1, img_t, 2, vid_t, 3, aud_t, 4];
         let expected = [
             (address_of(&img), Some("uuid:img-1")),
-            (address_of(&vid), Some("uuid:vid-1@fps=1")),
+            (address_of(&vid), Some(video_key.as_str())),
             (address_of(&aud), Some("uuid:aud-1")),
         ];
 
@@ -462,7 +475,16 @@ pub(super) mod tests {
         let shm = test_shm_cache();
         let (qwen, nem) = (qwen3_vl_info(), nemotron_omni_info());
         let (_, img_t) = seed(&qwen, &shm, "uuid:img-hit", Modality::Image);
-        let (_, vid_t) = seed(&qwen, &shm, "uuid:vid@fps=1", Modality::Video);
+        let video_key = format!(
+            "uuid:{}",
+            hasher::hash_video_with_sampling(
+                b"vid",
+                1.0,
+                None,
+                qwen.video_sampling_policy().unwrap().0,
+            )
+        );
+        let (_, vid_t) = seed(&qwen, &shm, &video_key, Modality::Video);
         let (_, nem_t) = seed(&nem, &shm, "uuid:nem-img", Modality::Image);
 
         let check = async |info, parts, tokens: &[u32], cache, expected: &str| {

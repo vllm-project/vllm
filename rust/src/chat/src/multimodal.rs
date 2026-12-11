@@ -48,6 +48,8 @@ mod image;
 mod input;
 mod item;
 mod models;
+mod options;
+pub use options::{MediaIoKwargs, VideoIoKwargs};
 pub(crate) mod preprocessed;
 mod registry;
 mod tensor;
@@ -147,6 +149,7 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
+    video_io_kwargs: VideoIoKwargs,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -765,7 +768,19 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
+            video_io_kwargs: VideoIoKwargs::default(),
         }))
+    }
+
+    pub(crate) fn set_video_io_kwargs(&mut self, options: VideoIoKwargs) -> Result<()> {
+        if !options.is_empty() {
+            let (sampling, _) = self.video_sampling_policy().ok_or_else(|| {
+                multimodal!("media_io_kwargs.video requires a supported video model")
+            })?;
+            options.sampling(sampling)?;
+        }
+        self.video_io_kwargs = options;
+        Ok(())
     }
 
     /// The error for a request carrying `modality`, which no lane serves.
@@ -1241,6 +1256,7 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmProcessorCache>,
+        video_io_kwargs: VideoIoKwargs,
     ) -> Result<()> {
         let start = features
             .iter()
@@ -1259,12 +1275,13 @@ impl MultimodalModelInfo {
         // The expanded prefix takes up context the new media cannot use.
         let prepared = async {
             self.rewrite_tokenized_markers(&mut tail, &media_parts)?;
-            self.prepare_multimodal(
+            self.prepare_multimodal_timed(
                 media_parts,
                 &mut tail,
                 model_dtype,
                 max_model_len.map(|limit| limit.saturating_sub(start)),
                 mm_cache,
+                self.video_io_kwargs.merge(video_io_kwargs),
             )
             .await
         }
@@ -1319,6 +1336,7 @@ impl MultimodalModelInfo {
             model_dtype,
             max_model_len,
             mm_cache,
+            self.video_io_kwargs,
         )
         .await
     }
@@ -1338,11 +1356,12 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
         mm_cache: Option<&MmProcessorCache>,
+        video_io_kwargs: VideoIoKwargs,
     ) -> Result<MmFeatures> {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
-        let fetched = self.fetch_raw_media(media_parts, mm_cache).await?;
+        let fetched = self.fetch_raw_media(media_parts, mm_cache, video_io_kwargs).await?;
 
         let mut prepared = Vec::new();
         if !fetched.images.is_empty() {
@@ -1428,6 +1447,7 @@ impl MultimodalModelInfo {
         &self,
         mut media_parts: Vec<MediaContentPart>,
         mm_cache: Option<&MmProcessorCache>,
+        options: VideoIoKwargs,
     ) -> Result<TrackedRawMedia> {
         // Python's image loader composites transparent pixels over white
         // (`rgba_background_color`), except for a processor that handles the
@@ -1436,15 +1456,38 @@ impl MultimodalModelInfo {
             Some(image) if image.processor.keeps_alpha() => TransparencyPolicy::KeepAlpha,
             _ => TransparencyPolicy::CompositeOverWhite,
         };
-        let video_sampling_policy = self.video_sampling_policy();
         let mut tracker = AsyncMultiModalTracker::new(Arc::clone(&self.media_connector))
             .with_image_transparency(transparency);
+        let options = if media_parts.iter().any(|part| {
+            matches!(
+                part,
+                MediaContentPart::VideoUrl { .. } | MediaContentPart::VideoData { .. }
+            )
+        }) {
+            options
+        } else {
+            VideoIoKwargs::default()
+        };
+        let model_video_policy = self.video_sampling_policy();
+        if !options.is_empty() && model_video_policy.is_none() {
+            return Err(Error::UnsupportedMultimodalContent(
+                "video sampling options without a supported video model",
+            ));
+        }
+        let video_sampling_policy = model_video_policy
+            .map(|(sampling, fps)| options.sampling(sampling).map(|sampling| (sampling, fps)))
+            .transpose()?;
         if let Some((sampling, default_fps)) = video_sampling_policy {
             tracker = tracker
                 .with_video_frame_sampling(sampling)
-                .with_default_video_sample_fps(default_fps);
+                .with_default_video_sample_fps(options.fps.map(|fps| fps.get()).or(default_fps))
+                .with_video_loader_fps(
+                    options
+                        .fps
+                        .filter(|_| matches!(sampling, FrameSampling::UpTo { .. }))
+                        .map(|fps| fps.get()),
+                );
         }
-        let video_sampling = video_sampling_policy.map(|(sampling, _)| sampling);
         for part in &mut media_parts {
             if let Some(modality) = media_part_limit_modality(part) {
                 let supported = match modality {
@@ -1456,7 +1499,11 @@ impl MultimodalModelInfo {
                     return Err(self.unsupported_modality(modality));
                 }
             }
-            apply_video_fps(part, video_sampling)?;
+            if let (Some((sampling, _)), Some(model_policy)) =
+                (video_sampling_policy, model_video_policy)
+            {
+                options.prepare_part(part, sampling, model_policy)?;
+            }
         }
         tracker
             .fetch_all(media_parts, |modality, key| {
@@ -1464,29 +1511,6 @@ impl MultimodalModelInfo {
             })
             .await
     }
-}
-
-/// Check a video part's requested sampling rate against the model's frame
-/// sampling, and scope a client uuid by the rate: as in Python, the uuid alone
-/// does not identify frames sampled at a per-request rate.
-fn apply_video_fps(part: &mut MediaContentPart, sampling: Option<FrameSampling>) -> Result<()> {
-    let MediaContentPart::VideoUrl {
-        uuid,
-        fps: Some(fps),
-        ..
-    } = part
-    else {
-        return Ok(());
-    };
-    if let Some(FrameSampling::UpTo { .. }) = sampling {
-        return Err(Error::UnsupportedMultimodalContent(
-            "video fps for a model that samples a fixed number of frames",
-        ));
-    }
-    if let Some(uuid) = uuid {
-        *uuid = format!("{uuid}@fps={fps}");
-    }
-    Ok(())
 }
 
 /// Adapter from the frontend tokenizer trait to `llm-multimodal`.
@@ -1796,58 +1820,6 @@ mod tests {
     }
 
     #[test]
-    fn request_video_fps_scopes_the_uuid_and_needs_a_rate_based_sampling() {
-        let part = |fps| MediaContentPart::VideoUrl {
-            url: "https://example.com/clip.mp4".to_owned().into(),
-            uuid: Some("clip".to_owned()),
-            fps,
-            max_long_side_pixel: None,
-        };
-        let results = [
-            (part(None), Some(FrameSampling::EvenRounded)),
-            (part(Some(1.0)), Some(FrameSampling::EvenRounded)),
-            (
-                part(Some(1.0)),
-                Some(FrameSampling::UpTo { max_frames: 32 }),
-            ),
-        ]
-        .map(|(mut part, sampling)| {
-            apply_video_fps(&mut part, sampling)
-                .map(|()| part)
-                .map_err(|error| error.to_report_string())
-        });
-        expect_test::expect![[r#"
-            [
-                Ok(
-                    VideoUrl {
-                        url: "https://example.com/clip.mp4",
-                        uuid: Some(
-                            "clip",
-                        ),
-                        fps: None,
-                        max_long_side_pixel: None,
-                    },
-                ),
-                Ok(
-                    VideoUrl {
-                        url: "https://example.com/clip.mp4",
-                        uuid: Some(
-                            "clip@fps=1",
-                        ),
-                        fps: Some(
-                            1.0,
-                        ),
-                        max_long_side_pixel: None,
-                    },
-                ),
-                Err(
-                    "unsupported multimodal content: video fps for a model that samples a fixed number of frames",
-                ),
-            ]
-        "#]].assert_debug_eq(&results);
-    }
-
-    #[test]
     fn video_sampling_policy_comes_from_the_video_spec() {
         // GLM-5.3-Flash: the GLM-5 family's own loader rule walks the clip
         // at its fixed rate (`RateWalk`); the processor config's `fps` does
@@ -1970,7 +1942,8 @@ mod tests {
                 uuid: None,
                 detail: None,
             };
-            let fetched = info.fetch_raw_media(vec![media], None).await.unwrap();
+            let fetched =
+                info.fetch_raw_media(vec![media], None, VideoIoKwargs::default()).await.unwrap();
             let (input, key) = fetched.images.into_iter().next().unwrap();
             let frame = info.decode_image_input(input, &key).await.unwrap();
             assert_eq!(frame.transparency(), expected);
@@ -2292,6 +2265,7 @@ mod tests {
             ModelDtype::Float32,
             Some(402 + 303),
             None,
+            VideoIoKwargs::default(),
         )
         .await
         .unwrap();
@@ -2324,6 +2298,7 @@ mod tests {
                 ModelDtype::Float32,
                 None,
                 None,
+                VideoIoKwargs::default(),
             )
             .await
             .unwrap_err();
@@ -2576,12 +2551,11 @@ mod tests {
                 })
                 .collect(),
         );
-        let clip = Arc::new(VideoClip::new_rgb_with_sample_fps(
+        let clip = Arc::new(VideoClip::new_rgb(
             video,
             bytes::Bytes::new(),
             VideoSource::InlineBytes,
             "video".to_owned(),
-            2.0,
         ));
         let (replacement, _) = info
             .preprocess_video_item(

@@ -11,8 +11,6 @@
 //! llm-multimodal; until that lands the connector keeps the spec-declared
 //! `FrameSampling::EvenRounded` and this module has no caller outside tests.
 
-use llm_multimodal::vision::transforms::round_half_to_even;
-
 /// The picked source-frame indices of the reference `sample_frames`:
 /// `count = min(total, max(min_frames, min(max_frames, floor(total /
 /// container_fps * sample_fps))))` frames — a non-positive `sample_fps`
@@ -47,8 +45,8 @@ pub(super) fn sample_frame_indices(
     Some(
         (0..count)
             .map(|i| {
-                let lo = round_half_to_even(segment * i as f64) as usize;
-                let hi = round_half_to_even(segment * (i + 1) as f64) as usize;
+                let lo = (segment * i as f64).round_ties_even() as usize;
+                let hi = (segment * (i + 1) as f64).round_ties_even() as usize;
                 ((lo + hi) / 2).min(total_frames - 1)
             })
             .collect(),
@@ -110,6 +108,13 @@ mod tests {
         assert_eq!(
             sample_frame_indices(11, 24.0, 2.0, 4, 100).unwrap(),
             vec![1, 3, 6, 9]
+        );
+        // The computed boundary 25/22*11 is just above 12.5, not an exact tie.
+        assert_eq!(
+            sample_frame_indices(26, 26.0, 22.0, 1, 100).unwrap(),
+            vec![
+                0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24
+            ]
         );
     }
 

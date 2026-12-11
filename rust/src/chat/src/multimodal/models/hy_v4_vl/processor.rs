@@ -41,14 +41,12 @@
 //! Resampling note: the reference image processor is torchvision-backed and
 //! its resize is `torch.nn.functional.interpolate(mode="bicubic",
 //! antialias=True)` on a `uint8` tensor, so this port uses
-//! [`resize_bicubic_torch_aa`] / [`resize_bicubic_torch_aa_rgb`], which mirror
+//! [`resize_bicubic_torch_aa_rgb`], which mirrors
 //! that resampler bit-exactly, rather than the Pillow-exact bicubic variant.
 
 use image::{DynamicImage, RgbImage};
 
-use llm_multimodal::vision::transforms::{
-    resize_bicubic_torch_aa, resize_bicubic_torch_aa_rgb, round_half_to_even,
-};
+use llm_multimodal::vision::transforms::resize_bicubic_torch_aa_rgb;
 use llm_multimodal::{
     ModelSpecificValue, PixelNorm, PreProcessorConfig, PreprocessedEncoderInputs, RgbFrameRef,
     TransformError, VideoClipOptions, VisionPreProcessor,
@@ -225,8 +223,8 @@ fn smart_resize(
         )));
     }
     let factor = factor as u64;
-    let mut h = round_half_to_even(height as f64 / factor as f64) as u64 * factor;
-    let mut w = round_half_to_even(width as f64 / factor as f64) as u64 * factor;
+    let mut h = (height as f64 / factor as f64).round_ties_even() as u64 * factor;
+    let mut w = (width as f64 / factor as f64).round_ties_even() as u64 * factor;
     if h * w > max_pixels as u64 {
         let scale = (height as f64 * width as f64 / max_pixels as f64).sqrt();
         h = ((height as f64 / scale / factor as f64).floor() as u64 * factor).max(factor);
@@ -436,7 +434,7 @@ impl VisionPreProcessor for HyV4VLImageProcessor {
             let rgb = image.to_rgb8();
             let (width, height) = rgb.dimensions();
             let (h, w) = smart_resize(height, width, factor, params.min_pixels, params.max_pixels)?;
-            let resized = resize_bicubic_torch_aa(&DynamicImage::ImageRgb8(rgb), w, h).to_rgb8();
+            let resized = resize_bicubic_torch_aa_rgb(rgb.as_raw(), width, height, w, h)?;
             append_patchified(&resized, params.patch_size, &table, &mut pixels);
 
             let grid_h = h as usize / params.patch_size;
