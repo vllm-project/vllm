@@ -43,7 +43,7 @@ from vllm.entrypoints.serve.engine.protocol import UsageInfo
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob
-from vllm.multimodal.s3_transport import S3MMReference
+from vllm.multimodal.tensor_transport import ObjectStorageMMReference
 from vllm.outputs import WeightVersionSpan
 from vllm.renderers import TokenizeParams
 from vllm.sampling_params import SamplingParams
@@ -54,7 +54,7 @@ logger = init_logger(__name__)
 ####### Tokens IN <> Tokens OUT #######
 
 OutputMode: TypeAlias = Literal["tokens", "text", "derender"]
-MMTensorReference: TypeAlias = S3MMReference
+MMTensorReference: TypeAlias = ObjectStorageMMReference
 
 
 class ParseContext(BaseModel):
@@ -461,6 +461,17 @@ class GenerateRequest(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _reject_activation_scores(self) -> "GenerateRequest":
+        # TODO: return activation scores on the generate API.
+        if self.sampling_params.return_activation_scores:
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported on the generate "
+                "and render APIs.",
+                parameter="return_activation_scores",
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_parse_context_fields(self) -> "GenerateRequest":
         """Fail on fields from a newer `/render` only where they are read."""
         if self.parse_context is None or not (
@@ -580,6 +591,7 @@ class GenerateChoiceBase(BaseModel):
     sampling_mask: list[list[int]] | None = None
     # Contiguous weight version spans over output-token indexes.
     weight_versions: list[WeightVersionSpan] | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
 
     @field_validator("token_ids")
     @classmethod
@@ -617,6 +629,7 @@ class GenerateStreamChoiceBase(BaseModel):
     sampling_mask: list[list[int]] | None = None
     # Set on the final chunk only; covers the whole output.
     weight_versions: list[WeightVersionSpan] | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
 
 
 class GenerateTokensStreamChoice(GenerateStreamChoiceBase):

@@ -172,8 +172,11 @@ class M3Glue:
                 moe, lid = layer.block_sparse_moe, layer.layer_id
                 mlp = moe.shared_experts
                 for lin in (mlp.gate_up_proj, mlp.down_proj):
-                    if lin.weight.element_size() != 1 or not hasattr(
-                        lin, "weight_scale"
+                    # one byte per input element: packed MXFP4 is uint8 too
+                    if (
+                        lin.weight.element_size() != 1
+                        or lin.weight.shape[-1] != lin.input_size_per_partition
+                        or not hasattr(lin, "weight_scale")
                     ):
                         raise ValueError(f"layer {lid}: shared expert is not MXFP8")
                 # what the glue kernel reads through raw pointers

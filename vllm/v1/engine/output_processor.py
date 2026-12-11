@@ -43,7 +43,7 @@ from vllm.v1.metrics.stats import (
     RequestStateStats,
     SchedulerStats,
 )
-from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 
 if TYPE_CHECKING:
     from vllm.v1.engine.admission_control import SharedAdmissionStats
@@ -243,6 +243,7 @@ class RequestState:
 
         # Routed experts accumulation (prompt + sample chunks)
         self.routed_experts_chunks: list[np.ndarray] = []
+        self.aux_objects: list[tuple[str, int, int]] | None = None
         self.sampling_mask_chunks: list[SamplingMaskLists] = []
         self.activation_score_chunks: list[np.ndarray] = []
         # (weight version, first output-token index) for each span.
@@ -549,10 +550,20 @@ class RequestState:
         activation_scores = None
         if self.activation_score_chunks:
             activation_scores = np.concatenate(self.activation_score_chunks)
-            if delta:
-                self.activation_score_chunks.clear()
-            else:
+            if self.output_kind == RequestOutputKind.CUMULATIVE:
+                # Kept for the next output: publish a view that cannot be
+                # made writable.
+                activation_scores.flags.writeable = False
                 self.activation_score_chunks = [activation_scores]
+                activation_scores = activation_scores.view()
+                # The detokenizer extends these in place; copy them so a kept
+                # output's tokens stay paired with its score rows.
+                token_ids = list(token_ids)
+                if logprobs is not None:
+                    logprobs = logprobs[:]
+            else:
+                # A final-only output is made once, when the request finishes.
+                self.activation_score_chunks.clear()
 
         # Concatenate routed experts on finish
         routed_experts = None
@@ -564,6 +575,7 @@ class RequestState:
             text=text,
             token_ids=token_ids,
             routed_experts=routed_experts,
+            aux_objects=self.aux_objects,
             sampling_mask=sampling_mask,
             activation_scores=activation_scores,
             logprobs=logprobs,
@@ -777,6 +789,8 @@ class OutputProcessor:
         engine_core_timestamp: float | None = None,
         iteration_stats: IterationStats | None = None,
         weight_version: str | None = None,
+        packed_logprobs: LogprobsLists | None = None,
+        first_output_idx: int = 0,
     ) -> OutputProcessorOutput:
         """Process the EngineCoreOutputs:
         1) Compute stats for logging
@@ -800,7 +814,9 @@ class OutputProcessor:
         """
         request_outputs: list[RequestOutput | PoolingRequestOutput] = []
         reqs_to_abort: list[str] = []
-        for engine_core_output in engine_core_outputs:
+        for output_idx, engine_core_output in enumerate(
+            engine_core_outputs, first_output_idx
+        ):
             req_id = engine_core_output.request_id
             req_state = self.request_states.get(req_id)
             if req_state is None:
@@ -832,6 +848,8 @@ class OutputProcessor:
                 req_state.routed_experts_chunks.append(
                     engine_core_output.routed_experts
                 )
+            if engine_core_output.aux_objects is not None:
+                req_state.aux_objects = engine_core_output.aux_objects
 
             if req_state.is_prefilling:
                 req_state.observe_prefill(engine_core_output)
@@ -875,13 +893,16 @@ class OutputProcessor:
                         engine_core_output.new_sampling_mask
                     )
                 if engine_core_output.new_activation_scores is not None:
+                    # A decoded view would keep the whole received message alive.
                     req_state.activation_score_chunks.append(
-                        engine_core_output.new_activation_scores
+                        engine_core_output.new_activation_scores.copy()
                     )
 
                 # 3) Compute sample and prompt logprobs for request,
                 # if required.
-                req_state.logprobs_processor.update_from_output(engine_core_output)
+                req_state.logprobs_processor.update_from_output(
+                    engine_core_output, packed_logprobs, output_idx
+                )
 
             streaming_chunk_boundary = req_state.streaming_input and (
                 finish_reason not in (FinishReason.ABORT, FinishReason.ERROR)
@@ -947,8 +968,6 @@ class OutputProcessor:
         if num_dropped <= 0:
             return
         del output.new_token_ids[num_kept:]
-        if output.new_logprobs is not None:
-            output.new_logprobs = output.new_logprobs.slice_request(0, num_kept)
         if output.new_sampling_mask is not None:
             output.new_sampling_mask = output.new_sampling_mask.slice_request(
                 0, num_kept

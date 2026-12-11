@@ -59,6 +59,7 @@ class DraftBench:
             hidden, aux = output
         else:
             hidden, aux = output, None
+        aux = runner.drafter_aux_hidden_states(aux)
         draft_hidden = get_drafter_hidden_states(runner.model, hidden)
         if runner.pcp_manager is not None and aux is not None:
             aux = [runner.pcp_manager.restore_hidden_states(states) for states in aux]
@@ -73,7 +74,7 @@ class DraftBench:
                 self.num_rejected,
                 self.last_sampled,
                 runner.req_states.next_prefill_tokens,
-                runner.sampler.sampling_states.temperature.gpu,
+                runner.sampler.sampling_states.draft_temperature.gpu,
                 runner.sampler.sampling_states.seeds.gpu,
                 dp_sync_state=self.dp_sync_state,
                 num_speculative_tokens=runner.num_speculative_steps,

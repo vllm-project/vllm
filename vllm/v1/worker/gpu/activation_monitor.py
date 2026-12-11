@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import numpy as np
 import torch
 from torch import nn
 
@@ -19,12 +20,9 @@ logger = init_logger(__name__)
 class ActivationMonitorRunner:
     """The model runner's interface to an activation monitor.
 
-    The runner reports request arrivals and removals, and after sampling hands
-    over the aux hidden states of every scheduled token, the batch layout and
-    the tokens sampled per request. The monitor chooses the rows it reads and
-    returns one score row per logits row. This stateless monitor reads only
-    the logits rows, on steps where a request opted in; a stateful one can
-    read every scheduled row and commit accepted tokens through the same calls.
+    The runner reports request arrivals and removals and, after sampling,
+    hands over the aux hidden states of every scheduled token. On steps where
+    a request opted in, the monitor returns one score row per logits row.
     """
 
     def __init__(self, monitor: ActivationMonitor) -> None:
@@ -38,46 +36,75 @@ class ActivationMonitorRunner:
     def remove_request(self, req_id: str) -> None:
         self.scored_req_ids.discard(req_id)
 
+    def check_aux_hidden_states(
+        self, aux_hidden_states: list[torch.Tensor] | None
+    ) -> None:
+        """Checks that the decoder returned one aux hidden state per layer.
+
+        Runs on the dummy runs, so that a decoder that skips a requested layer
+        fails before serving rather than inside the engine.
+
+        Args:
+            aux_hidden_states: The aux hidden states of a forward pass.
+
+        Raises:
+            ValueError: The decoder returned too few or too many.
+
+        """
+        layers = list(self.monitor.aux_layers)
+        returned = 0 if aux_hidden_states is None else len(aux_hidden_states)
+        if returned != len(layers):
+            raise ValueError(
+                f"Expected one aux hidden state per layer {layers}, but the "
+                f"model returned {returned}"
+            )
+
+    def profile(
+        self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
+    ) -> None:
+        """Scores every logits row of the profile run.
+
+        Memory profiling then covers a batch in which every request opted in.
+        """
+        self._score_rows(aux_hidden_states, input_batch)
+
     def score(
-        self,
-        aux_hidden_states: list[torch.Tensor],
-        input_batch: InputBatch,
-        num_sampled: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Return `[num_logits, num_outputs]` scores and their `cu_num_logits`,
-        or None when no request in the batch opted in."""
+        self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
+    ) -> tuple[torch.Tensor, np.ndarray] | None:
+        """Scores the logits rows of a step.
+
+        Args:
+            aux_hidden_states: The aux hidden states of every scheduled token.
+            input_batch: The step's batch.
+
+        Returns:
+            `[num_logits, num_outputs]` scores and their host `cu_num_logits`,
+            or None when no request in the batch opted in.
+
+        """
         if not self.scored_req_ids or not any(
             req_id in self.scored_req_ids for req_id in input_batch.req_ids
         ):
             return None
-        scores = self.monitor(
-            [h[input_batch.logits_indices] for h in aux_hidden_states]
-        )
-        # Adaptive verification compacts logits on device only, so copy the
-        # device offsets rather than cu_num_logits_np (as logprobs do).
-        return scores, input_batch.cu_num_logits.clone()
+        scores = self._score_rows(aux_hidden_states, input_batch)
+        return scores, input_batch.cu_num_logits_np
+
+    def _score_rows(
+        self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
+    ) -> torch.Tensor:
+        return self.monitor([h[input_batch.logits_indices] for h in aux_hidden_states])
 
 
 def init_activation_monitor(
     model: nn.Module, vllm_config: VllmConfig, device: torch.device
 ) -> ActivationMonitorRunner:
-    """Load the probe and make the decoder return the residuals it reads.
+    """Loads the probe and makes the decoder return the residuals it reads.
 
     The residuals come back through the aux hidden state outputs that EAGLE-3
     uses, so CUDA graphs and torch.compile need no special handling.
     """
     config = vllm_config.activation_monitor_config
     assert config is not None
-    if vllm_config.parallel_config.pipeline_parallel_size > 1:
-        raise NotImplementedError(
-            "Activation monitors do not support pipeline parallelism yet"
-        )
-    spec_config = vllm_config.speculative_config
-    if spec_config is not None and spec_config.uses_aux_hidden_states:
-        raise NotImplementedError(
-            "Activation monitors cannot yet share aux hidden states with "
-            f"speculative method {spec_config.method!r}"
-        )
     if not supports_eagle3(model):
         raise ValueError(
             f"{type(model).__name__} does not expose aux hidden states, which "

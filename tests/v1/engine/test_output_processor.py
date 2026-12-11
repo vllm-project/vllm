@@ -57,6 +57,7 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
@@ -76,6 +77,7 @@ def test_delta_output_without_new_tokens_returns_empty_logprobs(
     state.request_index = 0
     state.sampling_mask_chunks = []
     state.routed_experts_chunks = []
+    state.aux_objects = None
     state.activation_score_chunks = []
     state.spec_decode_metrics = None
 
@@ -102,6 +104,7 @@ def test_completion_output_preserves_each_sampling_mask_position() -> None:
         SamplingMaskLists(token_ids=np.array([30, 31, 32])),
     ]
     state.routed_experts_chunks = []
+    state.aux_objects = None
     state.activation_score_chunks = []
     state.spec_decode_metrics = None
     state.weight_version_starts = []
@@ -785,7 +788,9 @@ def test_logprobs_processor(
             break
 
         # Step the logprobs processor.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         requests_to_abort = processed_outputs.reqs_to_abort
         assert len(requests_to_abort) == 0
@@ -973,7 +978,9 @@ def test_stop_token(
             break
 
         # Step the Detokenizer.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         assert len(request_outputs) == 1
         # Stop token does not rely on abort
@@ -1083,7 +1090,9 @@ def test_stop_string(
             break
 
         # Step the Detokenizer.
-        processed_outputs = output_processor.process_outputs(outputs)
+        processed_outputs = output_processor.process_outputs(
+            outputs, packed_logprobs=engine_core.packed_logprobs
+        )
         request_outputs = processed_outputs.request_outputs
         requests_to_abort = processed_outputs.reqs_to_abort
         for request_output in request_outputs:
@@ -1977,6 +1986,7 @@ def test_sampling_masks_follow_output_kind(output_kind):
     state.request_index = 0
     state.sampling_mask_chunks = []
     state.routed_experts_chunks = []
+    state.aux_objects = None
     state.activation_score_chunks = []
     state.spec_decode_metrics = None
     state.weight_version_starts = []
@@ -2045,7 +2055,7 @@ def _activation_score_request(**sampling_kwargs) -> EngineCoreRequest:
 def test_activation_scores_follow_output_kind(output_kind):
     """Delta outputs carry each step's rows; cumulative outputs carry all rows
     so far, aligned with `token_ids`."""
-    output_processor = OutputProcessor(tokenizer=None, log_stats=False)
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
     output_processor.add_request(
         _activation_score_request(detokenize=False, output_kind=output_kind),
         prompt=None,
@@ -2065,7 +2075,9 @@ def test_activation_scores_follow_output_kind(output_kind):
                 )
             ]
         )
-        completions.append(processed.request_outputs[0].outputs[0])
+        output = processed.request_outputs[0]
+        assert isinstance(output, RequestOutput)
+        completions.append(output.outputs[0])
 
     if output_kind == RequestOutputKind.DELTA:
         for completion, (token_ids, scores) in zip(completions, steps):
@@ -2079,11 +2091,119 @@ def test_activation_scores_follow_output_kind(output_kind):
         )
 
 
+def test_cumulative_activation_scores_are_read_only_snapshots():
+    """The output processor extends the rows it last published, so a published
+    array must not change, nor be changed into a later output's rows."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(
+            detokenize=False, output_kind=RequestOutputKind.CUMULATIVE
+        ),
+        prompt=None,
+    )
+    steps = [
+        ([10], np.array([[0.1, 0.2]], dtype=np.float32)),
+        ([11], np.array([[0.3, 0.4]], dtype=np.float32)),
+    ]
+    published = []
+    completions = []
+    for token_ids, scores in steps:
+        processed = output_processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=token_ids,
+                    new_activation_scores=scores,
+                )
+            ]
+        )
+        output = processed.request_outputs[0]
+        assert isinstance(output, RequestOutput)
+        completion = output.outputs[0]
+        assert len(completion.activation_scores) == len(completion.token_ids)
+        published.append(completion.activation_scores)
+        completions.append(completion)
+        with pytest.raises(ValueError, match="read-only"):
+            completion.activation_scores[0, 0] = 9.0
+        with pytest.raises(ValueError):
+            completion.activation_scores.flags.writeable = True
+
+    first, second = published
+    np.testing.assert_array_equal(first, steps[0][1])
+    # A kept output keeps the tokens its rows were published with.
+    assert [c.token_ids for c in completions] == [[10], [10, 11]]
+    np.testing.assert_array_equal(
+        second, np.concatenate([scores for _, scores in steps])
+    )
+
+
+@pytest.mark.parametrize(
+    "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY]
+)
+def test_unretained_activation_scores_stay_writable(output_kind):
+    """Only cumulative outputs are extended after they are published, so delta
+    and final-only outputs (the `LLM.generate` default) keep writable arrays."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(detokenize=False, output_kind=output_kind),
+        prompt=None,
+    )
+    processed = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="request-0-int",
+                new_token_ids=[10],
+                new_activation_scores=np.array([[0.5, 0.25]], dtype=np.float32),
+                finish_reason=FinishReason.LENGTH,
+            )
+        ]
+    )
+
+    output = processed.request_outputs[0]
+    assert isinstance(output, RequestOutput)
+    scores = output.outputs[0].activation_scores
+    scores[0, 0] = 9.0
+    np.testing.assert_array_equal(scores, [[9.0, 0.25]])
+
+
+def test_final_only_activation_scores_do_not_keep_received_messages():
+    """Decoded score rows are views of the whole received message, which a
+    FINAL_ONLY request would otherwise keep alive until it finishes."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(
+            detokenize=False, output_kind=RequestOutputKind.FINAL_ONLY
+        ),
+        prompt=None,
+    )
+    state = output_processor.request_states["request-0-int"]
+    scores = np.array([[0.1, 0.2]], dtype=np.float32)
+    message = MsgpackEncoder().encode(
+        EngineCoreOutputs(
+            outputs=[
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=[10],
+                    new_activation_scores=scores,
+                )
+            ]
+        )
+    )
+
+    output_processor.process_outputs(
+        MsgpackDecoder(EngineCoreOutputs).decode(message).outputs
+    )
+
+    [chunk] = state.activation_score_chunks
+    assert chunk.base is None
+    np.testing.assert_array_equal(chunk, scores)
+
+
 def test_stop_string_trims_activation_scores(dummy_test_vectors):
     """Tokens dropped after a stop string inside a multi-token step take their
     score rows with them."""
     tokenizer = dummy_test_vectors.tokenizer
-    output_processor = OutputProcessor(tokenizer, log_stats=False)
+    output_processor = OutputProcessor(tokenizer, collect_stats=False)
     output_processor.add_request(_activation_score_request(stop=["."]), prompt=None)
     token_ids = tokenizer.encode(
         "Hello there. More text after", add_special_tokens=False
@@ -2100,7 +2220,9 @@ def test_stop_string_trims_activation_scores(dummy_test_vectors):
         ]
     )
 
-    completion = processed.request_outputs[0].outputs[0]
+    output = processed.request_outputs[0]
+    assert isinstance(output, RequestOutput)
+    completion = output.outputs[0]
     assert completion.finish_reason == "stop"
     assert 0 < len(completion.token_ids) < len(token_ids)
     np.testing.assert_array_equal(
@@ -2275,3 +2397,43 @@ def test_weight_version_spans(output_kind: RequestOutputKind, steps, expected):
     assert final is not None and final.finished
     assert isinstance(final.outputs, list)
     assert final.outputs[0].weight_versions == [WeightVersionSpan(*s) for s in expected]
+
+
+@pytest.mark.parametrize("output_kind", list(RequestOutputKind))
+def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
+    # Unread outputs merge in the collector; the listing of the final
+    # engine output survives the merge.
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    queue = RequestOutputCollector(output_kind, request_id="request-0-int")
+    request = EngineCoreRequest(
+        request_id="request-0-int",
+        external_req_id="request-0",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(detokenize=False, output_kind=output_kind),
+        pooling_params=None,
+    )
+    output_processor.add_request(request, prompt=None, queue=queue)
+    listing = [("p/g/ab", 0, 3), ("p/g/tail-cd", 3, 4)]
+    output_processor.process_outputs(
+        [EngineCoreOutput(request_id="request-0-int", new_token_ids=[10])]
+    )
+    output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="request-0-int",
+                new_token_ids=[11],
+                finish_reason=FinishReason.STOP,
+                aux_objects=listing,
+            )
+        ]
+    )
+    final = queue.get_nowait()
+    assert final is not None and final.finished
+    assert isinstance(final.outputs, list)
+    assert final.outputs[0].token_ids == [10, 11]
+    assert final.outputs[0].aux_objects == listing

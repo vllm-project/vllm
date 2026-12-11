@@ -13,6 +13,7 @@ from vllm.distributed import get_ep_group
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.online.base import (
     ONLINE_SHARED_EXPERT_QUANTIZERS,
 )
@@ -122,6 +123,8 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
     # MegaMoEV2 owns large symmetric-heap buffers, so every layer shares one
     # instance and passes its own weights per call.
     _runtime_cache: dict[tuple, Any] = {}
+    # DeepSeek-V4.1 amd_kernels route `fused_ep8` (akr_experts), set at load
+    akr: Any = None
 
     def __init__(
         self,
@@ -441,13 +444,23 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        x_quant: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         assert self._runtimes
-        runtime = self.select_runtime(hidden_states.shape[0])
         if self.eplb_state.logical_to_physical_map is not None:
             topk_weights, topk_ids = self.place_experts(topk_weights, topk_ids)
         elif self.fuse_shared_expert:
             topk_weights, topk_ids = self.append_shared_expert(topk_weights, topk_ids)
+        if self.akr is not None:
+            from vllm.models.deepseek_v41.amd import akr_experts
+
+            # amd_kernels route `fused_ep8` (moe.expert_parallel)
+            out = akr_experts.forward(
+                self, hidden_states, topk_weights, topk_ids, x_quant
+            )
+            if out is not None:
+                return out
+        runtime = self.select_runtime(hidden_states.shape[0])
         # MegaMoEV2 reads these per launch; rebind to this layer's experts.
         runtime._s1_w1 = self.w13_weight
         runtime._s1_w1_scale = self.w13_weight_scale
