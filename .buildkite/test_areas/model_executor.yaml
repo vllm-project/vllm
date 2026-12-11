@@ -69,6 +69,7 @@ steps:
   - vllm/model_executor/warmup
   - vllm/models/deepseek_v32/
   - vllm/preload/
+  - vllm/models/nemotron_h/
   - tests/model_executor
   - tests/single_rank_group.py
   - tests/model_executor/test_jit_warmup.py
@@ -87,31 +88,33 @@ steps:
   depends_on:
   - image-build-amd
 
-- label: ":nvidia: (B200) Weight Reload Refit"
+- label: ":nvidia: (B200) Model Loading and Weight Reload"
   device: b200-k8s
   key: weight-reload-refit
   automatic_shard: true
   timeout_in_minutes: 45
-  # the reload code, what the test drives directly and the gpt-oss path; the
-  # nightly steps cover the other quantization, attention and model files
+  # Loader and reload coverage, including compact MoNE checkpoints.
   source_file_dependencies:
+  - vllm/config/
   - vllm/device_allocator/
-  # the per-PR gpt-oss (TRT-LLM MXFP4) case
   - vllm/model_executor/layers/fused_moe/
-  - vllm/model_executor/layers/quantization/mxfp4.py
-  - vllm/model_executor/layers/quantization/utils/mxfp4_utils.py
+  - vllm/model_executor/layers/quantization/
   - vllm/model_executor/models/gpt_oss.py
-  - vllm/model_executor/model_loader/reload/
-  - vllm/model_executor/model_loader/utils.py
-  - vllm/model_executor/model_loader/weight_checksum.py
-  - vllm/model_executor/model_loader/weight_utils.py
+  - vllm/model_executor/models/qwen3_moe.py
+  - vllm/model_executor/models/utils.py
+  - vllm/model_executor/models/expert_substitution.py
+  - vllm/model_executor/model_loader/
+  - vllm/distributed/device_communicators/
   - vllm/distributed/weight_transfer/
   - vllm/model_executor/utils.py
   - vllm/model_executor/parameter.py
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
+  - tests/conftest.py
+  - tests/utils.py
   - tests/model_executor/model_loader/test_direct_reload.py
   - tests/model_executor/model_loader/test_load_plan.py
+  - tests/model_executor/model_loader/test_expert_substitution.py
   - tests/model_executor/model_loader/test_reload_refit.py
   working_dir: "/vllm-workspace/"
   commands:
@@ -121,6 +124,7 @@ steps:
     pytest -v -s
     tests/model_executor/model_loader/test_direct_reload.py
     tests/model_executor/model_loader/test_load_plan.py
+    tests/model_executor/model_loader/test_expert_substitution.py
   - >-
     pytest -v -s tests/model_executor/model_loader/test_reload_refit.py
     -m "not distributed and not slow_test" --timeout=900 --timeout-method=thread
@@ -150,7 +154,7 @@ steps:
   - vllm/model_executor/models/deepseek_v2.py
   - vllm/model_executor/models/gpt_oss.py
   - vllm/model_executor/models/llama.py
-  - vllm/model_executor/models/nemotron_h.py
+  - vllm/models/nemotron_h/
   - vllm/model_executor/models/qwen2.py
   - vllm/model_executor/models/qwen3.py
   - vllm/model_executor/models/qwen3_moe.py

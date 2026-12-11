@@ -90,9 +90,16 @@ impl UnifiedParser for CombinedParser {
         }
 
         // The tool parser composes the answer constraint into its calls where
-        // it can; without a tool grammar, the answer is the visible language.
+        // it can; without a tool grammar, the answer is the visible language,
+        // unless the request needs calls next to it.
         let calls = match self.tool.as_ref() {
-            Some(tool) => tool.build_visible_format(ctx)?,
+            Some(tool) => {
+                let calls = tool.build_visible_format(ctx)?;
+                if calls.is_none() {
+                    output_grammar::refuse_answer_without_tool_grammar(ctx)?;
+                }
+                calls
+            }
             None => None,
         };
         let Some(visible) = calls.or_else(|| ctx.answer.cloned()) else {
@@ -165,10 +172,11 @@ mod tests {
     use xgrammar_structural_tag::ToolChoice;
     use xgrammar_structural_tag::builders::ReasoningMode;
     use xgrammar_structural_tag::format::{Format, TagBoundary};
+    use xgrammar_structural_tag::tool::AllowedToolsMode;
 
     use super::CombinedParser;
     use crate::output_grammar::{
-        BuiltOutputGrammar, GrammarCoverage, OutputGrammarContext,
+        BuiltOutputGrammar, GrammarCoverage, OutputGrammarContext, OutputGrammarError,
         full_format_from_builder_for_test,
     };
     use crate::reasoning::{
@@ -179,8 +187,8 @@ mod tests {
     };
     use crate::tool::{
         DeepSeekV3ToolParser, DeepSeekV4ToolParser, DeepSeekV31ToolParser, DeepSeekV32ToolParser,
-        Glm47MoeToolParser, KimiK2ToolParser, MinimaxM2ToolParser, Qwen3CoderToolParser,
-        Qwen3JsonToolParser, Tool, ToolParser, ToolParserContext,
+        Glm47MoeToolParser, Internlm2ToolParser, KimiK2ToolParser, MinimaxM2ToolParser,
+        Qwen3CoderToolParser, Qwen3JsonToolParser, Tool, ToolParser, ToolParserContext,
     };
     use crate::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
 
@@ -866,6 +874,59 @@ mod tests {
             assert_eq!(
                 parser.build_output_grammar(&with_answer).unwrap(),
                 parser.build_output_grammar(&without).unwrap(),
+                "{tool_choice:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn answer_with_calls_needs_a_tool_grammar() {
+        let tools = test_tools();
+        let answer = Format::json_schema(serde_json::json!({ "type": "object" }));
+        // InternLM2's tool parser builds no tool-call grammar.
+        let tool = Internlm2ToolParser::create(ToolParserContext {
+            tools: &tools,
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
+        let mut parser = CombinedParser::new(None, Some(tool));
+        parser.initialize(&[]).unwrap();
+
+        // The answer would have to sit next to calls, but the parser builds
+        // no tool-call grammar: the answer alone would exclude every call.
+        for tool_choice in [
+            ToolChoice::auto(),
+            ToolChoice::required(),
+            ToolChoice::function("get_weather"),
+        ] {
+            let ctx = grammar_ctx(&tools, &tool_choice, Some(&answer));
+            assert!(
+                matches!(
+                    parser.build_output_grammar(&ctx),
+                    Err(OutputGrammarError::UnsupportedRequest(_))
+                ),
+                "{tool_choice:?}"
+            );
+        }
+
+        // Without calls the answer alone applies (also when `allowed_tools`
+        // lists no tool); without an answer there is nothing to compose.
+        for tool_choice in [
+            ToolChoice::none(),
+            ToolChoice::allowed_tools(AllowedToolsMode::Auto, Vec::new()),
+        ] {
+            let ctx = grammar_ctx(&tools, &tool_choice, Some(&answer));
+            assert_eq!(
+                parser.build_output_grammar(&ctx).unwrap(),
+                Some(BuiltOutputGrammar::final_output_only(answer.clone())),
+                "{tool_choice:?}"
+            );
+        }
+        for tool_choice in [ToolChoice::auto(), ToolChoice::required()] {
+            let ctx = grammar_ctx(&tools, &tool_choice, None);
+            assert_eq!(
+                parser.build_output_grammar(&ctx).unwrap(),
+                None,
                 "{tool_choice:?}"
             );
         }

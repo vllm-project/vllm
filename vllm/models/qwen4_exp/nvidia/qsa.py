@@ -1068,10 +1068,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         slot_mapping = main_metadata.slot_mapping
         if self.index_group is not None:
             self.index_group.prepare_for_batch(0, main_metadata)
-            resident, slot_mapping, _ = self.index_group.cache(0).write_target(
+            device_view, slot_mapping, _ = self.index_group.cache(0).write_target(
                 num_tokens, slot_mapping.shape[0]
             )
-            main_kv_cache = self.impl.kv_view(resident)
+            main_kv_cache = self.impl.kv_view(device_view)
         selected, main_outputs = self.indexer(
             projected_qk,
             positions,

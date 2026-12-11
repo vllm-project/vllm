@@ -4,6 +4,7 @@
 input staging, and numerics against a dequantized reference for every routed
 format, activation and shared-expert fusion in the feature matrix."""
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_FP8_BLOCK_SM90,
     MEGA_MOE_MXFP4,
     MEGA_MOE_MXFP4_SM90,
+    MEGA_MOE_MXFP8,
     MEGA_MOE_NVFP4,
     MEGA_MOE_WEIGHT_FORMATS,
     DeepGemmMegaMoEExperts,
@@ -40,6 +42,7 @@ from vllm.model_executor.model_loader.reload import (
     record_metadata_for_reloading,
 )
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+from vllm.models.ergo.nvidia.mega_moe import ErgoMegaMoEExperts
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import _import_deep_gemm, is_deep_gemm_supported
 
@@ -103,6 +106,7 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
     experts.shared_spec = None
     experts.weight_format = MEGA_MOE_MXFP4
     experts._kernel_kwargs = {}
+    experts._block_m_from_mean_tokens = False
     monkeypatch.setattr(
         experts,
         "get_symm_buffer",
@@ -1037,9 +1041,125 @@ def test_deep_gemm_mega_moe_adds_unfused_shared_expert_once(monkeypatch, fused):
     assert ("shared_l1_weights" in launches[-1]) == fused
 
 
+@pytest.mark.parametrize("dp_num_tokens", [None, [0, 2, 4, 3]])
+@pytest.mark.parametrize("build", ["new", "old", "upstream_only"])
+@pytest.mark.parametrize(
+    "weight_format,shared_dtype",
+    [
+        (MEGA_MOE_MXFP4, torch.float8_e4m3fn),
+        (MEGA_MOE_NVFP4, torch.float8_e4m3fn),
+        (MEGA_MOE_NVFP4, torch.bfloat16),
+        (MEGA_MOE_BF16, torch.bfloat16),
+    ],
+)
+def test_deep_gemm_mega_moe_block_m_follows_mean_tokens_per_rank(
+    monkeypatch, weight_format, shared_dtype, build, dp_num_tokens
+):
+    """Each rank's experts receive the tokens of every rank, so with uneven DP
+    ranks the kernel picks BLOCK_M from the mean tokens per EP rank
+    (`num_tokens_for_block_m`), and scaled shared-expert inputs are laid out by
+    the BLOCK_M of the same count. Builds whose SM100 kernels do not run the
+    argument keep this rank's count: older ones, and ones with only upstream's
+    `*_inference` argument, whose `fp8_fp4_mega_moe` still asserts SM90."""
+    monkeypatch.setattr(
+        DeepGemmMegaMoEExperts, "_kernel_fuses_shared_experts", lambda self, spec: True
+    )
+    launches, block_m_num_tokens, staged_block_m = [], [], []
+
+    def with_hint(y, l1, l2, symm_buffer, num_tokens_for_block_m=None, **kwargs):
+        launches.append(num_tokens_for_block_m)
+
+    def sm90_hint(y, l1, l2, symm_buffer, num_tokens_for_block_m=None, **kwargs):
+        assert is_sm90 or num_tokens_for_block_m is None, "SM90-only"
+        launches.append(num_tokens_for_block_m)
+
+    def without_hint(y, l1, l2, symm_buffer, **kwargs):
+        assert "num_tokens_for_block_m" not in kwargs
+        launches.append(None)
+
+    def get_block_m(num_ranks, num_experts, num_max_tokens, num_tokens, *args):
+        block_m_num_tokens.append(num_tokens)
+        return 8
+
+    def stage(*args, shared_block_m=None, **kwargs):
+        staged_block_m.append(shared_block_m)
+
+    new = build == "new"
+    monkeypatch.setattr(
+        "vllm.utils.deep_gemm._import_deep_gemm",
+        lambda: SimpleNamespace(
+            fp8_fp4_mega_moe=with_hint if new else sm90_hint,
+            fp8_fp4_mega_moe_inference=without_hint if build == "old" else with_hint,
+            bf16_mega_moe=with_hint if new else without_hint,
+            nvfp4_mega_moe=with_hint if new else without_hint,
+            get_block_m_for_mega_moe=get_block_m,
+            get_block_m_for_nvfp4_mega_moe=get_block_m,
+        ),
+    )
+    module = "vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe"
+    dp_metadata = None
+    if dp_num_tokens is not None:
+        dp_metadata = SimpleNamespace(
+            num_tokens_across_dp_cpu=torch.tensor(dp_num_tokens)
+        )
+    forward_context = SimpleNamespace(dp_metadata=dp_metadata, is_padding=None)
+    monkeypatch.setattr(f"{module}.prepare_megamoe_inputs", stage)
+    monkeypatch.setattr(f"{module}.prepare_megamoe_nvfp4_inputs", stage)
+    monkeypatch.setattr(f"{module}.is_forward_context_available", lambda: True)
+    monkeypatch.setattr(f"{module}.get_forward_context", lambda: forward_context)
+    monkeypatch.setattr(f"{module}.get_ep_group", lambda: SimpleNamespace(world_size=4))
+    scaled = shared_dtype == torch.float8_e4m3fn
+    experts = _make_experts(
+        num_experts=8,
+        num_local_experts=2,
+        experts_start_idx=0,
+        top_k=1,
+        hidden_size=128,
+        intermediate_size=128,
+        weight_format=weight_format,
+        shared_experts=_shared_mlp(
+            128, 128, shared_dtype, torch.float8_e8m0fnu if scaled else None
+        ),
+    )
+    assert experts.has_fused_shared_experts
+    symm_buffer = SimpleNamespace(
+        x=torch.empty(4, 128),
+        x_sf=torch.empty(4, 1),
+        x_scales=torch.empty(4),
+        topk_idx=torch.empty(4, 1),
+        topk_weights=torch.empty(4, 1),
+        shared_l1_acts=torch.empty(4, 128),
+        shared_l1_acts_sf=torch.empty(128, 1),
+        num_max_tokens_per_rank=4,
+    )
+    monkeypatch.setattr(experts, "get_symm_buffer", lambda: symm_buffer)
+    monkeypatch.setattr(experts, "_synchronize_first_launch", lambda: None)
+
+    hidden_states = torch.zeros(2, 128, dtype=torch.bfloat16)
+    experts(hidden_states, torch.ones(2, 1), torch.zeros(2, 1, dtype=torch.int64))
+
+    # SM90 hosts run the SM90 kernel, which always takes the hint
+    takes_hint = new or experts.weight_format.sm90
+    assert experts._block_m_from_mean_tokens == takes_hint
+    # 2 local tokens; cdiv(0 + 2 + 4 + 3, 4 EP ranks) = 3 with DP metadata
+    mean_num_tokens = 2 if dp_num_tokens is None else 3
+    assert launches == [mean_num_tokens if takes_hint else None]
+    expected = [mean_num_tokens if takes_hint else 2] if scaled else []
+    assert block_m_num_tokens == expected
+    assert staged_block_m == [8 if scaled else None]
+
+
+def _deep_gemm_module(name: str):
+    """`deep_gemm.<name>` of the DeepGEMM vLLM runs: loading the vendored
+    copy's extension next to an external `deep_gemm` aborts the process."""
+    from vllm.utils.deep_gemm import _import_deep_gemm
+
+    return importlib.import_module(f"{_import_deep_gemm().__name__}.{name}")
+
+
 def _reference_fp8_cast(x: torch.Tensor, hidden_quant):
     """DeepGEMM's cast: packed UE8M0 per 32 K, or the bits of FP32 scales per 128 K."""
-    from vllm.third_party.deep_gemm.utils import per_token_cast_to_fp8
+    per_token_cast_to_fp8 = _deep_gemm_module("utils").per_token_cast_to_fp8
 
     if hidden_quant.scale.dtype == torch.float32:
         x_fp8, sf = per_token_cast_to_fp8(x, use_ue8m0=False, gran_k=128)
@@ -1327,7 +1447,7 @@ def test_prepare_megamoe_inputs_stages_shared_scale_tma_layout(
 @pytest.mark.parametrize("num_tokens", [7, 65, 135])
 def test_prepare_megamoe_inputs_masks_padding(nonfinite_padding, num_tokens, quantize):
     """Padded tokens are unrouted; BF16 dispatch copies the hidden states."""
-    from vllm.third_party.deep_gemm.utils import per_token_cast_to_fp8
+    per_token_cast_to_fp8 = _deep_gemm_module("utils").per_token_cast_to_fp8
 
     device = torch.device("cuda")
     hidden_size = 256
@@ -1411,8 +1531,8 @@ def test_prepare_megamoe_inputs_masks_padding(nonfinite_padding, num_tokens, qua
 def test_prepare_megamoe_nvfp4_inputs_is_bitwise_exact(num_tokens, shared):
     """Per-token NVFP4 dispatch, shared-expert inputs, unrouted padding and the
     L2 alphas match DeepGEMM's reference quantizers bit for bit."""
-    from vllm.third_party.deep_gemm.utils import per_token_cast_to_fp8
-    from vllm.third_party.deep_gemm.utils.nvfp4 import per_token_cast_to_nvfp4
+    per_token_cast_to_fp8 = _deep_gemm_module("utils").per_token_cast_to_fp8
+    per_token_cast_to_nvfp4 = _deep_gemm_module("utils.nvfp4").per_token_cast_to_nvfp4
 
     device = torch.device("cuda")
     hidden_size, top_k, shared_block_m = 5120, 8, 32
@@ -1505,16 +1625,14 @@ ACTIVATIONS = {
 def _quantize(w: torch.Tensor, spec: MegaMoEWeightSpec):
     """Return checkpoint `(weight, scale, global_scale)` and the dequantized
     weight; NVFP4 takes `global_scale` as `weight_scale_2`."""
-    from vllm.third_party.deep_gemm.utils.math import (
-        cast_back_from_fp4,
-        cast_back_from_fp8,
-        per_token_cast_to_fp4,
-        per_token_cast_to_fp8,
-    )
-    from vllm.third_party.deep_gemm.utils.nvfp4 import (
-        cast_back_from_nvfp4,
-        per_token_cast_to_nvfp4,
-    )
+    dg_math = _deep_gemm_module("utils.math")
+    cast_back_from_fp4 = dg_math.cast_back_from_fp4
+    cast_back_from_fp8 = dg_math.cast_back_from_fp8
+    per_token_cast_to_fp4 = dg_math.per_token_cast_to_fp4
+    per_token_cast_to_fp8 = dg_math.per_token_cast_to_fp8
+    dg_nvfp4 = _deep_gemm_module("utils.nvfp4")
+    cast_back_from_nvfp4 = dg_nvfp4.cast_back_from_nvfp4
+    per_token_cast_to_nvfp4 = dg_nvfp4.per_token_cast_to_nvfp4
 
     if spec.scale_group_k is None:
         return w, None, None, w.float()
@@ -1534,14 +1652,12 @@ def _quantize(w: torch.Tensor, spec: MegaMoEWeightSpec):
 
 def _round_trip(x: torch.Tensor, quant, nvfp4_scale: float | None = None):
     """What the kernel computes on: x after `quant` (None keeps BF16)."""
-    from vllm.third_party.deep_gemm.utils.math import (
-        cast_back_from_fp8,
-        per_token_cast_to_fp8,
-    )
-    from vllm.third_party.deep_gemm.utils.nvfp4 import (
-        cast_back_from_nvfp4,
-        per_token_cast_to_nvfp4,
-    )
+    dg_math = _deep_gemm_module("utils.math")
+    cast_back_from_fp8 = dg_math.cast_back_from_fp8
+    per_token_cast_to_fp8 = dg_math.per_token_cast_to_fp8
+    dg_nvfp4 = _deep_gemm_module("utils.nvfp4")
+    cast_back_from_nvfp4 = dg_nvfp4.cast_back_from_nvfp4
+    per_token_cast_to_nvfp4 = dg_nvfp4.per_token_cast_to_nvfp4
 
     if quant is None:
         return x.bfloat16().float()
@@ -1745,6 +1861,107 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
                 x[token], w13[e], w2[e], topk_weights[token, slot], fmt, act, l2_scale
             ),
         )
+
+    assert output.dtype == torch.bfloat16
+    assert _calc_diff(output, expected) < 1e-3
+    assert F.cosine_similarity(output.float(), expected, dim=-1).min() > 0.99
+
+
+@pytest.mark.skipif(
+    not (is_sm100 and is_deep_gemm_supported()),
+    reason="DeepGEMM MegaMoE with ReLU² needs SM100",
+)
+@pytest.mark.parametrize("fuse_shared", [False, True])
+def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
+    dist_init, fuse_shared
+):
+    """Ergo's MXFP8 ReLU² experts: each route RMS-normalized with its expert's
+    scale before the weighted sum; the fused BF16 shared expert runs on the
+    BF16 input with its own norm scale and weight 1."""
+    fmt, eps = MEGA_MOE_MXFP8, 1e-6
+    shared_inter = 2 * INTER
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=NUM_TOKENS),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    shared_kwargs = (
+        {"shared_intermediate_size": shared_inter, "prequantized": True}
+        if fuse_shared
+        else {}
+    )
+    with torch.device(device):
+        experts = (ErgoMegaMoEExperts if fuse_shared else DeepGemmMegaMoEExperts)(
+            vllm_config,
+            num_experts=NUM_EXPERTS,
+            num_local_experts=NUM_EXPERTS,
+            experts_start_idx=0,
+            top_k=TOP_K,
+            hidden_size=HIDDEN,
+            intermediate_size=INTER,
+            activation=MegaMoEActivation("relu2"),
+            weight_format=fmt,
+            post_expert_norm_eps=eps,
+            **shared_kwargs,
+            prefix=f"model.layers.0.relu2_post_expert_norm_{fuse_shared}",
+        )
+    assert experts.has_fused_shared_experts == fuse_shared
+
+    def randn(*shape, fan_in):
+        return (torch.randn(*shape, device=device) / fan_in**0.5).bfloat16()
+
+    w1 = torch.empty(NUM_EXPERTS, INTER, HIDDEN, device=device)
+    w2 = torch.empty(NUM_EXPERTS, HIDDEN, INTER, device=device)
+    for e in range(NUM_EXPERTS):
+        w1_ckpt = _quantize(randn(INTER, HIDDEN, fan_in=HIDDEN), fmt.routed)
+        w2_ckpt = _quantize(randn(HIDDEN, INTER, fan_in=INTER), fmt.routed)
+        w1[e], w2[e] = w1_ckpt[3], w2_ckpt[3]
+        for shard_id, param, (weight, scale, _, _) in (
+            ("w1", "w13", w1_ckpt),
+            ("w2", "w2", w2_ckpt),
+        ):
+            for suffix, tensor in (("weight", weight), ("weight_scale", scale)):
+                name = f"{param}_{suffix}"
+                assert experts.weight_loader(
+                    getattr(experts, name),
+                    tensor,
+                    f"experts.{name}",
+                    shard_id=shard_id,
+                    expert_id=e,
+                    return_success=True,
+                )
+    norm_scale = 1 + 0.1 * torch.randn(NUM_EXPERTS, HIDDEN, device=device)
+    param = experts.post_expert_norm_scale
+    param.weight_loader(param, norm_scale)
+    if fuse_shared:
+        shared_w1 = randn(shared_inter, HIDDEN, fan_in=HIDDEN)
+        shared_w2 = randn(HIDDEN, shared_inter, fan_in=shared_inter)
+        shared_scale = 1 + 0.1 * torch.randn(HIDDEN, device=device)
+        experts.load_shared_expert_weight("shared_experts.w1.weight", shared_w1)
+        experts.load_shared_expert_weight("shared_experts.w2.weight", shared_w2)
+        experts.shared_post_expert_norm_scale.data.copy_(shared_scale)
+
+    hidden_states = torch.randn(NUM_TOKENS, HIDDEN, device=device).bfloat16()
+    scores = torch.randn(NUM_TOKENS, NUM_EXPERTS, device=device).sigmoid()
+    topk_weights, topk_ids = torch.topk(scores, TOP_K, dim=-1)
+    topk_weights = topk_weights / topk_weights.sum(-1, keepdim=True) * 2.828
+
+    output = experts(hidden_states, topk_weights, topk_ids)
+
+    x = _round_trip(hidden_states.float(), fmt.hidden_quant)
+    expected = torch.zeros(NUM_TOKENS, HIDDEN, device=device)
+    if fuse_shared:
+        a = F.relu(hidden_states.float() @ shared_w1.float().t()).square()
+        y = a.bfloat16().float() @ shared_w2.float().t()
+        rstd = torch.rsqrt(y.square().mean(-1, keepdim=True) + eps)
+        expected += y * rstd * shared_scale
+    for e in range(NUM_EXPERTS):
+        token, slot = (topk_ids == e).nonzero(as_tuple=True)
+        a = _round_trip(F.relu(x[token] @ w1[e].t()).square(), fmt.hidden_quant)
+        y = a @ w2[e].t()
+        y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + eps) * norm_scale[e]
+        expected.index_add_(0, token, y * topk_weights[token, slot, None])
 
     assert output.dtype == torch.bfloat16
     assert _calc_diff(output, expected) < 1e-3

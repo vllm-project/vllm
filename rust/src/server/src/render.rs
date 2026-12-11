@@ -3,17 +3,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
-use vllm_chat::multimodal::MmLimitPerPrompt;
+use vllm_chat::multimodal::{MediaAccess, MmLimitPerPrompt};
 use vllm_chat::{
     ChatRequestProcessor, ChatTemplateContentFormatOption, LoadModelBackendsOptions, ModelRegistry,
     ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
+use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_text::TextRequestProcessor;
 use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 
@@ -70,6 +72,8 @@ pub struct RenderConfig {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Which media sources a request may name besides inline data.
+    pub media_access: MediaAccess,
     pub tls: Option<TlsConfig>,
 }
 
@@ -122,11 +126,23 @@ impl RenderState {
 pub(crate) trait RenderContext: Send + Sync + 'static {
     fn chat_processor(&self) -> &ChatRequestProcessor;
     fn text_processor(&self) -> &TextRequestProcessor;
+    /// The primary served model name, the `model_name` label of frontend metrics.
+    fn served_model_name(&self) -> &str;
     /// Resolve the requested model against the served models and LoRA adapters.
     fn resolve_model(
         &self,
         model: Option<&str>,
     ) -> impl Future<Output = LoraModelResolution> + Send;
+
+    /// Record one request rendered successfully since `render_start`, like
+    /// Python's `OnlineRenderer`, which every render route goes through.
+    fn observe_render_duration(&self, request_type: RenderRequestType, render_start: Instant) {
+        METRICS.renderer.observe_request_render_duration(
+            self.served_model_name(),
+            request_type,
+            render_start.elapsed(),
+        );
+    }
 }
 
 impl RenderContext for AppState {
@@ -136,6 +152,10 @@ impl RenderContext for AppState {
 
     fn text_processor(&self) -> &TextRequestProcessor {
         self.chat.text().request_processor()
+    }
+
+    fn served_model_name(&self) -> &str {
+        self.chat.served_model_name()
     }
 
     async fn resolve_model(&self, model: Option<&str>) -> LoraModelResolution {
@@ -150,6 +170,10 @@ impl RenderContext for RenderState {
 
     fn text_processor(&self) -> &TextRequestProcessor {
         &self.text
+    }
+
+    fn served_model_name(&self) -> &str {
+        self.served_model_names.primary()
     }
 
     /// Accept LoRA adapter names as the model, like Python. Rendering does not
@@ -202,6 +226,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
             default_chat_template_kwargs: config.default_chat_template_kwargs.clone(),
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
+            media_access: config.media_access.clone(),
         },
         registry,
     )
@@ -351,6 +376,7 @@ mod tests {
             dtype: None,
             limit_mm_per_prompt: Default::default(),
             mm_processor_kwargs: Default::default(),
+            media_access: Default::default(),
             tls: None,
         }
     }

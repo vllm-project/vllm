@@ -29,6 +29,11 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.models.nemotron_h.common.model import (
+    NemotronHAttention,
+    NemotronHMLPDecoderLayer,
+    NemotronHModel,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.parse import ImageSize
@@ -42,11 +47,6 @@ from .interfaces import (
     SupportsPP,
 )
 from .lfm2_siglip2 import Siglip2VisionTransformer
-from .nemotron_h import (
-    NemotronHAttention,
-    NemotronHMLPDecoderLayer,
-    NemotronHModel,
-)
 from .qwen2_5_vl import (
     Qwen2_5_VLImageEmbeddingInputs,
     Qwen2_5_VLImageInputs,

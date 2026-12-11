@@ -326,6 +326,7 @@ def _check_replayssm_prefix_caching(
     mamba_backend: str = "flashinfer",
     tensor_parallel_size: int = 1,
     cross_block_boundary: bool = False,
+    ssm_dtype: str | None = None,
 ):
     common = dict(
         max_model_len=8192,
@@ -357,6 +358,8 @@ def _check_replayssm_prefix_caching(
             enable_mamba_cache_stochastic_rounding=True,
             mamba_cache_philox_rounds=5,
         )
+    if ssm_dtype is not None:
+        common.update(dtype="bfloat16", mamba_cache_dtype="bfloat16")
     outputs: dict[bool, list] = {}
     # Boundary-crossing prompts depend on the ReplaySSM engine's block size.
     for use_replayssm in (True, False) if cross_block_boundary else (False, True):
@@ -364,6 +367,12 @@ def _check_replayssm_prefix_caching(
             model_name,
             use_replayssm=use_replayssm,
             replayssm_buffer_len=16,
+            # The baseline keeps floating-point state; ReplaySSM uses ssm_dtype.
+            **(
+                {"mamba_ssm_cache_dtype": ssm_dtype}
+                if use_replayssm and ssm_dtype is not None
+                else {}
+            ),
             # Shared prompts must not populate the baseline's cache.
             enable_prefix_caching=use_replayssm,
             **common,
@@ -421,21 +430,25 @@ def _check_replayssm_prefix_caching(
 @requires_flashinfer_replayssm_materialization
 @pytest.mark.parametrize("model_name", FLASHINFER_MODELS)
 @pytest.mark.parametrize(
-    "use_ngram",
+    ("use_ngram", "ssm_dtype"),
     [
-        pytest.param(True, id="align-ngram-t4"),
-        pytest.param(False, id="align-stp"),
+        pytest.param(True, None, id="align-ngram-t4"),
+        pytest.param(False, None, id="align-stp"),
+        pytest.param(False, "fp8", id="align-fp8"),
+        pytest.param(False, "int8", id="align-int8"),
     ],
 )
 def test_flashinfer_replayssm_prefix_cache_tp1(
     vllm_runner,
     model_name,
     use_ngram: bool,
+    ssm_dtype: str | None,
 ):
     _check_replayssm_prefix_caching(
         vllm_runner,
         model_name,
         speculative_method="ngram" if use_ngram else None,
+        ssm_dtype=ssm_dtype,
     )
 
 
