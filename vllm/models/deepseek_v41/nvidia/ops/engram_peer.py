@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 
 from vllm.distributed import get_engram_dp_group
+from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -120,13 +121,15 @@ class EngramPeerExchange:
     def create(
         cls, layers: list["Engram"], max_tokens: int
     ) -> "EngramPeerExchange | None":
-        # The Engram DP group is node-local and every rank agrees on these.
+        # Every rank agrees on these, so all of them reach the node check.
         group = get_engram_dp_group()
         assert group is not None
         if not (
             current_platform.is_device_capability_family(100)
             and group.world_size in (2, 4, 8)
             and layers[0].embed_tokens.n_hash_cols % group.world_size == 0
+            # Peers map each other's buffers; embedding_across_dp can span nodes.
+            and all(in_the_same_node_as(group.cpu_group, source_rank=0))
         ):
             return None
         physical_id = current_platform.visible_device_id_to_physical_device_id(
