@@ -9,7 +9,10 @@ import pytest
 from vllm import LLM
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_events import BlockStored
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    KVConnectorRole,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_connector import (
     LMCacheConnectorV1,
     LMCacheKVEvents,
@@ -849,3 +852,12 @@ def test_engine_shutdown_stops_lmcache_threads(monkeypatch):
         if not t.daemon and t not in threads_before
     ]
     assert leftover == []
+
+
+def test_reset_cache_reports_failure():
+    """LMCache keeps its KV in the workers, out of reach of the scheduler,
+    so a reset must report failure rather than let old KV be reused."""
+    connector = LMCacheConnectorV1.__new__(LMCacheConnectorV1)
+    connector._role = KVConnectorRole.SCHEDULER
+    connector._lmcache_engine = MagicMock()
+    assert connector.reset_cache() is False
