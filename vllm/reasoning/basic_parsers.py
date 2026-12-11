@@ -27,6 +27,41 @@ class BaseThinkingReasoningParser(ReasoningParser):
     properties.
     """
 
+    # Common chat-template turn-boundary tokens used to scope
+    # `is_reasoning_end` to the current assistant turn so a `</think>` in an
+    # earlier turn or user message does not end reasoning for the new turn.
+    # Subclasses may override to specify model-specific boundaries.
+    _turn_boundary_tokens: tuple[str, ...] = (
+        # ChatML (Qwen, Holo2, Step5, etc.)
+        "<|im_start|>",
+        "<|im_end|>",
+        # DeepSeek (DeepSeek-R1 / V3 / Distill)
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<｜end▁of▁sentence｜>",
+        "<｜begin▁of▁sentence｜>",
+        # Llama 3 (DeepSeek-R1-Distill-Llama, etc.)
+        "<|start_header_id|>",
+        "<|end_header_id|>",
+        "<|eot_id|>",
+        # GLM / Gemma / generic role & end-of-turn markers
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|observation|>",
+        "<start_of_turn>",
+        "<end_of_turn>",
+        "<|turn>",
+        "<|end_of_turn|>",
+        "<|end_of_sentence|>",
+        "<|end_of_text|>",
+        "<|endoftext|>",
+        "<|eot|>",
+        "</s>",
+        "[INST]",
+        "[/INST]",
+    )
+
     @property
     @abstractmethod
     def start_token(self) -> str:
@@ -68,9 +103,20 @@ class BaseThinkingReasoningParser(ReasoningParser):
             )
         self.start_token_id: int = start_token_id
         self.end_token_id: int = end_token_id
+        self._reasoning_boundary_token_ids: frozenset[int] = frozenset(
+            {
+                start_token_id,
+                end_token_id,
+                *(
+                    token_id
+                    for token in self._turn_boundary_tokens
+                    if (token_id := self.vocab.get(token)) is not None
+                ),
+            }
+        )
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
-        i = rfind_tokens(input_ids, (self.start_token_id, self.end_token_id))
+        i = rfind_tokens(input_ids, self._reasoning_boundary_token_ids)
         return i >= 0 and input_ids[i] == self.end_token_id
 
     def is_reasoning_end_streaming(
