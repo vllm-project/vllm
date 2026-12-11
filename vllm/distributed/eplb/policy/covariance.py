@@ -222,7 +222,7 @@ def _solve_layer(
         if active_steps is not None:
             v_old = _placement_variance(G_log, rank_init, num_ranks)
             v_new = _placement_variance(G_log, best_rank, num_ranks)
-            if v_old - v_new < 1.0 / n_steps:
+            if v_old - v_new < v_old / math.sqrt(n_steps):
                 return old_phy2log.copy()
 
     out = np.empty(num_log, dtype=np.int64)
