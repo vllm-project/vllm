@@ -1179,7 +1179,7 @@ def test_checkpoint_names_map_to_vision_modules(exclude_modules):
     not is_quant_method_supported("modelopt"),
     reason="ModelOpt FP8 is not supported on this platform.",
 )
-def test_quantized_vision_layers_load_from_checkpoint(tmp_path):
+def test_quantized_vision_layers_load_from_checkpoint(tmp_path, dist_init):
     """A MIXED_PRECISION recipe that names tower and projector layers loads
     their FP8 checkpoint tensors; the other vision layers keep the model dtype."""
     recipe = {
@@ -1204,6 +1204,7 @@ def test_quantized_vision_layers_load_from_checkpoint(tmp_path):
         text_config={
             "model_type": "nemotron_h",
             "architectures": ["NemotronHForCausalLM"],
+            "dtype": "bfloat16",
             "vocab_size": 128,
             "hidden_size": 64,
             "intermediate_size": 128,
@@ -1216,6 +1217,10 @@ def test_quantized_vision_layers_load_from_checkpoint(tmp_path):
         force_image_size=224,
         patch_size=16,
         downsample_ratio=0.5,
+        use_thumbnail=False,
+        template="n5h_5p5_nanov2",
+        ps_version="v2",
+        image_tag_type="internvl",
         vit_hidden_size=384,
         projector_hidden_size=64,
         norm_mean=_NORM_MEAN,
@@ -1242,9 +1247,10 @@ def test_quantized_vision_layers_load_from_checkpoint(tmp_path):
         tensors[f"{name}.input_scale"] = torch.tensor(2.0**-4)
     save_file(tensors, tmp_path / "model.safetensors")
 
-    model, _ = load_model_without_vllm_runner(
+    loaded, _ = load_model_without_vllm_runner(
         str(tmp_path), model_config_kwargs={"max_model_len": 64}
     )
+    model = cast(NemotronH_Nano_VL_V2, loaded)
 
     layer = model.vision_model.encoder.layer[0]
     for linear in (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1]):
