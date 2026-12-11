@@ -1729,18 +1729,13 @@ def test_token_logprobs_padded_unaligned_vocab_under_batch_invariance(
             tids = token_ids[: batch.shape[0]]
             actual = compute_token_logprobs(batch, tids).view(torch.int32)
             assert torch.equal(actual, expected[: batch.shape[0]])
-            if current_platform.is_cuda():
-                before = torch.accelerator.memory_stats()[
-                    "allocated_bytes.all.allocated"
-                ]
-                compute_token_logprobs(batch, tids)
-                after = torch.accelerator.memory_stats()[
-                    "allocated_bytes.all.allocated"
-                ]
-                assert after - before < batch.nbytes, (
-                    f"unexpected copy for contiguous FP32 {tuple(batch.shape)}: "
-                    f"allocated {after - before} bytes >= {batch.nbytes}"
-                )
+            before = torch.accelerator.memory_stats()["allocated_bytes.all.allocated"]
+            compute_token_logprobs(batch, tids)
+            after = torch.accelerator.memory_stats()["allocated_bytes.all.allocated"]
+            assert after - before < batch.nbytes, (
+                f"unexpected copy for contiguous FP32 {tuple(batch.shape)}: "
+                f"allocated {after - before} bytes >= {batch.nbytes}"
+            )
 
 
 @pytest.mark.parametrize("split_topk", [False, True])
