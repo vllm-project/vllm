@@ -419,8 +419,8 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         # time instead of launching `off_experts == -1` GEMM blocks that only
         # write zeros; the pad-aware `moe_sum` below skips the same slots.
         # Their rows in the workspace caches are then never written, so every
-        # consumer of those caches must be row-local: LoRA aligns the full
-        # `topk_ids` itself, and a dynamic per-tensor scale is masked to the
+        # consumer of those caches must be row-local: LoRA aligns with the same
+        # `expert_map`, and a dynamic per-tensor scale is masked to the
         # routed rows below. Keeping every slot in the alignment is what makes
         # the `off_experts == -1` blocks zero-fill the cache rows they own.
         a2_scale_is_global = (
@@ -429,11 +429,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             and self.block_shape is None
             and (not self.per_act_token_quant or self.quantization_emulation)
         )
-        skip_invalid = (
-            expert_map is not None
-            and self._lora_context is None
-            and not a2_scale_is_global
-        )
+        skip_invalid = expert_map is not None and not a2_scale_is_global
 
         # Include fused shared-expert rows while preserving EP remapping.
         num_align_experts = w1.shape[0] if expert_map is None else global_num_experts
