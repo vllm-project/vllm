@@ -609,6 +609,7 @@ def _linear_attn_decode_kernel(
     cache_d1_stride,
     pad_slot_id: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    BLOCK_D: tl.constexpr,
 ):
     """Kernel for linear attention decoding with KV cache.
 
@@ -621,33 +622,36 @@ def _linear_attn_decode_kernel(
     # Load slot index for the current batch
     slot_id = tl.load(slot_idx + pid_b).to(tl.int64)
 
-    # Skip if slot_id is PAD_SLOT_ID (padding)
-    if slot_id == pad_slot_id:
-        return
-
     batch_id = pid_b
     head_id = pid_h
-
-    # Load decay rate for the current head
-    ratio = tl.load(slope_rate + pid_h)
-
-    # Calculate offsets for dimensions
-    qk_d_offsets = tl.arange(0, D)
-    v_d_offsets = tl.arange(0, BLOCK_SIZE) + pid_d * BLOCK_SIZE
-    cache_d_offsets = (
-        qk_d_offsets[:, None] * cache_d0_stride + v_d_offsets[None, :] * cache_d1_stride
-    )
 
     # Calculate offsets for the current batch and head
     q_offset = batch_id * qkv_b_stride + head_id * qkv_h_stride
     k_offset = batch_id * qkv_b_stride + head_id * qkv_h_stride
     v_offset = batch_id * qkv_b_stride + head_id * qkv_h_stride
 
+    v_d_offsets = tl.arange(0, BLOCK_SIZE) + pid_d * BLOCK_SIZE
+    v_mask = v_d_offsets < D
+
+    # Zero the output and skip if slot_id is PAD_SLOT_ID (padding)
+    if slot_id == pad_slot_id:
+        zeros = tl.zeros([BLOCK_SIZE], dtype=output_ptr.dtype.element_ty)
+        tl.store(output_ptr + q_offset + v_d_offsets, zeros, mask=v_mask)
+        return
+
+    # Load decay rate for the current head
+    ratio = tl.load(slope_rate + pid_h)
+
+    # Calculate offsets for dimensions
+    qk_d_offsets = tl.arange(0, BLOCK_D)
+    cache_d_offsets = (
+        qk_d_offsets[:, None] * cache_d0_stride + v_d_offsets[None, :] * cache_d1_stride
+    )
+
     cache_offset = slot_id * cache_b_stride + head_id * cache_h_stride
 
-    # Create masks for loading tensors
+    # Create mask for loading q/k
     qk_mask = qk_d_offsets < D
-    v_mask = v_d_offsets < D
 
     # Load query, key, and value tensors
     q = tl.load(q_ptr + q_offset + qk_d_offsets, mask=qk_mask, other=0.0)
@@ -705,7 +709,7 @@ def linear_decode_forward_triton(
     output = torch.empty_like(q)
 
     # Set grid dimensions for the kernel
-    grid = (B, H, D // BLOCK_SIZE)
+    grid = (B, H, triton.cdiv(D, BLOCK_SIZE))
 
     # Calculate strides for tensors
     qkv_b_stride = q.stride(0)
@@ -734,6 +738,7 @@ def linear_decode_forward_triton(
         cache_d1_stride,
         pad_slot_id=PAD_SLOT_ID,
         BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_D=triton.next_power_of_2(D),
     )
 
     # Reshape output and return

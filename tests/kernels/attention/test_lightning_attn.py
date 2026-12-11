@@ -164,7 +164,7 @@ def test_linear_decode_forward_triton(
 
 
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
-@pytest.mark.parametrize("head_size", HEAD_SIZES)
+@pytest.mark.parametrize("head_size", [16, 64, 80, 96])
 @pytest.mark.parametrize("dtype", DTYPES)
 @torch.inference_mode()
 def test_linear_decode_forward_triton_with_padding(
@@ -172,6 +172,8 @@ def test_linear_decode_forward_triton_with_padding(
     head_size: int,
     dtype: torch.dtype,
 ):
+    """Padded rows must be zeroed (not left uninitialized) and leave their KV
+    cache slot untouched; non-power-of-2 and small head sizes must work."""
     torch.set_default_device(DEVICE)
     set_random_seed(42)
 
@@ -191,8 +193,12 @@ def test_linear_decode_forward_triton_with_padding(
     for h in range(num_heads):
         slope_rate[h] = 0.1 * (h + 1)
 
-    slot_idx = torch.tensor([0, 1, -1, 2], device=DEVICE)
+    # Slot ids match batch indices, as reference_linear_decode assumes.
+    slot_idx = torch.tensor([0, 1, -1, 3], device=DEVICE)
 
+    # Free a NaN block of the output size so the allocator reuses it.
+    poison = torch.full_like(q, float("nan"))
+    del poison
     triton_output = linear_decode_forward_triton(
         q, k, v, kv_caches, slope_rate, slot_idx
     )
@@ -201,24 +207,11 @@ def test_linear_decode_forward_triton_with_padding(
         q, k, v, kv_caches_copy, slope_rate, slot_idx
     )
 
-    padding_mask = (slot_idx != -1).unsqueeze(1).expand(-1, num_heads * head_size)
-
-    triton_masked = triton_output[padding_mask]
-    reference_masked = reference_output[padding_mask]
-
-    atol, rtol = 1.5e-1, 1.5e-1
-
-    valid_indices = slot_idx != -1
-
-    for i in range(batch_size):
-        if valid_indices[i] > 0:
-            torch.testing.assert_close(
-                kv_caches[i], kv_caches_copy[i], rtol=rtol, atol=atol
-            )
-
-    torch.testing.assert_close(triton_masked, reference_masked, rtol=rtol, atol=atol)
-
     assert triton_output.shape == (batch_size, num_heads * head_size)
+    torch.testing.assert_close(triton_output, reference_output, rtol=1e-5, atol=1e-6)
+    assert torch.equal(triton_output[2], torch.zeros_like(triton_output[2]))
+    torch.testing.assert_close(kv_caches, kv_caches_copy, rtol=1e-5, atol=1e-6)
+    assert torch.equal(kv_caches[2], kv_caches_copy[2])
 
 
 @pytest.mark.parametrize("batch_size", BATCH_SIZES)
