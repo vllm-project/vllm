@@ -335,13 +335,13 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             self._complete_transfer_if_read_by_all(send_meta)
 
     async def _handle_control_message(
-        self, identity: bytes, payload: bytes, sock: zmq.asyncio.Socket
+        self, identity: bytes, metadata_bytes: bytes, sock: zmq.asyncio.Socket
     ) -> bool:
         """Handle lease traffic ahead of the queued pull requests."""
-        if await super()._handle_control_message(identity, payload, sock):
+        if await super()._handle_control_message(identity, metadata_bytes, sock):
             return True
         try:
-            message = self._pull_message_decoder.decode(payload)
+            message = self._pull_message_decoder.decode(metadata_bytes)
         except msgspec.DecodeError:
             # Leave it to the worker, which names the protocol mismatch.
             return False
@@ -354,10 +354,10 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         return False
 
     async def _handle_side_channel_message(
-        self, identity: bytes, payload: bytes, sock: zmq.asyncio.Socket
+        self, identity: bytes, metadata_bytes: bytes, sock: zmq.asyncio.Socket
     ) -> None:
         try:
-            message = self._pull_message_decoder.decode(payload)
+            message = self._pull_message_decoder.decode(metadata_bytes)
         except msgspec.DecodeError as e:
             # Name the mismatch for the peer instead of handing it a raw
             # decoding failure.

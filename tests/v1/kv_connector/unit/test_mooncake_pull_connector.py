@@ -14,7 +14,7 @@ import ctypes
 import inspect
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from dataclasses import dataclass
 from typing import Any, cast
 from unittest.mock import patch
@@ -164,7 +164,7 @@ def _cpu_device():
 @contextlib.contextmanager
 def patch_pull_worker_dependencies(
     tp_size: int = 1, tp_ranks: list[int] | None = None
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     """Patch everything a pull worker needs from the distributed runtime."""
     rank_patch = (
         patch(f"{BASE_WORKER}.get_tensor_model_parallel_rank", side_effect=tp_ranks)
@@ -378,7 +378,7 @@ def region(
 @contextlib.contextmanager
 def decoder_worker(
     kv_cache_config: KVCacheConfig | None = None,
-) -> Iterator[MooncakePullConnectorWorker]:
+) -> Generator[MooncakePullConnectorWorker, None, None]:
     vllm_config = create_vllm_config(
         kv_connector="MooncakePullConnector", kv_role="kv_consumer"
     )
@@ -463,7 +463,7 @@ def pair_factory(
     producer_tp_ranks: list[int] | None = None,
     num_producer_blocks: int = 8,
     num_decoder_blocks: int = 32,
-) -> Iterator[Pair]:
+) -> Generator[Pair, None, None]:
     """Build a registered producer/decoder pair and tear every worker down."""
     producer_page = page_bytes(producer_kv_heads, producer_block_size)
     decoder_page = page_bytes(decoder_kv_heads, decoder_block_size)
