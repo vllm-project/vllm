@@ -1,22 +1,6 @@
 {
   "version": 0,
   "files": {
-    "tests/benchmarks/test_audio_dataset.py": [
-      {
-        "rule": "not-iterable",
-        "startColumn": 25,
-        "endColumn": 61,
-        "lineCount": 1
-      }
-    ],
-    "tests/benchmarks/test_responses_request_func.py": [
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 41,
-        "endColumn": 65,
-        "lineCount": 1
-      }
-    ],
     "tests/benchmarks/test_sampling_params.py": [
       {
         "rule": "incompatible-method-override",
