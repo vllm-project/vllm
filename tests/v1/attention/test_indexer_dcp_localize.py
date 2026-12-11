@@ -1369,7 +1369,7 @@ def test_rocm_dcp_topk_merge_matches_global_topk(
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")
 @pytest.mark.parametrize(
     "kv_dtype,num_heads",
-    [("bf16", 16), ("bf16", 64), ("bf16", 128), ("fp8", 128)],
+    [("bf16", 16), ("bf16", 64), ("bf16", 128), ("fp8", 64), ("fp8", 128)],
 )
 @pytest.mark.parametrize(("world", "interleave"), [(2, 16), (4, 1)])
 @torch.inference_mode()
