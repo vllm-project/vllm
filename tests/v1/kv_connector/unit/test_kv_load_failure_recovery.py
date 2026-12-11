@@ -433,14 +433,15 @@ def test_block_level_load_failure_fails_closed_with_multiple_groups():
         scheduler._handle_invalid_blocks({1})
 
 
-def test_sync_load_failure_shared_with_a_request_scheduled_next():
-    """A request scheduled while a sync load is in flight can hit the loaded
-    blocks as its prefix. When the load fails, the tokens it computed from them
-    are recomputed rather than kept without output."""
+def test_sync_load_failure_drops_in_flight_steps():
+    """With async scheduling, the step after a sync load is in flight when the
+    load fails: it runs the loader's next token and a request that hits the
+    loaded blocks as its prefix. Its tokens are dropped, and both requests
+    recompute what they computed from the failed block."""
     vllm_config = create_vllm_config(kv_load_failure_policy="recompute")
     vllm_config.scheduler_config.async_scheduling = True
     scheduler = create_scheduler(vllm_config)
-    loader = create_request(num_tokens=64, common_prefix_len=48)
+    loader = create_request(num_tokens=64, common_prefix_len=48, max_tokens=2)
     reader = create_request(num_tokens=80, common_prefix_len=48, max_tokens=2)
     scheduler.connector = create_mock_connector()
     scheduler.connector.get_num_new_matched_tokens.side_effect = (
@@ -466,5 +467,6 @@ def test_sync_load_failure_shared_with_a_request_scheduled_next():
             output, create_model_runner_output(reqs, token_id=token_id)
         )
         output = scheduler.schedule()
-    # The token of the step that read the failed block is dropped.
-    assert reader.is_finished() and 100 not in reader.output_token_ids
+    # The tokens of the step that read the failed block are dropped.
+    for request in (loader, reader):
+        assert request.is_finished() and 100 not in request.output_token_ids
