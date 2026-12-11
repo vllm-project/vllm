@@ -2437,6 +2437,163 @@ def test_flashinfer_nvfp4_decode_correctness(
     torch.testing.assert_close(output, reference[rows], atol=2e-2, rtol=2e-2)
 
 
+def test_flashinfer_nvfp4_xqa_warmup_keys():
+    """Verify NVFP4 XQA warmup keys enumerate every speculative decode width."""
+    from vllm.v1.attention.backends.flashinfer import (
+        _FLASHINFER_NVFP4_XQA_DECODE_KERNEL,
+    )
+
+    base_kwargs = {
+        "q_dtype": torch.bfloat16,
+        "num_qo_heads": 32,
+        "num_kv_heads": 8,
+        "head_dim": 128,
+        "page_size": 64,
+    }
+    single = _FLASHINFER_NVFP4_XQA_DECODE_KERNEL.get_warmup_keys(
+        use_sliding_windows=(False,),
+        max_q_len=1,
+        **base_kwargs,
+    )
+    assert [(k.q_len, k.ragged, k.use_sliding_window) for k in single] == [
+        (1, False, False)
+    ]
+
+    spec = _FLASHINFER_NVFP4_XQA_DECODE_KERNEL.get_warmup_keys(
+        use_sliding_windows=(False, True),
+        max_q_len=6,
+        **base_kwargs,
+    )
+    assert len(spec) == 2 * (1 + 5 * 2)
+    assert any(k.q_len == 4 and not k.ragged and not k.use_sliding_window for k in spec)
+    assert any(k.q_len == 4 and k.ragged and k.use_sliding_window for k in spec)
+
+
+@pytest.mark.skipif(
+    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
+    or not current_platform.is_device_capability_family(120),
+    reason="FlashInfer NVFP4 XQA decode needs SM12x.",
+)
+def test_flashinfer_nvfp4_xqa_jit_warmup_loads_every_spec_decode_module(
+    default_vllm_config,
+):
+    """After NVFP4 XQA JIT warmup, intermediate uniform and ragged spec-decode
+    batches load no new XQA module on SM12x."""
+    import unittest.mock
+
+    from flashinfer.xqa import _get_xqa_module_cached
+
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.v1.attention.backends import flashinfer as fi
+    from vllm.v1.attention.backends.utils import PerLayerParameters
+
+    seq_lens, bs, d = [40, 300, 1027], 64, 128
+    config = create_vllm_config(
+        model_name="Qwen/Qwen3-0.6B",
+        max_model_len=max(seq_lens),
+        block_size=bs,
+    )
+    config.model_config.model_arch_config = replace(
+        config.model_config.model_arch_config,
+        total_num_attention_heads=32,
+        total_num_kv_heads=8,
+        head_size=d,
+    )
+    config.cache_config.cache_dtype = "nvfp4"
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=5
+    )
+    spec = AttentionSpec(
+        block_size=bs,
+        num_kv_heads=8,
+        head_size=d,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4,
+    )
+    device = torch.device(f"{DEVICE_TYPE}:0")
+    mock_params = lambda *args: {  # noqa: E731
+        "layer.0": PerLayerParameters(
+            window_left=-1, logits_soft_cap=0.0, sm_scale=d**-0.5
+        )
+    }
+
+    config.kernel_config.enable_jit_warmup = False
+    disabled_registry = JitWarmupRegistry(config)
+    with (
+        disabled_registry.activate(),
+        set_current_vllm_config(config),
+        unittest.mock.patch.object(fi, "get_per_layer_parameters", mock_params),
+    ):
+        fi.FlashInferMetadataBuilder(spec, ["layer.0"], config, device)
+    assert len(disabled_registry) == 0
+
+    config.kernel_config.enable_jit_warmup = True
+    registry = JitWarmupRegistry(config)
+    with (
+        registry.activate(),
+        set_current_vllm_config(config),
+        unittest.mock.patch.object(fi, "get_per_layer_parameters", mock_params),
+    ):
+        builder = fi.FlashInferMetadataBuilder(spec, ["layer.0"], config, device)
+    assert builder.use_xqa and builder.is_kvcache_nvfp4 and len(registry) == 1
+    registry.warmup()
+    misses = _get_xqa_module_cached.cache_info().misses
+
+    pages = [0] + [cdiv(s, bs) for s in seq_lens[:-1]]
+    starts = 1 + torch.tensor(pages).cumsum(0)
+    max_pages = cdiv(max(seq_lens), bs)
+    block_table = (starts[:, None] + torch.arange(max_pages)).int().to(device)
+    full_dim = nvfp4_kv_cache_full_dim(d)
+    kv_cache = torch.zeros(
+        int(starts[-1]) + max_pages, bs, 16, full_dim, dtype=torch.uint8, device=device
+    ).transpose(1, 2)
+    q, k, v = (
+        torch.randn(sum(seq_lens), h, d).bfloat16().to(device) for h in (32, 8, 8)
+    )
+
+    def run(query_lens):
+        req = torch.repeat_interleave(torch.arange(3), torch.tensor(query_lens))
+        pos = torch.cat([torch.arange(s - n, s) for s, n in zip(seq_lens, query_lens)])
+        rows = pos + torch.tensor([0, *seq_lens]).cumsum(0)[req]
+        metadata = replace(
+            create_common_attn_metadata(BatchSpec(seq_lens, query_lens), bs, device),
+            block_table_tensor=block_table,
+            slot_mapping=(starts[req] * bs + pos).to(device),
+        )
+        with set_current_vllm_config(config):
+            return rows, run_attention_backend(
+                AttentionBackendEnum.FLASHINFER,
+                spec,
+                ["layer.0"],
+                config,
+                device,
+                metadata,
+                q[rows],
+                k[rows],
+                v[rows],
+                kv_cache,
+                kv_cache_dtype="nvfp4",
+                layer_k_scale=0.02,
+                layer_v_scale=0.03,
+            )
+
+    _, reference = run(seq_lens)
+    with unittest.mock.patch.object(
+        fi,
+        "flashinfer_xqa_batch_decode_with_kv_cache",
+        wraps=fi.flashinfer_xqa_batch_decode_with_kv_cache,
+    ) as xqa_decode:
+        uniform_rows, uniform_out = run([4, 4, 4])
+        ragged_rows, ragged_out = run([4, 1, 2])
+
+    assert xqa_decode.call_count == 2
+    assert _get_xqa_module_cached.cache_info().misses == misses
+    torch.testing.assert_close(
+        uniform_out, reference[uniform_rows], atol=2e-2, rtol=2e-2
+    )
+    torch.testing.assert_close(ragged_out, reference[ragged_rows], atol=2e-2, rtol=2e-2)
+
+
 @pytest.mark.skipif(
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST
     or current_platform.has_device_capability(90),
