@@ -125,7 +125,7 @@ class HYV4DecoderLayer(nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.config = config
-        self.enable_ihc = getattr(config, "enable_ihc", False)
+        self.enable_ihc = getattr(config, "enable_ihc", True)
         self.defer_reduction = ihc_sequence_parallel and self.enable_ihc
         layer_idx = int(prefix.split(".")[-1])
         self.layer_idx = layer_idx
@@ -308,7 +308,7 @@ class HYV4Model(nn.Module):
             self.topk_indices_buffer = None
         self.config = config
         self.quant_config = quant_config
-        self.enable_ihc = getattr(config, "enable_ihc", False)
+        self.enable_ihc = getattr(config, "enable_ihc", True)
         self.ihc_sequence_parallel = ihc_sequence_parallel_enabled(
             vllm_config, self.supports_ihc_sequence_parallel
         )
@@ -644,7 +644,7 @@ class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
         )
         if get_pp_group().is_last_rank:
             # The head stays in the model dtype; ``enable_lm_head_fp32`` is
-            # surfaced as ``head_dtype`` on the config (see HYV4Config), which
+            # surfaced as ``head_dtype`` (see ``HYV4ForCausalLMConfig``), which
             # makes LogitsProcessor accumulate the projection straight into
             # fp32 instead of materializing an fp32 copy of the weight.
             self.lm_head = ParallelLMHead(

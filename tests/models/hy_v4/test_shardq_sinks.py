@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.multiprocessing as mp
+from transformers import HYV4Config
 
 from vllm.config import (
     AttentionConfig,
@@ -26,7 +27,6 @@ from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
 from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl
 from vllm.platforms import current_platform
-from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager

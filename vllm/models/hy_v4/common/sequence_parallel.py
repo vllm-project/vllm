@@ -11,7 +11,7 @@ def ihc_sequence_parallel_enabled(vllm_config: VllmConfig, supported: bool) -> b
     parallel_config = vllm_config.parallel_config
     speculative_config = vllm_config.speculative_config
     return (
-        getattr(vllm_config.model_config.hf_text_config, "enable_ihc", False)
+        getattr(vllm_config.model_config.hf_text_config, "enable_ihc", True)
         and supported
         and parallel_config.tensor_parallel_size > 1
         and parallel_config.data_parallel_size == 1

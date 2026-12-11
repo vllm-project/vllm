@@ -1097,6 +1097,16 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             configure_dense_draft(vllm_config.speculative_config, hf_text_config)
 
 
+class HYV4ForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        hf_config = model_config.hf_config
+        if getattr(hf_config, "head_dtype", None) is None and getattr(
+            model_config.hf_text_config, "enable_lm_head_fp32", True
+        ):
+            hf_config.head_dtype = "float32"
+
+
 class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2104,6 +2114,11 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,
     "GptOssForCausalLM": GptOssForCausalLMConfig,
     "HrmTextForCausalLM": HrmTextForCausalLMConfig,
+    "HYV4ForCausalLM": HYV4ForCausalLMConfig,
+    "HYV4FlashForCausalLM": HYV4ForCausalLMConfig,
+    "HYV4FlashVLForConditionalGeneration": HYV4ForCausalLMConfig,
+    "HYV4MTPModel": HYV4ForCausalLMConfig,
+    "HYV4VLForConditionalGeneration": HYV4ForCausalLMConfig,
     "LongcatFlashNgramForCausalLM": LongcatFlashNgramForCausalLMConfig,
     "GteForSequenceClassification": GteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,

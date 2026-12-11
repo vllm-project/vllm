@@ -228,9 +228,10 @@ def test_layers_run_post_and_head_on_the_boundary(
     """A lone post step and the last post with the head and final norm run on
     the boundary op, matching the unfused layers. The head gate is loaded in
     place after construction, as the weight loader does."""
+    from transformers import HYV4Config
+
     from vllm.model_executor.layers.layernorm import RMSNorm
     from vllm.models.hy_v4.nvidia.hc import HYV4HCHeadLayer, HYV4HCLayer
-    from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
     config = HYV4Config(hidden_size=hidden_size)
     xa, residual, post, *_ = _inputs(num_tokens, hidden_size, offset_views=False)

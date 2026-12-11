@@ -4,9 +4,10 @@
 
 from copy import deepcopy
 
+from transformers import HYV4Config
+
 from vllm.models.hy_v4.dfly_config import HYV4DFlySpeculatorConfig
 from vllm.models.hy_v4_flash.configs import SPARSE_ATTENTION
-from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 
 class HYV4FlashDFlySpeculatorConfig(HYV4DFlySpeculatorConfig):
