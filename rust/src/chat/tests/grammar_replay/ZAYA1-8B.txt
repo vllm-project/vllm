@@ -1,0 +1,7 @@
+# none_schema (from_token_zero)
+sequence
+  sequence
+    tokens excluding [`</think>`, `<zyphra_tool_call>`]
+    token `</think>`
+    `\n\n`
+  json({ answer: string })

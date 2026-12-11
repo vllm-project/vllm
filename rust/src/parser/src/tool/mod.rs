@@ -22,6 +22,7 @@ mod seed_oss;
 mod step5;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_utils;
+mod zaya;
 use std::collections::{BTreeMap, btree_map};
 use std::sync::Once;
 
@@ -54,6 +55,7 @@ use xgrammar_structural_tag::ToolChoice;
 pub use xgrammar_structural_tag::builders::StructuralTagBuilder;
 use xgrammar_structural_tag::format::Format;
 use xgrammar_structural_tag::tool::{AllowedToolsMode, ToolChoiceValue};
+pub use zaya::ZayaToolParser;
 
 use crate::output_grammar::{self, OutputGrammarContext, ToolStrictLevel};
 use crate::utils;

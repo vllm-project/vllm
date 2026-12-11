@@ -538,6 +538,33 @@ impl RoundtripCase {
         }
     }
 
+    /// ZAYA1 with `<think>` / `</think>` reasoning tags and XML tool calls in
+    /// `<zyphra_tool_call>` wrappers.
+    fn zaya() -> Self {
+        Self {
+            model_id: "Zyphra/ZAYA1-8B",
+            assistant_stop_suffix: "<|im_end|>\n",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            thinking_behavior: ThinkingBehavior::Toggleable { default: true },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            // The ZAYA1 tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
+        }
+    }
+
+    /// ZAYA1.5, whose template defaults to hybrid thinking: the generation
+    /// prompt ends with a bare `<think>`, and thinking off renders
+    /// `<think></think>\n\n`.
+    fn zaya15() -> Self {
+        Self {
+            model_id: "Zyphra/ZAYA1.5-8B-Diffusion",
+            ..Self::zaya()
+        }
+    }
+
     /// Nemotron V3 with `<think>` / `</think>` reasoning tags.
     fn nemotron_v3() -> Self {
         Self {
@@ -652,6 +679,8 @@ roundtrip_tests! {
     seed_oss => [reasoning_and_content, tool_call_mix],
     step3p5 => [reasoning_and_content],
     step5 => [reasoning_and_content, tool_call_mix],
+    zaya => [reasoning_and_content, tool_call_mix],
+    zaya15 => [reasoning_and_content, tool_call_mix],
     nemotron_v3 => [reasoning_and_content],
     gemma4 => [tool_call_mix], // Gemma4 strips reasoning in history if there's no tool call
     gemma4_hf => [tool_call_mix],
