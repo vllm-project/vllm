@@ -83,7 +83,6 @@ def test_mrv2_kv_pool_only_wraps_backing_allocation(monkeypatch, hisparse) -> No
         {},
         SimpleNamespace(kv_cache_groups=[]),
         torch.device("cpu"),
-        [],
         config,
         kv_cache_allocation_context=scope,
         block_tables=SimpleNamespace(),

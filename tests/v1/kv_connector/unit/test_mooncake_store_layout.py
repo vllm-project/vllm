@@ -302,28 +302,6 @@ def test_rank_local_descriptors_handle_empty_and_invalid_chunks():
         layout.prepare_values([(0, BLOCK_SIZE + 1)], [0, 1], [0])
 
 
-def test_rank_local_registers_padded_kernel_blocks_as_one_region():
-    # Merged DSA cache (Kimi K3.1): 64-token kernel blocks of 64 x 788 B, each
-    # padded to 50512 B, 17 per manager block, grouped to manager blocks.
-    num_blocks, ratio, unit, padded = 4, 17, 64 * 788, 50_512
-    raw = torch.zeros(num_blocks * ratio * padded, dtype=torch.uint8)
-    cache = raw.as_strided((num_blocks * ratio, 1, 64, 788), (padded, unit, 788, 1))
-    layout = RankLocalStoreLayout(
-        KeyMetadata("test-model", 0, 0, 0, (0, 1)), 1088, 1088
-    )
-
-    layout.register_kv_caches([cache], num_blocks)
-
-    # One region of whole manager blocks, so a block's put never spills into
-    # the next block.
-    assert layout.kv_caches_base_addr == [raw.data_ptr()]
-    assert layout.block_stride == [ratio * padded]
-    # Stored up to the last kernel block's data, skipping its tail padding.
-    assert layout.block_len == [(ratio - 1) * padded + unit]
-    addrs, sizes, _ = layout.prepare_values([(0, 1088)], [num_blocks - 1], [0])
-    assert addrs[0][0] + sizes[0][0] == raw.data_ptr() + raw.numel() - (padded - unit)
-
-
 def test_rank_local_splits_interleaved_blocks_per_head():
     # K and V of all blocks in separate planes: a block is not stride-compact.
     num_blocks = 4
@@ -794,10 +772,10 @@ def test_attention_store_chunk_is_independent_of_k3_local_pages():
 
 @pytest.mark.parametrize("layout_cls", [HeadMajorStoreLayout, TokenMajorStoreLayout])
 @pytest.mark.parametrize("chunk_size", [3, 4])
-def test_chunk_descriptors_preserve_order_across_kernel_blocks(layout_cls, chunk_size):
-    cache = torch.empty((3, 3, 4, 4, 4), dtype=torch.float16)
+def test_chunk_descriptors_preserve_order(layout_cls, chunk_size):
+    cache = torch.empty((3, 4, 12, 4), dtype=torch.float16)
     if layout_cls is TokenMajorStoreLayout:
-        cache = cache.transpose(2, 3)
+        cache = torch.empty((3, 12, 4, 4), dtype=torch.float16).transpose(1, 2)
     cache.copy_(torch.arange(cache.numel(), dtype=cache.dtype).reshape(cache.shape))
     layout = layout_cls(
         KeyMetadata("test-model", 1, 0, 0, (0, 1)),
@@ -824,7 +802,7 @@ def test_chunk_descriptors_preserve_order_across_kernel_blocks(layout_cls, chunk
     for start, shard, block, addresses, lengths in zip(
         starts, shards, blocks, addrs, sizes, strict=True
     ):
-        logical = cache[block].permute(1, 0, 2, 3).reshape(4, 12, 4)
+        logical = cache[block]
         head_start = (shard - 2) * 2
         offset = start % 12
         expected = logical[head_start : head_start + 2, offset : offset + chunk_size]
@@ -834,8 +812,8 @@ def test_chunk_descriptors_preserve_order_across_kernel_blocks(layout_cls, chunk
         assert _read_segments(addresses, lengths) == expected_bytes
 
 
-def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, group_kernel_blocks
+def test_tp_shared_layout_handles_compressed_states():
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     spec = MLAAttentionSpec(
         block_size=16,
@@ -845,8 +823,7 @@ def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
         tokens_per_state=4,
         model_version="deepseek_v4",
     )
-    cache = torch.arange(2 * 4 * 8, dtype=torch.uint8).view(8, 1, 1, 8)
-    cache = group_kernel_blocks(cache, num_blocks=2)
+    cache = torch.arange(2 * 4 * 8, dtype=torch.uint8).view(2, 1, 4, 8)
     metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
     layout = HeadMajorStoreLayout(
         metadata,
@@ -861,5 +838,5 @@ def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
     layout.register_kv_caches([cache], num_blocks=2)
     addrs, sizes, _ = layout.prepare_values([(0, 16)], [0], [0])
 
-    assert sizes == [[8, 8, 8, 8]]
+    assert sizes == [[32]]
     assert _read_segments(addrs[0], sizes[0]) == bytes(range(32))

@@ -21,24 +21,8 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import BlockHash
-from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, group_kernel_blocks
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
-
-
-def group_compact_kernel_blocks(
-    cache: torch.Tensor, num_blocks: int
-) -> tuple[torch.Tensor, bool]:
-    """Group a layer cache to `num_blocks` manager blocks and report whether
-    each manager block is one gapless byte run (moves as one region).
-
-    Decided on the kernel-block view, before grouping: a manager block is a run
-    of consecutive kernel blocks, so it is compact whenever each kernel block
-    is. The grouped `cache[0]` alone cannot tell: tail padding in every
-    kernel block makes it non-dense although no other block's data sits in the
-    gaps.
-    """
-    compact = is_non_overlapping_and_dense(cache[0])
-    return group_kernel_blocks(cache, num_blocks), compact
 
 
 def _schema_fingerprint(parts: tuple[object, ...]) -> str:
@@ -204,13 +188,12 @@ def _object_order(
 
 
 def _layer_block_segments(
-    cache: torch.Tensor, num_blocks: int
+    cache: torch.Tensor,
 ) -> tuple[list[tuple[int, int, int]], bool]:
     """Gapless byte runs of one layer's block, as (address in block 0, block
     stride, length), and whether the block is one such run."""
-    cache, block_compact = group_compact_kernel_blocks(cache, num_blocks)
     element_size = cache.element_size()
-    if not block_compact:
+    if not is_non_overlapping_and_dense(cache[0]):
         # One run per head, copying only that head's block (in a
         # block-outermost buffer the block stride spans every head).
         segments = []
@@ -225,8 +208,7 @@ def _layer_block_segments(
                 )
             )
         return segments, False
-    # Up to the last byte of this layer's block: a grouped manager block can
-    # be compact yet gapped by kernel-block tail padding.
+    # Up to the last byte of this layer's block.
     block = cache[0]
     block_bytes = (
         sum((n - 1) * s for n, s in zip(block.shape, block.stride())) + 1
@@ -304,7 +286,7 @@ class RankLocalStoreLayout(StoreLayout):
                 block_lens[index] = max(block_lens[index], block_len)
 
         for cache in kv_caches:
-            segments, block_compact = _layer_block_segments(cache, num_blocks)
+            segments, block_compact = _layer_block_segments(cache)
             storage = cache.untyped_storage()
             addr, block_stride, block_len = segments[0]
             if block_compact and block_stride * num_blocks == storage.nbytes():
@@ -425,7 +407,7 @@ class LayerRangeStoreLayout(RankLocalStoreLayout):
             cache = kv_caches[cache_index]
             buffer = cache.untyped_storage().data_ptr()
             segments = ranges[range_index]
-            layer_segments, _ = _layer_block_segments(cache, num_blocks)
+            layer_segments, _ = _layer_block_segments(cache)
             for addr, block_stride, length in layer_segments:
                 last = segments[-1] if segments else None
                 if (
@@ -647,10 +629,8 @@ class TPShardedStoreLayout(StoreLayout):
 
 class _AttentionCache(NamedTuple):
     block_stride: int
-    kernel_stride: int
     head_stride: int
     state_stride: int
-    kernel_blocks: int
     num_states: int
     content_bytes: int
     num_heads: int
@@ -768,21 +748,18 @@ class AttentionStoreLayout(TPShardedStoreLayout):
     def _cache_strides(
         cache: torch.Tensor, spec: AttentionSpec, num_blocks: int
     ) -> _AttentionCache:
-        if cache.ndim == 4:
-            cache = cache.unsqueeze(1)
-        if cache.ndim != 5 or cache.shape[0] != num_blocks:
+        if cache.ndim != 4 or cache.shape[0] != num_blocks:
             raise ValueError(
                 "TP-shared attention cache needs logical shape "
-                "(blocks, kernel_blocks, heads, states, content)"
+                "(blocks, heads, states, content)"
             )
-        _, kernel_blocks, num_heads, num_states, content = cache.shape
+        _, num_heads, num_states, content = cache.shape
         if num_heads != spec.num_heads:
             raise ValueError("Attention cache head slots do not match its spec")
-        expected_states = spec.get_num_kernel_states(spec.block_size)
-        if kernel_blocks * num_states != expected_states:
+        if num_states != spec.num_states:
             raise ValueError("Attention cache state count does not match its spec")
         element_size = cache.element_size()
-        block_stride, kernel_stride, head_stride, state_stride, content_stride = (
+        block_stride, head_stride, state_stride, content_stride = (
             stride * element_size for stride in cache.stride()
         )
         content_bytes = content * element_size
@@ -793,10 +770,8 @@ class AttentionStoreLayout(TPShardedStoreLayout):
             raise ValueError("TP-shared Mooncake store requires packed KV content")
         return _AttentionCache(
             block_stride,
-            kernel_stride,
             head_stride,
             state_stride,
-            kernel_blocks,
             num_states,
             content_bytes,
             num_heads,
@@ -830,7 +805,7 @@ class AttentionStoreLayout(TPShardedStoreLayout):
                 state_start, state_end = self._state_range(
                     spec, self.store_chunk_size, chunk_index
                 )
-                if state_end > strides.kernel_blocks * strides.num_states:
+                if state_end > strides.num_states:
                     raise ValueError("Store chunk exceeds the local attention block")
                 for local_shard in range(self.shards_per_rank):
                     addr_bases, block_strides, sizes = chunk_templates[
@@ -873,17 +848,10 @@ class HeadMajorStoreLayout(AttentionStoreLayout):
                 "TP-shared Mooncake store requires a packed head-major layout"
             )
         for head_index in range(head_start, head_start + self.heads_per_store_shard):
-            state_index = state_start
-            while state_index < state_end:
-                kernel_index, state_in_kernel = divmod(state_index, cache.num_states)
-                count = min(state_end - state_index, cache.num_states - state_in_kernel)
-                yield (
-                    kernel_index * cache.kernel_stride
-                    + head_index * cache.head_stride
-                    + state_in_kernel * cache.state_stride,
-                    count * cache.content_bytes,
-                )
-                state_index += count
+            yield (
+                head_index * cache.head_stride + state_start * cache.state_stride,
+                (state_end - state_start) * cache.content_bytes,
+            )
 
 
 class TokenMajorStoreLayout(AttentionStoreLayout):
@@ -906,11 +874,8 @@ class TokenMajorStoreLayout(AttentionStoreLayout):
                 "TP-shared Mooncake store requires a packed token-major layout"
             )
         for state_index in range(state_start, state_end):
-            kernel_index, state_in_kernel = divmod(state_index, cache.num_states)
             yield (
-                kernel_index * cache.kernel_stride
-                + state_in_kernel * cache.state_stride
-                + head_start * cache.head_stride,
+                state_index * cache.state_stride + head_start * cache.head_stride,
                 self.heads_per_store_shard * cache.content_bytes,
             )
 

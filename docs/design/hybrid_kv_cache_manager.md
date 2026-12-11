@@ -23,140 +23,90 @@ To serve these models efficiently, our [KVCacheManager][vllm.v1.core.kv_cache_ma
 ## Definitions
 
 1. **kv hidden size**: The number of bytes to store one token's KV cache for a single layer.
-2. **block**: the memory reserved for kv cache are divided into multiple *blocks* with the same *page size* (defined below)
-3. **block size**: number of tokens inside a block
-4. **page size**: the physical memory size of a block, defined as:
+2. **block size**: number of tokens inside a block. Each KV cache group (see below) has its own block size.
+3. **page size**: the bytes of one block of one layer, `KVCacheSpec.page_size_bytes` in the code. For an attention layer, it is:
 
     $$
-    \text{num_layers} \times \text{block_size} \times \text{kv_hidden_size}
+    \text{block_size} \times \text{kv_hidden_size}
     $$
 
-    `num_layers` doesn't mean the total number of layers in the model. The exact number depends on the context in this doc.
+    For a Mamba layer, it is the size of one state.
 
-    !!! note
-        This is different from `KVCacheSpec.page_size_bytes` in the code, which is defined as:
-
-        $$
-        \text{block_size} \times \text{kv_hidden_size}
-        $$
+4. **slab**: the unit the KV cache memory is divided into. All slabs have the same size. The KV cache group that takes a slab cuts it into its own number of blocks, `blocks_per_slab`.
 
 ## Allocation
 
 ### High level idea
 
-We use a single memory pool for all layer types. The memory pool is split into multiple blocks with the same page size. [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] allocates different numbers of blocks to different layers according to its attention type.
+We use a single memory pool for all layer types, divided into equal slabs. Each KV cache group allocates from its own [BlockPool][vllm.v1.core.block_pool.BlockPool], and all block pools take slabs from one [SlabPool][vllm.v1.core.block_pool.SlabPool]. A group takes a whole slab and cuts it into `blocks_per_slab` blocks, so groups don't need the same page size: each attention layer keeps a block size its backend supports, and a Mamba layer stores one state per slab.
 
-The core challenge is ensuring every layer type uses the same **page size**.  For full-attention-only models, the page size is straightforward, defined as:
+![Slab pool](../assets/design/hybrid_kv_cache_manager/slab_pool-light.svg#only-light)
+![Slab pool](../assets/design/hybrid_kv_cache_manager/slab_pool-dark.svg#only-dark)
 
-$$
-\text{page_size} = \text{block_size} \times \text{num_hidden_layers} \times \text{kv_hidden_size}
-$$
+In the figure, the full attention group takes 4 blocks per slab and the Mamba group takes 1. Block IDs are local to their group: block `b` lives in slab `b // blocks_per_slab`, so slab 1 holds full attention blocks 4-7. Slab 0 is never allocated: block 0 of every group is the null block.
 
-However, in hybrid models, `num_hidden_layers` varies by attention type, which would normally produce mismatched page sizes. The cases below show how we unify them.
+The slab pool counts the referenced blocks and the cached blocks of each slab. A slab is in use while any of its blocks is referenced, and free once none is. A free slab keeps its cached blocks, which prefix caching can still hit, until a group takes the slab again; slab 4 above is such a slab. A block pool reaches the slabs through three calls: `claim` takes a free slab for new blocks, `hold` references a block of a slab again (for example on a prefix-cache hit), and `release` drops a reference when a block is freed.
 
-### Case 1: toy model
+### KV cache groups
 
-Let's start with a toy example: a model has 1 full attention layer and 3 sliding window attention layers. All layers have the same `kv_hidden_size`.
+The layers are divided into *KV cache groups*. The layers of a group share one block table, so they must have:
 
-We let each block to hold `block_size` tokens for one layer, so:
+1. **The same attention type**, so they need the same number of blocks for a given request.
+2. **The same block size and DCP sharding.**
 
-$$
-\text{page_size} = \text{kv_hidden_size} \times \text{block_size}
-$$
+Before grouping, each attention layer takes the largest block size its attention backend supports that divides `--block-size`. Layers that end up with different block sizes land in different groups.
 
-[KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] allocates a different number of blocks to each layer.
+In a layer-outermost memory layout (see [Memory Layout](#memory-layout)), a slab has one region per layer of a group, and every group's slabs start at the first region. A group with fewer layers than another would leave regions of its slabs unused, so layers that could share a block table are split into groups of equal size, at most 8 per kind. The layers are dealt to the groups in turn, so each group gets an even share of every pipeline stage. Among the possible splits, the planner keeps the one in which a `max_model_len` request takes the fewest bytes.
 
-This case is only a toy example. For real models, please refer to the following cases.
+![Group split](../assets/design/hybrid_kv_cache_manager/group_split-light.svg#only-light)
+![Group split](../assets/design/hybrid_kv_cache_manager/group_split-dark.svg#only-dark)
 
-### Case 2: same `kv_hidden_size` and a regular pattern
-
-When the model has more layers, e.g., 20 sliding window attention layers and 10 full attention layers with the same `kv_hidden_size`. Calling the allocator once per layer (30 calls) is OK but becomes inefficient. As a solution, we group the allocation of layers that need the same number of blocks to reduce the number of calls.
-
-The grouping is feasible because there is usually a beautiful ratio between the number of different types of layers. For example:
-
-- Gemma-2: 1 sw : 1 full
-- Llama 4: 3 local : 1 full
-
-Our example can be regarded as 2 sw : 1 full. We can allocate blocks as if there are 2 sw and 1 full in the model, and repeat the result by 10 times to generate the `block_ids` for the 30 layers. The page size becomes:
-
-$$
-10 \times \text{kv_hidden_size} \times \text{block_size}
-$$
-
-Assume `block_size` 16, sliding window size 32, request length 112, then for the above example model, we need to allocate 11 blocks (0-6 for full, 7-8 for sw group 1, 9-10 for sw group 2).
-
-![Allocation Result](../assets/design/hybrid_kv_cache_manager/basic_grouping_example.png)
-
-Here, "/" denotes no block needed (sliding‑window layers don't need slots for early tokens).
-
-See the formal definition below. The layers are divided into multiple *KV Cache Groups* so that there is:
-
-1. **Identical attention type inside each group**: Each group only contains layers with the same attention type and thus need the same number of blocks for a given request. This enables layers in the same group share the same block ids without memory waste.
-2. **Identical page size across groups**: Because our memory pool only have one page size.
-
-Our example model is divided into 3 KV cache groups:
+For example, in a layer-outermost layout, a model with 10 full attention layers and 20 sliding window attention layers is divided into 3 KV cache groups:
 
 - Group 0: 10 full attention layers (full.0 - full.9)
-- Group 1: 10 sliding window attention layers (sw.0 - sw.9)
-- Group 2: 10 sliding window attention layers (sw.10 - sw.19)
+- Group 1: 10 sliding window attention layers (sw.0, sw.2, ..., sw.18)
+- Group 2: 10 sliding window attention layers (sw.1, sw.3, ..., sw.19)
 
-Obviously, it satisfies rule 1. For rule 2, all 3 groups have
-
-$$
-10 \times \text{kv_hidden_size} \times \text{block_size}
-$$
-
-as their page size.
-
-### Case 3: same `kv_hidden_size` and no regular pattern
-
-Unfortunately, not all models have such a beautiful ratio, and approach in Case 2 will produce too many small groups. For example, Gemma-3-27b has 52 sliding window attention layers and 10 full attention layers. With the constraints in case 2, it would be 26 sliding window groups and 5 full attention groups, each contains 2 layers. The allocation is still inefficient. To reduce the number of kv cache groups, we group layers using the smallest layer count among all attention types. For example, min(52, 10)=10 layers per group in Gemma-3-27b. Then the grouping result is:
-
-- Group 0: 10 full attention layers (full.0 - full.9)
-- Group 1: 10 sliding window attention layers (sw.0 - sw.9)
-- Group 2: 10 sliding window attention layers (sw.10 - sw.19)
-- Group 3: 10 sliding window attention layers (sw.20 - sw.29)
-- Group 4: 10 sliding window attention layers (sw.30 - sw.39)
-- Group 5: 10 sliding window attention layers (sw.40 - sw.49)
-- Group 6: 2 sliding window attention layers (sw.50 - sw.51) and 8 padding layers
-
-We will update this algorithm if this heuristic leads to a bad result when a new model comes out (e.g., 20 full + 30 sw, the group size should be 10 instead of 20).
-
-This case happens in Gemma-3 series models, and models in case 2 but with eagle speculative decoding which introduce one full attention layer. The solution has some memory waste and is not perfect. Please report any cases where padding overhead becomes unacceptable so we can refine the algorithm.
-
-### Case 4: different `kv_hidden_size` (mainly hybrid mamba models)
-
-Some architectures (e.g., Bamba, Minimax) interleave standard attention layers with Mamba layers, where each Mamba layer's state size per token can be much larger than the attention layers' `kv_hidden_size`. Because we only support a single page size across all groups, we must reconcile these differing hidden sizes.
-
-The current algorithm is:
-
-1. Increase the `block_size` of attention layers until
-
-    $$
-    \text{block_size} \times \text{kv_hidden_size}_{\text{att}} \ge \text{state_size}_{\text{mamba}}
-    $$
-
-2. Pad the mamba state per layer to
-
-    $$
-    \text{block_size} \times \text{kv_hidden_size}_{\text{att}}
-    $$
-
-3. Apply the grouping strategy in case 3.
-
-!!! note
-    This can lead to more than 400 `block_size` for attention layers, which is too large. Another padding strategy is to increase `block_size` until
-
-    $$
-    \text{block_size} \times \text{kv_hidden_size}_{\text{att}} \times \text{num_attn_layers} \ge \text{state_size}_{\text{mamba}}
-    $$
-
-    This padding strategy is still a work in progress.
-
-### Case 5: KV sharing
+In a block-outermost layout, a block holds all the layers of its group, so groups of different sizes waste no space. The same model gets one group per kind, and a slab holds one sliding window block or two full attention blocks.
 
 KV sharing refers to a layer using the KV cache of another layer, e.g., gemma-3n.
 In these models, [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] ignores all layers with kv sharing and only allocates KV cache for layers that need kv cache, and some patches are made in model runner to apply the allocation result to kv sharing layers.
+
+### Slab size
+
+The planner picks the slab size and every group's `blocks_per_slab` together. It tries every slab width that is a whole number of some group's blocks, from the largest block up to 4 times it, and keeps the width in which a `max_model_len` request takes the fewest bytes, each block taking its share of a slab. Full attention and sliding window groups can take several blocks per slab. Other groups, such as Mamba, take one block per slab.
+
+A group's block stride is the slab width divided by its `blocks_per_slab`, so a block can be followed by padding. The planner keeps a padded block as aligned as its bytes, up to the 16 bytes TMA loads need.
+
+For example, Qwen3-Next-80B-A3B-Instruct-FP8 on one GPU with a bfloat16 KV cache has 12 full attention layers and 36 Gated DeltaNet layers, a kind of Mamba layer. In its layer-outermost layout, the planner makes 4 groups of 12 layers: one full attention group and three Gated DeltaNet groups. Per layer, a Gated DeltaNet state takes 1,097,728 bytes and a 64-token full attention block takes 131,072 bytes. The slab is 9 attention blocks wide, 1,179,648 bytes per layer: the full attention group takes 9 blocks per slab, and each Gated DeltaNet state takes a slab with 80 KiB of padding.
+
+### Allocating blocks
+
+When a request needs new blocks in a group, the block pool first tries the block right after the request's last block: if it is free and in the same slab, the request's blocks stay contiguous. After that, `--slab-sharing-preference` decides where the remaining blocks come from:
+
+- `exclusive` (the default) prefers whole slabs, so that a slab is freed whole when its request finishes. It continues the request's own slab, evicting a cached block if needed, then takes free slabs, and only then uses free blocks in slabs that other requests of the group hold. Because Mamba states take a whole slab each, it stops taking free slabs early: once the free slabs are down to what the running requests' prefix-cached Mamba states need to grow by a few tokens, it uses free blocks in held slabs first.
+- `shared` prefers individual blocks: it uses uncached free blocks in slabs the group holds before it takes a free slab.
+
+![Allocation policy](../assets/design/hybrid_kv_cache_manager/allocation_policy-light.svg#only-light)
+![Allocation policy](../assets/design/hybrid_kv_cache_manager/allocation_policy-dark.svg#only-dark)
+
+When either policy has to evict, it compares a cached free block in a held slab with the next free slab, and evicts the one that was released first.
+
+### Eviction
+
+Free slabs wait in the slab pool's free slab queue, in eviction order:
+
+1. Slabs without cached blocks, so allocation takes them before it evicts anything.
+2. Slabs whose cached blocks were deprioritized, such as superseded Mamba states (see [Case 3](#case-3-mamba-models)).
+3. Slabs with cached blocks, in the order they were freed (LRU).
+
+Taking a free slab evicts every cached block in it. A slab in use can also contain cached free blocks, for example blocks a finished request left in a slab that another request still uses. The group reuses such a block alone, evicting only its contents.
+
+A prefix-cache hit on a block of a free slab takes the slab out of the free slab queue, and the slab's other free blocks become available to the group again.
+
+### Admission
+
+A request is scheduled only if every group can select its new blocks, and the free slabs cover the slabs it takes plus a watermark. The slabs it takes include free slabs that its prefix-cache hits take out of the free slab queue. The watermark applies to waiting and preempted requests while other requests are running, and it includes headroom for the running requests' prefix-cached Mamba states to grow. With `scheduler_reserve_full_isl` (the default), a new request must also fit a conservative bound on the slabs of its full prompt.
 
 ## Prefix caching
 
@@ -164,7 +114,7 @@ For simplicity, we assume `block_size=1` in this section.
 
 ### High level idea
 
-The block pool uses a dict similar to `tuple(block_hash, group_id) -> block` to cache the full blocks. That means the same tokens of different groups are cached and evicted independently.
+Each group's block pool uses a dict similar to `tuple(block_hash, group_id) -> block` to cache the full blocks. That means the same tokens of different groups are cached and evicted independently.
 
 When a new request comes in, we check the cache hit prefix of each group, and return the intersection of these groups as the cached prefix of the request. See below for the detailed algorithm for checking the cache hit of one group & performing the intersection.
 
@@ -204,13 +154,13 @@ It can be ensured that the resulting cache hit of sliding window attention layer
 
 The algorithm applies to models with exactly two attention types full attention + X, where X can be an arbitrary efficient attention algorithm like sliding window, llama 4 local attention, and mamba. It doesn't support models without full attention layers, and models with more than 2 types of attention. This is enough for most hybrid models at the moment of writing this doc.
 
-The second question is the cache eviction policy. All KV cache groups share a single `FreeKVCacheBlockQueue` organized into three eviction tiers: uncached blocks at the front, a middle deprioritized tier (FIFO, inserted before `_cached_head`), and normal LRU-cached blocks at the tail. Blocks normally enter the LRU tail when freed, either because the request is finished or the block is out of the sliding window.
+The second question is the cache eviction policy. All KV cache groups share the slab pool's free slab queue, described in [Eviction](#eviction). Blocks become eviction candidates when they are freed, either because the request is finished or the block is out of the sliding window.
 
 ### Case 3: mamba models
 
 Models with mamba layers + full attention layers support prefix caching via the full attention + X algorithm in case 2, with the Mamba state cached at block boundaries.
 
-Because recurrent checkpoints from older turns accumulate across every Mamba KV cache group, vLLM enables superseded-state deprioritization by default whenever prefix caching is active for Mamba groups. When a finished request caches a deeper Mamba tip past an earlier tip, the immediate predecessor (`t-1`) remains in normal LRU as a one-turn rollback fallback (and shared-prefix junctions or multi-branch fork points stay in normal LRU), while states two or more turns behind (`t-2` and older) are moved to the middle deprioritized tier. Deprioritized blocks keep their hashes until reused, so they are evicted after uncached blocks and before normal LRU-cached blocks (such as active full-attention KV blocks). See [Automatic Prefix Caching](../features/automatic_prefix_caching.md).
+Because recurrent checkpoints from older turns accumulate across every Mamba KV cache group, vLLM enables superseded-state deprioritization by default whenever prefix caching is active for Mamba groups. When a finished request caches a deeper Mamba tip past an earlier tip, the immediate predecessor (`t-1`) remains in normal LRU as a one-turn rollback fallback (and shared-prefix junctions or multi-branch fork points stay in normal LRU), while the free slabs of states two or more turns behind (`t-2` and older) are moved to the middle deprioritized tier of the free slab queue. Deprioritized slabs keep their cached states until reused, so they are evicted after uncached slabs and before normal LRU-cached slabs (such as slabs of active full-attention KV blocks). See [Automatic Prefix Caching](../features/automatic_prefix_caching.md).
 
 ## Implementation
 
@@ -225,7 +175,7 @@ The `KVCacheManager` is organized into 3 layers:
     - **[KVCacheCoordinatorNoPrefixCache][vllm.v1.core.kv_cache_coordinator.KVCacheCoordinatorNoPrefixCache]**: Used when prefix caching is disabled.
     - **[UnitaryKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.UnitaryKVCacheCoordinator]**: If only one KV cache group. The prefix caching logic is simplified as no intersection is needed.
     - **[HybridKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator]**: Handles exactly two KV cache groups (must include one full‑attention group plus one other efficient‑attention group). Other cases are not implemented. You can disable prefix caching to use the KVCacheCoordinatorNoPrefixCache.
-- **[SingleTypeKVCacheManager][vllm.v1.core.single_type_kv_cache_manager.SingleTypeKVCacheManager]**: Each instance manages allocation and prefix caching for one KV cache group, implementing the attention‑type–specific logic (e.g., full attention, sliding window, Mamba).
+- **[SingleTypeKVCacheManager][vllm.v1.core.single_type_kv_cache_manager.SingleTypeKVCacheManager]**: Each instance manages allocation and prefix caching for one KV cache group, implementing the attention‑type–specific logic (e.g., full attention, sliding window, Mamba). Each has its own `BlockPool`, and all of them share one `SlabPool`.
 
 The blue box in the above figure shows the case with 10 full attention layers and 20 sliding window attention layers, thus:
 
@@ -234,19 +184,16 @@ The blue box in the above figure shows the case with 10 full attention layers an
 
 ### Memory Layout
 
-For a model with n `KVCacheGroup`s, each with m layers, we allocate m buffers. Each buffer is shared by n layers, one from each group.
+The KV cache of all groups is one device allocation. Its layout puts either the layer or the block dimension outermost, depending on what the attention backends support. Block IDs are the same in both:
 
-The following figure is for a model with 10 full attention layers (full.0 - full.9) and 20 sliding window attention layers (sw.0-sw.19). It follows "case 2" in "Allocation" section and is divided into 3 groups:
+- **Layer-outermost** (e.g. LBHNC): the allocation is split into one region per layer of a group. Region `r` is shared by layer `r` of every group, and slab `s` is the same slice of every region. Each layer views the blocks of its group in its region, with the group's block stride.
+- **Block-outermost** (e.g. BLHNC): a slab is one contiguous range of bytes. A block holds all the layers of its group, and the blocks of a slab sit side by side.
 
-- Group 0: 10 full attention layers (full.0 - full.9)
-- Group 1: 10 sliding window attention layers (sw.0 - sw.9)
-- Group 2: 10 sliding window attention layers (sw.10 - sw.19)
+![Memory layout](../assets/design/hybrid_kv_cache_manager/memory_layout-light.svg#only-light)
+![Memory layout](../assets/design/hybrid_kv_cache_manager/memory_layout-dark.svg#only-dark)
 
-And for a request, we allocate 11 blocks with `block_id` 0-6 to group 0, 7-8 to group 1, and 9-10 to group 2.
+In the layer-outermost example with 10 full attention layers and 20 sliding window attention layers, all layers have the same page size, so every group takes 1 block per slab. The memory has 10 regions: region 0 is shared by full.0, sw.0 and sw.1, and each slab holds one block of whichever group took it.
 
-With such an example, the physical memory is divided into 10 buffers (`KVCacheTensor` 0 - `KVCacheTensor` 9). Each buffer is shared by 3 layers (e.g., `KVCacheTensor` 0 is shared by full.0 from group 0, sw.0 from group 1, and sw.10 from group 2) and is divided into pieces with size `block_size * kv_hidden_size`. The KV cache of these 3 attention layers are saved to different pieces of the buffer based on the allocated `block_ids`:
+### CPU offloading
 
-![Example Memory Layout](../assets/design/hybrid_kv_cache_manager/memory_layout.png)
-
-!!! note
-    One logic "block" is mapped to 10 pieces in the 10 buffers of the physical memory.
+The CPU tier of the offloading connector also allocates in slabs when the offloaded groups have different block bytes, without pipeline parallelism. A CPU slab is as large as the largest group's offload chunk. [CPUSlabAllocator][vllm.v1.kv_offload.cpu.slab_allocator.CPUSlabAllocator] fills each slab with chunks of one group, and returns the slab to the pool when its last chunk is removed. A chunk being transferred protects its whole slab from eviction.

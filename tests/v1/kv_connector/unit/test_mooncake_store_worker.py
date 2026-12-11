@@ -20,7 +20,11 @@ import pytest
 import torch
 
 from tests.v1.attention.utils import dense_kv_cache_views
-from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
+from tests.v1.core.utils import (
+    create_requests,
+    create_scheduler,
+    mock_kv,
+)
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     circular_buffer_layer,
     make_kv_cache_group,

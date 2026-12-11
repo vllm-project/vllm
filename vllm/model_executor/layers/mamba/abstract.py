@@ -92,7 +92,6 @@ class MambaBase(AttentionLayerBase):
             shapes=tuple(self.get_state_shape()),
             dtypes=self.get_state_dtype(),
             block_size=mamba_block_size,
-            page_size_padded=vllm_config.cache_config.mamba_page_size_padded,
             # FlashInfer ReplaySSM reads states with 16-byte copies; keep every
             # block's page 16-byte aligned in block-outer layouts too.
             block_stride_alignment=16 if self.use_flashinfer_replayssm else None,

@@ -52,7 +52,6 @@ from .dcp_stage import (
     publish_args,
     run_value,
 )
-from .indexer import PAGE as INDEX_PAGE
 from .indexer import FusedIndexer
 from .indexer import reserve as reserve_fused_indexer
 from .indexer import static_unsupported as fused_indexer_static_unsupported
@@ -203,23 +202,6 @@ def value_rows(device, rows, heads):
     """The W_UV bmm's value rows [H * rows * 128] BF16 of the wide TP / TP1 value
     projection (mla.value.value_bmm), shared by every DSA layer of a device."""
     return torch.empty(heads * rows * 128, dtype=torch.bfloat16, device=device)
-
-
-def kv_cache_blocks():
-    """The 64-token blocks the KV cache holds, if known before it is allocated (a
-    num_gpu_blocks override, or a cache already sized): a request's context fits in
-    it, so it bounds the fused indexer's logits with the longest context. None if
-    unknown (the KV cache is sized after the specialized decode is built)."""
-    from vllm.config import get_current_vllm_config_or_none
-
-    config = get_current_vllm_config_or_none()
-    if config is None:
-        return None
-    cache = config.cache_config
-    blocks = cache.num_gpu_blocks or cache.num_gpu_blocks_override
-    if not blocks or not cache.block_size:
-        return None
-    return -(-blocks * cache.block_size // INDEX_PAGE)
 
 
 class PreparedDsa:
@@ -377,17 +359,11 @@ class PreparedDsa:
         fused_tp = self.dcp == 1 and not self.stock_indexer
         if self.fp8 and (fused_tp or local_topk) and not any(static):
             # The fused indexer's buffers (prepare_cache), shared by every layer,
-            # sized for the longest context the KV cache can hold: reserved now, as
-            # the specialized decode is built before vLLM profiles its memory for
-            # the KV cache (only where prepare_cache can run it: its cache layout
-            # aside, the same checks).
-            reserve_fused_indexer(
-                self.indexer,
-                self.device,
-                max(pitches),
-                local_topk,
-                blocks=kv_cache_blocks(),
-            )
+            # sized for the longest context: reserved now, as the specialized
+            # decode is built before vLLM profiles its memory for the KV cache
+            # (only where prepare_cache can run it: its cache layout aside, the
+            # same checks).
+            reserve_fused_indexer(self.indexer, self.device, max(pitches), local_topk)
         # DCP "proj" partials: every gathered head's W_UV (collective), and the
         # rows of its bmm (dcp_stage.projected_rows).
         self.uv_gathered = dcp.value_weights(layer.W_UV) if dcp else None

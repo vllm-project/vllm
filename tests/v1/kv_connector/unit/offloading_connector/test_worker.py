@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -78,10 +79,7 @@ def _allocate_kv_caches(
     """Allocate kv_caches exactly as the model runner does at startup."""
     from vllm.v1.worker.utils import allocate_kv_cache
 
-    kernel_block_sizes = [BLOCK_SIZE] * len(kv_cache_config.kv_cache_groups)
-    return allocate_kv_cache(
-        kv_cache_config, device, KVCacheLayout.LBNHC, kernel_block_sizes
-    )
+    return allocate_kv_cache(kv_cache_config, device, KVCacheLayout.LBNHC)
 
 
 def _single_rank_vllm_config(total_kv_heads: int):
@@ -677,48 +675,6 @@ def test_register_packed_kv_caches_skips_scratch_group():
     assert canonical.group_data_refs == [[CanonicalKVCacheRef(0, 2 * page)]]
 
 
-def test_register_split_padded_pages_raises():
-    """Offloading reads each page's payload from its start, which a padded page
-    split into kernel blocks does not keep: its padding sits after every
-    kernel block."""
-    from vllm.v1.worker.utils import allocate_kv_cache
-
-    unpadded = AttentionSpec(
-        block_size=4 * BLOCK_SIZE,
-        num_kv_heads=NUM_KV_HEADS,
-        head_size=HEAD_SIZE,
-        dtype=DTYPE,
-    ).page_size_bytes
-    spec = AttentionSpec(
-        block_size=4 * BLOCK_SIZE,
-        num_kv_heads=NUM_KV_HEADS,
-        head_size=HEAD_SIZE,
-        dtype=DTYPE,
-        page_size_padded=unpadded + 4 * 64,
-    )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=NUM_BLOCKS,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=spec.page_size_bytes * NUM_BLOCKS,
-                layers=["layer0"],
-                layer_stride=spec.page_size_bytes * NUM_BLOCKS,
-                block_stride=spec.page_size_bytes,
-            )
-        ],
-        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
-    )
-    kv_caches = allocate_kv_cache(
-        kv_cache_config,
-        torch.device(f"{DEVICE_TYPE}:0"),
-        KVCacheLayout.LBNHC,
-        [BLOCK_SIZE],
-    )
-    worker, _ = _make_worker(kv_cache_config)
-    with pytest.raises(NotImplementedError, match="split into kernel blocks"):
-        worker.register_kv_caches(kv_caches)
-
-
 @pytest.mark.parametrize("layout", list(KVCacheLayout))
 def test_register_kv_caches_covers_whole_page(layout):
     """Row b of the registered tensors holds every byte of block b of every
@@ -749,7 +705,7 @@ def test_register_kv_caches_covers_whole_page(layout):
         kv_cache_groups=[make_kv_cache_group(layers, spec)],
     )
     kv_caches = allocate_kv_cache(
-        kv_cache_config, torch.device(f"{DEVICE_TYPE}:0"), layout, [BLOCK_SIZE]
+        kv_cache_config, torch.device(f"{DEVICE_TYPE}:0"), layout
     )
     worker, offloading_spec = _make_worker(kv_cache_config)
     worker.register_kv_caches(kv_caches)
@@ -760,6 +716,64 @@ def test_register_kv_caches_covers_whole_page(layout):
     for cache in kv_caches.values():
         assert (cache[3] != 0).all()
         assert not cache[:3].any() and not cache[4:].any()
+
+
+def test_register_kv_caches_overlaid_groups_with_different_blocks_per_slab():
+    """Groups overlaying one slab region with one and two blocks per slab, and
+    a Mamba state narrower than the slab: every group's block b is addressed
+    at its own layer's block b, with that layer's page."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    slab_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    half_slab_spec = AttentionSpec(
+        block_size=BLOCK_SIZE, num_kv_heads=1, head_size=HEAD_SIZE, dtype=DTYPE
+    )
+    mamba_spec = MambaSpec(
+        block_size=BLOCK_SIZE, shapes=((BLOCK_SIZE, HEAD_SIZE),), dtypes=(DTYPE,)
+    )
+    slab_bytes = slab_spec.page_size_bytes
+    # Each group's block is narrower than its block stride.
+    assert half_slab_spec.page_size_bytes < slab_bytes // 2
+    assert mamba_spec.page_size_bytes < slab_bytes
+    layers = {"full": (slab_spec, 1), "half": (half_slab_spec, 2), "m": (mamba_spec, 1)}
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=slab_bytes * NUM_BLOCKS,
+                layers=[name],
+                layer_stride=slab_bytes * NUM_BLOCKS,
+                block_stride=slab_bytes // blocks_per_slab,
+                blocks_per_slab=blocks_per_slab,
+            )
+            for name, (_, blocks_per_slab) in layers.items()
+        ],
+        kv_cache_groups=[
+            replace(make_kv_cache_group([name], spec), blocks_per_slab=blocks_per_slab)
+            for name, (spec, blocks_per_slab) in layers.items()
+        ],
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config, torch.device(f"{DEVICE_TYPE}:0"), KVCacheLayout.LBNHC
+    )
+    worker, offloading_spec = _make_worker(kv_cache_config)
+    worker.register_kv_caches(kv_caches)
+
+    canonical = offloading_spec.get_worker.call_args[0][0]
+    # The Mamba state aliases the full-attention block: same address and stride.
+    assert len(canonical.tensors) == 2
+    for (name, (spec, _)), group_refs in zip(layers.items(), canonical.group_data_refs):
+        (ref,) = group_refs
+        tensor = canonical.tensors[ref.tensor_idx].tensor
+        cache = kv_caches[name]
+        assert tensor.shape[0] == cache.shape[0]
+        assert tensor[-1].data_ptr() == cache[-1].data_ptr()
+        assert ref.page_size_bytes == spec.page_size_bytes
 
 
 @pytest.mark.parametrize("backend", ATTN_BACKENDS)

@@ -57,12 +57,12 @@ from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
-    _pool_bytes_per_block,
+    _pool_bytes_per_slab,
     get_kv_cache_groups,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    FreeKVCacheBlockQueue,
+    FreeKVCacheSlabQueue,
     KVCacheBlock,
     generate_block_hash_extra_keys,
     generate_scheduler_kv_cache_config,
@@ -257,39 +257,48 @@ def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
     ("host_alignment", "hot_alignment"),
     [(None, 576 * 2), (MultipleOf(64), 64 * 576 * 2), (MultipleOf(32), 32 * 576 * 2)],
 )
-def test_hisparse_packs_hot_layers_up_to_largest_device_page(
-    host_alignment, hot_alignment
+@pytest.mark.parametrize("num_indexers", [1, 2])
+def test_hisparse_packs_layers_with_equivalent_page_alignment(
+    host_alignment, hot_alignment, num_indexers, monkeypatch
 ):
-    """Hybrid models share the device pool with larger non-MLA pages; hot
-    layers must pack up to that page, not one group per index group, and
-    indexer blocks fill it. Hot blocks are whole rows apart unless the
-    attention kernel reads fixed pages."""
+    """Equivalent hot pages share a table regardless of which indexer supplies top-k."""
     mla = dict(block_size=64, num_kv_heads=1, dtype=torch.bfloat16)
     specs: dict[str, KVCacheSpec] = {}
     for layer in range(2):
         specs[f"model.layers.{layer}.self_attn"] = MLAAttentionSpec(
             head_size=576,
             cache_role=SparseCacheRole.SPARSE,
-            is_index_group_leader=True,
-            block_stride_alignment=host_alignment,
+            is_index_group_leader=layer < num_indexers,
+            block_stride_alignment=host_alignment if layer == 0 else hot_alignment,
             **mla,
         )
-        specs[f"model.layers.{layer}.self_attn.indexer"] = MLAAttentionSpec(
-            head_size=128,
-            cache_role=SparseCacheRole.INDEXER,
-            **mla,
-        )
+        if layer < num_indexers:
+            specs[f"model.layers.{layer}.self_attn.indexer"] = MLAAttentionSpec(
+                head_size=128,
+                cache_role=SparseCacheRole.INDEXER,
+                **mla,
+            )
     specs["model.layers.2.self_attn"] = AttentionSpec(
         block_size=64, num_kv_heads=1, head_size=4096, dtype=torch.bfloat16
     )
     config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
     config.attention_config.hisparse_config = HiSparseConfig()
+    config.cache_config.kv_cache_layout = "BLHNC"
     config.model_config.hf_text_config.index_topk = 128
 
-    groups = get_hisparse_kv_cache_groups(
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"host_pool_gib": 1},
+    )
+    groups = get_kv_cache_groups(
         config, {name: full_layer(spec) for name, spec in specs.items()}
     )
-    assert groups is not None
     hot_groups = [g for g in groups if issubclass(g.manager_cls, HiSparseHotManager)]
     assert len(hot_groups) == 1
     assert len(hot_groups[0].layer_names) == 2
@@ -298,15 +307,36 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
     (indexer_group,) = (
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
     )
-    assert indexer_group.block_size == 2048
+    assert indexer_group.block_size == 64
+    name, spec = next(iter(indexer_group.kv_cache_specs.items()))
+    assert not kv_cache_planning.can_share_block_table(
+        {
+            name: KVCacheLayerConfig(indexer_group.manager_config, spec),
+            "dense": full_layer(spec),
+        }
+    )
+    assert indexer_group.blocks_per_slab == 64 // num_indexers
+    (resident_group,) = (g for g in groups if g.manager_cls is HiSparseDeviceManager)
+    assert resident_group.blocks_per_slab == hot_groups[0].blocks_per_slab
+    cache = kv_cache_planning.get_kv_cache_config_from_groups(config, groups, 8)
+    resident, hot = (
+        next(t for t in cache.kv_cache_tensors if t.layers == group.layer_names)
+        for group in (resident_group, hot_groups[0])
+    )
+    assert (resident.offset, resident.layer_stride, resident.block_stride) == (
+        hot.offset,
+        hot.layer_stride,
+        hot.block_stride,
+    )
 
 
 @pytest.mark.parametrize(
-    ("kv_cache_layout", "indexer_block_size"), [(None, 4096), ("BLHNC", 2304)]
+    ("kv_cache_layout", "blocks_per_slab"), [(None, 1), ("BLHNC", 64)]
 )
-def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, indexer_block_size):
-    """A block-outer pool block is whole hot rows, and indexer kernel pages
-    spread out to divide it when growing it to whole pages costs more."""
+def test_hisparse_indexer_pages_divide_pool_block(
+    kv_cache_layout, blocks_per_slab, monkeypatch
+):
+    """Device groups share one aligned slab after layout resolution."""
     mla = dict(block_size=64, num_kv_heads=1, dtype=torch.bfloat16)
     specs: dict[str, KVCacheSpec] = {
         "model.layers.0.self_attn": MLAAttentionSpec(
@@ -330,16 +360,57 @@ def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, indexer_block
     config.cache_config.kv_cache_layout = kv_cache_layout
     config.model_config.hf_text_config.index_topk = 128
 
-    groups = get_hisparse_kv_cache_groups(
+    groups = get_kv_cache_groups(
         config, {name: full_layer(spec) for name, spec in specs.items()}
     )
-    assert groups is not None
     (indexer_group,) = (
         g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER
     )
-    assert indexer_group.block_size == indexer_block_size
+    assert (indexer_group.block_size, indexer_group.blocks_per_slab) == (
+        64,
+        blocks_per_slab,
+    )
     if kv_cache_layout is not None:
-        assert _pool_bytes_per_block(config, groups) == 1_049_472
+        monkeypatch.setattr(
+            current_platform,
+            "get_hisparse_backend_cls",
+            lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+        )
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="HiSparseConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"host_pool_gib": 1 / 64},
+        )
+        cache = kv_cache_planning.get_kv_cache_config_from_groups(config, groups, 7)
+        slab_bytes = _pool_bytes_per_slab(config, groups)
+        assert slab_bytes == 1_050_624
+        assert all(
+            t.size == 7 * slab_bytes
+            for t in cache.kv_cache_tensors
+            if not t.host_resident
+        )
+        host = next(t for t in cache.kv_cache_tensors if t.host_resident)
+        assert host.blocks_per_slab == 1
+        indexer = next(
+            t for t in cache.kv_cache_tensors if t.layers == indexer_group.layer_names
+        )
+        assert indexer.block_stride == slab_bytes // blocks_per_slab
+        assert indexer.block_stride % 16 == 0
+        hot = next(
+            t for t in cache.kv_cache_tensors if t.layers[0].endswith(".hisparse_hot")
+        )
+        resident = next(
+            t
+            for t in cache.kv_cache_tensors
+            if t.layers[0].endswith(".hisparse_device")
+        )
+        assert hot.blocks_per_slab == resident.blocks_per_slab > 1
+        assert (
+            hot.block_stride
+            == resident.block_stride
+            == slab_bytes // hot.blocks_per_slab
+        )
+        assert hot.block_stride % (576 * 2) == 0
 
 
 def test_hisparse_rejects_deepseek_v4():
@@ -633,44 +704,44 @@ def test_kv_cache_block_uses_slots():
         block.unexpected_field = True  # type: ignore[attr-defined]
 
 
-def test_free_kv_cache_block_queue_initialization():
+def test_free_kv_cache_slab_queue_initialization():
     # Test with a single block
     block = KVCacheBlock(block_id=0)
-    queue = FreeKVCacheBlockQueue([block])
-    assert queue.num_free_blocks == 1
+    queue = FreeKVCacheSlabQueue([block])
+    assert queue.num_free_slabs == 1
     assert queue.fake_free_list_head.next_free_block is block
     assert queue.fake_free_list_tail.prev_free_block is block
 
 
-def test_free_kv_cache_block_queue_operations():
+def test_free_kv_cache_slab_queue_operations():
     # Create a list of KVCacheBlock objects
     blocks = [KVCacheBlock(block_id=i) for i in range(5)]
 
-    # Create a FreeKVCacheBlockQueue with these blocks
-    queue = FreeKVCacheBlockQueue(blocks)
+    # Create a FreeKVCacheSlabQueue with these blocks
+    queue = FreeKVCacheSlabQueue(blocks)
 
     # Check initial state
-    assert queue.num_free_blocks == 5
+    assert queue.num_free_slabs == 5
     assert queue.fake_free_list_head.next_free_block is blocks[0]
     assert queue.fake_free_list_tail.prev_free_block is blocks[4]
 
     # Pop the first block
     block1 = queue.popleft()
     assert block1 == blocks[0]
-    assert queue.num_free_blocks == 4
+    assert queue.num_free_slabs == 4
     assert queue.fake_free_list_head.next_free_block is blocks[1]
     assert queue.fake_free_list_tail.prev_free_block is blocks[4]
 
     # Remove a block from the middle
     block_to_remove = blocks[2]
     queue.remove(block_to_remove)
-    assert queue.num_free_blocks == 3
+    assert queue.num_free_slabs == 3
     assert blocks[1].next_free_block is blocks[3]
     assert blocks[3].prev_free_block is blocks[1]
 
     # Append a block back
-    queue.append(block_to_remove)
-    assert queue.num_free_blocks == 4
+    queue.append_n([block_to_remove])
+    assert queue.num_free_slabs == 4
     assert queue.fake_free_list_tail.prev_free_block is block_to_remove
     assert block_to_remove.prev_free_block is blocks[4]
     assert block_to_remove.next_free_block is queue.fake_free_list_tail
@@ -678,30 +749,30 @@ def test_free_kv_cache_block_queue_operations():
     # Pop blocks until empty
     for _ in range(4):
         queue.popleft()
-    assert queue.num_free_blocks == 0
+    assert queue.num_free_slabs == 0
     assert queue.fake_free_list_head.next_free_block is queue.fake_free_list_tail
     assert queue.fake_free_list_tail.prev_free_block is queue.fake_free_list_head
 
     # Attempt to pop from an empty queue
     with pytest.raises(ValueError) as e:
         queue.popleft()
-    assert str(e.value) == "No free blocks available"
+    assert str(e.value) == "No free slabs available"
 
 
-def test_free_kv_cache_block_queue_append_n():
-    # Create an empty FreeKVCacheBlockQueue with these blocks
-    queue = FreeKVCacheBlockQueue([])
+def test_free_kv_cache_slab_queue_append_n():
+    # Create an empty FreeKVCacheSlabQueue with these blocks
+    queue = FreeKVCacheSlabQueue([])
     blocks = [KVCacheBlock(block_id=i) for i in range(6)]
     # Append 0 block
     # fake_head->fake_tail
     queue.append_n([])
-    assert queue.num_free_blocks == 0
+    assert queue.num_free_slabs == 0
     assert queue.fake_free_list_head.next_free_block is queue.fake_free_list_tail
     assert queue.fake_free_list_tail.prev_free_block is queue.fake_free_list_head
     # Append 1 block
     # fake_head->b0->fake_tail
     queue.append_n(blocks[0:1])
-    assert queue.num_free_blocks == 1
+    assert queue.num_free_slabs == 1
     assert queue.fake_free_list_head.next_free_block is blocks[0]
     assert blocks[0].prev_free_block is queue.fake_free_list_head
     assert blocks[0].next_free_block is queue.fake_free_list_tail
@@ -709,7 +780,7 @@ def test_free_kv_cache_block_queue_append_n():
     # Append 2 blocks
     # fake_head->b0->b4->b5->fake_tail
     queue.append_n(blocks[4:6])
-    assert queue.num_free_blocks == 3
+    assert queue.num_free_slabs == 3
     assert queue.fake_free_list_head.next_free_block is blocks[0]
     assert blocks[0].prev_free_block is queue.fake_free_list_head
     assert blocks[0].next_free_block is blocks[4]
@@ -721,7 +792,7 @@ def test_free_kv_cache_block_queue_append_n():
     # Append 3 blocks
     # fake_head->b0->b4->b5->b1->b2->b3->fake_tail
     queue.append_n(blocks[1:4])
-    assert queue.num_free_blocks == 6
+    assert queue.num_free_slabs == 6
     assert queue.fake_free_list_head.next_free_block is blocks[0]
     assert blocks[0].prev_free_block is queue.fake_free_list_head
     assert blocks[0].next_free_block is blocks[4]
@@ -737,36 +808,36 @@ def test_free_kv_cache_block_queue_append_n():
     assert blocks[3].next_free_block is queue.fake_free_list_tail
     assert queue.fake_free_list_tail.prev_free_block is blocks[3]
 
-    # Create an empty FreeKVCacheBlockQueue
-    invalid_queue = FreeKVCacheBlockQueue([])
+    # Create an empty FreeKVCacheSlabQueue
+    invalid_queue = FreeKVCacheSlabQueue([])
     # set prev_free_block to None and this will cause assertion in append_n
     invalid_queue.fake_free_list_tail.prev_free_block = None
     with pytest.raises(AssertionError):
         # Append 1 block
         # fake_head->fake_tail
         invalid_queue.append_n(blocks[0:1])
-    assert invalid_queue.num_free_blocks == 0
+    assert invalid_queue.num_free_slabs == 0
     assert (
         invalid_queue.fake_free_list_head.next_free_block
         == invalid_queue.fake_free_list_tail
     )
 
 
-def test_free_kv_cache_block_queue_prepend_n():
+def test_free_kv_cache_slab_queue_prepend_n():
     # Seed the queue with one block so prepend has an existing head to splice
     # in front of (fake_head->b0->fake_tail).
     blocks = [KVCacheBlock(block_id=i) for i in range(6)]
-    queue = FreeKVCacheBlockQueue(blocks[0:1])
+    queue = FreeKVCacheSlabQueue(blocks[0:1])
 
     # Prepend 0 blocks is a no-op.
     queue.prepend_n([])
-    assert queue.num_free_blocks == 1
+    assert queue.num_free_slabs == 1
     assert queue.fake_free_list_head.next_free_block is blocks[0]
 
     # Prepend 2 blocks; they land in front of the existing head, in order.
     # fake_head->b4->b5->b0->fake_tail
     queue.prepend_n(blocks[4:6])
-    assert queue.num_free_blocks == 3
+    assert queue.num_free_slabs == 3
     assert queue.fake_free_list_head.next_free_block is blocks[4]
     assert blocks[4].prev_free_block is queue.fake_free_list_head
     assert blocks[4].next_free_block is blocks[5]
@@ -779,133 +850,75 @@ def test_free_kv_cache_block_queue_prepend_n():
     # A second prepend goes ahead of everything previously prepended.
     # fake_head->b1->b2->b4->b5->b0->fake_tail
     queue.prepend_n(blocks[1:3])
-    assert queue.num_free_blocks == 5
+    assert queue.num_free_slabs == 5
     assert queue.fake_free_list_head.next_free_block is blocks[1]
     assert blocks[1].next_free_block is blocks[2]
     assert blocks[2].next_free_block is blocks[4]
 
     # The popleft order reflects the front-to-back queue order.
     assert [queue.popleft().block_id for _ in range(5)] == [1, 2, 4, 5, 0]
-    assert queue.num_free_blocks == 0
-
-
-def test_free_kv_cache_block_queue_popleft_n():
-    blocks = [KVCacheBlock(block_id=i) for i in range(6)]
-    # Create an empty FreeKVCacheBlockQueue with these blocks
-    queue = FreeKVCacheBlockQueue(
-        [blocks[1], blocks[3], blocks[5], blocks[4], blocks[0], blocks[2]]
-    )
-    assert queue.num_free_blocks == 6
-    assert queue.fake_free_list_head.next_free_block is blocks[1]
-    assert blocks[1].prev_free_block is queue.fake_free_list_head
-    assert blocks[1].next_free_block is blocks[3]
-    assert blocks[3].prev_free_block is blocks[1]
-    assert blocks[3].next_free_block is blocks[5]
-    assert blocks[5].prev_free_block is blocks[3]
-    assert blocks[5].next_free_block is blocks[4]
-    assert blocks[4].prev_free_block is blocks[5]
-    assert blocks[4].next_free_block is blocks[0]
-    assert blocks[0].prev_free_block is blocks[4]
-    assert blocks[0].next_free_block is blocks[2]
-    assert blocks[2].prev_free_block is blocks[0]
-    assert blocks[2].next_free_block is queue.fake_free_list_tail
-    assert queue.fake_free_list_tail.prev_free_block is blocks[2]
-
-    # Pop 0 block
-    # fake_head->b1->b3->b5->b4->b0->b2->fake_tail
-    assert len(queue.popleft_n(0)) == 0
-    assert queue.num_free_blocks == 6
-    # Pop 1 block
-    # fake_head->b3->b5->b4->b0->b2->fake_tail
-    result_blocks = queue.popleft_n(1)
-    assert queue.num_free_blocks == 5
-    assert len(result_blocks) == 1
-    assert result_blocks[0] is blocks[1]
-    for block in result_blocks:
-        assert block.prev_free_block is None
-        assert block.next_free_block is None
-    # Pop 2 blocks
-    # fake_head->b4->b0->b2->fake_tail
-    result_blocks = queue.popleft_n(2)
-    assert len(result_blocks) == 2
-    assert queue.num_free_blocks == 3
-    assert result_blocks[0] is blocks[3]
-    assert result_blocks[1] is blocks[5]
-    for block in result_blocks:
-        assert block.prev_free_block is None
-        assert block.next_free_block is None
-    # Pop 3 blocks
-    # fake_head->fake_tail
-    result_blocks = queue.popleft_n(3)
-    assert len(result_blocks) == 3
-    assert queue.num_free_blocks == 0
-    assert result_blocks[0] is blocks[4]
-    assert result_blocks[1] is blocks[0]
-    assert result_blocks[2] is blocks[2]
-    for block in result_blocks:
-        assert block.prev_free_block is None
-        assert block.next_free_block is None
+    assert queue.num_free_slabs == 0
 
 
 @pytest.mark.parametrize("num_blocks", [1, 2, 16])
-def test_free_kv_cache_block_queue_popleft_n_drain_and_refill(num_blocks):
+def test_free_kv_cache_slab_queue_drain_and_refill(num_blocks):
     """Draining a batch must leave the sentinels ready for reuse."""
     blocks = [KVCacheBlock(block_id=i) for i in range(num_blocks)]
-    queue = FreeKVCacheBlockQueue(blocks)
+    queue = FreeKVCacheSlabQueue(blocks)
 
-    assert queue.popleft_n(num_blocks) == blocks
-    assert queue.num_free_blocks == 0
+    assert [queue.popleft() for _ in range(num_blocks)] == blocks
+    assert queue.num_free_slabs == 0
     assert queue.fake_free_list_head.next_free_block is queue.fake_free_list_tail
     assert queue.fake_free_list_tail.prev_free_block is queue.fake_free_list_head
     assert all(b.prev_free_block is None and b.next_free_block is None for b in blocks)
-    assert queue.popleft_n(0) == []
+    assert list(queue) == []
 
     queue.append_n(blocks)
-    assert queue.popleft_n(num_blocks) == blocks
-    assert queue.num_free_blocks == 0
+    assert [queue.popleft() for _ in range(num_blocks)] == blocks
+    assert queue.num_free_slabs == 0
 
 
-def test_free_kv_cache_block_queue_get_all_free_blocks():
+def test_free_kv_cache_slab_queue_iteration():
     # Create a list of KVCacheBlock objects
     blocks = [KVCacheBlock(block_id=i) for i in range(5)]
 
-    # Create a FreeKVCacheBlockQueue with these blocks
-    queue = FreeKVCacheBlockQueue(blocks)
+    # Create a FreeKVCacheSlabQueue with these blocks
+    queue = FreeKVCacheSlabQueue(blocks)
 
     # Check all blocks are correctly retrieved
-    assert queue.get_all_free_blocks() == blocks
+    assert list(queue) == blocks
 
     # Pop a block and check again
     queue.popleft()
-    assert queue.get_all_free_blocks() == blocks[1:]
+    assert list(queue) == blocks[1:]
 
     # Remove a block and check again
     block_to_remove = blocks[2]
     queue.remove(block_to_remove)
-    assert queue.get_all_free_blocks() == blocks[1:2] + blocks[3:]
+    assert list(queue) == blocks[1:2] + blocks[3:]
 
     # Append a block back and check again
-    queue.append(block_to_remove)
-    assert queue.get_all_free_blocks() == blocks[1:2] + blocks[3:] + [block_to_remove]
+    queue.append_n([block_to_remove])
+    assert list(queue) == blocks[1:2] + blocks[3:] + [block_to_remove]
 
 
-def test_free_kv_cache_block_queue_insert_before_cached():
+def test_free_kv_cache_slab_queue_insert_before_cached():
     """Middle-tier blocks sit after prepended blocks and before appended ones."""
     blocks = [KVCacheBlock(block_id=i) for i in range(8)]
-    queue = FreeKVCacheBlockQueue(blocks[:2])  # [0, 1] (uncached)
+    queue = FreeKVCacheSlabQueue(blocks[:2])  # [0, 1] (uncached)
 
     # Inserting before any append places blocks at the tail without setting
     # _cached_head, so subsequent appends still follow them.
     queue.insert_before_cached([blocks[2]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2]
+    assert [b.block_id for b in queue] == [0, 1, 2]
 
     queue.append_n([blocks[3], blocks[4]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3, 4]
+    assert [b.block_id for b in queue] == [0, 1, 2, 3, 4]
 
     # Repeated middle-tier inserts preserve FIFO order before _cached_head (3).
     queue.insert_before_cached([blocks[5], blocks[6]])
     queue.prepend_n([blocks[7]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+    assert [b.block_id for b in queue] == [
         7,
         0,
         1,
@@ -915,12 +928,12 @@ def test_free_kv_cache_block_queue_insert_before_cached():
         3,
         4,
     ]
-    assert queue.num_free_blocks == 8
+    assert queue.num_free_slabs == 8
 
     # Removing _cached_head (3) advances it to 4.
     queue.remove(blocks[3])
     queue.insert_before_cached([blocks[3]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+    assert [b.block_id for b in queue] == [
         7,
         0,
         1,
@@ -933,8 +946,8 @@ def test_free_kv_cache_block_queue_insert_before_cached():
 
     # Removing the last appended block (4) clears _cached_head to None.
     queue.remove(blocks[4])
-    queue.append(blocks[4])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+    queue.append_n([blocks[4]])
+    assert [b.block_id for b in queue] == [
         7,
         0,
         1,
@@ -946,44 +959,38 @@ def test_free_kv_cache_block_queue_insert_before_cached():
     ]
 
 
-@pytest.mark.parametrize("pop_mode", ["popleft", "popleft_1", "popleft_n"])
-def test_free_kv_cache_block_queue_cached_head_across_pops(pop_mode):
+def test_free_kv_cache_slab_queue_cached_head_across_pops():
     """Popping past _cached_head updates it so later middle-tier inserts stay
     ahead of remaining appended blocks (and clear it when drained)."""
     blocks = [KVCacheBlock(block_id=i) for i in range(5)]
-    queue = FreeKVCacheBlockQueue([blocks[0]])
+    queue = FreeKVCacheSlabQueue([blocks[0]])
     queue.append_n([blocks[1], blocks[2], blocks[3]])
 
-    if pop_mode == "popleft":
-        popped = [queue.popleft(), queue.popleft()]
-    elif pop_mode == "popleft_1":
-        popped = queue.popleft_n(1) + queue.popleft_n(1)
-    else:
-        popped = queue.popleft_n(2)
+    popped = [queue.popleft(), queue.popleft()]
     assert [b.block_id for b in popped] == [0, 1]
 
     # Remaining queue is [2, 3] with _cached_head at 2.
     queue.insert_before_cached([blocks[4]])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [4, 2, 3]
+    assert [b.block_id for b in queue] == [4, 2, 3]
 
     # Draining the queue clears _cached_head cleanly.
-    drained = queue.popleft_n(queue.num_free_blocks)
+    drained = [queue.popleft() for _ in range(queue.num_free_slabs)]
     assert [b.block_id for b in drained] == [4, 2, 3]
     queue.insert_before_cached([blocks[0]])
-    queue.append(blocks[1])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1]
+    queue.append_n([blocks[1]])
+    assert [b.block_id for b in queue] == [0, 1]
 
 
-def test_free_kv_cache_block_queue_reset_cached_head():
+def test_free_kv_cache_slab_queue_reset_cached_head():
     blocks = [KVCacheBlock(block_id=i) for i in range(4)]
-    queue = FreeKVCacheBlockQueue([])
+    queue = FreeKVCacheSlabQueue([])
     queue.append_n([blocks[0], blocks[1]])
     queue.reset_cached_head()
     # After reset, all existing blocks act as uncached; middle-tier inserts go
     # after them and before new appends.
     queue.insert_before_cached([blocks[2]])
-    queue.append(blocks[3])
-    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3]
+    queue.append_n([blocks[3]])
+    assert [b.block_id for b in queue] == [0, 1, 2, 3]
 
 
 def test_generate_block_hash_extra_keys():
@@ -1684,8 +1691,7 @@ def test_dcp_target_allocates_replicated_draft_independently(
     assert layout == KVCacheLayout.BLHNC
     groups = get_kv_cache_groups(config, specs)
     assert [group.layer_names for group in groups] == [["target"], ["draft"]]
-    widths = [g.max_num_blocks_per_req(config, 1024) for g in groups]
-    assert widths == [16, 64]
+    assert [g.max_num_blocks_per_req(config, 1024) for g in groups] == [16, 64]
 
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
         config, groups, num_blocks=128
@@ -1719,7 +1725,7 @@ def test_dcp_target_allocates_replicated_draft_independently(
 
 def test_dcp_hybrid_target_pads_replicated_draft_pages(monkeypatch):
     """A hybrid target keeps a layer-compact layout next to a replicated draft:
-    the draft's pages are padded to the target's instead of packing blocks."""
+    the draft's blocks take the target's stride instead of packing blocks."""
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
     config.parallel_config.decode_context_parallel_size = 4
@@ -1745,9 +1751,12 @@ def test_dcp_hybrid_target_pads_replicated_draft_pages(monkeypatch):
     layout = resolve_kv_cache_layout(config, [["LBHNC", "BLHNC"]], specs.values())
     assert layout == KVCacheLayout.LBHNC
     groups = get_kv_cache_groups(config, specs)
-    assert {
-        spec.page_size_bytes for g in groups for spec in g.kv_cache_specs.values()
-    } == {target.page_size_bytes}
+    kv_cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        config, groups, num_blocks=4
+    )
+    assert {tensor.block_stride for tensor in kv_cache_config.kv_cache_tensors} == {
+        target.page_size_bytes
+    }
 
 
 def test_dcp_replicated_kpool_tail_keeps_block_interior_layout(monkeypatch):

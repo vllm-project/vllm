@@ -179,6 +179,7 @@ QUANTIZED_MAMBA_SSM_DTYPES: tuple[str, ...] = ("int8", "fp8")
 """SSM state dtypes stored with an FP32 scale per state row."""
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
+SlabSharingPreference = Literal["exclusive", "shared"]
 
 
 @config
@@ -205,21 +206,8 @@ class CacheConfig:
     which raises on `None`. Tests and standalone tools may pre-set a value,
     which resolution then honors as-is."""
     prefix_match_unit: int | None = Field(default=None, gt=0)
-    """The finest token boundary (in tokens) a prefix-cache hit can land on.
-
-    Prefix-cache keys are computed every `prefix_match_unit` tokens. It can
-    be set finer than the physical KV cache block sizes (e.g. 32 vs a
-    1024-token hybrid-model block) as long as every KV cache group's
-    `block_size` is divisible by it, enabling cache hits at boundaries
-    inside a physical block. It controls matching granularity only, not how
-    often states are stored.
-
-    An explicit value fails at startup if prefix-cache hits would fall back
-    to the scheduler block size (for example, when a sliding-window group
-    requires block-aligned lookups).
-
-    This equals to the `hash_block_size` used throughout the KV cache code.
-    """
+    """Deprecated and has no effect: prefix-cache hits land on whole KV cache
+    blocks."""
     gpu_memory_utilization: float | None = Field(default=None, gt=0, le=1)
     """The fraction of GPU memory to be used for the model executor, which can
     range from 0 to 1. For example, a value of 0.5 would imply 50% GPU memory
@@ -300,14 +288,6 @@ class CacheConfig:
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
-    mamba_page_size_padded: int | None = None
-    """ Optional override for mamba page size; used by hybrid mamba/attention
-    models to ensure exact alignment with attention page size."""
-    skip_page_size_padded: int | None = None
-    """Optional override for the page size of layers skipped from KV cache
-    quantization (`--kv-cache-dtype-skip-layers`); set during block-size
-    alignment so unquantized skip layers pad up to the quantized primary's
-    page."""
     mamba_block_size: int | None = Field(default=None, gt=0)
     """Size of a contiguous cache block in number of tokens for mamba cache.
     Can be set only when prefix caching is enabled."""
@@ -323,11 +303,16 @@ class CacheConfig:
     backends that declare these dtypes accept them (currently FlashInfer
     ReplaySSM with Triton prefill). Decode writes honor the Mamba
     stochastic-rounding settings; prefill uses nearest rounding."""
+    slab_sharing_preference: SlabSharingPreference = "exclusive"
+    """Prefer the next uncached free block in a slab this group holds, then other
+    uncached capacity. "shared" prefers individual blocks; "exclusive" prefers slabs.
+    For eviction, "shared" compares the oldest block and slab. "exclusive"
+    continues the request's slab, evicting if needed, then takes slabs while
+    the held Mamba states keep room to grow, then individual blocks."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the
-    prompt tail. Off by default; only takes effect with prefix caching enabled
-    and a prefix match unit smaller than the Mamba block size."""
+    prompt tail. Has no effect: prefix-cache hits land on whole Mamba blocks."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
@@ -444,8 +429,7 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
-            "mamba_page_size_padded",
-            "skip_page_size_padded",
+            "slab_sharing_preference",
             "user_specified_block_size",
             "_block_size_resolved",
             "_extensible_kv_cache_resolved",
@@ -469,7 +453,10 @@ class CacheConfig:
     def metrics_info(self):
         # convert cache_config to dict(key: str, value: str) for prometheus
         # metrics info
-        return {key: str(value) for key, value in self.__dict__.items()}
+        info = {key: str(value) for key, value in self.__dict__.items()}
+        # num_gpu_blocks is the deprecated alias for num_gpu_slabs.
+        info["num_gpu_slabs"] = str(self.num_gpu_blocks)
+        return info
 
     _block_size_resolved: bool = field(default=False, init=False)
     """Guard against pydantic re-running _apply_block_size_default."""

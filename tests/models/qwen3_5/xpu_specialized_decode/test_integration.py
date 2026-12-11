@@ -377,7 +377,9 @@ def _start_decode_diagnostics(worker):
         activities=[torch.profiler.ProfilerActivity.CPU]
     )
     worker.decode_profiler.start()
-    return [cache.data_ptr() for cache in worker.model_runner.kv_caches]
+    return [
+        cache.data_ptr() for cache in worker.model_runner.kv_caches_by_layer.values()
+    ]
 
 
 def _finish_decode_diagnostics(worker):
@@ -414,7 +416,10 @@ def _finish_decode_diagnostics(worker):
         "captured_native_layers": (
             sum(e.native_launches > 0 for e in runtime.executors) if runtime else 0
         ),
-        "cache_pointers": [cache.data_ptr() for cache in worker.model_runner.kv_caches],
+        "cache_pointers": [
+            cache.data_ptr()
+            for cache in worker.model_runner.kv_caches_by_layer.values()
+        ],
     }
     worker.decode_profiler = None
     return result

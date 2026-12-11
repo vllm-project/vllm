@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.kv_offload.cpu.slab_allocator import CPUSlabAllocator
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
@@ -612,21 +613,50 @@ def test_cpu_manager_stores_the_leading_keys_that_fit():
     assert output.keys_to_retry == to_keys([7])
 
 
-def test_cpu_manager_trims_a_store_by_key_position():
+@pytest.mark.parametrize("packed", [False, True])
+def test_cpu_manager_trims_a_store_by_key_position(packed):
     """The keys of the lowest positions are stored, whatever the offer order,
     so that a trimmed store covers the same tokens in every group."""
-    manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
-    keys = to_keys(range(6))
+    keys = to_keys(range(3)) + [make_offload_key(bytes([i]), 1) for i in range(3, 6)]
     ctx = make_req_context(
         "two-groups",
         positions=dict(zip(keys, [16, 32, 48, 16, 32, 48])),
+    )
+    manager = CPUOffloadingManager(
+        num_chunks=2 if packed else 4,
+        cache_policy="lru",
+        slab_allocator=CPUSlabAllocator(2, {0: 2, 1: 1}) if packed else None,
     )
 
     output = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
 
     assert output is not None
-    assert output.keys_to_store == to_keys([0, 1, 3, 4])
-    assert output.keys_to_retry == to_keys([2, 5])
+    stored = [0, 1, 3] if packed else [0, 1, 3, 4]
+    retried = [2, 4, 5] if packed else [2, 5]
+    assert output.keys_to_store == [keys[i] for i in stored]
+    assert output.keys_to_retry == [keys[i] for i in retried]
+
+
+@pytest.mark.parametrize("group", [0, 1])
+def test_cpu_manager_weights_packed_usage_by_chunk_size(group):
+    manager = CPUOffloadingManager(2, slab_allocator=CPUSlabAllocator(2, {0: 4, 1: 1}))
+    keys = [make_offload_key(bytes([i]), group) for i in range(2)]
+    fraction = 0.25 if group == 0 else 1.0
+    manager.prepare_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    check_split_usage_stats(manager, write=fraction, read=0, total=fraction)
+    manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_load(keys, _EMPTY_REQ_CTX)
+    check_split_usage_stats(manager, write=0, read=fraction, total=fraction)
+    manager.complete_load(keys, _EMPTY_REQ_CTX)
+    check_split_usage_stats(manager, write=0, read=0, total=0)
+    assert (
+        manager.get_stats().reduce()[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC]
+        == fraction
+    )
+    manager.reset_cache()
+    assert (
+        manager.get_stats().reduce()[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 0
+    )
 
 
 def test_cpu_manager_reports_cache_write_and_read_usage_gauges():

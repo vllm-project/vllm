@@ -78,6 +78,7 @@ from vllm.config.cache import (
     MambaDType,
     MambaSSMDType,
     PrefixCachingHashAlgo,
+    SlabSharingPreference,
 )
 from vllm.config.device import Device
 from vllm.config.kernel import (
@@ -829,6 +830,7 @@ class EngineArgs:
     enable_mamba_shared_prefix_checkpoint: bool = (
         CacheConfig.enable_mamba_shared_prefix_checkpoint
     )
+    slab_sharing_preference: SlabSharingPreference = CacheConfig.slab_sharing_preference
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
 
@@ -1479,6 +1481,9 @@ class EngineArgs:
         cache_group.add_argument(
             "--enable-mamba-shared-prefix-checkpoint",
             **cache_kwargs["enable_mamba_shared_prefix_checkpoint"],
+        )
+        cache_group.add_argument(
+            "--slab-sharing-preference", **cache_kwargs["slab_sharing_preference"]
         )
         cache_group.add_argument(
             "--replayssm-buffer-len", **cache_kwargs["replayssm_buffer_len"]
@@ -2385,6 +2390,12 @@ class EngineArgs:
         assert self.enable_prefix_caching is not None, (
             "enable_prefix_caching must be set by this point"
         )
+        if self.prefix_match_unit is not None:
+            logger.warning_once(
+                "prefix_match_unit (--prefix-match-unit) is deprecated and has no "
+                "effect: prefix-cache hits land on whole KV cache blocks. It will "
+                "be removed in a future release."
+            )
 
         cache_config = CacheConfig(
             block_size=self.block_size,  # type: ignore[arg-type]
@@ -2404,10 +2415,10 @@ class EngineArgs:
             mamba_cache_dtype=self.mamba_cache_dtype,
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
             mamba_block_size=self.mamba_block_size,
-            prefix_match_unit=self.prefix_match_unit,
             enable_mamba_shared_prefix_checkpoint=(
                 self.enable_mamba_shared_prefix_checkpoint
             ),
+            slab_sharing_preference=self.slab_sharing_preference,
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,

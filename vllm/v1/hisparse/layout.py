@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass, replace
+from math import lcm
 
 from vllm.config import VllmConfig
 from vllm.config.kv_transfer import hisparse_host_pool_gib
@@ -13,6 +14,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseDeviceManager,
     HiSparseHostManager,
     HiSparseHotManager,
+    HiSparseIndexerManager,
 )
 from vllm.v1.hisparse.runtime import (
     ResolvedHiSparseConfig,
@@ -74,80 +76,6 @@ def get_hisparse_layers(
     }
 
 
-def get_hisparse_kv_cache_groups(
-    vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
-) -> list[KVCacheGroup] | None:
-    """The groups HiSparse allocates: the host group, then the GPU
-    groups sharing one device pool. Derived device/hot specs in
-    `layer_configs` (see `resolve_hisparse_specs`) are laid out again
-    from the attention specs they belong to."""
-    attention_config = getattr(vllm_config, "attention_config", None)
-    if attention_config is None or attention_config.hisparse_config is None:
-        return None
-
-    sparse_layers = get_hisparse_layers(layer_configs)
-    other_specs = {
-        name: lc
-        for name, lc in layer_configs.items()
-        if name not in sparse_layers and not isinstance(lc.spec, HiSparsePageSpec)
-    }
-    if not sparse_layers:
-        return None
-
-    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
-
-    regular_groups = (
-        get_kv_cache_groups(vllm_config, other_specs) if other_specs else []
-    )
-    return _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
-
-
-def _lay_out_hisparse_groups(
-    vllm_config: VllmConfig,
-    sparse_layers: dict[str, KVCacheLayerConfig],
-    regular_groups: list[KVCacheGroup],
-) -> list[KVCacheGroup]:
-    """Lay out the groups to fill the largest regular page. When a block-outer
-    layout's pool block is not whole indexer pages, either the block grows to
-    whole pages or the pages spread out to divide the block, whichever takes
-    less memory per request. Before the layout is resolved, only the per-layer
-    specs are used."""
-    from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
-
-    block_bytes = max((g.page_size_bytes for g in regular_groups), default=0)
-    groups = _fill_hisparse_groups(
-        vllm_config, sparse_layers, regular_groups, block_bytes
-    )
-    if not block_bytes or vllm_config.cache_config.kv_cache_layout is None:
-        return groups
-    if _pool_bytes_per_block(vllm_config, groups) == block_bytes:
-        return groups
-    other_groups = [
-        group for group in groups if group.role is not KVCacheGroupRole.HISPARSE_INDEXER
-    ]
-    candidates = [
-        groups,
-        _fill_hisparse_groups(
-            vllm_config,
-            sparse_layers,
-            regular_groups,
-            _pool_bytes_per_block(vllm_config, other_groups),
-            spread_indexer_pages=True,
-        ),
-    ]
-    return min(
-        candidates,
-        key=lambda groups: (
-            _pool_bytes_per_block(vllm_config, groups)
-            * sum(
-                group.max_allocated_blocks_per_request(vllm_config)
-                for group in groups
-                if not group.host_resident
-            )
-        ),
-    )
-
-
 def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
     host_pool_gib = hisparse_host_pool_gib(vllm_config.kv_transfer_config)
     if host_pool_gib is None:
@@ -206,111 +134,74 @@ def get_hisparse_page_layer_configs(
         blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size)
     )
     layer_configs: dict[str, KVCacheLayerConfig] = {}
+    previous_page = None
     for name, spec in host_specs.items():
+        hot = HiSparseHotPageSpec(
+            block_size=gpu_block_size,
+            page_size=spec.page_size_bytes,
+            block_stride_alignment=spec.block_stride_alignment,
+        )
+        page = replace(hot, block_stride_alignment=hot.get_block_stride_alignment())
+        if not spec.is_index_group_leader and previous_page not in (None, page):
+            raise ValueError("HiSparse layers sharing row indices need matching pages.")
+        previous_page = page
+        # Promotion reinterprets the device block through the hot layer's view.
         layer_configs[f"{name}{HISPARSE_DEVICE_SUFFIX}"] = KVCacheLayerConfig(
-            device_manager,
-            HiSparsePageSpec(block_size=gpu_block_size, page_size=spec.page_size_bytes),
+            device_manager, page
         )
         layer_configs[f"{name}{HISPARSE_HOT_SUFFIX}"] = KVCacheLayerConfig(
-            hot_manager,
-            HiSparseHotPageSpec(
-                block_size=gpu_block_size,
-                page_size=spec.page_size_bytes,
-                block_stride_alignment=spec.block_stride_alignment,
-            ),
+            hot_manager, page
         )
     return layer_configs
 
 
-def _fill_hisparse_groups(
-    vllm_config: VllmConfig,
-    sparse_layers: dict[str, KVCacheLayerConfig],
-    regular_groups: list[KVCacheGroup],
-    block_bytes: int,
-    spread_indexer_pages: bool = False,
-) -> list[KVCacheGroup]:
+def get_hisparse_kv_cache_groups(
+    vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
+) -> list[KVCacheGroup] | None:
+    """Build the host and device groups from the original attention layers."""
+    attention_config = getattr(vllm_config, "attention_config", None)
+    if attention_config is None or attention_config.hisparse_config is None:
+        return None
+    if not (sparse_layers := get_hisparse_layers(layer_configs)):
+        return None
+
     host_specs, indexer_specs = _partition_hisparse_specs(
         {name: lc.spec for name, lc in sparse_layers.items()}
     )
     page_layer_configs = get_hisparse_page_layer_configs(vllm_config, sparse_layers)
     if len({spec.block_size for spec in indexer_specs.values()}) != 1:
         raise ValueError("HiSparse requires one indexer block size.")
-    indexer_page_bytes = sum(spec.page_size_bytes for spec in indexer_specs.values())
-    page_stride = None
-    if spread_indexer_pages:
-        page_bytes = indexer_page_bytes // len(indexer_specs)
-        page_stride = block_bytes // next(
-            pages
-            for pages in range(block_bytes // page_bytes, 0, -1)
-            if block_bytes % (pages * _INDEXER_PAGE_ALIGNMENT) == 0
-        )
-        indexer_page_bytes = page_stride * len(indexer_specs)
-    pages_per_block = max(block_bytes // indexer_page_bytes, 1)
-    indexer_group = KVCacheGroup.from_layers(
-        {
-            name: replace(
-                sparse_layers[name],
-                spec=replace(
-                    spec.copy_with_new_block_size(spec.block_size * pages_per_block),
-                    page_size_padded=page_stride and page_stride * pages_per_block,
-                    block_stride_alignment=page_stride or spec.block_stride_alignment,
+    from vllm.v1.core.kv_cache_planning import bucket_kv_cache_layers
+
+    device_layers = {
+        name: replace(
+            sparse_layers[name],
+            manager_config=ManagerConfig(
+                HiSparseIndexerManager, sparse_layers[name].manager_config.params
+            ),
+            spec=replace(
+                spec,
+                block_stride_alignment=lcm(
+                    spec.get_block_stride_alignment(), _INDEXER_PAGE_ALIGNMENT
                 ),
-            )
-            for name, spec in indexer_specs.items()
-        },
-        enable_kv_transfer=True,
-        role=KVCacheGroupRole.HISPARSE_INDEXER,
+            ),
+        )
+        for name, spec in indexer_specs.items()
+    }
+    device_layers.update(page_layer_configs)
+    device_layers.update(
+        (name, lc)
+        for name, lc in layer_configs.items()
+        if name not in sparse_layers and not isinstance(lc.spec, HiSparsePageSpec)
     )
-
-    hot_group_page_limit = max(block_bytes, indexer_group.page_size_bytes)
-    hot_units: list[list[tuple[str, AttentionSpec]]] = []
-    for layer_name, layer_spec in host_specs.items():
-        if layer_spec.is_index_group_leader or not hot_units:
-            hot_units.append([])
-        hot_units[-1].append((layer_name, layer_spec))
-
-    device_groups: list[KVCacheGroup] = []
-    hot_groups: list[KVCacheGroup] = []
-
-    def append_hot_group(layers: list[tuple[str, AttentionSpec]]) -> None:
-        page_sizes = {spec.page_size_bytes for _, spec in layers}
-        if len(page_sizes) != 1:
-            raise ValueError(
-                "HiSparse hot-cache groups require one page size, got "
-                f"{sorted(page_sizes)}."
-            )
-        alignments = {spec.block_stride_alignment for _, spec in layers}
-        if len(alignments) != 1:
-            raise ValueError(
-                "HiSparse hot-cache groups require one block stride alignment, "
-                f"got {alignments}."
-            )
-        for suffix, groups in (
-            (HISPARSE_DEVICE_SUFFIX, device_groups),
-            (HISPARSE_HOT_SUFFIX, hot_groups),
-        ):
-            groups.append(
-                KVCacheGroup.from_layers(
-                    {
-                        f"{name}{suffix}": page_layer_configs[f"{name}{suffix}"]
-                        for name, _ in layers
-                    },
-                    enable_kv_transfer=False,
-                )
-            )
-
-    current: list[tuple[str, AttentionSpec]] = []
-    current_page = 0
-    for unit in hot_units:
-        unit_page = sum(spec.page_size_bytes for _, spec in unit)
-        if current and current_page + unit_page > hot_group_page_limit:
-            append_hot_group(current)
-            current = []
-            current_page = 0
-        current.extend(unit)
-        current_page += unit_page
-    if current:
-        append_hot_group(current)
+    device_pool_groups = []
+    for bucket in bucket_kv_cache_layers(device_layers):
+        group = KVCacheGroup.from_layers(bucket)
+        if group.manager_cls is HiSparseIndexerManager:
+            group.role = KVCacheGroupRole.HISPARSE_INDEXER
+        elif group.manager_cls in (HiSparseDeviceManager, HiSparseHotManager):
+            group.enable_kv_transfer = False
+        device_pool_groups.append(group)
 
     host_group = KVCacheGroup.from_layers(
         {
@@ -325,13 +216,7 @@ def _fill_hisparse_groups(
         host_resident=True,
         enable_kv_transfer=True,
     )
-    return [
-        host_group,
-        indexer_group,
-        *device_groups,
-        *hot_groups,
-        *regular_groups,
-    ]
+    return [host_group, *device_pool_groups]
 
 
 def create_hisparse_layout(
@@ -395,26 +280,30 @@ def _build_hisparse_kv_cache_tensors(
     num_blocks: int,
     size: int,
     layout: KVCacheLayout,
-    bytes_per_block: int,
+    bytes_per_slab: int,
     *,
     host_resident: bool = False,
 ) -> list[KVCacheTensor]:
     from vllm.v1.core.kv_cache_planning import _group_layers_by_spec
 
-    interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
     tensors: list[KVCacheTensor] = []
     for group in kv_cache_groups:
         byte_offset = 0
+        interleaved_block_stride = (
+            bytes_per_slab // group.blocks_per_slab
+            if layout.is_block_outermost
+            else None
+        )
         for spec, layer_names in _group_layers_by_spec(group).items():
             if isinstance(spec, HiSparsePageSpec):
-                if not layout.is_block_outermost:
+                if interleaved_block_stride is None:
                     raise ValueError("HiSparse requires a block-outermost KV layout.")
                 layer_stride = spec.page_size_bytes
-                block_stride = bytes_per_block
+                block_stride = interleaved_block_stride
             else:
                 layer_stride, block_stride, _, _, _ = compute_layout_strides(
                     spec,
-                    num_blocks,
+                    num_blocks * group.blocks_per_slab,
                     len(layer_names),
                     layout,
                     fixed_strides=(None, interleaved_block_stride, None, None, None),
@@ -432,6 +321,7 @@ def _build_hisparse_kv_cache_tensors(
                     block_stride=block_stride,
                     offset=offset,
                     host_resident=host_resident,
+                    blocks_per_slab=group.blocks_per_slab,
                 )
             )
             byte_offset += len(layer_names) * spec.page_size_bytes
@@ -445,7 +335,7 @@ def get_hisparse_kv_cache_config(
     host_budget: int,
 ) -> KVCacheConfig:
     from vllm.v1.core.kv_cache_planning import (
-        _get_kv_cache_bytes_per_block,
+        _get_kv_cache_bytes_per_slab,
         validate_kv_cache_layout,
     )
 
@@ -453,23 +343,23 @@ def get_hisparse_kv_cache_config(
     device_pool_groups = hisparse_layout.device_pool_groups
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     validate_kv_cache_layout(layout, device_pool_groups)
-    bytes_per_block = _get_kv_cache_bytes_per_block(device_pool_groups, layout)
-    size = bytes_per_block * num_blocks
+    bytes_per_slab = _get_kv_cache_bytes_per_slab(device_pool_groups, layout)
+    size = bytes_per_slab * num_blocks
     kv_cache_tensors = _build_hisparse_kv_cache_tensors(
-        device_pool_groups, num_blocks, size, layout, bytes_per_block
+        device_pool_groups, num_blocks, size, layout, bytes_per_slab
     )
 
     host_groups = [hisparse_layout.host_group]
     host_layout = KVCacheLayout.LBNHC
     validate_kv_cache_layout(host_layout, host_groups)
-    host_bytes_per_block = _get_kv_cache_bytes_per_block(host_groups, host_layout)
-    host_size = host_bytes_per_block * hisparse_layout.host_num_blocks
+    host_bytes_per_slab = _get_kv_cache_bytes_per_slab(host_groups, host_layout)
+    host_size = host_bytes_per_slab * hisparse_layout.host_num_blocks
     kv_cache_tensors[:0] = _build_hisparse_kv_cache_tensors(
         host_groups,
         hisparse_layout.host_num_blocks,
         host_size,
         host_layout,
-        host_bytes_per_block,
+        host_bytes_per_slab,
         host_resident=True,
     )
     logger.info_once(
@@ -490,6 +380,7 @@ def get_hisparse_kv_cache_config(
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),
+        slab_sharing_preference=vllm_config.cache_config.slab_sharing_preference,
     )
 
 
@@ -506,7 +397,9 @@ def get_hisparse_steady_state_concurrency(
     steady_blocks = 0
     host_blocks = 0
     for group in kv_cache_config.kv_cache_groups:
-        required = group.max_allocated_blocks_per_request(vllm_config)
+        required = cdiv(
+            group.max_allocated_blocks_per_request(vllm_config), group.blocks_per_slab
+        )
         if group.host_resident:
             host_blocks += required
             continue

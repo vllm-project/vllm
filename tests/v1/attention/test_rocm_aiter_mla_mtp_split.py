@@ -142,8 +142,8 @@ def _builder(
         _dcp_verify_buffers=None,
         _graph_seq_lens=None,
         _kv_cache_dtype_str=kv_cache_dtype,
-        # Unsized as during profiling, so the Gluon KV bound stays out of the way.
-        _kv_cache_bytes=None,
+        # In bounds, so the Gluon KV bound stays out of the way.
+        _kv_cache_bytes=0,
         paged_kv_last_page_len=torch.ones(max_decode_rows, dtype=torch.int32),
         paged_kv_indices=torch.empty(1024, dtype=torch.int32),
         paged_kv_indptr=torch.empty(max_decode_rows + 1, dtype=torch.int32),
@@ -200,6 +200,9 @@ def _builder(
     )
     stub._flat_page_index_steps = (
         AiterMLAMetadataBuilder._flat_page_index_steps.__get__(stub)
+    )
+    stub._flat_kv_cache_bytes = AiterMLAMetadataBuilder._flat_kv_cache_bytes.__get__(
+        stub
     )
     return stub
 
@@ -1141,9 +1144,7 @@ def test_builder_init_sizes_decode_metadata_and_filters_dcp_maps(
             get_num_attention_heads=lambda parallel_config: num_heads,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=2),
-        cache_config=SimpleNamespace(
-            cache_dtype=global_cache_dtype, num_gpu_blocks=None
-        ),
+        cache_config=SimpleNamespace(cache_dtype=global_cache_dtype),
         compilation_config=SimpleNamespace(
             cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False),
             # Empty: the per-layer head-count probe finds no attention layer and
@@ -1286,7 +1287,7 @@ def test_builder_sizes_metadata_for_every_decode_qlen(monkeypatch):
             get_num_attention_heads=lambda parallel_config: 16,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
-        cache_config=SimpleNamespace(cache_dtype="auto", num_gpu_blocks=None),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
         compilation_config=SimpleNamespace(
             cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False),
             static_forward_context={},
@@ -1384,7 +1385,7 @@ def test_builder_sizes_metadata_for_the_padded_head_count(
             get_num_attention_heads=lambda parallel_config: 48,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
-        cache_config=SimpleNamespace(cache_dtype="auto", num_gpu_blocks=None),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
         compilation_config=SimpleNamespace(
             cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False),
             static_forward_context={},

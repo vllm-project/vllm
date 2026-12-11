@@ -72,19 +72,26 @@ def lazy_scheduler(clock):
         num_gpu_blocks=8,
         **extra,
     ):
+        kv_cache_config = kv_cache_config or _kv_cache_config()
         scheduler = UMBPStoreConnectorScheduler(
             vllm_config
             or _vllm_config({"mode": "embedded", "lazy_offload": True, **extra}),
-            kv_cache_config or _kv_cache_config(),
+            kv_cache_config,
             _SchedulerHandle({}) if handle is None else handle,
             codec or BlockIdentityCodec(UMBPNamespace("lazy")),
             topology,
         )
         made.append(scheduler)
+        first, *rest = kv_cache_config.kv_cache_groups
         pool = BlockPool(
-            num_gpu_blocks, enable_caching=True, hash_block_size=_BLOCK_SIZE
+            num_gpu_blocks,
+            enable_caching=True,
+            hash_block_size=_BLOCK_SIZE,
+            blocks_per_slab=first.blocks_per_slab,
         )
-        scheduler.bind_gpu_block_pool(pool)
+        scheduler.bind_gpu_block_pools(
+            [pool, *(pool.new_group_pool(group.blocks_per_slab) for group in rest)]
+        )
         return scheduler, pool
 
     yield make
@@ -150,16 +157,12 @@ def _key(scheduler, request: Request, index: int = 0) -> str:
 
 
 def _free_queue(pool: BlockPool) -> list[int]:
-    return [block.block_id for block in pool.free_block_queue.iter_blocks_after(None)]
+    return [block.block_id for block in pool.iter_free_blocks()]
 
 
 def _take_empty_blocks(pool: BlockPool) -> None:
     """Allocate every uncached free block, as a busy engine would."""
-    empty = [
-        block
-        for block in pool.free_block_queue.iter_blocks_after(None)
-        if block.block_hash is None
-    ]
+    empty = [block for block in pool.iter_free_blocks() if block.block_hash is None]
     pool.get_new_blocks(len(empty))
 
 
@@ -383,7 +386,7 @@ def test_lazy_offload_drops_recycled_prefix_chain_tail(lazy_scheduler):
     pool.free_blocks([tail])
 
     assert _planned(_build(scheduler)) == [(tail.block_id, _key(scheduler, new))]
-    assert tail.block_id not in scheduler._lazy_prefix_chains_by_block
+    assert (0, tail.block_id) not in scheduler._lazy_prefix_chains_by_block
 
 
 def test_lazy_offload_skips_recycled_prefix_head(lazy_scheduler):
@@ -513,9 +516,11 @@ def test_lazy_offload_skips_non_transferable_groups(lazy_scheduler):
     )
     scheduler, pool = lazy_scheduler(kv_cache_config=config)
     request = _request("r", 1)
-    transferred, local = pool.get_new_blocks(2)
+    local_pool = scheduler._gpu_block_pools[1]
+    [transferred] = pool.get_new_blocks(1)
+    [local] = local_pool.get_new_blocks(1)
     _cache(pool, request, [transferred])
-    pool.cache_full_blocks(request, [local], 0, 1, _BLOCK_SIZE, 1)
+    local_pool.cache_full_blocks(request, [local], 0, 1, _BLOCK_SIZE, 1)
     pool.free_blocks([transferred, local])
 
     assert _planned(_build(scheduler)) == [
@@ -665,4 +670,4 @@ def test_lazy_prefix_chain_skips_blocks_without_lookahead_hash(lazy_scheduler):
     request.num_computed_tokens = 2 * _BLOCK_SIZE
     assert len(request.block_hashes) == 1
     scheduler.request_finished(request, ([3, 4],))
-    assert set(scheduler._lazy_prefix_chains_by_block) == {3}
+    assert set(scheduler._lazy_prefix_chains_by_block) == {(0, 3)}

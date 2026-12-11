@@ -207,33 +207,7 @@ def test_preferred_block_size_rejects_backends_with_no_common_size():
         Platform._preferred_block_size_for_backends(classes, 16, None)
 
 
-@pytest.mark.parametrize("cpu", [False, True])
-def test_alignment_rejected_by_a_sibling_backend_raises(monkeypatch, cpu):
-    # Alignment that lands on a size an exact-size sibling rejects must fail
-    # here, not later in select_common_block_size().
-    backends = [_mock_backend([MultipleOf(16)]), _mock_backend([16], exact=True)]
-    monkeypatch.setattr(
-        Platform, "_find_non_ssm_backends", classmethod(lambda cls, c: backends)
-    )
-
-    def bump(cls, vllm_config, backend_cls):
-        vllm_config.cache_config.block_size = 32
-
-    monkeypatch.setattr(Platform, "_align_hybrid_block_size", classmethod(bump))
-    cache_config = SimpleNamespace(
-        block_size=16, user_specified_block_size=True, kv_cache_dtype_skip_layers=None
-    )
-    vllm_config = SimpleNamespace(
-        cache_config=cache_config, model_config=SimpleNamespace(is_hybrid=True)
-    )
-    from vllm.platforms.cpu import CpuPlatform  # overrides the method; must check too
-
-    platform = CpuPlatform if cpu else Platform
-    with pytest.raises(ValueError, match="MOCK_EXACT"):
-        platform.update_block_size_for_backend(vllm_config)
-
-
-def _align_qwen3_5_blocks(
+def _qwen3_5_with_mamba_layers(
     *prefill_checkpoint_alignments: int | None,
     grid_layers: set[int] | None = None,
     prefix_match_unit: int | None = None,
@@ -249,26 +223,8 @@ def _align_qwen3_5_blocks(
         forward_context[f"mamba.{i}"] = CheckpointingMambaLayer(
             alignment, requires_grid=bool(grid_layers and i in grid_layers)
         )
-    Platform._align_hybrid_block_size(vllm_config, _mock_backend([MultipleOf(16)]))
+    cache_config.block_size = cache_config.mamba_block_size = 576
     return vllm_config
-
-
-@pytest.mark.parametrize(
-    ("prefill_checkpoint_alignments", "block_size"),
-    [((64,), 576), ((16, 64), 576), ((None,), 544), ((64, None), 544)],
-)
-def test_blocks_land_on_the_mamba_checkpoint_grid(
-    prefill_checkpoint_alignments, block_size
-):
-    """A layer that checkpoints every 64 tokens needs 64-aligned blocks.
-
-    Unaligned, Qwen3.5-0.8B's block (544) puts every other checkpoint off the
-    grid. A Mamba layer that cannot checkpoint (like Qwen4Exp's PLE short conv)
-    stops the scheduler from taking any, so the block stays.
-    """
-    vllm_config = _align_qwen3_5_blocks(*prefill_checkpoint_alignments)
-
-    assert vllm_config.cache_config.block_size == block_size
 
 
 @pytest.mark.parametrize(
@@ -290,7 +246,7 @@ def test_heterogeneous_mamba_layers_share_checkpoint_alignment(
         get_kv_cache_checkpoint_alignment,
     )
 
-    vllm_config = _align_qwen3_5_blocks(
+    vllm_config = _qwen3_5_with_mamba_layers(
         *alignments,
         grid_layers=grid_layers,
         prefix_match_unit=prefix_match_unit,
@@ -316,7 +272,7 @@ def test_mamba_blocks_divide_resized_attention_blocks(
     """Mamba blocks of the hybrid block (576) would grow the scheduler block of
     attention specs resized to 128 and 768 tokens from 768 to 2304, so they
     shrink to the largest 128-multiple of at most 576 that divides 768."""
-    vllm_config = _align_qwen3_5_blocks(64)
+    vllm_config = _qwen3_5_with_mamba_layers(64)
     layers = vllm_config.compilation_config.static_forward_context
     layer_configs: dict[str, KVCacheLayerConfig] = {
         "mamba.0": layers["mamba.0"].get_kv_cache_config(vllm_config)
@@ -332,74 +288,6 @@ def test_mamba_blocks_divide_resized_attention_blocks(
 
     assert vllm_config.cache_config.mamba_block_size == mamba_block_size
     assert layer_configs["mamba.0"].spec.block_size == mamba_block_size
-
-
-@pytest.mark.parametrize("draft_kv_heads", [2, 16])
-def test_mamba_page_covers_a_drafter_with_more_kv_per_token(draft_kv_heads):
-    """An EAGLE drafter with more KV per token than the target sets the largest
-    attention page. Sized for the target alone, the block makes that page several
-    Mamba pages, and the planner pads every Mamba page up to it."""
-    from tests.v1.attention.utils import create_vllm_config
-
-    vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
-    draft = SimpleNamespace(
-        use_mla=False,
-        get_num_kv_heads=lambda parallel_config: draft_kv_heads,
-        get_head_size=lambda: 128,
-    )
-    vllm_config.speculative_config = SimpleNamespace(
-        draft_model_config=draft, draft_parallel_config=None, num_speculative_tokens=3
-    )
-    cache_config = vllm_config.cache_config
-    Platform._align_hybrid_block_size(vllm_config, _mock_backend([MultipleOf(16)]))
-
-    model_config = vllm_config.model_config
-    target_page = (
-        cache_config.block_size
-        * AttentionSpec(
-            block_size=1,
-            num_kv_heads=model_config.get_num_kv_heads(vllm_config.parallel_config),
-            head_size=model_config.get_head_size(),
-            dtype=model_config.dtype,
-        ).page_size_bytes
-    )
-    draft_page = cache_config.block_size * 2 * draft_kv_heads * 128 * 2
-    assert cache_config.mamba_page_size_padded == max(target_page, draft_page)
-
-
-def test_xpu_gdn_rounding_rejected_by_a_sibling_backend_raises(monkeypatch):
-    # XPU's GDN rounding runs after super()'s check, so it must check again.
-    try:
-        from vllm.platforms.xpu import XPUPlatform
-    except ImportError:
-        pytest.skip("vllm_xpu_kernels not importable outside an XPU stack")
-
-    backends = [_mock_backend([MultipleOf(16)]), _mock_backend([16], exact=True)]
-    monkeypatch.setattr(
-        Platform, "update_block_size_for_backend", classmethod(lambda cls, c: None)
-    )
-    monkeypatch.setattr(
-        Platform, "_find_non_ssm_backends", classmethod(lambda cls, c: backends)
-    )
-    gdn_layer = SimpleNamespace(
-        get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "GDN_ATTN")
-    )
-    monkeypatch.setattr(
-        "vllm.config.vllm.get_layers_from_vllm_config",
-        lambda vllm_config, layer_type: {"gdn": gdn_layer},
-    )
-    cache_config = SimpleNamespace(
-        block_size=16,
-        enable_prefix_caching=False,
-        mamba_page_size_padded=None,
-        user_specified_block_size=True,
-        kv_cache_dtype_skip_layers=None,
-    )
-    vllm_config = SimpleNamespace(
-        cache_config=cache_config, model_config=SimpleNamespace(is_hybrid=True)
-    )
-    with pytest.raises(ValueError, match="MOCK_EXACT"):
-        XPUPlatform.update_block_size_for_backend(vllm_config)
 
 
 def test_set_active_mm_loras_builds_tower_and_connector_mappings():

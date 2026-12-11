@@ -3440,7 +3440,7 @@ def test_indexer_cache_squeezes_to_contiguous_3d():
 
     for layout in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
         iraw = torch.zeros(nb * ispec.page_size_bytes, dtype=torch.int8)
-        view = dense_kv_cache_views(iraw, ispec, nb, 1, layout, BLOCK_SIZE)[0]
+        view = dense_kv_cache_views(iraw, ispec, nb, 1, layout)[0]
         assert tuple(view.shape) == (nb, 1, BLOCK_SIZE, HEAD_DIM)
         indexer_cache = view.squeeze(1)
         assert tuple(indexer_cache.shape) == (nb, BLOCK_SIZE, HEAD_DIM)
@@ -4103,7 +4103,7 @@ def test_main_cache_byte_identical_through_production_allocator():
     nb = 4
     spec = _main_spec()
     raw = torch.zeros(nb * spec.page_size_bytes, dtype=torch.int8)
-    view = dense_kv_cache_views(raw, spec, nb, 1, KVCacheLayout.LBHNC, BLOCK_SIZE)[0]
+    view = dense_kv_cache_views(raw, spec, nb, 1, KVCacheLayout.LBHNC)[0]
 
     oracle = raw.view(DTYPE).view((nb, NUM_KV_HEADS, BLOCK_SIZE, 2 * HEAD_DIM))
     assert tuple(view.shape) == tuple(oracle.shape)

@@ -6,9 +6,10 @@ import random
 import pytest
 import torch
 
-from tests.v1.core.utils import new_kv_cache_group
+from tests.v1.core.utils import allocate_step, count_step, new_kv_cache_group
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -35,42 +36,39 @@ from vllm.v1.request import Request
 pytestmark = pytest.mark.cpu_test
 
 
-def test_external_computed_blocks_do_not_corrupt_free_pool():
+@pytest.mark.parametrize("manager_cls", [FullAttentionManager, MambaManager])
+def test_external_computed_blocks_do_not_corrupt_free_pool(manager_cls):
     block_size = 4
-    spec = AttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    spec = (
+        MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,))
+        if manager_cls is MambaManager
+        else AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        )
     )
     block_pool = BlockPool(
         num_gpu_blocks=10,
         enable_caching=False,
         hash_block_size=block_size,
     )
-    manager = FullAttentionManager(
-        new_kv_cache_group(["layer"], spec),
+    manager = manager_cls(
+        new_kv_cache_group(["layer"], manager_cls.layer_config(spec)),
         block_pool=block_pool,
         enable_caching=False,
         kv_cache_group_id=0,
         scheduler_block_size=block_size,
     )
     request_id = "request"
-    manager.allocate_new_blocks(
-        request_id,
-        num_tokens=3 * block_size,
-        num_tokens_main_model=3 * block_size,
-    )
+    allocate_step(manager, request_id, 3 * block_size, 3 * block_size)
     num_free_blocks = block_pool.get_num_free_blocks()
 
     # Speculative allocations can exceed the blocks implied by the eventual
     # external computed-token count. This must not request a negative number
     # of blocks, which inflates the free-queue counter.
-    manager.allocate_external_computed_blocks(
-        request_id,
-        num_local_computed_tokens=0,
-        num_external_computed_tokens=block_size,
-    )
+    allocate_step(manager, request_id, block_size, computed=block_size, local=0)
 
     assert block_pool.get_num_free_blocks() == num_free_blocks
     assert len(manager.req_to_blocks[request_id]) == 3
@@ -164,10 +162,8 @@ def test_mamba_retirement_bounds_prefill_states(block_size, in_flight_chunks):
         computed = target - chunk
         committed = max(0, computed - in_flight_chunks * chunk)
         manager.remove_skipped_blocks("r", committed)
-        manager.get_num_blocks_to_allocate(
-            "r", target + 5, [], computed, computed, target
-        )
-        manager.allocate_new_blocks("r", target + 5, target)
+        count_step(manager, "r", target + 5, target, computed=computed)
+        allocate_step(manager, "r", target + 5, target)
         peak_held = max(peak_held, initial_free - pool.get_num_free_blocks())
 
     # Five speculative blocks, current/previous states, and bounded in-flight states.
@@ -202,35 +198,35 @@ def test_mamba_checkpoint_admission_matches_allocation(
         kv_cache_group_id=0,
         scheduler_block_size=block_size,
     )
-    request_id = "prefill"
+    init_none_hash(sha256)
+    request = Request(
+        request_id="prefill",
+        prompt_token_ids=list(range(prompt_tokens)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(128, sha256),
+    )
     computed_tokens = 23040
 
-    def estimate(num_tokens, total_computed_tokens, apply_admission_cap):
-        return manager.get_num_blocks_to_allocate(
-            request_id=request_id,
-            num_tokens=num_tokens,
-            new_computed_blocks=[],
-            total_computed_tokens=total_computed_tokens,
-            num_local_computed_tokens=total_computed_tokens,
-            num_tokens_main_model=num_tokens,
-            apply_admission_cap=apply_admission_cap,
-        )
+    allocate_step(manager, request, computed_tokens)
+    assert request.request_id in manager._allocated_block_reqs
+    pool.free_blocks(b for _, b in manager.take_pending_prefill_checkpoints().values())
 
-    estimate(computed_tokens, 0, False)
-    manager.allocate_new_blocks(request_id, computed_tokens, computed_tokens)
-    assert request_id in manager._allocated_block_reqs
-
-    admission_estimate = estimate(prompt_tokens, computed_tokens, True)
-    allocation_estimate = estimate(prompt_tokens, computed_tokens, False)
+    admission_estimate = count_step(
+        manager,
+        request,
+        prompt_tokens,
+        computed=computed_tokens,
+        admission=True,
+    )
+    allocation_estimate = count_step(
+        manager, request, prompt_tokens, computed=computed_tokens
+    )
 
     free_before = pool.get_num_free_blocks()
-    manager.allocate_new_blocks(request_id, prompt_tokens, prompt_tokens)
-    ckpt = manager.prepare_prefill_checkpoint(
-        None,
-        computed_tokens,
-        prompt_tokens,
-    )
+    allocate_step(manager, request, prompt_tokens, computed=computed_tokens)
     allocated = free_before - pool.get_num_free_blocks()
+    ckpt = manager.take_pending_prefill_checkpoints().get(request.request_id)
 
     assert admission_estimate == allocation_estimate == allocated
     assert ckpt is not None
@@ -272,10 +268,10 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
     )
 
     def step(start, end):
-        estimate = manager.get_num_blocks_to_allocate("r", end, [], start, start, end)
+        estimate = count_step(manager, request, end, computed=start)
         free_before = pool.get_num_free_blocks()
-        manager.allocate_new_blocks("r", end, end)
-        ckpt = manager.prepare_prefill_checkpoint(request, start, end)
+        allocate_step(manager, request, end, computed=start)
+        ckpt = manager.take_pending_prefill_checkpoints().get("r")
         manager.cache_blocks(
             request,
             end,
@@ -358,12 +354,12 @@ def test_dflash_window_backs_only_each_chunks_tail():
     for num_computed, num_target_tokens in ((0, 40), (40, 80)):
         num_tokens = num_target_tokens + 1
         assert (
-            manager.get_num_blocks_to_allocate(
-                "r", num_tokens, [], num_computed, num_computed, num_target_tokens
+            count_step(
+                manager, "r", num_tokens, num_target_tokens, computed=num_computed
             )
             == 4
         )
-        manager.allocate_new_blocks("r", num_tokens, num_target_tokens)
+        allocate_step(manager, "r", num_tokens, num_target_tokens)
 
     def resident_blocks() -> list[int]:
         return [i for i, b in enumerate(manager.req_to_blocks["r"]) if not b.is_null]
@@ -378,12 +374,12 @@ def test_dflash_window_backs_only_each_chunks_tail():
     assert block_pool.get_num_free_blocks() == num_free_blocks - 3
 
     # Admission subtracts the three held blocks from the eight-block cap.
-    assert manager.get_num_blocks_to_reserve("r", 81) == 5
+    assert count_step(manager, "r", 81, admission=True) == 5
 
     # A later chunk adds four blocks, with another null run before its tail.
-    manager.allocate_new_blocks("r", 121, 120)
+    allocate_step(manager, "r", 121, 120)
     assert block_pool.get_num_free_blocks() == num_free_blocks - 7
-    assert manager.get_num_blocks_to_reserve("r", 121) == 1
+    assert count_step(manager, "r", 121, admission=True) == 1
 
 
 @pytest.mark.parametrize("max_in_flight_steps", [1, 2])
@@ -400,7 +396,7 @@ def test_dflash_window_tail_covers_reads_after_rejected_drafts(max_in_flight_ste
     # Every alignment of the tail start within a block.
     for num_target_tokens in range(40, 48):
         req_id = str(num_target_tokens)
-        manager.allocate_new_blocks(req_id, num_target_tokens, num_target_tokens)
+        allocate_step(manager, req_id, num_target_tokens, num_target_tokens)
         num_accepted_tokens = (
             num_target_tokens - num_speculative_tokens * max_in_flight_steps
         )
@@ -433,7 +429,7 @@ def test_dflash_window_admission_reserves_at_most_the_request_span(
     manager = new_dflash_window_manager(
         new_dflash_window_layer(), num_gpu_blocks=64, max_admission_blocks=12
     )
-    assert manager.get_num_blocks_to_reserve("r", num_tokens) == num_reserved_blocks
+    assert count_step(manager, "r", num_tokens, admission=True) == num_reserved_blocks
 
 
 @pytest.mark.parametrize(
@@ -461,10 +457,8 @@ def test_dflash_window_admission_cap_covers_lookahead_slots(
         manager.remove_skipped_blocks("r", num_computed)
         num_target_tokens += chunk
         num_tokens = num_target_tokens + num_lookahead_tokens
-        manager.get_num_blocks_to_allocate(
-            "r", num_tokens, [], num_computed, num_computed, num_target_tokens
-        )
-        manager.allocate_new_blocks("r", num_tokens, num_target_tokens)
+        count_step(manager, "r", num_tokens, num_target_tokens, computed=num_computed)
+        allocate_step(manager, "r", num_tokens, num_target_tokens)
         held = sum(not block.is_null for block in manager.req_to_blocks["r"])
         max_held = max(max_held, held)
 
@@ -541,7 +535,7 @@ def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
     )
     for start, end in [(0, 20), (20, 40)]:
         manager.remove_skipped_blocks("r", start)
-        manager.allocate_new_blocks("r", end, end)
+        allocate_step(manager, "r", end, end)
         manager.cache_blocks(
             request, end, retention_interval=retention_interval, replay_boundaries=[39]
         )
@@ -572,9 +566,9 @@ def test_dflash_window_load_holds_only_the_window(num_external_tokens):
 
     def held_after_load(layer) -> list[int]:
         manager = new_dflash_window_manager(layer, num_gpu_blocks=32)
-        manager.add_local_computed_blocks("r", [], 0, num_external_tokens)
-        manager.allocate_external_computed_blocks("r", 0, num_external_tokens)
-        manager.allocate_new_blocks("r", num_external_tokens, num_external_tokens)
+        allocate_step(
+            manager, "r", num_external_tokens, computed=num_external_tokens, local=0
+        )
         blocks = manager.req_to_blocks["r"]
         return [i for i, b in enumerate(blocks) if not b.is_null]
 
@@ -606,14 +600,9 @@ def test_dflash_window_chunk_after_load_backs_only_its_tail(
     num_free_blocks = block_pool.get_num_free_blocks()
 
     num_external_tokens = 40
-    num_blocks = manager.get_num_blocks_to_allocate(
-        "r", num_target_tokens, [], num_external_tokens, 0, num_target_tokens
-    )
-    manager.add_local_computed_blocks("r", [], 0, num_external_tokens)
-    manager.allocate_external_computed_blocks(
-        "r", 0, num_external_tokens, num_tokens_main_model=num_target_tokens
-    )
-    manager.allocate_new_blocks("r", num_target_tokens, num_target_tokens)
+    step_tokens = {"computed": num_external_tokens, "local": 0}
+    num_blocks = count_step(manager, "r", num_target_tokens, **step_tokens)
+    allocate_step(manager, "r", num_target_tokens, **step_tokens)
 
     blocks = manager.req_to_blocks["r"]
     assert [i for i, b in enumerate(blocks) if not b.is_null] == resident_blocks
@@ -658,37 +647,20 @@ def test_circular_buffer_allocates_one_block_for_the_request_lifetime():
     )
     request_id = "request"
 
-    assert (
-        manager.get_num_blocks_to_allocate(
-            request_id,
-            num_tokens=128,
-            new_computed_blocks=[block_pool.blocks[1]],
-            total_computed_tokens=0,
-            num_local_computed_tokens=0,
-            num_tokens_main_model=128,
-        )
-        == 1
-    )
-    blocks = manager.allocate_new_blocks(
-        request_id, num_tokens=128, num_tokens_main_model=128
-    )
+    assert count_step(manager, request_id, 128, hits=[block_pool.blocks[1]]) == 1
+    blocks = allocate_step(manager, request_id, 128, 128)
     assert len(blocks) == 1
     assert not manager.records_new_block_ids
     assert manager.take_new_block_ids() == []
 
     for num_tokens in (256, 1024):
         assert (
-            manager.get_num_blocks_to_allocate(
-                request_id,
-                num_tokens,
-                [],
-                total_computed_tokens=num_tokens - 1,
-                num_local_computed_tokens=0,
-                num_tokens_main_model=num_tokens,
+            count_step(
+                manager, request_id, num_tokens, computed=num_tokens - 1, local=0
             )
             == 0
         )
-        assert manager.allocate_new_blocks(request_id, num_tokens, num_tokens) == []
+        assert allocate_step(manager, request_id, num_tokens, num_tokens) == []
 
     manager.cache_blocks(request_id, 1024, replay_boundaries=(0,))
     manager.remove_skipped_blocks(request_id, 1024)
@@ -712,13 +684,13 @@ def test_external_kpool_tail_zeroing(record_for_zeroing):
         needs_kv_cache_zeroing=True,
         max_admission_blocks_per_request=1,
     )
-    manager.allocate_external_computed_blocks(
-        "request", 16, 4, record_for_zeroing=record_for_zeroing
+    allocate_step(
+        manager, "request", 20, computed=20, local=16, zero_external=record_for_zeroing
     )
     blocks = manager.req_to_blocks["request"]
     assert len(blocks) == 1
     assert manager.take_new_block_ids() == []
-    assert manager.allocate_new_blocks("request", 20, 20) == []
+    assert allocate_step(manager, "request", 20, 20) == []
     assert manager.take_new_block_ids() == []
 
 
@@ -740,9 +712,7 @@ def test_sliding_window_records_new_blocks_for_zeroing():
         needs_kv_cache_zeroing=True,
     )
 
-    blocks = manager.allocate_new_blocks(
-        "request", num_tokens=4, num_tokens_main_model=4
-    )
+    blocks = allocate_step(manager, "request", 4, 4)
 
     assert manager.records_new_block_ids
     assert manager.take_new_block_ids() == [block.block_id for block in blocks]
@@ -767,9 +737,7 @@ def test_chunked_local_attention_records_new_blocks_for_zeroing():
         needs_kv_cache_zeroing=True,
     )
 
-    blocks = manager.allocate_new_blocks(
-        "request", num_tokens=4, num_tokens_main_model=4
-    )
+    blocks = allocate_step(manager, "request", 4, 4)
 
     assert manager.records_new_block_ids
     assert manager.take_new_block_ids() == [block.block_id for block in blocks]
@@ -1133,6 +1101,54 @@ def test_rswa_remove_skipped_blocks_gap_range():
     assert [b.block_id for b in block_table] == expected
 
 
+def selected_slab_count(pool, count, hits=(), last=None):
+    """Measure the selected slab IDs before claiming the blocks."""
+    hit_ids, reopened_slab_ids = pool.protect_hits(hits)
+    block_ids, slab_ids = pool.select_blocks(
+        count, last, hit_ids, reopened_slab_ids, reopened_slab_ids
+    )
+    num_unselected_slabs = cdiv(count - len(block_ids), pool.blocks_per_slab)
+    return len(reopened_slab_ids) + len(slab_ids) + num_unselected_slabs
+
+
+@pytest.mark.parametrize("sharing", ["exclusive", "shared"])
+@pytest.mark.parametrize("width", [1, 4])
+def test_select_blocks_preserves_hits_until_claimed(sharing, width):
+    pool = BlockPool(
+        6, True, 16, blocks_per_slab=width, slab_sharing_preference=sharing
+    )
+    blocks = pool.get_new_blocks(width)
+    pool.free_blocks(blocks)
+    hit = blocks[0]
+    hits = [hit, pool.null_block, hit]
+    hit_ids, reopened_slab_ids = pool.protect_hits(hits)
+    assert list(hit_ids) == [hit.block_id]
+    assert reopened_slab_ids == {hit.block_id // width}
+    available = pool.get_num_free_blocks()
+    args = (width + 1, hit, hit_ids, reopened_slab_ids, reopened_slab_ids)
+    block_ids, slab_ids = pool.select_blocks(*args)
+    assert (block_ids, slab_ids) == pool.select_blocks(*args)
+    assert reopened_slab_ids == {hit.block_id // width}
+    assert reopened_slab_ids.isdisjoint(slab_ids)
+    assert pool.get_num_free_blocks() == available and hit.ref_cnt == 0
+    assert hit.block_id not in block_ids
+    pool.claim(block_ids, hits)
+    assert all(pool.blocks[i].ref_cnt == 1 for i in block_ids)
+    assert hit.ref_cnt == 2
+
+
+def test_exclusive_successor_stays_in_request_slab():
+    pool = BlockPool(5, True, 16, blocks_per_slab=4)
+    first = pool.get_new_blocks(4)
+    second = pool.get_new_blocks(2)
+    pool.free_blocks(second[:1])
+
+    # The next ID belongs to another request's slab; prefer a fresh slab.
+    assert pool.get_new_blocks(1, first[-1])[0].block_id == 12
+    # Within the request's slab, keep using its free successor.
+    assert pool.get_new_blocks(1, second[-1])[0].block_id == 10
+
+
 def test_get_num_blocks_to_allocate():
     block_size = 2
     sliding_window_spec = SlidingWindowManager.layer_config(
@@ -1146,23 +1162,17 @@ def test_get_num_blocks_to_allocate():
         num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
     )
     manager = get_sliding_window_manager(sliding_window_spec, block_pool)
-    cached_blocks_1 = [KVCacheBlock(i + 1) for i in range(10)]
-    cached_blocks_2 = [block_pool.null_block for _ in range(5)] + [
-        KVCacheBlock(i + 1) for i in range(5)
-    ]
+    cached_blocks_1 = block_pool.get_new_blocks(10)
+    block_pool.free_blocks(cached_blocks_1)
+    cached_blocks_2 = [block_pool.null_block] * 5 + cached_blocks_1[:5]
 
-    assert (
-        manager.get_num_blocks_to_allocate(
-            "1", 20 * block_size, cached_blocks_1, 0, 0, 20 * block_size
-        )
-        == 20
-    )
-    assert (
-        manager.get_num_blocks_to_allocate(
-            "2", 20 * block_size, cached_blocks_2, 0, 0, 20 * block_size
-        )
-        == 15
-    )
+    # New blocks, then the free slabs the hits take too.
+    num_new_blocks = count_step(manager, "1", 20 * block_size, hits=cached_blocks_1)
+    assert num_new_blocks == 10
+    assert selected_slab_count(block_pool, 10, cached_blocks_1) == 20
+    num_new_blocks = count_step(manager, "2", 20 * block_size, hits=cached_blocks_2)
+    assert num_new_blocks == 10
+    assert selected_slab_count(block_pool, 10, cached_blocks_2) == 15
 
 
 def test_evictable_cached_blocks_not_double_allocated():
@@ -1181,28 +1191,22 @@ def test_evictable_cached_blocks_not_double_allocated():
     manager = get_sliding_window_manager(sliding_window_spec, block_pool)
 
     request_id = "req"
-    evictable_block = block_pool.blocks[1]  # ref_cnt == 0, eviction candidate
+    (evictable_block,) = block_pool.get_new_blocks(1)
+    block_pool.free_blocks([evictable_block])
 
-    num_blocks_to_allocate = manager.get_num_blocks_to_allocate(
-        request_id=request_id,
-        num_tokens=2 * block_size,
-        new_computed_blocks=[evictable_block],
-        total_computed_tokens=block_size,
-        num_local_computed_tokens=block_size,
-        num_tokens_main_model=2 * block_size,
+    num_blocks_to_allocate = count_step(
+        manager, request_id, 2 * block_size, computed=block_size, hits=[evictable_block]
     )
     # Free capacity check should count evictable cached blocks, but allocation
     # should only allocate the truly new block.
-    assert num_blocks_to_allocate == 2
-
-    manager.add_local_computed_blocks(
-        request_id,
-        [evictable_block],
-        num_local_computed_tokens=block_size,
-        num_external_computed_tokens=0,
+    assert num_blocks_to_allocate == 1
+    num_slabs = selected_slab_count(
+        block_pool, num_blocks_to_allocate, [evictable_block]
     )
-    new_blocks = manager.allocate_new_blocks(
-        request_id, num_tokens=4, num_tokens_main_model=4
+    assert num_slabs == 2
+
+    new_blocks = allocate_step(
+        manager, request_id, 4, computed=block_size, hits=[evictable_block]
     )
     assert len(new_blocks) == 1
     assert len(manager.req_to_blocks[request_id]) == 2
@@ -1221,30 +1225,21 @@ def test_chunked_local_attention_get_num_blocks_to_allocate():
         num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
     )
     manager = get_chunked_local_attention_manager(attention_spec, block_pool)
-    cached_blocks_1 = [KVCacheBlock(i + 1) for i in range(10)]
-    cached_blocks_2 = [block_pool.null_block for _ in range(5)] + [
-        KVCacheBlock(i + 1) for i in range(5)
-    ]
+    cached_blocks_1 = block_pool.get_new_blocks(10)
+    block_pool.free_blocks(cached_blocks_1)
+    cached_blocks_2 = [block_pool.null_block] * 5 + cached_blocks_1[:5]
 
-    assert (
-        manager.get_num_blocks_to_allocate(
-            "1", 20 * block_size, cached_blocks_1, 0, 0, 20 * block_size
-        )
-        == 20
-    )
-    assert (
-        manager.get_num_blocks_to_allocate(
-            "2", 20 * block_size, cached_blocks_2, 0, 0, 20 * block_size
-        )
-        == 15
-    )
+    # New blocks, then the free slabs the hits take too.
+    num_new_blocks = count_step(manager, "1", 20 * block_size, hits=cached_blocks_1)
+    assert num_new_blocks == 10
+    assert selected_slab_count(block_pool, 10, cached_blocks_1) == 20
+    num_new_blocks = count_step(manager, "2", 20 * block_size, hits=cached_blocks_2)
+    assert num_new_blocks == 10
+    assert selected_slab_count(block_pool, 10, cached_blocks_2) == 15
 
 
 def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
-    """In forward steps, `get_num_blocks_to_allocate` must return exactly what
-    `allocate_new_blocks` will pull; otherwise `block_pool.get_new_blocks`
-    raises `ValueError: Cannot get N free blocks from the pool`.
-    """
+    """Forward allocation counts match the blocks installed in the table."""
     block_size = 2
     sliding_window = 8  # 4-block live window
     cap = sliding_window // block_size
@@ -1270,19 +1265,12 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
     request_id = "req"
     total_computed = 0
     # Walk through request forward steps. Check num_blocks returned by
-    # `get_num_blocks_to_allocate` matches what `allocate_new_blocks` pulls
+    # `get_num_blocks_to_allocate` matches what `update_block_table` places
     for num_tokens in (4, 8, 12, 16):
-        predicted = manager.get_num_blocks_to_allocate(
-            request_id=request_id,
-            num_tokens=num_tokens,
-            new_computed_blocks=[],
-            total_computed_tokens=total_computed,
-            num_local_computed_tokens=0,
-            num_tokens_main_model=num_tokens,
+        predicted = count_step(
+            manager, request_id, num_tokens, computed=total_computed, local=0
         )
-        new_blocks = manager.allocate_new_blocks(
-            request_id, num_tokens=num_tokens, num_tokens_main_model=num_tokens
-        )
+        new_blocks = allocate_step(manager, request_id, num_tokens, num_tokens)
         assert predicted == len(new_blocks), (
             f"num_tokens={num_tokens}: predictor returned {predicted} "
             f"but allocator pulled {len(new_blocks)}"
@@ -1321,3 +1309,81 @@ def test_pop_blocks_for_free_trims_null_head():
     block_pool.free_blocks([null])
     assert null.ref_cnt == null_ref_cnt
     assert block_pool.get_num_free_blocks() == num_free_blocks
+
+
+def new_slab_group(layer=None, blocks_per_slab=1):
+    layer = layer or AttentionSpec(
+        block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    return new_kv_cache_group(["layer"], layer, blocks_per_slab=blocks_per_slab)
+
+
+def new_slab_managers(*groups, num_slabs=8, slab_sharing_preference="exclusive"):
+    pool = BlockPool(
+        num_slabs,
+        enable_caching=True,
+        hash_block_size=2,
+        slab_sharing_preference=slab_sharing_preference,
+        blocks_per_slab=groups[0].blocks_per_slab,
+    )
+    return [
+        group.manager_cls(
+            group,
+            block_pool=pool if i == 0 else pool.new_group_pool(group.blocks_per_slab),
+            enable_caching=True,
+            kv_cache_group_id=i,
+            scheduler_block_size=2,
+        )
+        for i, group in enumerate(groups)
+    ]
+
+
+def block_ids(blocks):
+    return [block.block_id for block in blocks]
+
+
+def test_slab_groups_with_different_blocks_per_slab_share_slabs():
+    by_4, by_2 = new_slab_managers(
+        new_slab_group(blocks_per_slab=4),
+        new_slab_group(blocks_per_slab=2),
+        num_slabs=3,
+    )
+    pool = by_4.block_pool
+
+    # Slab 1 goes to the first group, so the second one gets slab 2.
+    assert block_ids(allocate_step(by_4, "a", 2, 2)) == [4]
+    assert block_ids(allocate_step(by_2, "b", 2, 2)) == [4]
+    assert pool.get_num_free_blocks() == 0
+
+    by_4.free("a")
+
+    assert block_ids(allocate_step(by_2, "c", 2, 2)) == [2]
+    assert pool.get_num_free_blocks() == 0
+
+
+@pytest.mark.parametrize(
+    ("slab_sharing_preference", "expected"),
+    [
+        ("exclusive", [[4], [8, 9], [12, 13], None]),
+        ("shared", [[4], [5, 6], [7, 8], [9, 10, 11]]),
+    ],
+)
+def test_slab_sharing_preference_picks_free_blocks_by_mode(
+    slab_sharing_preference, expected
+):
+    """Admission accounts for which open slabs the sharing mode can use."""
+    (manager,) = new_slab_managers(
+        new_slab_group(blocks_per_slab=4),
+        num_slabs=4,
+        slab_sharing_preference=slab_sharing_preference,
+    )
+    pool = manager.block_pool
+    for num_blocks, ids in zip((1, 2, 2, 3), expected):
+        num_free_slabs = pool.get_num_free_blocks()
+        num_slabs = selected_slab_count(pool, num_blocks, [])
+        if ids is None:
+            assert num_slabs == num_free_slabs == 0
+            assert len(pool.get_new_blocks(num_blocks)) == num_blocks
+            continue
+        assert num_slabs <= num_free_slabs
+        assert block_ids(pool.get_new_blocks(num_blocks)) == ids

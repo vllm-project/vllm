@@ -188,6 +188,7 @@ def registered_attention_layers(
         torch.nn.Module.__init__(layer)
         layer.attn_type = attn_type
         layer.impl = SimpleNamespace(sliding_window=sliding_window)
+        layer.kv_cache = torch.empty(vllm_config.cache_config.num_gpu_blocks or 0, 0)
         forward_context[name] = layer
     try:
         yield
@@ -463,15 +464,7 @@ def dense_kv_cache_views(
     num_blocks: int,
     num_layers: int,
     layout: KVCacheLayout,
-    kernel_block_size: int | None = None,
 ) -> list[torch.Tensor]:
     """`create_kv_cache_views` for a dense allocation of `num_layers` layers."""
     tensor = dense_kv_cache_tensor(raw, spec, num_blocks, num_layers, layout)
-    return create_kv_cache_views(
-        raw,
-        spec,
-        num_blocks,
-        layout,
-        tensor,
-        kernel_block_size=kernel_block_size,
-    )
+    return create_kv_cache_views(raw, spec, num_blocks, layout, tensor)

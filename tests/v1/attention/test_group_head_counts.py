@@ -295,44 +295,6 @@ def test_flashinfer_kernel_pages_use_layer_heads(
     assert selected == expected
 
 
-def test_connector_groups_layers_by_query_heads():
-    """P/D connectors choose the kernel block from the same groups as the model
-    runner, so a draft layer that shares the target's spec keeps its own heads."""
-    from vllm.distributed.kv_transfer.kv_connector.utils import (
-        get_current_attn_backends_and_specs,
-    )
-
-    spec = AttentionSpec(
-        block_size=512, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
-    )
-    backend = object()
-    layers = {
-        name: SimpleNamespace(num_heads=heads, get_attn_backend=lambda: backend)
-        for name, heads in [("target.0", 24), ("draft", 4), ("target.1", 24)]
-    }
-    kv_cache_config = SimpleNamespace(
-        transfer_groups=[
-            SimpleNamespace(
-                kv_cache_specs=dict.fromkeys(layers, spec), layer_names=list(layers)
-            )
-        ]
-    )
-    layout = SimpleNamespace(is_block_outermost=False)
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout)
-    )
-    with patch(
-        "vllm.distributed.kv_transfer.kv_connector.utils.get_layers_from_vllm_config",
-        return_value=layers,
-    ):
-        backends, specs, layer_names = get_current_attn_backends_and_specs(
-            vllm_config, kv_cache_config, []
-        )
-    assert backends == [backend, backend]
-    assert specs == [spec, spec]
-    assert layer_names == [["target.0", "target.1"], ["draft"]]
-
-
 def _triton_builder(
     spec_num_kv_heads,
     spec_head_size,

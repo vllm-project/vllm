@@ -8,7 +8,6 @@ validated by this test module.
 """
 
 import asyncio
-from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -26,7 +25,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeConnector,
     MooncakeConnectorMetadata,
     MooncakeConnectorScheduler,
-    MooncakeConnectorWorker,
     MooncakeXferMetadata,
     SendBlockMeta,
     TransferRegion,
@@ -392,206 +390,6 @@ def test_register_kv_caches_emits_fa_and_gdn_regions(monkeypatch):
         connector.connector_worker = None
 
 
-def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
-    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector",
-        kv_role="kv_consumer",
-        block_size=maybe_update_block_size(16),
-    )
-    kv_cache_config = make_hybrid_gdn_kv_cache_config(
-        vllm_config.cache_config.block_size
-    )
-
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        connector = MooncakeConnector(
-            vllm_config,
-            KVConnectorRole.WORKER,
-            kv_cache_config,
-        )
-        worker = connector.connector_worker
-        assert worker is not None
-        factor = 4
-        worker._physical_blocks_per_logical_kv_block = factor
-
-        fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
-        physical_page_bytes = fa_spec.page_size_bytes // factor
-        fa_cache = torch.empty(
-            kv_cache_config.num_blocks * factor,
-            physical_page_bytes,
-            dtype=torch.uint8,
-        )
-
-        worker.register_kv_caches({"model.layers.0.self_attn": fa_cache})
-
-        assert worker.block_len_per_layer == [physical_page_bytes]
-        assert worker.kv_block_len_per_layer == [physical_page_bytes]
-
-        worker.shutdown()
-        _stub_worker_shutdown(worker, noop_shutdown)
-        connector.connector_worker = None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "block_offsets",
-    [(0,), (1, 0), (2, 1, 0, 3, 4)],
-    ids=["single", "descending", "descending-prefix-ascending-tail"],
-)
-async def test_build_transfer_params_uses_non_overlapping_physical_pages(block_offsets):
-    kv_cache_config = make_hybrid_gdn_kv_cache_config(block_size=16)
-    worker = object.__new__(MooncakeConnectorWorker)
-    _stub_worker_shutdown(worker, noop_shutdown)
-    # __new__ skips __init__, where these caches are created.
-    worker._prepared_transfer_regions = {}
-    worker._layout_by_peer = OrderedDict()
-    worker._acked_layout_peers = set()
-    worker.use_mla = False
-    worker.transfer_backend = SimpleNamespace(
-        register_regions=lambda *_: None,
-        unregister_regions=lambda *_: None,
-    )
-    worker.is_kv_consumer = True
-    worker.tp_rank = 0
-    worker.tp_size = 1
-    worker.transfer_topo = SimpleNamespace(local_replicates_kv_cache=False)
-    worker.kv_cache_config = kv_cache_config
-    worker._layer_specs = {
-        layer_name: spec
-        for group in kv_cache_config.kv_cache_groups
-        for layer_name, spec in group.kv_cache_specs.items()
-    }
-
-    ratio = 4
-    worker._physical_blocks_per_logical_kv_block = ratio
-    fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
-    physical_page_bytes = fa_spec.page_size_bytes // ratio
-    fa_cache = torch.empty(
-        kv_cache_config.num_blocks * ratio,
-        physical_page_bytes,
-        dtype=torch.uint8,
-    )
-    worker.register_kv_caches({"model.layers.0.self_attn": fa_cache})
-
-    local_regions = worker._get_transfer_regions(
-        worker.kv_caches_base_addr,
-        worker.block_len_per_layer,
-        worker.kv_block_len_per_layer,
-        worker.registered_layer_names,
-        worker.registered_layer_indices,
-        worker.registered_group_indices,
-    )
-    remote_base_addr = 0x100000
-    remote_regions = [
-        TransferRegion(
-            layer_name="model.layers.0.self_attn",
-            layer_index=0,
-            base_addr=remote_base_addr,
-            block_len=physical_page_bytes,
-            kv_block_len=physical_page_bytes,
-            group_index=0,
-        )
-    ]
-
-    local_logical_block = 2
-    remote_logical_block = 5
-    num_kernel_blocks = len(block_offsets) * ratio
-    transfer_id = "xfer-physical-attention-pages"
-    send_meta = SendBlockMeta(
-        p_req_id="p-physical-attention-pages",
-        transfer_id=transfer_id,
-        local_block_ids=[
-            [local_logical_block + offset for offset in block_offsets],
-            [],
-        ],
-        ready=asyncio.Event(),
-    )
-    xfer_meta = MooncakeXferMetadata(
-        remote_hostname="consumer-host",
-        remote_port=54321,
-        remote_tp_size=1,
-        remote_tp_rank=0,
-        req_blocks={
-            "d-physical-attention-pages": (
-                transfer_id,
-                [[remote_logical_block + offset for offset in block_offsets], []],
-            )
-        },
-        kv_caches_base_addr=[],
-        block_lens=[],
-        kv_block_lens=[],
-    )
-
-    (
-        src_ptrs,
-        dst_ptrs,
-        lengths,
-        err_reqs,
-        err_msg,
-    ) = await worker._build_transfer_params(
-        [("d-physical-attention-pages", send_meta)],
-        xfer_meta,
-        local_regions,
-        remote_regions,
-    )
-
-    assert err_reqs == []
-    assert err_msg is None
-    np.testing.assert_array_equal(
-        src_ptrs,
-        [fa_cache.data_ptr() + local_logical_block * ratio * physical_page_bytes],
-    )
-    np.testing.assert_array_equal(
-        dst_ptrs,
-        [remote_base_addr + remote_logical_block * ratio * physical_page_bytes],
-    )
-    np.testing.assert_array_equal(lengths, [num_kernel_blocks * physical_page_bytes])
-
-    def split_contiguous_blocks(src_ids, dst_ids):
-        return np.arange(len(src_ids)), np.ones(len(src_ids), dtype=np.int64)
-
-    with patch(
-        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
-        "mooncake_connector._contiguous_runs",
-        side_effect=split_contiguous_blocks,
-    ):
-        (
-            src_ptrs,
-            dst_ptrs,
-            lengths,
-            err_reqs,
-            err_msg,
-        ) = await worker._build_transfer_params(
-            [("d-physical-attention-pages", send_meta)],
-            xfer_meta,
-            local_regions,
-            remote_regions,
-        )
-
-    expected_src_ptrs = [
-        fa_cache.data_ptr()
-        + (local_logical_block * ratio + offset) * physical_page_bytes
-        for offset in range(num_kernel_blocks)
-    ]
-    expected_dst_ptrs = [
-        remote_base_addr + (remote_logical_block * ratio + offset) * physical_page_bytes
-        for offset in range(num_kernel_blocks)
-    ]
-    assert err_reqs == []
-    assert err_msg is None
-    np.testing.assert_array_equal(src_ptrs, expected_src_ptrs)
-    np.testing.assert_array_equal(dst_ptrs, expected_dst_ptrs)
-    np.testing.assert_array_equal(lengths, [physical_page_bytes] * num_kernel_blocks)
-    assert all(
-        next_ptr - ptr == physical_page_bytes
-        for ptr, next_ptr in zip(src_ptrs, src_ptrs[1:])
-    )
-    assert all(
-        next_ptr - ptr == physical_page_bytes
-        for ptr, next_ptr in zip(dst_ptrs, dst_ptrs[1:])
-    )
-
-
 def test_register_kv_caches_deduplicates_shared_backing_memory(monkeypatch):
     monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
     vllm_config = create_vllm_config(
@@ -767,18 +565,6 @@ def test_hybrid_gdn_transfer_params_preserve_group_identity(monkeypatch):
         worker.shutdown()
         _stub_worker_shutdown(worker, noop_shutdown)
         connector.connector_worker = None
-
-
-def test_logical_to_kernel_block_ids_expands_fa_not_gdn():
-    worker = object.__new__(MooncakeConnectorWorker)
-    _stub_worker_shutdown(worker, noop_shutdown)
-    worker._physical_blocks_per_logical_kv_block = 17
-    worker.kv_cache_config = make_hybrid_gdn_kv_cache_config(block_size=544)
-
-    block_ids = [[2], [2]]
-    kernel_block_ids = worker._logical_to_kernel_block_ids(block_ids)
-
-    assert kernel_block_ids == [list(range(34, 51)), [2]]
 
 
 def test_hybrid_gdn_keeps_packed_fa_and_gdn_regions_whole(

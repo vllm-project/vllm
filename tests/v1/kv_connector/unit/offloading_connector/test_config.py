@@ -114,8 +114,7 @@ def _make_sizing_kv_cache_config(packed: bool) -> KVCacheConfig:
     """One 16 byte-per-block allocation, described two ways.
 
     Packed: both layers are one dense run. Unpacked: the same bytes as two runs, the
-    second starting after the first layer's region. Either way the connector accounts
-    for 16 KV bytes per block.
+    second starting after the first layer's region.
     """
     num_blocks = 4
     page = 8
@@ -484,18 +483,20 @@ def _make_dsv3_2_kv_cache_config(num_blocks: int = 4) -> KVCacheConfig:
 
 
 @pytest.mark.parametrize("packed", [False, True])
-def test_worker_kv_bytes_preserves_tensor_layout(packed: bool):
+def test_worker_kv_bytes_follow_layer_blocks_not_tensor_layout(packed: bool):
     config = _make_vllm_config(
         extra_config={"block_size": 32},
         tensor_parallel_size=3,
         pipeline_parallel_size=2,
     )
 
-    offloading_config = build_offloading_config(
-        config, _make_sizing_kv_cache_config(packed)
-    )
+    kv_cache_config = _make_sizing_kv_cache_config(packed)
+    offloading_config = build_offloading_config(config, kv_cache_config)
 
-    assert offloading_config.worker_kv_bytes_per_block == 16
+    assert (
+        offloading_config.worker_kv_bytes_per_block
+        == kv_cache_config.kv_cache_groups[0].page_size_bytes
+    )
     assert offloading_config.parallel.world_size == 6
     assert offloading_config.cache.blocks_per_chunk == 2
 

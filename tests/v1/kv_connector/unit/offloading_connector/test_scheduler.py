@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
+from tests.v1.core.utils import allocate_step
 from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_kv_cache_config,
     _make_mamba_hybrid_kv_cache_config,
@@ -391,10 +392,8 @@ def test_swa_offload_window_covers_unaligned_hit(
             kv_cache_group_id=i,
             scheduler_block_size=256,
         )
-        m.add_local_computed_blocks(request.request_id, [], 0, external)
+        allocate_step(m, request, external, computed=external, local=0)
         managers.append(m)
-    for m in managers:
-        m.allocate_external_computed_blocks(request.request_id, 0, external)
     blocks = KVCacheBlocks(tuple(m.req_to_blocks[request.request_id] for m in managers))
     sched.update_state_after_alloc(request, blocks, external)
     assert len(sched._job_statuses) == 1
@@ -772,8 +771,8 @@ def test_partial_tail_store_uses_attention_and_recurrent_cow_sources():
     assert src_spec.group_sizes == [1, 1]
     assert src_spec.block_indices == [1, 1]
     assert scheduler._block_id_to_pending_jobs == {
-        12: {job_id},
-        99: {job_id},
+        (0, 12): {job_id},
+        (0, 99): {job_id},
     }
     assert scheduler.config.supports_partial_tail
 
@@ -1128,7 +1127,10 @@ def test_partial_tail_store_addresses_each_group_block_size_under_dcp():
     assert src_spec.block_ids.tolist() == [12, 99]
     assert src_spec.group_sizes == [1, 1]
     assert src_spec.block_indices == [1, 2]
-    assert scheduler._block_id_to_pending_jobs == {12: {job_id}, 99: {job_id}}
+    assert scheduler._block_id_to_pending_jobs == {
+        (0, 12): {job_id},
+        (0, 99): {job_id},
+    }
     keys = scheduler._job_statuses[job_id].keys
     assert {get_offload_group_idx(k) for k in keys} == {0, 1}
     assert {get_offload_block_hash(k) for k in keys} == {b"h10"}
@@ -3123,7 +3125,7 @@ def test_drain_drops_a_chunk_whose_middle_block_was_reused():
     # this step. The chunk must be dropped even though its last block is not.
     finish = SchedulerOutput.make_empty()
     finish.finished_req_ids = {"req"}
-    finish.new_block_ids_to_zero = [15]
+    finish.new_block_ids_to_zero = ([15],)
     assert _drain_step(scheduler, finish) == ([StoreTrigger.ON_COMPUTE], [[11, 12, 13]])
 
     assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
@@ -3190,7 +3192,7 @@ def test_handoff_partial_tail_skips_a_zeroed_source():
     output.finished_req_ids = {"req"}
     # Block 12 is the full-attention source of the boundary at token 28, and
     # core hands it to another request this step.
-    output.new_block_ids_to_zero = [12]
+    output.new_block_ids_to_zero = ([12],)
     output.kv_connector_block_state = KVConnectorBlockState(
         req_ids=set(),
         resolve_block_ids={}.__getitem__,
@@ -4178,8 +4180,10 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
         blocks_per_chunk=blocks_per_chunk,
     )
 
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    free_slab_queue = (
+        runner.scheduler.kv_cache_manager.block_pool.slab_pool.free_slab_queue
+    )
+    num_free_slabs_empty = free_slab_queue.num_free_slabs
 
     # 2 blocks, store all, without flushing
     # blocks = [0, 1, 2], [3, 4, 5]
@@ -4202,7 +4206,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # simulate KV cache running out of space
-    free_block_queue.num_free_blocks = 0
+    free_slab_queue.num_free_slabs = 0
 
     # request should be preempted now
     runner.run(
@@ -4213,7 +4217,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # restore KV cache space and reset GPU prefix cache
-    free_block_queue.num_free_blocks = num_free_blocks_empty
+    free_slab_queue.num_free_slabs = num_free_slabs_empty
     runner.scheduler.reset_prefix_cache()
 
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
@@ -5942,7 +5946,7 @@ def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
     scheduler.finish_requests(request_a.request_id, RequestStatus.FINISHED_STOPPED)
     output = scheduler.schedule()
     scheduler.update_from_output(output, create_model_runner_output(scheduler.running))
-    assert jobs <= offloading._block_id_to_pending_jobs[gpu_block_id]
+    assert jobs <= offloading._block_id_to_pending_jobs[(1, gpu_block_id)]
 
     request_b = create_request(
         request_id=2, num_tokens=4, common_prefix_len=0, block_size=4
@@ -6078,7 +6082,7 @@ def test_async_load_fences_block_writes(
                 mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
             ),
         )
-        prefix_tokens, producer_tokens = 8, 20
+        prefix_tokens, producer_tokens = 8, 12 if sync_load else 20
     else:
         swa_spec = (
             replace(spec, dtype=torch.bfloat16) if layout == "mixed-swa" else spec
@@ -6193,7 +6197,9 @@ def test_async_load_fences_block_writes(
     assert not output.num_scheduled_tokens
     assert not output.kv_cache_block_copies
     if layout == "mixed-swa":
-        assert reserved_blocks <= set(output.new_block_ids_to_zero or ())
+        assert reserved_blocks <= {
+            b for ids in output.new_block_ids_to_zero or () for b in ids
+        }
         assert metadata.jobs_to_flush == overlapping_stores
     else:
         assert not output.new_block_ids_to_zero
@@ -7071,8 +7077,10 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    free_slab_queue = (
+        runner.scheduler.kv_cache_manager.block_pool.slab_pool.free_slab_queue
+    )
+    num_free_slabs_empty = free_slab_queue.num_free_slabs
 
     req_id = "0"
     runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
@@ -7094,7 +7102,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         for jid in pending_store_jobs
     )
 
-    free_block_queue.num_free_blocks = 0
+    free_slab_queue.num_free_slabs = 0
     preempt_output = runner.scheduler.schedule()
     assert preempt_output.preempted_req_ids == {req_id}
     assert preempt_output.kv_connector_metadata is not None
@@ -7103,7 +7111,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
 
     # Simulate the async batch-queue window: schedule again before the
     # preemption batch's ModelRunnerOutput is consumed by update_from_output().
-    free_block_queue.num_free_blocks = num_free_blocks_empty
+    free_slab_queue.num_free_slabs = num_free_slabs_empty
     assert runner.scheduler.reset_prefix_cache()
     runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(None)
 

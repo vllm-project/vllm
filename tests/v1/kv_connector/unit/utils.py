@@ -67,7 +67,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     ManagerConfig,
     MultiComponentSpec,
-    group_kernel_blocks,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -131,9 +130,7 @@ def assert_scheduler_empty(scheduler: Scheduler):
         )
         == 0
     )
-    num_free_blocks = (
-        scheduler.kv_cache_manager.block_pool.free_block_queue.num_free_blocks
-    )
+    num_free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     assert num_free_blocks == (scheduler.kv_cache_manager.block_pool.num_gpu_blocks - 1)
 
     # NOTE(rob): just the ref count on blocks will be 0. The hash
@@ -466,9 +463,7 @@ class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
         self.pending_reads: set[int] = set()
 
     def register_kv_caches(self, kv_caches):
-        self.cache = group_kernel_blocks(
-            kv_caches[self.layer_name], self._kv_cache_config.num_blocks
-        )
+        self.cache = kv_caches[self.layer_name]
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         return 0, False
@@ -482,13 +477,30 @@ class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
 
     def build_connector_meta(self, scheduler_output):
         new_requests = scheduler_output.scheduled_new_reqs
-        # Any cache group can be the next owner of a released physical block.
-        reused = self.pending_reads.intersection(
-            block_id
-            for request in new_requests
-            for group_blocks in request.block_ids
-            for block_id in group_blocks
+        groups = self._kv_cache_config.kv_cache_groups
+        blocks_per_slab = groups[self.group_id].blocks_per_slab
+
+        def reused_reads(block_ids_by_group):
+            reused = set()
+            for group, block_ids in zip(groups, block_ids_by_group):
+                if group.host_resident:
+                    continue
+                width = group.blocks_per_slab
+                if width == blocks_per_slab:
+                    reused.update(self.pending_reads.intersection(block_ids))
+                else:
+                    slabs = {block_id // width for block_id in block_ids}
+                    reused.update(
+                        block_id
+                        for block_id in self.pending_reads
+                        if block_id // blocks_per_slab in slabs
+                    )
+            return reused
+
+        reused = set().union(
+            *(reused_reads(request.block_ids) for request in new_requests)
         )
+        zeroed = reused_reads(scheduler_output.new_block_ids_to_zero or ())
         self.pending_reads.difference_update(reused)
         return DeferredReadMetadata(
             snapshot_blocks=[
@@ -497,9 +509,7 @@ class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
                 for block_id in request.block_ids[self.group_id]
             ],
             reads_to_finish=sorted(reused),
-            checks_page_zeroing=not reused.isdisjoint(
-                scheduler_output.new_block_ids_to_zero or ()
-            ),
+            checks_page_zeroing=not reused.isdisjoint(zeroed),
         )
 
     def start_load_kv(self, forward_context, **kwargs):
@@ -1089,13 +1099,13 @@ def fake_remote_layer_meta_tensors(worker, meta, regions, remote_tp_size: int) -
         block_len = worker.block_len_per_layer[local]
         if name not in worker._layer_views:
             own = KVCacheLayout[worker.kv_cache_layout].layer_view_order
-            block = worker._transfer_block(own_spec, group, block_len, own)
+            block = worker._transfer_block(own_spec, block_len, own)
             worker._layer_views[name] = (own_spec.slice_for_tp_transfer(block), True)
         spec = remote_layer_spec(own_spec, tp_size, remote_tp_size, heads.get(name))
         if not _is_ssm_spec(worker._group_spec_types[group]):
             spec = replace(spec, block_size=spec.block_size // ratio)
             block_len //= ratio
-        block = worker._transfer_block(spec, group, block_len, layout)
+        block = worker._transfer_block(spec, block_len, layout)
         meta.layer_meta_tensors.setdefault(
             name, serialize_layer_meta_tensors(spec.slice_for_tp_transfer(block))
         )

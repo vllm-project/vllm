@@ -362,24 +362,19 @@ def test_device_token_request_mapping(query_lens, use_sparse_mla_builder):
 
 def test_indexer_shares_uncompressed_block_size_with_deepseek_v4_mla():
     """Packed MLA/indexer groups must retain 64 compressed rows per page."""
-    kernel_block_size = select_common_block_size(
+    block_size = select_common_block_size(
         256,
         # indexer backend has no impl class
         [DeepseekV4SparseMLABackend, DeepseekV4IndexerBackend],  # type: ignore[type-abstract]
     )
     spec = MLAAttentionSpec(
-        block_size=256,
+        block_size=block_size,
         num_kv_heads=1,
         head_size=132,
         dtype=torch.uint8,
         tokens_per_state=4,
     )
-    assert compute_layer_kv_cache_shape_bytes(spec, 2, kernel_block_size) == (
-        2,
-        1,
-        64,
-        132,
-    )
+    assert compute_layer_kv_cache_shape_bytes(spec, 2) == (2, 1, 64, 132)
 
 
 def test_indexer_preserves_deepseek_v41_mla_block_size():

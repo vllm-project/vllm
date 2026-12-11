@@ -11,7 +11,11 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.v1.core.test_prefix_caching import make_kv_cache_manager, make_request
+from tests.v1.core.test_prefix_caching import (
+    get_cached_block,
+    make_kv_cache_manager,
+    make_request,
+)
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.utils.hashing import sha256
@@ -89,10 +93,7 @@ def drain_boundary_state_offloads(manager):
 
 def _free_block_ids(manager):
     """Block ids the pool would hand out to the next allocation."""
-    return {
-        block.block_id
-        for block in manager.block_pool.free_block_queue.get_all_free_blocks()
-    }
+    return {block.block_id for block in manager.block_pool.iter_free_blocks()}
 
 
 def make_full_mamba_manager(
@@ -106,6 +107,7 @@ def make_full_mamba_manager(
     num_prefill_checkpoint_blocks: int = 0,
     prefill_checkpoint_alignment: int | None = None,
     num_hash_lookahead_tokens: int = 0,
+    retention_interval: int | None = None,
 ):
     alignment = (
         (16 if prefill_checkpoint_alignment is None else prefill_checkpoint_alignment)
@@ -154,6 +156,7 @@ def make_full_mamba_manager(
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        retention_interval=retention_interval,
     )
 
 
@@ -185,12 +188,13 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
         num_hash_lookahead_tokens=1,
         num_speculative_blocks=4,
         num_prefill_checkpoint_blocks=checkpoint_blocks,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
     assert manager.coordinator.enable_partial_hash_hits
     scheduler = SimpleNamespace(
+        kv_cache_manager=manager,
         block_size=block_size * dcp_world_size,
-        cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         hash_block_size=hash_block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -237,8 +241,8 @@ def test_dcp_fine_hit_retention_uses_hash_alignment(
             len(producer.block_hashes) * hash_block_size + 1,
             hash_block_size,
         )
-        if manager.block_pool.get_cached_block(
-            producer.block_hashes[end // hash_block_size - 1], [1]
+        if get_cached_block(
+            manager, producer.block_hashes[end // hash_block_size - 1], 1
         )
         is not None
     }
@@ -255,8 +259,14 @@ def test_mamba_align_split_partial_tail_schedule(dcp_world_size: int):
     scheduler_block_size = block_size * dcp_world_size
     hash_block_size = 32
     mock = SimpleNamespace(
+        kv_cache_manager=make_full_mamba_manager(
+            dcp_world_size=dcp_world_size,
+            hash_block_size=hash_block_size,
+            full_block_size=block_size,
+            mamba_block_size=block_size,
+        ),
         block_size=scheduler_block_size,
-        cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
@@ -305,8 +315,14 @@ def test_mamba_align_split_when_block_exceeds_scheduling_budget():
     token_budget = 8192
     prompt_length = 30000
     mock = SimpleNamespace(
+        kv_cache_manager=make_full_mamba_manager(
+            dcp_world_size=1,
+            hash_block_size=32,
+            full_block_size=block_size,
+            mamba_block_size=block_size,
+        ),
         block_size=block_size,
-        cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=token_budget,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=0,
@@ -344,8 +360,14 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
     long_prefill_threshold = 384
     prompt_length = 1300
     mock = SimpleNamespace(
+        kv_cache_manager=make_full_mamba_manager(
+            dcp_world_size=1,
+            hash_block_size=32,
+            full_block_size=block_size,
+            mamba_block_size=block_size,
+        ),
         block_size=block_size,
-        cache_config=SimpleNamespace(block_size=block_size),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=token_budget,
         scheduler_config=SimpleNamespace(
             long_prefill_token_threshold=long_prefill_threshold
@@ -420,9 +442,7 @@ def test_hybrid_mamba_align_partial_hash_hit():
     manager.new_step_starts()
 
     partial_mamba_hash = req0.block_hashes[6 // hash_block_size - 1]
-    partial_mamba_block = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
+    partial_mamba_block = get_cached_block(manager, partial_mamba_hash, 1)
     assert partial_mamba_block is not None
     assert partial_mamba_block[0].block_hash_num_tokens == 6
 
@@ -446,6 +466,7 @@ def test_hybrid_mamba_align_partial_hash_hit():
         KVCacheBlockCopy(
             src_block_id=partial_mamba_block[0].block_id,
             dst_block_id=mamba_new_block_ids[0],
+            kv_cache_group_id=1,
         )
         in copies
     )
@@ -492,9 +513,7 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue():
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
 
     partial_mamba_hash = req0.block_hashes[6 // hash_block_size - 1]
-    partial_mamba_block = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
+    partial_mamba_block = get_cached_block(manager, partial_mamba_hash, 1)
     assert partial_mamba_block is not None
     partial_mamba_block_id = partial_mamba_block[0].block_id
     assert manager.get_blocks("0").get_block_ids()[1][1] == partial_mamba_block_id
@@ -515,9 +534,7 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue():
     assert cow_copy.dst_block_id != partial_mamba_block_id
     # The source block gave up the hash; the copy target now owns the entry.
     assert partial_mamba_block[0].block_hash is None
-    moved = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
+    moved = get_cached_block(manager, partial_mamba_hash, 1)
     assert moved is not None
     assert moved[0].block_id == cow_copy.dst_block_id
     assert get_block_hash(moved[0].block_hash) == partial_mamba_hash
@@ -544,7 +561,7 @@ def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
     manager.new_step_starts()
 
     partial_hash = owner.block_hashes[2]
-    partial_block = manager.block_pool.get_cached_block(partial_hash, [1])
+    partial_block = get_cached_block(manager, partial_hash, 1)
     assert partial_block is not None
     partial_block_id = partial_block[0].block_id
 
@@ -561,7 +578,7 @@ def test_partial_hit_then_internal_checkpoint_uses_distinct_mamba_blocks():
     assert realigned_blocks is not None
     mamba_cow_block_id = realigned_blocks.get_block_ids()[1][0]
     copies, retained = manager.take_kv_cache_block_copies()
-    assert KVCacheBlockCopy(partial_block_id, mamba_cow_block_id) in copies
+    assert KVCacheBlockCopy(partial_block_id, mamba_cow_block_id, 1) in copies
     manager.block_pool.free_blocks(retained)
 
     replay.num_computed_tokens = 8
@@ -608,12 +625,12 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
 
     # The detached checkpoint block is cached directly at state@112.
     partial_hash = request.block_hashes[112 // hash_block_size - 1]
-    partial_hit = manager.block_pool.get_cached_block(partial_hash, [1])
+    partial_hit = get_cached_block(manager, partial_hash, 1)
     assert partial_hit is not None
     assert partial_hit[0] is checkpoint_block
     assert checkpoint_block.block_hash_num_tokens == 112
     full_hash = request.block_hashes[96 // hash_block_size - 1]
-    assert manager.block_pool.get_cached_block(full_hash, [1]) is None
+    assert get_cached_block(manager, full_hash, 1) is None
     assert drain_boundary_state_offloads(manager) == {
         request.request_id: [(1, checkpoint_block.block_id, 112)]
     }
@@ -636,8 +653,8 @@ def _resume_mid_block(retention_interval, prompt_len):
         mamba_block_size=64,
         num_blocks=64,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=retention_interval,
     )
-    manager.coordinator.retention_interval = retention_interval
     owner = make_request("owner", list(range(100)), 16, sha256)
     assert manager.allocate_slots(owner, 100) is not None
     _, retained = manager.take_mamba_prefill_checkpoints()
@@ -650,10 +667,11 @@ def _resume_mid_block(retention_interval, prompt_len):
     return manager, request, computed_blocks
 
 
-def _mamba_split(request, num_new_tokens, num_local_computed_tokens):
+def _mamba_split(manager, request, num_new_tokens, num_local_computed_tokens):
     scheduler = SimpleNamespace(
+        kv_cache_manager=manager,
         block_size=64,
-        cache_config=SimpleNamespace(block_size=64),
+        mamba_block_size=64,
         hash_block_size=16,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -674,7 +692,7 @@ def test_mid_block_resume_exports_checkpoint_into_detached_block(retention_inter
     checkpoint (144) goes into a detached checkpoint block, leaving the resumed
     block unkeyed (never hashed as block-end state 128)."""
     manager, request, computed_blocks = _resume_mid_block(retention_interval, 150)
-    assert _mamba_split(request, 54, 96) == 54
+    assert _mamba_split(manager, request, 54, 96) == 54
     new_blocks = manager.allocate_slots(request, 54, 96, computed_blocks)
     assert new_blocks is not None
     ckpts, retained = manager.take_mamba_prefill_checkpoints()
@@ -683,9 +701,9 @@ def test_mid_block_resume_exports_checkpoint_into_detached_block(retention_inter
     mamba_blocks = manager.get_blocks(request.request_id).blocks[1]
     assert mamba_blocks[1].block_hash is None
     assert checkpoint_block_id not in [b.block_id for b in mamba_blocks]
-    hit = manager.block_pool.get_cached_block(request.block_hashes[144 // 16 - 1], [1])
+    hit = get_cached_block(manager, request.block_hashes[144 // 16 - 1], 1)
     assert hit is not None and hit[0].block_id == checkpoint_block_id
-    assert manager.block_pool.get_cached_block(request.block_hashes[7], [1]) is None
+    assert get_cached_block(manager, request.block_hashes[7], 1) is None
     manager.block_pool.free_blocks(retained)
 
 
@@ -694,7 +712,7 @@ def test_mid_block_resume_run_past_keeps_resumed_block_unkeyed(retention_interva
     """Resuming at 96 and ending two blocks later, the resumed block keeps
     state@96: it must not get the full-block hash of state@128."""
     manager, request, computed_blocks = _resume_mid_block(retention_interval, 230)
-    assert _mamba_split(request, 134, 96) == 134
+    assert _mamba_split(manager, request, 134, 96) == 134
     new_blocks = manager.allocate_slots(request, 134, 96, computed_blocks)
     assert new_blocks is not None
     ckpts, retained = manager.take_mamba_prefill_checkpoints()
@@ -703,8 +721,8 @@ def test_mid_block_resume_run_past_keeps_resumed_block_unkeyed(retention_interva
     mamba_blocks = manager.get_blocks(request.request_id).blocks[1]
     assert mamba_blocks[1].block_hash is None
     assert mamba_blocks[2].is_null
-    assert manager.block_pool.get_cached_block(request.block_hashes[7], [1]) is None
-    hit = manager.block_pool.get_cached_block(request.block_hashes[224 // 16 - 1], [1])
+    assert get_cached_block(manager, request.block_hashes[7], 1) is None
+    hit = get_cached_block(manager, request.block_hashes[224 // 16 - 1], 1)
     assert hit is not None and hit[0].block_id == checkpoint_block_id
     # The stale resumed block must not reach a connector either.
     offloads = drain_boundary_state_offloads(manager).get(request.request_id, [])
@@ -734,9 +752,9 @@ def test_running_request_resuming_mid_block_exports_detached_checkpoint():
     assert offset == 48
     mamba_blocks = manager.get_blocks(request.request_id).blocks[1]
     assert mamba_blocks[1].block_hash is None
-    hit = manager.block_pool.get_cached_block(request.block_hashes[144 // 16 - 1], [1])
+    hit = get_cached_block(manager, request.block_hashes[144 // 16 - 1], 1)
     assert hit is not None and hit[0].block_id == checkpoint_block_id
-    assert manager.block_pool.get_cached_block(request.block_hashes[7], [1]) is None
+    assert get_cached_block(manager, request.block_hashes[7], 1) is None
     manager.block_pool.free_blocks(retained)
 
 
@@ -780,8 +798,8 @@ def test_internal_checkpoint_publication_respects_retention(
         full_block_size=hash_block_size,
         mamba_block_size=32,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=retention_interval,
     )
-    manager.coordinator.retention_interval = retention_interval
 
     request = make_request("producer", list(range(240)), hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(request)
@@ -790,7 +808,7 @@ def test_internal_checkpoint_publication_respects_retention(
     checkpoint = 127 // hash_block_size * hash_block_size
     retained_checkpoint = checkpoint % 32 == 0 and retention_interval is None
     transient_hash = request.block_hashes[checkpoint // hash_block_size - 1]
-    transient_hit = manager.block_pool.get_cached_block(transient_hash, [1])
+    transient_hit = get_cached_block(manager, transient_hash, 1)
     assert (transient_hit is not None) == retained_checkpoint
     offloads = drain_boundary_state_offloads(manager).get(request.request_id, [])
     assert any(position == checkpoint for _, _, position in offloads) == (
@@ -801,7 +819,7 @@ def test_internal_checkpoint_publication_respects_retention(
     )
     if retention_interval is None:
         retained_hash = request.block_hashes[128 // hash_block_size - 1]
-        assert manager.block_pool.get_cached_block(retained_hash, [1]) is not None
+        assert get_cached_block(manager, retained_hash, 1) is not None
 
     request.num_computed_tokens = 128
     manager.new_step_starts()
@@ -810,7 +828,7 @@ def test_internal_checkpoint_publication_respects_retention(
     assert manager.allocate_slots(request, 112) is not None
     prompt_checkpoint = 239 // hash_block_size * hash_block_size
     end_hash = request.block_hashes[prompt_checkpoint // hash_block_size - 1]
-    assert manager.block_pool.get_cached_block(end_hash, [1]) is not None
+    assert get_cached_block(manager, end_hash, 1) is not None
     assert any(
         position == prompt_checkpoint
         for _, _, position in drain_boundary_state_offloads(manager).get(
@@ -831,8 +849,8 @@ def test_intermediate_chunk_leaves_skipped_boundary_and_transient_uncached():
         full_block_size=hash_block_size,
         mamba_block_size=32,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
 
     request = make_request("producer", list(range(240)), hash_block_size, sha256)
     request.shared_prefix_boundary = 96
@@ -842,9 +860,9 @@ def test_intermediate_chunk_leaves_skipped_boundary_and_transient_uncached():
     ckpts, _ = manager.take_mamba_prefill_checkpoints()
     assert not ckpts
     boundary_hash = request.block_hashes[96 // hash_block_size - 1]
-    assert manager.block_pool.get_cached_block(boundary_hash, [1]) is None
+    assert get_cached_block(manager, boundary_hash, 1) is None
     transient_hash = request.block_hashes[112 // hash_block_size - 1]
-    assert manager.block_pool.get_cached_block(transient_hash, [1]) is None
+    assert get_cached_block(manager, transient_hash, 1) is None
 
 
 @pytest.mark.parametrize("prompt_len", [120, 104, 96])
@@ -862,8 +880,8 @@ def test_prompt_end_checkpoint_survives_block_aligned_cache_count(prompt_len):
         full_block_size=hash_block_size,
         mamba_block_size=mamba_block_size,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
     assert not manager.coordinator.enable_partial_hash_hits
 
     request = make_request("producer", list(range(prompt_len)), hash_block_size, sha256)
@@ -874,7 +892,7 @@ def test_prompt_end_checkpoint_survives_block_aligned_cache_count(prompt_len):
         alignment_tokens=hash_block_size,
     )
     checkpoint_hash = request.block_hashes[checkpoint_position // hash_block_size - 1]
-    hit = manager.block_pool.get_cached_block(checkpoint_hash, [1])
+    hit = get_cached_block(manager, checkpoint_hash, 1)
     assert hit is not None
     assert hit[0].block_hash_num_tokens == checkpoint_position
 
@@ -902,8 +920,8 @@ def test_intermediate_chunk_checkpoint_reserved_only_under_dense_retention(
         full_block_size=hash_block_size,
         mamba_block_size=32,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=retention_interval,
     )
-    manager.coordinator.retention_interval = retention_interval
 
     request = make_request("producer", list(range(240)), hash_block_size, sha256)
     computed_blocks, num_computed, _ = manager.get_computed_blocks(request)
@@ -927,7 +945,7 @@ def test_intermediate_chunk_checkpoint_reserved_only_under_dense_retention(
     ckpts2, retained2 = manager.take_mamba_prefill_checkpoints()
     assert ckpts2[1][request.request_id][0] == 224 - 128
     end_hash = request.block_hashes[224 // hash_block_size - 1]
-    assert manager.block_pool.get_cached_block(end_hash, [1]) is not None
+    assert get_cached_block(manager, end_hash, 1) is not None
     manager.block_pool.free_blocks(retained2)
 
 
@@ -952,7 +970,7 @@ def test_hash_aligned_query_end_uses_regular_partial_tail():
     assert sum(not block.is_null for block in mamba_blocks) == 1
 
     partial_hash = request.block_hashes[14 // hash_block_size - 1]
-    cached = manager.block_pool.get_cached_block(partial_hash, [1])
+    cached = get_cached_block(manager, partial_hash, 1)
     assert cached is not None
     assert cached[0] is mamba_blocks[14 // mamba_block_size]
     assert cached[0].block_hash_num_tokens == 14
@@ -971,14 +989,15 @@ def test_mid_block_resume_running_past_block_end_does_not_cache_it(case):
         mamba_block_size=mamba_block_size,
         num_blocks=128,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0 if case == "local_junction" else None,
     )
     # "local_junction": default sparse retention, where block 1 is retained
     # because 128 is the shared-prefix junction left by a sibling; the junction
     # stop ends the chunk there, so block 1 does get state@128.
-    manager.coordinator.retention_interval = 0 if case == "local_junction" else None
     scheduler = SimpleNamespace(
+        kv_cache_manager=manager,
         block_size=mamba_block_size,
-        cache_config=SimpleNamespace(block_size=mamba_block_size),
+        mamba_block_size=mamba_block_size,
         hash_block_size=hash_block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -1104,9 +1123,7 @@ def test_external_mamba_hit_same_block_uses_running_cow_on_continue():
 
     source_block_id = manager.get_blocks("0").get_block_ids()[1][1]
     partial_hash = request.block_hashes[14 // hash_block_size - 1]
-    partial_block = manager.block_pool.get_cached_block(
-        partial_hash, kv_cache_group_ids=[1]
-    )
+    partial_block = get_cached_block(manager, partial_hash, 1)
     assert partial_block is not None
     assert partial_block[0].block_id == source_block_id
 
@@ -1120,7 +1137,7 @@ def test_external_mamba_hit_same_block_uses_running_cow_on_continue():
     cow_copy = next(c for c in copies if c.src_block_id == source_block_id)
     assert cow_copy.dst_block_id != source_block_id
 
-    moved = manager.block_pool.get_cached_block(partial_hash, kv_cache_group_ids=[1])
+    moved = get_cached_block(manager, partial_hash, 1)
     assert moved is not None
     assert moved[0].block_id == cow_copy.dst_block_id
 
@@ -1173,9 +1190,7 @@ def test_boundary_state_offloads_returns_cow_target():
     assert drain_boundary_state_offloads(manager) == {}
 
     partial_mamba_hash = req0.block_hashes[6 // hash_block_size - 1]
-    source_block = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
+    source_block = get_cached_block(manager, partial_mamba_hash, 1)
     assert source_block is not None
     source_block_id = source_block[0].block_id
 
@@ -1575,9 +1590,7 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit():
     assert manager.allocate_slots(req0, 6, num_computed, computed_blocks) is not None
 
     partial_mamba_hash = req0.block_hashes[6 // hash_block_size - 1]
-    partial_mamba_block = manager.block_pool.get_cached_block(
-        partial_mamba_hash, kv_cache_group_ids=[1]
-    )
+    partial_mamba_block = get_cached_block(manager, partial_mamba_hash, 1)
     assert partial_mamba_block is not None
     partial_mamba_block_id = partial_mamba_block[0].block_id
 
@@ -1607,6 +1620,7 @@ def test_hybrid_mamba_partial_tail_owner_continue_preserves_later_hit():
         KVCacheBlockCopy(
             src_block_id=moved_block_id,
             dst_block_id=mamba_new_block_ids[0],
+            kv_cache_group_id=1,
         )
         in copies
     )
@@ -1716,9 +1730,7 @@ def test_hybrid_full_attention_partial_hash_hit_uses_cow():
     manager.new_step_starts()
 
     partial_full_hash = req0.block_hashes[6 // hash_block_size - 1]
-    partial_full_block = manager.block_pool.get_cached_block(
-        partial_full_hash, kv_cache_group_ids=[0]
-    )
+    partial_full_block = get_cached_block(manager, partial_full_hash, 0)
     assert partial_full_block is not None
 
     req1 = make_request("1", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
@@ -1790,12 +1802,8 @@ def test_hybrid_partial_hit_cow_target_starts_uncached():
     manager.new_step_starts()
 
     partial_hash = req0.block_hashes[6 // hash_block_size - 1]
-    partial_full_block = manager.block_pool.get_cached_block(
-        partial_hash, kv_cache_group_ids=[0]
-    )
-    partial_mamba_block = manager.block_pool.get_cached_block(
-        partial_hash, kv_cache_group_ids=[1]
-    )
+    partial_full_block = get_cached_block(manager, partial_hash, 0)
+    partial_mamba_block = get_cached_block(manager, partial_hash, 1)
     assert partial_full_block is not None
     assert partial_mamba_block is not None
 
@@ -1889,8 +1897,9 @@ def test_hybrid_partial_hash_truncates_full_attention_hit_length():
         block_size=block_size,
     )
 
-    mamba_block = pool.get_new_blocks(1)[0]
-    pool.cache_partial_block(
+    mamba_pool = manager.coordinator.single_type_managers[1].block_pool
+    mamba_block = mamba_pool.get_new_blocks(1)[0]
+    mamba_pool.cache_partial_block(
         request=req,
         block=mamba_block,
         num_tokens=6,
@@ -2061,7 +2070,13 @@ def test_mamba_align_split_stops_at_hash_ready_boundary():
     block_size = 1536
     hash_block_size = 128
     mock = SimpleNamespace(
-        cache_config=SimpleNamespace(block_size=block_size),
+        kv_cache_manager=make_full_mamba_manager(
+            dcp_world_size=1,
+            hash_block_size=hash_block_size,
+            full_block_size=block_size,
+            mamba_block_size=block_size,
+        ),
+        mamba_block_size=block_size,
         max_num_scheduled_tokens=8192,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
         num_hash_lookahead_tokens=1,
@@ -2131,9 +2146,7 @@ def test_mamba_partial_tail_hits_hash_ready_boundary():
     manager.new_step_starts()
 
     partial_hash = req0.block_hashes[6 // hash_block_size - 1]
-    partial_block = manager.block_pool.get_cached_block(
-        partial_hash, kv_cache_group_ids=[1]
-    )
+    partial_block = get_cached_block(manager, partial_hash, 1)
     assert partial_block is not None
     assert partial_block[0].block_hash_num_tokens == 6
 
@@ -2192,12 +2205,7 @@ def test_mamba_coarse_checkpoint_retained_at_hash_ready_boundary():
     manager.new_step_starts()
 
     # The prompt-end state (8) survives retention_interval=0.
-    assert (
-        manager.block_pool.get_cached_block(
-            req0.block_hashes[1], kv_cache_group_ids=[1]
-        )
-        is not None
-    )
+    assert get_cached_block(manager, req0.block_hashes[1], 1) is not None
 
     req1 = make_request(
         "1", [7] * 9 + [9] * 4, block_size, sha256, num_hash_lookahead_tokens=1
@@ -2325,7 +2333,9 @@ def test_resolved_cache_hit_alignment_matches_coordinator(with_sliding_window):
         hash_block_size=hash_block_size,
     ).coordinator
     vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, prefix_match_unit=hash_block_size
+        ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
 
@@ -2484,8 +2494,8 @@ def test_hybrid_partial_hash_hit_uses_cow_under_dcp(dcp_world_size: int):
     manager.new_step_starts()
 
     partial_hash = req0.block_hashes[2]
-    partial_full_block = manager.block_pool.get_cached_block(partial_hash, [0])
-    partial_mamba_block = manager.block_pool.get_cached_block(partial_hash, [1])
+    partial_full_block = get_cached_block(manager, partial_hash, 0)
+    partial_mamba_block = get_cached_block(manager, partial_hash, 1)
     assert partial_full_block is not None
     assert partial_mamba_block is not None
 
@@ -2505,7 +2515,8 @@ def test_hybrid_partial_hash_hit_uses_cow_under_dcp(dcp_world_size: int):
     copies, retained = manager.take_kv_cache_block_copies()
     assert KVCacheBlockCopy(partial_full_block[0].block_id, full_new_block_id) in copies
     assert (
-        KVCacheBlockCopy(partial_mamba_block[0].block_id, mamba_new_block_id) in copies
+        KVCacheBlockCopy(partial_mamba_block[0].block_id, mamba_new_block_id, 1)
+        in copies
     )
     manager.block_pool.free_blocks(retained)
 
@@ -2808,8 +2819,8 @@ def test_prompt_end_checkpoint_survives_sparse_retention_with_coarse_hash():
         full_block_size=block_size,
         mamba_block_size=block_size,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
 
     # 240 tokens: not block aligned, prompt-end checkpoint at 224.
     request = make_request("producer", list(range(240)), block_size, sha256)
@@ -2820,7 +2831,7 @@ def test_prompt_end_checkpoint_survives_sparse_retention_with_coarse_hash():
     assert manager.allocate_slots(request, 112) is not None
 
     end_hash = request.block_hashes[224 // block_size - 1]
-    assert manager.block_pool.get_cached_block(end_hash, [1]) is not None
+    assert get_cached_block(manager, end_hash, 1) is not None
 
     # A request extending the prompt resumes from that checkpoint.
     follower = make_request("follower", list(range(240)) + [7] * 40, block_size, sha256)
@@ -2866,8 +2877,8 @@ def test_scheduler_checkpoint_plan_is_detached_and_valid(
         num_speculative_blocks=3 if lookahead else 0,
         num_prefill_checkpoint_blocks=1,
         num_hash_lookahead_tokens=lookahead,
+        retention_interval=retention_interval,
     )
-    manager.coordinator.retention_interval = retention_interval
     mamba_manager = manager.coordinator.single_type_managers[1]
 
     request = make_request(
@@ -2906,7 +2917,7 @@ def test_scheduler_checkpoint_plan_is_detached_and_valid(
                 b.block_id for b in mamba_manager.req_to_blocks[request.request_id]
             ]
             ckpt_hash = request.block_hashes[position // hash_block_size - 1]
-            cached = manager.block_pool.get_cached_block(ckpt_hash, [1])
+            cached = get_cached_block(manager, ckpt_hash, 1)
             assert cached is not None and cached[0].block_id == block_id
             assert cached[0].block_hash_num_tokens == position
             if retention_interval == 0:
@@ -3112,8 +3123,8 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         mamba_block_size=mamba_block_size,
         num_blocks=64,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
     mamba_manager = manager.coordinator.single_type_managers[1]
     mamba_manager.keep_decode_resume_state = True
 
@@ -3150,8 +3161,8 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
         offset, block_id = ckpts[1][request.request_id]
         assert offset == 48
         assert block_id not in manager.get_block_ids(request.request_id)[1]
-    assert manager.block_pool.get_cached_block(request.block_hashes[4], [1]) is None
-    assert manager.block_pool.get_cached_block(request.block_hashes[3], [1]) is None
+    assert get_cached_block(manager, request.block_hashes[4], 1) is None
+    assert get_cached_block(manager, request.block_hashes[3], 1) is None
 
     if async_scheduling:
         # Step 2 (decode [95, 96)) scheduled before Step 1 completes on GPU.
@@ -3173,7 +3184,7 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
 
     # Freeing before crossing 128 must NEVER cache block 0 under the 64-token hash.
     manager.free(request)
-    assert manager.block_pool.get_cached_block(request.block_hashes[3], [1]) is None
+    assert get_cached_block(manager, request.block_hashes[3], 1) is None
     manager.new_step_starts()
 
     # Now verify that decoding past 128 AFTER resumed prefill DOES cache state@128.
@@ -3198,9 +3209,9 @@ def test_resumed_prefill_never_caches_skipped_block_as_decode_boundary(
 
     manager.free(request2)
     # Block 0 (64) was crossed during prefill -> still NOT cached.
-    assert manager.block_pool.get_cached_block(request2.block_hashes[3], [1]) is None
+    assert get_cached_block(manager, request2.block_hashes[3], 1) is None
     # Block 1 (128) was crossed during decode -> cached on free!
-    hit_128 = manager.block_pool.get_cached_block(request2.block_hashes[7], [1])
+    hit_128 = get_cached_block(manager, request2.block_hashes[7], 1)
     assert hit_128 is not None and hit_128[0].block_hash_num_tokens == 128
 
 
@@ -3218,8 +3229,8 @@ def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_
         mamba_block_size=mamba_block_size,
         num_blocks=32,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
     mamba_manager = manager.coordinator.single_type_managers[1]
     mamba_manager.keep_decode_resume_state = True
 
@@ -3240,7 +3251,7 @@ def test_two_token_resumed_prefill_crossing_block_boundary_never_caches_skipped_
     manager.new_step_starts()
 
     manager.free(request)
-    assert manager.block_pool.get_cached_block(request.block_hashes[3], [1]) is None
+    assert get_cached_block(manager, request.block_hashes[3], 1) is None
 
 
 def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
@@ -3257,8 +3268,8 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
         mamba_block_size=mamba_block_size,
         num_blocks=64,
         num_prefill_checkpoint_blocks=1,
+        retention_interval=0,
     )
-    manager.coordinator.retention_interval = 0
 
     free_before = manager.block_pool.get_num_free_blocks()
     tokens = list(range(120))
@@ -3266,10 +3277,10 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
     assert manager.allocate_slots(request, 50) is not None
     assert manager.estimate_cached_tokens(request) == 48
     ckpt_hash = request.block_hashes[48 // hash_block_size - 1]
-    assert manager.block_pool.get_cached_block(ckpt_hash, [1]) is not None
+    assert get_cached_block(manager, ckpt_hash, 1) is not None
 
     manager.free(request)
-    assert manager.block_pool.get_cached_block(ckpt_hash, [1]) is None
+    assert get_cached_block(manager, ckpt_hash, 1) is None
     assert manager.estimate_cached_tokens(request) == 0
     assert manager.take_boundary_state_offloads() == {}
     assert manager.take_mamba_prefill_checkpoints() == ({}, [])

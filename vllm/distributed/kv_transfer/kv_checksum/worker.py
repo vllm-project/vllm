@@ -472,6 +472,7 @@ class KVChecksumWorker:
         self._block_sizes: dict[int, int] = {}
         skipped_groups = set()
         self._fingerprints: dict[int, int] = {}
+        num_blocks_per_group = kv_cache_config.num_blocks_per_group()
         for group_id in kv_cache_config.transfer_group_ids:
             group = kv_cache_config.kv_cache_groups[group_id]
             # The drafter's KV is not checksummed: it only affects which draft
@@ -489,7 +490,7 @@ class KVChecksumWorker:
                 views = _build_layer_views(
                     group,
                     kv_caches,
-                    kv_cache_config.num_blocks,
+                    num_blocks_per_group[group_id],
                     tp_rank,
                     tp_size,
                     uniform_kv_heads,

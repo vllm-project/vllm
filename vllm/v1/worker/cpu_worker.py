@@ -259,7 +259,7 @@ class CPUWorker(Worker):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: the model has been compiled in determine_available_memory(),
         # Only compile here for models without kv cache
-        if len(self.model_runner.kv_caches) == 0 and self._should_warm_up_model():
+        if not self.model_runner.kv_caches_by_layer and self._should_warm_up_model():
             self.model_runner.warming_up_model()
         # profile_run skips the scheduler-driven kernels, so without this
         # their Triton JIT lands in the first request's TTFT.

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -31,8 +31,6 @@ from vllm.v1.worker.utils import (
     allocate_kv_cache,
     bind_kv_cache_to_layers,
     customize_layer_config,
-    map_kv_caches_to_kernel_blocks,
-    prepare_kernel_block_sizes,
 )
 
 if TYPE_CHECKING:
@@ -126,7 +124,7 @@ def init_attn_backend(
     kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig,
     device: torch.device,
-) -> tuple[list[list[AttentionGroup]], list[int]]:
+) -> list[list[AttentionGroup]]:
     # Phase 1: discover attention groups for each kv cache group.
     attn_groups: list[list[AttentionGroup]] = []
 
@@ -185,35 +183,24 @@ def init_attn_backend(
 
         attn_groups.append([group_map[key] for key in group_order])
 
-    # Phase 2: pick a kernel block size per kv cache group that is supported
-    # by all backends within that group.
-    kernel_block_sizes = prepare_kernel_block_sizes(kv_cache_config, attn_groups)
-
-    # Phase 3: create metadata builders.
+    # Phase 2: create metadata builders.
     for kv_cache_group_id, groups in enumerate(attn_groups):
-        kernel_block_size: int | None = None
-        if kv_cache_group_id < len(kernel_block_sizes):
-            kernel_block_size = kernel_block_sizes[kv_cache_group_id]
         for group in groups:
             group.create_metadata_builders(
                 vllm_config=vllm_config,
                 device=device,
-                kernel_block_size=kernel_block_size,
                 kv_cache_group=kv_cache_config.kv_cache_groups[kv_cache_group_id],
             )
 
-    return attn_groups, kernel_block_sizes
+    return attn_groups
 
 
 def init_kv_cache(
     forward_context: dict[str, Any],
     kv_cache_config: KVCacheConfig,
     device: torch.device,
-    kernel_block_sizes: list[int],
     vllm_config: VllmConfig,
     kv_cache_allocation_context: AbstractContextManager | None = None,
-    *,
-    attn_groups: Iterable[AttentionGroup] = (),
 ) -> dict[str, Any]:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
@@ -221,16 +208,14 @@ def init_kv_cache(
             kv_cache_config,
             device,
             vllm_config.cache_config.get_resolved_kv_cache_layout(),
-            kernel_block_sizes,
         )
     for layer_name, target in get_shared_kv_cache_layers(vllm_config).items():
         kv_caches[layer_name] = kv_caches[target]
 
-    bindable_caches = map_kv_caches_to_kernel_blocks(
+    bind_kv_cache_to_layers(
         {name: cache for name, cache in kv_caches.items() if name in forward_context},
-        attn_groups,
+        forward_context,
     )
-    bind_kv_cache_to_layers(bindable_caches, forward_context)
     return kv_caches
 
 

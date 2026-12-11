@@ -1217,10 +1217,6 @@ class HybridAttentionMambaModelConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
         """Perform early validation and setup for hybrid attention/mamba models.
 
-        Block size alignment with mamba page sizes is handled later by
-        Platform.update_block_size_for_backend(), which runs after model
-        layers are constructed and the attention backend is known.
-
         Args:
             vllm_config: vLLM Config
 
@@ -1910,9 +1906,6 @@ def _verify_prefix_lm_serving(
             or vllm_config.parallel_config.decode_context_parallel_size > 1
         ),
         "micro-batching": vllm_config.parallel_config.use_ubatching,
-        "--prefix-match-unit": (
-            cache_config.enable_prefix_caching and cache_config.prefix_match_unit
-        ),
         "--scheduler-cls": (
             scheduler_config.scheduler_cls not in (None, *prefix_lm_schedulers)
         ),

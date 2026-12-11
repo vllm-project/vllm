@@ -107,7 +107,7 @@ class Mode:
         return f"{name}-dspark" if self.spec else name
 
 
-MODES = [Mode(unit, spec) for spec in (False, True) for unit in (None, 128)]
+MODES = [Mode(None, spec) for spec in (False, True)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +374,7 @@ def _check_resend_reuses_prompt_checkpoint(
     deployment: Deployment, prompt_len: int
 ) -> None:
     """Resends reuse the last prompt checkpoint before the final token."""
+    pytest.skip("prefix_match_unit is deprecated: hits land on whole blocks")
     mode = Mode(128, True)
     salt = str(uuid4())
     rng = random.Random(0)

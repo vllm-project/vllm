@@ -80,8 +80,9 @@ def build_batch(
 ) -> BenchBatch:
     """Allocate disjoint blocks and build `NewRequestData` for every request.
 
-    Groups share one block pool, so block IDs are unique across groups. Block
-    0 is the null block. Lookahead reserves space for the drafter's KV writes.
+    Groups share one slab pool, so each group's blocks of a request come from
+    slabs of their own. Slab 0 holds the null blocks. Lookahead reserves space
+    for the drafter's KV writes.
     Every request uses `sampling_params` (default: `SamplingParams()`).
 
     With prefix P = K - Q (KV length K, query length Q):
@@ -118,9 +119,10 @@ def build_batch(
             skipped, live = _num_blocks(
                 group, computed, req.kv_len + lookahead, dcp_size
             )
-            block_ids.append([0] * skipped + list(range(cursor, cursor + live)))
-            ranges.append((cursor, cursor + live))
-            cursor += live
+            first = cursor * group.blocks_per_slab
+            block_ids.append([0] * skipped + list(range(first, first + live)))
+            ranges.append((first, first + live))
+            cursor += -(-live // group.blocks_per_slab)
         tokens = rng.integers(0, vocab_size, req.kv_len, dtype=np.int64)
         prompt = tokens[: req.prefix_len] if req.is_decode else tokens
         query_token_ids[req_id] = tokens[computed:]

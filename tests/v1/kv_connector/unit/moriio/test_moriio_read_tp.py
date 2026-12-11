@@ -101,7 +101,7 @@ def _metadata(rank: Rank) -> MoRIIOAgentMetadata:
         engine_id="prefill",
         agent_metadata=b"",
         kv_caches_base_addr=[],
-        num_blocks=NUM_BLOCKS,
+        num_blocks=dict.fromkeys(worker.attention_block_sizes, NUM_BLOCKS),
         block_len=0,
         attn_backend_name="test",
         kv_head_layouts={
@@ -176,6 +176,7 @@ def _make_reader(
     worker._num_attn_transfer_groups = (
         len(set(worker.layer_to_group.values())) - worker._num_mamba_transfer_groups
     )
+    worker._read_attn_group_ids = list(range(worker._num_attn_transfer_groups))
     # _groups() puts attention groups before mamba, as the READ payload does.
     worker._hybrid_payload_index_by_layer = dict(worker.layer_to_group)
     worker.moriio_config = SimpleNamespace(

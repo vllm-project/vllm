@@ -29,6 +29,7 @@ from tests.v1.core.utils import (
     new_sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
 from vllm.config import CacheConfig, KVTransferConfig, ModelConfig, VllmConfig
@@ -51,6 +52,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheSpec,
     KVCacheTensor,
@@ -98,6 +100,21 @@ def _make_worker(
     return SimpleCPUOffloadWorker(None, kv_cache_config, cpu_capacity_bytes)
 
 
+def _make_config(
+    num_blocks: int, tensors: list[KVCacheTensor], block_bytes: int = BLOCK_BYTES
+) -> KVCacheConfig:
+    """One full attention group of the tensors' layers, `block_bytes` each."""
+    spec = AttentionSpec(
+        block_size=1, num_kv_heads=1, head_size=block_bytes // 4, dtype=torch.float16
+    )
+    names = [name for tensor in tensors for name in tensor.layers]
+    return KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=tensors,
+        kv_cache_groups=[make_kv_cache_group(names, spec)],
+    )
+
+
 def _make_backend() -> tuple[DmaCopyBackend, torch.Tensor, torch.Tensor]:
     gpu = {"k": torch.zeros((NUM_BLOCKS, BLOCK_BYTES), dtype=torch.int8, device="cuda")}
     cpu = {
@@ -110,6 +127,7 @@ def _make_backend() -> tuple[DmaCopyBackend, torch.Tensor, torch.Tensor]:
     backend.init(
         gpu,
         cpu,
+        [0],
         gpu["k"].device,
         torch.cuda.Stream(priority=low_pri),
         torch.cuda.Stream(priority=low_pri),
@@ -130,9 +148,9 @@ def active_cpu_offload_connector(dist_init):
         ),
     )
     gpu = torch.zeros((NUM_BLOCKS, BLOCK_BYTES), dtype=torch.int8, device="cuda")
-    cache_config = KVCacheConfig(
-        num_blocks=NUM_BLOCKS,
-        kv_cache_tensors=[
+    cache_config = _make_config(
+        NUM_BLOCKS,
+        [
             KVCacheTensor(
                 size=gpu.nbytes,
                 layers=["k"],
@@ -140,7 +158,6 @@ def active_cpu_offload_connector(dist_init):
                 block_stride=BLOCK_BYTES,
             )
         ],
-        kv_cache_groups=[],
     )
     ensure_kv_transfer_initialized(config, cache_config)
     connector = get_kv_transfer_group()
@@ -172,7 +189,7 @@ def test_no_forward_step_completes_cpu_store(active_cpu_offload_connector):
     active, connector, gpu, cpu = active_cpu_offload_connector
     output = _make_empty_scheduler_output()
     output.kv_connector_metadata = SimpleCPUOffloadMetadata(
-        store_event=0, store_gpu_blocks=[0], store_cpu_blocks=[0]
+        store_event=0, store_gpu_blocks=[0], store_cpu_blocks=[0], store_group_ids=[0]
     )
     gpu.fill_(91)
     result = active.no_forward(output)
@@ -194,7 +211,7 @@ def test_deferred_store_waits_for_draft_forward(active_cpu_offload_connector):
     cpu.zero_()
     output = _make_empty_scheduler_output()
     output.kv_connector_metadata = SimpleCPUOffloadMetadata(
-        store_event=0, store_gpu_blocks=[0], store_cpu_blocks=[0]
+        store_event=0, store_gpu_blocks=[0], store_cpu_blocks=[0], store_group_ids=[0]
     )
     active.pre_forward(output)
     gpu.fill_(17)
@@ -218,11 +235,13 @@ def _launch_and_wait(
     is_store: bool,
     event_idx: int = 0,
     wait_event: torch.Event | None = None,
+    group_ids: list[int] | None = None,
 ) -> None:
     events: list[tuple[int, torch.Event]] = []
     backend.launch_copy(
         block_ids,
         block_ids,
+        group_ids or [0] * len(block_ids),
         is_store=is_store,
         event_idx=event_idx,
         events_list=events,
@@ -311,6 +330,7 @@ class _RecordingBackend:
         self,
         src_blocks,
         dst_blocks,
+        group_ids,
         is_store,
         event_idx,
         events_list,
@@ -347,9 +367,11 @@ def test_transfer_hooks_pass_wait_event_for_store_only():
         load_event=0,
         load_gpu_blocks=[0],
         load_cpu_blocks=[0],
+        load_group_ids=[0],
         store_event=1,
         store_gpu_blocks=[1],
         store_cpu_blocks=[1],
+        store_group_ids=[0],
     )
 
     worker.start_load_kv()
@@ -369,11 +391,11 @@ def test_build_params_src_access_order():
     cpu = {"k": torch.zeros((4, 64), dtype=torch.int8, device="cpu")}
     stream = torch.cuda.Stream()
 
-    default = build_params(gpu, cpu, stream)
+    default = build_params(gpu, cpu, [0], stream)
     assert default.attrs.srcAccessOrder == CU_MEMCPY_SRC_ACCESS_ORDER_ANY
 
     ordered = build_params(
-        gpu, cpu, stream, src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+        gpu, cpu, [0], stream, src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
     )
     assert ordered.attrs.srcAccessOrder == CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
 
@@ -395,13 +417,14 @@ def test_register_shared_kv_cache_storage(monkeypatch, layout: KVCacheLayout):
     )
     caches = dense_kv_cache_views(raw, spec, num_blocks, num_layers, layout)
     layer_names = [f"layer.{i}" for i in range(num_layers)]
-    cache_config = MagicMock(
+    cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
             dense_kv_cache_tensor(
                 raw, spec, num_blocks, num_layers, layout, layer_names
             )
         ],
+        kv_cache_groups=[make_kv_cache_group(layer_names, spec)],
     )
     worker = _make_worker(
         kv_cache_config=cache_config,
@@ -438,9 +461,9 @@ def test_explicit_cpu_blocks_bound_live_worker_allocation(monkeypatch, num_layer
     raw = torch.zeros(
         num_layers * num_blocks * BLOCK_BYTES, dtype=torch.int8, device="cuda"
     )
-    config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
+    config = _make_config(
+        num_blocks,
+        [
             KVCacheTensor(
                 size=raw.nbytes,
                 layers=names,
@@ -448,7 +471,6 @@ def test_explicit_cpu_blocks_bound_live_worker_allocation(monkeypatch, num_layer
                 block_stride=BLOCK_BYTES,
             )
         ],
-        kv_cache_groups=[],
     )
     caches = dict(zip(names, raw.view(num_layers, num_blocks, BLOCK_BYTES)))
     worker = SimpleCPUOffloadWorker(None, config, 8 * BLOCK_BYTES, num_cpu_blocks=4)
@@ -479,9 +501,9 @@ def test_explicit_cpu_blocks_reject_heavier_worker_before_allocation(
     """A count that fits the scheduler's stage must fail on a smaller worker."""
     names = ["layer.0", "layer.1"]
     raw = torch.zeros(2 * 4 * BLOCK_BYTES, dtype=torch.int8, device="cuda")
-    config = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[
+    config = _make_config(
+        4,
+        [
             KVCacheTensor(
                 size=raw.nbytes,
                 layers=names,
@@ -489,7 +511,6 @@ def test_explicit_cpu_blocks_reject_heavier_worker_before_allocation(
                 block_stride=BLOCK_BYTES,
             )
         ],
-        kv_cache_groups=[],
     )
     worker = SimpleCPUOffloadWorker(None, config, capacity_bytes, num_cpu_blocks=count)
     caches = dict(zip(names, raw.view(2, 4, BLOCK_BYTES)))
@@ -505,9 +526,9 @@ def test_register_kv_cache_storage_with_trailing_padding(monkeypatch):
     raw = torch.zeros(4096, dtype=torch.int8, device="cuda")
     cache = raw[:cache_bytes].view(num_blocks, block_bytes)
     worker = _make_worker(
-        kv_cache_config=MagicMock(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[
+        kv_cache_config=_make_config(
+            num_blocks,
+            [
                 KVCacheTensor(
                     size=cache_bytes,
                     layers=["layer.0"],
@@ -515,6 +536,7 @@ def test_register_kv_cache_storage_with_trailing_padding(monkeypatch):
                     block_stride=block_bytes,
                 )
             ],
+            block_bytes,
         ),
         cpu_capacity_bytes=cache_bytes,
     )
@@ -550,13 +572,14 @@ def test_register_separate_kv_head_groups(monkeypatch):
     caches = dense_kv_cache_views(raw, spec, num_blocks, num_layers, layout)
     layer_names = [f"layer.{i}" for i in range(num_layers)]
     worker = _make_worker(
-        kv_cache_config=MagicMock(
+        kv_cache_config=KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=[
                 dense_kv_cache_tensor(
                     raw, spec, num_blocks, num_layers, layout, layer_names
                 )
             ],
+            kv_cache_groups=[make_kv_cache_group(layer_names, spec)],
         ),
         cpu_capacity_bytes=raw.nbytes,
     )
@@ -586,44 +609,63 @@ def test_register_separate_kv_head_groups(monkeypatch):
 def test_cpu_blocks_follow_the_planned_pipeline_stages(
     monkeypatch, layout, other_layer
 ):
-    """Each stage's worker registers blocks of the bytes the planner reports
-    for its stage, overlaid cache groups included, and every worker sizes the
-    pool by the stage with the largest blocks."""
-    full = new_kv_cache_layer()
+    """Each stage's worker registers slabs of the bytes the planner reports
+    for its stage, overlaid cache groups included, every worker sizes the pool
+    by the stage with the largest blocks, and the CPU copy of each region has
+    the GPU region's blocks per slab and stride."""
     # Two sliding-window or Mamba layers per full attention layer, all with the
-    # same page size, split 2 / 4. The groups overlay, so stage 0's two layers
-    # share one page per block.
-    layers = {f"layer{i}": full if i % 3 == 2 else other_layer for i in range(6)}
-    names = list(layers)
+    # same block bytes, split 2 / 4 across the stages.
+    vllm_config, layer_configs = _hybrid_layers(layout, other_layer)
     layer_configs = [
-        {name: layers[name] for name in names[:2]},
-        {name: layers[name] for name in names[2:]},
+        dict(list(layer_configs.items())[:2]),
+        dict(list(layer_configs.items())[2:]),
     ]
-    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
-    vllm_config.cache_config.kv_cache_layout = layout.name
     vllm_config.parallel_config.pipeline_parallel_size = 2
     kv_cache_configs = get_kv_cache_configs(vllm_config, layer_configs, [2**22] * 2)
     stages = get_pipeline_stages(vllm_config, kv_cache_configs)
-    page = full.spec.page_size_bytes
-    assert [stage.bytes_per_block for stage in stages] == [page, 2 * page]
+    largest = max(stage.bytes_per_block for stage in stages)
 
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
     for kv_cache_config, stage in zip(kv_cache_configs, stages):
         kv_cache_config.pipeline_stages = stages
         kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cuda"), layout)
-        worker = _make_worker(kv_cache_config, 4 * 2 * page)
+        worker = _make_worker(kv_cache_config, 4 * largest)
         try:
             worker.register_kv_caches(kv_caches)
             assert worker.gpu_kv_caches is not None
-            registered = sum(
-                cache.stride(0) * cache.element_size()
-                for cache in worker.gpu_kv_caches.values()
-            )
-            assert registered == stage.bytes_per_block
+            assert worker.cpu_kv_caches is not None
+            group_slab_bytes: dict[int, int] = {}
+            for cache, group_id in zip(
+                worker.gpu_kv_caches.values(), worker.gpu_kv_cache_group_ids
+            ):
+                group = kv_cache_config.kv_cache_groups[group_id]
+                assert len(cache) == kv_cache_config.num_blocks * group.blocks_per_slab
+                group_slab_bytes[group_id] = (
+                    group_slab_bytes.get(group_id, 0)
+                    + cache[0].nbytes * group.blocks_per_slab
+                )
+            assert max(group_slab_bytes.values()) == stage.bytes_per_block
             assert worker.num_cpu_blocks == 4
+            for gpu, cpu in zip(
+                worker.gpu_kv_caches.values(), worker.cpu_kv_caches.values()
+            ):
+                assert cpu.stride() == gpu.stride()
+                assert len(cpu) == len(gpu) // kv_cache_config.num_blocks * 4
         finally:
             if worker._backend is not None:
                 worker._backend.shutdown()
+
+
+def _hybrid_layers(
+    layout: KVCacheLayout, other_layer: KVCacheLayerConfig
+) -> tuple[VllmConfig, dict[str, KVCacheLayerConfig]]:
+    """Two layers of `other_layer` per full attention layer, six in all."""
+    full = new_kv_cache_layer()
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config.cache_config.kv_cache_layout = layout.name
+    return vllm_config, {
+        f"layer{i}": full if i % 3 == 2 else other_layer for i in range(6)
+    }
 
 
 def _dsa_specs(num_layers: int, block_size: int) -> dict[str, KVCacheSpec]:
@@ -831,12 +873,14 @@ def test_disk_backend_alignment_only_required_for_direct_io(
     def _init() -> None:
         backend.init(
             gpu,
+            [0],
             gpu["k"].device,
             torch.cuda.Stream(),
             torch.cuda.Stream(),
             str(disk_path),
             num_blocks,
             block_bytes,
+            [1],
             use_page_cache=use_page_cache,
         )
 
@@ -860,9 +904,9 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
     raw = (torch.arange(num_layers * num_blocks * BLOCK_BYTES, device="cuda") % 127).to(
         torch.int8
     )
-    config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
+    config = _make_config(
+        num_blocks,
+        [
             KVCacheTensor(
                 size=raw.nbytes,
                 layers=names,
@@ -870,7 +914,6 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
                 block_stride=BLOCK_BYTES,
             )
         ],
-        kv_cache_groups=[],
     )
     caches = dict(zip(names, raw.view(num_layers, num_blocks, BLOCK_BYTES)))
     page = hugepage_with_free(1) if hugepages else None

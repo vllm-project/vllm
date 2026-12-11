@@ -23,5 +23,4 @@ server_args: >-
   --replayssm-buffer-len 16
   --block-size 16
   --enable-prefix-caching
-  --prefix-match-unit 327
   --speculative-config '{"method":"mtp","num_speculative_tokens":5}'

@@ -119,15 +119,16 @@ def test_prefix_cache_hit_matches_cold_cache(full_prefill_refs):
 def test_prefix_cache_hit_reaches_last_full_block(
     token_budget: int, prompt_len: int | None
 ) -> None:
-    """A repeated prompt must hit every full block of the hybrid block size.
+    """A repeated prompt must hit every full block of the GDN state.
 
-    The workers raise the block size to fit the GDN state pages, and the
-    engine core reruns its config checks after its handshake; the raised size
-    must survive them, or the prefill's state checkpoint misses the block
-    boundaries and nothing is reused. A non-final chunk can have no checkpoint slot.
+    The engine core sizes the GDN state blocks and reruns its config checks
+    after its handshake; the size must survive them, or the prefill's state
+    checkpoint misses the block boundaries and nothing is reused. A non-final
+    chunk can have no checkpoint slot.
     """
     llm = _make_llm(enable_prefix_caching=True, max_num_batched_tokens=token_budget)
-    block_size = llm.llm_engine.vllm_config.cache_config.block_size
+    block_size = llm.llm_engine.vllm_config.cache_config.mamba_block_size
+    assert block_size is not None
     # Ends mid-block: only the last full block's state can be reused.
     num_tokens = prompt_len or (block_size + block_size // 2)
     assert num_tokens <= 2048

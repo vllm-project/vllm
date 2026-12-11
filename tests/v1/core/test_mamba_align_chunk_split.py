@@ -153,7 +153,7 @@ def _split(
     """Call the real `Scheduler._mamba_block_aligned_split` on a stub self."""
     stub = SimpleNamespace(
         block_size=MAMBA_BLOCK_SIZE,
-        cache_config=SimpleNamespace(block_size=MAMBA_BLOCK_SIZE),
+        kv_cache_manager=SimpleNamespace(prefill_chunk_alignment=MAMBA_BLOCK_SIZE),
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         max_num_scheduled_tokens=max_num_scheduled_tokens,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
@@ -987,7 +987,9 @@ def test_mamba_prefill_split_declarative_matrix(
     assert actual_steps == list(spec.expected_steps)
 
     # Verify the exact Mamba prefix-cache positions available along target.
-    pool = scheduler.kv_cache_manager.block_pool
+    pool = scheduler.kv_cache_manager.coordinator.single_type_managers[
+        MAMBA_GROUP_ID
+    ].block_pool
     mamba_cached = [
         (idx + 1) * spec.hash_block_size
         for idx, block_hash in enumerate(target.block_hashes)

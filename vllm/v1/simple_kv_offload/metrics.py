@@ -200,12 +200,22 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
             ),
             labelnames=self._labelnames,
         )
+        self._gauge_used_slabs = self._gauge_cls(
+            name="vllm:simple_kv_offload_used_slabs",
+            documentation=(
+                "Offload-pool slabs pinned by transfers or cache hits. "
+                "Evictable cached slabs are not counted."
+            ),
+            labelnames=self._labelnames,
+            multiprocess_mode="mostrecent",
+        )
         self._gauge_used_blocks = self._gauge_cls(
             name="vllm:simple_kv_offload_used_blocks",
             documentation=(
-                "Offload-pool blocks currently pinned by in-flight "
+                "DEPRECATED: use vllm:simple_kv_offload_used_slabs. "
+                "Offload-pool slabs currently pinned by in-flight "
                 "transfers or cache hits (capacity minus free). Evictable "
-                "cached blocks are not counted; capacity_blocks is on "
+                "cached slabs are not counted; capacity_blocks is on "
                 "vllm:simple_kv_offload_info."
             ),
             labelnames=self._labelnames,
@@ -227,10 +237,10 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
             documentation=(
                 "SimpleCPUOffloadConnector deployment facts. Value is "
                 "always 1. backend is cpu or disk; page_cache and "
-                "lazy_offload are true/false; capacity_blocks is the "
-                "offload pool size."
+                "lazy_offload are true/false; capacity_slabs is the "
+                "offload pool size. capacity_blocks is its deprecated alias."
             ),
-            labelnames=self._labelnames + INFO_LABELS,
+            labelnames=self._labelnames + INFO_LABELS + ["capacity_slabs"],
             multiprocess_mode="mostrecent",
         )
 
@@ -268,9 +278,10 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
                 child = self._metrics.get((engine_idx, key, labelvalues))
                 if child is None:
                     engine_labelvalues = self.per_engine_labelvalues[engine_idx]
-                    child = prom_metric.labels(
-                        *(engine_labelvalues + list(labelvalues))
-                    )
+                    values = engine_labelvalues + list(labelvalues)
+                    if key == MetricName.INFO:
+                        values.append(labelvalues[-1])
+                    child = prom_metric.labels(*values)
                     self._metrics[(engine_idx, key, labelvalues)] = child
                 if type_str == _MetricType.COUNTER:
                     assert isinstance(value, int | float)
@@ -278,6 +289,10 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
                 elif type_str == _MetricType.GAUGE:
                     assert isinstance(value, int | float)
                     child.set(value)
+                    if key == MetricName.USED_BLOCKS:
+                        self._gauge_used_slabs.labels(
+                            *self.per_engine_labelvalues[engine_idx]
+                        ).set(value)
                 else:
                     raise AssertionError(
                         f"Unknown metric type '{type_str}' for key: {key}"

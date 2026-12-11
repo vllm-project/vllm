@@ -262,11 +262,10 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     assert isinstance(mamba_mgr, MambaManager)
     orig_prepare = mamba_mgr.prepare_prefill_checkpoint
 
-    def _spy_prepare(*args, **kwargs):
-        ckpt = orig_prepare(*args, **kwargs)
-        if ckpt is not None:
-            allocated_offsets.append(ckpt[0])
-        return ckpt
+    def _spy_prepare(request, ckpt_pos, block, **kwargs):
+        if block is not None:
+            allocated_offsets.append(ckpt_pos - kwargs["total_computed_tokens"])
+        orig_prepare(request, ckpt_pos, block, **kwargs)
 
     monkeypatch.setattr(mamba_mgr, "prepare_prefill_checkpoint", _spy_prepare)
 
@@ -284,10 +283,7 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     # Uncomputed checkpoint hash@240 must have been evicted so later requests
     # cannot hit uninitialized GPU memory.
     ckpt_hash_240 = req_a.block_hashes[240 // hash_block_size - 1]
-    assert (
-        scheduler.kv_cache_manager.block_pool.get_cached_block(ckpt_hash_240, [1])
-        is None
-    )
+    assert mamba_mgr.block_pool.get_cached_block(ckpt_hash_240, [1]) is None
     probe = _req("C", tokens_a, priority=0, arrival=3.0)
     _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
     assert hit_tokens <= 192

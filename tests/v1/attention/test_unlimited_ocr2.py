@@ -305,7 +305,7 @@ def _check_paged_decode_graph(dtype, backend, block_size, rswa, high_cache):
 @pytest.mark.parametrize("block_size", [16, 32])
 def test_rswa_keeps_input_and_bounds_1000_output_tokens(block_size):
     """The existing R-SWA manager recycles output blocks in a bounded pool."""
-    from tests.v1.core.utils import new_kv_cache_group
+    from tests.v1.core.utils import allocate_step, new_kv_cache_group
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.single_type_kv_cache_manager import RSWAManager
     from vllm.v1.kv_cache_interface import AttentionSpec
@@ -329,12 +329,12 @@ def test_rswa_keeps_input_and_bounds_1000_output_tokens(block_size):
         kv_cache_group_id=0,
         scheduler_block_size=block_size,
     )
-    manager.allocate_new_blocks("doc", prefix, prefix)
+    allocate_step(manager, "doc", prefix, prefix)
     original = [b.block_id for b in manager.req_to_blocks["doc"][:prefix_blocks]]
     peak = 0
     for processed in range(prefix, prefix + 1000):
         manager.remove_skipped_blocks("doc", processed, num_prompt_tokens=prefix)
-        manager.allocate_new_blocks("doc", processed + 1, processed + 1)
+        allocate_step(manager, "doc", processed + 1, processed + 1)
         blocks = manager.req_to_blocks["doc"]
         assert [b.block_id for b in blocks[:prefix_blocks]] == original
         live = sum(not b.is_null for b in blocks)

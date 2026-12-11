@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SimpleCPUOffloadConnector: minimal CPU KV cache offloading."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -121,7 +121,8 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 )
             cpu_capacity_per_rank = explicit
 
-        # When set, num_cpu_blocks overrides automatic pool sizing from byte budgets
+        # When set, num_cpu_blocks, a count of CPU slabs of a GPU slab's bytes,
+        # overrides automatic pool sizing from byte budgets
         # (including cpu_bytes_to_use and cpu_bytes_to_use_per_rank), allowing ranks
         # with different KV layouts (e.g. PP stages) to use the same pool size.
         # Byte budgets still bound capacity.
@@ -199,7 +200,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if num_cpu_blocks is not None:
             logger.info(
-                "Using explicit num_cpu_blocks=%d for offload pool sizing "
+                "Using explicit num_cpu_blocks=%d slabs for offload pool sizing "
                 "instead of automatic sizing from byte budgets.",
                 num_cpu_blocks,
             )
@@ -300,9 +301,9 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
 
     # --- Scheduler-side methods ---
 
-    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+    def bind_gpu_block_pools(self, gpu_block_pools: Sequence["BlockPool"]) -> None:
         if self.scheduler_manager is not None:
-            self.scheduler_manager.bind_gpu_block_pool(gpu_block_pool)
+            self.scheduler_manager.bind_gpu_block_pools(gpu_block_pools)
 
     def get_num_new_matched_tokens(
         self,

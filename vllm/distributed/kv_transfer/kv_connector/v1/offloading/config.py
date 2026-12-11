@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Translate vLLM KV cache metadata for native offloading backends."""
 
+from itertools import zip_longest
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv, round_up
@@ -146,6 +147,7 @@ def build_offloading_config(
     groups = tuple(
         OffloadingGroupConfig(
             group_id=group_id,
+            worker_kv_bytes_per_block=group.page_size_bytes,
             tokens_per_block=tokens_per_block,
             layer_names=tuple(group.layer_names),
             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
@@ -157,28 +159,35 @@ def build_offloading_config(
         )
     )
 
+    # A CPU row holds one group's chunk. Groups overlay each other layer by
+    # layer, so a row takes each layer's largest block over the groups.
     worker_kv_bytes_per_block = 0
+    if any(kv_cache_config.num_blocks_per_group()):
+        worker_kv_bytes_per_block = sum(
+            map(
+                max,
+                zip_longest(
+                    *(
+                        [spec.page_size_bytes for spec in group.kv_cache_specs.values()]
+                        for _, group in selected_groups
+                    ),
+                    fillvalue=0,
+                ),
+            )
+        )
+    # The scheduler and every worker size CPU chunks by the pipeline stage
+    # with the largest blocks, so their chunk counts and row layouts match.
+    worker_kv_bytes_per_block = max(
+        [
+            worker_kv_bytes_per_block,
+            *(stage.bytes_per_block for stage in kv_cache_config.pipeline_stages),
+        ]
+    )
     kv_tp_replicas = kv_cache_config.kv_tp_replicas
     if (
-        kv_cache_config.hisparse_host_num_blocks is None
-        and kv_cache_config.num_blocks > 0
-        and kv_cache_config.kv_cache_tensors
+        kv_cache_config.hisparse_host_num_blocks is not None
+        or not kv_cache_config.kv_cache_tensors
     ):
-        # Scratch filtering must preserve the scheduler/worker allocation stride.
-        # Every KVCacheTensor describes placement within the same backing allocation,
-        # so its size is the total, not a per-tensor share.
-        total_gpu_kv_bytes = kv_cache_config.kv_cache_tensors[0].size
-        worker_kv_bytes_per_block = total_gpu_kv_bytes // kv_cache_config.num_blocks
-        # The scheduler and every worker size CPU chunks by the pipeline stage
-        # with the largest blocks, so their chunk counts and row layouts match.
-        worker_kv_bytes_per_block = max(
-            (stage.bytes_per_block for stage in kv_cache_config.pipeline_stages),
-            default=worker_kv_bytes_per_block,
-        )
-    elif kv_cache_config.num_blocks > 0:
-        worker_kv_bytes_per_block = sum(
-            group.page_size_bytes for _, group in selected_groups
-        )
         kv_tp_replicas = kv_cache_groups_tp_replicas(
             [group for _, group in selected_groups],
             parallel_config.tensor_parallel_size,

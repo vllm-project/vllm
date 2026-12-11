@@ -338,7 +338,7 @@ def _build_rank(model, tp_rank, tp_size, layout, hma, state, is_producer) -> Ran
         ),
     )
     worker.kv_caches = caches
-    worker.num_blocks = NUM_BLOCKS
+    worker.num_blocks = dict.fromkeys(caches, NUM_BLOCKS)
     worker.layer_to_spec = specs
     worker.layer_to_group = {
         layer.name: groups.index(layer.group if hma else "full") for layer in layers
@@ -387,7 +387,7 @@ def _connect(
         engine_id="decode",
         agent_metadata=b"",
         kv_caches_base_addr=[],
-        num_blocks=NUM_BLOCKS,
+        num_blocks=dict.fromkeys(consumer.attention_block_sizes, NUM_BLOCKS),
         block_len=0,
         attn_backend_name="test",
         kv_head_layouts={

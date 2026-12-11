@@ -22,6 +22,7 @@ from vllm.v1.kv_offload.cpu.hints import CPUActions, parse_cpu_actions
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
+from vllm.v1.kv_offload.cpu.slab_allocator import CPUSlabAllocator
 
 _TRIGGER = StoreTrigger.ON_COMPUTE
 _STEP = ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
@@ -624,25 +625,37 @@ def _assert_split(mgr: CPUOffloadingManager) -> None:
     assert retained <= resident
 
 
-def test_retained_gauge_tracks_grant_evict_restore(clock: _FakeClock) -> None:
-    mgr = CPUOffloadingManager(num_chunks=2)
+@pytest.mark.parametrize("packed", [False, True])
+def test_retained_gauge_tracks_grant_evict_restore(
+    clock: _FakeClock, packed: bool
+) -> None:
+    mgr = CPUOffloadingManager(
+        num_chunks=2,
+        slab_allocator=CPUSlabAllocator(2, {0: 1, 1: 4}) if packed else None,
+    )
     k1, k2, k3 = _key(1), _key(2), _key(3)
     _store(mgr, [k1], retain="L1")
     _store(mgr, [k2], retain="L2")
     assert _retained(mgr) == 2
-    _assert_split(mgr)
+    gauges = _gauges(mgr)
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 1.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 1.0
 
     # The cache is full and fully retained, so the next store evicts a retained
     # chunk: the gauge must not keep counting a chunk that left the cache.
     assert _store(mgr, [k3]) == [k1]
     assert _retained(mgr) == 1
-    _assert_split(mgr)
+    gauges = _gauges(mgr)
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 1.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.5
 
     # L1 still names k1, so re-storing it makes the chunk retained again while
     # the eviction takes the unretained k3.
     assert _store(mgr, [k1]) == [k3]
     assert _retained(mgr) == 2
-    _assert_split(mgr)
+    gauges = _gauges(mgr)
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 1.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 1.0
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])

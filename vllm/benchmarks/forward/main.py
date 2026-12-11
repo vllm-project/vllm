@@ -194,6 +194,7 @@ def run_case(
         r.kv_len + lookahead > runner.model_config.max_model_len for r in case.requests
     ):
         raise ValueError("Increase --max-model-len to leave room for draft lookahead.")
+    num_blocks = kv_config.num_blocks_per_group()
     batch = build_batch(
         case,
         kv_config.kv_cache_groups,
@@ -204,7 +205,8 @@ def run_case(
         lookahead,
         sampling_params,
     )
-    zero_kv_blocks(kv_caches, attn_groups, batch, kv_config.num_blocks)
+    for group in attn_groups:
+        zero_kv_blocks(kv_caches, [group], batch, num_blocks[group.kv_cache_group_id])
     profile_prefix = None
     if args.profile_dir:
         from vllm.distributed.parallel_state import get_world_group
@@ -222,14 +224,18 @@ def run_case(
         batch,
         args.iters,
         args.samples,
-        touched_kv_views(
-            kv_caches,
-            attn_groups,
-            batch,
-            kv_config.num_blocks,
-            dcp_size,
-            lookahead,
-        ),
+        [
+            view
+            for group in attn_groups
+            for view in touched_kv_views(
+                kv_caches,
+                [group],
+                batch,
+                num_blocks[group.kv_cache_group_id],
+                dcp_size,
+                lookahead,
+            )
+        ],
         case.name,
         profile_prefix,
         include_drafter=include_drafter,

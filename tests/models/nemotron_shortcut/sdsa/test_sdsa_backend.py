@@ -29,8 +29,6 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE, SdsaConfig
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import nvfp4_split_data_scale
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
-from vllm.v1.worker.utils import AttentionGroup
 from vllm.v1.worker.workspace import current_workspace_manager
 
 pytestmark = pytest.mark.skipif(
@@ -611,35 +609,6 @@ def test_nvfp4_mtp_head_takes_the_token_prefill_core(workspace_init) -> None:
     assert indexer_builder.prefill_dtype == "nvfp4"
 
 
-def _block_outer_nvfp4_pages(num_pages: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """The NVFP4 core's kernel pages over packed block rows of 4 pages, with
-    the kernel page ids of a request of `num_pages` pages."""
-    block = 4 * PAGE
-    spec = backend.SdsaAttentionBackend.customize_spec(
-        AttentionSpec(
-            block_size=block,
-            num_kv_heads=1,
-            head_size=HEAD,
-            dtype=torch.uint8,
-            kv_quant_mode=KVQuantMode.NVFP4,
-        )
-    )
-    group = AttentionGroup(
-        backend.SdsaAttentionBackend, ["core"], spec, 0, kernel_block_size=PAGE
-    )
-    num_blocks = -(-num_pages // 4) + 1
-    row = 3 * spec.page_size_bytes  # other layers' pages between blocks
-    rows = torch.zeros(num_blocks, row, device="cuda", dtype=torch.uint8)
-    manager = rows[:, : spec.page_size_bytes].view(num_blocks, 1, block, 288)
-    pages = group.map_kv_cache_to_kernel_blocks(manager)
-    pages = pages.view(len(pages), 2, PAGE, -1)
-    # The request's blocks 1, 0, 2, ...: not in pool order.
-    blocks = torch.arange(num_blocks, device="cuda")
-    blocks[:2] = blocks[:2].flip(0)
-    table = blocks[:, None] * group.kernel_block_stride + torch.arange(4, device="cuda")
-    return pages, table.flatten()[:num_pages].int()
-
-
 @pytest.mark.skipif(
     not sdsa.flashinfer_ops.has_nvfp4_kv_conversion(),
     reason="needs FlashInfer's NVFP4 K/V conversion by key position (#9527)",
@@ -647,9 +616,7 @@ def _block_outer_nvfp4_pages(num_pages: int) -> tuple[torch.Tensor, torch.Tensor
 @torch.inference_mode()
 def test_nvfp4_writer_and_conversion_roundtrip() -> None:
     """VLLM's NVFP4 cache writer and FlashInfer's conversion by key position
-    give back the BF16 inputs: a K/V scale layout both get wrong fails. The
-    kernel pages of packed block rows (4 per block, other layers' pages between
-    blocks) hold the same bytes as a cache allocated in kernel pages."""
+    give back the BF16 inputs: a K/V scale layout both get wrong fails."""
     from flashinfer.sdsa.token_sparse import gather_nvfp4_kv_cache_by_position
 
     torch.manual_seed(123)
@@ -672,11 +639,8 @@ def test_nvfp4_writer_and_conversion_roundtrip() -> None:
         )
 
     write(cache, slots)
-    compact = cache
-    cache, block_table = _block_outer_nvfp4_pages(compact.shape[0])
-    slots = block_table.long().repeat_interleave(PAGE) * PAGE + slots % PAGE
-    write(cache, slots)
-    assert torch.equal(cache[block_table], compact)
+    # The block table is the identity, so key position p is cache slot p.
+    block_table = torch.arange(cache.shape[0], device="cuda", dtype=torch.int32)
     k, v = cache.chunk(2, dim=1)
     kd, ks = nvfp4_split_data_scale(k)
     vd, vs = nvfp4_split_data_scale(v)
