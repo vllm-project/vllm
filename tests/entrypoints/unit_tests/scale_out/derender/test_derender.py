@@ -15,7 +15,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     GenerateTokensStreamResponse,
     ParseContext,
 )
-from vllm.outputs import CompletionOutput
+from vllm.outputs import CompletionOutput, WeightVersionSpan
 from vllm.renderers import BaseRenderer
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.tokenizers import get_tokenizer
@@ -452,6 +452,42 @@ async def test_derender_completion_stream_leaves_out_stop_token(tokenizer):
     )
     assert response.choices[0].text == _STOP_TEXT
     assert response.choices[0].stop_reason == bang
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_weight_versions", [None, False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_derender_completion_preserves_requested_weight_versions(
+    tokenizer, return_weight_versions, stream
+):
+    derenderer = _make_derenderer(tokenizer)
+    request = (
+        None
+        if return_weight_versions is None
+        else CompletionRequest(
+            model=MODEL_NAME, prompt="Hi", return_weight_versions=return_weight_versions
+        )
+    )
+    span = WeightVersionSpan(version="step-10", start=0, end=2)
+    payload = _make_generate_response(
+        tokenizer.encode("Hello world", add_special_tokens=False)
+    )
+    payload["choices"][0]["weight_versions"] = [
+        {"version": span.version, "start": span.start, "end": span.end}
+    ]
+    if stream:
+        response, _ = await derenderer.derender_completion_stream(
+            MODEL_NAME,
+            GenerateTokensStreamResponse.model_validate(payload),
+            completion_request=request,
+        )
+        choices = response.choices
+    else:
+        choices, _, _ = await derenderer.derender_completion(
+            [GenerateTokensResponse.model_validate(payload)],
+            completion_request=request,
+        )
+    assert choices[0].weight_versions == ([span] if return_weight_versions else None)
 
 
 @pytest.mark.asyncio
