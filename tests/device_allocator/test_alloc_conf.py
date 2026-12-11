@@ -145,3 +145,46 @@ def test_non_expandable_allocations(monkeypatch):
             pass
         raise RuntimeError("capture failed")
     assert writes == ["max_split_size_mb:512,expandable_segments:False", conf]
+
+
+@pytest.mark.parametrize(
+    "is_cuda,world_size_across_dp,expect_toggled",
+    [
+        (True, 2, True),
+        (True, 1, False),
+        (False, 2, False),
+    ],
+)
+def test_capture_pool_disables_expandable_segments_on_multi_gpu_cuda(
+    monkeypatch, is_cuda, world_size_across_dp, expect_toggled
+):
+    from types import SimpleNamespace
+
+    from vllm.compilation import cudagraph_pool
+    from vllm.platforms import current_platform
+
+    conf = "max_split_size_mb:512,expandable_segments:True"
+    writes: list[str] = []
+    monkeypatch.setattr(
+        alloc_conf, "current_alloc_conf", lambda: writes[-1] if writes else conf
+    )
+    monkeypatch.setattr(alloc_conf, "set_alloc_conf", writes.append)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(cudagraph_pool, "set_graph_pool_id", lambda _id: None)
+
+    vllm_config = SimpleNamespace(
+        use_cumem_cudagraph_pool=False,
+        parallel_config=SimpleNamespace(world_size_across_dp=world_size_across_dp),
+    )
+    pool = (0, 1)
+    with cudagraph_pool.capture_pool(pool, vllm_config) as yielded:
+        assert yielded == pool
+        if expect_toggled:
+            assert writes == ["max_split_size_mb:512,expandable_segments:False"]
+        else:
+            assert writes == []
+
+    if expect_toggled:
+        assert writes == ["max_split_size_mb:512,expandable_segments:False", conf]
+    else:
+        assert writes == []
