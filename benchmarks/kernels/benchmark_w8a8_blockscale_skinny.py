@@ -1200,9 +1200,7 @@ def main():
                                 baseline_samples=baseline_samples,
                                 candidate_us=None,
                                 candidate_samples=None,
-                                skip_reason=(
-                                    "production AUTO selector supports M in [1,5]"
-                                ),
+                                skip_reason=f"native AUTO supports M in [1,{_MAX_M}]",
                                 captured_calls=context.captured_calls,
                                 stressor_us=context.stressor_us,
                                 stressor_repeat=context.stressor_repeat,

@@ -15,7 +15,8 @@ from .aiter import AiterFp8BlockLinearKernel
 from .base import Fp8LinearLayerConfig
 from .block_base import Fp8BlockLinearKernel, FP8BlockParams
 
-_MAX_M = 5
+_MAX_M = 8
+_DIRECT_M_VALUES = frozenset(range(1, 6))
 _VALIDATED_N_VALUES = frozenset(
     {512, 1024, 1536, 2048, 2176, 3072, 4096, 6144, 8192, 12288, 16384}
 )
@@ -32,8 +33,7 @@ def _select_native_launch_config(
 ) -> dict[str, int | str]:
     if not (1 <= m <= _MAX_M):
         raise ValueError(
-            "gfx1151 skinny production launch supports only 1 <= M <= "
-            f"{_MAX_M}; got M={m}"
+            f"gfx1151 skinny native launch supports only 1 <= M <= {_MAX_M}; got M={m}"
         )
     waves, y_tile, k_waves, grid_size, staging, pipeline = (
         torch.ops._rocm_C.wvSplitKQBlockScaleConfig(
@@ -63,7 +63,7 @@ def _supports_validated_nk_shape(n: int, k: int) -> bool:
 
 
 def _is_validated_shape_family(m: int, n: int, k: int) -> bool:
-    # Keep the provider inside the validated runtime region.
+    # Provider eligibility also depends on the device's AUTO staging choice.
     return 1 <= m <= _MAX_M and _supports_validated_nk_shape(n, k)
 
 
@@ -85,8 +85,7 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
         self.use_triton = self._fallback.use_triton
         self.use_bpreshuffle = getattr(self._fallback, "use_bpreshuffle", False)
         self._launch_budget: int | None = None
-        if current_platform.is_rocm() and torch.cuda.is_available():
-            self._initialize_launch_budget("cuda")
+        self._native_m_values = _DIRECT_M_VALUES
 
     @classmethod
     def is_supported(
@@ -142,11 +141,25 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
         self._initialize_launch_budget(FP8BlockParams.from_layer(layer).weight.device)
 
     def _initialize_launch_budget(self, device: torch.device | str) -> None:
-        self._launch_budget = (
-            torch.cuda.get_device_properties(device).multi_processor_count
-            if torch.device(device).type == "cuda"
-            else None
-        )
+        self._launch_budget = None
+        self._native_m_values = _DIRECT_M_VALUES
+        if torch.device(device).type == "cuda":
+            props = torch.cuda.get_device_properties(device)
+            self._launch_budget = props.multi_processor_count
+            n, k = self.config.weight_shape
+            if _supports_validated_nk_shape(n, k):
+                self._native_m_values |= frozenset(
+                    m
+                    for m in range(6, _MAX_M + 1)
+                    if _select_native_launch_config(
+                        m=m,
+                        n=n,
+                        k=k,
+                        launch_budget=self._launch_budget,
+                        lds_capacity=props.shared_memory_per_block,
+                    )["staging"]
+                    != "direct"
+                )
 
     def _can_use_skinny_inputs(
         self,
@@ -158,7 +171,7 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
         n, k = self.config.weight_shape
         m = int(A.shape[0])
         return (
-            1 <= m <= _MAX_M
+            m in self._native_m_values
             and A.is_cuda
             and not self.use_bpreshuffle
             and tuple(self.weight_group_shape) == (128, 128)
@@ -200,6 +213,9 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
 
         if self._launch_budget is None and A.is_cuda:
             self._initialize_launch_budget(A.device)
+
+        if m not in self._native_m_values:
+            return self._fallback.apply_block_scaled_mm(A, B, As, Bs)
 
         if self._can_use_skinny_inputs(A, B, As, Bs):
             assert self._launch_budget is not None

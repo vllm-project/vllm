@@ -319,7 +319,7 @@ def test_configured_pipeline_kernel_matches_reference_on_diagnostic_shapes(
 
 def test_native_auto_launch_respects_resources_across_production_shapes():
     props = torch.cuda.get_device_properties("cuda")
-    for m in range(1, 6):
+    for m in range(1, 9):
         for n in (512, 1024, 1536, 2048, 2176, 3072, 4096, 6144, 8192, 12288, 16384):
             for k in (1024, 2048, 4096, 6144, 8192, 12288, 16384):
                 config = _select_native_launch_config(
@@ -352,9 +352,9 @@ def test_native_auto_launch_respects_resources_across_production_shapes():
                 )
 
 
-@pytest.mark.parametrize("m", [0, 6, 7, 8])
-def test_select_native_launch_config_rejects_m_outside_production_scope(m: int):
-    with pytest.raises(ValueError, match="1 <= M <= 5"):
+@pytest.mark.parametrize("m", [0, 9, 16])
+def test_select_native_launch_config_rejects_m_outside_native_capability(m: int):
+    with pytest.raises(ValueError, match="1 <= M <= 8"):
         _select_native_launch_config(
             m=m, n=1536, k=4096, launch_budget=20, lds_capacity=65536
         )
@@ -378,6 +378,14 @@ def test_select_native_launch_config_rejects_invalid_blockscale_shapes(n: int, k
         (4, 4096, 12288),
         (5, 4096, 12288),
         (5, 8192, 16384),
+        (6, 1536, 4096),
+        (7, 4096, 4096),
+        (8, 4096, 4096),
+        (6, 1536, 6144),
+        (7, 1536, 6144),
+        (8, 1536, 6144),
+        (6, 4096, 8192),
+        (7, 4096, 8192),
     ],
 )
 def test_native_auto_metadata_and_provider_agree(
@@ -447,18 +455,29 @@ def test_wvsplitk_blockscale_native_graph_replay_changes_inputs_on_production_sh
 
 
 @pytest.mark.parametrize(
-    "m,expects_native",
-    [(1, True), (4, True), (5, True), (6, False), (7, False), (9, False)],
+    "m,k,expects_native",
+    [
+        (1, 4096, True),
+        (4, 4096, True),
+        (5, 4096, True),
+        (6, 4096, True),
+        (7, 4096, True),
+        (8, 4096, True),
+        (7, 8192, True),
+        (8, 8192, False),
+        (6, 12288, False),
+        (9, 4096, False),
+    ],
 )
 @pytest.mark.parametrize("n", [1536, 4096])
 def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
     default_vllm_config,  # noqa: ARG001
     monkeypatch: pytest.MonkeyPatch,
     m: int,
+    k: int,
     expects_native: bool,
     n: int,
 ):
-    k = 4096
     pad_cols = 256
     a, w, a_scale, w_scale = _make_case(m, n, k=k, pad_cols=pad_cols)
     layer = torch.nn.Module()
@@ -641,10 +660,11 @@ def test_supports_blockscale_shape_matches_alignment_contract(
         (0, 512, 1024, False),
         (1, 512, 1024, True),
         (5, 16384, 8192, True),
-        (6, 1536, 4096, False),
-        (6, 4096, 12288, False),
-        (7, 1536, 4096, False),
-        (8, 1536, 4096, False),
+        (6, 1536, 4096, True),
+        (6, 4096, 12288, True),
+        (7, 1536, 4096, True),
+        (8, 1536, 4096, True),
+        (9, 1536, 4096, False),
         (1, 384, 4096, False),
         (1, 16512, 4096, False),
         (1, 500, 4096, False),
@@ -660,7 +680,7 @@ def test_supports_blockscale_shape_matches_alignment_contract(
         (1, 512, 1000, False),
     ],
 )
-def test_validated_shape_family_covers_public_m_n_k_boundaries(
+def test_validated_shape_family_covers_native_capability_not_resource_eligibility(
     m: int, n: int, k: int, expected: bool
 ):
     assert _is_validated_shape_family(m, n, k) is expected
@@ -794,11 +814,18 @@ def test_init_fp8_block_kernel_selects_generic_gfx1151_skinny(
         (1, 1536, 4096, True),
         (5, 1536, 4096, True),
         (5, 1536, 8192, True),
-        (6, 1536, 4096, False),
-        (7, 1536, 4096, False),
+        (6, 1536, 4096, True),
+        (7, 1536, 4096, True),
         (5, 4096, 4096, True),
-        (6, 4096, 4096, False),
-        (7, 4096, 4096, False),
+        (6, 4096, 4096, True),
+        (7, 4096, 4096, True),
+        (8, 4096, 4096, True),
+        (6, 1536, 6144, True),
+        (7, 1536, 6144, True),
+        (8, 1536, 6144, True),
+        (6, 4096, 8192, True),
+        (7, 4096, 8192, True),
+        (8, 4096, 8192, False),
         (2, 4096, 12288, True),
         (4, 4096, 12288, True),
         (5, 4096, 12288, True),
@@ -808,7 +835,7 @@ def test_init_fp8_block_kernel_selects_generic_gfx1151_skinny(
         (9, 1536, 4096, False),
     ],
 )
-def test_gfx1151_skinny_dispatches_only_inside_validated_m_region(
+def test_gfx1151_skinny_dispatches_added_m_only_when_auto_stages_activations(
     default_vllm_config,  # noqa: ARG001
     monkeypatch: pytest.MonkeyPatch,
     m: int,
@@ -855,8 +882,8 @@ def test_gfx1151_skinny_dispatches_only_inside_validated_m_region(
 @pytest.mark.parametrize(
     "m,n,k",
     [
-        (6, 1536, 4096),
-        (6, 4096, 4096),
+        (6, 4096, 12288),
+        (8, 4096, 8192),
         (9, 1536, 4096),
     ],
 )
@@ -878,6 +905,21 @@ def test_gfx1151_skinny_provider_fallback_matches_aiter_on_runtime_fallback_shap
     expected = aiter_provider.apply_block_scaled_mm(a, w, a_scale, w_scale)
 
     torch.testing.assert_close(actual, expected, rtol=7e-2, atol=1.5e-1)
+
+
+@pytest.mark.parametrize("m,k", [(6, 4096), (7, 8192), (8, 6144)])
+def test_gfx1151_skinny_first_cuda_call_initializes_added_m_admission(
+    default_vllm_config, m: int, k: int
+):
+    a, w, a_scale, w_scale = _make_case(m, 1536, k=k, pad_cols=256)
+    with set_current_vllm_config(default_vllm_config):
+        kernel = RocmGfx1151SkinnyFp8BlockScaledMMKernel(
+            _make_block_config(n=1536, k=k), fallback_type=TritonFp8BlockLinearKernel
+        )
+        actual = kernel.apply_block_scaled_mm(a, w, a_scale, w_scale)
+    cu = torch.cuda.get_device_properties(a.device).multi_processor_count
+    expected = ops.wvSplitKQBlockScale(w, a, a_scale, w_scale, cu)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("pad_cols", [0, 256])
