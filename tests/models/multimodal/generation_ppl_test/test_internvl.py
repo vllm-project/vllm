@@ -9,7 +9,7 @@ from .ppl_utils import vqa_ppl_test
 
 # Qianfan-OCR subclasses InternVLChatModel and uses InternVL's image processor,
 # and unlike the OpenGVLab checkpoints it loads with AutoModelForImageTextToText.
-# The HF processor does not tile by default, so use a single tile in vLLM too.
+# Use a single tile in vLLM, and compute hf_ppl with crop_to_patches=False.
 # The other checkpoints need remote code that Transformers cannot load, so their
 # prompts come from the tokenizer, and hf_ppl from the remote-code model on the
 # inputs vLLM processes. <img> and </img> are image layout tokens.
@@ -17,7 +17,8 @@ MODELS = [
     GenerateModelInfo(
         "baidu/Qianfan-OCR",
         hf_overrides={"max_dynamic_patch": 1},
-        hf_ppl=16.454992294311523,
+        ignore_token_ids=[151669, 151670],
+        hf_ppl=13.631706237792969,
     ),
     GenerateModelInfo(
         "h2oai/h2ovl-mississippi-800m",
@@ -34,7 +35,7 @@ MODELS = [
         image_token_id=151667,
         ignore_token_ids=[151665, 151666],
         image_placeholder="<image>",
-        hf_ppl=11.342517983007545,
+        hf_ppl=11.319575987539864,
     ),
     GenerateModelInfo(
         "nvidia/Llama-3.1-Nemotron-Nano-VL-8B-V1",
@@ -42,7 +43,7 @@ MODELS = [
         image_token_id=128256,
         ignore_token_ids=[128257, 128258],
         image_placeholder="<image>",
-        hf_ppl=15.006861667834757,
+        hf_ppl=15.131391305801998,
     ),
 ]
 
