@@ -41,6 +41,7 @@ from vllm.v1.attention.backends.utils import (
     find_attention_impl_variant,
     get_dcp_local_seq_lens,
     get_num_attention_heads_from_layers,
+    split_decodes_and_prefills,
 )
 from vllm.v1.attention.ops.dcp import (
     cp_lse_ag_out_rs,
@@ -656,10 +657,13 @@ class FlashAttentionMetadata:
 
     # Split counts for FA2 DCP context attention. num_prefill_* tracks
     # context-bearing extend rows; pure prefills do not attend to DCP context.
+    # Without DCP, they split FA2 mixed batches into decode and prefill calls.
     num_decode_reqs: int = 0
     num_prefill_reqs: int = 0
     num_decode_tokens: int = 0
     num_prefill_tokens: int = 0
+    # Prefill rows' query_start_loc, rebased to 0; set iff a mixed batch is split.
+    prefill_query_start_loc: torch.Tensor | None = None
 
     # Optional aot scheduling
     scheduler_metadata: torch.Tensor | None = None
@@ -844,6 +848,10 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             }
         # FA3 layers need the AOT scheduler metadata under full CUDA graphs.
         self.aot_schedule = 3 in fa_versions
+        # FA2 packs GQA heads only when max_seqlen_q == 1, so decode rows in a
+        # mixed batch would each take a full query tile per head. FA2 mixed
+        # batches never replay FULL graphs (UNIFORM_BATCH), so splitting is safe.
+        self.split_mixed_batches = current_platform.is_cuda() and fa_versions == {2}
 
         self.use_doc_segments = any(
             getattr(layer, "doc_range_segments", False) for layer in layers.values()
@@ -1013,6 +1021,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         num_prefill_reqs = 0
         num_decode_tokens = 0
         num_prefill_tokens = 0
+        prefill_query_start_loc = None
 
         if self.dcp_world_size > 1:
             query_lens = query_start_loc[1:] - query_start_loc[:-1]
@@ -1088,6 +1097,18 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 causal=causal,
                 max_num_splits=max_num_splits,
             )
+            if self.split_mixed_batches and max_query_len > 1 and causal is True:
+                (
+                    num_decode_reqs,
+                    num_prefill_reqs,
+                    num_decode_tokens,
+                    num_prefill_tokens,
+                ) = split_decodes_and_prefills(common_attn_metadata)
+                if num_decode_reqs and num_prefill_reqs:
+                    prefill_query_start_loc = (
+                        query_start_loc[num_decode_reqs : num_reqs + 1]
+                        - num_decode_tokens
+                    )
         scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
 
         if isinstance(causal, torch.Tensor) and causal.dtype != torch.int32:
@@ -1111,6 +1132,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             num_prefill_reqs=num_prefill_reqs,
             num_decode_tokens=num_decode_tokens,
             num_prefill_tokens=num_prefill_tokens,
+            prefill_query_start_loc=prefill_query_start_loc,
             scheduler_metadata=scheduler_metadata,
             max_num_splits=max_num_splits,
             causal=causal,
@@ -1470,6 +1492,43 @@ class FlashAttentionImpl(AttentionImpl):
             sliding_window_size: list[int] | None = (
                 list(window) if window is not None else None
             )
+
+            if attn_metadata.prefill_query_start_loc is not None:
+                nd = attn_metadata.num_decode_reqs
+                nt = attn_metadata.num_decode_tokens
+                num_reqs = nd + attn_metadata.num_prefill_reqs
+                for reqs, tokens, cu_q, max_q in (
+                    (slice(nd), slice(nt), cu_seqlens_q[: nd + 1], 1),
+                    (
+                        slice(nd, num_reqs),
+                        slice(nt, num_actual_tokens),
+                        attn_metadata.prefill_query_start_loc,
+                        max_seqlen_q,
+                    ),
+                ):
+                    flash_attn_varlen_func(
+                        q=query[tokens],
+                        k=key_cache,
+                        v=value_cache,
+                        out=output[tokens],
+                        cu_seqlens_q=cu_q,
+                        max_seqlen_q=max_q,
+                        seqused_k=seqused_k[reqs],
+                        max_seqlen_k=max_seqlen_k,
+                        softmax_scale=self.scale,
+                        causal=True,
+                        alibi_slopes=self.alibi_slopes,
+                        window_size=sliding_window_size,
+                        block_table=block_table[reqs],
+                        softcap=self.logits_soft_cap,
+                        fa_version=self.vllm_flash_attn_version,
+                        q_descale=None if q_descale is None else q_descale[reqs],
+                        k_descale=None if k_descale is None else k_descale[reqs],
+                        v_descale=None if v_descale is None else v_descale[reqs],
+                        num_splits=attn_metadata.max_num_splits,
+                        s_aux=self.sinks,
+                    )
+                return output
 
             mm_prefix_query_ranges = attn_metadata.mm_prefix_query_range_tensor
             mm_mask_mod = None
