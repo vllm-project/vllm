@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import pytest
 import requests
 from PIL import Image
 
@@ -13,6 +14,9 @@ def image(red: int) -> str:
     return encode_image_url(Image.new("RGB", (512, 512), (red, 0, 0)), format="PNG")
 
 
+@pytest.mark.skip_rust_frontend(
+    "`--mm-processor-cache-gb` requires `--mm-processor-cache-type shm`"
+)
 def test_reads_keep_chat_image_cached():
     """Reads render images past the processor cache, so the engine must not
     cache them either, or a later chat with a cached image misses."""
