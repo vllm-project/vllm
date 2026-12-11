@@ -70,7 +70,6 @@ class Lfm3OmniProcessingInfo(Lfm3AudioProcessingInfo, Lfm3VlProcessingInfo):
             self.get_hf_config().vision_config.spatial_merge_size,
             video_needs_metadata=True,
             target_sr=self.get_feature_extractor().sampling_rate,
-            target_channels=1,
             expected_hidden_size=self._get_expected_hidden_size(),
             allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
         )
