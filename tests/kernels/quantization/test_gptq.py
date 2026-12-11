@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from tests.kernels.utils import opcheck
-from vllm import _custom_ops as ops  # noqa: F401
+from vllm import _custom_ops as ops
 from vllm.model_executor.determinism.batch_invariant import (
     dequantize_gptq_weight,
 )
@@ -16,26 +16,45 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.scalar_type import scalar_types
 
 
-def test_gptq_shuffle_opcheck():
+@pytest.mark.parametrize("bit", [4, 8])
+def test_gptq_shuffle_opcheck(bit):
+    generator = torch.Generator(device="cuda").manual_seed(0)
     weight = torch.randint(
-        -2000000, 2000000, (1792, 4096), device="cuda", dtype=torch.int32
+        -2000000,
+        2000000,
+        (32, 512),
+        device="cuda",
+        dtype=torch.int32,
+        generator=generator,
     )
-    bit = 4
     opcheck(torch.ops._C.gptq_shuffle, (weight, bit))
 
 
-def test_gptq_gemm_opcheck():
-    a = torch.rand((240, 4096), device="cuda", dtype=torch.float16)
-    weight = torch.randint(
-        -2000000, 2000000, (512, 6144), device="cuda", dtype=torch.int32
+@pytest.mark.parametrize("bit", [4, 8])
+@pytest.mark.parametrize("num_tokens", [9, 64])
+def test_gptq_gemm_opcheck(bit, num_tokens):
+    size_k, size_n = 128, 512
+    pack_factor = 32 // bit
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a = torch.rand(
+        (num_tokens, size_k), device="cuda", dtype=torch.float16, generator=generator
     )
-    zeros = torch.zeros((32, 768), device="cuda", dtype=torch.int32)
-    scales = torch.rand((32, 6144), device="cuda", dtype=torch.float16)
-    use_exllama = True
-    bit = 4
+    weight = torch.randint(
+        -2000000,
+        2000000,
+        (size_k // pack_factor, size_n),
+        device="cuda",
+        dtype=torch.int32,
+        generator=generator,
+    )
+    zeros = torch.zeros((4, size_n // pack_factor), device="cuda", dtype=torch.int32)
+    scales = torch.rand(
+        (4, size_n), device="cuda", dtype=torch.float16, generator=generator
+    )
+    ops.gptq_shuffle(weight, bit)
     # Test both GPTQv1 and GPTQv2 format
-    opcheck(torch.ops._C.gptq_gemm, (a, weight, zeros, scales, use_exllama, True, bit))
-    opcheck(torch.ops._C.gptq_gemm, (a, weight, zeros, scales, use_exllama, False, bit))
+    opcheck(torch.ops._C.gptq_gemm, (a, weight, zeros, scales, True, bit))
+    opcheck(torch.ops._C.gptq_gemm, (a, weight, zeros, scales, False, bit))
 
 
 @pytest.mark.parametrize("quant_type", [scalar_types.uint4b8, scalar_types.uint8b128])

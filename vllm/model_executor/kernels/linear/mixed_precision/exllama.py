@@ -18,8 +18,6 @@ from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
 class ExllamaLinearKernel(MPLinearKernel):
     SUPPORTED_QUANT_TYPES = [scalar_types.uint4b8, scalar_types.uint8b128]
-    # In theory supports `scalar_types.uint2b2, scalar_types.uint3b4` too but
-    # currently untested so not added to the list
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -146,7 +144,7 @@ class ExllamaLinearKernel(MPLinearKernel):
 
         assert w_zp is not None, "Zero points are required by Exllama"
         output = ops.gptq_gemm(
-            x_2d, w_q, w_zp, w_s, True, use_v2_format, c.weight_type.size_bits
+            x_2d, w_q, w_zp, w_s, use_v2_format, c.weight_type.size_bits
         )
 
         if bias is not None:

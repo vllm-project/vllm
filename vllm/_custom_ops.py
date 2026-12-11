@@ -610,7 +610,6 @@ def gptq_gemm(
     b_q_weight: torch.Tensor,
     b_gptq_qzeros: torch.Tensor,
     b_gptq_scales: torch.Tensor,
-    use_exllama: bool,
     use_v2_format: bool,
     bit: int,
 ) -> torch.Tensor:
@@ -619,7 +618,6 @@ def gptq_gemm(
         b_q_weight,
         b_gptq_qzeros,
         b_gptq_scales,
-        use_exllama,
         use_v2_format,
         bit,
     )
@@ -633,10 +631,12 @@ if hasattr(torch.ops._C, "gptq_gemm"):
         b_q_weight: torch.Tensor,
         b_gptq_qzeros: torch.Tensor,
         b_gptq_scales: torch.Tensor,
-        use_exllama: bool,
         use_v2_format: bool,
         bit: int,
     ) -> torch.Tensor:
+        torch._check(
+            bit in (4, 8), lambda: f"GPTQ only supports 4- and 8-bit weights, got {bit}"
+        )
         return torch.empty(
             (a.size(0), b_q_weight.size(1)), dtype=a.dtype, device=a.device
         )

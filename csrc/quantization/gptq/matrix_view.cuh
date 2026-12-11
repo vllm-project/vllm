@@ -24,9 +24,6 @@ class MatrixView_half {
                                              const int width)
       : data(data), height(height), width(width) {}
 
-  __device__ __forceinline__ half item(int row, int column) const {
-    return data[row * width + column];
-  }
   __device__ __forceinline__ const half* item_ptr(int row, int column) const {
     return &data[row * width + column];
   }
@@ -99,11 +96,6 @@ class MatrixView_q4_row {
                                                const int width)
       : data(data), height(height), width(width) {}
 
-  __device__ __forceinline__ int item(int row, int column) const {
-    int shift = (column & 0x07) * 4;
-    return (data[row * width / 8 + column / 8] >> shift) & 0x0f;
-  }
-
   __device__ __forceinline__ void item4(int (&items)[4], int row,
                                         int column) const {
     int shift = (column & 0x07) * 4;
@@ -112,87 +104,6 @@ class MatrixView_q4_row {
     items[1] = (d >> 4) & 0x0f;
     items[2] = (d >> 8) & 0x0f;
     items[3] = (d >> 12) & 0x0f;
-  }
-};
-
-class MatrixView_q2_row {
- public:
-  const uint32_t* data;
-  const int height;
-  const int width;
-
-  __device__ __forceinline__ MatrixView_q2_row(const uint32_t* data,
-                                               const int height,
-                                               const int width)
-      : data(data), height(height), width(width) {}
-
-  __device__ __forceinline__ int item(int row, int column) const {
-    int shift = (column & 0x0f) * 2;
-    return (data[row * width / 16 + column / 16] >> shift) & 0x03;
-  }
-
-  __device__ __forceinline__ void item4(int (&items)[4], int row,
-                                        int column) const {
-    int shift = (column & 0x0f) * 2;
-    uint32_t d = data[row * width / 16 + column / 16] >> shift;
-    items[0] = d & 0x03;
-    items[1] = (d >> 2) & 0x03;
-    items[2] = (d >> 4) & 0x03;
-    items[3] = (d >> 6) & 0x03;
-  }
-};
-
-class MatrixView_q3_row {
- public:
-  const uint32_t* data;
-  const int height;
-  const int width;
-
-  __device__ __forceinline__ MatrixView_q3_row(const uint32_t* data,
-                                               const int height,
-                                               const int width)
-      : data(data), height(height), width(width) {}
-
-  __device__ __forceinline__ int item(int row, int column) const {
-    int z_w = column * 3 / 32;
-    int z_mod = column & 0x1f;
-
-    if (z_mod == 10) {
-      return (data[row * width * 3 / 32 + z_w] >> 30) |
-             ((data[row * width * 3 / 32 + (z_w + 1)] << 2) & 0x4);
-    } else if (z_mod == 21) {
-      return (data[row * width * 3 / 32 + z_w] >> 31) |
-             ((data[row * width * 3 / 32 + (z_w + 1)] << 1) & 0x6);
-    } else if (z_mod < 10) {
-      return (data[row * width * 3 / 32 + z_w] >> (z_mod * 3)) & 0x07;
-    } else if (z_mod < 21) {
-      return (data[row * width * 3 / 32 + z_w] >> (z_mod * 3 - 32)) & 0x07;
-    } else {
-      return (data[row * width * 3 / 32 + z_w] >> (z_mod * 3 - 64)) & 0x07;
-    }
-  }
-
-  __device__ __forceinline__ void item4(int (&items)[4], int row,
-                                        int column) const {
-    int shift = (column & 0x1f);
-    uint32_t d;
-    if (shift <= 4) {
-      d = data[row * width / 32 * 3 + column * 3 / 32] >> (shift * 3);
-    } else if (shift == 8) {
-      d = (data[row * width / 32 * 3 + column * 3 / 32] >> 24) |
-          ((data[row * width / 32 * 3 + column * 3 / 32 + 1] & 0x0f) << 8);
-    } else if (shift <= 16) {
-      d = data[row * width / 32 * 3 + column * 3 / 32] >> (shift * 3 - 32);
-    } else if (shift == 20) {
-      d = (data[row * width / 32 * 3 + column * 3 / 32] >> 28) |
-          ((data[row * width / 32 * 3 + column * 3 / 32 + 1] & 0xff) << 4);
-    } else {
-      d = data[row * width / 32 * 3 + column * 3 / 32] >> (shift * 3 - 64);
-    }
-    items[0] = d & 0x07;
-    items[1] = (d >> 3) & 0x07;
-    items[2] = (d >> 6) & 0x07;
-    items[3] = (d >> 9) & 0x07;
   }
 };
 
@@ -206,11 +117,6 @@ class MatrixView_q8_row {
                                                const int height,
                                                const int width)
       : data(data), height(height), width(width) {}
-
-  __device__ __forceinline__ int item(int row, int column) const {
-    int shift = (column & 0x03) * 8;
-    return (data[row * width / 4 + column / 4] >> shift) & 0xff;
-  }
 
   __device__ __forceinline__ void item4(int (&items)[4], int row,
                                         int column) const {

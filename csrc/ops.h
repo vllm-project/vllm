@@ -755,8 +755,7 @@ torch::stable::Tensor gptq_gemm(torch::stable::Tensor a,
                                 torch::stable::Tensor b_q_weight,
                                 torch::stable::Tensor b_gptq_qzeros,
                                 torch::stable::Tensor b_gptq_scales,
-                                bool use_exllama, bool use_v2_format,
-                                int64_t bit);
+                                bool use_v2_format, int64_t bit);
 
 void gptq_shuffle(torch::stable::Tensor q_weight, int64_t bit);
 
