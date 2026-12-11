@@ -127,7 +127,7 @@ When a structural tag applies, each tool's declared parameter schema is enforced
 For parsers using schema-derived JSON constraints, required and named calls continue to enforce the declared parameter schemas.
 
 !!! note
-    When tool-call constraints apply, a Responses API custom tool is rendered as a single-string function shim; a grammar `format` is included in the tool description as guidance for the model but is not enforced during sampling. As for any function tool, the shim's argument schema is pinned only when strictness applies. Clients should validate `custom_tool_call.input` against the grammar.
+    Responses API custom tools' `format` schema is currently not enforced. Custom tools only receive broad syntax constraints even with strict level `parameter`.
 
 ### Strict Mode
 
