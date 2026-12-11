@@ -98,6 +98,8 @@ FA4_DENSE_NUM_BLOCKS = 256
 FA4_DENSE_MAX_SEQLEN_K = 8192
 # Two splits of 64 KV blocks admit SplitKV S ping-pong.
 FA4_DENSE_LONG_SEQLEN_K = 16384
+# One KV head of head size 512 over this many keys outgrows Hopper's L2.
+FA4_DENSE_KV_CLUSTER_SEQLEN_K = 65536
 
 
 class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"]):
@@ -247,9 +249,32 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         elif (
             major == 9 and head_dim == 512 and window_size == (-1, -1) and softcap == 0
         ):
+            from vllm.vllm_flash_attn.cute.cute_dsl_utils import get_l2_cache_bytes
+
             # SM90 forward has split/non-split variants; its transitive
             # combine specializes at 32/64/128/256 splits.
-            q_tiles = zip_inputs(dict(q_stage=1, is_static_persistent=True, variant=""))
+            rows = [dict(q_stage=1, is_static_persistent=True)]
+            # An unsplit prefill pairs CTAs on each K/V load when a KV head has
+            # at most two query heads, or when the K/V outgrows L2.
+            num_kv_heads = kv_cache_spec.num_kv_heads
+            kv_bytes = (
+                num_kv_heads
+                * vllm_config.model_config.max_model_len
+                * 2
+                * head_dim
+                * kv_cache_spec.dtype.itemsize
+            )
+            assert capability is not None
+            l2_bytes = get_l2_cache_bytes(
+                torch.accelerator.current_device_index(), capability.to_int()
+            )
+            if num_qo_heads // num_kv_heads <= 2 or (
+                l2_bytes is not None and kv_bytes > l2_bytes
+            ):
+                rows.append(
+                    dict(q_stage=1, is_static_persistent=True, variant="kv_cluster")
+                )
+            q_tiles = zip_inputs(*(dict(variant="") | row for row in rows))
             split_counts = WarmupChoices(1, 32, 64, 128, 256)
             if doc_segments:
                 masks = WarmupChoices("causal", "noncausal", "dynamic")
@@ -293,7 +318,8 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         is_sm100_family = capability is not None and capability.major in (10, 11)
         if compile_key.variant == "decode":
             max_seqlen_q = 1
-        elif compile_key.variant == "packed_tile":
+        elif compile_key.variant in ("packed_tile", "kv_cluster"):
+            # kv_cluster: more than one 64-row tile per KV head.
             max_seqlen_q = FA4_DENSE_Q_TILE
         else:
             # One packed row past q_stage - 1 tiles selects the Q stage. A key
@@ -317,6 +343,8 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             max_seqlen_k = FA4_DENSE_Q_TILE
         elif compile_key.variant == "long_kv":
             max_seqlen_k = FA4_DENSE_LONG_SEQLEN_K
+        elif compile_key.variant == "kv_cluster":
+            max_seqlen_k = FA4_DENSE_KV_CLUSTER_SEQLEN_K
         else:
             max_seqlen_k = FA4_DENSE_MAX_SEQLEN_K
         num_splits = 0 if auto_unsplit else min(compile_key.num_splits, 2)
@@ -375,30 +403,48 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         if compile_key.head_dim == 512 and compile_key.num_splits > 1:
             from torch._subclasses.fake_tensor import FakeTensorMode
 
+            from vllm.vllm_flash_attn.cute.cute_dsl_utils import (
+                get_num_sms_for_selection,
+            )
             from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd_combine
 
             # FA4's forward compile-only entry returns before its transitive
             # SplitKV combine. Call the native combine entry in FakeTensorMode:
             # it populates the native cache without launching the kernel. The
-            # combine keys on the layer's query heads.
+            # combine keys on the layer's query heads. After the SM90 head size
+            # 512 forward it also keys on its count of 8-row tiles: it uses
+            # 16-, 32- or 64-wide column blocks while tiles * 512 / width fits
+            # in the SMs, else 128-wide ones. Warm the most rows each width
+            # takes, and one row count past them.
             num_heads = compile_key.num_qo_heads
+            assert capability is not None
+            num_sms = get_num_sms_for_selection(
+                torch.accelerator.current_device_index(), capability.to_int()
+            )
+            row_counts = {
+                num_sms // (512 // width) * 8 // num_heads for width in (16, 32, 64)
+            } | {cdiv((num_sms // 8 + 1) * 8, num_heads)}
             with FakeTensorMode():
-                _flash_attn_fwd_combine(
-                    torch.empty(
-                        (compile_key.num_splits, 2, num_heads, 512),
-                        dtype=torch.float32,
-                        device="cuda",
-                    ),
-                    torch.empty(
-                        (compile_key.num_splits, 2, num_heads),
-                        dtype=torch.float32,
-                        device="cuda",
-                    ),
-                    torch.empty(
-                        (2, num_heads, 512), dtype=compile_key.dtype, device="cuda"
-                    ),
-                    cu_seqlens=torch.empty((3,), dtype=torch.int32, device="cuda"),
-                )
+                for rows in sorted(row_counts - {0}):
+                    _flash_attn_fwd_combine(
+                        torch.empty(
+                            (compile_key.num_splits, rows, num_heads, 512),
+                            dtype=torch.float32,
+                            device="cuda",
+                        ),
+                        torch.empty(
+                            (compile_key.num_splits, rows, num_heads),
+                            dtype=torch.float32,
+                            device="cuda",
+                        ),
+                        torch.empty(
+                            (rows, num_heads, 512),
+                            dtype=compile_key.dtype,
+                            device="cuda",
+                        ),
+                        cu_seqlens=torch.empty((2,), dtype=torch.int32, device="cuda"),
+                        hd512_combine=True,
+                    )
 
     def __call__(
         self,
