@@ -1136,8 +1136,15 @@ def unified_attention(
     # sliding layers) are under-tiled by the decode defaults. BLOCK_M=32 is
     # ~2x faster on B200 (128 KV tile, 8 warps) and ~1.6x on B70 (4 warps:
     # XPU warps are 16 lanes). XPU keeps short spec-decode verify batches on
-    # the 3D split-K path, which is faster for them.
+    # the 3D split-K path, which is faster for them. SM12x uses the 4-warp launch
+    # for full attention over a quantized KV cache; shorter queries and
+    # unquantized caches can be slower with it. BLOCK_M=32 also halves the grid,
+    # so SM12x needs enough query rows (tokens x query heads on this rank) to fill
+    # the SMs: a 170-SM RTX 5090 is slower below ~12k rows (few heads per rank,
+    # e.g. under tensor parallelism) and faster from there on.
     is_xpu = current_platform.is_xpu()
+    is_sm100 = current_platform.is_device_capability_family(100)
+    num_query_rows = q.shape[0] * num_query_heads
     tuned_large_head = (
         head_size == 256
         # Preserve batch invariance between single- and multi-query calls.
@@ -1146,15 +1153,22 @@ def unified_attention(
         and num_queries_per_kv <= 16
         and (
             (is_xpu and max_seqlen_q > MAX_3D_QUERY_LEN)
-            or current_platform.is_device_capability_family(100)
+            or is_sm100
+            or (
+                current_platform.is_device_capability_family(120)
+                and kv_quant_mode != KVQuantMode.NONE
+                and max_seqlen_q >= 512
+                and window_size[0] < 0
+                and num_query_rows >= 72 * current_platform.num_compute_units()
+            )
         )
     )
     if tuned_large_head:
         BLOCK_M = 32
         BLOCK_Q = BLOCK_M // num_queries_per_kv
-        launch_num_warps = 4 if is_xpu else 8
+        launch_num_warps = 8 if is_sm100 else 4
         launch_num_stages = 2
-        if not is_xpu:
+        if is_sm100:
             tuned_prefill_tile = 128
 
     # gfx1201: prefill / chunked-prefill / mixed launch. It sets BLOCK_Q, so it comes
