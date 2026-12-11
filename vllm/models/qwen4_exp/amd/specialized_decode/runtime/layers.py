@@ -243,17 +243,24 @@ def gdn_verify_core(a, x) -> torch.Tensor:
     n = x.size(0)
     qkvz, _ = a.in_proj_qkvz(x)
     ba, _ = a.in_proj_ba(x)
+    qkvz = qkvz.view(n, -1)
     heads = a.num_v_heads // a.tp_size
     core = x.new_empty(n, heads, a.head_v_dim)
     z = torch.empty_like(core)
     torch.ops.vllm.qwen_gdn_attention_core(
-        qkvz.view(n, -1),
+        qkvz,
         ba.view(n, -1),
         z,
         core,
         layer_name=_encode_layer_name(a.prefix),
         use_aiter=True,
     )
+    if not a.gqa_interleaved_layout:
+        # the core fills z only for the interleaved layout; flat [q, k, v, z]
+        # keeps z in place, as forward_hip reads it
+        z = qkvz[:, (a.key_dim * 2 + a.value_dim) // a.tp_size :].view(
+            n, -1, a.head_v_dim
+        )
     return a.norm(core, z).reshape(n, -1).contiguous()
 
 
