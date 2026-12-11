@@ -10,11 +10,10 @@
 import math
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
-from functools import cached_property, partial
+from functools import cached_property
 from io import BytesIO
 from typing import Annotated, Literal, TypeAlias, TypedDict, cast
 
-import regex as re
 import torch
 import torch.nn as nn
 from transformers import BatchFeature, PreTrainedConfig
@@ -969,16 +968,10 @@ class NemotronH_Nano_VL_V2(
     # Maps checkpoint layer names in quantization configs onto module paths;
     # `load_weights` maps the weights.
     hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_regex={
-            re.compile(
-                r"^vision_model\.radio_model\.model\.blocks\.([^.]+)\.attn(?=\.|$)"
-            ): r"vision_model.encoder.layer.\1.attention",
-            re.compile(r"^vision_model\.radio_model\.model\.blocks\."): (
-                "vision_model.encoder.layer."
-            ),
-        },
+        orig_to_new_substr={".attn.": ".attention."},
         orig_to_new_prefix={
             "language_model.backbone": "language_model.model",
+            "vision_model.radio_model.model.blocks.": "vision_model.encoder.layer.",
             # Nano 12B v2 VL exports list these excludes under `model.layers.`.
             "model.layers.vision_model": "vision_model",
             "model.layers.mlp1": "mlp1",
@@ -1037,8 +1030,52 @@ class NemotronH_Nano_VL_V2(
                 if multimodal_config.mm_device_do_normalize
                 else None
             )
-            self._init_vision_modules(config, vllm_config.quant_config, prefix)
+            # Construct the vision projection.
+            vit_hidden_size = getattr(config, "vision_hidden_size", None)
+            if vit_hidden_size is None:
+                vit_hidden_size = config.vit_hidden_size
+            vision_projection_hidden_size = config.projector_hidden_size
             llm_hidden_size = config.text_config.hidden_size
+
+            quant_config = vllm_config.quant_config
+            # Build in the model dtype: a cast afterwards would also cast
+            # quantized weights and their scales.
+            with set_default_torch_dtype(llm_dtype):
+                self.vision_model = self.get_vit_model_from_radio_config(
+                    config, quant_config, prefix=maybe_prefix(prefix, "vision_model")
+                )
+                self.vision_final_layernorm = (
+                    nn.LayerNorm(
+                        vit_hidden_size,
+                        eps=getattr(vision_config, "layer_norm_eps", 1e-6),
+                    )
+                    if _has_vision_final_layernorm(config)
+                    else None
+                )
+
+                mlp1_input_size = (
+                    vit_hidden_size * int(round(1 / self.downsample_ratio)) ** 2
+                )
+                self.mlp1 = nn.Sequential(
+                    RMSNorm(hidden_size=mlp1_input_size, eps=1e-5),
+                    ReplicatedLinear(
+                        mlp1_input_size,
+                        vision_projection_hidden_size,
+                        bias=False,
+                        quant_config=quant_config,
+                        prefix=maybe_prefix(prefix, "mlp1.1"),
+                        return_bias=False,
+                    ),
+                    ReLUSquaredActivation(),
+                    ReplicatedLinear(
+                        vision_projection_hidden_size,
+                        llm_hidden_size,
+                        bias=False,
+                        quant_config=quant_config,
+                        prefix=maybe_prefix(prefix, "mlp1.3"),
+                        return_bias=False,
+                    ),
+                )
             self.sound_encoder: ProjectedParakeet | None = None
             if getattr(config, "sound_config", None) is not None:
                 logger.info_once(
@@ -1765,59 +1802,6 @@ class NemotronH_Nano_VL_V2(
             self.vision_model.load_weights(vision_weights)
             if self.sound_encoder is not None and len(sound_weights) > 0:
                 self.sound_encoder.load_weights(sound_weights)
-
-    def _init_vision_modules(
-        self,
-        config: PreTrainedConfig,
-        quant_config: QuantizationConfig | None,
-        prefix: str,
-    ) -> None:
-        """Build the RADIO tower and the vision projector in the model dtype.
-        A cast of the whole module afterwards would also cast quantized weights
-        and their scales."""
-        # `get_quant_config` falls back to `text_config.quantization_config`,
-        # which describes the language model only.
-        if getattr(config, "quantization_config", None) is None and getattr(
-            config.text_config, "quantization_config", None
-        ):
-            quant_config = None
-        vit_hidden_size = getattr(config, "vision_hidden_size", None)
-        if vit_hidden_size is None:
-            vit_hidden_size = config.vit_hidden_size
-        vision_config = getattr(config, "vision_config", config)
-        with set_default_torch_dtype(self.llm_dtype):
-            self.vision_model = self.get_vit_model_from_radio_config(
-                config, quant_config, prefix=maybe_prefix(prefix, "vision_model")
-            )
-            self.vision_final_layernorm = (
-                nn.LayerNorm(
-                    vit_hidden_size, eps=getattr(vision_config, "layer_norm_eps", 1e-6)
-                )
-                if _has_vision_final_layernorm(config)
-                else None
-            )
-            input_size = vit_hidden_size * int(round(1 / self.downsample_ratio)) ** 2
-            linear = partial(
-                ReplicatedLinear,
-                bias=False,
-                quant_config=quant_config,
-                return_bias=False,
-            )
-            mlp1_prefix = maybe_prefix(prefix, "mlp1")
-            self.mlp1 = nn.Sequential(
-                RMSNorm(hidden_size=input_size, eps=1e-5),
-                linear(
-                    input_size,
-                    config.projector_hidden_size,
-                    prefix=f"{mlp1_prefix}.1",
-                ),
-                ReLUSquaredActivation(),
-                linear(
-                    config.projector_hidden_size,
-                    config.text_config.hidden_size,
-                    prefix=f"{mlp1_prefix}.3",
-                ),
-            )
 
     def get_vit_model_from_radio_config(
         self,

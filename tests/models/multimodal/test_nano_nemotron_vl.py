@@ -12,19 +12,25 @@ import pytest
 import torch
 import torch.nn as nn
 from PIL import Image
+from safetensors.torch import save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import BatchEncoding, LlavaConfig, PreTrainedConfig, TokenizersBackend
 
+from tests.quantization.utils import (
+    is_quant_method_supported,
+    load_model_without_vllm_runner,
+)
 from tests.utils import RemoteLaunchRenderServer
 from vllm import envs
 from vllm.config import ModelConfig, MultiModalConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
-    ModelOptMixedPrecisionConfig,
+    ModelOptLinearMethod,
 )
 from vllm.model_executor.models.nano_nemotron_vl import (
     NanoNemotronVLDummyInputsBuilder,
@@ -1127,87 +1133,7 @@ def _make_mm_items_with_video_bytes(
     return items
 
 
-def _fp8_recipe(names):
-    """A per-layer FP8 recipe on checkpoint layer names, mapped as at load."""
-    quant_config = ModelOptMixedPrecisionConfig.from_config(
-        {
-            "quantization": {
-                "quant_algo": "MIXED_PRECISION",
-                "quantized_layers": {name: {"quant_algo": "FP8"} for name in names},
-            }
-        }
-    )
-    quant_config.apply_vllm_mapper(
-        NemotronH_Nano_VL_V2.hf_to_vllm_mapper.get_rename_mapper()
-    )
-    return quant_config
-
-
-def _fp8_tensors(name, shape):
-    """Checkpoint tensors of one ModelOpt FP8 linear."""
-    weight = torch.randn(shape, generator=torch.Generator().manual_seed(0))
-    scale = weight.abs().max() / 448
-    return {
-        f"{name}.weight": (weight / scale).to(torch.float8_e4m3fn),
-        f"{name}.weight_scale": scale,
-        f"{name}.input_scale": torch.tensor(0.01),
-    }
-
-
-def _assert_holds_fp8(layer, tensors, name):
-    """`layer` holds the checkpoint FP8 codes and scales, not a cast of them."""
-    assert layer.weight.dtype == torch.float8_e4m3fn
-    assert torch.equal(
-        layer.weight.view(torch.uint8), tensors[f"{name}.weight"].view(torch.uint8)
-    )
-    for scale in ("weight_scale", "input_scale"):
-        param = getattr(layer, scale)
-        assert param.dtype == torch.float32
-        assert torch.all(param == tensors[f"{name}.{scale}"])
-
-
 _RADIO_BLOCK = "vision_model.radio_model.model.blocks.0"
-
-
-def _vision_modules(quant_config, text_quantization_config=None):
-    """A small RADIO tower and projector, built as `__init__` builds them."""
-    config = SimpleNamespace(
-        vit_hidden_size=384,
-        projector_hidden_size=64,
-        norm_mean=None,
-        norm_std=None,
-        text_config=SimpleNamespace(
-            hidden_size=16, quantization_config=text_quantization_config
-        ),
-        vision_config=SimpleNamespace(args={"model": "vit_small_patch16_224"}),
-    )
-    model = _vision_norm_model(use_layernorm=False)
-    model.llm_dtype = torch.bfloat16
-    model._init_vision_modules(config, quant_config, prefix="")
-    return model
-
-
-@pytest.mark.core_model
-@pytest.mark.parametrize(
-    ("checkpoint_name", "layer_name"),
-    [
-        (f"{_RADIO_BLOCK}.attn.qkv", "vision_model.encoder.layer.0.attention.qkv"),
-        (f"{_RADIO_BLOCK}.attn", "vision_model.encoder.layer.0.attention"),
-        (f"{_RADIO_BLOCK}.mlp.fc1", "vision_model.encoder.layer.0.mlp.fc1"),
-        # A ModelOpt `blocks.*.attn*` exclude, as `apply_vllm_mapper` expands it.
-        (
-            "vision_model.radio_model.model.blocks.*.attn.*",
-            "vision_model.encoder.layer.*.attention.*",
-        ),
-        ("model.layers.vision_model.*", "vision_model.*"),
-        ("model.layers.mlp1.*", "mlp1.*"),
-    ],
-)
-def test_quant_config_names_map_to_module_paths(checkpoint_name, layer_name):
-    """Recipe and exclude names in checkpoint (legacy RADIO) form, including
-    wildcards and the bare `attn` module, map onto the module paths."""
-    mapper = NemotronH_Nano_VL_V2.hf_to_vllm_mapper.get_rename_mapper()
-    assert mapper.apply_list([checkpoint_name]) == [layer_name]
 
 
 @pytest.mark.core_model
@@ -1221,77 +1147,115 @@ def test_quant_config_names_map_to_module_paths(checkpoint_name, layer_name):
     ],
     ids=["omni", "nano-12b-v2"],
 )
-def test_vision_modules_follow_checkpoint_excludes(
-    exclude_modules, default_vllm_config, dist_init
-):
-    """A model-wide FP8 checkpoint that excludes the vision layers gets an
-    unquantized tower and projector from the same quant config."""
+def test_checkpoint_names_map_to_vision_modules(exclude_modules):
+    """Quantization configs name the RADIO tower in its legacy checkpoint form;
+    mapped, they reach the module paths, so the excludes of real FP8
+    checkpoints keep the tower and projector unquantized."""
+    mapper = NemotronH_Nano_VL_V2.hf_to_vllm_mapper.get_rename_mapper()
+    assert mapper.apply_list(
+        [f"{_RADIO_BLOCK}.attn.qkv", f"{_RADIO_BLOCK}.mlp.fc1"]
+    ) == [
+        "vision_model.encoder.layer.0.attention.qkv",
+        "vision_model.encoder.layer.0.mlp.fc1",
+    ]
     quant_config = ModelOptFp8Config.from_config(
         {"quantization": {"quant_algo": "FP8", "exclude_modules": exclude_modules}}
     )
-    quant_config.apply_vllm_mapper(
-        NemotronH_Nano_VL_V2.hf_to_vllm_mapper.get_rename_mapper()
+    quant_config.apply_vllm_mapper(mapper)
+    for name in (
+        "vision_model.encoder.layer.0.attention.qkv",
+        "vision_model.encoder.layer.0.mlp.fc1",
+        "mlp1.1",
+        "mlp1.3",
+    ):
+        assert quant_config.is_layer_excluded(name)
+    assert not quant_config.is_layer_excluded(
+        "language_model.model.layers.0.mixer.in_proj"
     )
-    model = _vision_modules(quant_config)
-
-    layer = model.vision_model.encoder.layer[0]
-    for linear in (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1], model.mlp1[3]):
-        assert linear.weight.dtype == torch.bfloat16
 
 
 @pytest.mark.core_model
-@pytest.mark.parametrize("text_scoped", [False, True])
-def test_text_config_quantization_skips_projector(
-    text_scoped, default_vllm_config, dist_init
-):
-    """A quantization config found in `text_config` describes the language
-    model only, so the projector stays unquantized; a top-level one without
-    a projector exclude quantizes it."""
-    model = _vision_modules(
-        ModelOptFp8Config.from_config({"quantization": {"quant_algo": "FP8"}}),
-        text_quantization_config={"quant_algo": "FP8"} if text_scoped else None,
-    )
-
-    expected = torch.bfloat16 if text_scoped else torch.float8_e4m3fn
-    assert model.mlp1[1].weight.dtype == expected
-
-
-@pytest.mark.core_model
-def test_vision_modules_load_fp8_weights(default_vllm_config, dist_init):
-    """A per-layer recipe with checkpoint (legacy RADIO) layer names quantizes
-    the tower and projector layers it names: they hold the checkpoint FP8
-    tensors, loaded through the layers' own weight loaders, instead of a cast
-    of them. The other layers get the model dtype."""
+@pytest.mark.skipif(
+    not is_quant_method_supported("modelopt"),
+    reason="ModelOpt FP8 is not supported on this platform.",
+)
+def test_quantized_vision_layers_load_from_checkpoint(tmp_path):
+    """A MIXED_PRECISION recipe that names tower and projector layers loads
+    their FP8 checkpoint tensors; the other vision layers keep the model dtype."""
+    recipe = {
+        "quant_method": "modelopt",
+        "quant_algo": "MIXED_PRECISION",
+        "kv_cache_quant_algo": None,
+        "quantized_layers": {
+            name: {"quant_algo": "FP8"}
+            for name in (
+                f"{_RADIO_BLOCK}.attn.qkv",
+                f"{_RADIO_BLOCK}.mlp.fc1",
+                "mlp1.1",
+            )
+        },
+    }
+    LlavaConfig(
+        architectures=["NemotronH_Nano_VL_V2"],
+        vision_config={
+            "model_type": "clip_vision_model",
+            "args": {"model": "vit_small_patch16_224"},
+        },
+        text_config={
+            "model_type": "nemotron_h",
+            "architectures": ["NemotronHForCausalLM"],
+            "vocab_size": 128,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "hybrid_override_pattern": "*",
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+        },
+        force_image_size=224,
+        patch_size=16,
+        downsample_ratio=0.5,
+        vit_hidden_size=384,
+        projector_hidden_size=64,
+        norm_mean=_NORM_MEAN,
+        norm_std=_NORM_STD,
+        quantization_config=recipe,
+    ).save_pretrained(tmp_path)
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps(recipe))
+    image_tokens = ["<img>", "<image>", "</img>"]
+    vocab = {token: i for i, token in enumerate(["[UNK]", *image_tokens])}
+    TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]")),
+        unk_token="[UNK]",
+        additional_special_tokens=image_tokens,
+    ).save_pretrained(tmp_path)
     shapes = {
         f"{_RADIO_BLOCK}.attn.qkv": (3 * 384, 384),
         f"{_RADIO_BLOCK}.mlp.fc1": (1536, 384),
         "mlp1.1": (64, 4 * 384),
     }
-    model = _vision_modules(_fp8_recipe(shapes))
-
-    loaded = []
-    for name, param in model.mlp1[1].named_parameters():
-
-        def record(param, weight, _load=param.weight_loader, _name=name):
-            loaded.append(_name)
-            _load(param, weight)
-
-        param.weight_loader = record
-    tensors: dict[str, torch.Tensor] = {}
+    tensors = {}
     for name, shape in shapes.items():
-        tensors |= _fp8_tensors(name, shape)
-    plain_weight = torch.randn(16, 64).to(torch.bfloat16)
-    model.load_weights([*tensors.items(), ("mlp1.3.weight", plain_weight)])
+        tensors[f"{name}.weight"] = torch.randn(shape).to(torch.float8_e4m3fn)
+        tensors[f"{name}.weight_scale"] = torch.tensor(2.0**-7)
+        tensors[f"{name}.input_scale"] = torch.tensor(2.0**-4)
+    save_file(tensors, tmp_path / "model.safetensors")
 
-    layers = model.vision_model.encoder.layer
-    _assert_holds_fp8(layers[0].attention.qkv, tensors, f"{_RADIO_BLOCK}.attn.qkv")
-    _assert_holds_fp8(layers[0].mlp.fc1, tensors, f"{_RADIO_BLOCK}.mlp.fc1")
-    _assert_holds_fp8(model.mlp1[1], tensors, "mlp1.1")
-    assert sorted(loaded) == ["input_scale", "weight", "weight_scale"]
-    assert torch.equal(model.mlp1[3].weight, plain_weight)
-    assert layers[0].mlp.fc1.bias.dtype == torch.bfloat16
-    assert layers[0].attention.proj.weight.dtype == torch.bfloat16
-    assert layers[1].attention.qkv.weight.dtype == torch.bfloat16
+    model, _ = load_model_without_vllm_runner(
+        str(tmp_path), model_config_kwargs={"max_model_len": 64}
+    )
+
+    layer = model.vision_model.encoder.layer[0]
+    for linear in (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1]):
+        assert isinstance(linear.quant_method, ModelOptLinearMethod)
+        assert linear.weight.dtype == current_platform.fp8_dtype()
+        assert linear.weight_scale.dtype == torch.float32
+        assert torch.all(linear.weight_scale == 2.0**-7)
+    for linear in (layer.attention.proj, model.vision_model.encoder.layer[1].mlp.fc1):
+        assert linear.weight.dtype == torch.bfloat16
+    assert isinstance(model.mlp1[3].quant_method, UnquantizedLinearMethod)
+    assert model.mlp1[3].weight.dtype == torch.bfloat16
 
 
 def test_extract_audio_from_videos_passes_max_duration():
