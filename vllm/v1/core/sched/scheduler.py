@@ -4005,10 +4005,8 @@ class Scheduler(SchedulerInterface):
             request.request_id
             for request in (*self._parked_reservations, *self._inflight_prefills)
         }
-        return (
-            self.kv_cache_manager.coordinator.extra_reservation_for_shared_blocks(
-                request_ids, new_computed_blocks.blocks
-            )
+        return self.kv_cache_manager.coordinator.extra_reservation_for_shared_blocks(
+            request_ids, new_computed_blocks.blocks
         )
 
     def _unreserve_parked(self, request: Request) -> None:

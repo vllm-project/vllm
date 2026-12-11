@@ -301,7 +301,7 @@ class SingleTypeKVCacheManager(ABC):
     def num_exclusive_suffix_blocks_shared(
         self, request_id: str, shared_block_ids: set[int]
     ) -> int:
-        """Exclusive live-suffix blocks of `request_id` that `shared_block_ids` will touch.
+        """Exclusive live-suffix blocks of `request_id` in `shared_block_ids`.
 
         These are the blocks the admission cap treats as recyclable
         (`ref_cnt == 1` up to the first null). A later prefix hit raises
@@ -355,9 +355,11 @@ class SingleTypeKVCacheManager(ABC):
             num_tokens_main_model: The number of tokens for the main model (aka target
                 model in spec decode). w/o spec decode, it is num_tokens;
                 with spec decode, it is num_tokens - num_lookahead_tokens.
-            apply_admission_cap: If True, clamp by `num_required_blocks` by
-                `max_admission_blocks_per_request`for recycling-aware specs
-                (SWA, chunked-local).
+            apply_admission_cap: If True, return the full-sequence admission
+                estimate for recycling-aware specs (SWA, chunked-local): the
+                uncapped need, bounded by `max_admission_blocks_per_request`
+                minus the blocks the request holds exclusively and will
+                recycle. Per-step allocation passes False.
             prefill_end: The token index the request's prefill ends at, the
                 same value the scheduler splits chunks against. Mamba uses it
                 to exclude decode/spec-verify steps from prefill checkpoint
@@ -387,14 +389,16 @@ class SingleTypeKVCacheManager(ABC):
                     break
                 held += block.ref_cnt == 1
             uncapped = self.get_num_blocks_to_allocate(
-                request_id, num_tokens, new_computed_blocks,
-                total_computed_tokens, num_local_computed_tokens,
-                num_tokens_main_model, apply_admission_cap=False,
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap=False,
                 prefill_end=prefill_end,
             )
-            return min(
-                uncapped, max(0, self.max_admission_blocks_per_request - held)
-            )
+            return min(uncapped, max(0, self.max_admission_blocks_per_request - held))
         num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
         num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
 
