@@ -89,6 +89,8 @@ __global__ void merge_attn_states_kernel(
     if (output_lse != nullptr && pack_idx == 0) {
       float s_lse = suffix_lse[head_idx * suffix_lse_head_stride +
                                token_idx * suffix_lse_token_stride];
+      s_lse =
+          std::isinf(s_lse) ? -std::numeric_limits<float>::infinity() : s_lse;
       output_lse[head_idx * output_lse_head_stride +
                  token_idx * output_lse_token_stride] = s_lse;
     }
