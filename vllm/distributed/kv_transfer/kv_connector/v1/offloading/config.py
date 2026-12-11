@@ -67,6 +67,15 @@ def build_offloading_config(
     assert kv_transfer_config.engine_id is not None
     engine_id = kv_transfer_config.engine_id
 
+    if kv_cache_config.hisparse_host_num_blocks is not None and any(
+        tier.get("type") == "p2p" for tier in extra_config.get("secondary_tiers", [])
+    ):
+        raise ValueError(
+            "The P2P secondary tier does not support HiSparse yet: it would "
+            "transfer only the indexer KV, not the sparse MLA KV held in the "
+            "HiSparse host pool. Use NixlConnector for HiSparse P/D."
+        )
+
     parallel_config = vllm_config.parallel_config
     selected_groups = tuple(
         (group_id, kv_cache_config.kv_cache_groups[group_id])

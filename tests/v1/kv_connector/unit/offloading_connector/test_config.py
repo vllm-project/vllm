@@ -403,6 +403,31 @@ def test_hisparse_offloads_only_indexer_group():
     assert [group.group_idx for group in scheduler_config.kv_group_configs] == [1]
 
 
+def test_hisparse_rejects_p2p_secondary_tier():
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["source"], _full_attention_spec(), host_resident=True),
+            KVCacheGroupSpec(
+                ["indexer"],
+                _full_attention_spec(),
+                role=KVCacheGroupRole.HISPARSE_INDEXER,
+            ),
+        ],
+        hisparse_host_num_blocks=4,
+    )
+    config = _make_vllm_config(
+        extra_config={
+            "spec_name": "TieringOffloadingSpec",
+            "secondary_tiers": [{"type": "fs"}, {"type": "p2p"}],
+        }
+    )
+
+    with pytest.raises(ValueError, match="P2P secondary tier does not support"):
+        build_offloading_config(config, kv_cache_config)
+
+
 def test_hisparse_partial_group_size_survives_scheduler_flattening():
     """Worker and scheduler representations must produce identical mmap rows."""
     layer_specs = {name: _full_attention_spec() for name in ("indexer.0", "indexer.1")}
