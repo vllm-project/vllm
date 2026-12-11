@@ -683,7 +683,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             text = separator.join(text_parts)
             if self.task_type == "transcribe":
                 final_response: ResponseType
-                # add usage in TranscriptionResponse.
+                # Report usage for non-streaming transcriptions.
                 usage = {
                     "type": "duration",
                     # rounded up as per openAI specs
@@ -728,6 +728,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                             text=text,
                             language=request.language,
                             duration=duration_s,
+                            usage=usage,
                             segments=total_segments,
                         ),
                     )

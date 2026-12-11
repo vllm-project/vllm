@@ -5,6 +5,7 @@
 import asyncio
 import io
 import json
+import math
 
 import numpy as np
 import openai
@@ -307,6 +308,9 @@ async def test_audio_with_timestamp(mary_had_lamb, whisper_client):
     assert len(transcription.segments) > 0
     assert transcription.segments[0].avg_logprob is not None
     assert transcription.segments[0].compression_ratio is not None
+    assert transcription.usage is not None
+    assert transcription.usage.type == "duration"
+    assert transcription.usage.seconds == math.ceil(transcription.duration)
 
 
 @pytest.mark.asyncio
