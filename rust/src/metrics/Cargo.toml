@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["param", "process"] }
+
 [dependencies]
 itertools.workspace = true
 prometheus-client.workspace = true
@@ -11,9 +14,6 @@ rmpv.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["param", "process"] }
 
 [dev-dependencies]
 expect-test.workspace = true
