@@ -26,7 +26,7 @@ def parse_peer_addresses(peers: list[str] | str) -> list[tuple[str, int]]:
 
 
 @config
-class ModelSharingConfig:
+class ModelShareConfig:
     """Configuration for copying weights from live peer vLLM engines."""
 
     peers: list[str] = Field(default_factory=list)
@@ -52,7 +52,7 @@ class ModelSharingConfig:
         return [] if value is None else value
 
     @model_validator(mode="after")
-    def _validate(self) -> "ModelSharingConfig":
+    def _validate(self) -> "ModelShareConfig":
         parse_peer_addresses(self.peers)
         if self.token is not None and self.token_file is not None:
             raise ValueError("Specify at most one of `token` or `token_file`.")
@@ -69,7 +69,7 @@ class ModelSharingConfig:
     def peer_address(self, rank: int, device_count: int = 1) -> tuple[str, int]:
         addresses = parse_peer_addresses(self.peers)
         if not addresses:
-            raise ValueError("model_sharing requires static `peers`")
+            raise ValueError("model_share requires static `peers`")
         ranks_per_node = self.ranks_per_node or max(1, device_count)
         node_index = 0 if len(addresses) == 1 else rank // ranks_per_node
         if node_index >= len(addresses):

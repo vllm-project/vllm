@@ -359,18 +359,18 @@ Mooncake RDMA and requires `--seed-token`.
     use it only on a trusted network and keep the token secret. Exporting IPC
     handles remains a local operation over the owner-verified Unix socket.
 
-## Copying weights from a running engine (`model_sharing`)
+## Copying weights from a running engine (`model_share`)
 
-`--load-format model_sharing` copies a running `vllm serve` engine's weights
-over Mooncake RDMA without a daemon. Setting `--model-sharing-config.peers`
-auto-selects `model_sharing` when `--load-format` is `auto`; engines export
+`--load-format model_share` copies a running `vllm serve` engine's weights
+over Mooncake RDMA without a daemon. Setting `--model-share-config.peers`
+auto-selects `model_share` when `--load-format` is `auto`; engines export
 after loading (`export=true`) on `port + (rank % ranks_per_node)`.
 
 ```bash
 # Source engine
-vllm serve <model> -tp 8 --model-sharing-config.export true --model-sharing-config.token_file /run/secrets/token
+vllm serve <model> -tp 8 --model-share-config.export true --model-share-config.token_file /run/secrets/token
 # Target engine (pulls over RDMA, then exports to subsequent replicas)
-vllm serve <model> -tp 8 --model-sharing-config.peers <source-host>:29700 --model-sharing-config.token_file /run/secrets/token
+vllm serve <model> -tp 8 --model-share-config.peers <source-host>:29700 --model-share-config.token_file /run/secrets/token
 ```
 
 Options: `peers`, `ranks_per_node`, `export` (`true`), `port` (`29700`),

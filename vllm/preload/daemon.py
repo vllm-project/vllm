@@ -92,7 +92,6 @@ import os
 import select
 import signal
 import socket
-import time
 from collections.abc import Callable, Iterable
 
 import torch
@@ -144,7 +143,6 @@ from vllm.preload.utils import (
 from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
-from vllm.preload.weight_seed.seed import WEIGHT_COPY_LEASE_TIMEOUT_S
 from vllm.preload.weight_seed.utils import build_manifest
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -239,12 +237,11 @@ class WeightCacheDaemon:
             extra_seedables=self.warmup_caches,
         )
         self.cache_key = self.model_share_engine.cache_key
-        self.d2d = self.model_share_engine.transport
 
     def warmup(self) -> None:
         """Run each warmup cache's pass (adopting remote caches via D2D)."""
         for cache in self.warmup_caches:
-            cache.warmup(self, self.d2d)
+            cache.warmup(self, self.model_share_engine.transport)
 
     def load_model(self) -> None:
         torch.accelerator.set_device_index(self.device_index)
@@ -264,7 +261,7 @@ class WeightCacheDaemon:
                 ensure_model_parallel_initialized(self.tp_size, self.pp_size)
             return
         for cache in self.warmup_caches:
-            cache.adopt_before_load(self, self.d2d)
+            cache.adopt_before_load(self, self.model_share_engine.transport)
         with set_current_vllm_config(self.vllm_config):
             ensure_model_parallel_initialized(self.tp_size, self.pp_size)
             with single_pp_stage() if self.is_draft else contextlib.nullcontext():
@@ -369,7 +366,7 @@ class WeightCacheDaemon:
         # Attention backends may take workspace at construction, like in the
         # engine's worker init.
         init_workspace_manager(target_device)
-        if self.d2d.seeds_weights:
+        if self.model_share_engine.seeds_weights:
             return self.model_share_engine.load_model()
         loader = get_model_loader(load_config)
         with set_default_torch_dtype(model_config.dtype):
@@ -442,31 +439,23 @@ class WeightCacheDaemon:
                 with contextlib.suppress(OSError):
                     send_msg(conn, {"status": "error", "message": str(e)})
 
-    def _drain_shutdown_clients(self, server: socket.socket) -> None:
-        self.model_share_engine.seed.start_release()
-        deadline = time.monotonic() + WEIGHT_COPY_LEASE_TIMEOUT_S
-        # Keep accepting local lease acknowledgements until the source
-        # registrations and weights are safe to tear down.
-        while (
-            self.model_share_engine.seed.active_copies and time.monotonic() < deadline
-        ):
+    def _shutdown(self, server: socket.socket, socket_path: str, lock_fd: int) -> None:
+        server.settimeout(0.5)
+
+        def _accept_once() -> None:
             try:
                 conn, _ = server.accept()
             except TimeoutError:
-                continue
+                return
             conn.settimeout(5.0)
             self._serve_connection(conn)
-        self.model_share_engine.seed.finish_release()
 
-    def _shutdown(self, server: socket.socket, socket_path: str, lock_fd: int) -> None:
-        server.settimeout(0.5)
         try:
-            self._drain_shutdown_clients(server)
+            self.model_share_engine.shutdown(drain=_accept_once)
         finally:
             server.close()
             for watcher in self._watchers:
                 watcher.close()
-            self.d2d.close()
             if os.path.exists(socket_path):
                 os.unlink(socket_path)
             os.close(lock_fd)
@@ -532,7 +521,7 @@ class WeightCacheDaemon:
         elif cmd == "seed":
             # A same-host peer's D2D request; the pickle plane can carry the
             # peer_ipc seed's local sharing handles, which JSON cannot.
-            send_msg(conn, self.d2d.handle_request(request))
+            send_msg(conn, self.model_share_engine.handle_request(request))
         elif cmd == "watch":
             self._handle_watch(conn)
         else:

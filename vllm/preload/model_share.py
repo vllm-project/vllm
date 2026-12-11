@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unified engine for sharing and loading post-processed model weights."""
 
-from collections.abc import Iterable
-from typing import TYPE_CHECKING
+import time
+from collections.abc import Callable, Iterable
+from typing import Any
 
 import torch
 
@@ -11,13 +12,12 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.distributed.parallel_state import (
     get_dp_group,
     get_pp_group,
-    get_tensor_model_parallel_rank,
-    get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.utils import build_model_from_processed_weights
 from vllm.platforms import current_platform
-from vllm.preload.ipc_backends.base import StorageRecord
+from vllm.preload.ipc_backends.base import IPCBackendBase, StorageRecord
 from vllm.preload.protocol import WeightCacheState, check_weight_cache_loader_support
 from vllm.preload.transport import Seedable, SeedConfig, SeedTransport
 from vllm.preload.utils import (
@@ -26,39 +26,11 @@ from vllm.preload.utils import (
     export_model_attrs,
 )
 from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
-from vllm.preload.weight_seed.seed import WeightShardSeed
+from vllm.preload.weight_seed.seed import WEIGHT_COPY_LEASE_TIMEOUT_S, WeightShardSeed
 from vllm.preload.weight_seed.utils import build_manifest
 from vllm.tracing import instrument
 
-if TYPE_CHECKING:
-    from vllm.preload.ipc_backends.base import IPCBackendBase
-
 logger = init_logger(__name__)
-
-
-def global_rank() -> int:
-    tp_size = get_tensor_model_parallel_world_size()
-    pp_group = get_pp_group()
-    dp_pp_rank = (
-        get_dp_group().rank_in_group * pp_group.world_size + pp_group.rank_in_group
-    )
-    return dp_pp_rank * tp_size + get_tensor_model_parallel_rank()
-
-
-def _snapshot_model(model: torch.nn.Module) -> WeightCacheState | None:
-    tensors, kinds, aliases = collect_tensors(model)
-    manifest, storages = build_manifest(tensors, kinds)
-    if any(storage.device.type not in ("cuda", "cpu") for storage in storages):
-        logger.warning("Not sharing weights: unsupported storage device")
-        return None
-    if any(
-        storage.device.type == "cpu" and storage.nbytes() and not storage.is_pinned()
-        for storage in storages
-    ):
-        logger.warning("Not sharing weights: pageable host storages")
-        return None
-    records = [StorageRecord(storage, storage) for storage in storages]
-    return WeightCacheState(manifest, records, aliases, export_model_attrs(model))
 
 
 class ModelShareEngine:
@@ -74,7 +46,7 @@ class ModelShareEngine:
         global_rank: int = 0,
         role: str = "target",
         device_index: int | None = None,
-        ipc_backend: "IPCBackendBase | None" = None,
+        ipc_backend: IPCBackendBase | None = None,
         extra_seedables: Iterable[Seedable] = (),
     ) -> None:
         self.vllm_config = vllm_config
@@ -94,88 +66,66 @@ class ModelShareEngine:
         self.transport = SeedTransport([*extra_seedables, self.seed], seed_config)
         self.seed.transport = self.transport
 
+    @property
+    def seeds_weights(self) -> bool:
+        return self.transport.seeds_weights
+
+    def handle_request(self, request: Any) -> dict[str, Any]:
+        return self.transport.handle_request(request)
+
     @classmethod
     def from_config(
         cls,
         vllm_config: VllmConfig,
         model_config: ModelConfig | None = None,
-    ) -> "ModelShareEngine | None":
-        """Create a model share engine from `vllm_config.model_sharing_config`."""
-        config = vllm_config.model_sharing_config
+    ) -> "ModelShareEngine":
+        """Create a model share engine from `vllm_config.model_share_config`."""
+        config = vllm_config.model_share_config
         if config is None:
-            return None
+            raise ValueError("model_share requires `model_share_config`")
         parallel_config = vllm_config.parallel_config
-        rank = global_rank()
-        device_index = (
-            torch.accelerator.current_device_index()
-            if torch.accelerator.is_available()
-            else None
+        if parallel_config.enable_elastic_ep or parallel_config.enable_eplb:
+            raise ValueError("model_share does not support elastic EP or EPLB")
+        dp, pp, tp = get_dp_group(), get_pp_group(), get_tp_group()
+        rank = (
+            dp.rank_in_group * pp.world_size + pp.rank_in_group
+        ) * tp.world_size + tp.rank_in_group
+        device_index = torch.accelerator.current_device_index()
+        device_count = torch.accelerator.device_count()
+        source = config.peer_address(rank, device_count) if config.peers else None
+        listen = config.listen_address(rank, device_index) if config.export else None
+        seed_config = SeedConfig(
+            listen=listen, source=source, token=config.resolve_token()
         )
-        device_count = (
-            max(1, torch.accelerator.device_count())
-            if torch.accelerator.is_available()
-            else 1
-        )
-
-        source: tuple[str, int] | None = None
-        if config.peers:
-            if parallel_config.enable_elastic_ep:
-                if not config.fallback:
-                    raise ValueError("model_sharing does not support elastic EP")
-                logger.warning("Not loading peer weights: elastic EP unsupported")
-            else:
-                source = config.peer_address(rank, device_count)
-
-        listen: tuple[str, int] | None = None
-        if config.export:
-            if parallel_config.enable_elastic_ep or parallel_config.enable_eplb:
-                logger.warning("Not sharing weights: elastic EP / EPLB unsupported")
-            else:
-                listen = config.listen_address(rank, device_index or 0)
-
-        if source is None and listen is None:
-            return None
-
-        try:
-            token = config.resolve_token()
-        except OSError as e:
-            if source is not None and not config.fallback:
-                raise
-            logger.warning("Model sharing disabled: %s", e)
-            return None
-        if not token:
-            if source is not None and not config.fallback:
-                raise ValueError("model_sharing requires `token` or `token_file`")
-            logger.warning("Model sharing disabled: no token configured")
-            return None
-
         return cls(
             vllm_config,
             model_config or vllm_config.model_config,
-            seed_config=SeedConfig(listen=listen, source=source, token=token),
+            seed_config=seed_config,
             global_rank=rank,
             device_index=device_index,
         )
 
-    def share(self, weights: torch.nn.Module | WeightCacheState) -> bool:
+    def share(self, weights: torch.nn.Module | WeightCacheState) -> None:
         """Register post-processed weights (live model or cached state) for sharing."""
-        state = (
-            weights
-            if isinstance(weights, WeightCacheState)
-            else _snapshot_model(weights)
-        )
-        if state is None:
-            return False
-        self.seed.state = state
-        return True
+        if isinstance(weights, WeightCacheState):
+            self.seed.state = weights
+            return
+        tensors, kinds, aliases = collect_tensors(weights)
+        manifest, storages = build_manifest(tensors, kinds)
+        if any(
+            storage.device.type == "cpu"
+            and storage.nbytes()
+            and not storage.is_pinned()
+            for storage in storages
+        ):
+            raise ValueError("Cannot share pageable host storages")
+        records = [StorageRecord(storage, storage) for storage in storages]
+        attrs = export_model_attrs(weights)
+        self.seed.state = WeightCacheState(manifest, records, aliases, attrs)
 
     def start(self) -> tuple[str, int] | None:
         """Start serving shared weights over the configured seed listener."""
-        try:
-            bound = self.transport.start_listener()
-        except OSError as e:
-            logger.warning("Not sharing weights: %s", e)
-            return None
+        bound = self.transport.start_listener()
         if bound is not None and self.seed.state is not None:
             logger.info(
                 "Shared %d weight storage(s) for rank %d on port %d",
@@ -192,14 +142,12 @@ class ModelShareEngine:
             self.vllm_config, self.model_config, is_draft=self.is_draft
         )
         payload = self.transport.fetch(self.seed, None)
-        if payload is None:
-            raise RuntimeError(f"Peer has no weights for rank {self.seed.global_rank}")
-        manifest = payload["manifest"]
-        mover = get_mover(payload["seed"]["backend"])
+        assert payload is not None
+        manifest, seed = payload["manifest"], payload["seed"]
         device = torch.device(
             current_platform.device_type, torch.accelerator.current_device_index()
         )
-        tensors = mover.fill(manifest, payload["seed"], device)
+        tensors = get_mover(seed["backend"]).fill(manifest, seed, device)
         acknowledge_lease(self.transport)
         model = build_model_from_processed_weights(
             self.vllm_config,
@@ -211,14 +159,20 @@ class ModelShareEngine:
             attrs=dict(payload["attrs"]),
             load_config=self.vllm_config.load_config,
         )
-        logger.info(
-            "Loaded %d tensors from a peer over %s",
-            len(tensors),
-            payload["seed"]["backend"],
-        )
+        logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
         return model
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, drain: Callable[[], None] | None = None) -> None:
         """Stop serving peers and release all mover registrations."""
-        self.transport.close()
-        self.seed.release()
+        if drain is None:
+            self.transport.close()
+            self.seed.release()
+            return
+        try:
+            self.seed.start_release()
+            deadline = time.monotonic() + WEIGHT_COPY_LEASE_TIMEOUT_S
+            while self.seed.active_copies and time.monotonic() < deadline:
+                drain()
+            self.seed.finish_release()
+        finally:
+            self.transport.close()

@@ -622,11 +622,11 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
-        model_sharing_config = self.vllm_config.model_sharing_config
+        model_share_config = self.vllm_config.model_share_config
         if (
             not load_dummy_weights
-            and model_sharing_config is not None
-            and model_sharing_config.export
+            and model_share_config is not None
+            and model_share_config.export
         ):
             self.model_share_engine = ModelShareEngine.from_config(self.vllm_config)
         with (
@@ -665,9 +665,8 @@ class Worker(WorkerBase):
                 self.model_runner.get_model(),
             )
 
-        if self.model_share_engine is not None and self.model_share_engine.share(
-            self.model_runner.get_model()
-        ):
+        if self.model_share_engine is not None:
+            self.model_share_engine.share(self.model_runner.get_model())
             self.model_share_engine.start()
 
         # Preserve parallel weight loading, then use serving's thread count

@@ -2367,7 +2367,7 @@ def test_d2d_weight_seeding_cross_host(vllm_runner, monkeypatch):
 @create_new_process_for_each_test()
 @pytest.mark.distributed(num_gpus=2)
 @pytest.mark.skipif(not has_mooncake(), reason="Requires Mooncake TransferEngine")
-def test_engine_model_sharing_e2e(vllm_runner, monkeypatch, tmp_path):
+def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path):
     """Copy post-processed weights from a live serving engine over Mooncake."""
     monkeypatch.setenv("MC_FORCE_TCP", "1")
     _wait_for_previous_engines()
@@ -2381,15 +2381,15 @@ def test_engine_model_sharing_e2e(vllm_runner, monkeypatch, tmp_path):
     baseline = generate(vllm_runner, case, None, fallback=True)
     assert all(text for _, texts in baseline for text in texts)
 
-    token = "e2e-model-sharing-token"
+    token = "e2e-model-share-token"
     token_file = tmp_path / "seed.token"
     port = get_open_port()
     token_file.write_text(f"{token}\n", encoding="utf-8")
     serve_args = (
         "--max-model-len 1024 --gpu-memory-utilization 0.3 --enforce-eager "
         "--enable-chunked-prefill --max-num-seqs 1 "
-        f"--model-sharing-config.export true --model-sharing-config.port {port} "
-        f"--model-sharing-config.token_file {token_file}"
+        f"--model-share-config.export true --model-share-config.port {port} "
+        f"--model-share-config.token_file {token_file}"
     ).split() + ["--kernel-config", json.dumps(kernel_config)]
     sampling_params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
 
@@ -2404,7 +2404,7 @@ def test_engine_model_sharing_e2e(vllm_runner, monkeypatch, tmp_path):
         llm_kwargs = {
             **case.llm_kwargs,
             "max_num_seqs": 1,
-            "model_sharing_config": sharing_config,
+            "model_share_config": sharing_config,
         }
         with vllm_runner(case.model, **llm_kwargs) as llm:
             return llm.generate(case.prompts, sampling_params)
