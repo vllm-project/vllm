@@ -216,7 +216,9 @@ struct MacheteKernelTemplate {
 
     int const group_size =
         maybe_group_size == -1 ? K : maybe_group_size.value_or(K);
-    int const scale_k = (K + group_size - 1) / group_size;
+    STD_TORCH_CHECK(K == 0 || group_size > 0,
+                    "group_size must be positive when K > 0");
+    int const scale_k = (K == 0) ? 0 : (K + group_size - 1) / group_size;
 
     STD_TORCH_CHECK(size<0>(layout_A) == M && size<1>(layout_A) == K);
     STD_TORCH_CHECK(size<0>(layout_D) == M && size<1>(layout_D) == N);
