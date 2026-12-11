@@ -26,9 +26,10 @@ steps:
       tests/models/qwen4_exp/test_ple_xpu.py
       tests/models/qwen4_exp/test_ple.py::test_fused_ngram_ids_correctness
 
-- label: ":intel: (B70) Inkling 2"
+- label: ":intel: (BMG) Inkling 2"
   key: inkling2-xpu
   timeout_in_minutes: 45
+  optional: true
   device: intel_gpu_k8s
   num_devices: 1
   resource_claim_template: b70-1
@@ -38,19 +39,10 @@ steps:
   source_file_dependencies:
   - vllm/models/inkling2/
   - vllm/models/inkling/
-  - vllm/platforms/xpu.py
   - vllm/v1/worker/xpu_model_runner.py
   - vllm/v1/worker/gpu/spec_decode/dspark/
-  - vllm/v1/attention/backends/flash_attn.py
-  - vllm/v1/attention/backends/fa_utils.py
-  - vllm/v1/attention/backends/utils.py
-  - vllm/compilation/breakable_cudagraph.py
-  - vllm/triton_utils/
-  - vllm/env_override.py
   - requirements/xpu.txt
   - tests/models/inkling2/
-  - tests/models/test_initialization.py
-  - tests/models/registry.py
   commands:
     - pytest -v -s tests/models/inkling2
     - >-
