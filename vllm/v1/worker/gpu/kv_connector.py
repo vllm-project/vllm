@@ -163,19 +163,16 @@ class ActiveKVConnector(KVConnector):
         # with polling they are also looked for between steps.
         self._channel: KVConnectorChannelSender | None = None
         self._polls = self.kv_connector.supports_transfer_polling
-        # Steps reported by post_forward(), the last one in or after whose
-        # post_forward() a step-bound report was sent, and the last one whose
-        # output has a taker.
+        # Steps reported by post_forward(), the last one whose post_forward()
+        # sent a step-bound report, and the last one whose output has a taker.
         self._num_steps = 0
         self._last_bound_step = 0
         self._last_taker_step = 0
         # Copies of the KV checksums of loads found by polls, each with the step
-        # after whose post_forward() it was queued and the fence that names its
-        # report: that step's output carries it, or a later one if it was already
-        # taken; post_forward() takes them only for an output without a taker.
-        self._polled_checksums = deque[
-            tuple[int, dict[int, int] | None, KVChecksumCopy]
-        ]()
+        # after whose post_forward() it was queued: that step's output carries
+        # it, or a later one if it was already taken; post_forward() takes them
+        # only for an output without a taker.
+        self._polled_checksums = deque[tuple[int, KVChecksumCopy]]()
         self._checksums_lock = threading.Lock()
         self._has_sync_loads = False
         self._polls_paused = False
@@ -289,19 +286,17 @@ class ActiveKVConnector(KVConnector):
         copies: list[KVChecksumCopy] = []
         if self._last_taker_step <= self._num_steps:
             # Without a taker, this output carries the checksums of polled loads
-            # that no output has taken; its fence names their reports.
+            # that no output has taken.
             with self._checksums_lock:
-                copies = [kv_copy for *_, kv_copy in self._polled_checksums]
+                copies = [kv_copy for _, kv_copy in self._polled_checksums]
                 self._polled_checksums.clear()
         if self._channel is not None:
             self._num_steps += 1
             report, output = output, KVConnectorOutput()
             if not report.is_empty():
-                # Results of this step's sync loads, and loads its checksums
-                # verify, are applied with its output.
-                step_bound = has_sync_loads or kv_checksums is not None
-                self._channel.send(report, step_bound)
-                if step_bound:
+                # Results of this step's sync loads are applied with its output.
+                self._channel.send(report, step_bound=has_sync_loads)
+                if has_sync_loads:
                     self._last_bound_step = self._num_steps
             output.kv_report_fence = self._channel.fence
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
@@ -403,14 +398,10 @@ class ActiveKVConnector(KVConnector):
             self._next_poll_time = time.monotonic() + _POLL_INTERVAL_S
         assert self._channel is not None
         if not results.is_empty():
-            # Loads with checksums are applied with the output carrying them.
-            self._channel.send(results, step_bound=kv_checksums is not None)
+            self._channel.send(results)
         if kv_checksums is not None:
-            self._last_bound_step = self._num_steps
             with self._checksums_lock:
-                self._polled_checksums.append(
-                    (self._num_steps, self._channel.fence, kv_checksums)
-                )
+                self._polled_checksums.append((self._num_steps, kv_checksums))
 
     def transfer_results_taker(self) -> Callable[[ModelRunnerOutput], None] | None:
         if not self._polls or self._disabled:
@@ -430,30 +421,26 @@ class ActiveKVConnector(KVConnector):
         )
         if polled:
             self.poll()
-        # Checksums of polled loads that no earlier output took ride this
-        # output, whose fence names their reports.
+        # Checksums of polled loads that no earlier output took ride this one,
+        # but not those queued after the next step's post_forward(), which
+        # follow that step's GPU work.
         with self._checksums_lock:
             taken = []
             while self._polled_checksums and self._polled_checksums[0][0] <= step:
-                taken.append(self._polled_checksums.popleft())
+                taken.append(self._polled_checksums.popleft()[1])
         if not polled and not taken:
             return
         kv_output = output.kv_connector_output
         assert self._channel is not None and kv_output is not None
-        if taken:
-            kv_output.kv_checksums = [
-                *(kv_output.kv_checksums or ()),
-                *(kv_copy.record for *_, kv_copy in taken),
-            ]
-            # The fence this step's post_forward() set already names the
-            # reports of loads polled before it.
-            if taken[-1][0] == step:
-                kv_output.kv_report_fence = taken[-1][1]
         if polled and self._last_bound_step <= step:
             kv_output.kv_report_fence = self._channel.fence
         if taken:
+            kv_output.kv_checksums = [
+                *(kv_output.kv_checksums or ()),
+                *(kv_copy.record for kv_copy in taken),
+            ]
             # Copies are ordered on one stream: the last covers the others.
-            taken[-1][2].copy_event.synchronize()
+            taken[-1].copy_event.synchronize()
 
     def _build_transfer_output(
         self, results: "KVConnectorTransferResults"

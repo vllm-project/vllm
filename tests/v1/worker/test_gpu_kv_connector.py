@@ -296,11 +296,13 @@ def _checksum_connector(
     return connector, _engine_end(address), copies
 
 
-def test_polled_checksums_stay_with_their_loads(monkeypatch: pytest.MonkeyPatch):
-    """With KV checksums, polls pause while a step is bound, and the loads a
-    poll finds are applied with the latest step's output, which carries their
-    checksums and whose reader waits for their copy, even when the next step
-    runs before that output is taken."""
+def test_polled_checksums_ride_the_output_of_the_step_they_follow(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """With KV checksums, polls pause during a step, and the checksums of the
+    loads a poll finds ride the output of the step it follows, whose reader
+    waits for their copy, even when the next step runs before that output is
+    taken."""
     connector, channel, copies = _checksum_connector(
         monkeypatch,
         KVConnectorTransferResults(),
@@ -319,48 +321,13 @@ def test_polled_checksums_stay_with_their_loads(monkeypatch: pytest.MonkeyPatch)
         assert connector.next_poll_time() is not None
         connector.poll()
 
-    for take, kv_copy, recving in zip(takes, copies, ({"a"}, {"b"})):
+    for take, kv_copy in zip(takes, copies):
         output = _empty_output()
         take(output)
         kv_output = output.kv_connector_output
         assert kv_output is not None and kv_output.kv_checksums == [kv_copy.record]
         kv_copy.copy_event.synchronize.assert_called_once()
-        [report] = channel.take(kv_output.kv_report_fence)
-        assert report.finished_recving == recving
-
-
-def test_output_with_earlier_polled_checksums_names_its_own_report(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """With async scheduling, a step's output can be taken, off the model
-    thread, before a poll finds checksummed loads. The next step's output
-    carries their checksums and still names the report of its own step's
-    checksummed loads, so both are applied with it."""
-    connector, channel, copies = _checksum_connector(
-        monkeypatch,
-        KVConnectorTransferResults(),
-        KVConnectorTransferResults(finished_recving={"a"}),
-        KVConnectorTransferResults(finished_recving={"b"}),
-    )
-
-    def run_step() -> KVConnectorOutput:
-        connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-        take = connector.transfer_results_taker()
-        assert take is not None
-        output = _empty_output()
-        output.kv_connector_output = connector.post_forward(set())
-        # Taken like the multiproc executor's async output thread does.
-        thread = threading.Thread(target=take, args=(output,))
-        thread.start()
-        thread.join()
-        assert output.kv_connector_output is not None
-        return output.kv_connector_output
-
-    run_step()
-    connector.poll()
-    kv_output = run_step()
-    assert kv_output.kv_checksums == [copies[1].record, copies[0].record]
-    reports = channel.take(kv_output.kv_report_fence)
+    reports = channel.take({0: 2})
     assert [r.finished_recving for r in reports] == [{"a"}, {"b"}]
 
 
@@ -435,13 +402,10 @@ class _RecordingSender:
         self.fence = {0: len(self.sent)}
 
 
-@pytest.mark.parametrize("checksummed", [True, False])
-def test_checksummed_loads_are_applied_with_their_step(
-    monkeypatch: pytest.MonkeyPatch, checksummed: bool
-):
-    """The scheduler verifies a finished load against the KV checksums that
-    ride the output of the step that finished it, so that step's report is
-    bound to it rather than applied with an earlier output."""
+def test_checksummed_loads_are_not_bound_to_a_step(monkeypatch: pytest.MonkeyPatch):
+    """The scheduler waits for a finished load's KV checksums itself, so the
+    reports of checksummed loads, from post_forward() or a poll, are not bound
+    to a step's output; the step's output carries the checksums."""
     monkeypatch.setattr(
         kv_connector_module, "KVChecksumCopy", lambda *_args: Mock(record="record")
     )
@@ -452,22 +416,23 @@ def test_checksummed_loads_are_applied_with_their_step(
         "KVConnectorChannelSender",
         lambda *args: senders.append(_RecordingSender(*args)) or senders[-1],
     )
-    pending = "pending" if checksummed else None
     connector = _make_connector(
-        monkeypatch, [], checksum_worker=Mock(post_forward=Mock(return_value=pending))
+        monkeypatch, [], checksum_worker=Mock(post_forward=Mock(return_value="pending"))
     )
     _backend(connector).get_transfer_results.side_effect = [
-        KVConnectorTransferResults(finished_recving={"a"})
+        KVConnectorTransferResults(finished_recving={"a"}),
+        KVConnectorTransferResults(finished_recving={"b"}),
     ]
     connector.init_channel(rank=0, engine_id=_ENGINE_ID)
     connector.pre_forward(_scheduler_output(False))
 
     kv_output = connector.post_forward(set())
-    assert kv_output is not None and kv_output.kv_report_fence == {0: 1}
-    assert kv_output.kv_checksums == (["record"] if checksummed else None)
-    [(report, step_bound)] = senders[0].sent
-    assert report.finished_recving == {"a"}
-    assert step_bound == checksummed
+    connector.poll()
+    assert kv_output is not None and kv_output.kv_checksums == ["record"]
+    sent = [
+        (report.finished_recving, step_bound) for report, step_bound in senders[0].sent
+    ]
+    assert sent == [({"a"}, False), ({"b"}, False)]
 
 
 def test_results_reach_the_engine_through_the_channel(
