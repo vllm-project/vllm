@@ -1938,7 +1938,15 @@ def scaled_fp8_quant(
             )
         else:
             scale = torch.empty(1, device=input.device, dtype=torch.float32)
-            torch.ops._C.dynamic_scaled_fp8_quant(output, input, scale)
+            from vllm.model_executor.layers.fused_moe.router.base_router import (
+                get_moe_padding_mask,
+            )
+
+            # None when padding flags are unavailable; CUDA then keeps old behavior.
+            row_is_padding = get_moe_padding_mask(input.shape[0])
+            torch.ops._C.dynamic_scaled_fp8_quant(
+                output, input, scale, row_is_padding
+            )
     else:
         torch.ops._C.static_scaled_fp8_quant(output, input, scale, group_shape)
 
