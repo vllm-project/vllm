@@ -1533,6 +1533,35 @@ def _splice_media_fragments(
     )
 
 
+def _cancel_mooncake_pushes(consumer_zmq: str, transfer_ids: list[str]) -> None:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.control import (
+        ControlClient,
+        make_cancel_request,
+    )
+
+    client = ControlClient(timeout_ms=1000)
+    try:
+        for shard in client.discover_shards(consumer_zmq) or ():
+            for transfer_id in transfer_ids:
+                try:
+                    client.request(shard, make_cancel_request(transfer_id))
+                except Exception:
+                    logger.warning(
+                        "Could not cancel unused EC transfer %s",
+                        transfer_id,
+                        exc_info=True,
+                    )
+    finally:
+        client.close()
+
+
+def _generate_transfer_ids(prefix: str | None, response: dict) -> list[str]:
+    if prefix is None:
+        return []
+    spans = response["features"]["mm_placeholders"]
+    return [f"{prefix}:{i}" for i in range(sum(map(len, spans.values())))]
+
+
 async def _encode_generate(
     body: dict, route: _Route, markers: dict[str, int], request_id: str
 ) -> dict:
@@ -1582,18 +1611,36 @@ async def _encode_generate(
             *(encode(url, indices, True) for url, indices in groups),
             return_exceptions=True,
         )
-        successful = []
+        successful: list[tuple[list[int], str | None, dict]] = []
         for result in results:
-            if isinstance(result, BaseException):
-                raise result
-            indices, prefix, data = result
-            if data is not None:
-                successful.append((indices, prefix, data))
-        if len(successful) == len(groups):
-            try:
+            if not isinstance(result, BaseException):
+                indices, prefix, data = result
+                if data is not None:
+                    successful.append((indices, prefix, data))
+        try:
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            if len(successful) == len(groups):
                 stitched = _splice_media_fragments(token_ids, offsets, successful)
-            except (ValueError, TypeError, LookupError) as err:
-                raise HTTPException(502, "Invalid Generate media fragments") from err
+        except (AttributeError, ValueError, TypeError, LookupError) as err:
+            raise HTTPException(502, "Invalid Generate media fragments") from err
+        finally:
+            if stitched is None and route.consumer_zmq:
+                unused_ids = []
+                for _, prefix, data in successful:
+                    # A malformed reply may not identify any published features.
+                    with suppress(AttributeError, ValueError, TypeError, LookupError):
+                        unused_ids.extend(_generate_transfer_ids(prefix, data))
+                if unused_ids:
+                    try:
+                        await asyncio.to_thread(
+                            _cancel_mooncake_pushes, route.consumer_zmq, unused_ids
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Could not cancel unused EC pushes", exc_info=True
+                        )
     if stitched is None:
         indices, prefix, response = await encode(
             groups[0][0], list(range(len(parts))), False
@@ -1601,8 +1648,7 @@ async def _encode_generate(
         assert response is not None  # The full prompt does not use fragment mode.
         successful = [(indices, prefix, response)]
         token_ids, features = response["prompt_token_ids"], response["features"]
-        count = sum(len(spans) for spans in features["mm_placeholders"].values())
-        transfer_ids = [f"{prefix}:{i}" for i in range(count)] if prefix else []
+        transfer_ids = _generate_transfer_ids(prefix, response)
     else:
         token_ids, features, transfer_ids = stitched
 
@@ -1614,7 +1660,13 @@ async def _encode_generate(
                 502, "The encoder did not return EC transfer parameters"
             )
         for mm_hash, value in reported.items():
-            params.setdefault(mm_hash, value)
+            existing = params.setdefault(mm_hash, value)
+            if (
+                isinstance(value, dict)
+                and "peer_host" in value
+                and (not isinstance(existing, dict) or "peer_host" not in existing)
+            ):
+                params[mm_hash] = value
     if route.consumer_zmq:
         params["ec_items"] = [{"transfer_id": tid} for tid in transfer_ids]
     prepared = {**body, "token_ids": token_ids, "features": features}
@@ -1636,9 +1688,14 @@ async def _prepare_generate(
         if body.get("features") is not None:
             raise HTTPException(400, "EPD proxy requires raw content_parts or features")
         handoff = await _encode_generate(body, route, markers, request_id)
+        ec_params = handoff["ec_transfer_params"]
+        needs_raw_media = any(
+            isinstance(item, dict) and item.get("unavailable")
+            for item in ec_params.values()
+        )
         consumer_body = (
-            {**body, "ec_transfer_params": handoff["ec_transfer_params"]}
-            if NO_REWRITE
+            {**body, "ec_transfer_params": ec_params}
+            if NO_REWRITE or needs_raw_media
             else handoff
         )
         body = handoff

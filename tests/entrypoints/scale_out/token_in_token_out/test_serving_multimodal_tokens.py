@@ -156,6 +156,7 @@ async def test_generate_rejects_untrusted_raw_media_options(client, field, value
         ("default", "KV consumer"),
         ("prompt-logprobs", "requires reading transferred KV"),
         ("terminal-embedding", "cannot end on a media embedding token"),
+        ("partial-kv", "outside transferred KV coverage"),
     ],
 )
 async def test_metadata_only_remote_prefill_validation(client, test_image, case, error):
@@ -181,16 +182,20 @@ async def test_metadata_only_remote_prefill_validation(client, test_image, case,
     )
     render_resp.raise_for_status()
     payload = render_resp.json()
+    kv_params: dict[str, bool | int] = {"do_remote_prefill": True}
     if case == "prompt-logprobs":
         payload["sampling_params"]["prompt_logprobs"] = 1
     elif case == "terminal-embedding":
         (image,) = payload["features"]["mm_placeholders"]["image"]
         payload["token_ids"] = payload["token_ids"][: image["offset"] + image["length"]]
+    elif case == "partial-kv":
+        (image,) = payload["features"]["mm_placeholders"]["image"]
+        kv_params["remote_num_tokens"] = image["offset"] + image["length"] - 1
     response = await client.post(
         GEN_ENDPOINT,
         json={
             **payload,
-            "kv_transfer_params": {"do_remote_prefill": True},
+            "kv_transfer_params": kv_params,
         },
     )
     assert response.status_code == 400

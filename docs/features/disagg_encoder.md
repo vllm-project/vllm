@@ -106,10 +106,11 @@ the proxy forwards the layout and P's KV parameters to D without EC
 parameters. D only needs a KV connector. Use dynamic registration to
 advertise P's control address when using Mooncake EC with separate P and D.
 
-With a KV-only decoder, end the prompt with a token that does not need a
-media embedding. Decode recomputes the last prompt token even after a full KV
-hit. For prompt logprobs or requests that skip prefix-cache reads, use E+PD so
-the worker recomputing the prompt can load the embeddings.
+With a KV-only decoder, all media embedding positions must be covered by
+transferred KV. Decode recomputes the last prompt token even after a full KV
+hit, and a connector may report a longer tail to recompute. For prompt
+logprobs or requests that skip prefix-cache reads, use E+PD so the worker
+recomputing the prompt can load the embeddings.
 
 To distribute media in one request across multiple E instances, set the
 corresponding `--image-fanout-token-id`, `--audio-fanout-token-id`, or
@@ -121,6 +122,10 @@ E, but sends each audio clip or video intact in its own subrequest. It
 reassembles results in input order, including repeated media. An audio
 track extracted from a video stays with that video's fragment. Mixed
 media or requests with per-item option lists go to a single E.
+When NIXL reports an unavailable encoding with no usable announcement from
+another E, the proxy forwards raw media so P/PD can compute the missing
+embedding. When the proxy discards Mooncake fragments, it attempts to cancel
+the reservations identified by their replies before rerunning the prompt.
 
 `--decode-retries` also applies to Generate: on a decode HTTP 500 before
 the response starts, the proxy reruns the worker stages from the original

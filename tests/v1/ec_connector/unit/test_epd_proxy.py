@@ -118,7 +118,20 @@ def test_generate_splice_preserves_source_order_and_duplicate_hash(modality):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("modality", "fragment_status"),
-    [("image", status) for status in [200, 501, 503, 500, "raw", "batch-gap"]]
+    [
+        ("image", status)
+        for status in [
+            200,
+            501,
+            503,
+            500,
+            "raw",
+            "batch-gap",
+            "partial-push",
+            "duplicate-nixl",
+            "missing-nixl",
+        ]
+    ]
     + [("audio", 200), ("video", 200)],
 )
 async def test_generate_proxy_hands_d_only_kv(
@@ -126,7 +139,19 @@ async def test_generate_proxy_hands_d_only_kv(
 ):
     monkeypatch.setenv("ADMIN_API_KEY", "test-key")
     monkeypatch.setattr(proxy_module, "NO_REWRITE", fragment_status == "raw")
-    keys = ["a", "b", "c"] if fragment_status == "batch-gap" else ["a", "b"]
+    monkeypatch.setattr(proxy_module, "encoder_rr_idx", 0)
+    if fragment_status == "batch-gap":
+        keys = ["a", "b", "c"]
+    elif fragment_status == "duplicate-nixl":
+        keys = ["a", "a"]
+    else:
+        keys = ["a", "b"]
+    mooncake = fragment_status in ("batch-gap", "partial-push")
+    raw_prefill = fragment_status in ("raw", "missing-nixl")
+    cancelled = Mock()
+    monkeypatch.setattr(
+        proxy_module, "_cancel_mooncake_pushes", cancelled, raising=False
+    )
     prompt_ids = [1, 9, 2, 9, 3, 9, 4] if len(keys) == 3 else [1, 9, 2, 9, 3]
     calls = []
 
@@ -136,6 +161,8 @@ async def test_generate_proxy_hands_d_only_kv(
         calls.append((stage, body))
         if stage.startswith("e"):
             fragment = body.get("encode_media_fragment")
+            if fragment and fragment_status == "partial-push" and stage == "e1":
+                return web.Response(status=503)
             if fragment and fragment_status in (501, 503):
                 return web.json_response(
                     {"error": {"type": "MediaFragmentUnsupported"}},
@@ -146,6 +173,13 @@ async def test_generate_proxy_hands_d_only_kv(
                 token_ids = [9, 99, 9]  # Token 99 cannot be assigned to one image.
             offsets = [i for i, token in enumerate(token_ids) if token == 9]
             hashes = [part["uuid"] for part in body["content_parts"]]
+            reported = {"handle": request.headers["x-request-id"]}
+            if fragment_status in ("duplicate-nixl", "missing-nixl"):
+                reported = (
+                    {"metadata": {}, "unavailable": True}
+                    if stage == "e0"
+                    else {"peer_host": "e1", "peer_port": 123, "size_bytes": 64}
+                )
             return web.json_response(
                 {
                     "media_fragment": fragment is not None,
@@ -157,10 +191,7 @@ async def test_generate_proxy_hands_d_only_kv(
                         },
                         "mm_metadata": {modality: ["metadata"] * len(offsets)},
                     },
-                    "ec_transfer_params": {
-                        key: {"handle": request.headers["x-request-id"]}
-                        for key in hashes
-                    },
+                    "ec_transfer_params": dict.fromkeys(hashes, reported),
                 }
             )
         if stage == "p":
@@ -204,6 +235,11 @@ async def test_generate_proxy_hands_d_only_kv(
                     json={
                         "role": role,
                         "url": f"http://127.0.0.1:{unused_tcp_port}/{stage}",
+                        **(
+                            {"ec_zmq_addrs": ["tcp://consumer:1234"]}
+                            if mooncake and stage == "p"
+                            else {}
+                        ),
                     },
                     headers={"X-API-Key": "test-key"},
                 )
@@ -233,7 +269,20 @@ async def test_generate_proxy_hands_d_only_kv(
     assert set(stages[:2]) == {"e0", "e1"}
     assert all(b["encode_media_fragment"] == modality for _, b in calls[:2])
     assert sorted(len(b["content_parts"]) for _, b in calls[:2]) == [1, len(keys) - 1]
-    if fragment_status == 503:
+    if mooncake:
+        unused_ids = [
+            f"{body['ec_transfer_params']['transfer_id_prefix']}:{i}"
+            for stage, body in calls[:2]
+            if not (fragment_status == "partial-push" and stage == "e1")
+            for i in range(len(body["content_parts"]))
+        ]
+        cancelled.assert_called_once()
+        address, transfer_ids = cancelled.call_args.args
+        assert address == "tcp://consumer:1234"
+        assert set(transfer_ids) == set(unused_ids)
+    else:
+        cancelled.assert_not_called()
+    if fragment_status in (503, "partial-push"):
         assert response.status_code == 502
         assert len(stages) == 2
         return
@@ -242,7 +291,7 @@ async def test_generate_proxy_hands_d_only_kv(
         if stage.startswith("e"):
             assert body["mm_processor_kwargs"] == {"do_resize": True}
             assert body["media_io_kwargs"] == {"image": {"example": True}}
-        elif stage != "p" or fragment_status != "raw":
+        elif stage != "p" or not raw_prefill:
             assert "mm_processor_kwargs" not in body
             assert "media_io_kwargs" not in body
 
@@ -257,12 +306,14 @@ async def test_generate_proxy_hands_d_only_kv(
         assert len(stages) == (5 if fragment_status in (501, "batch-gap") else 4)
     assert stages[-2:] == ["p", "d"]
     prefill, decode = calls[-2][1], calls[-1][1]
-    if fragment_status == "raw":
+    if raw_prefill:
         assert "features" not in prefill
         assert [p["uuid"] for p in prefill["content_parts"]] == keys
         assert "content_parts" not in decode
     else:
         assert prefill["features"] == decode["features"]
+    if fragment_status == "duplicate-nixl":
+        assert prefill["ec_transfer_params"]["a"]["peer_host"] == "e1"
     assert decode["features"]["mm_hashes"][modality] == keys
     assert decode["token_ids"] == prompt_ids
     assert "ec_transfer_params" in prefill and "ec_transfer_params" not in decode

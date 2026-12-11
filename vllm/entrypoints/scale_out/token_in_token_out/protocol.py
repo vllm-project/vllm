@@ -335,7 +335,8 @@ class GenerateRequest(BaseModel):
         metadata_only = features.metadata_only_indices()
         if not metadata_only:
             return self
-        if (self.kv_transfer_params or {}).get("do_remote_prefill") is not True:
+        kv_params = self.kv_transfer_params or {}
+        if kv_params.get("do_remote_prefill") is not True:
             raise ValueError(
                 "metadata-only multimodal items require ec_transfer_params "
                 "or kv_transfer_params with do_remote_prefill=true"
@@ -351,17 +352,24 @@ class GenerateRequest(BaseModel):
                 "Prompt scoring and skip_reading_prefix_cache require media "
                 "inputs or an EC consumer."
             )
-        # Decode recomputes the last prompt token even with a full KV hit.
+        # Decode recomputes at least the last token. Connectors may report
+        # a shorter prefix when the prefiller stops at a state checkpoint.
+        covered_tokens = len(self.token_ids) - 1
+        remote_tokens = kv_params.get("remote_num_tokens")
+        if type(remote_tokens) is int and remote_tokens >= 0:
+            covered_tokens = min(covered_tokens, remote_tokens)
         for modality, indices in metadata_only.items():
             for index in indices:
                 span = features.mm_placeholders[modality][index]
-                if span.offset + span.length == len(self.token_ids) and (
-                    span.is_embed is None or span.is_embed[-1]
+                start = max(0, covered_tokens - span.offset)
+                if start < span.length and (
+                    span.is_embed is None or any(span.is_embed[start:])
                 ):
                     raise ValueError(
                         "Metadata-only remote prefill cannot end on a media "
-                        "embedding token. Decode needs media inputs or an EC "
-                        "consumer to recompute that token."
+                        "embedding token or leave other media embedding tokens "
+                        "outside transferred KV coverage. Decode needs media "
+                        "inputs or an EC consumer to recompute those tokens."
                     )
         return self
 

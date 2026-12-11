@@ -112,7 +112,12 @@ def test_request_finished_skips_unallocated_entry(monkeypatch):
 
     delay, params = s.request_finished(_Request([_Feature("h1", length=2)]))
     assert delay is False
-    # The item's placeholder metadata is still reported even though there's
-    # no cache entry to transfer (empty "metadata": no fields, no transfer).
-    assert params == {"h1": {"modality": "image", "metadata": {}, "item_indices": [0]}}
+    assert params == {
+        "h1": {
+            "modality": "image",
+            "metadata": {},
+            "item_indices": [0],
+            "unavailable": True,
+        }
+    }
     s.shutdown()

@@ -251,6 +251,38 @@ def test_kv_only_metadata_rejects_recomputing_media_embeddings(
 
 
 @pytest.mark.parametrize(
+    ("remote_tokens", "is_embed", "accepted"),
+    [
+        (2, None, False),
+        (3, [True, False], True),
+        (3, [False, True], False),
+        (4, None, True),
+    ],
+)
+def test_kv_only_metadata_checks_the_reported_prefix(remote_tokens, is_embed, accepted):
+    payload = {
+        "token_ids": [1, 2, 9, 9, 3],
+        "features": {
+            "mm_hashes": {"image": ["image-0"]},
+            "mm_placeholders": {
+                "image": [{"offset": 2, "length": 2, "is_embed": is_embed}],
+            },
+            "mm_metadata": {"image": ["encoded-metadata"]},
+        },
+        "sampling_params": {},
+        "kv_transfer_params": {
+            "do_remote_prefill": True,
+            "remote_num_tokens": remote_tokens,
+        },
+    }
+    if accepted:
+        assert GenerateRequest.model_validate(payload).token_ids == payload["token_ids"]
+    else:
+        with pytest.raises(ValidationError, match="outside transferred KV coverage"):
+            GenerateRequest.model_validate(payload)
+
+
+@pytest.mark.parametrize(
     ("features", "match"),
     [
         ({"kwargs_refs": {"video": [_s3_ref()]}}, "same modalities"),
