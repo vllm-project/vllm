@@ -265,6 +265,7 @@ class ModelArchConfigConvertorBase:
                         "FP8",
                         "FP8_PER_CHANNEL_PER_TOKEN",
                         "FP8_PB_WO",
+                        "W8A16_FP8",
                     }:
                         quant_cfg["quant_method"] = "modelopt"
                     elif quant_algo_upper == "NVFP4":
@@ -486,6 +487,11 @@ class ModelArchConfigConvertorBase:
 
 
 class CohereAsrModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    # Version-2 checkpoints (model_type cohere_asr_v2) use the base convertor:
+    # their Transformers config carries the standard attention fields.
+    def get_vocab_size(self) -> int:
+        return self.hf_text_config.head["num_classes"]
+
     def get_total_num_attention_heads(self) -> int:
         return self.hf_text_config.transf_decoder["config_dict"]["num_attention_heads"]
 
@@ -799,6 +805,20 @@ class Gemma4MTPModelArchConfigConvertor(ModelArchConfigConvertorBase):
 
 
 class Gemma4ModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def __init__(
+        self,
+        hf_config: PreTrainedConfig,
+        hf_text_config: PreTrainedConfig,
+        revision: str | None = None,
+    ):
+        if (
+            getattr(hf_config, "architectures", None)
+            == ["Gemma4ForConditionalGeneration"]
+            and getattr(hf_config, "baseten_modeling_overrides", None) is not None
+        ):
+            hf_config.architectures = ["Gemma4ForSlotDecision"]
+        super().__init__(hf_config, hf_text_config, revision)
+
     def is_mm_prefix_lm(self, supports_multimodal: bool = True) -> bool:
         if not supports_multimodal:
             return False

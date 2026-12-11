@@ -85,13 +85,19 @@ except ImportError:
     BACKENDS_TO_TEST.remove(AttentionBackendEnum.FLASHINFER)
 
 if current_platform.is_rocm():
-    from vllm._aiter_ops import is_aiter_found_and_supported
+    from vllm._aiter_ops import (
+        is_aiter_found_and_supported,
+        is_aiter_found_and_supported_on_rdna,
+    )
 
     if is_aiter_found_and_supported():
         BACKENDS_TO_TEST += [
             AttentionBackendEnum.ROCM_AITER_FA,
             AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
         ]
+    elif is_aiter_found_and_supported_on_rdna():
+        # RDNA has aiter's Triton kernels but no CK build, so no ROCM_AITER_FA.
+        BACKENDS_TO_TEST.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
 
 
 def _convert_dtype_to_torch(dtype):
@@ -282,6 +288,7 @@ class MockAttentionLayer:
         self._q_scale_float = q_scale
         self._k_scale_float = k_scale
         self._v_scale_float = v_scale
+        self.use_mm_prefix = True
 
 
 def _clone_kv_cache_in_layout(
@@ -417,7 +424,7 @@ def run_attention_backend(
     if not try_backend_includes_kv_cache_update(backend):
         # only impls whose backend sets forward_includes_kv_cache_update=False define it
         impl.do_kv_cache_update(  # type: ignore[attr-defined]
-            mock_layer, key, value, kv_cache, attn_metadata.slot_mapping
+            mock_layer, key, value, kv_cache, common_attn_metadata.slot_mapping
         )
     if use_cuda_graph:
         impl.forward(
@@ -983,8 +990,8 @@ def test_flash_attn_fa4_unit_fp8_descale_is_exact(default_vllm_config):
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
     reason="FlashInfer is not available.",
 )
-def test_flashinfer_xqa_bmm1_scale_matches_decode_q_dtype():
-    """XQA decode should only apply q_scale when decode Q is FP8."""
+def test_flashinfer_bmm1_scale_matches_decode_q_dtype():
+    """Apply q_scale only when decode Q is FP8."""
     from vllm.v1.attention.backends import flashinfer as flashinfer_backend
 
     class MockLayer:
@@ -995,8 +1002,8 @@ def test_flashinfer_xqa_bmm1_scale_matches_decode_q_dtype():
     impl.scale = 0.5
     impl.kv_cache_dtype = "fp8"
 
-    assert impl.get_xqa_bmm1_scale(MockLayer, torch.bfloat16) == 1.5
-    assert impl.get_xqa_bmm1_scale(MockLayer, torch.float8_e4m3fn) == 3.0
+    assert impl.get_bmm1_scale(MockLayer, torch.bfloat16) == 1.5
+    assert impl.get_bmm1_scale(MockLayer, torch.float8_e4m3fn) == 3.0
 
 
 @pytest.mark.skipif(
@@ -1090,7 +1097,6 @@ def test_flashinfer_sink_prefill_and_dcp_decode_q_scale(
     attn_metadata = flashinfer_backend.FlashInferMetadata(
         kv_cache_layout=KVCacheLayout.LBHNC,
         num_actual_tokens=2,
-        slot_mapping=torch.empty(0, dtype=torch.int64),
         q_data_type_prefill=q_dtype,
         q_data_type_decode=q_dtype,
         num_decodes=num_decodes,
@@ -1238,7 +1244,6 @@ def test_flashinfer_xqa_single_token_decode_preserves_cudagraph_padding(monkeypa
     attn_metadata = flashinfer_backend.FlashInferMetadata(
         kv_cache_layout=KVCacheLayout.LBHNC,
         num_actual_tokens=2,
-        slot_mapping=torch.empty(0, dtype=torch.int64),
         q_data_type_prefill=torch.bfloat16,
         q_data_type_decode=torch.bfloat16,
         num_decodes=4,
@@ -2457,7 +2462,7 @@ if current_platform.is_rocm():
         AttentionBackendEnum.TRITON_ATTN,
         "FLEX_ATTENTION_SLOW",
     ]
-    if is_aiter_found_and_supported():
+    if AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN in BACKENDS_TO_TEST:
         SLIDING_WINDOW_BACKENDS_TO_TEST.append(
             AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
         )

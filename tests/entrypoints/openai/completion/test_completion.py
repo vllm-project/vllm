@@ -131,22 +131,26 @@ async def test_completion_truncation_side_controls_prompt_truncation(
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("max_tokens", [0, 3])
 @pytest.mark.parametrize(
-    "prompt,keep,expected",
+    "prompt,keep,truncation_side,expected",
     [
-        ("Hello, my name is", 4, "Hello, my"),
-        ("</s>Hello, my name is", 4, "</s>Hello,"),
-        ("Hello, my name is", 1, ""),
+        ("Hello, my name is", 4, "right", "Hello, my"),
+        ("</s>Hello, my name is", 4, "right", "</s>Hello,"),
+        ("Hello, my name is", 1, "right", ""),
+        # Unset leaves truncation to the tokenizer, which defaults to the left.
+        ("Hello, my name is", 4, None, " my name is"),
+        ("Hello, my name is", 1, None, ""),
     ],
 )
 async def test_truncated_echo_excludes_only_added_special_tokens(
     client: openai.AsyncOpenAI,
     prompt: str,
     keep: int,
+    truncation_side: str | None,
     expected: str,
     stream: bool,
     max_tokens: int,
 ) -> None:
-    extra_body = {"truncate_prompt_tokens": keep, "truncation_side": "right"}
+    extra_body = {"truncate_prompt_tokens": keep, "truncation_side": truncation_side}
     generated = await client.completions.create(
         model="facebook/opt-125m",
         prompt=prompt,
@@ -155,7 +159,12 @@ async def test_truncated_echo_excludes_only_added_special_tokens(
         extra_body={**extra_body, "return_token_ids": True},
     )
     tokenizer = get_tokenizer("facebook/opt-125m")
-    assert generated.choices[0].prompt_token_ids == tokenizer.encode(prompt)[:keep]
+    expected_ids = (
+        tokenizer.encode(prompt)[:keep]
+        if truncation_side
+        else tokenizer.encode(prompt, truncation=True, max_length=keep)
+    )
+    assert generated.choices[0].prompt_token_ids == expected_ids
     assert generated.usage is not None
     assert generated.usage.prompt_tokens == keep
     response = await client.completions.create(
@@ -789,6 +798,28 @@ async def test_batch_completions(client: openai.AsyncOpenAI, model_name: str):
 
 
 @pytest.mark.asyncio
+async def test_beam_search_completion(client: openai.AsyncOpenAI):
+    """Beam search returns `n` distinct beams; usage counts the prompt once."""
+    completion = await client.completions.create(
+        model=MODEL_NAME,
+        prompt="The capital of France is",
+        n=3,
+        max_tokens=8,
+        temperature=0.0,
+        extra_body={"use_beam_search": True, "return_token_ids": True},
+    )
+    choices = completion.model_dump()["choices"]
+    assert [choice["index"] for choice in choices] == [0, 1, 2]
+    beams = [tuple(choice["token_ids"]) for choice in choices]
+    assert len(set(beams)) == 3
+
+    usage = completion.usage
+    assert usage.prompt_tokens == len(choices[0]["prompt_token_ids"])
+    assert usage.completion_tokens == sum(map(len, beams))
+    assert usage.total_tokens == usage.prompt_tokens + usage.completion_tokens
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",
     [MODEL_NAME],
@@ -819,6 +850,44 @@ async def test_echo_logprob_completion(
         for top_logprobs in logprobs.top_logprobs[1:]:
             assert max(logprobs_arg, 1) <= len(top_logprobs) <= logprobs_arg + 1
         assert len(logprobs.tokens) > 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    # The Rust frontend keeps the prompt in `text` under echo, so pin the
+    # Python renderer for this `return_token_ids` contract.
+    [(MODEL_NAME, {"VLLM_USE_RUST_FRONTEND": "0"})],
+    indirect=True,
+    ids=["python"],
+)
+@pytest.mark.parametrize(
+    "model_name",
+    [MODEL_NAME],
+)
+async def test_echo_logprob_completion_with_return_token_ids(
+    client: openai.AsyncOpenAI, model_name: str
+):
+    prompt = "Hello, my name is"
+    completion = await client.completions.create(
+        model=model_name,
+        prompt=prompt,
+        max_tokens=5,
+        temperature=0.0,
+        echo=True,
+        logprobs=0,
+        extra_body={"return_token_ids": True},
+    )
+
+    choice = completion.choices[0]
+    # `return_token_ids` reports the prompt as ids only and keeps it out of
+    # `text`, so the logprobs describe the generated tokens alone.
+    assert not choice.text.startswith(prompt)
+    assert choice.prompt_token_ids
+    assert choice.token_ids
+    assert choice.logprobs is not None
+    assert len(choice.logprobs.tokens) == len(choice.token_ids)
+    assert all(offset < len(choice.text) for offset in choice.logprobs.text_offset)
 
 
 @pytest.mark.asyncio

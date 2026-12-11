@@ -33,7 +33,6 @@ from transformers import PreTrainedConfig, Qwen3Config
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention.encoder_only_attention import (
     Attention,
@@ -74,8 +73,6 @@ from .utils import (
     maybe_prefix,
     spec_decode_needs_target_embed,
 )
-
-logger = init_logger(__name__)
 
 
 class Qwen3MLP(nn.Module):
@@ -305,11 +302,6 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
-
-
-ALL_DECODER_LAYER_TYPES = {
-    "attention": Qwen3DecoderLayer,
-}
 
 
 @support_torch_compile(
