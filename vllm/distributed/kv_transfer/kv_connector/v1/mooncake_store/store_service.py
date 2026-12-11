@@ -54,6 +54,16 @@ class MooncakeStoreService:
             results if self._validate_results(results, len(keys)) else [-1] * len(keys)
         )
 
+    def remove(self, keys: list[str]) -> list[int]:
+        """Remove keys without force; the master refuses leased keys."""
+        if hasattr(self.store, "batch_remove"):
+            results = list(self.store.batch_remove(keys))
+        else:
+            results = [self.store.remove(key) for key in keys]
+        return (
+            results if self._validate_results(results, len(keys)) else [-1] * len(keys)
+        )
+
     def lookup_exists(
         self, keys: list[str], exists_fn: Callable[[list[str]], list[int]]
     ) -> list[int]:

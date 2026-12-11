@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
 )
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -111,6 +112,12 @@ def _full(block_size=16):
 
 def _swa(block_size=16, sliding_window=32):
     return SlidingWindowManager.layer_config(
+        _attn_spec(block_size), sliding_window=sliding_window
+    )
+
+
+def _dflash(block_size=16, sliding_window=32):
+    return DFlashSlidingWindowManager.layer_config(
         _attn_spec(block_size), sliding_window=sliding_window
     )
 
@@ -629,3 +636,120 @@ def test_dsv4_five_group_store_lookup_round_trip():
         cached_block_pool=ExternalCachedBlockPool(coord.hash_block_size, exists),
     )
     assert hit == token_len
+
+
+# ----- DFlash/DSpark drafter window -----
+
+
+@pytest.mark.parametrize(
+    ("num_request_tokens", "hit_length"),
+    [
+        # The first draft of a 200-token request reads from token 169 on,
+        # past the 128 stored tokens: no drafter block is needed.
+        (200, 128),
+        # Without the request length the hit asks for the window before it.
+        (None, 96),
+    ],
+)
+def test_dflash_hit_needs_only_the_window_before_request_end(
+    num_request_tokens, hit_length
+):
+    groups = [_group(["full"], _full(16)), _group(["drafter"], _dflash(16))]
+    coord = _make_coord(groups, hash_block_size=16)
+    hs = _hashes(8)
+    cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
+
+    masks, hit = coord.find_longest_cache_hit(
+        hs,
+        max_length=128,
+        cached_block_pool=cmap,
+        num_request_tokens=num_request_tokens,
+    )
+
+    assert hit == hit_length
+    assert not any(masks[1])
+
+
+def test_dflash_load_mask_uses_the_lookup_request_length():
+    groups = [_group(["full"], _full(16)), _group(["drafter"], _dflash(16))]
+    coord = _make_coord(groups, hash_block_size=16)
+    hs = _hashes(8)
+
+    # (130 - 31) // 16 = 6: blocks 6 and 7 hold what the first draft reads.
+    assert coord.lookup_start_blocks(130) == (0, 6)
+    masks = coord.load_mask(hs, 128, num_request_tokens=130)
+    assert masks[0] == [True] * 8
+    assert masks[1] == [False] * 6 + [True, True]
+
+
+@pytest.mark.parametrize(
+    ("num_request_tokens", "hit_length"),
+    [
+        # The first draft reads from token 150 - 31 = 119 on: the hit stops at
+        # 116, inside drafter block 7, and needs no drafter key.
+        (150, 116),
+        # Without the request length the window before the hit is needed.
+        (None, 92),
+    ],
+)
+def test_dflash_sub_block_store_hit_uses_the_request_length(
+    num_request_tokens, hit_length
+):
+    groups = [_group(["full"], _full(16)), _group(["drafter"], _dflash(16))]
+    coord = _make_coord(groups, hash_block_size=4, enable_partial_hash_hits=True)
+    hs = _hashes(32)
+    # Full attention has every hash-unit entry; the drafter has none.
+    cmap = ExternalCachedBlockPool(4, {(0, bytes(h)) for h in hs})
+
+    masks, hit = coord.find_longest_cache_hit(
+        hs,
+        max_length=124,
+        cached_block_pool=cmap,
+        num_request_tokens=num_request_tokens,
+    )
+
+    assert hit == hit_length
+    assert not any(masks[1])
+
+
+@pytest.mark.parametrize(
+    ("num_request_tokens", "hit_length", "drafter_mask"),
+    [
+        # The first draft reads from token 99: the hit takes the drafter's
+        # prompt tail at 116, inside block 7, after the cached block 6.
+        (130, 116, [False] * 6 + [True, True]),
+        # The first draft reads from token 169, past the stored tokens: no
+        # drafter key is needed, so the load asks for none.
+        (200, 128, [False] * 8),
+    ],
+)
+def test_dflash_hybrid_load_mask_matches_a_sub_block_lookup(
+    num_request_tokens, hit_length, drafter_mask
+):
+    """With full attention, Mamba and a DFlash/DSpark drafter, a load of a
+    sub-block hit masks the blocks the lookup found, up to the hit, in every
+    group. The load passes the lookup's request length: from the hit length
+    alone, the drafter would reject its prompt tail and cut the hit short."""
+    groups = [
+        _group(["full"], _full(16)),
+        _group(["mamba"], _mamba(16)),
+        _group(["drafter"], _dflash(16)),
+    ]
+    coord = _make_coord(groups, hash_block_size=4, enable_partial_hash_hits=True)
+    hs = _hashes(32)
+    exists = {(0, bytes(h)) for h in hs} | {(1, bytes(h)) for h in hs}
+    # The drafter's block 6 (ending at unit 27) and its prompt tail at 116.
+    exists |= {(2, bytes(hs[27])), (2, bytes(hs[28]))}
+    cmap = ExternalCachedBlockPool(4, exists)
+
+    masks, hit = coord.find_longest_cache_hit(
+        hs,
+        max_length=128,
+        cached_block_pool=cmap,
+        num_request_tokens=num_request_tokens,
+    )
+
+    assert hit == hit_length
+    assert masks[0] == [True] * -(-hit_length // 16)
+    assert masks[2] == drafter_mask
+    assert masks == coord.load_mask(hs, hit, num_request_tokens=num_request_tokens)

@@ -256,6 +256,14 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.start_lookup_prefetch(request)
 
+    def peek_num_external_hit_tokens(self, request: Request) -> int | None:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.peek_num_external_hit_tokens(request)
+
+    def may_load_async(self, request: Request) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.may_load_async(request)
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
@@ -392,6 +400,14 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def restore_kv_caches(self) -> None:
         assert self.connector_worker is not None
         self.connector_worker.restore_kv_caches()
+
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        # Bound before each step's forward, after its step fence is recorded.
+        if self.connector_worker is not None and isinstance(
+            connector_metadata, MooncakeStoreConnectorMetadata
+        ):
+            self.connector_worker.record_step(connector_metadata)
 
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
         assert self.connector_worker is not None

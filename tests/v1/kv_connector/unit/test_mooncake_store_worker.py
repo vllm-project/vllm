@@ -8,7 +8,9 @@ import logging
 import math
 import queue
 import sys
+import tempfile
 import threading
+import time
 import types
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -29,6 +31,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     sliding_window_layer,
 )
 from tests.v1.kv_connector.unit.utils import create_model_runner_output
+from vllm.config import DeviceConfig, KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -59,6 +62,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     PoolKey,
     RankLocalStoreLayout,
     TokenMajorStoreLayout,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_done import (  # noqa: E501
+    LoadDoneListener,
+    LoadDoneNotifier,
+    reports_loads_early,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.load_start import (  # noqa: E501
+    EarlyLoadStarter,
+    LoadStartPublisher,
+    sends_loads_at_schedule,
+    starts_loads_early,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import (
     MooncakeStoreConnectorStats,
@@ -269,6 +283,8 @@ def _make_store_recving_thread(
     tp_rank: int = 0,
     disk_offload_buffer_budget_bytes: int | None = None,
     is_hma_required: bool = False,
+    load_done: LoadDoneNotifier | None = None,
+    time_fence_waits: bool = False,
 ) -> mooncake_store_worker.KVCacheStoreRecvingThread:
     from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -292,9 +308,63 @@ def _make_store_recving_thread(
         coord=coord,
         disk_offload_buffer_budget_bytes=disk_offload_buffer_budget_bytes,
         is_hma_required=is_hma_required,
+        load_done=load_done,
+        time_fence_waits=time_fence_waits,
     )
     thread.request_queue = _TestRequestQueue()
     return thread
+
+
+@contextlib.contextmanager
+def _load_done_configs(
+    monkeypatch: pytest.MonkeyPatch, num_ranks: int
+) -> Iterator[list[VllmConfig]]:
+    """Configs of the ranks of one engine, sharing an early load-report
+    channel."""
+    # Keep Unix socket paths below the platform limit.
+    with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as rpc_dir:
+        monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
+        yield [
+            VllmConfig(
+                device_config=DeviceConfig("cpu"),
+                parallel_config=ParallelConfig(rank=rank),
+                kv_transfer_config=KVTransferConfig(
+                    kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+                ),
+            )
+            for rank in range(num_ranks)
+        ]
+
+
+def _poll_load_done(listener: LoadDoneListener, req_id: str) -> set[str]:
+    """Loads finished by early reports until `req_id` is, or a timeout."""
+    done: set[str] = set()
+    deadline = time.monotonic() + 5.0
+    while req_id not in done and time.monotonic() < deadline:
+        done |= listener.poll()
+    return done
+
+
+def test_load_done_ignores_reports_of_an_earlier_load(monkeypatch):
+    """A request id is reused when a preempted request loads again; a late
+    report of its earlier load must not finish the new one."""
+    with _load_done_configs(monkeypatch, num_ranks=2) as configs:
+        listener = LoadDoneListener(configs[0], num_workers=2)
+        rank0, rank1 = (LoadDoneNotifier(config) for config in configs)
+        earlier = listener.expect("req-a")
+        current = listener.expect("req-a")
+        marker = listener.expect("req-b")
+
+        rank0.notify("req-a", current)
+        rank1.notify("req-a", earlier)
+        # Each rank's reports arrive in order, so both req-a reports are in
+        # once req-b finishes.
+        rank0.notify("req-b", marker)
+        rank1.notify("req-b", marker)
+        assert _poll_load_done(listener, "req-b") == {"req-b"}
+
+        rank1.notify("req-a", current)
+        assert _poll_load_done(listener, "req-a") == {"req-a"}
 
 
 def _make_load_req(
@@ -1388,6 +1458,175 @@ def test_partial_tail_offload_writes_each_local_store_shard(chunk_size):
     assert attention_puts == expected
 
 
+@pytest.fixture
+def _idle_tail_collector(monkeypatch):
+    """Keep the collector thread idle so tests sweep it on their own clock."""
+    monkeypatch.setattr(
+        mooncake_store_worker._ConsumedTailCollector, "_run", lambda self: None
+    )
+
+
+def _make_page_db(chunk_size: int = 16) -> ChunkedTokenDatabase:
+    db = ChunkedTokenDatabase(
+        KeyMetadata("test-model", 0, 0, 0, 0),
+        chunk_size=chunk_size,
+        hash_block_size=4,
+    )
+    db.set_kv_caches_base_addr([0x1000])
+    db.set_block_len([256])
+    return db
+
+
+@pytest.mark.parametrize("attention_chunk_size", [4, 16])
+def test_superseding_job_removes_the_consumed_tail_keys(
+    attention_chunk_size, _idle_tail_collector
+):
+    """A chunk-aligned attention tail key also names a full chunk of longer
+    prefixes, so only tail keys that end mid-chunk are removed."""
+    store = MagicMock()
+    stored: set[str] = set()
+    store.batch_is_exist.side_effect = lambda keys: [int(k in stored) for k in keys]
+
+    def put(keys, *args):
+        stored.update(keys)
+        return [256] * len(keys)
+
+    store.batch_put_from_multi_buffers.side_effect = put
+    store.batch_remove.side_effect = lambda keys: [0] * len(keys)
+    thread = _make_partial_tail_send_thread(store)
+    thread.token_databases[0] = _make_page_db(attention_chunk_size)
+
+    # The previous turn stored its prompt tail at 12 tokens.
+    assert thread._maybe_offload_boundary_states(
+        _resolve_partial_tail(thread, _make_partial_tail_req([1, 2, 3]))
+    )
+    tail_keys = [db.store_layout.key_for(0, b"a2") for db in thread.token_databases]
+    assert set(tail_keys) <= stored
+
+    # This turn loaded that tail and stores its own at 20 tokens.
+    req = ReqMeta(
+        req_id="req-a",
+        token_len_chunk=0,
+        block_ids=([1, 2, 3, 4, 5], [1]),
+        block_hashes=_hashes(b"a0", b"a1", b"a2", b"a3", b"a4"),
+        can_save=True,
+        boundary_puts=[BoundaryPut(1, 8, 20)],
+        num_prompt_tokens=21,
+        completed_token_len=21,
+        remove_tail_keys=[(0, 12), (1, 12)],
+    )
+    _run_store_req(thread, _resolve_partial_tail(thread, req))
+    collector = thread._tail_collector
+    collector.remove_due(time.monotonic() + collector.delay_s)
+
+    expected = tail_keys if attention_chunk_size == 16 else tail_keys[1:]
+    store.batch_remove.assert_called_once_with(expected)
+
+
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_each_rank_removes_only_the_tail_keys_it_put(tp_rank):
+    thread = _make_partial_tail_send_thread(MagicMock())
+    thread.tp_rank = tp_rank
+    thread.group_put_steps = [2, 2]
+    thread.token_databases[0] = _make_page_db()
+    previous = _resolve_partial_tail(thread, _make_partial_tail_req([1, 2, 3]))
+    put_keys = [key for key, *_ in thread._boundary_puts(previous)]
+
+    removed = thread._superseded_tail_keys(
+        replace(previous, remove_tail_keys=[(0, 12), (1, 12)])
+    )
+
+    # The two single-chunk tails are striped across the two ranks.
+    assert len(put_keys) == 1
+    assert removed == put_keys
+
+
+def test_tail_collector_retries_leased_keys_without_force(_idle_tail_collector):
+    leased = {"k2", "k3"}
+    store = MagicMock(spec=["batch_remove"])
+    store.batch_remove.side_effect = lambda keys: [
+        -1 if key in leased else 0 for key in keys
+    ]
+    ops = []
+    collector = mooncake_store_worker._ConsumedTailCollector(
+        mooncake_store_worker.MooncakeStoreService(store),
+        lambda op, start, num_keys, **kw: ops.append(
+            (op, num_keys, kw["status"], kw["num_failed_keys"])
+        ),
+        delay_s=65.0,
+    )
+    t0 = time.monotonic()
+    collector.add(["k1", "k2", "k3"])
+
+    collector.remove_due(t0 + 64.0)
+    assert not store.batch_remove.called
+    collector.remove_due(t0 + 66.0)
+    leased.discard("k2")
+    for attempt in range(1, collector.MAX_ATTEMPTS + 1):
+        collector.remove_due(t0 + 66.0 + attempt * (collector.RETRY_INTERVAL_S + 1))
+
+    # k3 stays leased and is given up after MAX_ATTEMPTS tries.
+    assert [c.args[0] for c in store.batch_remove.call_args_list] == [
+        ["k1", "k2", "k3"],
+        ["k2", "k3"],
+        ["k3"],
+        ["k3"],
+    ]
+    assert all(not c.kwargs for c in store.batch_remove.call_args_list)
+    assert ops == [
+        ("tail_remove", 3, "partial_failure", 2),
+        ("tail_remove", 2, "partial_failure", 1),
+        ("tail_remove", 1, "partial_failure", 1),
+        ("tail_remove", 1, "partial_failure", 1),
+    ]
+
+
+def test_tail_collector_falls_back_to_single_key_remove(_idle_tail_collector):
+    store = MagicMock(spec=["remove"])
+    store.remove.return_value = 0
+    ops = []
+    collector = mooncake_store_worker._ConsumedTailCollector(
+        mooncake_store_worker.MooncakeStoreService(store),
+        lambda op, start, num_keys, **kw: ops.append(kw["status"]),
+        0.0,
+    )
+    collector.add(["k1", "k2"])
+
+    collector.remove_due(time.monotonic())
+
+    assert [c.args for c in store.remove.call_args_list] == [("k1",), ("k2",)]
+    assert all(not c.kwargs for c in store.remove.call_args_list)
+    assert ops == ["ok"]
+
+
+def test_tail_collector_survives_a_failed_sweep_and_stops_on_close():
+    swept = threading.Semaphore(0)
+
+    def record(op, start, num_keys, **kw):
+        swept.release()
+        raise RuntimeError("stats sink failed")
+
+    store = MagicMock(spec=["batch_remove"])
+    store.batch_remove.side_effect = lambda keys: [0] * len(keys)
+    collector = mooncake_store_worker._ConsumedTailCollector(
+        mooncake_store_worker.MooncakeStoreService(store), record, 0.0
+    )
+    collector.POLL_INTERVAL_S = 0.01
+
+    collector.add(["k1"])
+    assert swept.acquire(timeout=5)
+    collector.add(["k2"])
+    assert swept.acquire(timeout=5)
+
+    collector.close()
+    assert collector._thread is not None and not collector._thread.is_alive()
+    collector.add(["k3"])
+    assert [c.args for c in store.batch_remove.call_args_list] == [
+        (["k1"],),
+        (["k2"],),
+    ]
+
+
 def test_store_sending_thread_skips_null_sparse_group_blocks():
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
@@ -2252,6 +2491,280 @@ def test_store_recving_thread_reports_all_attempted_blocks_on_exception():
     assert thread.get_and_clear_block_ids_with_load_errors() == {0, 1, 2}
 
 
+@pytest.mark.parametrize("load_ok", [True, False])
+def test_store_recving_thread_reports_only_successful_loads_early(monkeypatch, load_ok):
+    """A failed load keeps only its step-output report, which carries the
+    failure."""
+    with _load_done_configs(monkeypatch, num_ranks=1) as configs:
+        listener = LoadDoneListener(configs[0], num_workers=1)
+        notifier = LoadDoneNotifier(configs[0])
+        store = MagicMock()
+        store.batch_get_into_multi_buffers.return_value = [256, 256 if load_ok else -5]
+        thread = _make_store_recving_thread(store, load_done=notifier)
+        req = _make_load_req("req-a", [b"a0", b"a1"], token_len=32)
+        req.load_seq = listener.expect("req-a")
+        thread._handle_request(req)
+        notifier.notify("req-b", listener.expect("req-b"))
+
+        done = _poll_load_done(listener, "req-b")
+        assert ("req-a" in done) is load_ok
+        assert thread.get_and_clear_finished_requests() == {"req-a"}
+
+
+@pytest.mark.parametrize("time_fence_waits", [False, True])
+def test_store_recving_thread_records_load_fence_wait(time_fence_waits):
+    """With start_loads_early each load records how long it waited for its step
+    fence; without, it only waits."""
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [256, 256]
+    thread = _make_store_recving_thread(store, time_fence_waits=time_fence_waits)
+    recorder = MagicMock()
+    thread._record_operation_cb = recorder
+    fence = MagicMock()
+    req = _make_load_req("req-a", [b"a0", b"a1"], token_len=32)
+    req.current_event = fence
+
+    thread._handle_request(req)
+
+    fence.synchronize.assert_called_once_with()
+    operations = [c.kwargs["operation"] for c in recorder.call_args_list]
+    assert operations.count("load_fence") == int(time_fence_waits)
+    if time_fence_waits:
+        fence_call = recorder.call_args_list[operations.index("load_fence")]
+        assert fence_call.kwargs["num_keys"] == 0
+        assert fence_call.kwargs["duration_seconds"] >= 0
+    assert thread.get_and_clear_finished_requests() == {"req-a"}
+
+
+def _loads_early_config(
+    *, max_concurrent_batches: int = 2, pipeline_parallel_size: int = 1
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        max_concurrent_batches=max_concurrent_batches,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pipeline_parallel_size),
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "kv_role", "config", "on"),
+    [
+        ({}, "kv_both", _loads_early_config(), False),
+        ({"start_loads_early": True}, "kv_both", _loads_early_config(), True),
+        ({"start_loads_early": True}, "kv_consumer", _loads_early_config(), True),
+        (
+            {"start_loads_early": True},
+            "kv_both",
+            _loads_early_config(max_concurrent_batches=5, pipeline_parallel_size=4),
+            True,
+        ),
+        # No deferred frees, or no overlapping batches.
+        ({"start_loads_early": True}, "kv_producer", _loads_early_config(), False),
+        (
+            {"start_loads_early": True},
+            "kv_both",
+            _loads_early_config(max_concurrent_batches=1),
+            False,
+        ),
+        (
+            {"start_loads_early": True, "load_async": False},
+            "kv_both",
+            _loads_early_config(),
+            False,
+        ),
+    ],
+)
+def test_starts_loads_early(extra_config, kv_role, config, on):
+    assert starts_loads_early(config, kv_role, extra_config) is on
+
+
+@pytest.mark.parametrize(("pp", "sends"), [(1, False), (4, True)])
+def test_loads_sent_at_schedule_with_pipeline_parallelism(pp, sends):
+    config = _loads_early_config(pipeline_parallel_size=pp)
+    assert sends_loads_at_schedule(config) is sends
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "early"),
+    [
+        ({}, False),
+        ({"report_loads_early": True}, True),
+        ({"start_loads_early": True}, True),
+        ({"start_loads_early": True, "load_async": False}, False),
+    ],
+)
+def test_start_loads_early_implies_early_reports(extra_config, early):
+    assert reports_loads_early(extra_config) is early
+
+
+def _queued_fences(worker, fences: list[object]) -> list[object]:
+    """Run one step per fence, each with one load; the fence each load got."""
+    got = []
+    for step, fence in enumerate(fences):
+        req = _make_load_req(f"req-{step}", [b"h0", b"h1"], token_len=32)
+        meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+        meta.add_request(req)
+        with patch.object(
+            mooncake_store_worker.step_fence, "current_event", return_value=fence
+        ):
+            worker.start_load_kv(meta)
+        assert worker.store_service.load_queue.get_nowait() is req
+        got.append(req.current_event)
+    return got
+
+
+def test_start_load_kv_fences_on_own_step_by_default():
+    w = _make_bare_worker()
+    fences = [object() for _ in range(3)]
+
+    assert _queued_fences(w, fences) == fences
+
+
+def test_start_load_kv_takes_no_fence_without_loads_by_default():
+    """Without start_loads_early a step only takes a fence for its loads."""
+    w = _make_bare_worker()
+    empty = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    with patch.object(mooncake_store_worker.step_fence, "current_event") as current:
+        w.start_load_kv(empty)
+
+    current.assert_not_called()
+
+
+def _early_worker() -> mooncake_store_worker.MooncakeStoreWorker:
+    w = _make_bare_worker()
+    w._early_loads = EarlyLoadStarter(None, w._queue_load, listen=False)
+    return w
+
+
+def _record_steps(worker, fences: dict[int, object]) -> None:
+    """Run the pre-forward of one step per (sequence number, fence)."""
+    for step_seq, fence in fences.items():
+        meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+        meta.step_seq = step_seq
+        with patch.object(
+            mooncake_store_worker.step_fence, "current_event", return_value=fence
+        ):
+            worker.record_step(meta)
+
+
+def _start_one_load(
+    worker,
+    *,
+    fence_step_seq: int | None,
+    current: object = None,
+    req_id: str = "req-a",
+    load_seq: int | None = None,
+):
+    """Start a step's loads (one load); the queued load, if any."""
+    req = _make_load_req(req_id, [b"h0", b"h1"], token_len=32)
+    req.load_seq = load_seq
+    req.fence_step_seq = fence_step_seq
+    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    meta.add_request(req)
+    with patch.object(
+        mooncake_store_worker.step_fence, "current_event", return_value=current
+    ):
+        worker.start_load_kv(meta)
+    queue_ = worker.store_service.load_queue
+    return None if queue_.empty() else queue_.get_nowait()
+
+
+@pytest.mark.parametrize(
+    ("fence_step_seq", "expected"),
+    [
+        # In flight when the load's step was scheduled: that step's fence.
+        (3, "f3"),
+        # Nothing else in flight: the load's own step's.
+        (5, "f5"),
+        # No longer kept: the oldest later one, which also covers it.
+        (1, "f2"),
+        # A step yet to run (a step without tokens, nothing in flight), or no
+        # fence step: the current step's fence.
+        (6, "current"),
+        (None, "current"),
+    ],
+)
+def test_start_loads_early_fences_on_oldest_unprocessed_step(fence_step_seq, expected):
+    w = _early_worker()
+    w._early_loads._MAX_STEPS = 4
+    _record_steps(w, {seq: f"f{seq}" for seq in range(1, 6)})
+
+    req = _start_one_load(w, fence_step_seq=fence_step_seq, current="current")
+
+    assert req is not None
+    assert req.current_event == expected
+    assert req.load_spec.token_len == req.load_spec.kvpool_cached_tokens
+
+
+def test_start_loads_early_records_only_steps_with_tokens():
+    w = _early_worker()
+    _record_steps(w, {1: "f1"})
+    empty = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+    with patch.object(
+        mooncake_store_worker.step_fence, "current_event", return_value="later"
+    ):
+        w.record_step(empty)
+
+    assert _start_one_load(w, fence_step_seq=1).current_event == "f1"
+
+
+def test_start_loads_early_starts_each_load_once():
+    """A load the load-start channel started is skipped by its step metadata,
+    and the other way round; a later load of the request is a new one."""
+    w = _early_worker()
+    _record_steps(w, {1: "f1"})
+    started_early = _make_load_req("req-a", [b"h0", b"h1"], token_len=32)
+    started_early.load_seq = 7
+    assert w._early_loads.claim(started_early)
+
+    assert _start_one_load(w, fence_step_seq=1, load_seq=7) is None
+    assert _start_one_load(w, fence_step_seq=1, load_seq=8).load_seq == 8
+
+    started_by_step = _make_load_req("req-a", [b"h0", b"h1"], token_len=32)
+    started_by_step.load_seq = 8
+    assert not w._early_loads.claim(started_by_step)
+
+
+def test_load_start_channel_starts_loads_once_fence_recorded(monkeypatch):
+    """With pipeline parallelism the scheduler sends a step's loads as it builds
+    the step; a worker starts them once it has recorded their fence step."""
+    with _load_done_configs(monkeypatch, num_ranks=1) as configs:
+        publisher = LoadStartPublisher(configs[0])
+        started: queue.Queue = queue.Queue()
+        leads: queue.Queue = queue.Queue()
+        starter = EarlyLoadStarter(
+            configs[0],
+            lambda req, fence: started.put((req.req_id, fence)),
+            listen=True,
+            record_lead=leads.put,
+        )
+        try:
+            recorder = _early_worker()
+            recorder._early_loads = starter
+            _record_steps(recorder, {1: "f1"})
+            # Wait for the subscription to reach the publisher.
+            deadline = time.monotonic() + 5.0
+            while leads.empty() and time.monotonic() < deadline:
+                publisher.publish(1, [])
+                time.sleep(0.05)
+            assert not leads.empty()
+
+            req = _make_load_req("req-a", [b"h0", b"h1"], token_len=32)
+            req.load_seq = 0
+            publisher.publish(3, [req])
+            time.sleep(0.2)
+            _record_steps(recorder, {2: "f2"})
+            time.sleep(0.2)
+            assert started.empty()
+
+            _record_steps(recorder, {3: "f3"})
+            assert started.get(timeout=5.0) == ("req-a", "f3")
+            # The step metadata does not start it again.
+            assert not starter.claim(req)
+        finally:
+            starter.close()
+            publisher.close()
+
+
 def test_store_recving_thread_finishes_when_group_masks_select_no_keys(monkeypatch):
     store = MagicMock()
     thread = _make_store_recving_thread(store)
@@ -2570,6 +3083,60 @@ def test_store_sending_thread_group_ids_share_across_kv_cache_groups():
     ]
     assert config.group_ids[0] == config.group_ids[2]
     assert config.group_ids[1] == config.group_ids[3]
+
+
+@pytest.mark.parametrize(
+    ("num_admitted_tokens", "drafter_keys"),
+    [(0, ["6130", "6131"]), (16, ["6131"]), (20, [])],
+)
+def test_store_skips_drafter_blocks_a_sub_block_hit_left_partly_unwritten(
+    num_admitted_tokens, drafter_keys
+):
+    """A DFlash/DSpark drafter hit inside a block backs that block fresh, so
+    the store keeps only the drafter blocks the request wrote in full."""
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    store = MagicMock()
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *_: [256] * len(keys)
+    spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
+    coord = mooncake_store_worker.MooncakeStoreCoordinator(
+        [
+            make_kv_cache_group(["layer0"], spec),
+            make_kv_cache_group(
+                ["drafter"],
+                DFlashSlidingWindowManager.layer_config(
+                    spec, sliding_window=8, num_speculative_tokens=2
+                ),
+            ),
+        ],
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    token_databases = []
+    for group_id, base_addr in enumerate([0x1000, 0x3000]):
+        db = ChunkedTokenDatabase(
+            KeyMetadata("test-model", 0, 0, 0, 0, group_id=group_id),
+            chunk_size=16,
+        )
+        db.set_kv_caches_base_addr([base_addr])
+        db.set_block_len([256])
+        token_databases.append(db)
+    thread = _make_store_sending_thread(
+        store, coord=coord, token_databases=token_databases
+    )
+    req_meta = _make_multi_group_store_req("req-a", [b"a0", b"a1"])
+    req_meta.first_storable_blocks = tuple(
+        coord.first_storable_block(group_id, num_admitted_tokens)
+        for group_id in range(2)
+    )
+
+    _run_store_req(thread, req_meta)
+
+    keys = store.batch_put_from_multi_buffers.call_args.args[0]
+    assert [k[-4:] for k in keys if "@group:0@" in k] == ["6130", "6131"]
+    assert [k[-4:] for k in keys if "@group:1@" in k] == drafter_keys
 
 
 def test_store_sending_thread_group_ids_follow_missing_key_filter():
@@ -3499,6 +4066,10 @@ def test_store_tp_opt_in_isolates_different_pp_sizes(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "get_pp_group", MagicMock())
 
     def gather_prefixes(output, local, **kwargs):
+        if local[0] is None or isinstance(local[0], str):
+            # The Store layout agreement: every stage plans the same geometry.
+            output[:] = [local] * len(output)
+            return
         for pp_rank in range(len(output)):
             output[pp_rank] = tuple(
                 tuple(
@@ -3604,6 +4175,17 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
         ),
     )
 
+    # The stages plan every group with the same Store geometry.
+    monkeypatch.setattr(
+        worker, "get_pp_group", lambda: SimpleNamespace(cpu_group=object())
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda output, local, *, group: output.__setitem__(
+            slice(None), [local] * len(output)
+        ),
+    )
     stages = []
     # Build both stage-local schemas before simulating the startup collective.
     with patch.object(worker.MooncakeStoreWorker, "_init_lookup_key_prefixes"):
@@ -3685,6 +4267,199 @@ def test_hybrid_lookup_uses_each_pp_stage_schema(
             tuple(prefix for groups in stage_prefixes for prefix in groups[g])
             for g in range(2)
         )
+
+
+def _build_pp_stages_with_empty_group(tmp_path, monkeypatch):
+    """Two PP stages: group 0 has layers on both stages, group 1 (a
+    drafter's groups) only on the last. Blocks of 64
+    tokens, Store chunks of 16, prefix hashes every 16 tokens. Each stage's
+    startup collectives see every stage's contribution."""
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch, tp_size=1)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "metadata_server": "http://metadata/endpoint",
+                "protocol": "tcp",
+                "master_server_address": "localhost:50051",
+            },
+        ),
+    )
+    pp_group = SimpleNamespace(cpu_group=object())
+    monkeypatch.setattr(worker, "get_pp_group", lambda: pp_group)
+    spec = AttentionSpec(block_size=64, num_kv_heads=1, head_size=64, dtype=None)
+    layer_names = ((["pp0_g0"], []), (["pp1_g0"], ["pp1_g1"]))
+
+    def build(pp_rank: int):
+        kv_config = KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(names, spec)
+                if names
+                # A group with no layers on this stage, as projected onto it.
+                else replace(
+                    make_kv_cache_group(["unused"], spec),
+                    kv_cache_specs={},
+                    unprojected_specs=(spec,),
+                )
+                for names in layer_names[pp_rank]
+            ],
+        )
+        vllm_config = _make_vllm_config(
+            extra_config={"store_tp_size": 1, "store_chunk_size": 16},
+            rank=pp_rank,
+            pipeline_parallel_size=2,
+            prefix_match_unit=16,
+            disable_hybrid_kv_cache_manager=False,
+        )
+        vllm_config.cache_config.block_size = 64
+        return worker.MooncakeStoreWorker(vllm_config, kv_config)
+
+    # The layout collective: a first pass records each stage's contribution.
+    contributions: list[object] = [None, None]
+    building = {"rank": 0}
+
+    def record(output, local, *, group):
+        assert group is pp_group.cpu_group
+        contributions[building["rank"]] = local
+        output[:] = [local] * len(output)
+
+    with patch.object(worker.MooncakeStoreWorker, "_init_lookup_key_prefixes"):
+        monkeypatch.setattr(torch.distributed, "all_gather_object", record)
+        for pp_rank in range(2):
+            building["rank"] = pp_rank
+            build(pp_rank)
+
+        def replay(output, local, *, group):
+            output[:] = contributions
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", replay)
+        stages = [build(pp_rank) for pp_rank in range(2)]
+
+    stage_prefixes = []
+    for stage in stages:
+        local: list[object] = []
+
+        def keep(output, local_prefixes, *, group, _local=local):
+            _local.append(local_prefixes)
+            output[:] = [local_prefixes] * len(output)
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", keep)
+        stage._init_lookup_key_prefixes()
+        stage_prefixes.append(local[0])
+
+    def gather_prefixes(output, local, *, group):
+        output[:] = stage_prefixes
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_prefixes)
+    for stage in stages:
+        stage._init_lookup_key_prefixes()
+    return store, stages
+
+
+def _stage_get_keys(stage, block_hashes, token_len, tail_key_boundaries):
+    """Keys the stage's real load path GETs for a hit of `token_len`."""
+    store = MagicMock()
+    thread = mooncake_store_worker.KVCacheStoreRecvingThread(
+        store_service=mooncake_store_worker.MooncakeStoreService(store),
+        token_databases=stage.token_dbs,
+        block_size=stage.block_size,
+        tp_rank=0,
+        ready_event=threading.Event(),
+        coord=stage.coord,
+        group_participates=stage._group_store_participates(),
+        is_hma_required=True,
+    )
+    thread.request_queue = _TestRequestQueue()
+    for db in stage.token_dbs:
+        db.store_layout.prepare_values = lambda chunks, block_ids, shard_ids: (
+            [[0x1000]] * len(chunks),
+            [[16]] * len(chunks),
+            [0] * len(chunks),
+        )
+    store.batch_get_into_multi_buffers.side_effect = lambda keys, *_: [16] * len(keys)
+    thread._handle_request(
+        ReqMeta(
+            req_id="req",
+            token_len_chunk=token_len,
+            block_ids=tuple(list(range(1, 4)) for _ in stage.token_dbs),
+            block_hashes=block_hashes,
+            num_prompt_tokens=len(block_hashes) * 16,
+            load_spec=LoadSpec(
+                vllm_cached_tokens=0,
+                kvpool_cached_tokens=token_len,
+                can_load=True,
+                token_len=token_len,
+                tail_key_boundaries=tail_key_boundaries,
+                num_request_tokens=len(block_hashes) * 16,
+            ),
+        )
+    )
+    calls = store.batch_get_into_multi_buffers.call_args_list
+    return [key for call in calls for key in call.args[0]]
+
+
+def _stage_put_keys(stage, block_hashes, token_len):
+    """Keys the stage stores for a computed prefix of `token_len` tokens."""
+    keys = set()
+    for db, participates in zip(
+        stage.token_dbs, stage._group_store_participates(), strict=True
+    ):
+        if not participates:
+            continue
+        for _, _, block_hash in db.process_tokens(token_len, block_hashes):
+            keys.update(
+                db.store_layout.key_for(shard_id, block_hash)
+                for shard_id in db.store_layout.local_shard_ids
+            )
+    return keys
+
+
+@pytest.mark.cpu_test
+def test_pp_lookup_hit_is_servable_by_every_stage(tmp_path, monkeypatch):
+    """Under PP every stage keys per Store chunk, also for groups without local
+    layers, so the lookup on stage 0 checks every chunk the stages' GETs read:
+    after one intermediate chunk of the last stage is evicted, the hit stops
+    before it and no GET misses."""
+    store, stages = _build_pp_stages_with_empty_group(tmp_path, monkeypatch)
+    formats = [
+        {
+            db.metadata.store_namespace.split("@store_format:")[1].split("@")[0]
+            for db in stage.token_dbs
+        }
+        for stage in stages
+    ]
+    assert formats == [{"attention_head_major"}, {"attention_head_major"}]
+    assert stages[0]._group_store_participates() == [True, False]
+
+    hashes = [BlockHash(f"h{i}".encode()) for i in range(9)]
+    present = set()
+    for stage in stages:
+        present |= _stage_put_keys(stage, hashes, 128)
+    # Eviction drops one intermediate chunk (tokens 80-96) of block 1 on the
+    # last stage, in group 0.
+    last_db = stages[1].token_dbs[0]
+    evicted = last_db.store_layout.key_for(
+        last_db.store_layout.local_shard_ids[0], hashes[5]
+    )
+    assert evicted in present
+    present.discard(evicted)
+    store.batch_is_exist.side_effect = lambda keys: [int(k in present) for k in keys]
+
+    hit = stages[0].lookup(144, hashes)
+    gets = [
+        _stage_get_keys(stage, hashes, hit.hit_length, hit.tail_key_boundaries)
+        for stage in stages
+    ]
+    assert hit.hit_length == 64
+    assert [
+        key for stage_gets in gets for key in stage_gets if key not in present
+    ] == []
 
 
 def test_save_decode_cache_keeps_transfer_path_enabled(tmp_path, monkeypatch):
@@ -4647,11 +5422,18 @@ def _make_bare_worker(
     worker.can_put = kv_role in ("kv_producer", "kv_both") or save_decode_cache
     worker._capacity_only = False
     worker._selective_lease = None
+    # __init__ reads these from the Mooncake extra config; none is set here.
+    worker._store_ttls = (
+        mooncake_store_worker._K31_SHORT_TAIL_TTL_S,
+        mooncake_store_worker._K31_ALIGNED_STATE_TTL_S,
+    )
     worker.block_size = block_size
     worker._is_hma_required = False
     worker.tp_rank = 0
     worker.enable_kv_events = False
     worker.load_async = True
+    worker._load_done = None
+    worker._early_loads = None
     worker.kv_send_thread = None
     worker.kv_recv_threads = []
     worker.num_recv_threads = 1
@@ -5338,6 +6120,56 @@ def test_lookup_skips_tail_key_for_empty_chunked_local_window():
 
     assert result.hit_length == 32
     assert result.tail_key_boundaries == (TailKeyBoundary(0, 32),)
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "drafter_pages"),
+    [
+        # (130 - 31) // 16 = 6: only the pages the first draft reads.
+        (130, [6, 7]),
+        # The first draft reads past the stored tokens: no drafter key.
+        (200, []),
+    ],
+)
+def test_lookup_asks_only_for_drafter_window_keys(num_tokens, drafter_pages):
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+    )
+
+    worker = _make_bare_worker(block_size=16)
+    worker._kv_cache_groups.append(
+        make_kv_cache_group(
+            ["drafter"],
+            DFlashSlidingWindowManager.layer_config(
+                AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None),
+                sliding_window=32,
+            ),
+        )
+    )
+    worker.token_dbs = [
+        ChunkedTokenDatabase(
+            KeyMetadata("test-model", 0, 0, 0, 0, group_id=group_id),
+            chunk_size=16,
+            hash_block_size=16,
+        )
+        for group_id in range(2)
+    ]
+    worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
+        worker._kv_cache_groups, scheduler_block_size=16, hash_block_size=16
+    )
+    _refresh_group_tp_replication_factors(worker)
+    hashes = [BlockHash(f"h{i}".encode()) for i in range(8)]
+    worker.store.batch_is_exist.side_effect = lambda keys: [1] * len(keys)
+
+    result = worker.lookup(num_tokens, hashes)
+
+    assert result.hit_length == 128
+    keys = worker.store.batch_is_exist.call_args.args[0]
+    assert [
+        index
+        for index, block_hash in enumerate(hashes)
+        if any(key.endswith(f"@group:1@{block_hash.hex()}") for key in keys)
+    ] == drafter_pages
 
 
 def test_lookup_plan_resolves_group_tail_keys_from_existing_hashes():
