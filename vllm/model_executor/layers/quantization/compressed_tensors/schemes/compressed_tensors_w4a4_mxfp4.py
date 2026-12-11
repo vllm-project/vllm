@@ -36,7 +36,7 @@ class CompressedTensorsW4A4Mxfp4(CompressedTensorsScheme):
     Otherwise: W4A16 weight-only via Marlin.
     """
 
-    def __init__(self, activation_quant_key: QuantKey = kMxfp4Dynamic):
+    def __init__(self, activation_quant_key: QuantKey | None = kMxfp4Dynamic):
         self.group_size = 32
         self.kernel = init_mxfp4_linear_kernel(
             activation_quant_key=activation_quant_key,
