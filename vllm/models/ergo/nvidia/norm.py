@@ -23,19 +23,26 @@ class ErgoResidual(nn.Module):
         super().__init__()
         self.scale = nn.Parameter(torch.empty(hidden_size, dtype=torch.float32))
         self.register_buffer(
-            "branch_coefficient", torch.empty(hidden_size), persistent=False
+            "branch_coefficient",
+            torch.empty(hidden_size, dtype=torch.float32),
+            persistent=False,
         )
         self.register_buffer(
-            "residual_coefficient", torch.empty(hidden_size), persistent=False
+            "residual_coefficient",
+            torch.empty(hidden_size, dtype=torch.float32),
+            persistent=False,
         )
 
     def process_weights_after_loading(self) -> None:
         scale = self.scale.data.float()
         sigmoid = torch.sigmoid(scale)
-        self.branch_coefficient = sigmoid
+        # Copy in place so CUDA graphs captured at cold start keep reading
+        # valid buffer addresses after a reload.
         # The large-scale form avoids the cancellation in 1 - sigmoid².
-        self.residual_coefficient = torch.where(
+        residual = torch.where(
             scale < 1.0,
             torch.sqrt(1.0 - sigmoid * sigmoid),
             sigmoid * torch.sqrt(2.0 * torch.exp(-scale) + torch.exp(-2.0 * scale)),
         )
+        self.branch_coefficient.copy_(sigmoid)
+        self.residual_coefficient.copy_(residual)

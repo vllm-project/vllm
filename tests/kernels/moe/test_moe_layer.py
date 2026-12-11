@@ -20,6 +20,7 @@ from typing import get_args
 import pytest
 import torch
 
+import vllm.model_executor.layers.quantization.fp8
 import vllm.model_executor.layers.quantization.utils.w8a8_utils
 from tests.kernels.moe.modular_kernel_tools.parallel_utils import (
     ProcessGroupInfo,
