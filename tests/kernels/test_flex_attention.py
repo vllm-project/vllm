@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Integration tests for FlexAttention backend vs default backend."""
 
+from contextlib import nullcontext
+
 import pytest
 import torch
 
@@ -13,7 +15,7 @@ from tests.v1.attention.utils import (
     create_vllm_config,
     registered_attention_layers,
 )
-from vllm.config import AttentionConfig
+from vllm.config import AttentionConfig, CUDAGraphMode
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.flex_attention import (
@@ -115,6 +117,34 @@ def test_encoder_masks_reused_within_batch():
         assert allowed == [True, True, lengths[0] > 16]
         meta.sliding_window = 8
         assert meta.build_block_mask() is local
+
+
+@pytest.mark.parametrize(
+    ("cudagraph_mode", "expectation"),
+    [
+        (
+            CUDAGraphMode.FULL_AND_PIECEWISE,
+            pytest.raises(ValueError, match="differing sliding windows"),
+        ),
+        (CUDAGraphMode.PIECEWISE, nullcontext()),
+    ],
+)
+def test_differing_sliding_windows_rejected_with_full_cudagraphs(
+    cudagraph_mode, expectation
+):
+    config = create_vllm_config(max_model_len=256, block_size=16)
+    config.compilation_config.cudagraph_mode = cudagraph_mode
+    with (
+        registered_attention_layers(config, ["full"]),
+        registered_attention_layers(config, ["local"], sliding_window=8),
+        expectation,
+    ):
+        FlexAttentionMetadataBuilder(
+            create_standard_kv_cache_spec(config),
+            ["full", "local"],
+            config,
+            torch.device("cpu"),
+        )
 
 
 @pytest.mark.skipif(
