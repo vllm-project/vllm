@@ -27,7 +27,6 @@ from torch import nn
 from torch.nn.parameter import Parameter
 from transformers import InklingTextConfig
 
-import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     get_dp_group,
@@ -35,14 +34,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
-from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
-from vllm.utils.torch_utils import aux_stream
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import (
@@ -53,28 +48,12 @@ if TYPE_CHECKING:
 # Gate / expert selection
 # ---------------------------------------------------------------------------
 
-_INKLING_LL_BF16_MAX_TOKENS = 64
 _MXFP4_INPUT_SCALE_DENOMINATOR = torch.finfo(torch.float8_e4m3fn).max * 6.0
 
 
 def _linear_with_fp32_out(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    leading = list(x.shape[:-1])
-    flat = x.flatten(0, -2)
-    if (
-        flat.shape[0] <= _INKLING_LL_BF16_MAX_TOKENS
-        and flat.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
-        and flat.is_cuda
-        and flat.is_contiguous()
-        and weight.is_contiguous()
-        and flat.shape[1] % 8 == 0
-        and current_platform.has_device_capability(90)
-        and ll_bf16.is_available()
-    ):
-        out = ll_bf16.ll_bf16_gemm(flat, weight)
-    else:
-        out = torch.mm(flat, weight.T, out_dtype=torch.float32)
-    return out.view(*leading, weight.shape[0])
+    out = torch.mm(x.flatten(0, -2), weight.T, out_dtype=torch.float32)
+    return out.view(*x.shape[:-1], weight.shape[0])
 
 
 @triton.jit(do_not_specialize=["T", "route_scale"])
@@ -486,14 +465,6 @@ class InklingMoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
         )
 
-        # Sink chain overlaps the routed MoE call on the aux stream for
-        # decode-sized batches (same pattern as the runner's SharedExperts
-        # multi-stream overlap). The routed GEMM runs on the default stream and
-        # the sink chain on the aux stream, joined via these two events by
-        # ``maybe_execute_in_parallel``.
-        self._sink_stream: torch.cuda.Stream | None = aux_stream()
-        self._sink_events = (torch.cuda.Event(), torch.cuda.Event())
-
     def _select_routed(
         self,
         hidden_states: torch.Tensor,
@@ -519,7 +490,6 @@ class InklingMoE(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor | None:
         router_logits = self.gate.compute_logits(x)
-        num_tokens = x.shape[0]
         # One gate select per layer: the routed slice is stashed for the
         # routing function inside the MoERunner op; the sink gammas are the
         # trailing columns.
@@ -532,15 +502,8 @@ class InklingMoE(nn.Module):
         )
         gammas = weights[:, k:]
 
-        out, sink_out = maybe_execute_in_parallel(
-            lambda: self.experts(hidden_states=x, router_logits=router_logits),
-            lambda: self.sink_experts(x, gammas),
-            self._sink_events[0],
-            self._sink_events[1],
-            self._sink_stream
-            if num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
-            else None,
-        )
+        out = self.experts(hidden_states=x, router_logits=router_logits)
+        sink_out = self.sink_experts(x, gammas)
         self._routed_sel = None
 
         return out.add_(sink_out)

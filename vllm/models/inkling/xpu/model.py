@@ -70,13 +70,13 @@ def _sconv_add_norm(
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
     """`h = hidden + sconv(TP-sum(delta)); y = rmsnorm(h)`.
 
-    ROCm uses the portable collective path. The Lamport P2P implementation in
+    XPU uses the portable collective path. The Lamport P2P implementation in
     the NVIDIA model relies on CUDA GDC and CUDA-specific symmetric-memory
-    publication semantics which cannot be linked into a gfx950 HSACO."""
+    publication semantics."""
     norm_w = norm.weight if norm is not None else None
     eps = norm.variance_epsilon if norm is not None else 0.0
 
-    # RCCL RS -> shard sconv -> AG -> fused add(+rmsnorm).
+    # RS -> shard sconv -> AG -> fused add(+rmsnorm).
     shard = tensor_model_parallel_reduce_scatter(delta, dim=-1)
     shard = sconv(shard.contiguous(), positions)
     full = tensor_model_parallel_all_gather(shard, dim=-1)

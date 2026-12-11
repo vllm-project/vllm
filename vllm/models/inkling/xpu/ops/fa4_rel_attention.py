@@ -1,17 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ROCm paged attention with Inkling's query-dependent relative bias.
+"""XPU paged attention with Inkling's query-dependent relative bias.
 
-The NVIDIA implementation uses the score-mod hook in tml-fa4.  ROCm Flash
-Attention and AITER do not expose an equivalent hook, so this module implements
-the same operation directly in Triton.  Query heads belonging to one KV head
-are processed together and KV pages are gathered through vLLM's block table.
+The NVIDIA implementation uses the score-mod hook in tml-fa4, which has no XPU
+equivalent, so this module implements the same operation directly in Triton.
+Query heads belonging to one KV head are processed together and KV pages are
+gathered through vLLM's block table.
 """
 
 from __future__ import annotations
-
-import os
-from typing import cast
 
 import torch
 
@@ -19,46 +16,12 @@ from vllm.models.inkling.xpu.ops.rel_attention_decode import (
     inkling_rel_attention_split_kv_decode,
     use_split_kv_decode,
 )
-from vllm.platforms.rocm import on_gfx950
 from vllm.triton_utils import tl, triton
 
 
 def bucket_max_seqlen_q(max_seqlen_q: int) -> int:
     """Round the scheduling bound up to a power of two."""
     return 1 << max(0, max_seqlen_q - 1).bit_length()
-
-
-def use_gfx950_gluon_decode(
-    *, max_query_len: int, page_size: int, head_dim: int
-) -> bool:
-    """Use the vendored TokenSpeed CDNA4 decode kernel where it is supported."""
-    return (
-        os.getenv("INKLING_GFX950_GLUON", "1") == "1"
-        and on_gfx950()
-        and max_query_len == 1
-        and page_size in (64, 128, 256)
-        and head_dim in (64, 128)
-    )
-
-
-def use_gfx950_gluon_extend(
-    *,
-    max_query_len: int,
-    max_kv_len: int,
-    page_size: int,
-    head_dim: int,
-    window_left: int,
-) -> bool:
-    """Use Gluon only for the long full-attention extend regime it wins."""
-    return (
-        os.getenv("INKLING_GFX950_GLUON", "1") == "1"
-        and on_gfx950()
-        and max_query_len > 1
-        and max_kv_len >= 8192
-        and window_left < 0
-        and page_size in (64, 128, 256)
-        and head_dim in (64, 128)
-    )
 
 
 def inkling_fa4_num_splits(
@@ -72,9 +35,9 @@ def inkling_fa4_num_splits(
 ) -> int:
     """Keep the NVIDIA-facing split heuristic as API-compatible metadata.
 
-    The ROCm Triton implementation performs online softmax in one program and
-    does not consume the result.  Keeping this function unchanged avoids
-    platform-specific scheduling branches in `inkling.amd.attention`.
+    The Triton implementation performs online softmax in one program and does
+    not consume the result.  Keeping this function unchanged avoids
+    platform-specific scheduling branches in `inkling.xpu.attention`.
     """
     if is_local:
         return 1
@@ -149,7 +112,7 @@ def _inkling_rel_attention_kernel(
     BLOCK_QH: tl.constexpr,
 ):
     # A program owns BLOCK_Q query positions and every query head sharing one
-    # KV head. This makes the QK/PV operations MFMA-friendly on CDNA.
+    # KV head, so QK/PV run as one [BLOCK_QH, BLOCK_D] tile.
     pid_q = tl.program_id(0)
     pid_kh = tl.program_id(1)
     pid_b = tl.program_id(2)
@@ -310,7 +273,7 @@ def inkling_fa4_rel_attention(
     """Paged varlen attention with Inkling's relative score modification."""
     del num_splits
     if not causal or window_size[1] not in (0, -1):
-        raise NotImplementedError("Inkling ROCm attention requires causal masking")
+        raise NotImplementedError("Inkling XPU attention requires causal masking")
     if q.ndim != 3 or key_cache.ndim != 4 or value_cache.ndim != 4:
         raise ValueError("expected q [T,H,D] and paged K/V [B,P,Hkv,D]")
     if rel_logits.shape != (q.shape[0], q.shape[1], rel_extent):
@@ -328,62 +291,6 @@ def inkling_fa4_rel_attention(
     batch = cu_seqlens_q.shape[0] - 1
     if max_kv_len is None:
         max_kv_len = key_cache.shape[0] * key_cache.shape[1]
-    if use_gfx950_gluon_decode(
-        max_query_len=max_seqlen_q,
-        page_size=key_cache.shape[1],
-        head_dim=q.shape[2],
-    ):
-        # Import only after the architecture guard. The implementation uses
-        # gfx950-only CDNA4 Gluon layouts and async-copy operations.
-        from vllm.models.inkling.amd.ops.gluon.rel_mha_decode_gfx950 import (
-            gluon_rel_mha_decode_gfx950,
-        )
-
-        return gluon_rel_mha_decode_gfx950(
-            q,
-            key_cache,
-            value_cache,
-            block_table,
-            cache_seqlens,
-            max_kv_len,
-            rel_logits,
-            cu_seqlens_q,
-            max_seqlen_q=max_seqlen_q,
-            window_left=window_size[0],
-            softmax_scale=softmax_scale,
-            out=out,
-        )
-    if use_gfx950_gluon_extend(
-        max_query_len=max_seqlen_q,
-        max_kv_len=max_kv_len,
-        page_size=key_cache.shape[1],
-        head_dim=q.shape[2],
-        window_left=window_size[0],
-    ):
-        from vllm.models.inkling.amd.ops.gluon.rel_mha_extend_gfx950 import (
-            gluon_rel_mha_extend_gfx950,
-        )
-
-        # The copied kernel retains TokenSpeed's cu_seqlens_kv parameter for
-        # API compatibility but does not consume it.
-        return cast(
-            torch.Tensor,
-            gluon_rel_mha_extend_gfx950(
-                q,
-                cu_seqlens_q,
-                cu_seqlens_q,
-                key_cache,
-                value_cache,
-                block_table,
-                cache_seqlens,
-                window_left=window_size[0],
-                max_seqlen_q=max_seqlen_q,
-                max_seqlen_k=max_kv_len,
-                rel_logits=rel_logits,
-                softmax_scale=softmax_scale,
-                out=out,
-            ),
-        )
     if use_split_kv_decode(
         max_query_len=max_seqlen_q,
         max_kv_len=max_kv_len,
