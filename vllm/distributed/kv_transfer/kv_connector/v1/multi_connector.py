@@ -51,6 +51,9 @@ _K = TypeVar("_K")
 class MultiKVConnectorMetadata(KVConnectorMetadata):
     metadata: tuple[KVConnectorMetadata, ...]
     extra_async_saves: dict[str, int] | None = None
+    # Stacked loads admitted this step: request id -> indices of the
+    # connectors that each load a part of it (see ``stack_prefix_connector``).
+    stacked_loads: dict[str, tuple[int, ...]] | None = None
 
 
 @dataclass
@@ -146,6 +149,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     - Load KV from the first connector that advertises available tokens from
       get_num_new_matched_tokens(), based on the order in the config.
     - Save to all connectors.
+
+    With `stack_prefix_connector` set to a connector index in
+    `kv_connector_extra_config`, one request can load from two connectors:
+    that connector loads the leading blocks it holds, and the first other
+    connector with a match loads the rest of the prompt. On a P/D decode
+    instance this lets a local store supply a prefix the instance saved
+    earlier while the P/D connector transfers only the tail. Both loads run
+    asynchronously; the request is ready when both have finished, and fails if
+    either fails. The other connectors must support it
+    (`supports_stacked_tail`), and the model must have one KV cache group.
     """
 
     @classmethod
@@ -210,10 +223,57 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self._requests_to_connector: dict[str, int] = {}
 
         # Keeps track of *additional* remaining async saves (beyond 1) to be
-        # finished per request. Not needed for async loads since we only allow
-        # a single connector to load.
+        # finished per request. Async loads come from a single connector, or
+        # from two joined in `_join_stacked_loads`.
         # Propagated from scheduler to worker side via the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+
+        self._stack_prefix = self._get_stack_prefix_connector(
+            vllm_config, kv_cache_config
+        )
+        self._block_size = vllm_config.cache_config.block_size
+        # Scheduler side: prefix tokens of a stacked match, until allocation.
+        self._stack_match: dict[str, int] = {}
+        # Scheduler side: (prefix connector, tail connector, prefix tokens) of
+        # an allocated stacked load, until the request finishes.
+        self._stack_admitted: dict[str, tuple[int, int, int]] = {}
+        # Scheduler side: stacked loads allocated since the last metadata.
+        self._stack_new: dict[str, tuple[int, ...]] = {}
+        # Worker side: connectors whose part of a stacked load has not landed,
+        # and requests with a failed part.
+        self._stack_pending: dict[str, set[int]] = {}
+        self._stack_failed: set[str] = set()
+
+    def _get_stack_prefix_connector(
+        self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> int | None:
+        assert vllm_config.kv_transfer_config is not None
+        idx = vllm_config.kv_transfer_config.get_from_extra_config(
+            "stack_prefix_connector", None
+        )
+        if idx is None:
+            return None
+        idx = int(idx)
+        if len(self._connectors) < 2:
+            raise ValueError("stack_prefix_connector needs at least two connectors")
+        if not 0 <= idx < len(self._connectors):
+            raise ValueError(f"stack_prefix_connector={idx} is not a connector index")
+        # The split is counted in blocks of one size, and the tail connector
+        # skips blocks of one group.
+        groups = getattr(kv_cache_config, "kv_cache_groups", None) or ()
+        if len(groups) > 1:
+            raise ValueError(
+                "stack_prefix_connector needs a model with one KV cache group, "
+                f"got {len(groups)}"
+            )
+        for i, c in enumerate(self._connectors):
+            if i != idx and not c.supports_stacked_tail:
+                raise ValueError(
+                    f"stack_prefix_connector: connector {i} "
+                    f"({type(c).__name__}) cannot load only the tail after a "
+                    "stacked prefix"
+                )
+        return idx
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -230,6 +290,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return bool(self._connectors) and all(
             c.supports_transfer_polling for c in self._connectors
         )
+
+    @property
+    def supports_stacked_tail(self) -> bool:
+        # A nested MultiConnector would not pass the skip to its children.
+        return False
 
     @classmethod
     def supports_lookahead_block_hashes(
@@ -365,6 +430,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         assert isinstance(connector_metadata, MultiKVConnectorMetadata)
         if connector_metadata.extra_async_saves:
             self._extra_async_saves.update(connector_metadata.extra_async_saves)
+        # Before the children see their metadata: a child reports a load
+        # finished only for requests it has had metadata for.
+        for req_id, parts in (connector_metadata.stacked_loads or {}).items():
+            self._stack_pending[req_id] = set(parts)
         for c, cm in zip(self._connectors, connector_metadata.metadata):
             c.bind_connector_metadata(cm)
         super().bind_connector_metadata(connector_metadata)
@@ -457,10 +526,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
         results = KVConnectorTransferResults()
-        for connector in self._connectors:
+        for idx, connector in enumerate(self._connectors):
             child_results = connector.get_transfer_results(finished_req_ids)
-            results.finished_recving.update(child_results.finished_recving)
-            results.failed_recving.update(child_results.failed_recving)
+            if self._stack_pending:
+                self._join_stacked_loads(idx, child_results, results)
+            else:
+                results.finished_recving.update(child_results.finished_recving)
+                results.failed_recving.update(child_results.failed_recving)
             results.kv_checksums.update(child_results.kv_checksums)
             for req_id in child_results.finished_sending:
                 extra_pending = self._extra_async_saves.get(req_id)
@@ -473,6 +545,34 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     else:
                         self._extra_async_saves[req_id] = extra_pending - 1
         return results
+
+    def _join_stacked_loads(
+        self,
+        idx: int,
+        child_results: KVConnectorTransferResults,
+        results: KVConnectorTransferResults,
+    ) -> None:
+        """Report a stacked load once its last part has landed, as failed if
+        any part failed. Other loads pass through."""
+        for req_id in child_results.finished_recving | child_results.failed_recving:
+            failed = req_id in child_results.failed_recving
+            pending = self._stack_pending.get(req_id)
+            if pending is None:
+                if req_id in child_results.finished_recving:
+                    results.finished_recving.add(req_id)
+                if failed:
+                    results.failed_recving.add(req_id)
+                continue
+            pending.discard(idx)
+            if failed:
+                self._stack_failed.add(req_id)
+            if pending:
+                continue
+            del self._stack_pending[req_id]
+            results.finished_recving.add(req_id)
+            if req_id in self._stack_failed:
+                self._stack_failed.discard(req_id)
+                results.failed_recving.add(req_id)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         agg_block_ids: set[int] = set()
@@ -527,14 +627,27 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler-side methods
     # ==============================
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
-        connector = self._connectors[self._requests_to_connector[request.request_id]]
-        return connector.get_loaded_kv_cache_group_ids(request)
+        req_id = request.request_id
+        connector = self._connectors[self._requests_to_connector[req_id]]
+        groups = connector.get_loaded_kv_cache_group_ids(request)
+        # Called both before and after allocation of a stacked load.
+        if req_id in self._stack_match or req_id in self._stack_admitted:
+            assert self._stack_prefix is not None
+            prefix = self._connectors[self._stack_prefix]
+            groups = tuple(
+                sorted(set(groups).union(prefix.get_loaded_kv_cache_group_ids(request)))
+            )
+        return groups
 
     def get_num_new_matched_tokens(
         self,
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
+        if self._stack_prefix is not None:
+            return self._get_num_new_matched_tokens_stacked(
+                request, num_computed_tokens
+            )
         to_return = (0, False)
         for i, c in enumerate(self._connectors):
             toks, load_async = c.get_num_new_matched_tokens(
@@ -551,11 +664,93 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 to_return = (toks, load_async)
         return to_return
 
+    def _first_match(
+        self, request: "Request", num_computed_tokens: int, skip: int
+    ) -> tuple[int | None, int | None, bool]:
+        """The first connector other than `skip` with a match, as in the
+        unstacked lookup: (index, tokens, load_async). Tokens is None while a
+        connector is still looking up."""
+        chosen, toks_out, async_out = None, 0, False
+        for i, c in enumerate(self._connectors):
+            if i == skip:
+                continue
+            toks, load_async = c.get_num_new_matched_tokens(
+                request, num_computed_tokens
+            )
+            if toks is None:
+                return None, None, False
+            if chosen is None and toks > 0:
+                chosen, toks_out, async_out = i, toks, load_async
+        return chosen, toks_out, async_out
+
+    def _get_num_new_matched_tokens_stacked(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+    ) -> tuple[int | None, bool]:
+        req_id = request.request_id
+        p = self._stack_prefix
+        assert p is not None
+        self._stack_match.pop(req_id, None)
+        # Asked once per lookup: asking again could restart an asynchronous
+        # lookup that then never settles.
+        p_toks, p_async = self._connectors[p].get_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+        if p_toks is None:
+            return None, False
+        # Stack only an asynchronous prefix load that ends on a block boundary,
+        # where the tail connector can start. The request's kv_transfer_params
+        # carry the prefix length to the tail connector.
+        if (
+            p_toks
+            and p_async
+            and (num_computed_tokens + p_toks) % self._block_size == 0
+            and request.kv_transfer_params is not None
+        ):
+            tail, t_toks, t_async = self._first_match(
+                request, num_computed_tokens + p_toks, skip=p
+            )
+            if t_toks is None:
+                return None, False
+            if tail is None:
+                # Nothing after the prefix: the prefix connector loads alone.
+                self._requests_to_connector[req_id] = p
+                return p_toks, p_async
+            if t_async:
+                self._requests_to_connector[req_id] = tail
+                self._stack_match[req_id] = p_toks
+                return p_toks + t_toks, True
+        # Not stacked: another connector's match first, else the prefix
+        # connector's own, as without stacking.
+        tail, t_toks, t_async = self._first_match(request, num_computed_tokens, skip=p)
+        if t_toks is None:
+            return None, False
+        if tail is not None:
+            self._requests_to_connector[req_id] = tail
+            return t_toks, t_async
+        if p_toks:
+            self._requests_to_connector[req_id] = p
+            return p_toks, p_async
+        self._requests_to_connector.pop(req_id, None)
+        return 0, False
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",
         num_external_tokens: int,
     ) -> dict[CacheHitSource, int]:
+        stacked = self._stack_admitted.get(request.request_id)
+        if stacked is not None:
+            p, tail, p_toks = stacked
+            sources: dict[CacheHitSource, int] = {}
+            for idx, toks in ((p, p_toks), (tail, num_external_tokens - p_toks)):
+                part = self._connectors[idx].get_external_cache_hit_sources(
+                    request, toks
+                )
+                for source, count in part.items():
+                    sources[source] = sources.get(source, 0) + count
+            return sources
         chosen_connector = self._requests_to_connector.get(request.request_id)
         if chosen_connector is None:
             return super().get_external_cache_hit_sources(request, num_external_tokens)
@@ -567,6 +762,34 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
         chosen_connector = self._requests_to_connector.get(request.request_id, -1)
+        p_toks = self._stack_match.pop(request.request_id, 0)
+        if p_toks and 0 < num_external_tokens <= p_toks:
+            # The scheduler cut the hit back into the prefix: the prefix
+            # connector loads it alone.
+            chosen_connector = self._stack_prefix
+            assert chosen_connector is not None
+            self._requests_to_connector[request.request_id] = chosen_connector
+        elif p_toks and num_external_tokens > 0:
+            p = self._stack_prefix
+            assert p is not None
+            self._stack_admitted[request.request_id] = (p, chosen_connector, p_toks)
+            self._stack_new[request.request_id] = (p, chosen_connector)
+            # Read by the tail connector: it must not load these blocks too.
+            assert request.kv_transfer_params is not None
+            request.kv_transfer_params["stack_prefix_blocks"] = (
+                p_toks // self._block_size
+            )
+            for i, c in enumerate(self._connectors):
+                if i == p:
+                    c.update_state_after_alloc(request, blocks, p_toks)
+                elif i == chosen_connector:
+                    c.update_state_after_alloc(
+                        request, blocks, num_external_tokens - p_toks
+                    )
+                else:
+                    c.update_state_after_alloc(request, blocks, 0)
+            return
+        self._stack_admitted.pop(request.request_id, None)
         for i, c in enumerate(self._connectors):
             if i == chosen_connector:
                 # Forward call to the chosen connector (if any).
@@ -593,6 +816,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if self._extra_async_saves:
             metadata.extra_async_saves = self._extra_async_saves
             self._extra_async_saves = {}
+        if self._stack_new:
+            metadata.stacked_loads = self._stack_new
+            self._stack_new = {}
         return metadata
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -685,6 +911,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._extra_async_saves[request.request_id] = async_saves - 1
 
         self._requests_to_connector.pop(request.request_id, None)
+        self._stack_match.pop(request.request_id, None)
+        self._stack_admitted.pop(request.request_id, None)
 
         return async_saves > 0, kv_txfer_params
 

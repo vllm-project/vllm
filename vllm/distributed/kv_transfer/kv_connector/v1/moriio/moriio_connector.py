@@ -342,6 +342,15 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_transfer_polling(self) -> bool:
         return True
 
+    @property
+    def supports_stacked_tail(self) -> bool:
+        # The WRITE consumer tells the producer how many leading blocks to skip
+        # (num_skip_blocks). READ mode and the hybrid notify path have no skip.
+        sched = self.connector_scheduler
+        if sched is not None and (sched._has_mamba or sched._is_hma_required):
+            return False
+        return self.mode == MoRIIOMode.WRITE
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1168,6 +1177,9 @@ class MoRIIOConnectorScheduler:
         params = request.kv_transfer_params
         if not params:
             return
+        # Set by MultiConnector stacking: another connector loads this many
+        # blocks right after the local hit, so the producer skips them too.
+        stack_prefix_blocks = int(params.pop("stack_prefix_blocks", 0))
         # LLM-D sidecar compat: the nixlv2 routing sidecar emits NIXL-shaped
         # kv_transfer_params without MoRI-IO's transfer_id. Synthesize one
         # deterministically from request_id so producer and consumer agree
@@ -1431,6 +1443,7 @@ class MoRIIOConnectorScheduler:
                         num_skip_blocks = len(block_notify_list) - len(
                             blocks.get_unhashed_block_ids_all_groups()[0]
                         )
+                        num_skip_blocks += stack_prefix_blocks
 
                     # Wide-EP multi-pod: a pod binds notify sockets only for
                     # its LOCAL ranks, so the port offset must use the per-pod
