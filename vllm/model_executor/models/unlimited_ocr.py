@@ -103,6 +103,7 @@ from .deepseek_ocr import (
     DeepseekOCRMultiModalProcessor,
     DeepseekOCRProcessingInfo,
 )
+from .interfaces import SupportsMRoPE
 from .utils import (
     get_fused_shared_expert_layers,
     make_empty_intermediate_tensors_factory,
@@ -398,9 +399,8 @@ class UnlimitedOCR2TextForCausalLM(DeepseekV2ForCausalLM):
     info=UnlimitedOCRProcessingInfo,
     dummy_inputs=DeepseekOCRDummyInputsBuilder,
 )
-class UnlimitedOCRForCausalLM(DeepseekOCRForCausalLM):
+class UnlimitedOCRForCausalLM(DeepseekOCRForCausalLM, SupportsMRoPE):
     requires_raw_input_tokens = True
-    supports_mrope = True
 
     def get_mrope_input_positions(self, input_tokens, mm_features):
         from vllm.model_executor.layers.dash_attention import prompt_page_positions

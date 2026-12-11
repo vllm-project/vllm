@@ -158,6 +158,12 @@ python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
 
 NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. Explicit values are preserved and must divide the cache block size without exceeding it. For a block size of 16, explicit values of 1 and 8 are valid; 3 and 32 are rejected under either connector name.
 
+### KV cache checksums
+
+Set `"enable_kv_checksum": true` in `--kv-transfer-config` on both the prefiller and the decoder to verify transferred KV blocks.
+`NixlConnector` pull mode carries checksums through `kv_transfer_params`, and `NixlPushConnector` carries them on its completion notifications.
+See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration details and limits.
+
 ### HiSparse with hybrid caches
 
 For a hybrid model supported by HiSparse, NIXL pull can receive main KV into
