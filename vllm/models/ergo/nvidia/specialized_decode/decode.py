@@ -317,7 +317,9 @@ class SpecializedDecode:
             if window is None:
                 reason = ga.unsupported(kv_cache, self.q, heads)
                 if reason is None:
-                    ga.compile_global_attn(self.q)
+                    for b in self.rows:
+                        if b // self.q <= ga.MAX_REQS:
+                            ga.compile_global_attn(self.q, b // self.q)
             else:
                 reason = swa.unsupported(kv_cache, window, self.q, heads)
                 if reason is None:

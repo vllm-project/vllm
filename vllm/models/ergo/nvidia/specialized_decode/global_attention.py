@@ -124,11 +124,10 @@ TMEM_O = TMEM_S + 2 * TILE
 
 
 class ErgoGlobalAttnKernel:
-    def __init__(self, num_ctas: int, q_tokens: int, multi: bool, ld_red: bool):
+    def __init__(self, num_ctas: int, q_tokens: int, ld_red: bool):
         assert num_ctas >= 1 and 1 <= q_tokens <= MAX_QT
         self.num_ctas = num_ctas
         self.q_tokens = q_tokens
-        self.multi = multi
         self.ld_red = ld_red
         self.q_rows = q_tokens * HEADS
         self.softmax_warps = (self.q_rows + 31) // 32
@@ -188,16 +187,20 @@ class ErgoGlobalAttnKernel:
         warp = cute.arch.warp_idx()
         lane = cute.arch.lane_idx()
 
-        if const_expr(self.multi):
+        multi = seq_lens.shape[0] > 1
+        if const_expr(multi):
             req, first_cta, num_ctas, seq_len = self._split(seq_lens, cta_idx)
         else:
             req, first_cta, num_ctas = Int32(0), Int32(0), Int32(self.num_ctas)
             seq_len = seq_lens[0]
         total_tiles = (seq_len + TILE - 1) // TILE
         cta = cta_idx - first_cta
+        active = total_tiles
+        if const_expr(multi):
+            active = cutlass.min(num_ctas, total_tiles)
         # Every active CTA has at least one tile; the rest exit (an exiting CTA
         # counts as a PDL trigger).
-        if cta >= cutlass.min(num_ctas, total_tiles):
+        if cta >= active:
             nvvm.exit()
 
         alloc = cutlass.memory.SmemAllocator()
@@ -334,7 +337,7 @@ class ErgoGlobalAttnKernel:
             cute.arch.griddepcontrol_wait()
             # The merge's table entry, after the wait: the previous launch's
             # merge may still be reading the table.
-            if const_expr(self.multi):  # noqa: SIM102
+            if const_expr(multi):  # noqa: SIM102
                 if (cta == Int32(0)) & (thread_idx == Int32(0)):
                     meta = self._meta(workspace)
                     meta[0, req] = first_cta
@@ -445,7 +448,8 @@ class ErgoGlobalAttnKernel:
         # 0.4-0.9 us faster per layer than triggering after the wait or at the end.
         cute.arch.griddepcontrol_launch_dependents()
         cute.arch.griddepcontrol_wait()
-        if const_expr(self.multi):
+        multi = seq_lens.shape[0] > 1
+        if const_expr(multi):
             meta = self._meta(workspace)
             first_cta = meta[0, req]
             # An empty request has no CTA to write its entry.
@@ -509,7 +513,9 @@ class ErgoGlobalAttnKernel:
             inv = cutlass.select_(
                 tot > Float32(0.0), cute.arch.rcp_approx(tot) * v_scale, Float32(0.0)
             )
-            token = req * Int32(self.q_tokens) + row // HEADS
+            token = row // HEADS
+            if const_expr(multi):
+                token += req * Int32(self.q_tokens)
             head = row % HEADS
             dst = cute.local_tile(
                 out[token, None], (4,), (head * (HEAD_DIM // 4) + lane,)
@@ -982,20 +988,20 @@ def unsupported(kv_cache: torch.Tensor, q_tokens: int, heads: int) -> str | None
     return None
 
 
-def compile_global_attn(q_tokens: int, num_ctas: int | None = None):
-    """Both variants (one request, several). num_ctas: one per SM by default
-    (a single wave)."""
+def compile_global_attn(q_tokens: int, reqs: int, num_ctas: int | None = None):
+    """num_ctas: one per SM by default (a single wave)."""
     device = torch.accelerator.current_device_index()
-    for multi in (False, True):
-        _compile(q_tokens, multi, num_ctas or _sm_count(device), device)
+    return _compile(q_tokens, reqs, num_ctas or _sm_count(device), device)
 
 
 @cache
-def _compile(q_tokens: int, multi: bool, num_ctas: int, device: int):
+def _compile(q_tokens: int, reqs: int, num_ctas: int, device: int):
+    """One variant per request count (static shapes): a CUDA graph's count is
+    fixed, and one request then compiles without the cross-request split."""
     assert_not_capturing("Ergo global attention")
     width = HEADS * HEAD_DIM
     rows = make_fake_tensor(
-        BFloat16, (cute.sym_int32(), width), (width, 1), assumed_align=32
+        BFloat16, (reqs * q_tokens, width), (width, 1), assumed_align=32
     )
     row_bytes = 2 * HEAD_DIM
     kv = make_fake_tensor(
@@ -1007,13 +1013,11 @@ def _compile(q_tokens: int, multi: bool, num_ctas: int, device: int):
     _workspace(device, num_ctas)
     ld_red = torch.cuda.get_device_capability() >= (10, 3)
     return cute.compile(
-        ErgoGlobalAttnKernel(num_ctas, q_tokens, multi, ld_red),
+        ErgoGlobalAttnKernel(num_ctas, q_tokens, ld_red),
         rows,
         kv,
-        make_fake_tensor(
-            Int32, (cute.sym_int32(), cute.sym_int32()), (cute.sym_int64(), 1)
-        ),
-        make_fake_tensor(Int32, (cute.sym_int32(),), (cute.sym_int64(),)),
+        make_fake_tensor(Int32, (reqs, cute.sym_int32()), (cute.sym_int64(), 1)),
+        make_fake_tensor(Int32, (reqs,), (cute.sym_int64(),)),
         rows,
         make_fake_tensor(Uint8, (cute.sym_int32(),), (1,), assumed_align=16),
         Float32(1.0),
@@ -1045,7 +1049,7 @@ def ergo_global_attn(
     num_ctas = num_ctas or _sm_count(q.device.index)
     reqs = seq_lens.shape[0]
     assert 1 <= reqs <= min(MAX_REQS, num_ctas) and q.shape[0] % reqs == 0
-    kernel = _compile(q.shape[0] // reqs, reqs > 1, num_ctas, q.device.index)
+    kernel = _compile(q.shape[0] // reqs, reqs, num_ctas, q.device.index)
     kernel(
         q,
         kv_cache.view(torch.uint8),
