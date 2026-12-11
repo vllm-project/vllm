@@ -7,7 +7,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -148,7 +148,7 @@ def _run_server_thread(
     ready: queue.Queue[Any],
     stop: threading.Event,
     timeout: float,
-) -> Iterator[Any]:
+) -> Generator[Any]:
     server = threading.Thread(target=target, daemon=True)
     server.start()
     try:

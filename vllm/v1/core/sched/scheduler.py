@@ -23,6 +23,7 @@ from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
+from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumScheduler
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
@@ -416,6 +417,9 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+        self.kv_checksum = KVChecksumScheduler.create(
+            self.vllm_config, self.kv_cache_manager, self.connector
+        )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
@@ -1097,6 +1101,18 @@ class Scheduler(SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        max_loras = self.lora_config.max_loras if self.lora_config else 0
+
+        def waiting_lora_blocked(request: Request) -> bool:
+            return (
+                request.lora_request is not None
+                and len(scheduled_loras) == max_loras
+                and request.lora_request.lora_int_id not in scheduled_loras
+            )
+
+        if self.lora_config and self.ec_connector is not None:
+            self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
+
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
@@ -1172,14 +1188,7 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 # Check that adding the request still respects the max_loras constraint.
-                if (
-                    self.lora_config
-                    and request.lora_request
-                    and (
-                        len(scheduled_loras) == self.lora_config.max_loras
-                        and request.lora_request.lora_int_id not in scheduled_loras
-                    )
-                ):
+                if self.lora_config and waiting_lora_blocked(request):
                     # Scheduling would exceed max_loras, skip.
                     skip_request(request_queue)
                     continue
@@ -1226,6 +1235,10 @@ class Scheduler(SchedulerInterface):
                         if request.skip_reading_external_kv:
                             ext_tokens, load_kv_async = 0, False
 
+                        if self.ec_connector is not None and request.mm_features:
+                            self.ec_connector.set_waiting_kv_lookup_blocked(
+                                request, ext_tokens is None
+                            )
                         if ext_tokens is None:
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
@@ -1329,6 +1342,12 @@ class Scheduler(SchedulerInterface):
                         effective_computed_tokens = max(
                             0, num_computed_tokens - self.prefix_replay_tokens
                         )
+                    if (
+                        num_new_local_computed_tokens > 0
+                        and self.kv_cache_manager.defers_hit(new_computed_blocks)
+                    ):
+                        skip_request(request_queue)
+                        continue
                     if self._ec_transfer_pending(request, effective_computed_tokens):
                         skip_request(request_queue)
                         continue
@@ -1594,6 +1613,10 @@ class Scheduler(SchedulerInterface):
                 # This information is used to determine if a load is
                 # needed for this request.
                 if self.connector is not None:
+                    if load_kv_async and self.kv_checksum is not None:
+                        self.kv_checksum.add_recv(
+                            request, num_computed_tokens, num_external_computed_tokens
+                        )
                     defer_load = (
                         load_kv_async
                         and self.defer_async_loads
@@ -1786,6 +1809,9 @@ class Scheduler(SchedulerInterface):
                 req_to_new_blocks[req.request_id].get_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
+                # Recomputing a failed KV load can roll a request back below them.
+                strip_computed_prompt_embeds=self.connector is None
+                or not self.recompute_kv_load_failures,
             )
             for req in scheduled_new_reqs
         ]
@@ -1897,6 +1923,8 @@ class Scheduler(SchedulerInterface):
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
         if self.connector is not None:
+            if self.kv_checksum is not None:
+                self.kv_checksum.on_scheduled(scheduler_output, self.requests)
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
@@ -1922,6 +1950,7 @@ class Scheduler(SchedulerInterface):
 
         # Connector-only block state must not be dispatched to workers.
         scheduler_output.kv_connector_block_state = None
+        scheduler_output.kv_checksums_to_send = None
 
         # Advance the fence only for non-empty steps (those that actually
         # write KV and have their output processed later in update_from_output).
@@ -2585,6 +2614,9 @@ class Scheduler(SchedulerInterface):
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
+        if kv_connector_output and self.kv_checksum is not None:
+            # Adds the loads that fail verification to failed_recving.
+            self.kv_checksum.update_from_output(kv_connector_output)
         if kv_connector_output and kv_connector_output.failed_recving:
             failed_kv_load_req_ids.update(
                 self._handle_failed_recving(kv_connector_output.failed_recving)
@@ -2963,10 +2995,10 @@ class Scheduler(SchedulerInterface):
 
         # collect KV cache events from connector
         if self.connector is not None:
-            connector_events = self.connector.take_events()
+            connector_events = list(self.connector.take_events())
             if connector_events:
                 if events is None:
-                    events = list(connector_events)
+                    events = connector_events
                 else:
                     events.extend(connector_events)
 
@@ -3219,15 +3251,17 @@ class Scheduler(SchedulerInterface):
         scheduled_encoder_inputs: dict[str, list[int]],
     ) -> dict[str, dict[int, MultiModalKwargsItem | None]]:
         # Installations (including resume/streaming) replace worker features.
-        # SHM descriptors follow the processor cache's separate ACK protocol;
-        # EngineCore cannot replay their resolved tensors.
+        # SHM descriptors and their aliases retain their worker-side payload;
+        # EngineCore cannot replay the resolved tensors.
         for new_request in new_requests:
             if not new_request.mm_features:
                 continue
             self._pending_encoder_input_ids[new_request.req_id] = {
                 i
                 for i, feature in enumerate(new_request.mm_features)
-                if feature.data is not None and "address" not in feature.data
+                if feature.data is not None
+                and "address" not in feature.data
+                and feature.shm_encoder_input_source is None
             }
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
@@ -3240,11 +3274,13 @@ class Scheduler(SchedulerInterface):
             if not pending and not encoding:
                 continue
             for input_id in encoding:
-                data = request.mm_features[input_id].data
+                feature = request.mm_features[input_id]
+                data = feature.data
                 if (
                     input_id not in pending
                     and data is not None
                     and "address" not in data
+                    and feature.shm_encoder_input_source is None
                 ):
                     # A running request may rewind without being reinstalled.
                     updates.setdefault(req_id, {})[input_id] = data
@@ -3907,6 +3943,8 @@ class Scheduler(SchedulerInterface):
                 **kv_xfer_params,
                 MROPE_POSITION_DELTA_KEY: request.mrope_position_delta,
             }
+        if self.kv_checksum is not None:
+            self.kv_checksum.request_finished(request, kv_xfer_params)
         return delay_free or partial_tail_delay, kv_xfer_params
 
     def _request_remaining_blocks(self, request: Request) -> int:
