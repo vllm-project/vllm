@@ -30,12 +30,22 @@ class ChunkStatus(ctypes.Structure):
         A value of -1 indicates the chunk is not yet ready to be read.
     lease_cnt - the number of leases preferring to keep the chunk resident.
     chunk_id - index of the physical CPU buffer slot.
+    ready_time - monotonic time at which the chunk became readable.
+    last_demand_time - monotonic time of the last demand, or ready_time
+        if there was none.
+    ever_used - whether a GPU load or a peer demanded the chunk.
+    invalidated - whether an invalidate hint dropped the chunk while it was
+        in use; lookups miss it and it is removed once its transfers complete.
     """
 
     _fields_ = [
         ("ref_cnt", ctypes.c_int32),
         ("lease_cnt", ctypes.c_int32),
         ("chunk_id", ctypes.c_int64),
+        ("ready_time", ctypes.c_double),
+        ("last_demand_time", ctypes.c_double),
+        ("ever_used", ctypes.c_bool),
+        ("invalidated", ctypes.c_bool),
     ]
 
     def __init__(self, chunk_id: int):
