@@ -323,3 +323,92 @@ async def test_stream_echo_only_usage_omits_the_internal_sample():
     assert usage["completion_tokens"] == 0
     assert usage["total_tokens"] == len(PROMPT_IDS)
     assert chunk_token_ids == []
+
+
+def _echo_with_ids_output() -> RequestOutput:
+    """Echo with `return_token_ids`: the prompt is reported as ids only."""
+    return RequestOutput(
+        request_id="r",
+        prompt="Hi",
+        prompt_token_ids=[1],
+        prompt_logprobs=[_logprobs(0)],
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text=" de!",
+                token_ids=[2, 3],
+                cumulative_logprob=None,
+                logprobs=[_logprobs(1), _logprobs(2)],
+                finish_reason="stop",
+            )
+        ],
+        finished=True,
+    )
+
+
+def _echo_with_ids_request(stream: bool) -> CompletionRequest:
+    return CompletionRequest(
+        model="m",
+        prompt="Hi",
+        max_tokens=8,
+        logprobs=0,
+        echo=True,
+        return_token_ids=True,
+        stream=stream,
+    )
+
+
+def test_echo_with_return_token_ids_keeps_logprobs_aligned_with_text():
+    response = _serving().request_output_to_completion_response(
+        [_echo_with_ids_output()],
+        _echo_with_ids_request(stream=False),
+        "r",
+        0,
+        "m",
+        None,
+        RequestResponseMetadata(request_id="r"),
+    )
+
+    choice = response.choices[0]
+    # The prompt is not part of `text`; neither is it part of `logprobs`.
+    assert choice.text == " de!"
+    assert choice.token_ids == [2, 3]
+    assert choice.logprobs is not None
+    assert choice.logprobs.tokens == [" de", "!"]
+    assert choice.logprobs.text_offset == [0, 3]
+    # Prompt scores remain available in their own field.
+    assert choice.prompt_logprobs is not None
+
+
+@pytest.mark.asyncio
+async def test_stream_echo_with_return_token_ids_keeps_logprobs_aligned_with_text():
+    async def results():
+        yield 0, _echo_with_ids_output()
+
+    chunks = []
+    async for line in _serving().completion_stream_generator(
+        _echo_with_ids_request(stream=True),
+        [tokens_input([1], prompt="Hi")],
+        results(),
+        "r",
+        0,
+        "m",
+        num_prompts=1,
+        tokenizer=None,
+        request_metadata=RequestResponseMetadata(request_id="r"),
+    ):
+        data = line.removeprefix("data: ").strip()
+        if data != "[DONE]":
+            chunks.append(json.loads(data))
+
+    choices = [c["choices"][0] for c in chunks]
+    text = "".join(c["text"] for c in choices)
+    token_ids = [t for c in choices for t in (c.get("token_ids") or [])]
+    logprobs = [c["logprobs"] for c in choices if c["logprobs"] is not None]
+    tokens = [t for lp in logprobs for t in lp["tokens"]]
+    offsets = [o for lp in logprobs for o in lp["text_offset"]]
+
+    assert text == " de!"
+    assert token_ids == [2, 3]
+    assert tokens == [" de", "!"]
+    assert offsets == [0, 3]
