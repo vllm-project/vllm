@@ -182,11 +182,10 @@ def test_dspark_context_keys_use_the_fp32_rope_table(drafter, monkeypatch):
     assert len(stored) == NUM_LAYERS
     if not _rotates_off_the_table(ir.ops.rotary_embedding_query_only):
         return
-    # K-norm as the drafter rounds it, then the rotation.
+    # K-norm as the drafter applies it (the layers' QK norm), then the rotation.
     kv = drafter._project_muse_context_kv(context)
-    k32 = kv[..., :kv_size].unflatten(-1, (NUM_KV_HEADS, HEAD_DIM)).float()
-    eps = drafter.layers[0].self_attn.rms_norm_eps
-    keys = (k32 * torch.rsqrt(k32.pow(2).mean(-1, keepdim=True) + eps)).to(kv.dtype)
+    raw = kv[..., :kv_size].unflatten(-1, (NUM_KV_HEADS, HEAD_DIM)).contiguous()
+    keys = drafter.layers[0].self_attn.qk_norm(raw)
     for layer_idx, (got, k) in enumerate(zip(stored, keys)):
         _assert_rotated(got, k, table, positions, f"context key, layer {layer_idx}")
 
