@@ -91,6 +91,31 @@ DEFAULT_BUCKET_SNAPSHOTS: dict[str, list[float]] = {
         40.0,
         80.0,
     ],
+    "request_time_per_output_token": [
+        0.001,
+        0.0025,
+        0.005,
+        0.0075,
+        0.01,
+        0.025,
+        0.05,
+        0.075,
+        0.1,
+        0.15,
+        0.2,
+        0.3,
+        0.4,
+        0.5,
+        0.75,
+        1.0,
+        2.5,
+        5.0,
+        7.5,
+        10.0,
+        20.0,
+        40.0,
+        80.0,
+    ],
     "iteration_tokens": [
         1,
         8,
@@ -268,8 +293,6 @@ def test_prometheus_logger_default_buckets():
         for metric_name, family in METRIC_FAMILIES.items():
             if family == "request_tokens":
                 expected = REQUEST_TOKENS_SNAPSHOT_FOR_TEST_MODEL
-            elif family == "request_time_per_output_token":
-                expected = DEFAULT_BUCKET_SNAPSHOTS["inter_token_latency"]
             else:
                 expected = DEFAULT_BUCKET_SNAPSHOTS[family]
             assert found[metric_name] == [float(b) for b in expected], metric_name

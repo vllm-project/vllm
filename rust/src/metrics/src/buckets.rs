@@ -28,6 +28,10 @@ const ITL_BUCKETS: [f64; 19] = [
     0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0,
     40.0, 80.0,
 ];
+const TPOT_BUCKETS: [f64; 23] = [
+    0.001, 0.0025, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75,
+    1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0,
+];
 const ITERATION_TOKENS_BUCKETS: [f64; 13] = [
     1.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0,
 ];
@@ -114,18 +118,23 @@ impl BucketConfig {
     }
 
     /// Return the configured or default bounds for `family`.
-    /// TPOT inherits the ITL bounds when it has no override.
+    /// TPOT inherits an explicit ITL override when it has no override of its own.
     fn buckets(&self, family: BucketFamily) -> Vec<f64> {
-        if let Some(buckets) = self.custom.get().and_then(|custom| custom.0.get(&family)) {
-            return buckets.clone();
+        if let Some(custom) = self.custom.get() {
+            if let Some(buckets) = custom.0.get(&family) {
+                return buckets.clone();
+            }
+            if family == BucketFamily::RequestTimePerOutputToken
+                && let Some(buckets) = custom.0.get(&BucketFamily::InterTokenLatency)
+            {
+                return buckets.clone();
+            }
         }
         match family {
             BucketFamily::RequestLatency => REQUEST_LATENCY_BUCKETS.to_vec(),
             BucketFamily::TimeToFirstToken => TTFT_BUCKETS.to_vec(),
             BucketFamily::InterTokenLatency => ITL_BUCKETS.to_vec(),
-            BucketFamily::RequestTimePerOutputToken => {
-                self.buckets(BucketFamily::InterTokenLatency)
-            }
+            BucketFamily::RequestTimePerOutputToken => TPOT_BUCKETS.to_vec(),
             BucketFamily::IterationTokens => ITERATION_TOKENS_BUCKETS.to_vec(),
             BucketFamily::RequestParamsN => REQUEST_PARAMS_N_BUCKETS.to_vec(),
             BucketFamily::RequestNumPreemptions => REQUEST_NUM_PREEMPTIONS_BUCKETS.to_vec(),
@@ -252,18 +261,19 @@ mod tests {
 
     #[test]
     fn tpot_bucket_override_and_itl_fallback() {
-        let default = "0.01 0.025 0.05 0.075 0.1 0.15 0.2 0.3 0.4 0.5 0.75 1.0 \
-                       2.5 5.0 7.5 10.0 20.0 40.0 80.0 +Inf";
+        let default_itl = "0.01 0.025 0.05 0.075 0.1 0.15 0.2 0.3 0.4 0.5 0.75 1.0 \
+                           2.5 5.0 7.5 10.0 20.0 40.0 80.0 +Inf";
+        let default_tpot = format!("0.001 0.0025 0.005 0.0075 {default_itl}");
         let labels = EngineLabels {
             model_name: "model".to_string(),
             engine: 0,
         };
         for (custom, expected_itl, expected_tpot) in [
-            ("{}", default, default),
+            ("{}", default_itl, default_tpot.as_str()),
             (r#"{"inter_token_latency": [0.2]}"#, "0.2 +Inf", "0.2 +Inf"),
             (
                 r#"{"request_time_per_output_token": [0.002, 0.01]}"#,
-                default,
+                default_itl,
                 "0.002 0.01 +Inf",
             ),
             (

@@ -73,8 +73,9 @@ class ObservabilityConfig:
     """Custom Prometheus histogram bucket boundaries, as a JSON mapping from
     bucket-family key to a list of strictly increasing, positive, finite
     upper bounds. An entry replaces the defaults for its family.
-    When `request_time_per_output_token` is omitted, it uses the configured or
-    default `inter_token_latency` buckets. Supported keys are `request_latency`,
+    The TPOT defaults start at 1 ms. TPOT inherits an explicit
+    `inter_token_latency` override when `request_time_per_output_token` is
+    omitted. Supported keys are `request_latency`,
     `time_to_first_token`, `inter_token_latency`, `request_time_per_output_token`,
     `iteration_tokens`, `request_params_n`, `request_num_preemptions`,
     `request_tokens`, and `kv_cache_residency`. For example, use

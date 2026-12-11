@@ -116,11 +116,12 @@ Each family key overrides a group of related histograms:
 | `request_tokens` | `vllm:request_prompt_tokens`, `vllm:request_generation_tokens`, `vllm:request_max_num_generation_tokens`, `vllm:request_params_max_tokens`, `vllm:request_prefill_kv_computed_tokens` |
 | `kv_cache_residency` | `vllm:kv_block_lifetime_seconds`, `vllm:kv_block_idle_before_evict_seconds`, `vllm:kv_block_reuse_gap_seconds` |
 
-The `request_time_per_output_token` key sets the bucket boundaries for time
-per output token (TPOT). When this key is omitted, TPOT uses the configured
-`inter_token_latency` buckets if present, or the shared defaults starting
-at 0.01 seconds. To add sub-10 ms TPOT boundaries independently, set only
-`request_time_per_output_token`.
+The default time per output token (TPOT) buckets include boundaries at
+1, 2.5, 5, and 7.5 ms for fast decoding. These four boundaries add four
+TPOT bucket series per label combination. TPOT inherits an explicit
+`inter_token_latency` override when `request_time_per_output_token` is
+omitted. Set `request_time_per_output_token` to tune TPOT resolution
+around your latency target.
 
 ```bash
 vllm serve Qwen/Qwen3-0.6B \
