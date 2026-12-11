@@ -909,6 +909,35 @@ def test_pruned_dummy_video_covers_admitted_video_at_short_context(
         assert max_tokens["video"] <= max_model_len
 
 
+@pytest.mark.parametrize(
+    ("video_pruning_rate", "max_pixels", "num_frames", "width", "height"),
+    [(0.9, 8192 * 28 * 28, 16, 896, 868), (0.95, 32768 * 28 * 28, 40, 840, 700)],
+)
+def test_high_rate_pruned_dummy_covers_admitted_video(
+    video_pruning_rate: float, max_pixels: int, num_frames: int, width: int, height: int
+) -> None:
+    ctx = build_model_context(
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        mm_processor_kwargs={"videos_kwargs": {"max_pixels": max_pixels}},
+        model_config_kwargs={
+            "max_model_len": 1024,
+            "video_pruning_rate": video_pruning_rate,
+        },
+        limit_mm_per_prompt={"image": 0, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+
+    def encoder_patches(processor_inputs) -> int:
+        grid = processor_inputs["mm_kwargs"].get_data()["video_grid_thw"]
+        return sum(t * h * w for t, h, w in grid.tolist())
+
+    dummy = processor.get_dummy_mm_inputs({"video": 1})
+    video = _process_video(processor, num_frames, width, height)
+
+    assert len(video["prompt_token_ids"]) <= 1024
+    assert encoder_patches(dummy) >= encoder_patches(video)
+
+
 @pytest.mark.parametrize("max_model_len", [32768, 128000])
 def test_pruning_keeps_video_profiling_within_unpruned_admission(
     max_model_len: int,

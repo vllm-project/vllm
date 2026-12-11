@@ -1364,6 +1364,18 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
                 _MAX_FRAMES_PER_VIDEO,
                 cdiv(image_tokens, max_step_tokens) * temporal_patch_size,
             )
+        if pruning_rate is not None:
+            main_tokens = num_tokens(
+                self.get_image_size_with_most_features(),
+                self.get_num_frames_with_most_features(
+                    seq_len, mm_counts.get("video", 0)
+                ),
+            )
+            max_steps = min(
+                cdiv(main_tokens, min(video_tokens, max_step_tokens)),
+                math.ceil(1 / (1 - pruning_rate)),
+            )
+            max_frames = max(max_frames, max_steps * temporal_patch_size)
         if use_hints and video_options and video_options.num_frames:
             max_frames = min(max_frames, video_options.num_frames)
 
