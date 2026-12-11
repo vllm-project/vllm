@@ -300,6 +300,8 @@ class FlashInferXQADecodeKernel(VllmJitKernel["FlashInferXQADecodeKernel.Compile
     a peer rank, so every variant is loaded and run here first.
     """
 
+    required_warmup = True
+
     @dataclass(frozen=True, slots=True)
     class CompileKey:
         q_dtype: torch.dtype
@@ -1388,11 +1390,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 "sinks, please use trtllm on blackwell or flash attention on "
                 "earlier GPUs."
             )
-        if (
-            self.use_xqa
-            and vllm_config.kernel_config.enable_jit_warmup
-            and not self.is_kvcache_nvfp4
-        ):
+        if self.use_xqa and not self.is_kvcache_nvfp4:
             _FLASHINFER_XQA_DECODE_KERNEL.register_warmup(
                 q_dtype=self.q_data_type_decode,
                 kv_dtype=self.kv_cache_dtype,
