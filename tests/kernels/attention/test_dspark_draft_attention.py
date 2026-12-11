@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The DSpark FP8 draft path: `unified_attention(causal=False)` over the packed
-sink-plus-window table, against a float32 reference on the unpacked tokens."""
+"""The DSpark draft attention calls over the packed sink-plus-window table,
+against a float32 reference on the unpacked tokens.
+
+An FP8 draft cache goes through `unified_attention(causal=False)`. An
+unquantized cache, the draft beside an UltraQuant target, goes through AITER's
+`flash_attn_with_kvcache(causal=False)` on the parent backend's decode path.
+"""
 
 import pytest
 import torch
@@ -22,17 +27,38 @@ K_SCALE = 0.7
 V_SCALE = 1.3
 SINK = 4
 
+CASES = [
+    ([1024], 8),
+    # Ragged lengths, one shorter than a tile, one past sink plus window.
+    ([37, 900, 2900, 9000], 8),
+    ([5000] * 3, 7),
+]
 
-def _case(seq_lens: list[int], query_len: int, block_size: int, seed: int):
+
+def _case(seq_lens: list[int], query_len: int, block_size: int, seed: int, fp8: bool):
     device = torch.device(current_platform.device_type)
-    fp8 = current_platform.fp8_dtype()
     gen = torch.Generator(device=device).manual_seed(seed)
     num_seqs = len(seq_lens)
     blocks_per_seq = [-(-s // block_size) for s in seq_lens]
     num_blocks = sum(blocks_per_seq) + 4
-    cache_shape = (num_blocks, block_size, NUM_KV_HEADS, HEAD_SIZE)
-    k = (torch.randn(cache_shape, device=device, generator=gen) * 0.5).to(fp8)
-    v = (torch.randn(cache_shape, device=device, generator=gen) * 0.5).to(fp8)
+    if fp8:
+        cache_shape = (num_blocks, block_size, NUM_KV_HEADS, HEAD_SIZE)
+        k = (torch.randn(cache_shape, device=device, generator=gen) * 0.5).to(
+            current_platform.fp8_dtype()
+        )
+        v = (torch.randn(cache_shape, device=device, generator=gen) * 0.5).to(
+            current_platform.fp8_dtype()
+        )
+    else:
+        # LBNHC, as allocated beside an UltraQuant target: K and V are strided
+        # views of one (B, N, H, 2 * hs) page, split the way the backend does.
+        kv = torch.randn(
+            (num_blocks, block_size, NUM_KV_HEADS, 2 * HEAD_SIZE),
+            device=device,
+            generator=gen,
+        )
+        kv = (kv * 0.5).to(torch.bfloat16)
+        k, v = kv.split(HEAD_SIZE, dim=-1)
     # Shuffled, ragged block tables padded with block 0.
     perm = torch.randperm(num_blocks, device=device, generator=gen).int()
     table = torch.zeros(
@@ -64,14 +90,15 @@ def _visible_tokens(seq_len: int, block_size: int, window: int) -> torch.Tensor:
     )
 
 
-def _reference(q, k, v, table, seq_lens, query_len, block_size, window, scale):
+def _reference(q, k, v, table, seq_lens, query_len, block_size, window, scale, fp8):
+    k_scale, v_scale = (K_SCALE, V_SCALE) if fp8 else (1.0, 1.0)
     out = torch.empty(q.shape, dtype=torch.float32, device=q.device)
     group = NUM_HEADS // NUM_KV_HEADS
     for i, seq_len in enumerate(seq_lens.tolist()):
         tokens = _visible_tokens(seq_len, block_size, window).to(q.device)
         pages = table[i].long()
-        kk = k[pages].reshape(-1, NUM_KV_HEADS, HEAD_SIZE)[tokens].float() * K_SCALE
-        vv = v[pages].reshape(-1, NUM_KV_HEADS, HEAD_SIZE)[tokens].float() * V_SCALE
+        kk = k[pages].reshape(-1, NUM_KV_HEADS, HEAD_SIZE)[tokens].float() * k_scale
+        vv = v[pages].reshape(-1, NUM_KV_HEADS, HEAD_SIZE)[tokens].float() * v_scale
         kk = kk.repeat_interleave(group, 1)
         vv = vv.repeat_interleave(group, 1)
         qi = q[i * query_len : (i + 1) * query_len].float()
@@ -82,7 +109,7 @@ def _reference(q, k, v, table, seq_lens, query_len, block_size, window, scale):
     return out
 
 
-def _draft_attention(q, k, v, table, seq_lens, cu, query_len, scale):
+def _fp8_draft_attention(q, k, v, table, seq_lens, cu, query_len, scale):
     """The call `AiterFlashAttentionDSparkImpl` makes for an FP8 cache."""
     descale_shape = (seq_lens.shape[0], NUM_KV_HEADS)
     k_scale = torch.tensor([K_SCALE], device=q.device)
@@ -110,26 +137,49 @@ def _draft_attention(q, k, v, table, seq_lens, cu, query_len, scale):
     return out
 
 
+def _bf16_draft_attention(q, k, v, table, seq_lens, query_len, scale):
+    """The parent backend's non-causal decode call for an unquantized cache."""
+    mha_v3 = pytest.importorskip("aiter.ops.triton.attention.mha_v3")
+    num_seqs = seq_lens.shape[0]
+    out = mha_v3.flash_attn_with_kvcache(
+        q=q.reshape(num_seqs, query_len, NUM_HEADS, HEAD_SIZE),
+        k_cache=k,
+        v_cache=v,
+        cache_seqlens=seq_lens,
+        softmax_scale=scale,
+        causal=False,
+        window_size=(-1, -1),
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        page_table=table,
+    )
+    return out.reshape(q.shape)
+
+
+@pytest.mark.parametrize("fp8", [True, False], ids=["fp8", "bf16"])
 @pytest.mark.parametrize("block_size", [64, 784, 1568])
 @pytest.mark.parametrize("window", [0, 2048])
-@pytest.mark.parametrize(
-    ("seq_lens", "query_len"),
-    [
-        ([1024], 8),
-        # Ragged lengths, one shorter than a tile, one past sink plus window.
-        ([37, 900, 2900, 9000], 8),
-        ([5000] * 3, 7),
-    ],
-)
-def test_fp8_draft_matches_reference(seq_lens, query_len, block_size, window):
-    q, k, v, table, seq_lens_t, cu = _case(seq_lens, query_len, block_size, seed=7)
+@pytest.mark.parametrize(("seq_lens", "query_len"), CASES)
+def test_draft_matches_reference(seq_lens, query_len, block_size, window, fp8):
+    q, k, v, table, seq_lens_t, cu = _case(
+        seq_lens, query_len, block_size, seed=7, fp8=fp8
+    )
     scale = HEAD_SIZE**-0.5
     packed_table, packed_lens = table, seq_lens_t
     if window:
         packed_table, packed_lens = build_draft_window_sink_tables(
             table, seq_lens_t, block_size=block_size, window=window, sink=SINK
         )
-    out = _draft_attention(q, k, v, packed_table, packed_lens, cu, query_len, scale)
+    if fp8:
+        out = _fp8_draft_attention(
+            q, k, v, packed_table, packed_lens, cu, query_len, scale
+        )
+    else:
+        out = _bf16_draft_attention(
+            q, k, v, packed_table, packed_lens, query_len, scale
+        )
     expected = _reference(
         q,
         k,
@@ -140,13 +190,14 @@ def test_fp8_draft_matches_reference(seq_lens, query_len, block_size, window):
         block_size,
         window or max(seq_lens),
         scale,
+        fp8,
     )
     torch.testing.assert_close(out.float(), expected, atol=2e-3, rtol=0)
 
 
 def test_every_query_row_sees_the_whole_window():
     """Rows of one request must not be causally masked against each other."""
-    q, k, v, table, seq_lens, cu = _case([512], 8, 64, seed=3)
+    q, k, v, table, seq_lens, cu = _case([512], 8, 64, seed=3, fp8=True)
     q[1:8] = q[0:1]
-    out = _draft_attention(q, k, v, table, seq_lens, cu, 8, HEAD_SIZE**-0.5)
+    out = _fp8_draft_attention(q, k, v, table, seq_lens, cu, 8, HEAD_SIZE**-0.5)
     torch.testing.assert_close(out[1:8], out[0:1].expand_as(out[1:8]), atol=0, rtol=0)
