@@ -832,6 +832,12 @@ def test_extensible_init_defers_the_connector(monkeypatch: pytest.MonkeyPatch):
         extensible_kv_cache=SimpleNamespace(
             reserved_headroom_bytes=0, committable_blocks=lambda: 42
         ),
+        jit_warmup_registry=SimpleNamespace(activate=nullcontext),
+    )
+    monkeypatch.setattr(
+        gpu_worker,
+        "bind_layer_views",
+        lambda runner, reserved: log.append(f"bind_layer_views({reserved=})"),
     )
     kv_cache_config = SimpleNamespace(
         num_blocks=8,
@@ -855,7 +861,7 @@ def test_extensible_init_defers_the_connector(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(gpu_worker, "_min_across_ranks", lambda value: value - 2)
     Worker.initialize_from_config(worker, kv_cache_config)
     assert runner.extensible_kv_cache.warmup_committable_blocks == 40
-    assert log == ["initialize_kv_cache"]
+    assert log == ["initialize_kv_cache", "bind_layer_views(reserved=True)"]
     assert worker._kv_cache_config is kv_cache_config
 
 
@@ -1002,7 +1008,9 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
             num_committed_blocks=8,
             physical_bytes=0,
             commit=lambda num_blocks, defragment, shrink: None,
-            committed_views=lambda config, layout, sizes: {"device": new_device},
+            committed_views=lambda config, layout, sizes, reserved: {
+                "device": new_device
+            },
         ),
         kv_cache_config=SimpleNamespace(
             num_blocks=4,

@@ -14,12 +14,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.v1.core.test_prefix_caching import make_kv_cache_manager
+from tests.v1.core.test_prefix_caching import make_kv_cache_manager, make_request
 from tests.v1.core.utils import create_requests, new_kv_cache_group
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.platforms import current_platform
+from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -502,6 +504,77 @@ def test_reserved_block_count_matches_real_kv_cache_manager():
     _step(decode_query_len)
 
     manager.free(request)
+
+
+@pytest.mark.parametrize("num_hash_lookahead_tokens", [0, 3])
+@pytest.mark.parametrize("retention_interval", [None, 0])
+def test_mixed_warmup_exports_the_schedulers_prefill_checkpoint(
+    num_hash_lookahead_tokens, retention_interval
+):
+    """The mixed warmup's prefill exports the checkpoint the scheduler would,
+    so the checkpoint kernels compile during warmup rather than serving."""
+    mamba_group = new_kv_cache_group(
+        ["mamba"],
+        MambaManager.layer_config(
+            MambaSpec(
+                block_size=4 * BLOCK_SIZE, shapes=((1,),), dtypes=(torch.float32,)
+            ),
+            enable_prefix_caching=True,
+            num_speculative_blocks=NUM_SPEC_STEPS,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=BLOCK_SIZE,
+        ),
+    )
+    groups = [_attention_group(), mamba_group]
+    manager = make_kv_cache_manager(
+        KVCacheConfig(num_blocks=256, kv_cache_tensors=[], kv_cache_groups=groups),
+        max_model_len=MAX_MODEL_LEN,
+        enable_caching=True,
+        hash_block_size=BLOCK_SIZE,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        retention_interval=retention_interval,
+    )
+    runner = _make_runner(groups, NUM_SPEC_STEPS)
+    runner.kv_cache_config.hash_block_size = BLOCK_SIZE
+    runner.kv_cache_config.cache_hit_alignment_tokens = (
+        manager.coordinator.single_type_managers[1].cache_hit_alignment_tokens
+    )
+    runner.kv_cache_config.prefix_cache_retention_interval = retention_interval
+    runner.vllm_config.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+    outputs: list[SchedulerOutput] = []
+    init_none_hash(sha256)
+
+    assert run_mixed_prefill_decode_warmup(
+        runner, outputs.append, lambda grammar_output=None: None, num_tokens=1500
+    )
+
+    (mixed,) = [o for o in outputs if o.mamba_prefill_checkpoints]
+    expected: dict[int, dict[str, int]] = {}
+    for new_req in mixed.scheduled_new_reqs:
+        request = make_request(
+            new_req.req_id,
+            new_req.prompt_token_ids,
+            BLOCK_SIZE,
+            sha256,
+            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        )
+        assert manager.allocate_slots(request, len(new_req.prompt_token_ids))
+        ckpts, retained = manager.take_mamba_prefill_checkpoints()
+        for group_id, group_ckpts in ckpts.items():
+            expected.setdefault(group_id, {}).update(
+                (req_id, offset) for req_id, (offset, _) in group_ckpts.items()
+            )
+        manager.block_pool.free_blocks(retained)
+        manager.free(request)
+    assert expected, "the scheduler exported no checkpoint"
+    assert {
+        group_id: {req_id: offset for req_id, (offset, _) in ckpts.items()}
+        for group_id, ckpts in mixed.mamba_prefill_checkpoints.items()
+    } == expected
+    held = {r.req_id: r.block_ids for r in mixed.scheduled_new_reqs}
+    for group_id, ckpts in mixed.mamba_prefill_checkpoints.items():
+        for req_id, (_, block_id) in ckpts.items():
+            assert block_id != 0 and block_id not in held[req_id][group_id]
 
 
 def test_reserved_block_count_scales_dcp_sharded_blocks():

@@ -239,17 +239,23 @@ class ExtensibleKVCache:
         kv_cache_config: KVCacheConfig,
         layout: KVCacheLayout,
         kernel_block_sizes: list[int] | None = None,
+        reserved: bool = False,
     ) -> dict[str, torch.Tensor] | None:
         """Per-layer views whose storage spans exactly the committed blocks.
 
         `kv_cache_config.num_blocks` must equal the committed count. Connectors
         derive extents from `untyped_storage().nbytes()`, so they must not see the
-        reservation. Host-resident layers are omitted. None for layouts whose
-        layers span several segments.
+        reservation. With `reserved`, the views and their storage span each
+        segment's capacity instead, whose size class (e.g. Triton's 2 GB pointer
+        range on ROCm) the committed views share unless the commit crosses it.
+        Host-resident layers are omitted. None for layouts whose layers span
+        several segments.
         """
         if not layout.is_block_compact:
             return None
-        assert kv_cache_config.num_blocks == self.num_committed_blocks
+        assert kv_cache_config.num_blocks == (
+            self.capacity_blocks if reserved else self.num_committed_blocks
+        )
         kv_caches: dict[str, torch.Tensor] = {}
         for tensor in kv_cache_config.kv_cache_tensors:
             if tensor.host_resident:
@@ -259,7 +265,7 @@ class ExtensibleKVCache:
                 # Laid out by the layer itself over the raw buffer, as at
                 # allocation, now over just the committed blocks.
                 assert layout.is_block_outermost
-                raw_view = self.buffer.segment_view(0)
+                raw_view = self.buffer.segment_view(0, reserved)
                 kv_caches.update((name, raw_view) for name in tensor.layers)
                 continue
             kernel_block_size = layer_kernel_block_size(group_id, kernel_block_sizes)
@@ -268,7 +274,7 @@ class ExtensibleKVCache:
                     tensor.offset + layer_idx * tensor.layer_stride
                 )
                 (view,) = create_kv_cache_views(
-                    self.buffer.segment_view(segment),
+                    self.buffer.segment_view(segment, reserved),
                     spec,
                     kv_cache_config.num_blocks,
                     layout,
@@ -535,6 +541,58 @@ def ensure_kv_cache_blocks(runner: "GPUModelRunner", num_blocks: int) -> None:
         kv_cache.commit(num_blocks)
 
 
+def bind_layer_views(runner: "GPUModelRunner", reserved: bool = False) -> None:
+    """Bind the layers to `committed_views`, as `extend_kv_cache` does. Before
+    warmup, bind them `reserved` so its kernels see the storage size class the
+    committed views will have."""
+    kv_cache = runner.extensible_kv_cache
+    assert kv_cache is not None
+    forward_context = runner.compilation_config.static_forward_context
+    committed = kv_cache.committed_views(
+        runner.kv_cache_config,
+        runner.cache_config.get_resolved_kv_cache_layout(),
+        runner.kernel_block_sizes,
+        reserved,
+    )
+    if committed is not None:
+        if runner.vllm_config.attention_config.hisparse_config is not None:
+            rebind_hisparse_device_caches(
+                forward_context=forward_context,
+                kv_cache_config=runner.kv_cache_config,
+                kv_caches=committed,
+            )
+        # As in `initialize_kv_cache`, draft groups map their views too.
+        attn_groups = [
+            group
+            for groups in runner.attn_groups
+            + getattr(runner.speculator, "attn_groups", [])
+            for group in groups
+        ]
+        # Host-resident layers do not move: they stay bound as at allocation,
+        # and their views resolve the layers sharing their KV.
+        host_resident_layers: set[str] = set()
+        for tensor in runner.kv_cache_config.kv_cache_tensors:
+            if tensor.host_resident:
+                host_resident_layers.update(tensor.layers)
+        layers_to_rebind = {
+            name: layer
+            for name, layer in forward_context.items()
+            if name not in host_resident_layers
+        }
+        runner.kv_caches_by_layer = bind_kv_caches(
+            runner.kv_caches_by_layer | committed,
+            layers_to_rebind,
+            runner.kv_cache_config,
+            runner.vllm_config,
+            attn_groups,
+        )
+        runner.kv_caches = [
+            cache
+            for cache in runner.kv_caches_by_layer.values()
+            if cache.device == runner.device
+        ]
+
+
 def extend_kv_cache(
     runner: "GPUModelRunner", kv_cache_config: KVCacheConfig, num_blocks: int
 ) -> None:
@@ -587,49 +645,7 @@ def extend_kv_cache(
         kv_cache.num_committed_blocks,
         kv_cache.physical_bytes / (1 << 30),
     )
-    forward_context = runner.compilation_config.static_forward_context
-    committed = kv_cache.committed_views(
-        runner.kv_cache_config,
-        runner.cache_config.get_resolved_kv_cache_layout(),
-        runner.kernel_block_sizes,
-    )
-    if committed is not None:
-        if runner.vllm_config.attention_config.hisparse_config is not None:
-            rebind_hisparse_device_caches(
-                forward_context=forward_context,
-                kv_cache_config=runner.kv_cache_config,
-                kv_caches=committed,
-            )
-        # As in `initialize_kv_cache`, draft groups map their views too.
-        attn_groups = [
-            group
-            for groups in runner.attn_groups
-            + getattr(runner.speculator, "attn_groups", [])
-            for group in groups
-        ]
-        # Host-resident layers do not move: they stay bound as at allocation,
-        # and their views resolve the layers sharing their KV.
-        host_resident_layers: set[str] = set()
-        for tensor in runner.kv_cache_config.kv_cache_tensors:
-            if tensor.host_resident:
-                host_resident_layers.update(tensor.layers)
-        layers_to_rebind = {
-            name: layer
-            for name, layer in forward_context.items()
-            if name not in host_resident_layers
-        }
-        runner.kv_caches_by_layer = bind_kv_caches(
-            runner.kv_caches_by_layer | committed,
-            layers_to_rebind,
-            runner.kv_cache_config,
-            runner.vllm_config,
-            attn_groups,
-        )
-        runner.kv_caches = [
-            cache
-            for cache in runner.kv_caches_by_layer.values()
-            if cache.device == runner.device
-        ]
+    bind_layer_views(runner)
     runner.kv_connector = get_kv_connector(
         runner.vllm_config,
         runner.kv_cache_config,

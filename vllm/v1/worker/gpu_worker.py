@@ -125,6 +125,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.extensible_kv_cache import (
+    bind_layer_views,
     extend_kv_cache,
     kv_cache_export_handle_types,
     kv_cache_lent_for_weight_update,
@@ -1023,6 +1024,8 @@ class Worker(WorkerBase):
                     kv_cache_allocation_context=allocation_context,
                     extensible=True,
                 )
+                with self.model_runner.jit_warmup_registry.activate():
+                    bind_layer_views(self.model_runner, reserved=True)
                 # Warmup commits blocks as it goes; keep the profiled activation
                 # peak free for the steps it runs.
                 kv_cache = self.model_runner.extensible_kv_cache
