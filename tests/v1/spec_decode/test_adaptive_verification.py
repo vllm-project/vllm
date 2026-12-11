@@ -413,6 +413,34 @@ def test_budget_caps_at_one_rejection_sampler_chunk():
     assert draft_budget <= 1
 
 
+@pytest.mark.parametrize(
+    ("graph_tokens", "max_total_logits", "expected_budget"),
+    [(5, 16, 3), (8, 16, 4), (8, 3, 1)],
+    ids=["graph", "scheduled-drafts", "logits"],
+)
+def test_refill_draft_budget_limits(graph_tokens, max_total_logits, expected_budget):
+    """Refilling a DP-synced graph stops at the tightest of its three limits."""
+    # Any draft is too expensive, so the initial budget is zero.
+    manager = make_manager(
+        np.full((2, 2), 0.9, dtype=np.float32), np.array([1.0] * 3 + [100.0] * 4)
+    )
+    manager._max_total_logits = max_total_logits
+    num_tokens = manager.get_num_tokens(
+        np.array([3, 3]), np.array([2, 2]), np.arange(2)
+    )
+    assert num_tokens == 2
+
+    batch_desc = SimpleNamespace(
+        cg_mode=CUDAGraphMode.FULL, max_query_len=3, num_tokens=graph_tokens
+    )
+    num_tokens = manager.refill_draft_budget(
+        batch_desc, SimpleNamespace(), num_tokens, decode_graph_eligible=True
+    )
+    assert num_tokens == 2 + expected_budget
+    assert manager._batch_budget is not None
+    assert manager._batch_budget[2] == expected_budget
+
+
 def test_zero_budget_rebuilds_cpu_cu_num_logits():
     # When one bonus row per request already overflows a verification chunk, the
     # budget clamps to zero but the batch still needs chunking. Every capacity is
