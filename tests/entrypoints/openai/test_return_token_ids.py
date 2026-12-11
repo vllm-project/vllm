@@ -3,6 +3,7 @@
 
 import pytest
 
+import vllm.envs as envs
 from vllm.tokenizers import get_tokenizer
 
 from ...utils import RemoteOpenAIServer
@@ -224,15 +225,14 @@ async def test_comparison_with_prompt_logprobs_and_logprobs(server):
                 token_id = int(token_str.removeprefix("token_id:"))
                 logprobs_token_ids.append(token_id)
 
-        # When echo=True, the logprobs include both prompt and response tokens
-        # The token_ids field should match the suffix of response portion
-        # The prompt_token_ids should match the prompt portion
-        assert len(completion.choices[0].token_ids) < len(logprobs_token_ids)
-        response_token_ids_length = len(completion.choices[0].token_ids)
-        assert (
-            logprobs_token_ids[-response_token_ids_length:]
-            == completion.choices[0].token_ids
-        )
+        # The Rust frontend keeps the prompt in `text` under echo, so its echo
+        # logprobs still carry the prompt ahead of token_ids. The Python
+        # renderer reports the prompt as `prompt_token_ids` only, so there the
+        # logprobs cover the generated tokens alone.
+        token_ids = completion.choices[0].token_ids
+        assert logprobs_token_ids[-len(token_ids) :] == token_ids
+        if not envs.VLLM_USE_RUST_FRONTEND:
+            assert logprobs_token_ids == token_ids
 
         # Verify tokenizer consistency
         tokenizer = get_tokenizer(tokenizer_name=MODEL_NAME)

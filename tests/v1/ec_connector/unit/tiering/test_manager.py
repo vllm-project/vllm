@@ -487,35 +487,76 @@ def test_restart_restores_exact_bytes_or_recomputes_after_deletion(
         restored.shutdown()
 
 
-@pytest.mark.parametrize("cpu_blocks", [2, 1])
-def test_restart_skips_filesystem_entry_larger_than_cpu_capacity(
-    indexed_scheduler, cpu_blocks
+@pytest.mark.parametrize("cpu_bytes", [127, 128])
+@pytest.mark.parametrize("arrival_prefetch", [False, True])
+def test_restart_with_smaller_cpu_budget_recomputes_oversized_entry(
+    indexed_scheduler, cpu_bytes, arrival_prefetch
 ):
+    """Retain full-block files across restarts, even when promotion cannot fit."""
+    from vllm.distributed.ec_transfer.ec_connector.tiering.layout import (
+        get_ec_entry_path,
+    )
     from vllm.distributed.ec_transfer.ec_connector.tiering.scheduler import (
         ECTieringScheduler,
     )
+    from vllm.v1.core.sched.output import SchedulerOutput
 
-    config = indexed_scheduler._vllm_config
-    ec_config = config.ec_transfer_config
-    assert ec_config is not None
-    block_size = indexed_scheduler._primary.block_size_bytes
-    indexed_scheduler.shutdown()
-    ec_config.ec_connector_extra_config["ec_cpu_bytes"] = cpu_blocks * block_size
+    first = indexed_scheduler
+    config = first._vllm_config
+    entry = first._primary.alloc("persisted", 2, (2, 32))
+    expected = bytes(range(128))
+    views = first._primary.block_views(entry.block_ids)
+    offset = 0
+    for view in views:
+        view[:] = expected[offset : offset + len(view)]
+        offset += len(view)
+    first._primary.mark_ready("persisted")
+    first._tiering_manager.register_cpu_save("persisted", "image", 2)
+    first._tiering_manager.on_cpu_save_completed("persisted")
+    first._filesystem.drain()
+    first._tiering_manager.poll()
+    digest = first._tiering_manager._namespace_digest
+    key = build_ec_cache_key(digest, "persisted", "image", 2, 128)
+    path = get_ec_entry_path(first._filesystem._root_dir, digest, key)
+    assert path.read_bytes() == expected
+    del views, view
+    first.shutdown()
 
+    config.ec_transfer_config.ec_connector_extra_config["ec_cpu_bytes"] = cpu_bytes
     restored = ECTieringScheduler(config)
-    request = image_request("A")
+    manager = restored._tiering_manager
+    filesystem = restored._filesystem
+    assert manager is not None
+    assert filesystem is not None
+    request = image_request("persisted")
+    fits = cpu_bytes == 128
     try:
-        filesystem = restored._filesystem
-        assert filesystem is not None
-        namespace = ECTieringScheduler._build_namespace(config).digest()
-        cache_key = build_ec_cache_key(namespace, "A", "image", 2, 2 * block_size)
-        assert filesystem.contains(cache_key)
-
-        restored.on_new_request(request)
-        filesystem.drain()
-        assert restored.ensure_cache_available(request, 0)
-        assert restored.has_cache_item("A") == (cpu_blocks == 2)
-        assert filesystem.contains(cache_key)
+        assert manager._namespace_digest == digest
+        assert restored._region.num_blocks == cpu_bytes // 64
+        if arrival_prefetch:
+            restored.on_new_request(request)
+        available = restored.ensure_cache_available(request, 0, set())
+        if fits:
+            if not available:
+                filesystem.drain()
+            assert restored.ensure_cache_available(request, 0, set())
+            entry = restored._primary.get("persisted")
+            assert entry is not None
+            assert b"".join(restored._primary.block_views(entry.block_ids)) == expected
+        else:
+            assert available  # Admission proceeds with an encoder cache miss.
+            assert not restored.has_cache_item("persisted")
+            assert not manager.has_pending()
+            assert not restored._cache.has_held_entries()
+        restored.update_state_after_alloc(request, 0)
+        metadata = restored.build_connector_meta(SchedulerOutput.make_empty())
+        assert set(metadata.loads) == ({"persisted"} if fits else set())
+        assert not metadata.saves  # Recomputed oversized results bypass CPU saving.
+        if not fits:
+            assert restored._primary.get("persisted") is None
+            assert not manager.has_pending()
+            assert not restored._cache.has_held_entries()
+        assert path.read_bytes() == expected
     finally:
         restored.request_finished(request)
         restored.shutdown()

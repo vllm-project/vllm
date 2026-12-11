@@ -131,6 +131,7 @@ class ECCPUScheduler:
         # Set at teardown if the data transport may still write into the
         # region; shutdown() then leaves the region mapped.
         self._region_in_use = False
+        self._shutdown_requested = False
         self._compat_hash: str | None = None
         self._first_in_batch = True
         self._transport: Any = None
@@ -1042,7 +1043,6 @@ class ECCPUScheduler:
             )
             n_blocks = self._num_blocks(shape)
             if n_blocks > self._region.num_blocks:
-                # Local encoding can proceed without a CPU cache copy.
                 return
             entry = self._cache.alloc(mm_hash, n_blocks, shape)
             if entry is None and self._publication_pins:
@@ -1133,6 +1133,9 @@ class ECCPUScheduler:
             self._pending_saves = {}
         if self._is_consumer:
             if self._nixl_enabled:
+                # No request was admitted this step, so poll reads here.
+                if self._first_in_batch and self._transport is not None:
+                    self._poll_step()
                 self._promote_completed_reads()
             meta.loads = self._pending_loads
             self._pending_loads = {}
@@ -1187,9 +1190,16 @@ class ECCPUScheduler:
         `ProducerSession.poll_step()`, and a producer's work arrives from a
         remote consumer, so nothing local would otherwise wake it. Without NIXL
         this only has to outlive dispatched saves and loads, so the engine can
-        quiesce once the worker has confirmed them.
+        quiesce once the worker has confirmed them. The keep-alive is dropped
+        once shutdown is requested.
         """
-        return self._nixl_enabled or self._cache.has_held_entries()
+        keep_alive = self._nixl_enabled and not self._shutdown_requested
+        return keep_alive or self._cache.has_held_entries()
+
+    def request_shutdown(self) -> None:
+        self._shutdown_requested = True
+        if self._producer_session is not None:
+            self._producer_session.stop_granting()
 
     def request_finished(
         self, request: "Request"
