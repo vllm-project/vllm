@@ -1267,6 +1267,13 @@ SOURCE_MODELS: dict[str, dict | None] = {
         _ct_args("int", 8, "channel", False), _ct_args("int", 8, "token", True)
     ),
     "ct_int4_weight_only": _ct(_ct_args("int", 4, "group", False, group_size=32)),
+    "ct_fp8_tensor_dynamic": _ct(
+        _ct_args("float", 8, "tensor", False), _ct_args("float", 8, "tensor", True)
+    ),
+    "ct_nvfp4": _ct(
+        _ct_args("float", 4, "tensor_group", False, group_size=16),
+        _ct_args("float", 4, "tensor_group", "local", group_size=16),
+    ),
     "quark_fp8_dynamic": _quark(
         _quark_args("fp8_e4m3", "per_tensor", False),
         _quark_args("fp8_e4m3", "per_tensor", True),
@@ -1298,14 +1305,15 @@ BF16_ONLINE_WEIGHTS = {
 }
 
 
-def _layer_activation(layer) -> str | None:
-    """The activation the layer's kernel runs: what its `FusedMoEQuantConfig`
-    describes, refined by what the experts quantize their input to themselves."""
+def _layer_activation(layer, executed: bool = False) -> str | None:
+    """The activation the layer's `FusedMoEQuantConfig` describes or, with
+    `executed`, the one its kernel runs: the config refined by what the experts
+    quantize their input to themselves."""
     quant_method = layer.routed_experts.quant_method
     quant_config = quant_method.get_fused_moe_quant_config(layer.routed_experts)
     fused_experts = getattr(quant_method.moe_kernel, "fused_experts", None)
     if quant_config is None or quant_config.quant_dtype is None:
-        if fused_experts is None:
+        if not executed or fused_experts is None:
             return None
         # e.g. AITER MXFP4 x MXFP8 experts take BF16 and run MXFP8.
         weight_key = getattr(quant_method, "weight_quant_key", None)
@@ -1313,9 +1321,10 @@ def _layer_activation(layer) -> str | None:
             type(fused_experts).executed_activation_key(weight_key, None)
         )
     if isinstance(quant_config.quant_dtype, str):  # "mxfp4", "mxfp8", "nvfp4"
-        per_token = quant_config.is_per_act_token or getattr(
-            fused_experts, "per_token_activation", False
-        )
+        per_token = quant_config.is_per_act_token
+        if executed and hasattr(fused_experts, "per_token_activation"):
+            # NVFP4 per-token is a kernel kwarg, not in the config.
+            per_token = fused_experts.per_token_activation
         return quant_config.quant_dtype + ("_per_token" if per_token else "")
     dtype = "int8" if quant_config.quant_dtype == torch.int8 else "fp8"
     if quant_config.is_per_act_token:
@@ -1414,6 +1423,10 @@ OVERRIDE_CASES = [
      ValueError, "Unsupported activation quant key: None"),
     ("quark_fp8_static", "fp8_per_token", "triton",
      NotImplementedError, "static activation"),
+    ("ct_fp8_tensor_dynamic", "fp8_per_token", "triton", None, None),
+    ("ct_fp8_tensor_dynamic", "fp8_per_tensor_dynamic", "triton", None, None),
+    ("ct_fp8_tensor_dynamic", "fp8_per_token", "aiter",
+     ValueError, _BACKEND_REJECTS),
     # No INT8 activation but `int8_per_group_32` is addressable by name.
     ("ct_int8_channel_token", None, "triton", ValueError, _BACKEND_REJECTS),
     ("ct_int8_channel_token", "fp8_per_token", "triton",
@@ -1453,7 +1466,40 @@ OVERRIDE_CASES = [
     ("modelopt_nvfp4", None, "emulation", ValueError, _BACKEND_REJECTS),
     ("modelopt_nvfp4", "mxfp8", "emulation",
      ValueError, "Unsupported ModelOpt NVFP4 MoE activation override"),
+    ("ct_nvfp4", "nvfp4_per_token", "emulation", None, None),
+    ("ct_nvfp4", None, "emulation", ValueError, _BACKEND_REJECTS),
 ]
+
+# Quant methods that select a backend for the request but build their kernel
+# from the checkpoint's scheme, as on main (#73640). Keyed by (source,
+# requested activation, --moe-backend).
+_CT_FP8_TENSOR_DYNAMIC = (
+    "compressed-tensors maps a per-tensor dynamic input to the per-block key "
+    "`fp8_per_block_dynamic`, so the layer left alone has no backend; once "
+    "fixed, `per_act_token_quant` still follows `input_quant.strategy`"
+)
+IGNORES_OVERRIDE = {
+    ("ct_fp8_tensor_dynamic", "fp8_per_token", "triton"): _CT_FP8_TENSOR_DYNAMIC,
+    ("ct_fp8_tensor_dynamic", "fp8_per_tensor_dynamic", "triton"):
+        _CT_FP8_TENSOR_DYNAMIC,
+    ("ct_fp8_tensor_dynamic", "fp8_per_token", "aiter"): _CT_FP8_TENSOR_DYNAMIC,
+    ("ct_nvfp4", "nvfp4_per_token", "emulation"):
+        "compressed-tensors NVFP4 derives `per_token_activation` from the "
+        "checkpoint's key, not the request: it runs per-tensor static scales",
+}
+
+# The experts run the requested activation, but `FusedMoEQuantConfig` does not
+# describe it (#65760, #71895). Keyed by (source, activation, --moe-backend).
+CONFIG_GAPS = {
+    ("bf16_online_mxfp4", "mxfp8", "aiter"): "AITER MXFP4 x MXFP8 has a W4A16 config",
+    ("quark_mxfp4", "mxfp8", "aiter"): "AITER MXFP4 x MXFP8 has a W4A16 config",
+    ("quark_mxfp4_weight_only", "mxfp8", "aiter"):
+        "AITER MXFP4 x MXFP8 has a W4A16 config",
+    ("modelopt_nvfp4", "nvfp4_per_token", "emulation"):
+        "NVFP4 per-token is a kernel kwarg, not in the config",
+    ("ct_nvfp4", "nvfp4_per_token", "emulation"):
+        "NVFP4 per-token is a kernel kwarg, not in the config",
+}
 
 # Readers of the request that ignore the layer's `ignore`/`targets` scope, as on
 # main. Keyed by (source, requested activation, --moe-backend, use_targets).
@@ -1492,6 +1538,8 @@ def test_moe_activation_override_reaches_the_kernel(
     if case in IGNORES_LAYER_SCOPE:
         xfail = pytest.mark.xfail(reason=IGNORES_LAYER_SCOPE[case], strict=True)
         request.applymarker(xfail)
+    if (reason := IGNORES_OVERRIDE.get(case[:3])) is not None:
+        request.applymarker(pytest.mark.xfail(reason=reason, strict=True))
     if "aiter" in moe_backend:
         if not current_platform.is_rocm():
             pytest.skip("AITER MoE kernels are ROCm only.")
@@ -1546,5 +1594,11 @@ def test_moe_activation_override_reaches_the_kernel(
                 layer = _build_moe_layer(quantization_config, prefix)
                 quant_method = layer.routed_experts.quant_method
                 # e.g. `--moe-backend aiter` selects `AITER_MXFP4_MXFP8`.
-                assert moe_backend.upper() in _backend(quant_method), prefix
-                assert _layer_activation(layer) == activation, prefix
+                assert moe_backend.upper() in (_backend(quant_method) or ""), prefix
+                assert _layer_activation(layer, executed=True) == activation, prefix
+                described = _layer_activation(layer)
+                if (gap := CONFIG_GAPS.get(case[:3])) is not None:
+                    # A fixed gap must be removed from `CONFIG_GAPS`.
+                    assert described != activation, prefix
+                    pytest.xfail(gap)
+                assert described == activation, prefix
