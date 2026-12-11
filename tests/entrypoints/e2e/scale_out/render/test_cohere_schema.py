@@ -3,11 +3,11 @@
 
 """Cohere request-schema validation through the GPU-less render server."""
 
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
-from transformers import Cohere2Config
+from transformers import Cohere2Config, PreTrainedTokenizerBase
 
 from tests.utils import RemoteLaunchRenderServer
 from vllm.tokenizers import get_tokenizer
@@ -26,7 +26,7 @@ def cohere_schema_server(request, tmp_path_factory):
         num_attention_heads=4,
         num_key_value_heads=4,
     ).save_pretrained(model_dir)
-    tokenizer = get_tokenizer(MODEL_NAME)
+    tokenizer = cast(PreTrainedTokenizerBase, get_tokenizer(MODEL_NAME))
     tokenizer.chat_template = (
         "{% for message in messages %}{{ message['content'] }}{% endfor %}"
     )
