@@ -138,7 +138,8 @@ guide: |
   ### Long-context (YaRN, up to 512K)
 
   The base config sets `max_position_embeddings = 262144`. For longer contexts,
-  override the RoPE config to enable YaRN:
+  set `text_config.max_position_embeddings` to the requested 512000 tokens.
+  YaRN still uses the original training length of 262144.
 
   ```bash
   vllm serve internlm/Intern-S2-Preview \
@@ -148,7 +149,7 @@ guide: |
     --reasoning-parser qwen3 \
     --enable-auto-tool-choice \
     --tool-call-parser qwen3_coder \
-    --hf-overrides '{"text_config": {"rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10], "rope_type": "yarn", "rope_theta": 10000000, "partial_rotary_factor": 0.25, "factor": 4.0, "original_max_position_embeddings": 262144}}}'
+    --hf-overrides '{"text_config": {"max_position_embeddings": 512000, "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10], "rope_type": "yarn", "rope_theta": 10000000, "partial_rotary_factor": 0.25, "factor": 4.0, "original_max_position_embeddings": 262144}}}'
   ```
 
   ## Client Usage
