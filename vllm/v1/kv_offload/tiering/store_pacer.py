@@ -122,8 +122,9 @@ class StoreWindow:
 
         """
         self._restarting = False
-        if in_flight == 0:
+        if in_flight == 0 and self._refilling:
             self._refilling = False
+            self._round.clear()
 
     def on_slice_done(
         self, elapsed_s: float, size_bytes: int, sent_in_flight: int
@@ -265,6 +266,7 @@ class _PacedJob:
     success: bool = True
     transfer_time: float | None = None
     transfer_bytes: int = 0
+    finished_at: float | None = None
 
     @property
     def done(self) -> bool:
@@ -349,10 +351,11 @@ class StorePacer:
         has_reads = bool(self._loads) or self._lookup_retried
         self._lookup_retried = False
         newly_sent: list[_SentSlice] = []
+        sync_failed = 0
         while self._queue:
             catching_up = self._queued_keys > self._yield_max
-            n = len(self._in_flight)
-            allowed = self._window.slices_allowed(n)
+            in_flight = len(self._in_flight)
+            allowed = self._window.slices_allowed(in_flight)
             restarting = self._window.restarting
             if has_reads:
                 # Reads go first; past the yield limit one slice stays in
@@ -363,10 +366,12 @@ class StorePacer:
                 cap = max(1 + excess // self._catch_up_step, allowed)
                 if catching_up:
                     cap = min(cap, self._catch_up_max)
-            if n >= cap:
+            if in_flight + sync_failed >= cap:
                 break
             sent = self._send_slice(catching_up)
-            if not (catching_up or restarting) and sent:
+            if len(self._in_flight) == in_flight:
+                sync_failed += 1
+            elif not (catching_up or restarting) and sent:
                 newly_sent.append(sent)
         # Catch-up slices share the tier, so slices sent beside them say
         # nothing about the window's own throughput.
@@ -382,19 +387,37 @@ class StorePacer:
         success: bool,
         transfer_time: float | None,
         transfer_bytes: int | None,
+        finished_at: float | None = None,
     ) -> None:
         sent = self._in_flight.pop(store_slice)
         paced = sent.paced
         paced.slices_in_flight -= 1
         paced.success = paced.success and success
+        if not success and paced.next_key < len(paced.keys):
+            self._queued_keys -= len(paced.keys) - paced.next_key
+            paced.next_key = len(paced.keys)
+            assert self._queue[0] is paced
+            self._queue.popleft()
         if transfer_time is not None:
             paced.transfer_time = (paced.transfer_time or 0.0) + transfer_time
+        if finished_at is not None:
+            paced.finished_at = (
+                finished_at
+                if paced.finished_at is None
+                else max(paced.finished_at, finished_at)
+            )
+        expected_bytes = len(store_slice.keys) * self._block_size_bytes
         if transfer_bytes is None:
-            transfer_bytes = len(store_slice.keys) * self._block_size_bytes
+            transfer_bytes = expected_bytes
         paced.transfer_bytes += transfer_bytes
-        if success and sent.sent_in_flight is not None:
+        if (
+            success
+            and sent.sent_in_flight is not None
+            and transfer_bytes == expected_bytes
+        ):
+            done_at = finished_at if finished_at is not None else time.monotonic()
             self._window.on_slice_done(
-                time.monotonic() - sent.sent_at, transfer_bytes, sent.sent_in_flight
+                done_at - sent.sent_at, transfer_bytes, sent.sent_in_flight
             )
         self._window.on_store_done(len(self._in_flight))
         if paced.done:
@@ -438,6 +461,8 @@ class StorePacer:
         paced.slices_in_flight += 1
         self._in_flight[store_slice] = sent
         self._submit_slice(store_slice)
+        if store_slice not in self._in_flight:
+            return None
         return sent if stop - start == STORE_SLICE_MAX_KEYS else None
 
     def _finish(self, paced: _PacedJob) -> None:
@@ -447,5 +472,6 @@ class StorePacer:
                 success=paced.success,
                 transfer_time=paced.transfer_time,
                 transfer_bytes=paced.transfer_bytes,
+                finished_at=paced.finished_at,
             )
         )

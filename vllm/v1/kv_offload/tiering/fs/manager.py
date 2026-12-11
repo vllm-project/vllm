@@ -325,8 +325,9 @@ class FileSystemTierManager(SecondaryTierManager):
         if self._job_errors:
             # Raise allocation errors in scheduler thread.
             raise next(iter(self._job_errors.values()))
-        finished = []
-        for token, success, transfer_time in self._pool.get_finished():
+        results = []
+        for done in self._pool.get_finished():
+            token = done.job_id
             block_count = self._job_block_counts.pop(token, None)
             transfer_bytes = (
                 block_count * self._block_size if block_count is not None else None
@@ -334,23 +335,28 @@ class FileSystemTierManager(SecondaryTierManager):
             if isinstance(token, StoreSlice):
                 assert self._store_pacer is not None
                 self._store_pacer.on_slice_finished(
-                    token, success, transfer_time, transfer_bytes
+                    token,
+                    done.success,
+                    done.transfer_time,
+                    transfer_bytes,
+                    done.finished_at,
                 )
                 continue
-            finished.append(
+            results.append(
                 JobResult(
                     job_id=token,
-                    success=success,
-                    transfer_time=transfer_time,
+                    success=done.success,
+                    transfer_time=done.transfer_time,
                     transfer_bytes=transfer_bytes,
+                    finished_at=done.finished_at,
                 )
             )
         if self._store_pacer is not None:
-            for result in finished:
+            for result in results:
                 self._store_pacer.on_load_finished(result.job_id)
-            finished.extend(self._store_pacer.take_finished())
+            results.extend(self._store_pacer.take_finished())
 
-        for result in finished:
+        for result in results:
             job_id, success = result.job_id, result.success
             job = self._store_jobs.pop(job_id, None)
             if job is not None and success:
@@ -382,7 +388,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 failed = load_keys[num_succeeded:]
                 self._lookup_manager.mark_miss(failed)
                 result.successful_keys = tuple(successful) if successful else None
-        return finished
+        return results
 
     @override
     def take_events(self) -> Iterable[OffloadingEvent]:

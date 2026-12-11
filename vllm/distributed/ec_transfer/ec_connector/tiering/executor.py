@@ -71,7 +71,7 @@ class ECFileIOExecutor:
         if n_read_threads <= 0 or n_write_threads <= 0:
             raise ValueError("filesystem I/O thread counts must be positive")
 
-        self._pool = DualQueueThreadPool(
+        self._pool: DualQueueThreadPool[int] = DualQueueThreadPool(
             n_read_threads=n_read_threads,
             n_write_threads=n_write_threads,
             thread_name_prefix="vllm_ec_fs",
@@ -241,18 +241,18 @@ class ECFileIOExecutor:
             self._shutdown = True
 
     def _collect_completed(self) -> None:
-        for job_id, success, _ in self._pool.get_finished():
-            job = self._pending.pop(job_id, None)
+        for finished in self._pool.get_finished():
+            job = self._pending.pop(finished.job_id, None)
             if job is None:
                 continue
             self._decrement_pending(job.operation, job.file_size_bytes)
             assert job.start_time is not None
             self._completed.append(
                 ECFileIOCompletion(
-                    job_id=job_id,
+                    job_id=finished.job_id,
                     operation=job.operation,
                     cache_key=job.cache_key,
-                    success=success,
+                    success=finished.success,
                     file_size_bytes=job.file_size_bytes,
                     submit_time=job.submit_time,
                     queue_time=job.start_time - job.submit_time,

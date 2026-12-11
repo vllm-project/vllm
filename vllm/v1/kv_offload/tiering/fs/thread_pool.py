@@ -11,7 +11,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
-from typing import Generic, TypeVar
+from typing import Generic, NamedTuple, TypeVar
 
 from vllm.logger import init_logger
 
@@ -19,6 +19,14 @@ logger = init_logger(__name__)
 
 # Caller's token for a job, handed back unchanged on completion.
 T = TypeVar("T")
+
+
+class FinishedJob(NamedTuple, Generic[T]):
+    job_id: T
+    success: bool
+    transfer_time: float
+    # `time.monotonic()` when the job's last task finished.
+    finished_at: float
 
 
 class JobState(Generic[T]):
@@ -82,7 +90,7 @@ class DualQueueThreadPool(Generic[T]):
         self._idle = threading.Condition(lock)
         self._stop = False
         self._threads: list[threading.Thread] = []
-        self._finished_q: deque[tuple[T, bool, float]] = deque()
+        self._finished_q: deque[FinishedJob[T]] = deque()
         self._inflight_jobs = 0  # guarded by _condition
 
         for i in range(n_read_threads):
@@ -133,7 +141,7 @@ class DualQueueThreadPool(Generic[T]):
                 self._store_q.append((fn, state))
             self._condition.notify(n_tasks)
 
-    def get_finished(self) -> list[tuple[T, bool, float]]:
+    def get_finished(self) -> list[FinishedJob[T]]:
         # No lock needed: deque is thread-safe for concurrent append/popleft,
         # and the manager is the sole popper.
         jobs = []
@@ -195,8 +203,11 @@ class DualQueueThreadPool(Generic[T]):
                 )
 
             if job_finished:
+                finished = FinishedJob(
+                    state.job_id, success, total_time, start_time + transfer_time
+                )
                 with self._condition:
-                    self._finished_q.append((state.job_id, success, total_time))
+                    self._finished_q.append(finished)
                     self._inflight_jobs -= 1
                     if self._inflight_jobs == 0:
                         self._idle.notify_all()
