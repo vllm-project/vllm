@@ -39,7 +39,12 @@ from vllm.model_executor.layers.quantization.online.base import (
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
-from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsLoRA
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
+    SupportsExpertReplicas,
+    SupportsLoRA,
+)
 from vllm.model_executor.models.llama import LlamaForCausalLM, LlamaMLP, LlamaModel
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -81,7 +86,13 @@ from vllm.transformers_utils.configs.muse_spark import (
 
 from . import fp8_dense
 from . import ulysses_sp as usp
-from .decode_moe import MuseSparkDecodeMoE
+from .decode_moe import MuseSparkDecodeMoE, prequant_split_replicas
+from .expert_replicas import (
+    PREFILL_SPLIT_MIN_TOKENS,
+    ExpertReplicaPlan,
+    LayerExpertReplicas,
+    attach_expert_replicas,
+)
 from .mono import MuseSparkMono, maybe_attach_mono
 from .muse_moe_runner import (
     MuseMoERunner,
@@ -93,6 +104,7 @@ from .muse_moe_runner import (
 from .ops import fp8_a2a
 from .ops.fused_norm_expand import fused_rmsnorm_expand
 from .ops.fused_qk_norm_rope_kv import rocm_fused_qk_norm_rope_kv_insert
+from .ops.prefill_replicas import split_routes
 from .ops.router_bf16x3 import (
     router_bf16x3_gemm,
     split_fp32_to_bf16x3,
@@ -285,7 +297,7 @@ class MuseSparkTorchLinearMethod(UnquantizedLinearMethod):
         return F.linear(x, layer.weight, bias)
 
 
-class MuseSparkMoE(nn.Module):
+class MuseSparkMoE(nn.Module, WeightReloadValidator):
     post_norm_routed_experts_cls = MuseSparkRoutedExperts
     post_norm_runner_cls = MuseMoERunner
 
@@ -421,6 +433,15 @@ class MuseSparkMoE(nn.Module):
             reduce_results=not self.defer_reduce,
         )
         self.decode_moe = MuseSparkDecodeMoE.create(self)
+        # Set after weight loading when expert replicas are configured.
+        self.expert_replicas: LayerExpertReplicas | None = None
+
+    def validate_weight_reload(self) -> None:
+        if self.expert_replicas is not None:
+            raise RuntimeError(
+                "Muse Spark expert replicas are copied once at load and cannot "
+                "follow a weight reload; restart without expert_replica_config."
+            )
 
     def _load_router_weight(
         self, param: nn.Parameter, loaded_weight: torch.Tensor
@@ -498,14 +519,8 @@ class MuseSparkMoE(nn.Module):
     ) -> torch.Tensor:
         if self.pooler is not None:
             hidden_states = self.pool_projection(hidden_states, fp8_act)
-        if (
-            isinstance(shard, UlyssesShard)
-            and self._experts_take_expanded_input
-            and issubclass(
-                self.experts.routed_experts.quant_method.experts_cls,
-                MuseSparkAiterMxfp4Experts,
-            )
-        ):
+        if self._gathers_mxfp4(shard):
+            assert isinstance(shard, UlyssesShard)
             return self._gather_mxfp4(hidden_states, shard)
         if shard is not None:
             hidden_states = shard.gather(hidden_states)
@@ -536,10 +551,50 @@ class MuseSparkMoE(nn.Module):
         )
         k = weights.shape[1]
         packed = usp.gather_bytes(torch.cat([weights.view(torch.int32), ids], 1), shard)
+        ids = packed[:, k:].contiguous()
+        replicas = self._split_replicas(shard)
+        if replicas is not None:
+            logger.info_once("Muse Spark MoE: prefill routes split over replicas.")
+            assert replicas.split is not None
+            ids = split_routes(replicas.split, ids)
         self.moe_router.set_precomputed_routes(
-            packed[:, :k].contiguous().view(torch.float32), packed[:, k:].contiguous()
+            packed[:, :k].contiguous().view(torch.float32), ids
         )
         return logits.new_empty(()).expand(shard.num_tokens, logits.shape[1])
+
+    def _gathers_mxfp4(self, shard: TokenShard | None) -> bool:
+        """Whether the step gathers pre-quantized MXFP4 expert inputs."""
+        return (
+            isinstance(shard, UlyssesShard)
+            and self._experts_take_expanded_input
+            and issubclass(
+                self.experts.routed_experts.quant_method.experts_cls,
+                MuseSparkAiterMxfp4Experts,
+            )
+        )
+
+    def _split_replicas(self, shard: TokenShard) -> LayerExpertReplicas | None:
+        """The expert replicas the step's routes are split over, if any (the
+        same on every rank): only on steps whose pre-quantized rows take the
+        native-routes experts, which run the copies. Captured routes keep their
+        logical ids."""
+        if (
+            self.expert_replicas is None
+            or self.expert_replicas.ring1
+            or shard.num_tokens < PREFILL_SPLIT_MIN_TOKENS
+            or self.moe_router.capture_fn is not None
+            or not self._gathers_mxfp4(shard)
+        ):
+            return None
+        routed = self.experts.routed_experts
+        return prequant_split_replicas(
+            self.expert_replicas,
+            shard.num_tokens,
+            self.top_k,
+            routed.w13_weight,
+            routed.moe_config.hidden_dim,
+            routed.expert_map,
+        )
 
     def _gather_mxfp4(self, pooled: torch.Tensor, shard: UlyssesShard) -> torch.Tensor:
         """Pre-expert norm and MXFP4 quantization on the token shard, then gather the
@@ -557,6 +612,7 @@ class MuseSparkMoE(nn.Module):
             usp.gather_bytes(a1, shard).view(torch.float4_e2m1fn_x2),
             usp.gather_bytes(a1_scale, shard).view(torch.float8_e8m0fnu),
             local_index=self.experts.routed_experts._expert_map,
+            replicas=self._split_replicas(shard),
         )
         return placeholder
 
@@ -1560,7 +1616,9 @@ class MuseSparkModel(LlamaModel):
         return output
 
 
-class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
+class MuseSparkForCausalLM(
+    LlamaForCausalLM, SupportsLoRA, MixtureOfExperts, SupportsExpertReplicas
+):
     model_cls = MuseSparkModel
     decoder_layer_cls = MuseSparkDecoderLayer
     supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (
@@ -1604,8 +1662,11 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
             )
         if layer_type is None:
             layer_type = self.decoder_layer_cls
+        # Validated before the layers allocate anything.
+        expert_replica_plan = ExpertReplicaPlan.from_vllm_config(vllm_config)
 
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=layer_type)
+        self.expert_replica_plan = expert_replica_plan
         if isinstance(vllm_config.quant_config, OnlineQuantizationConfig):
             _reject_online_quantized_linears(self)
         self.vllm_config = vllm_config
@@ -1770,6 +1831,7 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         # quant finalize, which runs between load_weights and this hook. The
         # monokernel also needs the cached coefficients and the folded router
         # weights from above.
+        attach_expert_replicas(self)
         maybe_attach_mono(self)
         if self.model.ulysses_prefill:
             # Built here rather than on the first Ulysses step, so that the KV
