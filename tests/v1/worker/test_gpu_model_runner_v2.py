@@ -767,6 +767,94 @@ def test_dummy_inputs_embeds_holds_random_input_id_embeddings(multimodal):
     torch.testing.assert_close(state.dummy_inputs_embeds(5), expected)
 
 
+def test_profile_inputs_embeds_merges_live_dummy_encoder_outputs():
+    """Startup profiling must exercise the serving multimodal embedding merge
+    while dummy encoder outputs are live in the encoder cache, bounded by
+    scheduled tokens.
+    """
+    from vllm.multimodal.utils import get_mm_embedding_modality_masks
+    from vllm.v1.worker.utils import build_dummy_profile_mm_embeddings
+
+    hidden_size = 8
+    encoder_outputs = {
+        "tmp_0": torch.ones(4, hidden_size),
+        "tmp_1": torch.full((4, hidden_size), 2.0),
+        "tmp_residency": torch.zeros(10, hidden_size),
+    }
+
+    # Exceeding num_tokens (6 < 8) truncates cleanly and ignores tmp_residency.
+    built = build_dummy_profile_mm_embeddings(
+        encoder_outputs, num_items=2, modality="image", num_tokens=6
+    )
+    assert built is not None
+    mm_embeds, is_mm_embed = built
+    assert [e.shape[0] for e in mm_embeds] == [4, 2]
+    assert is_mm_embed.tolist() == [True] * 6
+    masks = get_mm_embedding_modality_masks(mm_embeds, is_mm_embed)
+    assert masks is not None and masks["image"].tolist() == [True] * 6
+
+    # Also verify DefaultModelState.profile_inputs_embeds exercises embed_input_ids.
+    model_config = ModelConfig(
+        model="facebook/opt-125m", dtype="float32", enable_prompt_embeds=True
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=4,
+            max_num_batched_tokens=16,
+            max_model_len=64,
+            is_encoder_decoder=False,
+        ),
+    )
+    dim = model_config.get_inputs_embeds_size()
+    calls: list[tuple[int, int, int]] = []
+
+    class _MMRecordingModel(_EmbeddingModel):
+        def embed_input_ids(
+            self,
+            input_ids: torch.Tensor,
+            multimodal_embeddings=None,
+            *,
+            is_multimodal=None,
+        ) -> torch.Tensor:
+            out = super().embed_input_ids(input_ids)
+            if multimodal_embeddings is not None and is_multimodal is not None:
+                calls.append(
+                    (
+                        input_ids.shape[0],
+                        sum(e.shape[0] for e in multimodal_embeddings),
+                        int(is_multimodal.sum().item()),
+                    )
+                )
+                out[is_multimodal] = torch.cat(multimodal_embeddings, dim=0)
+            return out
+
+    model = _MMRecordingModel(32, dim)
+    encoder_cache = EncoderCache()
+    state = DefaultModelState(vllm_config, model, encoder_cache, torch.device("cpu"))
+    encoder_cache.encoder_outputs["tmp_0"] = torch.ones(3, dim)
+    encoder_cache.encoder_outputs["tmp_1"] = torch.full((3, dim), 2.0)
+    state.encoder_runner._dummy_profile_modality = "image"
+    state.encoder_runner._dummy_profile_num_items = 2
+
+    input_batch = SimpleNamespace(
+        num_tokens=8,
+        num_tokens_after_padding=10,
+        input_ids=torch.zeros(10, dtype=torch.long),
+    )
+    with torch.inference_mode():
+        merged = state.profile_inputs_embeds(input_batch)
+
+    assert merged is not None
+    assert merged.shape == (10, dim)
+    assert calls == [(8, 6, 6)]
+    torch.testing.assert_close(merged[:3], torch.ones(3, dim))
+    torch.testing.assert_close(merged[3:6], torch.full((3, dim), 2.0))
+
+    encoder_cache.reset_encoder_cache()
+    assert state.profile_inputs_embeds(input_batch) is None
+
+
 def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner = gpu_model_runner_for_requests
     slots = runner.req_states.req_id_to_index

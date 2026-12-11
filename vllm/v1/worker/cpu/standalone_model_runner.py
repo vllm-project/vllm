@@ -1099,9 +1099,15 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = None
         if self.uses_inputs_embeds and self.is_first_pp_rank:
             if dummy_run:
-                inputs_embeds = self.model_state.dummy_inputs_embeds(
-                    input_batch.num_tokens_after_padding
+                inputs_embeds = (
+                    self.model_state.profile_inputs_embeds(input_batch)
+                    if is_profile
+                    else None
                 )
+                if inputs_embeds is None:
+                    inputs_embeds = self.model_state.dummy_inputs_embeds(
+                        input_batch.num_tokens_after_padding
+                    )
             else:
                 scheduled_encoder_inputs = scheduler_output.scheduled_encoder_inputs
                 with self.ec_connector.maybe_get_output(

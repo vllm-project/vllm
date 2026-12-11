@@ -789,6 +789,50 @@ def reserve_encoder_cache_residency(
     return encoder_cache_size * bytes_per_token
 
 
+def build_dummy_profile_mm_embeddings(
+    encoder_outputs: Mapping[str, torch.Tensor],
+    num_items: int,
+    modality: str | None,
+    num_tokens: int,
+    *,
+    pin_memory: bool = False,
+) -> tuple[list[torch.Tensor], torch.Tensor] | None:
+    """Build dummy multimodal embeddings and mask for startup profiling.
+
+    Uses the temporary encoder outputs populated during `profile_encoder_cache`,
+    truncated to fit within `num_tokens` (the scheduled dummy batch size).
+    """
+    if num_tokens <= 0 or num_items <= 0 or modality is None:
+        return None
+
+    from vllm.multimodal.utils import set_mm_embedding_modality
+
+    is_mm_embed = torch.zeros(
+        num_tokens,
+        dtype=torch.bool,
+        device="cpu",
+        pin_memory=pin_memory,
+    )
+    mm_embeds: list[torch.Tensor] = []
+    offset = 0
+    for i in range(num_items):
+        if offset >= num_tokens:
+            break
+        output = encoder_outputs.get(f"tmp_{i}")
+        if output is None or output.shape[0] == 0:
+            continue
+        emb = output[: num_tokens - offset]
+        end = offset + emb.shape[0]
+        set_mm_embedding_modality(emb, modality, (offset, end, None))
+        is_mm_embed[offset:end] = True
+        mm_embeds.append(emb)
+        offset = end
+
+    if not mm_embeds:
+        return None
+    return mm_embeds, is_mm_embed
+
+
 def request_memory(
     init_snapshot: MemorySnapshot,
     cache_config: CacheConfig,

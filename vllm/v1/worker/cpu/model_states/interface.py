@@ -129,6 +129,12 @@ class ModelState(ABC):
         """Pre-allocated inputs_embeds buffer for dummy runs (contents unused)."""
         return None
 
+    def profile_inputs_embeds(self, input_batch: InputBatch) -> torch.Tensor | None:
+        """Prepare `inputs_embeds` during startup profiling, exercising any
+        multimodal embedding merge while dummy encoder outputs are live.
+        """
+        return None
+
     def execute_mm_encoder(
         self, scheduled_encoder_inputs: dict[str, list[int]]
     ) -> None:
