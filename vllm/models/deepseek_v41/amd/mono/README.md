@@ -109,7 +109,9 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
 - `draft_head.py`: with greedy drafts, the 5 Markov positions run vocab-sharded
   in one Triton launch (each rank's lm_head shard, the bias of the previous
   token, a cross-rank argmax by tagged words in peer memory). Probabilistic
-  drafts keep `ops/fused_markov.py`.
+  drafts at TP8 run the same way in `draft_head_sampled.py` (vLLM's keyed
+  Gumbel noise, tagged 64-bit words, the full-vocabulary draft logits staged
+  from the peers' shards); other TP sizes keep `ops/fused_markov.py`.
 - `draft_embed.py`: the block's embedding as one launch that reads each token's
   row from the owner rank's vocab shard in peer memory, writing the rows and
   the hc_mult streams. Where it does not apply, the draft takes the target's

@@ -84,6 +84,8 @@ steps:
     pytest -v -s
     "tests/models/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_ds_mla]"
     "tests/models/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_e4m3]"
+  # the vocab-sharded probabilistic Markov head against fused_markov at TP8
+  - pytest -v -s "tests/models/test_dsv41_mono_numerics.py::test_sampled_markov_head_matches_fused_markov[8]"
   - >-
     pytest -v -s
     "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[auto-8-8]"

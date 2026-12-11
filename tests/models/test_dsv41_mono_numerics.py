@@ -1232,3 +1232,207 @@ def test_largestep_hook_matches_moe(
 
     monkeypatch.setenv(LS_CASE, f"{rows},{int(image)}")
     multi_process_parallel(monkeypatch, tp, 1, _largestep_hook)
+
+
+# ------------------------------------ DSpark probabilistic Markov head, sharded
+
+MK_VOCAB, MK_RANK, MK_STEPS, MK_REQS = 129280, 256, 5, 16
+# (rows, temperatures cycled over the rows); the row counts change between
+# launches of one head, so lanes a launch leaves unwritten are exercised
+MK_CASES = [
+    (1, (1.0,)),
+    (5, (0.0, 0.7, 1.0, 1.3, 0.25)),
+    (3, (0.0,)),
+    (8, (1.0, 0.0, 0.6, 1.0, 2.0, 0.9, 1.0, 0.0)),
+    (2, (0.8, 1.0)),
+]
+MK_REPEATS = int(os.environ.get("DSV41_MARKOV_REPEATS", "3"))
+
+
+def _markov_inputs(rows: int, temps, g, device):
+    """One draft step's inputs, the same on every rank (one generator)."""
+    n = rows * MK_STEPS
+    base = (torch.randn(n, MK_VOCAB, generator=g, device=device) * 2).bfloat16()
+    req = torch.randperm(MK_REQS, generator=g, device=device)[:rows]
+    idx_map = req[:, None].repeat(1, MK_STEPS).contiguous()
+    pos = torch.randint(1, 1 << 20, (rows, 1), generator=g, device=device)
+    sample_pos = (pos + torch.arange(MK_STEPS, device=device)).contiguous()
+    temperature = torch.zeros(MK_REQS, dtype=torch.float32, device=device)
+    temperature[req] = torch.tensor(
+        [temps[i % len(temps)] for i in range(rows)], device=device
+    )
+    seeds = torch.randint(-(1 << 62), 1 << 62, (MK_REQS,), generator=g, device=device)
+    input_ids = torch.randint(MK_VOCAB, (64,), generator=g, device=device)
+    anchor = torch.randperm(64, generator=g, device=device)[:rows].contiguous()
+    return base, idx_map, sample_pos, temperature, seeds, input_ids, anchor
+
+
+def _fused_markov_reference(w1, w2, base, idx_map, sample_pos, temperature,
+                            seeds, input_ids, anchor, rows):  # fmt: skip
+    """fused_markov's kernels over the full vocabulary: (tokens, cache)."""
+    from vllm.models.deepseek_v41.amd.ops import fused_markov as fm
+    from vllm.triton_utils import triton
+
+    device = base.device
+    tokens = torch.full((MK_REQS, MK_STEPS + 1), -7, dtype=torch.int64, device=device)
+    cache = torch.full(
+        (MK_REQS, MK_STEPS, MK_VOCAB), -3.0, dtype=torch.bfloat16, device=device
+    )
+    bufs = fm._scratch(device, MK_VOCAB, False)
+    nb = triton.cdiv(MK_VOCAB, fm.BLOCK)
+    logits = base.view(rows, MK_STEPS, MK_VOCAB)
+    for step in range(MK_STEPS):
+        prev_max, prev_arg = bufs[(step + 1) % 2]
+        out_max, out_arg = bufs[step % 2]
+        fm._markov_step_kernel[(nb,)](
+            prev_max, prev_arg, input_ids, anchor, tokens, tokens.stride(0), w1,
+            w2, logits[:, step], logits.stride(0), cache, cache.stride(0),
+            cache.stride(1), idx_map, idx_map.stride(0), sample_pos,
+            sample_pos.stride(0), temperature, seeds, out_max, out_arg,
+            MK_VOCAB, nb, STEP=step, ROWS=rows, RANK=MK_RANK, BLOCK=fm.BLOCK,
+            K_CHUNK=fm.K_CHUNK, BLOCKS_POW2=triton.next_power_of_2(nb),
+            USE_FP64=False, num_warps=fm.NUM_WARPS,
+        )  # fmt: skip
+    last_max, last_arg = bufs[(MK_STEPS - 1) % 2]
+    fm._markov_last_kernel[(rows,)](
+        last_max, last_arg, tokens, tokens.stride(0), nb, STEP=MK_STEPS - 1,
+        BLOCKS_POW2=triton.next_power_of_2(nb),
+    )  # fmt: skip
+    return tokens, cache
+
+
+def _check_sampled_markov(rank: int, tp: int, device) -> None:
+    """The sharded probabilistic head against fused_markov on the same inputs:
+    the same draft tokens and the same draft logits cache, bit for bit, at
+    temperature 0 (greedy rows) and above; in eager launches and in CUDA graph
+    replays with skewed ranks; and a rank that never arrives makes the others
+    time out into the sticky error word, not hang."""
+    from vllm.distributed import get_tp_group
+    from vllm.models.deepseek_v41.amd.mono import draft_head as greedy
+    from vllm.models.deepseek_v41.amd.mono import draft_head_sampled as dhs
+
+    group = get_tp_group().cpu_group
+    per = MK_VOCAB // tp
+    shards = [(p * per, per) for p in range(tp)]
+    vstart, nvalid = shards[rank]
+    g = torch.Generator(device=device).manual_seed(1234)
+    w1 = (torch.randn(MK_VOCAB, MK_RANK, generator=g, device=device) * 0.1).bfloat16()
+    w2 = (torch.randn(MK_VOCAB, MK_RANK, generator=g, device=device) * 0.1).bfloat16()
+    head = dhs.ShardedSampledMarkovHead(
+        group, rank, tp, device, shards, MK_VOCAB, MK_STEPS
+    )
+    ghead = greedy.ShardedMarkovHead(group, rank, tp, device, vstart, nvalid, MK_STEPS)
+    greedy_rows = greedy_same = 0
+    for rep in range(MK_REPEATS):
+        for rows, temps in MK_CASES:
+            ins = _markov_inputs(rows, temps, g, device)
+            base, idx_map, sample_pos, temperature, seeds, input_ids, anchor = ins
+            ref_tokens, ref_cache = _fused_markov_reference(w1, w2, *ins, rows)
+            tokens = torch.full_like(ref_tokens, -7)
+            cache = torch.full_like(ref_cache, -3.0)
+            # the shard as a view of the full rows (stride = vocabulary)
+            local = base[:, vstart : vstart + nvalid]
+            # ranks out of step, a different one late each launch
+            torch.cuda._sleep((rank + rows + rep) % tp * MAX_SKEW_CYCLES // tp)
+            head.launch(
+                local, w1, w2, input_ids, anchor, tokens, cache, idx_map,
+                sample_pos, temperature, seeds, rows,
+            )  # fmt: skip
+            torch.accelerator.synchronize()
+            case = f"TP{tp} rank {rank} rep {rep} rows {rows}"
+            assert int(head.state[dhs.ERR]) == 0, case
+            assert torch.equal(
+                tokens[:rows, :MK_STEPS], ref_tokens[:rows, :MK_STEPS]
+            ), (
+                f"{case}: tokens {tokens[:rows, :MK_STEPS].tolist()} != "
+                f"{ref_tokens[:rows, :MK_STEPS].tolist()}"
+            )
+            req = idx_map[:, 0]
+            got, want = cache[req], ref_cache[req]
+            bad = (got.view(torch.int16) != want.view(torch.int16)).sum().item()
+            assert bad == 0, f"{case}: {bad} draft logits differ"
+            # untouched requests keep their fill
+            others = torch.ones(MK_REQS, dtype=torch.bool, device=device)
+            others[req] = False
+            assert bool((cache[others] == -3.0).all()), case
+            # temperature-0 rows: #72023's greedy sharded head on the same rows
+            cold = (temperature[req] == 0).nonzero().flatten()
+            if len(cold):
+                gtok = torch.full_like(ref_tokens, -7)
+                ghead.launch(
+                    base.view(rows * MK_STEPS, MK_VOCAB)[:, vstart : vstart + nvalid]
+                    .contiguous(), w1, w2, input_ids, anchor, gtok, rows,
+                )  # fmt: skip
+                torch.accelerator.synchronize()
+                # a greedy row follows its own tokens only while they agree
+                for r in cold.tolist():
+                    greedy_rows += 1
+                    greedy_same += int(
+                        torch.equal(gtok[r, :MK_STEPS], tokens[r, :MK_STEPS])
+                    )
+    print(
+        f"TP{tp} rank {rank}: temperature-0 rows equal to the greedy sharded "
+        f"head: {greedy_same} of {greedy_rows}"
+    )
+
+    # CUDA graph replays, ranks skewed: every replay equals fused_markov
+    rows, temps = MK_CASES[3]
+    ins = _markov_inputs(rows, temps, g, device)
+    base, idx_map, sample_pos, temperature, seeds, input_ids, anchor = ins
+    ref_tokens, ref_cache = _fused_markov_reference(w1, w2, *ins, rows)
+    tokens = torch.full_like(ref_tokens, -7)
+    cache = torch.full_like(ref_cache, -3.0)
+    local = base[:, vstart : vstart + nvalid]
+
+    def step():
+        head.launch(
+            local, w1, w2, input_ids, anchor, tokens, cache, idx_map,
+            sample_pos, temperature, seeds, rows,
+        )  # fmt: skip
+        return [tokens, cache]
+
+    _replay_skewed([step], rank, tp)
+    assert torch.equal(tokens[:rows, :MK_STEPS], ref_tokens[:rows, :MK_STEPS])
+    req = idx_map[:, 0]
+    assert torch.equal(cache[req].view(torch.int16), ref_cache[req].view(torch.int16))
+    assert int(head.state[dhs.ERR]) == 0
+
+    # rank 0 never launches: the others' waits run out into the error word
+    quick = dhs.ShardedSampledMarkovHead(
+        group, rank, tp, device, shards, MK_VOCAB, MK_STEPS, max_polls=2000
+    )
+    if rank != 0:
+        for _ in range(2):  # the second launch does not wait at all
+            quick.launch(
+                local, w1, w2, input_ids, anchor, tokens, cache, idx_map,
+                sample_pos, temperature, seeds, rows, check=False,
+            )  # fmt: skip
+        torch.accelerator.synchronize()
+        err = int(quick.state[dhs.ERR])
+        assert err & dhs.ERR_MAILBOX, f"rank {rank}: error word {err}"
+        assert bool((tokens[:rows, :MK_STEPS] < MK_VOCAB).all())
+    from vllm.models.deepseek_v41.amd.mono.common.peer_memory import tp_agree
+
+    tp_agree(True, group)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _sampled_markov(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        _check_sampled_markov(rank, tp_size, device)
+
+
+@pytest.mark.skipif(not _on_cdna4(), reason="the sharded Markov head targets CDNA4")
+@pytest.mark.parametrize("tp", [2, 4, 8])
+@pytest.mark.timeout(900, method="thread")
+def test_sampled_markov_head_matches_fused_markov(
+    monkeypatch: pytest.MonkeyPatch, tp: int
+):
+    if torch.accelerator.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
+    multi_process_parallel(monkeypatch, tp, 1, _sampled_markov)
