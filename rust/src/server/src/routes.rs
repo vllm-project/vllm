@@ -29,11 +29,11 @@ mod world_size;
 
 use std::sync::Arc;
 
+use axum::Router;
 use axum::extract::{MatchedPath, Request};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{MethodRouter, get, post};
-use axum::{Json, Router};
 use tower::ServiceExt as _;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
@@ -41,6 +41,7 @@ use tracing::{info, warn};
 use crate::middleware;
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
 use crate::state::AppState;
+use crate::utils::Json;
 
 const SCALE_OUT_DISABLED_MESSAGE: &str =
     "Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.";
