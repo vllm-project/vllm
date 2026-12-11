@@ -816,19 +816,23 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.disable_tp_for_ba_proj = self.maybe_disable_tp(self.quant_config)
         # Opt-in, for callers outside torch.compile (compiled callers would need a
         # custom op or Dynamo stream tracing; not validated). Plain cuBLAS ba GEMM only:
-        # FlashInfer GEMMs share a process-wide workspace. Off with ubatching and LoRA.
+        # FlashInfer GEMMs share a process-wide workspace, so ba leaves the FlashInfer
+        # BF16 dispatch. Off with ubatching and LoRA.
         self._ba_stream = None
         ba_method = getattr(self.in_proj_ba, "quant_method", None)
         if (
             overlap_ba_proj
             and current_platform.is_cuda()
             and isinstance(ba_method, UnquantizedLinearMethod)
-            and ba_method._gemm_impl is cuda_unquantized_gemm
             and not vllm_config.parallel_config.use_ubatching
             and vllm_config.lora_config is None
         ):
-            self._ba_stream = aux_stream()
-            self._ba_events = (torch.cuda.Event(), torch.cuda.Event())
+            if ba_method.uses_flashinfer_bf16_dispatch:
+                ba_method._gemm_impl = cuda_unquantized_gemm
+                ba_method.uses_flashinfer_bf16_dispatch = False
+            if ba_method._gemm_impl is cuda_unquantized_gemm:
+                self._ba_stream = aux_stream()
+                self._ba_events = (torch.cuda.Event(), torch.cuda.Event())
 
         # selective projection used to make dt, B and C input dependent
 
