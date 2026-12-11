@@ -33,6 +33,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     num_committable_kv_blocks,
 )
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 
 logger = init_logger(__name__)
 
@@ -661,6 +662,21 @@ def warmup_kernels(
     )
     if acceptance_estimator is not None:
         acceptance_estimator.warmup()
+    sampler = getattr(model_runner, "sampler", None)
+    if (
+        sampler is not None
+        and not model_runner.is_pooling_model
+        and model_runner.is_last_pp_rank
+    ):
+        # Warm up the fused copy+temperature specialization: for_sampler_warmup()
+        # enables logits processors and only exercises the in-place variant.
+        vocab_size = sampler.sampling_states.vocab_size
+        device = model_runner.device
+        src = torch.empty((1, vocab_size), dtype=model_runner.dtype, device=device)
+        dst = torch.empty((1, vocab_size), dtype=torch.float32, device=device)
+        idx = torch.zeros(1, dtype=torch.int64, device=device)
+        apply_temperature(dst, idx, sampler.sampling_states.temperature.gpu, src)
+        torch.accelerator.synchronize()
 
 
 def _warmup_kernels(

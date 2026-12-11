@@ -23,15 +23,19 @@ _DRAFT_NOISE_SALT = tl.constexpr(1 << 30)
 def _temperature_kernel(
     logits_ptr,
     logits_stride,
+    src_ptr,
+    src_stride,
     expanded_idx_mapping_ptr,
     temperature_ptr,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
+    COPY: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
     temperature = tl.load(temperature_ptr + req_state_idx).to(tl.float32)
-    if temperature == 0.0 or temperature == 1.0:
+    scale = (temperature != 0.0) and (temperature != 1.0)
+    if (not COPY) and (not scale):
         # Early return to avoid loading logits.
         return
 
@@ -39,9 +43,10 @@ def _temperature_kernel(
     block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = block < vocab_size
 
-    logits = tl.load(logits_ptr + token_idx * logits_stride + block, mask=mask)
+    logits = tl.load(src_ptr + token_idx * src_stride + block, mask=mask)
     logits = logits.to(tl.float32)
-    logits = logits / temperature
+    if scale:
+        logits = logits / temperature
     tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)
 
 
@@ -49,17 +54,23 @@ def apply_temperature(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
     temperature: torch.Tensor,
+    src: torch.Tensor | None = None,
 ) -> None:
+    """Divide `logits` by temperature in place, or, given `src`, write `src`
+    divided by temperature into `logits` (one pass instead of copy + scale)."""
     num_tokens, vocab_size = logits.shape
     BLOCK_SIZE = 8192
     num_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
     _temperature_kernel[(num_tokens, num_blocks)](
         logits,
         logits.stride(0),
+        logits if src is None else src,
+        logits.stride(0) if src is None else src.stride(0),
         expanded_idx_mapping,
         temperature,
         vocab_size,
         BLOCK_SIZE=BLOCK_SIZE,
+        COPY=src is not None,
     )
 
 
