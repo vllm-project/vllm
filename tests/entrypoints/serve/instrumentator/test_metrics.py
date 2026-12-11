@@ -180,6 +180,39 @@ async def test_metrics_counts(
         assert found_metric, f"Did not find {metric_family} in prom endpoint"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_key", ["text"], indirect=True)
+async def test_tpot_ignores_single_token_requests(
+    server: RemoteOpenAIServer,
+    client: openai.AsyncClient,
+    model_key: str,
+):
+    def tpot_count() -> float:
+        response = requests.get(server.url_for("metrics"), timeout=10)
+        response.raise_for_status()
+        return sum(
+            sample.value
+            for family in text_string_to_metric_families(response.text)
+            if family.name == "vllm:request_time_per_output_token_seconds"
+            for sample in family.samples
+            if sample.name == "vllm:request_time_per_output_token_seconds_count"
+        )
+
+    before = tpot_count()
+    for max_tokens in (1, 2):
+        completion = await client.completions.create(
+            model=MODELS[model_key],
+            prompt=_PROMPT,
+            max_tokens=max_tokens,
+            temperature=0.0,
+            extra_body={"ignore_eos": True},
+        )
+        assert completion.usage is not None
+        assert completion.usage.completion_tokens == max_tokens
+
+    assert tpot_count() == before + 1
+
+
 EXPECTED_METRICS_V1 = [
     "vllm:num_requests_running",
     "vllm:num_requests_waiting",

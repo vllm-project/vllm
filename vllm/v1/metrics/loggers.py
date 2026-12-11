@@ -1335,9 +1335,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             self.histogram_num_generation_tokens_request[engine_idx].observe(
                 finished_request.num_generation_tokens
             )
-            self.histogram_request_time_per_output_token[engine_idx].observe(
-                finished_request.mean_time_per_output_token
-            )
+            tpot = finished_request.mean_time_per_output_token
+            if tpot is not None:
+                self.histogram_request_time_per_output_token[engine_idx].observe(tpot)
             if finished_request.max_tokens_param:
                 self.histogram_max_tokens_request[engine_idx].observe(
                     finished_request.max_tokens_param

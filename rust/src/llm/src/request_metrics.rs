@@ -364,12 +364,6 @@ impl RequestMetricsTracker {
             self.prompt_len.saturating_sub(self.latest_num_cached_tokens);
         let e2e_latency_seconds = received_at - self.arrival_time;
         let decode_time_seconds = diff_or_zero(self.last_token_ts, self.first_token_ts);
-        let time_per_output_token_seconds = if self.num_generation_tokens > 1 {
-            diff_or_zero(self.last_token_ts, self.first_token_ts)
-                / (self.num_generation_tokens - 1) as f64
-        } else {
-            0.0
-        };
 
         self.handles.request_success.get(&finish_reason).inc();
         if self.is_corrupted {
@@ -406,9 +400,11 @@ impl RequestMetricsTracker {
             .observe(prefill_kv_computed_tokens as f64);
         self.handles.e2e_request_latency_seconds.observe(e2e_latency_seconds);
         self.handles.request_decode_time_seconds.observe(decode_time_seconds);
-        self.handles
-            .request_time_per_output_token_seconds
-            .observe(time_per_output_token_seconds);
+        if self.num_generation_tokens > 1 {
+            self.handles
+                .request_time_per_output_token_seconds
+                .observe(decode_time_seconds / (self.num_generation_tokens - 1) as f64);
+        }
 
         if let Some(events) = &self.handles.events {
             let queue_time_seconds = diff_or_zero(self.scheduled_ts, self.queued_ts);
@@ -576,15 +572,60 @@ pub fn current_unix_timestamp_secs() -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use vllm_engine_core_client::protocol::output::{EngineCoreEvent, EngineCoreEventType};
+    use expect_test::expect;
+    use vllm_engine_core_client::protocol::output::{
+        EngineCoreEvent, EngineCoreEventType, EngineCoreOutput,
+    };
     use vllm_engine_core_client::protocol::stats::PrefillStats;
     use vllm_metrics::METRICS;
 
     use std::sync::Arc;
 
     use super::{
-        RequestMetricsTracker, RequestTimestamps, diff_or_zero, resolve_request_metric_handles,
+        FinishReason, RequestMetricsTracker, RequestTimestamps, diff_or_zero,
+        resolve_request_metric_handles,
     };
+
+    #[test]
+    fn tpot_observes_only_requests_with_multiple_output_tokens() {
+        METRICS.request.set_max_model_len(4096);
+        let handles = Arc::new(resolve_request_metric_handles("tpot-test", 0, false));
+        for (finish_reason, batches) in [
+            (FinishReason::Abort, vec![]),
+            (FinishReason::Length, vec![vec![1]]),
+            (FinishReason::Length, vec![vec![1, 2]]),
+            (FinishReason::Length, vec![vec![1], vec![2, 3]]),
+        ] {
+            let mut tracker =
+                RequestMetricsTracker::new(handles.clone(), 100.0, 64, None, None, false);
+            for (batch, new_token_ids) in batches.into_iter().enumerate() {
+                tracker.observe_output(
+                    10.0 + 1.5 * batch as f64,
+                    100.2 + 0.1 * batch as f64,
+                    &EngineCoreOutput {
+                        new_token_ids,
+                        ..Default::default()
+                    },
+                );
+            }
+            tracker.record_finished(100.4, finish_reason);
+        }
+
+        let output = METRICS.render().unwrap();
+        let samples = output
+            .lines()
+            .filter(|line| {
+                line.starts_with("vllm:request_time_per_output_token_seconds_")
+                    && (line.contains("_count{") || line.contains("_sum{"))
+                    && line.contains("model_name=\"tpot-test\"")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        expect![[r#"
+            vllm:request_time_per_output_token_seconds_sum{model_name="tpot-test",engine="0"} 0.75
+            vllm:request_time_per_output_token_seconds_count{model_name="tpot-test",engine="0"} 2"#]]
+        .assert_eq(&samples);
+    }
 
     #[test]
     fn tracker_updates_timing_state_across_prefill_decode_and_finish() {
