@@ -220,10 +220,14 @@ class BailingLinearAttentionMetadataBuilder(LinearAttentionMetadataBuilder):
             state_indices_tensor = state_indices_tensor.unsqueeze(-1)
 
         decode_threshold = self.reorder_batch_threshold if use_spec_decode else 1
+        # Only the prefill path clears a new request's state, so prompts and
+        # prefill chunks of at most 1 + k tokens must not run as spec decodes.
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
             split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=decode_threshold,
+                treat_short_extends_as_decodes=not use_spec_decode
+                or common_attn_metadata.is_prefilling is None,
             )
         )
         state_indices_tensor_d, state_indices_tensor_p = torch.split(

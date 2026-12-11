@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 
 import pytest
+import torch
 
 from tests.models.registry import HF_EXAMPLE_MODELS
 from tests.utils import multi_gpu_test
@@ -451,6 +452,98 @@ def test_full_cuda_graph(
         name_0="hf",
         name_1="vllm",
     )
+
+
+# No small Bailing V2.5 checkpoint exists: keep Ling-2.6-flash's head geometry
+# and shrink it to two lightning-attention + MLA layer groups.
+BAILING_V2_5_MODEL = "inclusionAI/Ling-2.6-flash"
+BAILING_V2_5_TINY = {
+    "hidden_size": 256,
+    "intermediate_size": 512,
+    "moe_intermediate_size": 128,
+    "moe_shared_expert_intermediate_size": 128,
+    "num_hidden_layers": 4,
+    "layer_group_size": 2,
+    "num_experts": 4,
+    "num_experts_per_tok": 2,
+    "n_group": 1,
+    "topk_group": 1,
+    "num_nextn_predict_layers": 0,
+}
+
+
+def _init_scaled_random_weights(model: torch.nn.Module) -> None:
+    """Dummy weights give near-uniform logits; scaled Gaussian weights give
+    greedy tokens with clear margins."""
+    generator = torch.Generator().manual_seed(1234)
+    with torch.no_grad():
+        for name, param in sorted(model.named_parameters()):
+            if param.dim() == 1:
+                value = (
+                    torch.zeros(param.shape)
+                    if "bias" in name
+                    else 1.0 + 0.1 * torch.randn(param.shape, generator=generator)
+                )
+            else:
+                std = 1.0 if "embed" in name else param.shape[-1] ** -0.5
+                value = std * torch.randn(param.shape, generator=generator)
+            param.copy_(value.to(param.dtype))
+
+
+@pytest.mark.parametrize("enforce_eager", [True, False])
+def test_bailing_linear_attention_ngram_spec_decode(
+    vllm_runner, monkeypatch, enforce_eager: bool
+) -> None:
+    """Speculative decoding must not change Bailing V2.5 greedy output:
+    verification rows may not advance the linear-attention state over rejected
+    drafts, and prompts of at most 1 + k tokens must start from a cleared
+    state."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    prompts = [
+        "Hi",
+        "The capital of France is",
+        "one two three four five " * 8,
+        "red green blue red green blue " * 12,
+    ]
+    vllm_runner_kwargs = dict(
+        model_name=BAILING_V2_5_MODEL,
+        trust_remote_code=True,
+        load_format="dummy",
+        hf_overrides=BAILING_V2_5_TINY,
+        max_model_len=1024,
+        max_num_seqs=MAX_NUM_SEQS,
+        gpu_memory_utilization=0.4,
+        enforce_eager=enforce_eager,
+    )
+    with vllm_runner(**vllm_runner_kwargs) as vllm_model:
+        vllm_model.apply_model(_init_scaled_random_weights)
+        ref_outputs = vllm_model.generate_greedy_logprobs(prompts, 32, 5)
+
+    with vllm_runner(
+        **vllm_runner_kwargs,
+        speculative_config={
+            "method": "ngram",
+            "num_speculative_tokens": 3,
+            "prompt_lookup_max": 4,
+            "prompt_lookup_min": 2,
+        },
+        disable_log_stats=False,
+    ) as vllm_model:
+        vllm_model.apply_model(_init_scaled_random_weights)
+        spec_outputs = vllm_model.generate_greedy_logprobs(prompts, 32, 5)
+        num_draft_tokens = next(
+            metric.value
+            for metric in vllm_model.llm.get_metrics()
+            if metric.name == "vllm:spec_decode_num_draft_tokens"
+        )
+
+    check_logprobs_close(
+        outputs_0_lst=ref_outputs,
+        outputs_1_lst=spec_outputs,
+        name_0="no_spec",
+        name_1="ngram",
+    )
+    assert num_draft_tokens > 0
 
 
 @pytest.mark.parametrize("model", FP32_STATE_MODELS)
