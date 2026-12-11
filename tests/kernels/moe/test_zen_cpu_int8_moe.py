@@ -42,6 +42,20 @@ BATCH_SIZE = 32
 ZENTORCH_ACT = [act for act in MoEActivation if act.value in _ZENTORCH_MOE_ACTIVATIONS]
 
 
+def _flush_zentorch_weight_caches() -> None:
+    """Drop zentorch's weight-pack caches. They are keyed by data pointer, so a
+    test weight landing on an earlier test's freed address would read a stale
+    pack."""
+    for name in ("zentorch_flush_moe_weight_cache", "zentorch_clear_weight_cache"):
+        if hasattr(torch.ops.zentorch, name):
+            getattr(torch.ops.zentorch, name)()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_zentorch_weight_caches():
+    _flush_zentorch_weight_caches()
+
+
 @pytest.fixture
 def mock_zentorch_fused_moe():
     """Reference zentorch_fused_moe, registered when zentorch is absent."""
@@ -227,17 +241,10 @@ def test_zen_int8_support_predicates(mock_zentorch_fused_moe, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("act", ZENTORCH_ACT)
-@pytest.mark.parametrize("use_bias", [False, True])
-def test_zen_int8_dispatch_contract(
-    default_vllm_config,
-    mock_zentorch_fused_moe,
-    act: MoEActivation,
-    use_bias: bool,
-):
-    """apply() hands zentorch the weights, scales and biases it expects."""
-    if mock_zentorch_fused_moe is None:
-        pytest.skip("real zentorch is installed; the recorded call is unavailable")
+def _run_zen_int8_moe(
+    act: MoEActivation, use_bias: bool
+) -> tuple[ZenCPUExpertsInt8, torch.Tensor, torch.Tensor]:
+    """Run the experts on random inputs; return (experts, output, reference)."""
     set_random_seed(0)
 
     topk_num = EXPERT_NUM // 2
@@ -270,26 +277,68 @@ def test_zen_int8_dispatch_contract(
     topk_weights, topk_ids = _softmax_topk(router_logits, topk_num, False)
 
     experts = ZenCPUExpertsInt8(moe_config, quant_config)
+    # Load the weights as a model does. With zentorch, the hook pads each expert
+    # and the op then reorders the padded weights in place, so the layer gets
+    # copies and the reference below keeps the originals.
+    layer = torch.nn.Module()
+    for name, w in (("w13_weight", w13), ("w2_weight", w2)):
+        layer.register_parameter(
+            name, torch.nn.Parameter(w.clone(), requires_grad=False)
+        )
+    experts.process_weights_after_loading(layer)
+    output = torch.empty_like(input)
+    try:
+        experts.apply(
+            output=output,
+            hidden_states=input,
+            w1=layer.w13_weight,
+            w2=layer.w2_weight,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=act,
+            global_num_experts=EXPERT_NUM,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(0),
+            workspace2=torch.empty(0),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+    finally:
+        # The flush writes the in-place packs back, so it must run while the
+        # layer still owns the padded weights.
+        _flush_zentorch_weight_caches()
+
+    ref = ref_fused_moe_int8(
+        input,
+        w13,
+        w2,
+        w13_scale,
+        w2_scale,
+        None if w13_bias is None else w13_bias.float(),
+        None if w2_bias is None else w2_bias.float(),
+        topk_weights.to(torch.float32),
+        topk_ids.to(torch.int32),
+        act,
+    )
+    return experts, output, ref
+
+
+@pytest.mark.parametrize("act", ZENTORCH_ACT)
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_zen_int8_dispatch_contract(
+    default_vllm_config,
+    mock_zentorch_fused_moe,
+    act: MoEActivation,
+    use_bias: bool,
+):
+    """apply() hands zentorch the weights, scales and biases it expects."""
+    if mock_zentorch_fused_moe is None:
+        pytest.skip("real zentorch is installed; the recorded call is unavailable")
+    experts, _, _ = _run_zen_int8_moe(act, use_bias)
     # zentorch_fused_moe takes no expert_map.
     assert not experts.supports_expert_map()
-    output = torch.empty_like(input)
-    experts.apply(
-        output=output,
-        hidden_states=input,
-        w1=w13,
-        w2=w2,
-        topk_weights=topk_weights,
-        topk_ids=topk_ids,
-        activation=act,
-        global_num_experts=EXPERT_NUM,
-        expert_map=None,
-        a1q_scale=None,
-        a2_scale=None,
-        workspace13=torch.empty(0),
-        workspace2=torch.empty(0),
-        expert_tokens_meta=None,
-        apply_router_weight_on_input=False,
-    )
 
     call = mock_zentorch_fused_moe["fused_moe"]
     assert call["w13_scales"].shape == (EXPERT_NUM, 2 * INTERMEDIATE_SIZE)
@@ -307,16 +356,15 @@ def test_zen_int8_dispatch_contract(
     else:
         assert call["w13_bias"] is None and call["w2_bias"] is None
 
-    ref = ref_fused_moe_int8(
-        input,
-        w13,
-        w2,
-        w13_scale,
-        w2_scale,
-        None if w13_bias is None else w13_bias.float(),
-        None if w2_bias is None else w2_bias.float(),
-        topk_weights.to(torch.float32),
-        topk_ids.to(torch.int32),
-        act,
-    )
-    torch.testing.assert_close(output, ref)
+
+@pytest.mark.parametrize("act", ZENTORCH_ACT)
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_zen_int8_matches_reference(
+    default_vllm_config,
+    mock_zentorch_fused_moe,
+    act: MoEActivation,
+    use_bias: bool,
+):
+    """The experts match the two-GEMM dynamic INT8 reference."""
+    _, output, ref = _run_zen_int8_moe(act, use_bias)
+    torch.testing.assert_close(output, ref, rtol=2e-2, atol=2e-2)

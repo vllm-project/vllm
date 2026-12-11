@@ -35,6 +35,7 @@ steps:
   - vllm/model_executor/kernels/linear/int8/cpu.py
   - tests/kernels/quantization/test_zen_da8w4.py
   - vllm/model_executor/kernels/linear/mixed_precision/zentorch.py
+  - vllm/model_executor/kernels/linear/int8/zentorch.py
   - vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py
   - tests/kernels/mamba/cpu/test_cpu_gdn_ops.py
   - tests/kernels/mamba/test_cpu_short_conv.py
@@ -315,6 +316,9 @@ steps:
     - vllm/v1/attention/backends/mla/prefill/zen_cpu_sdpa.py
     - vllm/model_executor/layers/fused_moe/experts/zentorch_moe.py
     - tests/kernels/quantization/test_zen_da8w4.py
+    - vllm/model_executor/layers/fused_moe/experts/cpu_moe.py
+    - tests/kernels/attention/test_cpu_attn.py
+    - tests/v1/attention/test_cpu_mla_backend.py
   commands:
     - .buildkite/image_build/image_build_zen_cpu.sh "$REGISTRY" "$REPO" "$BUILDKITE_COMMIT"
   env:

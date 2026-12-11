@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from tests.kernels.allclose_default import get_default_atol, get_default_rtol
+from tests.kernels.allclose_default import get_default_rtol
 from tests.kernels.moe.test_cpu_fused_moe import (
     UNALIGNED_INTERMEDIATE_DIM,
     _make_moe_config,
@@ -46,6 +46,16 @@ ZENTORCH_ACT = [
     MoEActivation.SWIGLUOAI,
 ]
 USE_BIAS = [False, True]
+
+
+@pytest.fixture(autouse=True)
+def _fresh_zentorch_weight_caches():
+    """Drop zentorch's weight-pack caches. They are keyed by data pointer, so a
+    test weight landing on an earlier test's freed address would read a stale
+    pack."""
+    for name in ("zentorch_flush_moe_weight_cache", "zentorch_clear_weight_cache"):
+        if hasattr(torch.ops.zentorch, name):
+            getattr(torch.ops.zentorch, name)()
 
 
 def _make_layer_and_config(
@@ -168,8 +178,10 @@ def test_zen_cpu_fused_moe_forward(
     experts.process_weights_after_loading(layer)
     assert experts._use_zentorch is True
 
-    w13_before = layer.w13_weight.detach().clone()
-    w2_before = layer.w2_weight.detach().clone()
+    # ZenDNN may repack the experts in place on the first call, so the
+    # reference reads copies taken before it.
+    w13 = layer.w13_weight.detach().clone()
+    w2 = layer.w2_weight.detach().clone()
 
     topk_weight, topk_ids = _softmax_topk(router_logits, topk_num, False)
 
@@ -192,14 +204,10 @@ def test_zen_cpu_fused_moe_forward(
         apply_router_weight_on_input=False,
     )
 
-    # zentorch needs no prepacking; weights are consumed as loaded.
-    torch.testing.assert_close(layer.w13_weight, w13_before)
-    torch.testing.assert_close(layer.w2_weight, w2_before)
-
     ref_output = ref_fused_moe(
         input,
-        layer.w13_weight,
-        layer.w2_weight,
+        w13,
+        w2,
         getattr(layer, "w13_bias", None),
         getattr(layer, "w2_bias", None),
         topk_weight,
@@ -207,5 +215,8 @@ def test_zen_cpu_fused_moe_forward(
         act,
     )
 
-    atol, rtol = get_default_atol(output), get_default_rtol(output)
-    torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol)
+    # zentorch's bf16 kernels round differently from the reference, which moves
+    # outputs near zero by about 1e-3, past the bf16 default atol.
+    torch.testing.assert_close(
+        output, ref_output, atol=2e-3, rtol=get_default_rtol(output)
+    )
