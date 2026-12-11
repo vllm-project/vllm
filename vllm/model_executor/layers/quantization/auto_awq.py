@@ -41,6 +41,10 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
     set_weight_attrs,
 )
+from vllm.model_executor.layers.quantization.awq_triton import (
+    AWQ_TRITON_SUPPORTED_GROUP_SIZES,
+    awq_dequantize_triton,
+)
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -902,7 +906,19 @@ class AutoAWQLinearMethod(BaseAWQLinearMethod):
         FP16_MATMUL_HEURISTIC_CONDITION = x.shape[:-1].numel() >= 256
         # Batch invariant mode requires torch.matmul path
         # for Triton override
-        if FP16_MATMUL_HEURISTIC_CONDITION or envs.VLLM_BATCH_INVARIANT:
+        if current_platform.is_cuda_alike() and scales.dtype == torch.bfloat16:
+            rows, groups = qweight.shape[0], scales.shape[0]
+            if groups != 1 and (
+                not groups
+                or rows % groups != 0
+                or rows // groups not in AWQ_TRITON_SUPPORTED_GROUP_SIZES
+            ):
+                raise ValueError(
+                    f"Unsupported group size for BF16 AWQ: {rows=}, {groups=}"
+                )
+            out = awq_dequantize_triton(qweight, scales, qzeros)
+            out = torch.matmul(reshaped_x, out)
+        elif FP16_MATMUL_HEURISTIC_CONDITION or envs.VLLM_BATCH_INVARIANT:
             out = ops.awq_dequantize(qweight, scales, qzeros, 0, 0, 0)
             out = torch.matmul(reshaped_x, out)
         else:
