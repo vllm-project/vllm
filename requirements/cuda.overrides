@@ -1,0 +1,4 @@
+# Keep in sync with ARG NCCL_VERSION in docker/Dockerfile.
+# DeepEPv2 GIN requires NCCL >= 2.30.4; torch pins an older version as a
+# transitive dependency.
+nvidia-nccl-cu13==2.31.2
