@@ -557,14 +557,20 @@ def fused_norm_residual_norm_quant_fwd(
     pre_input_scale: bool = False,
     quant_dtype: torch.dtype | None = None,
     out_dtype: torch.dtype | None = None,
+    into: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
     """`fused_norm_residual_norm_fwd` with `out` quantized per token (FP8 by
     default): `(out, new_stream, out_q [T, D], out_scale [T])`, where `out` is
-    stored only if `out_dtype` is given (else None)."""
+    stored only if `out_dtype` is given (else None). `into`: the
+    `(new_stream, out_q, out_scale)` tensors to write."""
     T, D = branch.reshape(-1, branch.shape[-1]).shape
-    quant_dtype = quant_dtype or current_platform.fp8_dtype()
-    out_q = torch.empty((T, D), dtype=quant_dtype, device=branch.device)
-    out_scale = torch.empty((T,), dtype=torch.float32, device=branch.device)
+    if into is not None:
+        new_stream, out_q, out_scale = into
+    else:
+        new_stream = None
+        quant_dtype = quant_dtype or current_platform.fp8_dtype()
+        out_q = torch.empty((T, D), dtype=quant_dtype, device=branch.device)
+        out_scale = torch.empty((T,), dtype=torch.float32, device=branch.device)
     out = None if out_dtype is None else torch.empty_like(branch, dtype=out_dtype)
     new_stream = _norm_residual_norm(
         branch,
@@ -581,6 +587,7 @@ def fused_norm_residual_norm_quant_fwd(
         pre_input_scale=pre_input_scale,
         out=out,
         out_quant=(out_q, out_scale),
+        new_stream=new_stream,
     )
     return out, new_stream, out_q, out_scale
 
@@ -601,9 +608,10 @@ def _norm_residual_norm(
     pre_input_scale: bool,
     out: torch.Tensor | None,
     out_quant: tuple[torch.Tensor, torch.Tensor] | None = None,
+    new_stream: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the boundary kernel into `out` and/or `out_quant`; returns the new
-    stream."""
+    stream (written into `new_stream` if given)."""
     input_shape = branch.shape
     assert supports_norm_residual_norm(branch, stream), (
         "fused norm/residual/norm boundary: unsupported branch "
@@ -643,7 +651,8 @@ def _norm_residual_norm(
     else:
         alpha_scalar = float(alpha)
 
-    new_stream = torch.empty_like(stream)
+    if new_stream is None:
+        new_stream = torch.empty_like(stream)
     out_q, out_scale = out_quant if out_quant is not None else (None, None)
 
     bD = triton.next_power_of_2(D)

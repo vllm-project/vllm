@@ -28,6 +28,9 @@ normed rows are all-gathered as per-token FP8 rows and projected by the rank's o
 QKV-gate shard (the TP layout, so no QKV-gate copy is kept), the O-gate is applied
 to the rank's heads, and one all-to-all hands the gated heads to the full O copy on
 the token shard. Only the O weight is copied.
+
+On ROCm, `"full"` moves the exchanges of large steps to the copy engines
+(`ulysses_ce`) where they are available.
 """
 
 import time
@@ -51,12 +54,15 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization import QuantizationConfig
     from vllm.v1.worker.gpu_worker import Worker
 
+    from .expert_replicas import LayerExpertReplicas
     from .model import TokenShard
 
 logger = init_logger(__name__)
 
 _OPTION = "ulysses_prefill"
 _MODES = ("off", "full", "output_only")
+# Smaller steps keep RCCL: copy-engine transfers only pay for MiB-scale messages.
+COPY_ENGINE_MIN_TOKENS = 4096
 
 
 def _mode(vllm_config: VllmConfig) -> str:
@@ -156,6 +162,16 @@ def ulysses_prefill_enabled(
     return True
 
 
+def copy_engine_enabled(vllm_config: VllmConfig, token_shard_min_tokens: int) -> bool:
+    """Whether the Ulysses steps of at least `COPY_ENGINE_MIN_TOKENS` tokens move
+    their exchanges on the copy engines (`ulysses_ce`): in `"full"` mode, when an
+    eager step that large fits `max_num_batched_tokens`."""
+    if _mode(vllm_config) != "full":
+        return False
+    min_tokens = max(token_shard_min_tokens, COPY_ENGINE_MIN_TOKENS)
+    return _eager_steps_reach(vllm_config, min_tokens)
+
+
 def warmup(worker: "Worker") -> None:
     """Run one eager step at each step size whose MoE expert kernels the startup
     steps have not launched.
@@ -201,13 +217,28 @@ def warmup(worker: "Worker") -> None:
 _PREQUANT_ATTR = "_muse_ulysses_prequant"
 
 
-def attach_prequant(x: torch.Tensor, a1: torch.Tensor, scale: torch.Tensor) -> None:
+def attach_prequant(
+    x: torch.Tensor,
+    a1: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    local_index: torch.Tensor | None = None,
+    replicas: "LayerExpertReplicas | None" = None,
+) -> None:
     """Attach one pre-quantized MXFP4 row per row of `x` (FP4 `a1`, E8M0 `scale`)
-    for the experts, which take it instead of quantizing `x` (`take_prequant`)."""
-    setattr(x, _PREQUANT_ATTR, (a1, scale))
+    for the experts, which take it instead of quantizing `x` (`take_prequant`).
+    `local_index`: the layer's `[E]` global-to-local expert map under EP;
+    `replicas`: the expert replicas its routes were split over (if any)."""
+    setattr(x, _PREQUANT_ATTR, (a1, scale, local_index, replicas))
 
 
-def take_prequant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+# FP4 rows, E8M0 scales, the expert map and the replicas (`attach_prequant`).
+_Prequant = tuple[
+    torch.Tensor, torch.Tensor, "torch.Tensor | None", "LayerExpertReplicas | None"
+]
+
+
+def take_prequant(x: torch.Tensor) -> _Prequant | None:
     """Detach the pre-quantized rows attached to `x` (None when there are none)."""
     prequant = x.__dict__.pop(_PREQUANT_ATTR, None)
     if prequant is not None and prequant[0].shape[0] != x.shape[0]:
@@ -285,6 +316,21 @@ def a2a_tokens_to_heads(
     return recv.view(shard.rows * shard.world, cols)[: shard.num_tokens]
 
 
+def a2a_heads_to_tokens_packed(
+    y: torch.Tensor, shard: "TokenShard", head_dim: int
+) -> torch.Tensor:
+    """`a2a_heads_to_tokens` with an FP8 payload, before unpacking: the received
+    `[W, rows, row_bytes]` buffer (`fp8_a2a.quant_pack` layout, one group per
+    source rank)."""
+    send = fp8_a2a.quant_pack(y, 1, shard.rows * shard.world, head_dim)
+    recv = torch.empty_like(send)
+    # torch >= 2.14 requires dim 0 to split evenly across the group.
+    dist.all_to_all_single(
+        recv.view(shard.world, -1), send.view(shard.world, -1), group=_group()
+    )
+    return recv.view(shard.world, shard.rows, -1)
+
+
 def a2a_heads_to_tokens(
     y: torch.Tensor, shard: "TokenShard", head_dim: int | None = None
 ) -> torch.Tensor:
@@ -292,15 +338,8 @@ def a2a_heads_to_tokens(
     With `head_dim`, the payload is FP8 with one scale per token and head."""
     cols = y.shape[1]
     if head_dim is not None:
-        send = fp8_a2a.quant_pack(y, 1, shard.rows * shard.world, head_dim)
-        recv = torch.empty_like(send)
-        # torch >= 2.14 requires dim 0 to split evenly across the group.
-        dist.all_to_all_single(
-            recv.view(shard.world, -1), send.view(shard.world, -1), group=_group()
-        )
-        return fp8_a2a.dequant_unpack(
-            recv.view(shard.world, shard.rows, -1), shard.rows, cols, head_dim, y.dtype
-        )
+        packed = a2a_heads_to_tokens_packed(y, shard, head_dim)
+        return fp8_a2a.dequant_unpack(packed, shard.rows, cols, head_dim, y.dtype)
     send = _pad(y, shard).contiguous()
     recv = torch.empty_like(send)
     dist.all_to_all_single(recv, send, group=_group())
@@ -373,38 +412,63 @@ def build_weights(
     kv: int,
     output_only: bool = False,
     alias: bool = False,
+    ring_order: bool = False,
 ) -> UlyssesWeights:
     """The full FP8 weights of the TP-sharded fused `[q|k|v|o-gate]` (`q`, `kv`:
     this rank's sizes) and O projections; only O with `output_only`.
 
     An FP8 `qkv_proj` gives the fused copy (`qkv_gate`), and with `alias` its own
-    weight becomes the view of its rows in that copy, so they are stored once."""
+    weight becomes the view of its rows in that copy, so they are stored once.
+    With `ring_order` (`ulysses_ce`) the QKV and O-gate copies are separate and the
+    ranks' QKV row blocks are stored in ring order from the next rank."""
     if output_only:
         o = torch.cat(_all_gather_weight(o_proj), dim=1)
         torch.accelerator.empty_cache()
         return UlyssesWeights(None, None, _quant_weight(o))
-    if fp8_dense.is_fp8(qkv_proj):
+    qkv_rows, gate_rows = slice(0, q + 2 * kv), slice(q + 2 * kv, 2 * q + 2 * kv)
+    fp8 = fp8_dense.is_fp8(qkv_proj)
+    if fp8:
         # Rows are quantized independently, so the gathered FP8 rows and scales
         # equal quantizing the gathered BF16 weight.
         weights, scales = fp8_dense.full_weight_parts(
             qkv_proj, _group(), get_tensor_model_parallel_world_size()
         )
-        fused = torch.cat(weights), torch.cat(scales).view(1, -1)
+        if not ring_order:
+            fused = torch.cat(weights), torch.cat(scales).view(1, -1)
+            del weights, scales
+            if alias:
+                rank = get_tp_group().rank_in_group
+                fp8_dense.alias_weight_rows(qkv_proj, fused[0], rank)
+            o = torch.cat(_all_gather_weight(o_proj), dim=1)
+            torch.accelerator.empty_cache()
+            return UlyssesWeights(None, None, _quant_weight(o), qkv_gate=fused)
+        qkv, gate = (
+            (_rows(weights, rows), _rows(scales, rows).view(1, -1))
+            for rows in (qkv_rows, gate_rows)
+        )
         del weights, scales
-        if alias:
-            rank = get_tp_group().rank_in_group
-            fp8_dense.alias_weight_rows(qkv_proj, fused[0], rank)
-        o = torch.cat(_all_gather_weight(o_proj), dim=1)
-        torch.accelerator.empty_cache()
-        return UlyssesWeights(None, None, _quant_weight(o), qkv_gate=fused)
-    qkv_rows, gate_rows = slice(0, q + 2 * kv), slice(q + 2 * kv, 2 * q + 2 * kv)
-    parts = _all_gather_weight(qkv_proj)
-    qkv, gate = _rows(parts, qkv_rows), _rows(parts, gate_rows)
-    del parts
+    else:
+        parts = _all_gather_weight(qkv_proj)
+        qkv, gate = _rows(parts, qkv_rows), _rows(parts, gate_rows)
+        del parts
     o = torch.cat(_all_gather_weight(o_proj), dim=1)
     # Release the cached blocks so the resident copies get blocks of their own size.
     torch.accelerator.empty_cache()
-    return UlyssesWeights(_quant_weight(qkv), _quant_weight(gate), _quant_weight(o))
+    if not fp8:
+        qkv, gate = _quant_weight(qkv), _quant_weight(gate)
+    if ring_order:
+        qkv = _ring_order(qkv)
+    return UlyssesWeights(qkv, gate, _quant_weight(o))
+
+
+def _ring_order(w: FP8Weight) -> FP8Weight:
+    """`w` with its rank-major row blocks in ring order from the next rank (this
+    rank's block last)."""
+    world = get_tensor_model_parallel_world_size()
+    shift = (get_tp_group().rank_in_group + 1) % world * (w[0].shape[0] // world)
+    # torch.roll has no FP8 kernel: roll the bytes.
+    weight = torch.roll(w[0].view(torch.uint8), -shift, dims=0).view(w[0].dtype)
+    return weight, torch.roll(w[1], -shift, dims=1).contiguous()
 
 
 def require_bf16_o_proj(

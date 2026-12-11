@@ -106,6 +106,28 @@ def token_sharded_moe_output() -> Generator[None]:
         _token_sharded_output = previous
 
 
+# Set while the MoE finalize packs its rows for the copy-engine reduce-scatter:
+# `(buffer, group)` (see `packed_moe_output`).
+_packed_output: tuple[torch.Tensor, int] | None = None
+_packed_written = False
+
+
+@contextmanager
+def packed_moe_output(buffer: torch.Tensor, group: int) -> Generator[None]:
+    """Make the expert-parallel finalize write each token's row to the uint8
+    `buffer` as INT8 values with one float32 scale per `group` values
+    (`fp8_a2a.post_expert_finalize_packed`) instead of to the returned tensor,
+    which is left unwritten. Raises if no finalize wrote the buffer."""
+    global _packed_output, _packed_written
+    previous, _packed_output, _packed_written = _packed_output, (buffer, group), False
+    try:
+        yield
+        if not _packed_written:
+            raise RuntimeError("The MoE finalize did not write the packed output.")
+    finally:
+        _packed_output = previous
+
+
 def _validate_tp_post_norm_deployment(
     moe_config: FusedMoEConfig, precision: str
 ) -> None:
@@ -269,15 +291,44 @@ class MuseSparkTopKWeightAndReduce(mk.TopKWeightAndReduce):
             )
             return output
 
+        if _packed_output is not None:
+            global _packed_written
+            if (
+                expert_map is None
+                or self.pre_norm_all_reduce
+                or self.fused_norm is None
+            ):
+                raise NotImplementedError(
+                    "The packed MoE output needs the expert-parallel fused finalize."
+                )
+            from .ops.fp8_a2a import post_expert_finalize_packed
+
+            post_expert_finalize_packed(
+                routed,
+                self.fused_norm.weight if self.fused_norm.has_weight else None,
+                topk_weights,
+                self.fused_norm.variance_epsilon,
+                self.fused_norm.fused_gain_center,
+                self.fused_norm.applies_weight_before_norm,
+                topk_ids,
+                expert_map,
+                *_packed_output,
+            )
+            _packed_written = True
+            return output
+
         token_sharded = (
             self.pre_norm_all_reduce
             and self.fused_norm is not None
             and (tp_size := get_tensor_model_parallel_world_size()) > 1
         )
         chunk_size = max_padded_tokens = self._chunk_size(top_k, hidden_dim)
-        if token_sharded and routed.dtype == self.reduce_dtype:
-            # The chunks only bound the reduce-dtype copy of ``routed``; with no
-            # copy, one reduce-scatter and all-gather beat one pair per chunk.
+        if (token_sharded and routed.dtype == self.reduce_dtype) or (
+            not self.pre_norm_all_reduce and self.fused_norm is not None
+        ):
+            # The chunks only bound a reduce-dtype or fp32 copy of ``routed``;
+            # with no copy, one launch (or one reduce-scatter and all-gather)
+            # beats one per chunk.
             chunk_size = max(num_tokens, 1)
         for start in range(0, num_tokens, chunk_size):
             end = min(start + chunk_size, num_tokens)
@@ -596,14 +647,25 @@ class MuseSparkAiterRouteExperts(_RouteOutputHandoff, AiterExperts):
         # One pre-quantized row per token (Ulysses FP4 gather), or None.
         prequant = take_prequant(hidden_states)
         if prequant is not None:
-            a1, a1_scale = prequant
+            a1, a1_scale, local_index, replicas = prequant
             if expert_map is not None:
+                assert local_index is not None
                 routes = prequant_routes_experts(
-                    a1, a1_scale, topk_ids, w1, w2, self.quant_config, expert_map
+                    a1,
+                    a1_scale,
+                    topk_ids,
+                    w1,
+                    w2,
+                    self.quant_config,
+                    expert_map,
+                    local_index,
+                    replicas,
                 )
                 if routes is not None:
                     self._park_route_output(*routes)
                     return
+            if replicas is not None:
+                raise RuntimeError("Split replica routes need the native-routes path.")
             expanded_hidden_states = expand_rows(a1.view(torch.uint8), top_k).view(
                 a1.dtype
             )
