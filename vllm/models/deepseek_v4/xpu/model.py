@@ -691,7 +691,6 @@ class DeepseekV4MoE(nn.Module):
 
         self.n_local_experts = config.n_routed_experts // self.ep_size
         self.experts_start_idx = self.ep_rank * self.n_local_experts
-        self.experts_end_idx = self.experts_start_idx + self.n_local_experts
 
         self.experts = DeepseekV4MegaMoEExperts(
             vllm_config,
@@ -715,7 +714,6 @@ class DeepseekV4MoE(nn.Module):
 
         self.n_local_experts = config.n_routed_experts // self.tp_size
         self.experts_start_idx = self.tp_rank * self.n_local_experts
-        self.experts_end_idx = self.experts_start_idx + self.n_local_experts
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
             gate=self.gate,

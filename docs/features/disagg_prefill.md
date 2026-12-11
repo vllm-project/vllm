@@ -19,7 +19,7 @@ Two main reasons:
 
 Now supports 9 types of connectors:
 
-- **ExampleConnector**: refer to [examples/disaggregated/example_connector/run.sh](../../examples/disaggregated/example_connector/run.sh) for the example usage of ExampleConnector disaggregated prefilling.
+- **ExampleConnector** is a disk-backed connector for testing and debugging only. See the [offline example](../examples/disaggregated/example_connector.md). For production disaggregated prefilling, use a connector such as [NixlConnector](nixl_connector_usage.md) or [MooncakeConnector](mooncake_connector_usage.md).
 - **LMCacheConnectorV1**: refer to [examples/disaggregated/lmcache/disagg_prefill_lmcache_v1/disagg_example_nixl.sh](../../examples/disaggregated/lmcache/disagg_prefill_lmcache_v1/disagg_example_nixl.sh) for the example usage of LMCacheConnectorV1 disaggregated prefilling which uses NIXL as the underlying KV transmission. LMCache also offers a multi-process (MP) mode via `LMCacheMPConnector`, where a standalone `lmcache server` holds the KV cache shared by one or more vLLM instances; see the [LMCache examples](../../examples/disaggregated/lmcache/README.md) and the [LMCache docs](https://docs.lmcache.ai) for setup.
 - **NixlConnector**: refer to [tests/v1/kv_connector/nixl_integration/run_accuracy_test.sh](../../tests/v1/kv_connector/nixl_integration/run_accuracy_test.sh) for the example usage of NixlConnector disaggregated prefilling which support fully async send/recv. For detailed usage guide, see [NixlConnector Usage Guide](nixl_connector_usage.md). For feature compatibility details, see [NixlConnector Compatibility Matrix](nixl_connector_compatibility.md). You may specify one or multiple NIXL transfer backends, such as:
 
@@ -29,11 +29,14 @@ Now supports 9 types of connectors:
 
 - **MooncakeConnector**: refer to [examples/disaggregated/mooncake_connector/run_mooncake_connector.sh](../../examples/disaggregated/mooncake_connector/run_mooncake_connector.sh) for the example usage of MooncakeConnector disaggregated prefilling. For detailed usage guide, see [MooncakeConnector Usage Guide](mooncake_connector_usage.md). For multimodal encoder-cache transfer, see [ECMooncakeConnector Usage Guide](mooncake_ec_connector_usage.md).
 - **MoRIIOConnector** (ROCm only): see [MoRI-IO Usage Guide](moriio_connector_usage.md) for example usage and detailed documentation.
-- **MultiConnector**: take advantage of the kv_connector_extra_config: dict[str, Any] already present in KVTransferConfig to stash all the connectors we want in an ordered list of kwargs.such as:
+- **MultiConnector** accepts an ordered list of connector configurations in `kv_connector_extra_config`. This test configuration combines `NixlConnector` with the testing-only `ExampleConnector`.
 
   ```bash
   --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both"},{"kv_connector":"ExampleConnector","kv_role":"kv_both","kv_connector_extra_config":{"shared_storage_path":"local_storage"}}]}}'
   ```
+
+  Each child connector inherits the parent `engine_id` unless its configuration
+  explicitly sets `engine_id`.
 
 - **OffloadingConnector**: enable offloading of KV data to CPU memory, customizing the CPU block size (in tokens) and total CPU memory bytes to allocate:
 
@@ -49,17 +52,31 @@ Now supports 9 types of connectors:
   --kv-transfer-config '{"kv_connector":"FlexKVConnectorV1","kv_role":"kv_both"}'
   ```
 
+## Benchmarking long-prefix prefill
+
+`PrefillBenchConnector` fills a synthetic KV prefix so a fixed prompt suffix can attend to a long context.
+Set `uncached_prompt_tokens` to a positive integer and disable automatic prefix caching.
+Prompts at or below that length are computed in full. Use one output token to measure prefill in isolation.
+The connector shares `fill_mean`, `fill_std`, and `startup_fill` with `DecodeBenchConnector`.
+
+```bash
+vllm serve "$MODEL" --no-enable-prefix-caching \
+  --kv-transfer-config '{"kv_connector":"PrefillBenchConnector","kv_role":"kv_both","kv_connector_extra_config":{"uncached_prompt_tokens":2048}}'
+vllm bench serve --model "$MODEL" --dataset-name random \
+  --random-input-len 131072 --random-output-len 1 --ignore-eos
+```
+
 ## Reusing prefill token ids on decode
 
 !!! note
-    This applies to disaggregated prefill and decode serving on the `/v1/chat/completions` endpoint, using a KV connector configured as in the Usage example above. It is experimental and subject to change.
+    This applies to disaggregated prefill and decode serving on the `/v1/chat/completions` and `/v1/responses` endpoints, using a KV connector configured as in the Usage example above. It is experimental and subject to change. Aggregated servers without a connector ignore forwarded ids by default; `--enable-prompt-token-ids` explicitly opts into direct reuse.
 
 In disaggregated serving, the prefill and decode stages both render the chat prompt from `messages` and tokenize it. Because the prefill stage has already produced the token ids, the decode stage can reuse them and skip its own templating and tokenization. The output is otherwise identical to a normal chat completion: it is detokenized to text, and tool and reasoning parsing, streaming, and structured output constraints all still apply.
 
 The token ids are passed to the decode stage through `kv_transfer_params`, the dict already attached to the decode request to coordinate the transfer:
 
 1. Send the prefill request with `return_token_ids` enabled, and read `prompt_token_ids` from the response.
-2. Set `kv_transfer_params["prompt_token_ids"]` to those ids on the decode request. `messages` is still required, but its content is not tokenized when the ids are present.
+2. Set `kv_transfer_params["prompt_token_ids"]` to those ids on the decode request. `messages` is still required, but its content is not tokenized when reuse is enabled.
 
 ```python
 prefill = client.chat.completions.create(
@@ -77,13 +94,41 @@ decode = client.chat.completions.create(
 )
 ```
 
-If `messages` has non-text content, or `echo` or `return_prompt_text` is set, the ids are ignored and `messages` is rendered instead, so it must match the prefill request. Otherwise `kv_transfer_params["prompt_token_ids"]` must be a non-empty list of non-negative integers, or the request fails with HTTP 400, as it always does on `/v1/chat/completions/batch`.
+If `messages` has non-text content, or `echo` or `return_prompt_text` is set, the ids are ignored and `messages` is rendered instead, so it must match the prefill request. On a server without a KV connector, the ids and any accompanying `prompt_features` are also ignored by default and `messages` is rendered. Set the frontend flag `--enable-prompt-token-ids` to honor the ids without a connector only when callers are trusted to supply ids matching the model tokenizer and rendered prompt. Offload-only connectors, including `OffloadingConnector`, `LMCacheMPConnector`, `SimpleCPUOffloadConnector` and `HiSparseConnector`, do not implicitly enable reuse: local cache offload does not establish that a caller rendered the same prompt. This includes `OffloadingConnector` deployments that use its P2P tier for disaggregated prefill and decode, which need `--enable-prompt-token-ids` to keep reusing the ids. A `MultiConnector` with at least one non-offload connector retains connector-backed reuse. A GPU-less render server started with `vllm launch render` has no KV connector, so it needs `--enable-prompt-token-ids` to reuse the ids. When reuse is enabled, `kv_transfer_params["prompt_token_ids"]` must be a non-empty list of non-negative integers, or the request fails with HTTP 400, as it always does on `/v1/chat/completions/batch`. Public gateways should strip `kv_transfer_params` from untrusted client traffic rather than rely on the server's connector choice.
+
+!!! warning "Behavior change for aggregated servers without a KV connector"
+    Forwarded `prompt_token_ids` used to be honored on any server. They are now ignored unless the server has a connector that supports prompt-id reuse or is started with `--enable-prompt-token-ids`. Offload-only configurations are included in the ignore path. A deployment that forwards ids to an aggregated server, such as a KV-cache-aware router that tokenizes once, goes back to rendering and tokenizing `messages` after the upgrade. The request still succeeds, but `usage.prompt_tokens` can differ from the forwarded list, and a one-time warning names `--enable-prompt-token-ids`. Start the server with that flag to keep reusing the ids.
 
 ## Generate API output modes
 
 When the prefill and decode stages use the [Generate API](../serving/online_serving/token_in_token_out.md) (`/inference/v1/generate`), only the decode response reaches the client, so set `output_mode` on the decode request only. A proxy that reuses the client's request body for the prefill request must reset `output_mode` to `tokens` there. A prefill instance started with `--tokens-only` has no tokenizer and rejects `output_mode: "text"` with a 400.
 
 A decode instance that returns text needs a tokenizer, so start it with `--enable-scale-out` and without `--tokens-only`. Prefill instances can keep `--tokens-only`.
+
+## KV cache checksums
+
+Set `"enable_kv_checksum": true` in `--kv-transfer-config` to verify transferred KV blocks across prefill and decode instances.
+The producer computes per-block checksums after prefill completes, and the consumer computes checksums on the loaded blocks and compares them against the producer values.
+A checksum mismatch or an unverified load follows `kv_load_failure_policy` (`"fail"` or `"recompute"`).
+
+Enable `enable_kv_checksum` on both the producer and the consumer:
+
+```bash
+# Producer (prefill)
+vllm serve <MODEL> \
+  --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer","enable_kv_checksum":true}'
+
+# Consumer (decode)
+vllm serve <MODEL> \
+  --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","enable_kv_checksum":true,"kv_load_failure_policy":"fail"}'
+```
+
+Notes and current limits:
+
+- **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector` and `MooncakeConnector` carry checksums on their transfer side channels.
+- **Topology support:** Checksums match across different tensor-parallel (TP) sizes, pipeline-parallel (PP) sizes, block sizes, and KV cache layouts.
+- **Platform requirements:** `enable_kv_checksum` requires Triton on CUDA, ROCm, or XPU.
+- **Unsupported setups:** Startup rejects `enable_kv_checksum` when `prefill_context_parallel_size > 1` or `decode_context_parallel_size > 1`. Hybrid models skip Mamba state groups and still verify attention groups, while pure-Mamba models fail verification.
 
 ## Development
 

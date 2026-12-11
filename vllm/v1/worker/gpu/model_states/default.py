@@ -45,7 +45,12 @@ class DefaultModelState(ModelState):
         self.prompt_embeds_state: PromptEmbedsState | None = None
         if self.model_config.enable_prompt_embeds:
             self.prompt_embeds_state = PromptEmbedsState(
-                self.max_num_reqs, self.inputs_embeds_size, self.dtype, self.device
+                self.max_num_reqs,
+                self.inputs_embeds_size,
+                self.dtype,
+                self.device,
+                free_after_prefill=vllm_config.kv_transfer_config is None
+                or vllm_config.kv_transfer_config.kv_load_failure_policy == "fail",
             )
             if not self.supports_mm_inputs:
                 # Persistent buffer analogous to encoder_runner.inputs_embeds.
@@ -154,13 +159,21 @@ class DefaultModelState(ModelState):
         input_batch: InputBatch,
         req_states: RequestState,
     ) -> torch.Tensor:
+        if self.supports_mm_inputs:
+            self.execute_mm_encoder(scheduled_encoder_inputs)
+
+        if input_batch.num_tokens == 0:
+            # Idle PCP ranks still run the padded forward, but embedding an
+            # empty token batch can launch an invalid TP all-reduce kernel.
+            return self.dummy_inputs_embeds(
+                input_batch.num_tokens_after_padding
+            ).zero_()
+
         # Use unpadded input_ids to match is_mm_embed size (num_tokens).
         # input_batch.input_ids may be padded for CUDA graphs.
         input_ids_unpadded = input_batch.input_ids[: input_batch.num_tokens]
 
         if self.supports_mm_inputs:
-            self.execute_mm_encoder(scheduled_encoder_inputs)
-
             mm_embeds, is_mm_embed = super().gather_mm_embeddings(input_batch)
             if self.mm_pruner is not None and mm_embeds:
                 # EVS: recompute mrope positions for pruned media.

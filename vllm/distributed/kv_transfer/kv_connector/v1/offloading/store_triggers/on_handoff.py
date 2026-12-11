@@ -52,7 +52,8 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
         # The aligned boundary and CoW sources come from the scheduler output.
         # The partial tail reads the request's block ids only of full-attention
         # groups: supports_partial_tail excludes sliding-window groups that are
-        # not CoW sources, and the scheduler zeroes only sliding-window groups.
+        # not CoW sources. A source block the scheduler zeroed after reuse is
+        # skipped in _build_partial_tail_store_jobs.
         return None
 
     @override
@@ -100,8 +101,10 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                     continue
 
                 key = req_status.register_boundary_key(group_idx, boundary)
-                store_output = sink.prepare_store([key], req_status.req_context)
+                store_output = sink.prepare_store([key], req_status.make_req_context())
                 if store_output is None:
+                    # A hand-off is not offered again.
+                    sink.record_allocation_failure()
                     continue
                 if store_output.keys_to_retry:
                     # A hand-off is not offered again.
@@ -200,10 +203,14 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 ]
                 for config_group_idx, group in enumerate(self._config.kv_group_configs)
             ]
-            assert all(block_id != 0 for block_id in block_ids)
+            if any(block_id == 0 for block_id in block_ids):
+                # The scheduler zeroed a source block after it was reused.
+                continue
 
-            store_output = sink.prepare_store(keys, req_status.req_context)
+            store_output = sink.prepare_store(keys, req_status.make_req_context())
             if store_output is None:
+                # A hand-off is not offered again.
+                sink.record_allocation_failure()
                 continue
             if store_output.keys_to_retry:
                 # A hand-off is not offered again.

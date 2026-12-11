@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+//! Full-output grammar for Harmony generations, in the shape of Python's
+//! `harmony` structural tag (`get_harmony_structural_tag`, `_assemble_tag`, and
+//! `_adjust_output_format` in `vllm/parser/harmony.py`).
+//!
+//! The generation starts after the prompt's `<|start|>assistant`, or writes it
+//! first when the prompt has no generation prompt. Any number of `analysis`
+//! messages and, for tool calls, `commentary` preambles may come first, each
+//! closed by `<|end|><|start|>assistant`; then one final message:
+//!
+//! | Tool choice | Final message                                    |
+//! | ----------- | ------------------------------------------------ |
+//! | `auto`      | a call to any tool, or a free `final` answer     |
+//! | `required`  | a call to any tool                               |
+//! | named       | a call to that tool                              |
+//!
+//! A call may use either header order, a `json` or `<|constrain|>json` content
+//! type, and the `commentary`, `analysis`, or `final` channel. The user's
+//! answer constraint replaces the free `final` answer: with `auto` it is the
+//! alternative to the calls, without a callable tool it is the only final
+//! message (after no preamble), and a choice that obliges a call ignores it,
+//! as Python does. Harmony's stop tokens `<|return|>` and `<|call|>` end the
+//! final message as the empty end: XGrammar accepts a stop token only where
+//! the grammar may end.
+//!
+//! Python's tag allows at most one `analysis` message and then at most one
+//! `commentary` preamble. Python's own Harmony lowering of a tool-call turn in
+//! the history writes the preamble before the reasoning, so the grammar allows
+//! the messages in any order and number, as the parser does.
+//!
+//! Like Python's tag, the grammar matches the markers by spelling.
+// TODO: match the markers as tokens once XGrammar's token formats cover tag
+// boundaries of several tokens; the parser already requires the special
+// tokens.
+
+use xgrammar_structural_tag::NormalizedToolChoice;
+use xgrammar_structural_tag::format::Format;
+use xgrammar_structural_tag::tool::{BuilderToolChoice, FunctionToolParam, function_parameters};
+
+use super::{CHANNEL, END, MESSAGE};
+use crate::output_grammar::{
+    self, BuiltOutputGrammar, OutputGrammarContext, normalize_tool_choice,
+};
+use crate::tool::warn_answer_ignored_once;
+
+/// The start of an assistant message the model writes.
+const START_ASSISTANT: &str = "<|start|>assistant";
+/// Content types the model writes before JSON content.
+const JSON_CONSTRAINS: [&str; 2] = [" json", " <|constrain|>json"];
+/// Channels a tool call may be written to.
+const TOOL_CALL_CHANNELS: [&str; 3] = ["commentary", "analysis", "final"];
+
+/// Build the grammar of everything generated after the prompt, which ends with
+/// `<|start|>assistant` unless `prompt_ended_message`, or `None` when the
+/// request asks for no tool grammar and has no answer constraint.
+pub(super) fn build_output_grammar(
+    ctx: &OutputGrammarContext<'_>,
+    prompt_ended_message: bool,
+) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
+    let calls = normalize_tool_choice(ctx)?;
+    let answer = ctx.answer.map(answer);
+
+    let format = match (calls, answer) {
+        (None, None) => return Ok(None),
+        (None, Some(answer)) => assemble(false, answer),
+        (
+            Some(NormalizedToolChoice {
+                function_tools,
+                choice,
+                ..
+            }),
+            answer,
+        ) => {
+            let calls = function_tools.iter().flat_map(call_tags);
+            match (choice, answer) {
+                (BuilderToolChoice::Auto, None) => {
+                    let free_answers = [JSON_CONSTRAINS[0], JSON_CONSTRAINS[1], ""]
+                        .map(|constrain| final_tag(constrain, Format::any_text()));
+                    assemble(true, Format::or(calls.chain(free_answers).collect()))
+                }
+                (BuilderToolChoice::Auto, Some(answer)) => Format::or(vec![
+                    assemble(true, Format::or(calls.collect())),
+                    assemble(false, answer),
+                ]),
+                (BuilderToolChoice::Required | BuilderToolChoice::Forced, answer) => {
+                    if answer.is_some() {
+                        warn_answer_ignored_once();
+                    }
+                    assemble(true, Format::or(calls.collect()))
+                }
+            }
+        }
+    };
+
+    // Without the generation prompt, the model opens its first message.
+    let format = if prompt_ended_message {
+        Format::sequence(vec![Format::const_string(START_ASSISTANT), format])
+    } else {
+        format
+    };
+    Ok(Some(BuiltOutputGrammar::from_token_zero(format)))
+}
+
+/// Any number of `analysis` messages and, if `allow_commentary`, `commentary`
+/// preambles, then `content`. Python's `_assemble_tag`.
+fn assemble(allow_commentary: bool, content: Format) -> Format {
+    let message = |channel: &str| {
+        Format::sequence(vec![
+            Format::tag(
+                format!("{CHANNEL}{channel}{MESSAGE}"),
+                Format::any_text(),
+                END,
+            ),
+            Format::const_string(START_ASSISTANT),
+        ])
+    };
+
+    let messages = if allow_commentary {
+        Format::or(vec![message("analysis"), message("commentary")])
+    } else {
+        message("analysis")
+    };
+    Format::sequence(vec![Format::star(messages), content])
+}
+
+/// The tags of one call to `tool`, in both header orders, with either JSON
+/// content type, on every channel a call may use.
+fn call_tags(tool: &FunctionToolParam) -> Vec<Format> {
+    let name = &tool.function.name;
+    let arguments = Format::json_schema(function_parameters(&tool.function));
+
+    let mut tags = Vec::new();
+    for channel_first in [false, true] {
+        for constrain in JSON_CONSTRAINS {
+            for channel in TOOL_CALL_CHANNELS {
+                let header = if channel_first {
+                    format!("{CHANNEL}{channel} to=functions.{name}{constrain}{MESSAGE}")
+                } else {
+                    format!(" to=functions.{name}{CHANNEL}{channel}{constrain}{MESSAGE}")
+                };
+                tags.push(Format::tag(header, arguments.clone(), end_tag()));
+            }
+        }
+    }
+    tags
+}
+
+/// The `final` message constrained to `answer`. Python's
+/// `_adjust_output_format`: a JSON answer follows a JSON content type.
+fn answer(answer: &Format) -> Format {
+    match answer {
+        Format::JsonSchema(_) => {
+            Format::or(JSON_CONSTRAINS.map(|constrain| final_tag(constrain, answer.clone())).into())
+        }
+        _ => final_tag("", answer.clone()),
+    }
+}
+
+/// The `final` message with content type `constrain`.
+fn final_tag(constrain: &str, content: Format) -> Format {
+    Format::tag(
+        format!("{CHANNEL}final{constrain}{MESSAGE}"),
+        content,
+        end_tag(),
+    )
+}
+
+/// The end of the last message: `<|end|>`, or nothing before a stop token.
+fn end_tag() -> Vec<String> {
+    vec![END.to_string(), String::new()]
+}
+
+#[cfg(test)]
+mod tests;
