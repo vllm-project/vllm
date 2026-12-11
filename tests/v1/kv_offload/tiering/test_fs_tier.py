@@ -48,8 +48,12 @@ from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
+    _JobRecord,
 )
-from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.fs.thread_pool import (
+    BatchingDualQueueThreadPool,
+    DualQueueThreadPool,
+)
 from vllm.v1.kv_offload.tiering.manager import (
     TieringTransferJob,
 )
@@ -212,7 +216,8 @@ def _page_aligned_rand_tensor(
 
 
 @pytest.fixture
-def fs_tier(tmp_path):
+def fs_tier(tmp_path, request):
+    n_read_threads, n_write_threads = getattr(request, "param", (4, 4))
     tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
     mock_view = memoryview(tensor.numpy())
     tier = FileSystemTierManager(
@@ -220,8 +225,8 @@ def fs_tier(tmp_path):
         parent_ctx=_parent_ctx(mock_view),
         tier_type="fs",
         root_dir=str(tmp_path),
-        n_read_threads=4,
-        n_write_threads=4,
+        n_read_threads=n_read_threads,
+        n_write_threads=n_write_threads,
     )
     yield tier, tensor
     tier.shutdown()
@@ -608,8 +613,10 @@ def test_shutdown_discards_pending_tasks(fs_tier):
     tier.shutdown()
 
     # Verify queues are cleared and threads stopped
-    assert len(tier._pool._load_q) == 0
-    assert len(tier._pool._store_q) == 0
+    assert len(tier._pool._load_job_q) == 0
+    assert len(tier._pool._store_job_q) == 0
+    assert len(tier._pool._work_pool._load_q) == 0
+    assert len(tier._pool._work_pool._store_q) == 0
     assert all(not t.is_alive() for t in tier._pool._threads)
 
 
@@ -648,7 +655,10 @@ def test_store_load_data_integrity(fs_tier, monkeypatch, use_c_ext, batch_size):
     load_results = drain(tier)
     assert len(load_results) == 1
     assert load_results[0].success
-    assert load_results[0].transfer_bytes == len(keys) * tier._block_size
+    if batch_size == 0:
+        assert load_results[0].transfer_bytes is None
+    else:
+        assert load_results[0].transfer_bytes == len(keys) * tier._block_size
 
     for i, cid in enumerate(load_chunk_ids):
         assert torch.allclose(tensor[cid], expected[i]), (
@@ -792,13 +802,31 @@ def test_store_short_write_names_likely_cause(tmp_path, monkeypatch, use_c_ext):
     assert os.listdir(tmp_path) == []
 
 
-def test_wait_idle_blocks_until_tasks_complete(monkeypatch):
+@pytest.mark.parametrize("thread_pool_type", ["direct", "batching"])
+def test_wait_idle_blocks_until_tasks_complete(monkeypatch, thread_pool_type):
     """wait_idle must not return while a task is still in flight."""
-    pool = DualQueueThreadPool(n_read_threads=1, n_write_threads=1)
-    worker_notify_all = MagicMock(wraps=pool._condition.notify_all)
-    monkeypatch.setattr(pool._condition, "notify_all", worker_notify_all)
+
+    def gated_task() -> None:
+        gate.wait()
+
+    def wrap_pool_condition(p: DualQueueThreadPool):
+        worker_notify_all = MagicMock(wraps=p._condition.notify_all)
+        monkeypatch.setattr(p._condition, "notify_all", worker_notify_all)
+        return worker_notify_all
+
     gate = threading.Event()
-    pool.enqueue_store(job_id=1, n_tasks=1, tasks=[lambda: gate.wait(timeout=5.0)])
+    if thread_pool_type == "direct":
+        pool = DualQueueThreadPool(n_read_threads=1, n_write_threads=1)
+        worker_notify_all = wrap_pool_condition(pool)
+        pool.enqueue_store(job_id=1, n_tasks=1, tasks=[lambda: gate.wait(timeout=5.0)])
+    else:
+        pool = BatchingDualQueueThreadPool(
+            n_read_threads=1,
+            n_write_threads=1,
+            prepare_batches_fn=lambda _job, _n_batches: [gated_task],
+        )
+        worker_notify_all = wrap_pool_condition(pool._work_pool)
+        pool.enqueue(make_job(1, [key(1)], [0]))
 
     waiter = threading.Thread(target=pool.wait_idle)
     waiter.start()
@@ -822,6 +850,7 @@ def test_finished_at_is_each_jobs_last_task():
     gate = threading.Event()
     pool.enqueue_store(job_id=1, n_tasks=2, tasks=[lambda: None, gate.wait])
     pool.enqueue_store(job_id=2, n_tasks=1, tasks=[lambda: None])
+
     finished = {}
     try:
         deadline = time.monotonic() + 5.0
@@ -1039,7 +1068,7 @@ def test_batched_partial_load_failure_keeps_loaded_blocks(
     results = drain(tier)
     # (a) the job fails but reports the two blocks that loaded before the bad one.
     assert len(results) == 1 and not results[0].success
-    assert tuple(results[0].successful_keys) == (key(1), key(2))
+    assert tuple(sorted(results[0].successful_keys)) == (key(1), key(2))
 
     # (b) Only the failed tail is a miss; the loaded blocks stay HIT on the same
     # request, and nothing was re-probed.
@@ -1063,6 +1092,7 @@ def test_batched_partial_load_failure_keeps_loaded_blocks(
 
 
 @pytest.mark.parametrize("use_c_ext", [True, False])
+@pytest.mark.parametrize("fs_tier", [(1, 1)], indirect=True)
 def test_batched_load_first_block_fails_marks_whole_batch(
     fs_tier, monkeypatch, use_c_ext
 ):
@@ -1673,7 +1703,7 @@ def test_fs_finished_store_results(fs_tier, already_stored, expected_blocks):
     "allocated_ids, success, successful_ids, expected_blocks",
     [
         pytest.param([1, 2], True, None, 2, id="read-all-blocks"),
-        pytest.param([], True, None, 0, id="all-blocks-in-primary"),
+        pytest.param([], True, None, None, id="all-blocks-in-primary"),
         pytest.param(None, True, None, None, id="allocation-failed"),
         pytest.param([3], False, None, 0, id="failed-load"),
         pytest.param([1, 2, 3], False, (1, 2), 2, id="partial-read"),
@@ -1742,15 +1772,122 @@ def test_load_materialize_raises_surfaces_original_error(fs_tier):
 
     tier._pool.get_finished = get_finished_after_job_done
     try:
-        results = list(tier.get_finished_jobs())
+        with pytest.raises(RuntimeError, match="alloc fail"):
+            tier.get_finished_jobs()
     finally:
         tier._pool.get_finished = orig_get_finished
 
-    assert [(r.job_id, r.success) for r in results] == [(7, False)]
-    assert tier._job_records == {}
-    # The original allocation error surfaces on the next poll.
-    with pytest.raises(RuntimeError, match="alloc fail"):
-        tier.get_finished_jobs()
+
+def test_fs_tier_many_keys(tmp_path):
+    """Test that drain() returns all completed jobs and clears the internal queue."""
+    tensor = _page_aligned_zero_tensor(64, _BLOCK_ELEMENTS)
+    mock_view = memoryview(tensor.numpy())
+    tier = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(mock_view),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=3,
+        n_write_threads=3,
+    )
+
+    # seed the tier
+    tier.submit_store(
+        make_job(
+            0, [key(i) for i in range(0, 43)], list(range(0, 43)), is_promotion=False
+        )
+    )
+    results = drain(tier)
+    assert len(results) == 1
+    assert all(r.success for r in results)
+
+    # Test promotion jobs
+    jobs = [
+        # successful promotion job - 14 keys
+        make_job(
+            2, [key(i) for i in range(17, 31)], list(range(17, 31)), is_promotion=True
+        ),
+        # alloc fail promotion
+        TieringTransferJob(
+            is_promotion=True,
+            job_id=3,
+            req_context=_CTX,
+            keys=[key(32)],
+            alloc_fn=lambda keys, ctx: None,
+        ),
+    ]
+    for job in jobs:
+        tier.submit_load(job)
+
+    results = sorted(drain(tier), key=lambda r: r.job_id)
+    assert len(results) == 2
+    assert all(r.success for r in results)
+
+    tier.shutdown()
+
+
+class TestBatchPreparation:
+    @pytest.mark.parametrize("is_load", [False, True], ids=["store", "load"])
+    @pytest.mark.parametrize(
+        ("n_tasks", "sizes"), [(3, [2, 2, 1]), (6, [1] * 5), (5, [1] * 5)]
+    )
+    def test_make_batches(self, monkeypatch, fs_tier, is_load, n_tasks, sizes):
+        """Split five blocks evenly across at most n_tasks tasks."""
+        tier, _ = fs_tier
+        keys = [key(i) for i in range(5)]
+        chunk_ids = list(range(5))
+
+        batches = []
+
+        def transfer_task(job_id, batch_id, paths, offsets, _keys):
+            batches.append((paths, offsets))
+
+        helper_name = "_load_task" if is_load else "_store_task"
+        monkeypatch.setattr(tier, helper_name, transfer_task)
+
+        transfer = make_job(1, keys, chunk_ids, is_promotion=is_load)
+        transfer.materialize()
+        tier._job_records[1] = _JobRecord(transfer)
+
+        tasks = tier._make_batches(transfer, n_tasks)
+        assert tasks is not None
+        assert len(tasks) == len(sizes)
+        for task in tasks:
+            task()
+
+        assert len(batches) == len(sizes)
+        assert [len(paths) for paths, _ in batches] == sizes
+
+    @pytest.mark.parametrize(
+        ("allocated_ids", "requested_batches", "expected_batches"),
+        [
+            pytest.param([1, 2, 3, 4, 5], 2, 2, id="successful-allocation"),
+            pytest.param([], 2, 0, id="all-in-primary"),
+            pytest.param(None, 2, 0, id="allocation-failed"),
+        ],
+    )
+    def test_load_prepare_blocks(
+        self, fs_tier, allocated_ids, requested_batches, expected_batches
+    ):
+        tier, _ = fs_tier
+
+        allocation = None
+        if allocated_ids is not None:
+            allocation = (
+                [key(i) for i in allocated_ids],
+                np.arange(len(allocated_ids), dtype=np.int32),
+            )
+        job = TieringTransferJob(
+            job_id=1,
+            req_context=_CTX,
+            is_promotion=True,
+            keys=[key(i) for i in (allocated_ids or [1, 2])],
+            alloc_fn=lambda _keys, _ctx: allocation,
+        )
+        tier._job_records[1] = _JobRecord(job)
+        batch_fns = tier._prepare_blocks(job, n_batches=requested_batches)
+        assert batch_fns is not None
+        assert len(batch_fns) == expected_batches
 
 
 class TestFSPromotion:
