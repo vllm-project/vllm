@@ -442,7 +442,10 @@ def set_torch_memory_limit(device: torch.device, num_bytes: int | None) -> None:
     total = torch.accelerator.get_memory_info(device)[1]
     fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
     # torch.accelerator has no per-process memory fraction.
-    torch.cuda.set_per_process_memory_fraction(fraction, device)
+    if current_platform.is_xpu():
+        torch.xpu.set_per_process_memory_fraction(fraction, device)
+    else:
+        torch.cuda.set_per_process_memory_fraction(fraction, device)
 
 
 def cap_torch_memory(
@@ -675,7 +678,10 @@ def extend_kv_cache(
             if cache.device == runner.device
         ]
     runner.kv_connector = get_kv_connector(
-        runner.vllm_config, runner.kv_caches_by_layer
+        runner.vllm_config,
+        runner.kv_cache_config,
+        runner.kv_caches_by_layer,
+        runner.output_copy_stream,
     )
 
 
