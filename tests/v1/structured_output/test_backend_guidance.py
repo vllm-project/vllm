@@ -361,3 +361,24 @@ def test_disable_additional_properties_accepts_literal_with_properties_key(
 
     assert grammar.validate_tokens(valid_tokens) == valid_tokens
     assert grammar.validate_tokens(rewritten_tokens) != rewritten_tokens
+
+
+def test_compile_grammar_does_not_store_request_state():
+    """Compiling a request's grammar must not add state to the shared backend."""
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+    vllm_config = VllmConfig(
+        structured_outputs_config=StructuredOutputsConfig(backend="guidance"),
+    )
+    backend = GuidanceBackend(
+        vllm_config,
+        tokenizer=tokenizer,
+        vocab_size=50257,
+    )
+
+    initial_attributes = set(vars(backend))
+    grammar = backend.compile_grammar(
+        StructuredOutputOptions.JSON, '{"type": "integer"}'
+    )
+    tokens = tokenizer.encode("42")
+    assert grammar.validate_tokens(tokens) == tokens
+    assert set(vars(backend)) == initial_attributes
