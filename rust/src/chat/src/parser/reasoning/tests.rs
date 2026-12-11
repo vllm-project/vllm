@@ -5,109 +5,113 @@ use std::sync::Arc;
 
 use vllm_tokenizer::test_utils::TestTokenizer;
 
-use super::{ReasoningParserFactory, names};
+use super::{ReasoningParserRegistry, names, register_builtin};
+
+/// The built-in reasoning parsers.
+fn builtin() -> ReasoningParserRegistry {
+    let mut registry = ReasoningParserRegistry::default();
+    register_builtin(&mut registry);
+    registry
+}
 
 #[test]
 fn factory_contains_and_lists_registered_parsers() {
-    let factory = ReasoningParserFactory::new();
+    let factory = builtin();
     assert!(factory.contains(names::QWEN3));
     assert!(factory.contains(names::DEEPSEEK_V4));
     assert!(factory.contains(names::SEED_OSS));
     assert!(factory.contains(names::STEP3P5));
     assert!(factory.contains(names::MINIMAX_M3));
+    assert!(factory.contains(names::MISTRAL));
     assert!(factory.list().contains(&names::QWEN3.to_string()));
     assert!(factory.list().contains(&names::DEEPSEEK_V4.to_string()));
     assert!(factory.list().contains(&names::SEED_OSS.to_string()));
     assert!(factory.list().contains(&names::STEP3P5.to_string()));
     assert!(factory.list().contains(&names::MINIMAX_M3.to_string()));
+    assert!(factory.list().contains(&names::MISTRAL.to_string()));
 }
 
 #[test]
 fn factory_resolves_deepseek_v4() {
-    let factory = ReasoningParserFactory::new();
+    let factory = builtin();
     assert_eq!(
-        factory.resolve_name_for_model("deepseek-ai/DeepSeek-V4"),
+        factory.resolve_auto(None, "deepseek-ai/DeepSeek-V4"),
         Some(names::DEEPSEEK_V4)
     );
     assert_eq!(
-        factory.resolve_name_for_model("deepseek_v4"),
+        factory.resolve_auto(None, "deepseek_v4"),
         Some(names::DEEPSEEK_V4)
     );
     assert_eq!(
-        factory.resolve_name_for_model("deepseek-ai/DeepSeek-V4.1-Flash"),
+        factory.resolve_auto(None, "deepseek-ai/DeepSeek-V4.1-Flash"),
         Some(names::DEEPSEEK_V41)
     );
 }
 
 #[test]
 fn factory_distinguishes_qwen_model_families() {
-    let factory = ReasoningParserFactory::new();
+    let factory = builtin();
     assert_eq!(
-        factory.resolve_name_for_model("Qwen/QwQ-32B"),
+        factory.resolve_auto(None, "Qwen/QwQ-32B"),
         Some(names::DEEPSEEK_R1)
     );
     assert_eq!(
-        factory.resolve_name_for_model("Qwen/Qwen3-8B"),
+        factory.resolve_auto(None, "Qwen/Qwen3-8B"),
         Some(names::QWEN3)
     );
     assert_eq!(
-        factory.resolve_name_for_model("Qwen/Qwen2.5-0.5B-Instruct"),
+        factory.resolve_auto(None, "Qwen/Qwen2.5-0.5B-Instruct"),
         None
+    );
+    assert_eq!(
+        factory.resolve_auto(None, "Qwen/Qwen4-35B-A3B"),
+        Some(names::QWEN4)
     );
 }
 
 #[test]
 fn factory_routes_step3p5_models_to_dedicated_parser() {
-    let factory = ReasoningParserFactory::new();
+    let factory = builtin();
     // step3p5 patterns must beat the bare `step3` substring.
     assert_eq!(
-        factory.resolve_name_for_model("step-3p5-instruct"),
+        factory.resolve_auto(None, "step-3p5-instruct"),
         Some(names::STEP3P5)
     );
+    assert_eq!(factory.resolve_auto(None, "step3p5"), Some(names::STEP3P5));
     assert_eq!(
-        factory.resolve_name_for_model("step3p5"),
+        factory.resolve_auto(None, "step-3.5-base"),
         Some(names::STEP3P5)
     );
-    assert_eq!(
-        factory.resolve_name_for_model("step-3.5-base"),
-        Some(names::STEP3P5)
-    );
-    assert_eq!(
-        factory.resolve_name_for_model("step3-base"),
-        Some(names::STEP3)
-    );
+    assert_eq!(factory.resolve_auto(None, "step3-base"), Some(names::STEP3));
 }
 
 #[test]
 fn factory_routes_seed_oss_models() {
-    let factory = ReasoningParserFactory::new();
+    let factory = builtin();
     assert_eq!(
-        factory.resolve_name_for_model("ByteDance-Seed/Seed-OSS-36B-Instruct"),
+        factory.resolve_auto(None, "ByteDance-Seed/Seed-OSS-36B-Instruct"),
         Some(names::SEED_OSS)
     );
     assert_eq!(
-        factory.resolve_name_for_model("seedoss-7b"),
+        factory.resolve_auto(None, "seedoss-7b"),
         Some(names::SEED_OSS)
     );
 }
 
 #[test]
 fn factory_resolves_minimax_m3_before_generic_minimax() {
-    let factory = ReasoningParserFactory::new();
+    let factory = builtin();
     assert_eq!(
-        factory.resolve_name_for_model("MiniMaxAI/Minimax-M3-preview"),
+        factory.resolve_auto(None, "MiniMaxAI/Minimax-M3-preview"),
         Some(names::MINIMAX_M3)
     );
-    assert_eq!(
-        factory.resolve_name_for_model("mm-m3"),
-        Some(names::MINIMAX_M3)
-    );
+    assert_eq!(factory.resolve_auto(None, "mm-m3"), Some(names::MINIMAX_M3));
 }
 
 #[test]
 fn factory_rejects_unknown_parser_names() {
     let tokenizer = Arc::new(TestTokenizer::new());
-    let factory = ReasoningParserFactory::new();
+    let factory = builtin();
     let error = match factory.create("missing", tokenizer) {
         Ok(_) => panic!("expected parser lookup to fail"),
         Err(error) => error,
@@ -117,17 +121,17 @@ fn factory_rejects_unknown_parser_names() {
 
 #[test]
 fn factory_distinguishes_glm_reasoning_framing() {
-    let factory = ReasoningParserFactory::new();
+    let factory = builtin();
     for model in ["zai-org/GLM-4.5", "zai-org/GLM-4.6"] {
-        assert_eq!(factory.resolve_name_for_model(model), Some(names::GLM45));
+        assert_eq!(factory.resolve_auto(None, model), Some(names::GLM45));
     }
     for model in ["zai-org/GLM-4.7-Flash", "zai-org/GLM-5.2-FP8"] {
-        assert_eq!(factory.resolve_name_for_model(model), Some(names::GLM47));
+        assert_eq!(factory.resolve_auto(None, model), Some(names::GLM47));
     }
 }
 
 #[test]
-fn step5_preserves_reasoning_and_content_whitespace_across_chunks() {
+fn tight_delimiters_preserve_reasoning_and_content_whitespace_across_chunks() {
     use vllm_tokenizer::Tokenizer as _;
     use vllm_tokenizer::test_utils::decode_chunks;
 
@@ -136,19 +140,22 @@ fn step5_preserves_reasoning_and_content_whitespace_across_chunks() {
             .with_regular_token("<think>", 256)
             .with_regular_token("</think>", 257),
     );
-    let factory = ReasoningParserFactory::new();
+    let factory = builtin();
     let prompt = tokenizer.encode("<|im_start|>assistant\n<think>", false).unwrap();
     let wire = "\nreasoning\n</think>\n\nanswer\n";
     for model in [
         "stepfun-ai/Step-5-Preview",
         "stepfun-ai/Step-5-Preview-BF16",
         "step5",
+        // Qwen4 must not apply Qwen3's newline framing.
+        names::QWEN4,
+        "Qwen/Qwen4-35B-A3B",
     ] {
         for split in wire.char_indices().map(|(index, _)| index).chain(std::iter::once(wire.len()))
         {
             let mut parser = factory
                 .create(
-                    factory.resolve_name_for_model(model).unwrap(),
+                    factory.resolve_auto(None, model).unwrap_or(model),
                     tokenizer.clone(),
                 )
                 .unwrap();

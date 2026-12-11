@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.mamba.ops.ssm_state_quantization import (
+    dequantize_ssm_state,
+)
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
     flashinfer_replayssm_autotune_supported,
 )
@@ -63,25 +66,44 @@ def _temporary_replayssm_autotune_state(
     max_num_reqs: int,
     *,
     prepare_dummy_block_tables: bool = True,
-) -> Iterator[None]:
+) -> Generator[None]:
     from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 
     reset_tensors: list[torch.Tensor] = []
-    reset_trackers: dict[int, torch.Tensor] = {}
+    scale_tensors: list[torch.Tensor] = []
+    quantized_modules: list[MambaMixer2] = []
     for module in runner.get_model().modules():
         if not isinstance(module, MambaMixer2) or not module.use_replayssm:
             continue
         assert module.replayssm_buffer_len is not None
-        ring_start = module._replayssm_ring_start
-        prev_num_accepted = module._replayssm_prev_num_accepted
+        # The ring trackers are the last page state: cleared with the other states.
         for tensor in module.kv_cache:
             if tensor.numel():
                 # Overlaid groups may start at the same address with different
                 # widths. Preserve each bounded view; clearing twice is harmless.
                 reset_tensors.append(tensor)
-        for tensor in (ring_start, prev_num_accepted):
-            if tensor.numel():
-                reset_trackers.setdefault(tensor.data_ptr(), tensor)
+        if module.ssm_state_quantized and module.ssm_state_scale.numel():
+            scale_tensors.append(module.ssm_state_scale)
+            quantized_modules.append(module)
+    # Warm kernels from zero state; 8-bit zero checkpoints decode with scale 1.
+    for tensor in reset_tensors:
+        tensor[1 : max_num_reqs + 1].zero_()
+    for tensor in scale_tensors:
+        tensor[1 : max_num_reqs + 1].fill_(1.0)
+    # Compile the 8-bit load, store and detached-store variants here, on one
+    # zeroed slot, so that no prefill compiles one while serving.
+    for module in quantized_modules:
+        slot = torch.ones(1, dtype=torch.int32, device=module.ssm_state_scale.device)
+        states = dequantize_ssm_state(
+            module.kv_cache[1],
+            module.ssm_state_scale,
+            slot,
+            torch.ones_like(slot, dtype=torch.bool),
+        )
+        module.store_quantized_ssm_state(states, slot)
+        module.store_quantized_ssm_state(
+            states, slot, source_indices=torch.zeros_like(slot, dtype=torch.int64)
+        )
 
     try:
         yield
@@ -90,14 +112,12 @@ def _temporary_replayssm_autotune_state(
             runner.block_tables.get_dummy_block_tables(max_num_reqs)
         for tensor in reset_tensors:
             tensor[1 : max_num_reqs + 1].zero_()
-        for tensor in reset_trackers.values():
-            tensor.zero_()
 
 
 def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
     """Warm request lifecycle kernels with bounded, non-padding cache slots."""
     config = runner.vllm_config
-    if not config.use_flashinfer_replayssm:
+    if not config.use_replayssm_trackers:
         return
     from vllm.v1.worker.extensible_kv_cache import (
         ensure_kv_cache_blocks,
@@ -109,13 +129,16 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
         return
 
     from vllm.model_executor.layers.mamba.abstract import MambaBase
+    from vllm.v1.core.kv_cache_utils import (
+        is_mamba_group,
+        is_mamba_prefix_caching_group,
+    )
     from vllm.v1.kv_cache_interface import MambaSpec
     from vllm.v1.worker.replayssm_utils import ReplaySSMModelContext
 
     grouped = []
     for group_id, group in enumerate(runner.kv_cache_config.kv_cache_groups):
-        spec = group.kv_cache_spec
-        if not isinstance(spec, MambaSpec):
+        if not is_mamba_group(group):
             continue
         mixers = [
             layer
@@ -124,10 +147,13 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
                 layer := config.compilation_config.static_forward_context[name],
                 MambaBase,
             )
-            and layer.use_flashinfer_replayssm
+            and layer.use_replayssm_trackers
         ]
         if not mixers:
             continue
+        spec = group.kv_cache_specs[group.layer_names[0]]
+        assert isinstance(spec, MambaSpec)
+        prefix_caching = is_mamba_prefix_caching_group(group)
         table = runner.block_tables.input_block_tables[group_id]
         # Match the runtime stride without changing its block-table contents.
         scratch_table = torch.empty_strided(
@@ -146,21 +172,17 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
     with _temporary_replayssm_autotune_state(
         runner, num_slots, prepare_dummy_block_tables=False
     ):
-        for mixers, _, _ in grouped:
-            for mixer in mixers:
-                for state in mixer.kv_cache:
-                    state[1 : num_slots + 1].zero_()
-                mixer._replayssm_ring_start.zero_()
-                mixer._replayssm_prev_num_accepted.zero_()
-
-        context = ReplaySSMModelContext.create(grouped, runner.max_num_reqs)
+        context = ReplaySSMModelContext.create(
+            grouped, runner.max_num_reqs, materialize_prefixes=prefix_caching
+        )
         device = grouped[0][2].device
-        align = grouped[0][1].mamba_cache_mode == "align"
         block_size = grouped[0][1].block_size
         query_len = runner.decode_query_len
         idx_mapping = torch.zeros(1, dtype=torch.int64, device=device)
-        live_cols = torch.ones(1, dtype=torch.int32, device=device) if align else None
-        if align:
+        live_cols = (
+            torch.ones(1, dtype=torch.int32, device=device) if prefix_caching else None
+        )
+        if prefix_caching:
             context.reset_new_slots(
                 idx_mapping=idx_mapping,
                 src_cols=torch.full((1,), -1, dtype=torch.int32, device=device),

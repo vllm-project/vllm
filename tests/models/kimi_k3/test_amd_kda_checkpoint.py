@@ -16,12 +16,12 @@ from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
     create_vllm_config,
+    register_mamba_layers,
 )
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
     MambaPrefillCheckpointMetadata,
 )
-from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
 from vllm.models.kimi_k3.amd.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.amd.kda_metadata import KimiK3ROCmKDAMetadataBuilder
@@ -53,21 +53,21 @@ BLOCK_SIZE = 64
 
 
 class _StubSpeculativeConfig:
+    prefill_skip_draft_verification = False
     method = "dspark"
     max_num_new_slots_for_drafting = 0
     enable_adaptive_verification = False
-    speculator_config = SimpleNamespace(speculator_class="DSparkSpeculator")
+    speculator_config = SimpleNamespace(
+        speculator_class="DSparkSpeculator", num_hash_lookahead_tokens=0
+    )
 
     def __init__(self, num_speculative_tokens: int) -> None:
         self.num_speculative_tokens = num_speculative_tokens
 
-    def use_eagle_block_drop(self) -> bool:
-        return False
-
 
 def _builder(
     num_prefill_checkpoint_blocks: int = 1,
-    mamba_cache_mode: str = "align",
+    enable_prefix_caching: bool = True,
     block_size: int = BLOCK_SIZE,
     prefix_match_unit: int | None = None,
     num_spec: int = 0,
@@ -75,21 +75,20 @@ def _builder(
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
     )
-    vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
+    vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     vllm_config.cache_config.prefix_match_unit = prefix_match_unit
     if num_spec:
         vllm_config.speculative_config = _StubSpeculativeConfig(num_spec)
+    register_mamba_layers(
+        vllm_config,
+        ["layer.0"],
+        KDA_CHECKPOINT_ALIGNMENT if num_prefill_checkpoint_blocks else None,
+    )
     builder = KimiK3ROCmKDAMetadataBuilder(
         kv_cache_spec=MambaSpec(
             block_size=block_size,
             shapes=((16, 64),),
             dtypes=(torch.float16,),
-            mamba_cache_mode=mamba_cache_mode,
-            num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
-            prefill_checkpoint_alignment=(
-                KDA_CHECKPOINT_ALIGNMENT if num_prefill_checkpoint_blocks else None
-            ),
-            num_speculative_blocks=num_spec,
         ),
         layer_names=["layer.0"],
         vllm_config=vllm_config,
@@ -102,10 +101,15 @@ def _builder(
     return builder
 
 
-def _build(batch: BatchSpec, block_size: int = BLOCK_SIZE, **kw):
+def _build(
+    batch: BatchSpec,
+    block_size: int = BLOCK_SIZE,
+    checkpoints: dict[int, tuple[int, int]] | None = None,
+    **kw,
+):
     common = create_common_attn_metadata(
         batch, block_size, torch.device("cuda"), arange_block_indices=True
-    )
+    ).replace(mamba_prefill_checkpoints=checkpoints)
     return _builder(block_size=block_size, **kw).build(0, common)
 
 
@@ -113,71 +117,42 @@ def _i32(values: list[int]) -> torch.Tensor:
     return torch.tensor(values, dtype=torch.int32, device="cuda")
 
 
-def test_checkpoint_metadata_targets_last_aligned_boundary() -> None:
-    # Slot p holds the state after (p + 1) * block_size tokens, so a 200-token
-    # prompt checkpoints at 192 into slot 2 and a 128-token one at 64 into slot
-    # 0. The block table is an arange, so request 1 owns blocks 4..7.
-    md = _build(BatchSpec(seq_lens=[200, 128], query_lens=[200, 128]))
+def test_checkpoint_metadata_uses_scheduler_plan() -> None:
+    md = _build(
+        BatchSpec(seq_lens=[200, 128], query_lens=[200, 128]),
+        checkpoints={0: (192, 102), 1: (64, 104)},
+    )
 
     assert md.checkpoint is not None
     torch.testing.assert_close(md.checkpoint.checkpoint_offsets, _i32([192, 64]))
-    torch.testing.assert_close(md.checkpoint.state_indices, _i32([2, 4]))
+    torch.testing.assert_close(md.checkpoint.state_indices, _i32([102, 104]))
 
 
-def test_checkpoint_offset_is_relative_to_query_start() -> None:
-    # 256 tokens computed, 144 more this step: the boundary at 384 lands 128
-    # tokens into the chunk, and cdiv(400, 64) - 2 = 5 is its slot.
-    md = _build(BatchSpec(seq_lens=[400, 64], query_lens=[144, 64]))
+def test_checkpoint_masks_zero_offset_rows() -> None:
+    md = _build(
+        BatchSpec(seq_lens=[400, 64], query_lens=[144, 64]),
+        checkpoints={0: (128, 105)},
+    )
 
     assert md.checkpoint is not None
     torch.testing.assert_close(md.checkpoint.checkpoint_offsets, _i32([128, 0]))
-    torch.testing.assert_close(md.checkpoint.state_indices, _i32([5, NULL_BLOCK_ID]))
+    torch.testing.assert_close(md.checkpoint.state_indices, _i32([105, NULL_BLOCK_ID]))
 
 
-def test_checkpoint_metadata_avoids_live_state_row() -> None:
-    # Writing the row the walk itself owns would race it.
-    md = _build(BatchSpec(seq_lens=[200, 130], query_lens=[200, 130]))
-
-    assert md.checkpoint is not None
-    # `mamba_get_block_table_tensor` hands the walk block (seq_len - 1) // bs.
-    live = torch.tensor([(200 - 1) // BLOCK_SIZE, (130 - 1) // BLOCK_SIZE])
-    table = torch.arange(2 * 4).view(2, 4)
-    live_rows = table[torch.arange(2), live].cuda()
-    assert not bool((md.checkpoint.state_indices == live_rows).any())
-
-
-def test_checkpoint_metadata_skips_chunk_without_boundary() -> None:
-    # 128 computed, 40 more: the only boundary at 128 is the state this chunk
-    # started from, so there is nothing new to snapshot.
+def test_checkpoint_metadata_absent_when_plan_is_empty() -> None:
     assert _build(BatchSpec(seq_lens=[168], query_lens=[40])).checkpoint is None
-
-
-def test_checkpoint_metadata_skips_null_reservation() -> None:
-    # Only the chunk that finishes a prompt gets a block reserved; every
-    # earlier one leaves the shared null block, which nothing hashes and
-    # writing it would corrupt every other request's scratch row.
-    batch = BatchSpec(seq_lens=[200], query_lens=[200])
-    common = create_common_attn_metadata(
-        batch, BLOCK_SIZE, torch.device("cuda"), arange_block_indices=True
-    )
-    # cdiv(200, 64) - 2 = 2 is the checkpoint slot.
-    common.block_table_tensor[0, 2] = NULL_BLOCK_ID
-
-    md = _builder().build(0, common)
-
-    assert md.checkpoint is not None
-    torch.testing.assert_close(md.checkpoint.state_indices, _i32([NULL_BLOCK_ID]))
 
 
 def test_checkpoint_metadata_absent_without_reserved_block() -> None:
     md = _build(
         BatchSpec(seq_lens=[200], query_lens=[200]),
+        checkpoints={0: (192, 102)},
         num_prefill_checkpoint_blocks=0,
     )
     assert getattr(md, "checkpoint", None) is None
 
 
-def test_spec_checkpoint_metadata_gathers_non_spec_rows_by_index() -> None:
+def test_spec_checkpoint_metadata_selects_non_spec_rows_by_index() -> None:
     # gdn_attn selects the non-spec rows by mask and reclassifies their
     # one-token decodes as prefills, so the chunk kernel is handed rows 1, 3
     # and 4 here while a num_decodes: slice would hand it rows 0, 1 and 2.
@@ -195,6 +170,9 @@ def test_spec_checkpoint_metadata_gathers_non_spec_rows_by_index() -> None:
     common.block_table_tensor = torch.arange(
         rows * width, dtype=torch.int32, device="cuda"
     ).view(rows, width)
+    common = common.replace(
+        mamba_prefill_checkpoints={1: (192, 201), 4: (64, 204)},
+    )
 
     md = _builder(num_spec=num_spec).build(
         0,
@@ -208,19 +186,17 @@ def test_spec_checkpoint_metadata_gathers_non_spec_rows_by_index() -> None:
     assert md.spec_sequence_masks is not None
     assert md.num_decodes == 0 and md.num_prefills == 3
     assert md.checkpoint is not None
-    # Row 3 resumes mid-block, so its chunk holds no reusable boundary.
     torch.testing.assert_close(md.checkpoint.checkpoint_offsets, _i32([192, 0, 64]))
-    # Request r owns blocks r*width.., so slot cdiv(200, 64) - 2 = 2 for
-    # request 1 and cdiv(128, 64) - 2 = 0 for request 4.
     torch.testing.assert_close(
-        md.checkpoint.state_indices, _i32([width + 2, NULL_BLOCK_ID, 4 * width])
+        md.checkpoint.state_indices, _i32([201, NULL_BLOCK_ID, 204])
     )
 
 
-def test_checkpoint_metadata_absent_outside_align_mode() -> None:
+def test_checkpoint_metadata_absent_without_prefix_caching() -> None:
     md = _build(
         BatchSpec(seq_lens=[200], query_lens=[200]),
-        mamba_cache_mode="none",
+        checkpoints={0: (192, 102)},
+        enable_prefix_caching=False,
     )
     assert getattr(md, "checkpoint", None) is None
 
@@ -387,12 +363,14 @@ def test_conv_checkpoint_honours_transposed_cache_view() -> None:
 def test_checkpoint_metadata_indexes_prefill_rows_after_decodes() -> None:
     # The chunk kernel receives the prefill tail alone, so the metadata has to
     # be indexed the same way or it snapshots the wrong request's boundary.
-    md = _build(BatchSpec(seq_lens=[64, 200], query_lens=[1, 200]))
+    md = _build(
+        BatchSpec(seq_lens=[64, 200], query_lens=[1, 200]),
+        checkpoints={1: (192, 6)},
+    )
 
     assert md.num_decodes == 1 and md.num_prefills == 1
     assert md.checkpoint is not None
     torch.testing.assert_close(md.checkpoint.checkpoint_offsets, _i32([192]))
-    # Request 1 owns blocks 4..7, so its slot-2 state block is 6.
     torch.testing.assert_close(md.checkpoint.state_indices, _i32([6]))
 
 
@@ -442,27 +420,24 @@ def test_conv_checkpoint_reads_row_strided_projection() -> None:
 
 
 def test_finer_prefix_match_unit_moves_checkpoint_to_hash_grid() -> None:
-    # A partial prefix hit matches at prefix_match_unit, so a state captured
-    # only at block boundaries is too coarse to resume from. Block 256 with
-    # unit 128 moves a 700-token prompt's checkpoint from 512 to 640.
+    # Scheduler-selected checkpoints on a finer prefix_match_unit grid flow
+    # straight through into metadata offsets and detached block slots.
     md = _build(
         BatchSpec(seq_lens=[700], query_lens=[700]),
         block_size=256,
         prefix_match_unit=128,
+        checkpoints={0: (640, 1)},
     )
 
     assert md.checkpoint is not None
     torch.testing.assert_close(md.checkpoint.checkpoint_offsets, _i32([640]))
-    # Slot is still block-indexed: cdiv(700, 256) - 2 = 1, request 0 owns 0..2.
     torch.testing.assert_close(md.checkpoint.state_indices, _i32([1]))
 
 
 def test_checkpoint_metadata_skips_unaligned_offset() -> None:
-    # The scheduler declines a boundary off the published alignment and
-    # reserves nothing, so the builder has to reach the same verdict or it
-    # writes a block nobody hashed.
     # Block 192, unit 96: a 700-token prompt's last hash boundary is 672, which
-    # is 32 tokens off the chunk grid.
+    # is 32 tokens off the chunk grid. The scheduler omits unaligned boundaries
+    # from `mamba_prefill_checkpoints`, so the builder emits no checkpoint.
     md = _build(
         BatchSpec(seq_lens=[700], query_lens=[700]),
         block_size=192,
@@ -477,12 +452,8 @@ def test_checkpoint_metadata_skips_unaligned_offset() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _spec_for(monkeypatch, **attrs) -> MambaSpec:
-    """Run the layer's `get_kv_cache_spec` over a stubbed base spec."""
-    base = MambaSpec(block_size=BLOCK_SIZE, shapes=((16, 64),), dtypes=(torch.float16,))
-    monkeypatch.setattr(
-        GatedDeltaNetAttention, "get_kv_cache_spec", lambda self, cfg: base
-    )
+def _checkpoint_alignment_for(**attrs) -> int | None:
+    """Run the layer's `get_cache_checkpoint_alignment`."""
     layer = KimiK3DeltaAttention.__new__(KimiK3DeltaAttention)
     for name, value in dict(
         use_prefill_checkpoint=True,
@@ -491,19 +462,14 @@ def _spec_for(monkeypatch, **attrs) -> MambaSpec:
         use_safe_gate=True,
     ).items():
         setattr(layer, name, attrs.get(name, value))
-    vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
-    vllm_config.cache_config.mamba_cache_mode = "align"
-    return layer.get_kv_cache_spec(vllm_config)
+    return layer.get_cache_checkpoint_alignment()
 
 
-def test_opt_in_publishes_chunk_walk_alignment(monkeypatch) -> None:
-    # The scheduler learns the kernel's granularity only from the spec, so
-    # reserving a block without publishing the alignment would hash a state
-    # that is never written.
-    spec = _spec_for(monkeypatch)
-
-    assert spec.num_prefill_checkpoint_blocks == 1
-    assert spec.prefill_checkpoint_alignment == KDA_CHECKPOINT_ALIGNMENT
+def test_opt_in_publishes_chunk_walk_alignment() -> None:
+    # The scheduler learns the kernel's granularity only from this alignment,
+    # so reserving a block without publishing it would hash a state that is
+    # never written.
+    assert _checkpoint_alignment_for() == KDA_CHECKPOINT_ALIGNMENT
 
 
 @pytest.mark.parametrize(
@@ -514,36 +480,27 @@ def test_opt_in_publishes_chunk_walk_alignment(monkeypatch) -> None:
         ("use_safe_gate", False),
     ],
 )
-def test_paths_that_cannot_export_stay_opted_out(monkeypatch, attr, value) -> None:
-    spec = _spec_for(monkeypatch, **{attr: value})
-
-    assert spec.num_prefill_checkpoint_blocks == 0
-    assert spec.prefill_checkpoint_alignment is None
+def test_paths_that_cannot_export_stay_opted_out(attr, value) -> None:
+    assert _checkpoint_alignment_for(**{attr: value}) is None
 
 
-def test_gluon_backend_keeps_the_checkpoint(monkeypatch) -> None:
+def test_gluon_backend_keeps_the_checkpoint() -> None:
     # AITER's chunk_kda cannot export the snapshot, but the steps that carry
     # one run on the fused kernel, which this module already requires.
-    spec = _spec_for(monkeypatch, kda_prefill_backend="gluon")
+    alignment = _checkpoint_alignment_for(kda_prefill_backend="gluon")
 
-    assert spec.num_prefill_checkpoint_blocks == 1
-    assert spec.prefill_checkpoint_alignment == KDA_CHECKPOINT_ALIGNMENT
+    assert alignment == KDA_CHECKPOINT_ALIGNMENT
 
 
 def test_gluon_backend_opts_out_without_the_fused_kernel(monkeypatch) -> None:
     import vllm.models.kimi_k3.amd.kda as kda
 
     monkeypatch.setattr(kda, "is_fused_kda_chunk_supported", lambda: False)
-    spec = _spec_for(monkeypatch, kda_prefill_backend="gluon")
 
-    assert spec.num_prefill_checkpoint_blocks == 0
-    assert spec.prefill_checkpoint_alignment is None
+    assert _checkpoint_alignment_for(kda_prefill_backend="gluon") is None
 
 
-def test_speculative_decoding_does_not_opt_out(monkeypatch) -> None:
+def test_speculative_decoding_does_not_opt_out() -> None:
     # num_spec reaches the kernels as a wider conv row and an interleaved
     # batch, both of which the layer handles.
-    spec = _spec_for(monkeypatch, num_spec=8)
-
-    assert spec.num_prefill_checkpoint_blocks == 1
-    assert spec.prefill_checkpoint_alignment == KDA_CHECKPOINT_ALIGNMENT
+    assert _checkpoint_alignment_for(num_spec=8) == KDA_CHECKPOINT_ALIGNMENT

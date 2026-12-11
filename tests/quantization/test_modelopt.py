@@ -7,7 +7,6 @@ Run `pytest tests/quantization/test_modelopt.py`.
 
 import json
 import os
-from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, NoReturn
@@ -20,6 +19,7 @@ from tests.quantization.utils import (
     is_quant_method_supported,
     load_model_without_vllm_runner,
 )
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.load import LoadConfig
 from vllm.config.model import ModelConfig
@@ -43,12 +43,17 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptNvFp4Config,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Dynamic,
     kNvfp4DynamicToken,
     kNvfp4Static,
+)
+from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+    cutlass_fp8_supported,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -138,7 +143,9 @@ def test_modelopt_nvfp4_quantizes_parallel_lm_head(moe_activation):
     assert method.spec.activation is kNvfp4Dynamic
 
 
-def test_modelopt_mxfp8_preserves_per_row_checkpoint_scales(dist_init, monkeypatch):
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_modelopt_mxfp8_preserves_per_row_checkpoint_scales(monkeypatch):
     """Standard MXFP8 checkpoints already have one scale row per weight row."""
     from vllm.model_executor.layers.linear import ReplicatedLinear
 
@@ -214,6 +221,7 @@ def test_per_token_nvfp4_moe_backends_match_the_experts_that_implement_it():
     implementing = {
         backend
         for backend in NvFp4MoeBackend
+        if backend != NvFp4MoeBackend.NONE  # placeholder, implements no experts
         for cls in backend_to_kernel_cls(backend)
         if "per_token_activation" in inspect.signature(cls.__init__).parameters
     }
@@ -324,6 +332,7 @@ def test_modelopt_linear_algos_table_matches_resolve():
         "FP8",
         "FP8_PER_CHANNEL_PER_TOKEN",
         "FP8_PB_WO",
+        "W8A16_FP8",
     )
     assert algos_owned_by("modelopt_fp4") == ("NVFP4", "W4A16_NVFP4")
     assert algos_owned_by("modelopt_mxfp8") == ("MXFP8",)
@@ -360,6 +369,60 @@ def test_modelopt_mixed_precision_dispatches_every_linear_algo(algo):
     assert isinstance(method, ModelOptLinearMethod), (algo, type(method).__name__)
 
 
+@pytest.mark.skipif(
+    current_platform.is_rocm() or not cutlass_fp8_supported(),
+    reason="Requires CUDA with CUTLASS FP8 support",
+)
+def test_modelopt_fp8_pc_pt_scheme_and_preprocessed_weights(default_vllm_config):
+    """FP8_PER_CHANNEL_PER_TOKEN uses kFp8StaticChannelSym end-to-end across
+    resolve, SCHEME_FOR, pre-processed CUTLASS support, and weight-dims setup.
+    """
+    from vllm.config import KernelConfig
+    from vllm.config.quantization import QuantSpec
+    from vllm.model_executor.kernels.linear.fp8 import (
+        CutlassFp8LinearKernel,
+    )
+    from vllm.model_executor.layers.quantization import modelopt as m
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8StaticTokenSym,
+    )
+    from vllm.model_executor.utils import weights_already_processed
+
+    cfg = ModelOptFp8Config(
+        quant_method="FP8_PER_CHANNEL_PER_TOKEN",
+        is_checkpoint_fp8_serialized=True,
+        kv_cache_quant_method=None,
+        exclude_modules=[],
+    )
+    spec, ctx, fmt = m.resolve(
+        "FP8_PER_CHANNEL_PER_TOKEN", cfg, "model.layers.0.mlp.down_proj"
+    )
+    assert spec == QuantSpec(
+        weight=kFp8StaticChannelSym, activation=kFp8DynamicTokenSym
+    )
+    assert fmt is None
+    assert m.KFp8StaticChannel.key == kFp8StaticChannelSym
+    assert isinstance(m.SCHEME_FOR[kFp8StaticChannelSym], m.KFp8StaticChannel)
+    assert kFp8StaticTokenSym not in m.SCHEME_FOR
+
+    default_vllm_config.kernel_config = KernelConfig(linear_backend="cutlass")
+    method = ModelOptLinearMethod(spec, ctx, fmt)
+    layer = torch.nn.Module()
+    method.kernel = m.select_linear_kernel(
+        spec,
+        layer,
+        m.RuntimeDtypes(torch.bfloat16, torch.bfloat16),
+        weight_shape=(64, 32),
+        ctx=ctx,
+    )
+
+    assert isinstance(method.kernel, CutlassFp8LinearKernel)
+    assert method.supports_pre_processed_weights is True
+    with weights_already_processed():
+        method.process_weights_after_loading(layer)
+    assert layer.processed_weight_dims == (0, 1)
+
+
 @pytest.mark.parametrize("algo", ["FP8_PB_WO", "FP8_BLOCK_SCALES"])
 def test_modelopt_mixed_precision_dispatches_block_fp8_moe(algo):
     config = ModelOptMixedPrecisionConfig.from_config(
@@ -392,28 +455,34 @@ def test_modelopt_mixed_precision_dispatches_block_fp8_moe(algo):
 
 
 @pytest.mark.parametrize(
-    ("config_cls", "quantization"),
+    "projections",
     [
-        (ModelOptInt8Config, {"quant_algo": "INT8_PB_WO", "group_size": 32}),
-        (
-            ModelOptMixedPrecisionConfig,
-            {
-                "quant_algo": "MIXED_PRECISION",
-                "quantized_layers": {
-                    "model.layers.0.mlp.experts.0.down_proj": {
-                        "quant_algo": "INT8_PB_WO",
-                        "group_size": 32,
-                    }
-                },
-            },
-        ),
+        {"down_proj": ("NVFP4", 16), "gate_proj": ("INT8_PB_WO", 16)},
+        {"gate_proj": ("INT8_PB_WO", 16), "down_proj": ("INT8_PB_WO", 32)},
     ],
+    ids=["other_algo", "other_group_size"],
 )
-def test_modelopt_int8_pb_wo_rejects_moe(config_cls, quantization):
-    """INT8_PB_WO is linear-only: routed experts must fail rather than load as
-    an unquantized or FP8 MoE."""
-    config = config_cls.from_config({"quantization": quantization})
-    with pytest.raises(NotImplementedError):
+def test_modelopt_int8_pb_wo_experts_share_algo_and_group_size(projections):
+    """One WNA16 MoE kernel serves every expert and projection of a layer, so
+    INT8_PB_WO experts beside another algo or group size must fail rather than
+    load with the first entry's format."""
+    quantized_layers = {
+        f"model.layers.0.mlp.experts.{expert}.{proj}": {
+            "quant_algo": algo,
+            "group_size": group_size,
+        }
+        for expert in range(2)
+        for proj, (algo, group_size) in projections.items()
+    }
+    config = ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quantization": {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": quantized_layers,
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="INT8_PB_WO"):
         config.get_quant_method(
             MagicMock(spec=RoutedExperts), "model.layers.0.mlp.experts"
         )
@@ -441,21 +510,29 @@ def test_modelopt_int8_pb_wo_requires_group_size(mixed):
             ModelOptInt8Config.from_config({"quantization": layer})
 
 
+_SKIP_INT8_UNSUPPORTED = pytest.mark.skipif(
+    not is_quant_method_supported("modelopt_int8"),
+    reason="modelopt_int8 quantization is not supported on this platform",
+)
+
+
 @pytest.mark.parametrize(
     ("config_file", "quant_config", "expected"),
     [
-        (
+        pytest.param(
             "config.json",
             {"quant_method": "modelopt", "quant_algo": "INT8_PB_WO", "group_size": 32},
             ModelOptInt8Config,
+            marks=_SKIP_INT8_UNSUPPORTED,
         ),
-        (
+        pytest.param(
             "hf_quant_config.json",
             {
                 "producer": {"name": "modelopt"},
                 "quantization": {"quant_algo": "INT8_PB_WO", "group_size": 32},
             },
             ModelOptInt8Config,
+            marks=_SKIP_INT8_UNSUPPORTED,
         ),
         (
             "config.json",
@@ -687,6 +764,52 @@ def test_modelopt_mixed_precision_composes_gemma4_mappers():
     assert config._resolve_quant_algo(expected_prefix) == "NVFP4"
 
 
+@pytest.mark.parametrize("host_prefix", ["", "language_model"])
+def test_modelopt_mixed_precision_resolves_mistral_large_4_modules(host_prefix):
+    """A Mistral-format checkpoint lists checkpoint modules; Mistral Large 4
+    maps them to its modules, standalone or hosted by Pixtral."""
+    from vllm.models.mistral.mistral_large4.nvidia.model import _map_quant_config_layers
+
+    config = _mixed_precision_config(
+        {
+            "layers.0.feed_forward.w1": {"quant_algo": "FP8_PB_WO"},
+            "layers.0.feed_forward.w2": {"quant_algo": "FP8_PB_WO"},
+            "layers.0.feed_forward.w3": {"quant_algo": "FP8_PB_WO"},
+            "layers.1.attention.wq": {"quant_algo": "FP8_PB_WO"},
+            "layers.1.attention.indexer.wq_b": {"quant_algo": "FP8_PB_WO"},
+            "layers.1.shared_experts.w1": {"quant_algo": "FP8_PB_WO"},
+            "layers.1.shared_experts.w3": {"quant_algo": "FP8_PB_WO"},
+            "layers.1.experts": {"quant_algo": "NVFP4", "group_size": 16},
+        }
+    )
+
+    _map_quant_config_layers(config, host_prefix)
+
+    model = f"{host_prefix}.model" if host_prefix else "model"
+    assert {
+        module: config._resolve_quant_algo(f"{model}.layers.{module}")
+        for module in (
+            "0.mlp.gate_up_proj",
+            "0.mlp.down_proj",
+            "1.self_attn.q_proj",
+            "1.self_attn.indexer.wq_b",
+            "1.mlp.shared_experts.gate_up_proj",
+            "1.mlp.experts",
+            "1.self_attn.kv_b_proj",
+            "1.self_attn.indexer.wk_weights_proj",
+        )
+    } == {
+        "0.mlp.gate_up_proj": "FP8_PB_WO",
+        "0.mlp.down_proj": "FP8_PB_WO",
+        "1.self_attn.q_proj": "FP8_PB_WO",
+        "1.self_attn.indexer.wq_b": "FP8_PB_WO",
+        "1.mlp.shared_experts.gate_up_proj": "FP8_PB_WO",
+        "1.mlp.experts": "NVFP4",
+        "1.self_attn.kv_b_proj": None,
+        "1.self_attn.indexer.wk_weights_proj": None,
+    }
+
+
 def test_modelopt_mixed_precision_infers_fused_gate_up_projection():
     from vllm.model_executor.layers.linear import LinearBase
 
@@ -854,28 +977,79 @@ def _pack_int8_pb_wo_weight(
     )
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="WNA16 kernels are CUDA")
+def _tiny_checkpoint(moe: bool) -> tuple[Any, dict[str, torch.Tensor]]:
+    """A tiny random Llama, or Qwen3-MoE, config and its checkpoint weights."""
+    from transformers import (
+        LlamaConfig,
+        LlamaForCausalLM,
+        Qwen3MoeConfig,
+        Qwen3MoeForCausalLM,
+    )
+
+    if moe:
+        config = Qwen3MoeConfig(
+            num_hidden_layers=1,
+            moe_intermediate_size=64,
+            num_experts=8,
+            num_experts_per_tok=2,
+            **_TINY_MODEL_CONFIG,
+        )
+        model = Qwen3MoeForCausalLM(config)
+    else:
+        config = LlamaConfig(num_hidden_layers=1, **_TINY_MODEL_CONFIG)
+        model = LlamaForCausalLM(config)
+    config.architectures = [type(model).__name__]
+    weights = {}
+    for name, value in model.to(torch.bfloat16).state_dict().items():
+        # transformers fuses the experts; checkpoints store them per expert.
+        experts = name.removesuffix("gate_up_proj").removesuffix("down_proj")
+        if not experts.endswith(".experts."):
+            weights[name] = value
+        elif name.endswith("gate_up_proj"):
+            for expert, (gate, up) in enumerate(zip(*value.chunk(2, dim=1))):
+                weights[f"{experts}{expert}.gate_proj.weight"] = gate.clone()
+                weights[f"{experts}{expert}.up_proj.weight"] = up.clone()
+        else:
+            for expert, down in enumerate(value):
+                weights[f"{experts}{expert}.down_proj.weight"] = down.clone()
+    # Uneven magnitudes per 16 input weights, as in trained experts, so a scale
+    # applied to the wrong group or expert moves the logprobs.
+    for name, value in weights.items():
+        if ".experts." in name:
+            groups = value.unflatten(-1, (-1, 16))
+            spread = torch.empty(*groups.shape[:-1], 1).uniform_(-1.4, 1.4).exp()
+            weights[name] = (groups * spread).flatten(-2).to(value.dtype)
+    return config, weights
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="WNA16 kernels are CUDA and ROCm"
+)
 @pytest.mark.parametrize(
-    ("quant_algo", "dtype"),
+    ("quant_algo", "dtype", "moe"),
     [
-        ("INT8_PB_WO", "float16"),
-        ("MIXED_PRECISION", "bfloat16"),
+        ("INT8_PB_WO", "float16", False),
+        ("MIXED_PRECISION", "bfloat16", False),
+        ("INT8_PB_WO", "bfloat16", True),
+        ("MIXED_PRECISION", "bfloat16", True),
     ],
 )
-def test_modelopt_int8_pb_wo_checkpoint(tmp_path, vllm_runner, quant_algo, dtype):
-    """INT8_PB_WO layers (group 16 and 32, fused or not) next to FP8 and
-    unquantized layers match the checkpoint holding their dequantized weights."""
-    from transformers import LlamaConfig, LlamaForCausalLM
+def test_modelopt_int8_pb_wo_checkpoint(tmp_path, vllm_runner, quant_algo, dtype, moe):
+    """INT8_PB_WO layers (group 16 and 32, fused or not, dense or routed
+    experts) next to FP8 and unquantized layers match the checkpoint holding
+    their dequantized weights."""
+    if moe and not current_platform.is_cuda():
+        pytest.skip("INT8_PB_WO MoE experts run on NVIDIA GPUs only")
+    from safetensors.torch import save_file
 
     from vllm import SamplingParams
 
-    config = LlamaConfig(num_hidden_layers=1, **_TINY_MODEL_CONFIG)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
-        model = LlamaForCausalLM(config).to(torch.bfloat16)
+        config, weights = _tiny_checkpoint(moe)
         prompt = torch.randint(config.vocab_size, (48,)).tolist()
     attn, mlp = "model.layers.0.self_attn", "model.layers.0.mlp"
-    weights = model.state_dict()
+    experts = [name.removesuffix(".weight") for name in weights if ".experts." in name]
     if quant_algo == "INT8_PB_WO":
         group_sizes = dict.fromkeys(
             (
@@ -887,6 +1061,11 @@ def test_modelopt_int8_pb_wo_checkpoint(tmp_path, vllm_runner, quant_algo, dtype
         )
         quantization: dict[str, Any] = {"quant_algo": "INT8_PB_WO", "group_size": 32}
         reference_quantization: dict[str, Any] | None = None
+    elif moe:
+        # Group-16 experts beside group-32 q/k/v; the router stays unquantized.
+        group_sizes = dict.fromkeys(experts, 16) | {
+            f"{attn}.{proj}": 32 for proj in ("q_proj", "k_proj", "v_proj")
+        }
     else:
         # q/k/v and lm_head stay unquantized.
         group_sizes = {
@@ -894,6 +1073,7 @@ def test_modelopt_int8_pb_wo_checkpoint(tmp_path, vllm_runner, quant_algo, dtype
             f"{mlp}.up_proj": 16,
             f"{mlp}.down_proj": 32,
         }
+    if quant_algo == "MIXED_PRECISION":
         fp8_layers = {f"{attn}.o_proj": {"quant_algo": "FP8"}}
         _pack_fp8_weight(weights, f"{attn}.o_proj", "FP8")
         quantization = {
@@ -923,26 +1103,108 @@ def test_modelopt_int8_pb_wo_checkpoint(tmp_path, vllm_runner, quant_algo, dtype
         ("reference", reference, reference_quantization),
     ):
         model_path = tmp_path / name
-        model.config.__dict__.pop("quantization_config", None)
+        config.__dict__.pop("quantization_config", None)
         if quant is not None:
-            model.config.quantization_config = {
+            config.quantization_config = {
                 "quant_method": "modelopt",
                 "kv_cache_quant_algo": None,
-                "exclude_modules": ["lm_head"],
+                "exclude_modules": ["lm_head", "*.mlp.gate"],
                 **quant,
             }
-        model.save_pretrained(model_path, state_dict=state_dict)
+        config.save_pretrained(model_path)
+        save_file(state_dict, model_path / "model.safetensors", {"format": "pt"})
         with vllm_runner(
             str(model_path),
             dtype=dtype,
             skip_tokenizer_init=True,
-            trust_remote_code=False,
             enforce_eager=True,
             enable_flashinfer_autotune=False,
             max_model_len=64,
             max_num_seqs=1,
             kv_cache_memory_bytes=16 << 20,
         ) as llm:
+            output = llm.llm.generate([{"prompt_token_ids": prompt}], params)[0]
+        assert output.prompt_logprobs is not None
+        logprobs.append(
+            torch.tensor(
+                [
+                    position[token].logprob
+                    for position, token in zip(output.prompt_logprobs[1:], prompt[1:])
+                ]
+            )
+        )
+    torch.testing.assert_close(logprobs[0], logprobs[1], rtol=0, atol=0.02)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not is_quant_method_supported("modelopt"),
+    reason="The W8A16 FP8 kernels (Humming, FP8 Marlin) need an NVIDIA GPU",
+)
+@pytest.mark.parametrize("backend", [None, "marlin"], ids=["default", "marlin"])
+def test_modelopt_w8a16_fp8_checkpoint(tmp_path, vllm_runner, backend):
+    """W8A16_FP8 layers, run by the default kernel and by FP8 Marlin, match the
+    checkpoint holding their dequantized weights."""
+    from safetensors.torch import save_file
+
+    from vllm import SamplingParams
+    from vllm.utils.import_utils import has_humming
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        config, weights = _tiny_checkpoint(moe=False)
+        prompt = torch.randint(config.vocab_size, (48,)).tolist()
+    # Unequal magnitudes inside the fused qkv_proj and gate_up_proj, so a scale
+    # applied to the wrong shard moves the logprobs.
+    spread = {"k_proj": 4.0, "v_proj": 0.25, "gate_proj": 4.0, "up_proj": 0.25}
+    reference = dict(weights)
+    for key in [key for key in weights if key.endswith("_proj.weight")]:
+        name = key.removesuffix(".weight")
+        value = weights[key].float() * spread.get(name.rsplit(".", 1)[-1], 1.0)
+        scale = value.abs().max() / torch.finfo(torch.float8_e4m3fn).max
+        weights[key] = (value / scale).to(torch.float8_e4m3fn)
+        weights[f"{name}.weight_scale"] = scale
+        reference[key] = (weights[key].float() * scale).to(torch.bfloat16)
+
+    def kernel_names(model):
+        return {
+            type(module.quant_method.kernel).__name__
+            for module in model.modules()
+            if isinstance(getattr(module, "quant_method", None), ModelOptLinearMethod)
+        }
+
+    kernel_config: dict[str, Any] = {"enable_jit_warmup": False}
+    if backend is not None:
+        kernel_config["linear_backend_per_quant"] = {"w8a16_fp8": backend}
+    params = SamplingParams(max_tokens=1, prompt_logprobs=0)
+    logprobs = []
+    for name, state_dict in (("w8a16_fp8", weights), ("reference", reference)):
+        model_path = tmp_path / name
+        config.__dict__.pop("quantization_config", None)
+        if state_dict is weights:
+            config.quantization_config = {
+                "quant_method": "modelopt",
+                "quant_algo": "W8A16_FP8",
+                "kv_cache_quant_algo": None,
+                "exclude_modules": ["lm_head"],
+            }
+        config.save_pretrained(model_path)
+        save_file(state_dict, model_path / "model.safetensors", {"format": "pt"})
+        with vllm_runner(
+            str(model_path),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            enforce_eager=True,
+            enable_flashinfer_autotune=False,
+            max_model_len=64,
+            max_num_seqs=1,
+            kv_cache_memory_bytes=16 << 20,
+            kernel_config=kernel_config,
+        ) as llm:
+            if state_dict is weights:
+                (kernels,) = llm.llm.apply_model(kernel_names)
+                humming = backend is None and has_humming()
+                expected = "Humming" if humming else "Marlin"
+                assert kernels == {f"{expected}Fp8LinearKernel"}
             output = llm.llm.generate([{"prompt_token_ids": prompt}], params)[0]
         assert output.prompt_logprobs is not None
         logprobs.append(
@@ -1013,7 +1275,6 @@ def test_modelopt_nested_mixed_checkpoint(tmp_path, monkeypatch, vllm_runner):
         with vllm_runner(
             str(model_path),
             skip_tokenizer_init=True,
-            trust_remote_code=False,
             enforce_eager=True,
             enable_flashinfer_autotune=False,
             max_model_len=32,
@@ -1093,12 +1354,12 @@ def test_modelopt_mixed_dspark_checkpoint(tmp_path, monkeypatch, vllm_runner):
     def check_draft(worker):
         from vllm.model_executor.layers.quantization.utils.quant_utils import (
             kFp8DynamicTokenSym,
-            kFp8StaticTokenSym,
+            kFp8StaticChannelSym,
         )
 
         model = worker.get_draft_model().model
         for layer, weight_key, activation_key in (
-            (model.fc, kFp8StaticTokenSym, kFp8DynamicTokenSym),
+            (model.fc, kFp8StaticChannelSym, kFp8DynamicTokenSym),
             (model.markov_head.markov_w2, kFp8StaticTensorSym, kFp8StaticTensorSym),
             (model.layers[0].mlp.down_proj, kFp8StaticTensorSym, kFp8StaticTensorSym),
         ):
@@ -1132,7 +1393,6 @@ def test_modelopt_mixed_dspark_checkpoint(tmp_path, monkeypatch, vllm_runner):
             str(target),
             speculative_config=speculation,
             skip_tokenizer_init=True,
-            trust_remote_code=False,
             dtype="bfloat16",
             enforce_eager=True,
             enable_flashinfer_autotune=False,
@@ -1159,7 +1419,7 @@ def test_modelopt_mixed_dspark_checkpoint(tmp_path, monkeypatch, vllm_runner):
 )
 def test_modelopt_fp8_pc_pt_checkpoint_setup(monkeypatch, dist_init, workspace_init):
     """Test ModelOpt FP8_PER_CHANNEL_PER_TOKEN checkpoint setup."""
-    model_id = "vllm-project/qwen2.5-0.5b-modelopt-fp8-pc-pt"
+    model_id = "vllm/qwen2.5-0.5b-modelopt-fp8-pc-pt"
     model_path = _snapshot_download_or_skip(model_id)
 
     model, vllm_config = load_model_without_vllm_runner(
@@ -1186,9 +1446,10 @@ def test_modelopt_fp8_pc_pt_checkpoint_setup(monkeypatch, dist_init, workspace_i
 
     # Per-channel scales; activations are dynamically scaled per token.
     for projection in (qkv_proj, o_proj, gate_up_proj, down_proj):
+        assert projection.quant_method.spec.weight == kFp8StaticChannelSym
         assert hasattr(projection, "weight_scale")
         assert projection.weight_scale.dtype == torch.float32
-        assert projection.weight_scale.dim() == 1
+        assert projection.weight_scale.numel() == projection.output_size_per_partition
         assert not hasattr(projection, "input_scale")
 
     monkeypatch.setattr(Attention, "forward", lambda _, q, k, v: q.contiguous())
@@ -1209,7 +1470,7 @@ def test_modelopt_fp8_pc_pt_checkpoint_setup(monkeypatch, dist_init, workspace_i
 )
 def test_modelopt_fp8_pb_wo_checkpoint_setup(monkeypatch, dist_init, workspace_init):
     """Test ModelOpt FP8_PB_WO checkpoint setup."""
-    model_id = "vllm-project/qwen2.5-0.5b-modelopt-fp8-pb-wo"
+    model_id = "vllm/qwen2.5-0.5b-modelopt-fp8-pb-wo"
     model_path = _snapshot_download_or_skip(model_id)
 
     model, vllm_config = load_model_without_vllm_runner(
@@ -1470,12 +1731,23 @@ def test_modelopt_nvfp4_moe_activation_override(quantization, per_token):
             "FLASHINFER_TRTLLM",
             "Unsupported.*activation override",
         ),
-        ("NVFP4", kNvfp4DynamicToken, "MARLIN", "requires the FlashInfer TRTLLM"),
+        (
+            "NVFP4",
+            kNvfp4DynamicToken,
+            "MARLIN",
+            "moe_backend='marlin' does not support per-token NVFP4",
+        ),
     ],
 )
 def test_modelopt_nvfp4_moe_validates_activation_override(
     quant_method, activation, backend, error
 ):
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
     from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
 
@@ -1483,17 +1755,41 @@ def test_modelopt_nvfp4_moe_validates_activation_override(
         quant_method=quant_method,
         quantization_args=QuantizationConfigArgs(moe={"activation": activation}),
     )
-    expected = pytest.raises(ValueError, match=error) if error else nullcontext()
-    with (
-        patch(
+    if backend == "MARLIN":
+        assert error is not None
+        # The selector, not the ModelOpt constructor, rejects this backend.
+        moe = FusedMoEConfig(
+            num_experts=4,
+            experts_per_token=2,
+            hidden_dim=256,
+            intermediate_size=256,
+            num_local_experts=4,
+            num_logical_experts=4,
+            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            activation=MoEActivation.SILU,
+            in_dtype=torch.bfloat16,
+            device="cuda",
+            routing_method=RoutingMethodType.TopK,
+            moe_backend="marlin",
+        )
+        with (
+            set_current_vllm_config(VllmConfig()),
+            pytest.raises(ValueError, match=error),
+        ):
+            ModelOptNvFp4FusedMoE(config, moe)
+    elif error is not None:
+        # These activation overrides are rejected before backend selection.
+        with pytest.raises(ValueError, match=error):
+            ModelOptNvFp4FusedMoE(config, Mock())
+    else:
+        # Verify the activation key is forwarded without requiring TRTLLM support.
+        with patch(
             "vllm.model_executor.layers.quantization.modelopt.select_nvfp4_moe_backend",
             return_value=(NvFp4MoeBackend[backend], Mock()),
-        ) as select_backend,
-        expected,
-    ):
-        method = ModelOptNvFp4FusedMoE(config, Mock())
-        assert method.per_token_activation
-        assert select_backend.call_args.kwargs["activation_key"] == activation
+        ) as select_backend:
+            method = ModelOptNvFp4FusedMoE(config, Mock())
+            assert method.per_token_activation
+            assert select_backend.call_args.kwargs["activation_key"] == activation
 
 
 @pytest.mark.parametrize(
@@ -1903,3 +2199,139 @@ def test_modelopt_block_quant_loads_expert_blocks_with_aligned_tp_slices(
             "w2",
             0,
         )
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "quantization"),
+    [
+        (ModelOptFp8Config, {"quant_algo": "W8A16_FP8"}),
+        (
+            ModelOptMixedPrecisionConfig,
+            {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.0.mlp.experts.0.down_proj": {
+                        "quant_algo": "W8A16_FP8"
+                    }
+                },
+            },
+        ),
+    ],
+)
+def test_modelopt_w8a16_fp8_rejects_moe(config_cls, quantization):
+    """W8A16_FP8 is linear-only: routed experts must fail rather than load as an
+    unquantized or W8A8 FP8 MoE."""
+    config = config_cls.from_config({"quantization": quantization})
+    with pytest.raises(NotImplementedError, match="W8A16_FP8"):
+        config.get_quant_method(
+            MagicMock(spec=RoutedExperts), "model.layers.0.mlp.experts"
+        )
+
+
+def test_modelopt_w8a16_fp8_checkpoint_config_resolves_to_modelopt():
+    """A ModelOpt checkpoint with a top-level W8A16_FP8 quant_algo maps to the
+    modelopt FP8 config, not 'Unknown ModelOpt quant algo'."""
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        ModelArchConfigConvertorBase,
+    )
+
+    quant_cfg = {
+        "producer": {"name": "modelopt"},
+        "quantization": {"quant_algo": "W8A16_FP8"},
+    }
+    hf_config = SimpleNamespace(quantization_config=quant_cfg)
+    resolved = ModelArchConfigConvertorBase(
+        hf_config, hf_config
+    ).get_quantization_config()
+    assert resolved["quant_method"] == "modelopt"
+    assert ModelOptFp8Config.from_config(resolved).quant_method == "W8A16_FP8"
+
+
+def test_modelopt_w8a16_fp8_is_per_tensor_weight_only():
+    """W8A16_FP8: per-tensor FP8 weights with unquantized activations (W8A16), so
+    it runs on a weight-only kernel also on GPUs with FP8 tensor cores."""
+    from vllm.model_executor.layers.linear import LinearBase
+    from vllm.model_executor.layers.quantization import modelopt as m
+
+    spec, _, fmt = m.resolve("W8A16_FP8", None, "model.layers.0.mlp.down_proj")
+    assert spec.weight == m.kFp8StaticTensorSym and spec.activation is None
+    assert fmt is m._DROP_INPUT_SCALE
+    config = m.ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quantization": {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.0.mlp.down_proj": {"quant_algo": "W8A16_FP8"}
+                },
+            }
+        }
+    )
+    method = config.get_quant_method(
+        MagicMock(spec=LinearBase), "model.layers.0.mlp.down_proj"
+    )
+    assert isinstance(method, ModelOptLinearMethod)
+    assert method.spec.activation is None
+
+
+def test_modelopt_w8a16_fp8_selects_from_the_w8a16_kernels(monkeypatch):
+    """W8A16_FP8 takes the W8A16 kernel list (Humming, then FP8 Marlin) without a
+    forced kernel. FP8 W8A8 keeps the activation-quantized FP8 kernel path."""
+    from vllm.config.quantization import QuantSpec
+    from vllm.model_executor.layers.quantization import modelopt as m
+
+    w8a16: list[dict] = []
+    w8a8: list[dict] = []
+    monkeypatch.setattr(m, "init_wfp8_a16_linear_kernel", lambda **kw: w8a16.append(kw))
+    monkeypatch.setattr(m, "init_fp8_linear_kernel", lambda **kw: w8a8.append(kw))
+    rt = m.RuntimeDtypes(torch.bfloat16, torch.bfloat16)
+
+    spec, _, _ = m.resolve("W8A16_FP8", None, "model.layers.0.mlp.down_proj")
+    m.select_linear_kernel(spec, MagicMock(), rt, weight_shape=(256, 512))
+    # The kernel gets the per-channel key: the scales are expanded after loading.
+    assert w8a16[0]["weight_quant_key"] == m.kFp8StaticChannelSym
+    assert "force_kernel" not in w8a16[0]
+
+    fp8 = QuantSpec(weight=m.kFp8StaticTensorSym, activation=m.kFp8StaticTensorSym)
+    m.select_linear_kernel(fp8, MagicMock(), rt, weight_shape=(256, 512))
+    assert w8a8[0]["activation_quant_key"] == m.kFp8StaticTensorSym
+    assert len(w8a16) == 1
+
+
+@pytest.mark.parametrize("quant_algo", ["W8A16_FP8", "FP8"])
+def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
+    monkeypatch, dist_init, quant_algo
+):
+    """A weight-only layer keeps its FP8 codes and each fused shard's scale, as
+    one scale per channel. A W8A8 FP8 layer is requantized to the largest scale."""
+    from vllm.model_executor.layers.quantization import modelopt as m
+    from vllm.platforms import current_platform
+
+    if current_platform.is_fp8_fnuz():
+        pytest.skip("FNUZ platforms rescale the weights first.")
+    monkeypatch.setattr(m, "select_linear_kernel", lambda *args, **kwargs: None)
+    monkeypatch.setattr(m, "expose_input_quant_key", lambda layer, kernel: None)
+    spec, ctx, fmt = m.resolve(quant_algo, None, "model.layers.0.mlp.gate_up_proj")
+    layer = torch.nn.Module()
+    ModelOptLinearMethod(spec, ctx, fmt).create_weights(
+        layer, 4, [2, 4], 4, 6, torch.bfloat16, weight_loader=lambda *args: None
+    )
+    requantized = []
+
+    def requantize(weight, weight_scale, logical_widths):
+        requantized.append(logical_widths)
+        return weight_scale.max(), weight
+
+    # The real requantization needs the compiled FP8 quantization op.
+    monkeypatch.setattr(m, "requantize_with_max_scale", requantize)
+    weight = torch.randn(6, 4).to(torch.float8_e4m3fn)
+    layer.weight.data.copy_(weight)
+    layer.weight_scale.data.copy_(torch.tensor([0.5, 2.0]))
+    m.KFp8StaticTensor().process(layer, m.WEIGHT)
+    assert torch.equal(layer.weight.view(torch.uint8), weight.t().view(torch.uint8))
+    if quant_algo == "W8A16_FP8":
+        assert requantized == []
+        expected = torch.tensor([0.5, 0.5, 2.0, 2.0, 2.0, 2.0])
+        assert torch.equal(layer.weight_scale.flatten(), expected)
+    else:
+        assert requantized == [[2, 4]]
+        assert layer.weight_scale.item() == 2.0

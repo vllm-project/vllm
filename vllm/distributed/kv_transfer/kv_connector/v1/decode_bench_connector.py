@@ -56,18 +56,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import (
     resolve_dcp_kv_block_size,
 )
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    CircularBufferSpec,
     KVCacheSpec,
     KVQuantMode,
-    UniformTypeKVCacheSpecs,
-    iter_layer_specs,
 )
 
 if TYPE_CHECKING:
@@ -111,10 +110,12 @@ def _get_startup_fill_group_ids(kv_cache_config: "KVCacheConfig") -> set[int]:
     """
     group_ids = set()
     for group_idx, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = group.kv_cache_spec
-        if any(isinstance(s, CircularBufferSpec) for s in iter_layer_specs(spec)):
+        if issubclass(group.manager_cls, CircularBufferManager):
             continue
-        if kv_cache_config.needs_kv_cache_zeroing and isinstance(spec, AttentionSpec):
+        if (
+            kv_cache_config.needs_kv_cache_zeroing
+            and group.manager_cls.zeroes_new_blocks
+        ):
             continue
         group_ids.add(group_idx)
     return group_ids
@@ -155,13 +156,18 @@ class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker: DecodeBenchConnectorWorker | None = None
 
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = DecodeBenchConnectorScheduler(
+            self.connector_scheduler = self._make_scheduler(
                 vllm_config, kv_cache_config
             )
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = DecodeBenchConnectorWorker(
                 vllm_config, kv_cache_config
             )
+
+    def _make_scheduler(
+        self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> "DecodeBenchConnectorScheduler":
+        return DecodeBenchConnectorScheduler(vllm_config, kv_cache_config)
 
     # ==============================
     # Worker-side methods
@@ -174,7 +180,10 @@ class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, DecodeBenchConnectorMetadata)
-        self.connector_worker.start_fill_kv(self._connector_metadata)
+        # Benchmark-only dummy fill: it builds block-id tensors and masks on
+        # the host, which syncs. That is acceptable for this connector.
+        with gpu_sync_allowed():
+            self.connector_worker.start_fill_kv(self._connector_metadata)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         # All operations are synchronous, so nothing to wait for
@@ -259,8 +268,8 @@ class DecodeBenchConnectorScheduler:
             _get_startup_fill_group_ids(kv_cache_config) if self.startup_fill else set()
         )
         # Groups that opted out of external KV transfer (e.g. the HiSparse
-        # hot/resident tiers) are ephemeral per-request replicas rebuilt from
-        # their transferable source group after a connector load; there is
+        # hot/device tiers) are ephemeral per-request replicas rebuilt from
+        # their transferable host group after a connector load; there is
         # nothing for this connector to fill in them.
         self._non_transfer_group_ids = {
             group_idx
@@ -270,7 +279,7 @@ class DecodeBenchConnectorScheduler:
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
         self.kv_cache_groups = kv_cache_config.kv_cache_groups
         self.group_block_sizes = tuple(
-            resolve_dcp_kv_block_size(group.kv_cache_spec, dcp_world_size)
+            resolve_dcp_kv_block_size(group, dcp_world_size)
             for group in self.kv_cache_groups
         )
 
@@ -320,18 +329,26 @@ class DecodeBenchConnectorScheduler:
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
-        """Called after blocks are allocated. Store the block IDs so we can
-        fill them with dummy values.
-
-        Supports both single- and multi-group KV cache configurations.
-        """
-        req_id = request.request_id
-
         if num_external_tokens == 0:
             return
+        self._queue_fill(
+            request.request_id,
+            blocks,
+            num_external_tokens,
+            num_local_computed_tokens=request.num_tokens - 1 - num_external_tokens,
+        )
+        self._filled_requests.add(request.request_id)
 
-        total_computed_tokens = request.num_tokens - 1
-        num_local_computed_tokens = total_computed_tokens - num_external_tokens
+    def _queue_fill(
+        self,
+        req_id: str,
+        blocks: "KVCacheBlocks",
+        num_external_tokens: int,
+        *,
+        num_local_computed_tokens: int,
+    ) -> None:
+        """Record allocated block IDs for the synthetic KV fill."""
+        total_computed_tokens = num_local_computed_tokens + num_external_tokens
         block_ids_per_group_list: list[list[int]] = []
         for group_idx, (
             group,
@@ -351,11 +368,7 @@ class DecodeBenchConnectorScheduler:
             ):
                 block_ids_per_group_list.append([])
                 continue
-            is_circular_buffer = all(
-                isinstance(spec, CircularBufferSpec)
-                for spec in iter_layer_specs(group.kv_cache_spec)
-            )
-            if not is_circular_buffer:
+            if not issubclass(group.manager_cls, CircularBufferManager):
                 num_computed_blocks = cdiv(total_computed_tokens, group_block_size)
                 external_block_start = num_local_computed_tokens // group_block_size
                 assert (
@@ -386,7 +399,6 @@ class DecodeBenchConnectorScheduler:
                 )
             block_ids_per_group_list.append(block_ids)
         block_ids_per_group = tuple(block_ids_per_group_list)
-        self._filled_requests.add(req_id)
         if self.startup_fill and not any(block_ids_per_group):
             return
 
@@ -447,10 +459,7 @@ class DecodeBenchConnectorWorker:
         # Layers whose uint8 KV cache stores plain fp8 values
         self._fp8_dtypes: dict[str, torch.dtype] = {}
         for group in kv_cache_config.kv_cache_groups:
-            for layer_name in group.layer_names:
-                spec = group.kv_cache_spec
-                if isinstance(spec, UniformTypeKVCacheSpecs):
-                    spec = spec.kv_cache_specs[layer_name]
+            for layer_name, spec in group.kv_cache_specs.items():
                 fp8_dtype = _get_fp8_dtype(spec, vllm_config.cache_config.cache_dtype)
                 if fp8_dtype is not None:
                     self._fp8_dtypes[layer_name] = fp8_dtype
@@ -463,10 +472,7 @@ class DecodeBenchConnectorWorker:
         self._zero_fill_group_ids = {
             group_idx
             for group_idx, group in enumerate(kv_cache_config.kv_cache_groups)
-            if any(
-                isinstance(spec, CircularBufferSpec)
-                for spec in iter_layer_specs(group.kv_cache_spec)
-            )
+            if issubclass(group.manager_cls, CircularBufferManager)
         }
         num_zeroed_groups = len(
             self.group_to_layers.keys()

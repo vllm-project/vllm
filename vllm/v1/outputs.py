@@ -19,15 +19,19 @@ if TYPE_CHECKING:
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorWorkerMetadata
     from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
     from vllm.distributed.kv_events import KVConnectorKVEvents
+    from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
     from vllm.distributed.kv_transfer.kv_connector.v1.base import (
         KVConnectorWorkerMetadata,
     )
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+    from vllm.v1.metrics.stats import SchedulerIterationDetails
 else:
     AuxRequestOutput = object
+    KVChecksumRecord = object
     KVConnectorStats = object
     KVConnectorWorkerMetadata = object
     KVConnectorKVEvents = object
+    SchedulerIterationDetails = object
     ECConnectorWorkerMetadata = object
 
 
@@ -44,15 +48,44 @@ class LogprobsLists(NamedTuple):
     # different for each request.
     cu_num_generated_tokens: list[int] | None = None
 
-    def slice_request(self, req_idx: int, num_positions: int):
-        if self.cu_num_generated_tokens is not None:
-            req_idx = self.cu_num_generated_tokens[req_idx]
-        end_idx = req_idx + num_positions
+    def slice_request(self, req_idx: int, num_positions: int | None = None):
+        cu = self.cu_num_generated_tokens
+        start_idx = req_idx if cu is None else cu[req_idx]
+        if num_positions is not None:
+            end_idx = start_idx + num_positions
+        else:
+            assert cu is not None
+            end_idx = cu[req_idx + 1] if req_idx + 1 < len(cu) else len(self.logprobs)
         return LogprobsLists(
-            self.logprob_token_ids[req_idx:end_idx],
-            self.logprobs[req_idx:end_idx],
-            self.sampled_token_ranks[req_idx:end_idx],
+            self.logprob_token_ids[start_idx:end_idx],
+            self.logprobs[start_idx:end_idx],
+            self.sampled_token_ranks[start_idx:end_idx],
             None,
+        )
+
+    def gather_requests(
+        self, requests: list[tuple[int, int, int]], num_outputs: int
+    ) -> "LogprobsLists":
+        """Gather `requests`, `(output_idx, req_idx, num_positions)` in output
+        order, into one batch for `num_outputs` outputs, with each output's
+        first row in `cu_num_generated_tokens`; unlisted outputs get no rows."""
+        cu = self.cu_num_generated_tokens
+        rows: list[int] = []
+        starts: list[int] = []
+        for output_idx, req_idx, num_positions in requests:
+            starts.extend([len(rows)] * (output_idx + 1 - len(starts)))
+            start = req_idx if cu is None else cu[req_idx]
+            if num_positions == 1:
+                rows.append(start)
+            else:
+                rows.extend(range(start, start + num_positions))
+        starts.extend([len(rows)] * (num_outputs - len(starts)))
+        idx = np.array(rows, dtype=np.intp)
+        return LogprobsLists(
+            self.logprob_token_ids[idx],
+            self.logprobs[idx],
+            self.sampled_token_ranks[idx],
+            starts,
         )
 
 
@@ -201,7 +234,7 @@ class LogprobsTensors(NamedTuple):
 PoolerOutput: TypeAlias = torch.Tensor | list[torch.Tensor] | list[torch.Tensor | None]
 
 
-@dataclass
+@dataclass(slots=True)
 class SamplerOutput:
     # [num_reqs, max_num_generated_tokens]
     # Different requests can have different number of generated tokens.
@@ -211,7 +244,7 @@ class SamplerOutput:
     logprobs_tensors: LogprobsTensors | None
 
 
-@dataclass
+@dataclass(slots=True)
 class KVConnectorOutput:
     # [req_ids]
     finished_sending: set[str] | None = None
@@ -225,12 +258,18 @@ class KVConnectorOutput:
     # Receive failures keyed by request identity. This remains unambiguous for
     # hybrid/multi-pool cache layouts where numeric block IDs overlap.
     failed_recving: set[str] = field(default_factory=set)
+    # req_id -> M-RoPE position delta of the prompt, for requests a KV producer
+    # added this step. The scheduler forwards it in kv_transfer_params so a
+    # decode instance without the multimodal inputs can still place its tokens.
+    mrope_position_deltas: dict[str, int] | None = None
     # Configuration describing how many finished sending/receiving
     # notifications should be expected for each request. This allows
     # handshake-based connectors like Nixl to update the KVOutputAggregator.
     # It captures a static setup info and should almost always remain constant
     # for a given connector after discovery. Default value entails no change.
     expected_finished_count: int = 0
+    # KV checksum records produced this step, concatenated across workers.
+    kv_checksums: list[KVChecksumRecord] | None = None
 
     def is_empty(self):
         return (
@@ -241,10 +280,12 @@ class KVConnectorOutput:
             and not self.invalid_block_ids
             and not self.failed_recving
             and not self.kv_connector_worker_meta
+            and not self.mrope_position_deltas
+            and not self.kv_checksums
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class ECConnectorOutput:
     # [mm_hash]
     finished_sending: set[str] | None = None
@@ -263,7 +304,7 @@ class ECConnectorOutput:
 
 # ModelRunnerOutput is serialized and sent to the scheduler process.
 # This is expensive for torch.Tensor so prefer to use list instead.
-@dataclass
+@dataclass(slots=True)
 class ModelRunnerOutput:
     # [num_reqs]
     req_ids: list[str]
@@ -303,10 +344,22 @@ class ModelRunnerOutput:
     # information related to cudagraph execution
     cudagraph_stats: CUDAGraphStat | None = None
 
+    # Draft tokens per request that came out of the drafter, in req_ids order.
+    # None in steps without draft tokens.
+    num_drafted_tokens_per_req: list[int] | None = None
+
+    # Drafted tokens per request that went into the target forward pass, in
+    # req_ids order.
+    num_verified_tokens_per_req: list[int] | None = None
+
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
+    aux_dropped_objects: list[str] | None = None
 
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
+
+    # Iterations whose GPU timing has completed; see IterationTimer.
+    iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 
     @staticmethod
     def with_kv_conn_output_only(
@@ -347,6 +400,9 @@ class ModelRunnerOutput:
         output.ec_connector_output = ec_connector_output
         return output
 
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.kv_connector_output
+
 
 # ModelRunnerOutput wrapper for async scheduling.
 class AsyncModelRunnerOutput(ABC):
@@ -370,7 +426,7 @@ class AsyncModelRunnerOutput(ABC):
         pass
 
 
-@dataclass
+@dataclass(slots=True)
 class DraftTokenIds:
     # [num_reqs]
     req_ids: list[str]
