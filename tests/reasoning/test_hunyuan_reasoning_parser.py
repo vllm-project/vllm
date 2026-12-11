@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+from pathlib import Path
+
 import pytest
 from transformers import AutoTokenizer
 
 from tests.reasoning.utils import run_reasoning_extraction
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser import ParserManager
 from vllm.reasoning import ReasoningParser, ReasoningParserManager
 from vllm.reasoning.hunyuan_a13b_reasoning_parser import HunyuanA13BReasoningParser
 
@@ -245,4 +250,137 @@ def test_is_reasoning_end_ignores_prior_turns_in_prompt():
     assert parser.is_reasoning_end(
         prompt_ids
         + tokenizer.encode(COMPLETE_REASONING["output"], add_special_tokens=False)
+    )
+
+
+TOOL_TEMPLATE = (
+    Path(__file__).parents[2] / "examples" / "tool_chat_template_hunyuan_a13b.jinja"
+)
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+            },
+        },
+    }
+]
+WEATHER_CALL = (
+    '<tool_calls>[{"name": "get_weather", "arguments": {"city": "Tokyo"}}]</tool_calls>'
+)
+
+
+def _no_think_prompt_ids() -> list[int]:
+    """enable_thinking=False ends the prompt with "<think>\n\n</think>\n", so
+    the model writes only the rest of the think-end marker, "<answer>\n"."""
+    prompt = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "What is the weather in Tokyo?"}],
+        chat_template=TOOL_TEMPLATE.read_text(),
+        tools=TOOLS,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    assert prompt.endswith("<think>\n\n</think>\n")
+    return tokenizer.encode(prompt, add_special_tokens=False)
+
+
+def _serving_parser():
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name=parser_name,
+        reasoning_parser_name=parser_name,
+        enable_auto_tools=True,
+        tokenizer=tokenizer,
+    )
+    assert parser_cls is not None
+    return parser_cls(tokenizer, None)
+
+
+def _stream(output: str, prompt_ids: list[int]):
+    request = ChatCompletionRequest(
+        model="test-model", messages=[], tools=TOOLS, tool_choice="auto"
+    )
+    output_ids = tokenizer.encode(output, add_special_tokens=False)
+    parser = _serving_parser()
+    reasoning = content = ""
+    calls: dict[int, list[str]] = {}
+    for i, token_id in enumerate(output_ids):
+        delta = parser.parse_delta(
+            tokenizer.decode([token_id]),
+            [token_id],
+            request,
+            prompt_token_ids=prompt_ids,
+            finished=i == len(output_ids) - 1,
+        )
+        if delta is None:
+            continue
+        reasoning += delta.reasoning or ""
+        content += delta.content or ""
+        for tool_call in delta.tool_calls or []:
+            call = calls.setdefault(tool_call.index, ["", ""])
+            call[0] += tool_call.function.name or ""
+            call[1] += tool_call.function.arguments or ""
+    return (
+        reasoning,
+        content,
+        [(name, json.loads(args)) for name, args in calls.values()],
+    )
+
+
+def test_prompt_closed_thinking_streams_tool_calls():
+    reasoning, _, calls = _stream(
+        f"<answer>\n{WEATHER_CALL}\n</answer>", _no_think_prompt_ids()
+    )
+
+    assert reasoning == ""
+    assert calls == [("get_weather", {"city": "Tokyo"})]
+
+
+@pytest.mark.parametrize(
+    ("output", "content"),
+    [
+        pytest.param("<answer>\nHello there.\n</answer>", "Hello there.", id="answer"),
+        pytest.param("Hello there.", "Hello there.", id="no_answer_tag"),
+    ],
+)
+def test_prompt_closed_thinking_reply_is_content(output: str, content: str):
+    prompt_ids = _no_think_prompt_ids()
+    parser = _serving_parser()
+    parser.set_prompt_token_ids(prompt_ids)
+    request = ChatCompletionRequest(model="test-model", messages=[])
+
+    assert parser.parse(output, request) == (None, content, [])
+
+    streamed_reasoning, streamed_content, _ = _stream(output, prompt_ids)
+    assert streamed_reasoning == ""
+    # The closing "\n</answer>" still streams as content, as in thinking mode.
+    assert streamed_content.removesuffix("\n</answer>") == content
+
+
+def test_prompt_closed_thinking_reasoning_end_gate():
+    """The serving parser passes output ids only; the structured-output manager
+    passes prompt and output ids. Either way the gate fires once, on the token
+    that completes "<answer>\n"."""
+    prompt_ids = _no_think_prompt_ids()
+    ids = tokenizer.encode("<answer>\nHello there.", add_special_tokens=False)
+    answer_end = len(tokenizer.encode("<answer>\n", add_special_tokens=False))
+    parser = _new_parser()
+    parser.set_prompt_token_ids(prompt_ids)
+
+    for prefix in ([], prompt_ids):
+        gate_steps = [
+            i
+            for i in range(1, len(ids) + 1)
+            if parser.is_reasoning_end_streaming(prefix + ids[:i], ids[i - 1 : i])
+        ]
+        assert gate_steps == [answer_end]
+    assert not parser.is_reasoning_end(prompt_ids)
+
+    # Several tokens accepted at once, e.g. speculative decoding.
+    assert parser.is_reasoning_end_streaming(ids[:answer_end], ids[:answer_end])
+    assert not parser.is_reasoning_end_streaming(
+        ids[: answer_end + 2], ids[answer_end : answer_end + 2]
     )
