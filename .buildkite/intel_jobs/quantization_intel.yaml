@@ -14,7 +14,9 @@ steps:
   source_file_dependencies:
   - csrc/
   - vllm/model_executor/layers/quantization
+  - vllm/model_executor/kernels/linear/fp8/xpu.py
   - tests/quantization
+  - tests/fusion/test_quant_activation_contract.py
   commands:
   # - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s quantization/ --ignore quantization/test_blackwell_moe.py
   - >-
@@ -26,6 +28,7 @@ steps:
     VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s
     tests/models/quantization/test_fp8_per_channel.py
     --deselect="tests/models/quantization/test_fp8_per_channel.py::test_fp8_per_channel_logprobs[moe]"
+  - pytest -v -s tests/fusion/test_quant_activation_contract.py
 
 - label: ":intel: (BMG) Quantization Extended"
   key: quantization-extended-intel
