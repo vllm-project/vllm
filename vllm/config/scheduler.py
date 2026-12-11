@@ -216,8 +216,9 @@ class SchedulerConfig:
       kept as a radix tree of block hashes, so with a single full-attention
       KV cache group one walk of it gives every request's cached prefix,
       checking each shared block once. With a KV connector that publishes KV
-      cache events for its CPU tier (LMCache's multi-process connector, or
-      vLLM's CPU offloading with `self_describing_kv_events`), a prefix there
+      cache events for its CPU tier (LMCache's multi-process connector as
+      the `lmcache` package provides it, or vLLM's CPU offloading with
+      `self_describing_kv_events`), a prefix there
       counts past the GPU hit, in whole chunks the connector loads; at equal
       depth the deeper GPU hit goes first. Disk or remote data counts once it
       is back on CPU. Needs prefix caching (without it, runs as fcfs) and the

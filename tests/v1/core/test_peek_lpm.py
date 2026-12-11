@@ -535,6 +535,48 @@ def test_tier_extends_the_gpu_hit_and_respects_external_kv_limits():
     assert scheduler._peek_cached_tokens(reqs + [late])[2] == 192
 
 
+def test_tier_mirror_orphan_index_stays_bounded():
+    # An orphan announced and evicted again and again, its parent never seen,
+    # leaves nothing behind.
+    mirror = _mirror()
+    chunk = list(range(64))
+    for _ in range(50):
+        event, (h,) = _stored([chunk], 999, start=0)
+        mirror.apply([event, BlockRemoved(block_hashes=[h], medium="CPU")])
+    assert not mirror._orphans and not mirror._children
+    # Past MAX_ORPHANS, the oldest goes, from the parent's index too.
+    small = _mirror()
+    small.MAX_ORPHANS = 2
+    for i in range(5):
+        small.apply([_stored([chunk], 1000 + i, start=i)[0]])
+    assert len(small._orphans) == 2
+    assert sum(len(kids) for kids in small._children.values()) == 2
+
+
+def test_tier_mirror_orphan_placed_under_another_parent_is_removable():
+    # A chunk first seen as an orphan, then stored under a known parent, is
+    # held; its removal must then release it.
+    prompt = list(range(5000, 5200))
+    (req,) = _prompt_requests([prompt])
+    mirror = _mirror()
+    e1, (h1,) = _stored([prompt[0:64]], None)
+    orphan, (h2,) = _stored([prompt[64:128]], 999, start=1)
+    placed = BlockStored(
+        block_hashes=[h2],
+        parent_block_hash=h1,
+        token_ids=prompt[64:128],
+        block_size=CHUNK,
+        lora_id=None,
+        medium="CPU",
+        lora_name=None,
+    )
+    mirror.apply([e1, orphan, placed])
+    assert mirror.hit_blocks(req.block_hashes) == 8
+    mirror.apply([BlockRemoved(block_hashes=[h2], medium="CPU")])
+    assert mirror.hit_blocks(req.block_hashes) == 4
+    assert not mirror._orphans and not mirror._children
+
+
 def _lmcache_scheduler(**extra):
     """A peek-lpm scheduler with a KV connector configured as LMCache's
     multi-process connector, with KV cache events on."""
@@ -614,6 +656,44 @@ def test_connector_events_reach_the_tier_mirror():
     assert published and published[0].events == [event]
     (req,) = _prompt_requests([prompt])
     assert scheduler.tier_mirror.hit_blocks(req.block_hashes) == 8
+
+
+def test_connector_reset_clears_the_tier_mirror():
+    # Connectors report no evictions when their cache is reset, so a chunk
+    # stored again after it must not count twice.
+    scheduler = _lmcache_scheduler()
+    mirror = scheduler.tier_mirror = scheduler._make_tier_mirror()
+    prompt = list(range(7000, 7200))
+    (req,) = _prompt_requests([prompt])
+    event, (h1,) = _stored([prompt[0:64]], None)
+    mirror.apply([event])
+    assert mirror.hit_blocks(req.block_hashes) == 4
+    scheduler.connector.reset_cache = lambda: None
+    assert scheduler.reset_connector_cache()
+    assert not mirror and mirror.hit_blocks(req.block_hashes) == 0
+    mirror.apply([event, BlockRemoved(block_hashes=[h1], medium="CPU")])
+    assert mirror.hit_blocks(req.block_hashes) == 0
+    # A failed reset leaves the tier, and the mirror, as they were.
+    mirror.apply([event])
+    scheduler.connector.reset_cache = lambda: False
+    assert not scheduler.reset_connector_cache()
+    assert mirror.hit_blocks(req.block_hashes) == 4
+
+
+def test_malformed_connector_events_turn_the_mirror_off():
+    # A malformed event never fails the step: ranking falls back to the GPU
+    # prefix cache, and the events are still published.
+    from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+
+    scheduler = _lmcache_scheduler()
+    scheduler.tier_mirror = scheduler._make_tier_mirror()
+    bad = BlockRemoved(block_hashes=None, medium="CPU")  # type: ignore[arg-type]
+    scheduler.connector.take_events = lambda: (bad,)
+    published = []
+    scheduler.kv_event_publisher.publish = published.append
+    scheduler.update_from_output(scheduler.schedule(), EMPTY_MODEL_RUNNER_OUTPUT)
+    assert scheduler.tier_mirror is None
+    assert published and published[0].events == [bad]
 
 
 def test_tier_mirror_robust_to_duplicates_media_and_chunk_sizes():

@@ -118,6 +118,10 @@ class PendingTree:
     def tree_id(self, request: Request) -> int:
         return self._held[request.request_id][0]
 
+    def tree_ids(self, requests: Sequence[Request]) -> list[int]:
+        held = self._held
+        return [held[r.request_id][0] for r in requests]
+
     def _intern(self, block_hashes: list[BlockHash]) -> list[int]:
         """Block ids for a prompt's block hashes, each with one more reference."""
         block_id_of = self._block_id
@@ -178,7 +182,8 @@ class TierMirror:
 
     A connector that publishes `BlockStored` / `BlockRemoved` events for its
     own medium reports each stored entry's tokens and parent: LMCache's
-    `LMCacheMPConnector` one entry per LMCache chunk, vLLM's native
+    `LMCacheMPConnector` one entry per LMCache chunk (the `lmcache`
+    package's connector; vLLM's builtin one publishes no events), vLLM's native
     `OffloadingConnector` (with `self_describing_kv_events`) and
     `SimpleCPUOffloadConnector` one per vLLM block. Chaining vLLM's own block
     hashes over those tokens gives the vLLM block hash at each entry's end, so
@@ -230,7 +235,7 @@ class TierMirror:
         # Orphan chunk -> (parent chunk, tokens); parent -> orphan children.
         self._orphans: dict[ExternalBlockHash, tuple[ExternalBlockHash, list[int]]]
         self._orphans = {}
-        self._children: dict[ExternalBlockHash, list[ExternalBlockHash]] = {}
+        self._children: dict[ExternalBlockHash, set[ExternalBlockHash]] = {}
         # vLLM blocks per chunk the connector loads: a hit counts whole
         # chunks. Given, or else the entry size, learned from the first one.
         self._fixed_chunk_blocks = chunk_blocks
@@ -244,13 +249,7 @@ class TierMirror:
         than the CPU tier are skipped."""
         for event in events:
             if isinstance(event, AllBlocksCleared):
-                for chunk_hash, end in self._end.items():
-                    self._forget(chunk_hash, end)
-                self._end.clear()
-                self._stores.clear()
-                self._held.clear()
-                self._orphans.clear()
-                self._children.clear()
+                self.clear()
             elif getattr(event, "medium", None) != MEDIUM_CPU:
                 continue
             elif isinstance(event, BlockStored):
@@ -258,6 +257,17 @@ class TierMirror:
             elif isinstance(event, BlockRemoved):
                 for chunk_hash in event.block_hashes:
                     self._remove(chunk_hash)
+
+    def clear(self) -> None:
+        """Forget every chunk held, as when the connector's tier is reset;
+        their ends are kept so chunks stored again still chain."""
+        for chunk_hash, end in self._end.items():
+            self._forget(chunk_hash, end)
+        self._end.clear()
+        self._stores.clear()
+        self._held.clear()
+        self._orphans.clear()
+        self._children.clear()
 
     def _store(self, event: BlockStored) -> None:
         size = event.block_size
@@ -309,12 +319,10 @@ class TierMirror:
             for j in range(0, len(chunk), bs):
                 end = hash_block_tokens(self.hash_fn, end, chunk[j : j + bs])
             assert end is not None
+            self._drop_orphan(chunk_hash)  # placed now, under a known parent
             self._hold(chunk_hash, end)
             for child in self._children.pop(chunk_hash, ()):
-                entry = self._orphans.get(child)
-                if entry is not None and entry[0] == chunk_hash:
-                    del self._orphans[child]
-                    todo.append((child, chunk_hash, entry[1]))
+                todo.append((child, chunk_hash, self._orphans.pop(child)[1]))
 
     def _orphan(
         self,
@@ -323,17 +331,22 @@ class TierMirror:
         chunk: list[int],
     ) -> None:
         orphans = self._orphans
-        orphans.pop(chunk_hash, None)  # announced again: now the newest
+        self._drop_orphan(chunk_hash)  # announced again: now the newest
         if len(orphans) >= self.MAX_ORPHANS:
-            del orphans[next(iter(orphans))]  # oldest; its index entry goes stale
+            self._drop_orphan(next(iter(orphans)))  # the oldest
         orphans[chunk_hash] = (parent, chunk)
-        self._children.setdefault(parent, []).append(chunk_hash)
-        if len(self._children) > 2 * self.MAX_ORPHANS:
-            self._children = {
-                p: kids
-                for p, kids in self._children.items()
-                if any(orphans.get(k, (None,))[0] == p for k in kids)
-            }
+        self._children.setdefault(parent, set()).add(chunk_hash)
+
+    def _drop_orphan(self, chunk_hash: ExternalBlockHash) -> bool:
+        """Forget an orphan chunk, if it is one, and its parent's index entry."""
+        entry = self._orphans.pop(chunk_hash, None)
+        if entry is None:
+            return False
+        siblings = self._children[entry[0]]
+        siblings.discard(chunk_hash)
+        if not siblings:
+            del self._children[entry[0]]
+        return True
 
     def _hold(self, chunk_hash: ExternalBlockHash, end: BlockHash) -> None:
         if chunk_hash in self._end:
@@ -347,7 +360,7 @@ class TierMirror:
         self._held[end] = self._held.get(end, 0) + 1
 
     def _remove(self, chunk_hash: ExternalBlockHash) -> None:
-        if self._orphans.pop(chunk_hash, None) is not None:
+        if self._drop_orphan(chunk_hash):
             return
         stores = self._stores.get(chunk_hash)
         if stores is None:

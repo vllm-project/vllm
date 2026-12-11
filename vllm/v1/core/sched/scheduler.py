@@ -3051,7 +3051,17 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             connector_events = list(self.connector.take_events())
             if connector_events and self.tier_mirror is not None:
-                self.tier_mirror.apply(connector_events)
+                try:
+                    self.tier_mirror.apply(connector_events)
+                except Exception:
+                    # The mirror only ranks; never fail a step over it.
+                    logger.exception(
+                        "%s: could not follow the KV connector's CPU tier "
+                        "from its KV events; ranking by the GPU prefix cache "
+                        "only from now on.",
+                        self.policy.value,
+                    )
+                    self.tier_mirror = None
             if connector_events:
                 if events is None:
                     events = connector_events
@@ -3251,10 +3261,9 @@ class Scheduler(SchedulerInterface):
         gpu, hits = self._peek_hits(reqs)
         # At equal depth, a prefix on GPU goes ahead of one the connector must
         # load from its CPU tier: ranking them alike costs GPU locality.
-        order = sorted(
-            range(len(reqs)),
-            key=lambda j: (-hits[j], -gpu[j], reqs[j].arrival_time, j),
-        )
+        # Stable, so equal keys keep queue order.
+        keys = [(-hit, -g, r.arrival_time) for hit, g, r in zip(hits, gpu, reqs)]
+        order = sorted(range(len(reqs)), key=keys.__getitem__)
         if order == list(range(len(reqs))):
             return
         reordered = list(head)
@@ -3355,31 +3364,67 @@ class Scheduler(SchedulerInterface):
     def _peek_hits(self, reqs: list[Request]) -> tuple[list[int], list[int]]:
         """Each request's GPU prefix-cache hit, and its cached prefix with the
         CPU tier (see `_peek_cached_tokens`)."""
-        hits = self._peek_gpu_cached_tokens(reqs)
         mirror = self.tier_mirror
-        if not mirror:
-            return hits, hits
-        bs = self.hash_block_size
-        cb = mirror.chunk_blocks
         tree = self.pending_tree
-        assert tree is not None  # a mirror is built only with the tree
-        tier = tree.tier_blocks(mirror) if tree.tree.has_sharing() else None
-        lookup_enabled = self.kv_cache_manager.prefix_cache_lookup_enabled
-        out = []
-        for hit, r in zip(hits, reqs):
-            if r.skip_reading_external_kv or not lookup_enabled(r):
-                out.append(hit)
+        if not mirror or tree is None or not tree.tree.has_sharing():
+            # No tier, or no shared prefix to walk once: per request.
+            hits = self._peek_gpu_cached_tokens(reqs)
+            if not mirror:
+                return hits, hits
+            return hits, [
+                self._peek_tier_hit(mirror, r, hit, -1) for hit, r in zip(hits, reqs)
+            ]
+        # A mirror is built only with the walk (pending_tree_hits): one walk
+        # each for the GPU cache and the tier, then one pass over requests.
+        kv_cache_manager = self.kv_cache_manager
+        bs = kv_cache_manager.block_pool.hash_block_size
+        cached_blocks = tree.cached_blocks(kv_cache_manager.block_pool)
+        tier_blocks = tree.tier_blocks(mirror)
+        lookup_enabled = kv_cache_manager.prefix_cache_lookup_enabled
+        cb = mirror.chunk_blocks
+        gpu: list[int] = []
+        out: list[int] = []
+        # Inlined `_peek_tier_hit`: this runs for every waiting request.
+        for r, tree_id in zip(reqs, tree.tree_ids(reqs)):
+            if not lookup_enabled(r):
+                gpu.append(0)
+                out.append(0)
                 continue
-            # The connector loads from where the GPU hit ends, chunk-aligned.
-            start = hit // bs
-            start -= start % cb
-            blocks = -1 if tier is None else tier[tree.tree_id(r)]
+            # The last token is always recomputed, as in get_num_cached_tokens.
+            cap = (r.num_tokens - 1) // bs
+            hit_blocks = min(cached_blocks[tree_id], cap)
+            gpu.append(hit_blocks * bs)
+            if r.skip_reading_external_kv or hit_blocks == cap:
+                out.append(hit_blocks * bs)
+                continue
+            start = hit_blocks - hit_blocks % cb
+            blocks = tier_blocks[tree_id]
             if blocks < start:
                 blocks = mirror.hit_blocks(r.block_hashes, start)
-            # Capped below the last token, as the GPU hit is (the connector
-            # may load a whole prompt; the cap is the same for every request).
-            out.append(max(hit, min(blocks, (r.num_tokens - 1) // bs) * bs))
-        return hits, out
+            out.append(max(hit_blocks, min(blocks, cap)) * bs)
+        return gpu, out
+
+    def _peek_tier_hit(
+        self, mirror: TierMirror, request: Request, hit: int, walked: int
+    ) -> int:
+        """`request`'s cached prefix past its GPU `hit` through whole chunks on
+        the CPU tier; `walked` is the tier walk's depth from the first block
+        (-1 if none)."""
+        if request.skip_reading_external_kv:
+            return hit
+        bs = self.hash_block_size
+        cap = (request.num_tokens - 1) // bs
+        if hit >= cap * bs:
+            return hit
+        # The connector loads from where the GPU hit ends, chunk-aligned.
+        start = hit // bs
+        start -= start % mirror.chunk_blocks
+        blocks = walked
+        if blocks < start:
+            blocks = mirror.hit_blocks(request.block_hashes, start)
+        # Capped below the last token, as the GPU hit is (the connector may
+        # load a whole prompt; the cap is the same for every request).
+        return max(hit, min(blocks, cap) * bs)
 
     def _peek_gpu_cached_tokens(self, reqs: list[Request]) -> list[int]:
         tree = self.pending_tree
@@ -3394,11 +3439,10 @@ class Scheduler(SchedulerInterface):
         lookup_enabled = kv_cache_manager.prefix_cache_lookup_enabled
         # The last token is always recomputed, as in get_num_cached_tokens.
         return [
-            min(cached_blocks[tree.tree_id(r)], (r.num_tokens - 1) // block_size)
-            * block_size
+            min(cached_blocks[tree_id], (r.num_tokens - 1) // block_size) * block_size
             if lookup_enabled(r)
             else 0
-            for r in reqs
+            for r, tree_id in zip(reqs, tree.tree_ids(reqs))
         ]
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
@@ -4000,6 +4044,9 @@ class Scheduler(SchedulerInterface):
 
         if self.connector.reset_cache() is False:
             return False
+        if self.tier_mirror is not None:
+            # Connectors report no evictions for a reset.
+            self.tier_mirror.clear()
 
         if self.collect_stats:
             assert self.connector_prefix_cache_stats is not None
