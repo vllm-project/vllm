@@ -242,6 +242,7 @@ steps:
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
   - vllm/models/deepseek_v4/common/ops/
   - vllm/models/deepseek_v4/nvidia/
+  - vllm/models/ergo/nvidia/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/model_executor/layers/fused_moe/prepare_megamoe.py
   - vllm/utils/deep_gemm.py
@@ -274,13 +275,15 @@ steps:
       source_file_dependencies:
       - tests/models/test_deepseek_v4_vl_rocm.py
       - tests/models/test_deepseek_v4_aiter_mega_moe.py
-      - tests/models/deepseek_v41/amd/test_expert_placement.py
+      - tests/models/deepseek_v41/amd/
       - vllm/models/deepseek_v4/amd/
       - vllm/models/deepseek_v41/amd/expert_counts.py
       - vllm/models/deepseek_v41/amd/expert_placement_plan.py
       - vllm/distributed/eplb/plans/
       - vllm/distributed/eplb/initial_placement.py
       - vllm/models/deepseek_v4/common/
+      - vllm/models/deepseek_v41/amd/
+      - vllm/model_executor/amd_kernels_routes.py
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/layers/activation.py
       - vllm/model_executor/layers/linear.py
@@ -295,6 +298,7 @@ steps:
       # Pin the tested BF16 Triton routing and shared-expert path before imports.
       - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s tests/models/test_deepseek_v4_vl_rocm.py
       - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
 
 # Own job so mHC never shares a process with FlashInfer's import-time
