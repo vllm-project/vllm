@@ -200,7 +200,7 @@ def collect_tensors(
     canonical_by_id: dict[int, str] = {}
 
     def _add(name: str, tensor: torch.Tensor, kind: "TensorKind") -> None:
-        if tensor is None or tensor.device.type == "meta":
+        if tensor.device.type == "meta":
             return
         canonical = canonical_by_id.get(id(tensor))
         if canonical is not None:

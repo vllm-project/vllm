@@ -163,7 +163,6 @@ class WeightShardSeed(Seedable):
         try:
             return validate_weights_payload(payload, self.cache_key, self.model_name)
         except Exception:
-            if self.transport is not None:
-                with contextlib.suppress(Exception):
-                    acknowledge_lease(self.transport)
+            with contextlib.suppress(Exception):
+                acknowledge_lease(self.transport)
             raise

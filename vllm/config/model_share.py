@@ -6,23 +6,8 @@ from typing import Any
 
 from pydantic import Field, field_validator, model_validator
 
-from vllm.config.utils import CompileFactors, config
+from vllm.config.utils import config
 from vllm.utils.network_utils import split_host_port
-
-
-def parse_peer_addresses(peers: list[str] | str) -> list[tuple[str, int]]:
-    """Parse `host:port` (or `[ipv6]:port`) peer addresses."""
-    items = peers.split(",") if isinstance(peers, str) else peers
-    addresses: list[tuple[str, int]] = []
-    for item in (entry.strip() for entry in items if entry.strip()):
-        try:
-            host, port = split_host_port(item)
-        except (IndexError, ValueError) as exc:
-            raise ValueError(f"Expected host:port peer address, got {item!r}") from exc
-        if not host or not 1 <= port <= 65535:
-            raise ValueError(f"Invalid peer address: {item!r}")
-        addresses.append((host, port))
-    return addresses
 
 
 @config
@@ -49,17 +34,17 @@ class ModelShareConfig:
     def _parse_peers(cls, value: Any) -> Any:
         if isinstance(value, str):
             return [entry.strip() for entry in value.split(",") if entry.strip()]
-        return [] if value is None else value
+        return value
 
     @model_validator(mode="after")
     def _validate(self) -> "ModelShareConfig":
-        parse_peer_addresses(self.peers)
+        for peer in self.peers:
+            host, port = split_host_port(peer)
+            if not host or not 1 <= port <= 65535:
+                raise ValueError(f"Invalid peer address: {peer!r}")
         if self.token is not None and self.token_file is not None:
             raise ValueError("Specify at most one of `token` or `token_file`.")
         return self
-
-    def compile_factors(self) -> CompileFactors:
-        return {}
 
     def resolve_token(self) -> str:
         if self.token_file is not None:
@@ -67,14 +52,13 @@ class ModelShareConfig:
         return self.token.strip() if self.token is not None else ""
 
     def peer_address(self, rank: int, device_count: int = 1) -> tuple[str, int]:
-        addresses = parse_peer_addresses(self.peers)
-        if not addresses:
+        if not self.peers:
             raise ValueError("model_share requires static `peers`")
-        ranks_per_node = self.ranks_per_node or max(1, device_count)
-        node_index = 0 if len(addresses) == 1 else rank // ranks_per_node
-        if node_index >= len(addresses):
+        ranks_per_node = self.ranks_per_node or device_count
+        node_index = 0 if len(self.peers) == 1 else rank // ranks_per_node
+        if node_index >= len(self.peers):
             raise ValueError(f"No static peer address for rank {rank}")
-        host, base_port = addresses[node_index]
+        host, base_port = split_host_port(self.peers[node_index])
         return host, base_port + (rank % ranks_per_node)
 
     def listen_address(self, rank: int, device_index: int = 0) -> tuple[str, int]:

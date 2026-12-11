@@ -30,20 +30,15 @@ class ModelShareLoader(BaseModelLoader):
         model_config: ModelConfig,
         prefix: str = "",
     ) -> torch.nn.Module:
-        config = vllm_config.model_share_config
+        share_engine = ModelShareEngine.from_config(vllm_config, model_config)
+        assert vllm_config.model_share_config is not None
         try:
-            return ModelShareEngine.from_config(vllm_config, model_config).load_model(
-                prefix
-            )
-        except Exception as e:
-            if config is None or not config.fallback:
+            return share_engine.load_model(prefix)
+        except (OSError, RuntimeError, ValueError) as e:
+            if not vllm_config.model_share_config.fallback:
                 raise
-            logger.warning("Peer weight copy failed (%s); loading from disk", e)
-        fallback_load_config = replace(
-            self.load_config,
-            load_format="auto",
-            model_loader_extra_config={},
-        )
+            logger.warning("Peer model load failed (%s); loading from disk", e)
+        fallback_load_config = replace(self.load_config, load_format="auto")
         return DefaultModelLoader(fallback_load_config).load_model(
             vllm_config, model_config, prefix
         )

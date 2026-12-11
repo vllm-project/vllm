@@ -155,8 +155,8 @@ class ModelShareEngine:
             prefix,
             tensors,
             manifest,
-            aliases=dict(payload["aliases"]),
-            attrs=dict(payload["attrs"]),
+            aliases=payload["aliases"],
+            attrs=payload["attrs"],
             load_config=self.vllm_config.load_config,
         )
         logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
