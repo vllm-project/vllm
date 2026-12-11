@@ -332,6 +332,17 @@ nvfp4_block_scale_interleave = _lazy_import_wrapper(
 flashinfer_cute_dsl_fused_moe_nvfp4 = _lazy_import_wrapper(
     "flashinfer", "cute_dsl_fused_moe_nvfp4"
 )
+flashinfer_cute_dsl_moe_sort = _lazy_import_wrapper(
+    "flashinfer.fused_moe.cute_dsl.moe_utils", "moe_sort"
+)
+flashinfer_sm90_fp8_gather_grouped_gemm_act_fusion = _lazy_import_wrapper(
+    "flashinfer.fused_moe.cute_dsl.sm90_fp8_contiguous_gather_grouped_gemm_act_fusion",
+    "sm90_fp8_contiguous_gather_grouped_gemm_act_fusion",
+)
+flashinfer_sm90_fp8_grouped_gemm_finalize_fusion = _lazy_import_wrapper(
+    "flashinfer.fused_moe.cute_dsl.sm90_fp8_contiguous_grouped_gemm_finalize_fusion",
+    "sm90_fp8_contiguous_grouped_gemm_finalize_fusion",
+)
 flashinfer_cute_dsl_fused_moe_bf16 = _lazy_import_wrapper(
     "flashinfer", "cute_dsl_fused_moe_bf16"
 )
@@ -818,6 +829,27 @@ def has_flashinfer_cutedsl_moe_bf16() -> bool:
         return False
     mod = _get_submodule("flashinfer")
     return mod is not None and hasattr(mod, "cute_dsl_fused_moe_bf16")
+
+
+@functools.cache
+def has_flashinfer_cutedsl_moe_fp8_sm90() -> bool:
+    """Return `True` if FlashInfer's SM90 CuTe-DSL FP8 MoE GEMMs
+    (`sm90_fp8_contiguous_gather_grouped_gemm_act_fusion` and
+    `sm90_fp8_contiguous_grouped_gemm_finalize_fusion`) and `moe_sort` are
+    available."""
+    if not has_flashinfer_cutedsl():
+        return False
+    gemm1 = "sm90_fp8_contiguous_gather_grouped_gemm_act_fusion"
+    gemm2 = "sm90_fp8_contiguous_grouped_gemm_finalize_fusion"
+    for submodule, attr_name in (
+        ("moe_utils", "moe_sort"),
+        (gemm1, gemm1),
+        (gemm2, gemm2),
+    ):
+        mod = _get_submodule(f"flashinfer.fused_moe.cute_dsl.{submodule}")
+        if mod is None or not callable(getattr(mod, attr_name, None)):
+            return False
+    return True
 
 
 @functools.cache
@@ -1519,6 +1551,9 @@ __all__ = [
     "flashinfer_cute_dsl_fused_moe_nvfp4",
     "has_flashinfer_localized_moe",
     "flashinfer_cute_dsl_fused_moe_bf16",
+    "flashinfer_cute_dsl_moe_sort",
+    "flashinfer_sm90_fp8_gather_grouped_gemm_act_fusion",
+    "flashinfer_sm90_fp8_grouped_gemm_finalize_fusion",
     "flashinfer_b12x_fused_moe",
     "flashinfer_get_hybrid_num_tokens_buckets",
     "flashinfer_convert_sf_to_mma_layout",
@@ -1540,6 +1575,7 @@ __all__ = [
     "has_flashinfer_fused_kda_decode",
     "has_flashinfer_cutedsl_moe_nvfp4",
     "has_flashinfer_cutedsl_moe_bf16",
+    "has_flashinfer_cutedsl_moe_fp8_sm90",
     "has_flashinfer_bf16_fp4",
     "has_flashinfer_b12x_moe",
     "has_flashinfer_b12x_gemm",
