@@ -92,6 +92,24 @@ def asr_inter_chunk_separator(
     return "" if language and language.lower() in no_space_languages else " "
 
 
+def join_asr_chunk_texts(parts: list[str], separator: str) -> str:
+    """Join ASR chunk texts with the inter-chunk separator.
+
+    A chunk text may already start with whitespace (e.g. Whisper chunk texts
+    begin with a space); the separator is skipped at that boundary instead of
+    doubling the space.
+    """
+    if not parts:
+        return ""
+    joined = parts[0]
+    for part in parts[1:]:
+        if separator and part[:1].isspace():
+            joined += part
+        else:
+            joined += separator + part
+    return joined
+
+
 class SpeechToTextBaseServing(GenerateBaseServing):
     """Base class for speech-to-text operations like transcription and
     translation."""
@@ -621,8 +639,19 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             )
             raise
 
+        # Chunk texts are in the output language: for translation that is
+        # the language the model actually outputs, not the source `language`.
+        # A model may translate to a fixed language when `to_language` is
+        # omitted (e.g. Whisper always translates to English).
+        output_language = (
+            request.to_language
+            or self.model_cls.default_translation_language
+            or request.language
+            if self.task_type == "translate"
+            else request.language
+        )
         separator = asr_inter_chunk_separator(
-            request.language, self.model_cls.no_space_languages
+            output_language, self.model_cls.no_space_languages
         )
 
         if request.stream:
@@ -680,7 +709,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 for segment in segment_parts
             ]
             text_parts = [text for text_part in chunk_text_parts for text in text_part]
-            text = separator.join(text_parts)
+            text = join_asr_chunk_texts(text_parts, separator)
             if self.task_type == "transcribe":
                 final_response: ResponseType
                 # add usage in TranscriptionResponse.
@@ -701,8 +730,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         T,
                         TranscriptionResponseDiarized(
                             duration=duration_s,
-                            text=separator.join(
-                                segment.text for segment in diarized_segments
+                            text=join_asr_chunk_texts(
+                                [segment.text for segment in diarized_segments],
+                                separator,
                             ),
                             segments=[
                                 {
@@ -816,7 +846,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         and beginning_of_chunk
                         and output_text
                     ):
-                        output_text = separator + output_text
+                        if not (separator and output_text[:1].isspace()):
+                            output_text = separator + output_text
                         beginning_of_chunk = False
 
                     if output.finish_reason is None and not output_text:
