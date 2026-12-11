@@ -27,6 +27,7 @@ from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
     MoEPrepareAndFinalizeNaiveDPEPModular,
 )
+from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     MoERunner,
     _resolve_layer_name,
@@ -37,6 +38,9 @@ from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
     combine_tokens,
     dispatch_tokens,
     run_experts,
+)
+from vllm.models.nemotron_shortcut.nvidia.moe.flashinfer import (
+    NemotronShortcutCuteDslMxfp8Experts,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
@@ -284,9 +288,21 @@ class NemotronShortcutMoERunner(MoERunner):
                 router_logits=router_logits,
                 topk_indices_dtype=self._quant_method.topk_indices_dtype,
             )
+            kernel = self._quant_method.moe_kernel
+            if (
+                kernel is not None
+                and isinstance(
+                    kernel.fused_experts, NemotronShortcutCuteDslMxfp8Experts
+                )
+                and self.moe_config.pcp_size == 1
+            ):
+                padding = get_moe_padding_mask(topk_ids.size(0))
+                if padding is not None:
+                    # Route capture retains the original IDs. Mask before any
+                    # DP dispatch, while padding still describes the local rows.
+                    topk_ids = topk_ids.masked_fill(padding[:, None], -1)
             tokens = None
             if dispatch:
-                kernel = self._quant_method.moe_kernel
                 assert kernel is not None
                 tokens = dispatch_tokens(
                     kernel, self.routed_experts, hidden_states, topk_weights, topk_ids
