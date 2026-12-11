@@ -19,7 +19,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -115,6 +115,12 @@ from vllm.v1.kv_cache_interface import (
     group_kernel_blocks,
 )
 
+from .layerwise import (
+    LayerwiseTask,
+    MooncakeStoreLayerwiseCoordinator,
+    parse_layerwise_config,
+    validate_layerwise_config,
+)
 from .metrics import MooncakeStoreConnectorStats
 
 logger = init_logger(__name__)
@@ -979,7 +985,291 @@ class KVCacheStoreSendingThread(KVTransferThread):
             )
         return True
 
-    def _handle_request(self, req_meta: ReqMeta):
+    def build_mooncake_group_ids(
+        self, pairs: Sequence[tuple[int, str]]
+    ) -> list[str] | None:
+        if not (self.enable_group_semantics and self.supports_group_ids):
+            return None
+        return [
+            _make_mooncake_group_id(
+                self.token_databases[g_idx].metadata,
+                key.rsplit("@", 1)[-1],
+            )
+            for g_idx, key in pairs
+        ]
+
+    def handle_put_failure_codes(
+        self, requests: Sequence[ReqMeta], failed_codes: set[int]
+    ) -> None:
+        if MOONCAKE_NO_AVAILABLE_HANDLE not in failed_codes:
+            return
+        for req_meta in requests:
+            if not self._mark_request_skipped_for_pressure(req_meta):
+                logger.warning(
+                    "Detected Mooncake CPU/disk offloading pressure "
+                    "(NO_AVAILABLE_HANDLE); skipping future store "
+                    "batches for request %s until a later store batch succeeds",
+                    req_meta.req_id,
+                )
+
+    def _resolve_event_token_ids(
+        self, req_meta: ReqMeta
+    ) -> tuple[int, list[int] | None]:
+        event_token_ids = req_meta.token_ids
+        token_ids_start = req_meta.token_ids_start
+        if self.enable_kv_event:
+            retry_token_ids = self._get_retry_token_ids(req_meta)
+            if retry_token_ids is not None and event_token_ids is not None:
+                retry_start, retry_ids = retry_token_ids
+                if retry_start <= token_ids_start <= retry_start + len(retry_ids):
+                    event_token_ids = (
+                        retry_ids[: token_ids_start - retry_start] + event_token_ids
+                    )
+                    token_ids_start = retry_start
+        return token_ids_start, event_token_ids
+
+    def _emit_stored_kv_events(
+        self,
+        req_meta: ReqMeta,
+        shard_outcomes: Iterable[tuple[int, int, int, BlockHash, bool]],
+        token_ids_start: int,
+        event_token_ids: list[int] | None,
+    ) -> None:
+        """Emit `BlockStored` events for logical blocks whose shards all succeeded."""
+        outcomes_by_event: dict[tuple[int, int, int, BlockHash], list[bool]] = {}
+        for s, end, g_idx, block_hash, ok in shard_outcomes:
+            outcomes_by_event.setdefault((s, end, g_idx, block_hash), []).append(ok)
+
+        stored_events: list[BlockStored] = []
+        token_ids_end = token_ids_start + len(event_token_ids or ())
+        for (s, end, g_idx, block_hash), oks in outcomes_by_event.items():
+            if not all(oks):
+                continue
+            db = self.token_databases[g_idx]
+            token_ids = (
+                event_token_ids[s - token_ids_start : end - token_ids_start]
+                if event_token_ids is not None
+                and token_ids_start <= s
+                and end + req_meta.num_hash_lookahead_tokens <= token_ids_end
+                else []
+            )
+            lookahead_token_ids = None
+            if (
+                token_ids
+                and req_meta.num_hash_lookahead_tokens
+                and event_token_ids is not None
+            ):
+                offset = end - token_ids_start
+                lookahead_token_ids = [
+                    event_token_ids[
+                        offset : offset + req_meta.num_hash_lookahead_tokens
+                    ]
+                ]
+            stored_events.append(
+                BlockStored(
+                    block_hashes=[maybe_convert_block_hash(block_hash)],
+                    # Store filtering can separate adjacent request blocks, so
+                    # derive the predecessor from the request.
+                    parent_block_hash=(
+                        maybe_convert_block_hash(
+                            req_meta.block_hashes[s // db.hash_block_size - 1]
+                        )
+                        if s > 0
+                        else None
+                    ),
+                    token_ids=token_ids,
+                    lookahead_token_ids=lookahead_token_ids,
+                    block_size=db.chunk_size,
+                    lora_id=None,
+                    medium="cpu",
+                    lora_name=None,
+                    group_idx=g_idx,
+                )
+            )
+        if stored_events:
+            self.update_kv_event(stored_events)
+
+    def collect_save_shards(
+        self, req_meta: ReqMeta, *, min_save_start: int = 0
+    ) -> tuple[
+        int,
+        int,
+        bool,
+        list[tuple[int, int, int, int, StoreShardId, BlockHash, str]],
+    ]:
+        """Collect `(g_idx, start, end, block_id, shard_id, block_hash, key)`."""
+        lcm_block_size = self.coord.lcm_block_size
+        checkpoint_len = req_meta.token_len_chunk // lcm_block_size * lcm_block_size
+        save_start = max(
+            self._saved_offset.get(req_meta.req_id, 0),
+            min_save_start // lcm_block_size * lcm_block_size,
+        )
+        if checkpoint_len <= save_start:
+            return save_start, checkpoint_len, False, []
+
+        # Within each lcm region only per-spec relevant chunks are loaded
+        # (e.g., SWA or linear attn), so mask out irrelevant chunks.
+        replay_boundary = req_meta.prefill_end_tokens
+        if (
+            self.kv_role == "kv_consumer"
+            and replay_boundary is not None
+            and checkpoint_len > replay_boundary
+        ):
+            replay_boundary = checkpoint_len + 1
+        store_masks = self.coord.store_mask(
+            checkpoint_len,
+            save_start,
+            num_prompt_tokens=replay_boundary,
+        )
+
+        shards: list[tuple[int, int, int, int, StoreShardId, BlockHash, str]] = []
+        missing_source_blocks = False
+        for g_idx, db in enumerate(self.token_databases):
+            if not self.group_participates[g_idx]:
+                continue
+            put_step = self.group_put_steps[g_idx]
+            put_step_rank = (self.tp_rank + g_idx) % put_step
+            store_mask = store_masks[g_idx]
+            group_blocks = req_meta.block_ids[g_idx]
+            for start, end, block_hash in db.process_tokens(
+                checkpoint_len,
+                req_meta.block_hashes,
+                mask_num=save_start,
+                put_step=put_step,
+                put_step_rank=put_step_rank,
+            ):
+                block_idx = start // db.store_layout.block_size
+                if store_mask is not None:
+                    mask_idx = block_idx - cdiv(save_start, db.store_layout.block_size)
+                    if not 0 <= mask_idx < len(store_mask) or not store_mask[mask_idx]:
+                        continue
+                if (
+                    block_idx >= len(group_blocks)
+                    or group_blocks[block_idx] == NULL_BLOCK_ID
+                ):
+                    missing_source_blocks = True
+                    logger.debug(
+                        "Skipping unavailable Mooncake store source block "
+                        "(req=%s, group=%d, block=%d)",
+                        req_meta.req_id,
+                        g_idx,
+                        block_idx,
+                    )
+                    continue
+                block_id = group_blocks[block_idx]
+                for store_shard_id in db.store_layout.local_shard_ids:
+                    key = db.store_layout.key_for(store_shard_id, block_hash)
+                    shards.append(
+                        (g_idx, start, end, block_id, store_shard_id, block_hash, key)
+                    )
+        return save_start, checkpoint_len, missing_source_blocks, shards
+
+    def put_missing_shards(
+        self,
+        req_meta: ReqMeta,
+        shards: Sequence[tuple[int, int, int, StoreShardId, str]],
+        current_event: torch.cuda.Event | None,
+    ) -> tuple[bool, set[str], set[str]] | None:
+        """Dedup and bulk-put `(g_idx, start, end, shard_id, key)` shards."""
+        if not shards:
+            return True, set(), set()
+        keys = [k for _, _, _, _, k in shards]
+        exists_states = self._check_keys_exist(req_meta.req_id, keys)
+        if exists_states is None:
+            return None
+        existing_keys = {
+            k for k, ex in zip(keys, exists_states, strict=True) if ex == 1
+        }
+        missing = [
+            item for item, ex in zip(shards, exists_states, strict=True) if ex != 1
+        ]
+        if not missing:
+            return True, existing_keys, set(existing_keys)
+
+        put_keys = [k for _, _, _, _, k in missing]
+        group_ids = self.build_mooncake_group_ids(
+            [(g_idx, k) for g_idx, _, _, _, k in missing]
+        )
+        logger.debug(
+            "Storing KV cache for %d blocks (groups=%s) for request %s",
+            len(put_keys),
+            {g_idx for g_idx, _, _, _, _ in missing},
+            req_meta.req_id,
+        )
+
+        addrs: list[list[int]] = []
+        sizes: list[list[int]] = []
+        chunks_per_group: list[list[tuple[int, int]]] = [
+            [] for _ in self.token_databases
+        ]
+        shards_per_group: list[list[StoreShardId]] = [[] for _ in self.token_databases]
+        for g_idx, start, end, shard_id, _ in missing:
+            chunks_per_group[g_idx].append((start, end))
+            shards_per_group[g_idx].append(shard_id)
+        for g_idx, chunks in enumerate(chunks_per_group):
+            if not chunks:
+                continue
+            db = self.token_databases[g_idx]
+            g_addrs, g_sizes, _ = db.store_layout.prepare_values(
+                chunks, req_meta.block_ids[g_idx], shards_per_group[g_idx]
+            )
+            addrs.extend(g_addrs)
+            sizes.extend(g_sizes)
+
+        if current_event is not None:
+            current_event.synchronize()
+        if group_ids is not None:
+            self.replicate_config.group_ids = group_ids
+
+        batch_bytes = _sum_batch_bytes(sizes)
+        put_start = time.perf_counter()
+        try:
+            res = self.store_service.put(put_keys, addrs, sizes, self.replicate_config)
+        except Exception as e:
+            self._record_operation(
+                "save_put",
+                put_start,
+                len(put_keys),
+                num_bytes=batch_bytes,
+                status="error",
+                num_failed_keys=len(put_keys),
+            )
+            logger.error("Failed to put key %s, error: %s", put_keys, e)
+            return None
+
+        failed = [i for i, rc in enumerate(res) if rc < 0]
+        self._record_operation(
+            "save_put",
+            put_start,
+            len(put_keys),
+            num_bytes=batch_bytes,
+            status="partial_failure" if failed else "ok",
+            num_failed_keys=len(failed),
+        )
+        if failed:
+            failed_codes = {res[i] for i in failed}
+            logger.warning(
+                "batch_put failed: %d/%d keys failed "
+                "(codes=%s, batch_bytes=%d), first_key=%s",
+                len(failed),
+                len(put_keys),
+                failed_codes,
+                batch_bytes,
+                put_keys[0],
+            )
+            self.handle_put_failure_codes([req_meta], failed_codes)
+        succeeded_keys = set(existing_keys) | {
+            k for k, rc in zip(put_keys, res, strict=True) if rc >= 0
+        }
+        return not failed, existing_keys, succeeded_keys
+
+    def _handle_request(self, req_meta: ReqMeta | LayerwiseTask):
+        if isinstance(req_meta, LayerwiseTask):
+            try:
+                req_meta.execute(self)
+            finally:
+                self.request_queue.task_done()
+            return
         # The single `finally` is the only way out, so the scheduler releases
         # this job's GPU block references however the job ends.
         save_completed = False
@@ -989,24 +1279,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
         event_token_ids = req_meta.token_ids
         token_ids_start = req_meta.token_ids_start
         try:
-            lcm_block_size = self.coord.lcm_block_size
             available_token_len = req_meta.token_len_chunk
-            checkpoint_len = available_token_len // lcm_block_size * lcm_block_size
-            block_ids_per_group = req_meta.block_ids
             current_event = req_meta.current_event
 
             if not self.is_live_store_job(req_meta):
                 return
 
-            if self.enable_kv_event:
-                retry_token_ids = self._get_retry_token_ids(req_meta)
-                if retry_token_ids is not None and event_token_ids is not None:
-                    retry_start, retry_ids = retry_token_ids
-                    if retry_start <= token_ids_start <= retry_start + len(retry_ids):
-                        event_token_ids = (
-                            retry_ids[: token_ids_start - retry_start] + event_token_ids
-                        )
-                        token_ids_start = retry_start
+            token_ids_start, event_token_ids = self._resolve_event_token_ids(req_meta)
 
             if self._should_skip_request(req_id):
                 logger.debug(
@@ -1021,292 +1300,43 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if not self._maybe_offload_boundary_states(req_meta):
                 return
 
-            save_start = self._saved_offset.get(req_id, 0)
+            save_start, checkpoint_len, missing_source_blocks, shards = (
+                self.collect_save_shards(req_meta)
+            )
             if checkpoint_len <= save_start:
                 return
-
-            # Within each lcm region only per-spec relevant chunks are loaded
-            # (e.g., SWA or linear attn), so mask out irrelevant chunks
-            replay_boundary = req_meta.prefill_end_tokens
-            if (
-                self.kv_role == "kv_consumer"
-                and replay_boundary is not None
-                and checkpoint_len > replay_boundary
-            ):
-                replay_boundary = checkpoint_len + 1
-            # Successful saves advance by complete scheduler-aligned intervals.
-            store_masks = self.coord.store_mask(
-                checkpoint_len,
-                save_start,
-                num_prompt_tokens=replay_boundary,
-            )
-
-            starts: list[int] = []
-            ends: list[int] = []
-            keys: list[str] = []
-            event_specs: list[tuple[int, int, int, BlockHash]] | None = (
-                [] if self.enable_kv_event else None
-            )
-            group_indices: list[int] = []
-            store_shard_ids: list[StoreShardId] = []
-            missing_source_blocks = False
-            for g_idx, db in enumerate(self.token_databases):
-                if not self.group_participates[g_idx]:
-                    continue
-                # Rotate the stride phase per group to balance load across ranks.
-                put_step = self.group_put_steps[g_idx]
-                put_step_rank = (self.tp_rank + g_idx) % put_step
-                store_mask = store_masks[g_idx]
-                group_blocks = block_ids_per_group[g_idx]
-                for start, end, block_hash in db.process_tokens(
-                    checkpoint_len,
-                    req_meta.block_hashes,
-                    mask_num=save_start,
-                    put_step=put_step,
-                    put_step_rank=put_step_rank,
-                ):
-                    block_idx = start // db.store_layout.block_size
-                    if store_mask is not None:
-                        mask_idx = block_idx - cdiv(
-                            save_start, db.store_layout.block_size
-                        )
-                        if (
-                            not 0 <= mask_idx < len(store_mask)
-                            or not store_mask[mask_idx]
-                        ):
-                            continue
-                    if block_idx >= len(group_blocks) or (
-                        group_blocks[block_idx] == NULL_BLOCK_ID
-                    ):
-                        missing_source_blocks = True
-                        logger.debug(
-                            "Skipping unavailable Mooncake store source block "
-                            "(req=%s, group=%d, block=%d)",
-                            req_id,
-                            g_idx,
-                            block_idx,
-                        )
-                        continue
-                    for store_shard_id in db.store_layout.local_shard_ids:
-                        starts.append(start)
-                        ends.append(end)
-                        keys.append(db.store_layout.key_for(store_shard_id, block_hash))
-                        group_indices.append(g_idx)
-                        store_shard_ids.append(store_shard_id)
-                        if event_specs is not None:
-                            event_specs.append((start, end, g_idx, block_hash))
-
-            if not keys:
+            if not shards:
                 save_completed = not missing_source_blocks
                 return
 
-            # Check which blocks already exist (dedup)
-            exists_states = self._check_keys_exist(req_id, keys)
-            if exists_states is None:
-                return
-            missing_indices = [
-                i for i, exists in enumerate(exists_states) if exists != 1
-            ]
-
-            if not missing_indices:
-                save_completed = not missing_source_blocks
-                return
-
-            if len(missing_indices) != len(keys):
-                starts = [starts[i] for i in missing_indices]
-                ends = [ends[i] for i in missing_indices]
-                keys = [keys[i] for i in missing_indices]
-                if event_specs is not None:
-                    event_specs = [event_specs[i] for i in missing_indices]
-                group_indices = [group_indices[i] for i in missing_indices]
-                store_shard_ids = [store_shard_ids[i] for i in missing_indices]
-
-            group_ids = (
-                [
-                    _make_mooncake_group_id(
-                        self.token_databases[g_idx].metadata,
-                        key.rsplit("@", 1)[-1],
-                    )
-                    for key, g_idx in zip(keys, group_indices, strict=True)
-                ]
-                if self.enable_group_semantics and self.supports_group_ids
-                else None
+            put_res = self.put_missing_shards(
+                req_meta,
+                [(g, s, e, sid, k) for g, s, e, _, sid, _, k in shards],
+                current_event,
             )
-
-            logger.debug(
-                "Storing KV cache for %d blocks (groups=%s) for request %s",
-                len(keys),
-                set(group_indices),
-                req_id,
-            )
-
-            addrs: list[list[int]] = []
-            sizes: list[list[int]] = []
-            chunks_per_group: list[list[tuple[int, int]]] = [
-                [] for _ in self.token_databases
-            ]
-            shards_per_group: list[list[StoreShardId]] = [
-                [] for _ in self.token_databases
-            ]
-            for start, end, g_idx, store_shard_id in zip(
-                starts,
-                ends,
-                group_indices,
-                store_shard_ids,
-                strict=True,
-            ):
-                chunks_per_group[g_idx].append((start, end))
-                shards_per_group[g_idx].append(store_shard_id)
-            for g_idx, chunks in enumerate(chunks_per_group):
-                if not chunks:
-                    continue
-                db = self.token_databases[g_idx]
-                group_addrs, group_sizes, _ = db.store_layout.prepare_values(
-                    chunks,
-                    block_ids_per_group[g_idx],
-                    shards_per_group[g_idx],
-                )
-                addrs.extend(group_addrs)
-                sizes.extend(group_sizes)
-
-            if current_event is not None:
-                current_event.synchronize()
-
-            if group_ids is not None:
-                assert len(group_ids) == len(keys)
-                self.replicate_config.group_ids = group_ids
-
-            failed_indices: set[int] = set()
-            put_had_exception = False
-            batch_bytes = _sum_batch_bytes(sizes)
-            put_start = time.perf_counter()
-            try:
-                res = self.store_service.put(
-                    keys,
-                    addrs,
-                    sizes,
-                    self.replicate_config,
-                )
-            except Exception as e:
-                self._record_operation(
-                    "save_put",
-                    put_start,
-                    len(keys),
-                    num_bytes=batch_bytes,
-                    status="error",
-                    num_failed_keys=len(keys),
-                )
-                logger.error("Failed to put key %s, error: %s", keys, e)
-                put_had_exception = True
-                failed_indices = set(range(len(keys)))
-            else:
-                failed_indices = {i for i, value in enumerate(res) if value < 0}
-                self._record_operation(
-                    "save_put",
-                    put_start,
-                    len(keys),
-                    num_bytes=batch_bytes,
-                    status="partial_failure" if failed_indices else "ok",
-                    num_failed_keys=len(failed_indices),
-                )
-                failed_codes = {res[i] for i in failed_indices}
-                if failed_indices:
-                    logger.warning(
-                        "batch_put failed: %d/%d keys failed "
-                        "(codes=%s, batch_bytes=%d), first_key=%s",
-                        len(failed_indices),
-                        len(keys),
-                        failed_codes,
-                        batch_bytes,
-                        keys[0],
-                    )
-                if (
-                    MOONCAKE_NO_AVAILABLE_HANDLE in failed_codes
-                    and not self._mark_request_skipped_for_pressure(req_meta)
-                ):
-                    logger.warning(
-                        "Detected Mooncake CPU/disk offloading pressure "
-                        "(NO_AVAILABLE_HANDLE); skipping future store "
-                        "batches for request %s until a later store batch succeeds",
-                        req_id,
-                    )
-
-            if (
-                not put_had_exception
-                and not failed_indices
-                and not missing_source_blocks
-            ):
+            if put_res is None:
+                return
+            all_put_ok, existing_keys, succeeded_keys = put_res
+            had_puts = len(existing_keys) < len(shards)
+            if all_put_ok and not missing_source_blocks:
                 save_completed = True
-                if self._clear_store_pressure():
+                if had_puts and self._clear_store_pressure():
                     logger.info(
                         "Mooncake CPU/disk offloading pressure cleared "
                         "after a successful store batch"
                     )
 
-            stored_events: list[BlockStored] = []
-            if self.enable_kv_event and not put_had_exception:
-                assert event_specs is not None
-                # BlockStored is a logical-block event, while one block may map
-                # to several Store shards. Emit once only after every missing
-                # shard for that block succeeded. Shards that already existed
-                # were removed before this mapping and are already satisfied.
-                indices_by_event: dict[tuple[int, int, int, BlockHash], list[int]] = {}
-                for index, event_spec in enumerate(event_specs):
-                    indices_by_event.setdefault(event_spec, []).append(index)
-
-                token_ids_end = token_ids_start + len(event_token_ids or ())
-                for (
-                    s,
-                    end,
-                    g_idx,
-                    block_hash,
-                ), event_indices in indices_by_event.items():
-                    if any(index in failed_indices for index in event_indices):
-                        continue
-                    db = self.token_databases[g_idx]
-                    token_ids = (
-                        event_token_ids[s - token_ids_start : end - token_ids_start]
-                        if event_token_ids is not None
-                        and token_ids_start <= s
-                        and end + req_meta.num_hash_lookahead_tokens <= token_ids_end
-                        else []
-                    )
-                    lookahead_token_ids = None
-                    if (
-                        token_ids
-                        and req_meta.num_hash_lookahead_tokens
-                        and event_token_ids is not None
-                    ):
-                        offset = end - token_ids_start
-                        lookahead_token_ids = [
-                            event_token_ids[
-                                offset : offset + req_meta.num_hash_lookahead_tokens
-                            ]
-                        ]
-                    stored_events.append(
-                        BlockStored(
-                            block_hashes=[maybe_convert_block_hash(block_hash)],
-                            # Store filtering can separate adjacent request
-                            # blocks, so derive the predecessor from the request.
-                            parent_block_hash=(
-                                maybe_convert_block_hash(
-                                    req_meta.block_hashes[s // db.hash_block_size - 1]
-                                )
-                                if s > 0
-                                else None
-                            ),
-                            token_ids=token_ids,
-                            lookahead_token_ids=lookahead_token_ids,
-                            block_size=db.chunk_size,
-                            lora_id=None,
-                            medium="cpu",
-                            lora_name=None,
-                            group_idx=g_idx,
-                        )
-                    )
-
-            if self.enable_kv_event and stored_events:
-                self.update_kv_event(stored_events)
+            if self.enable_kv_event and had_puts:
+                self._emit_stored_kv_events(
+                    req_meta,
+                    (
+                        (s, e, g, bh, k in succeeded_keys)
+                        for g, s, e, _, _, bh, k in shards
+                        if k not in existing_keys
+                    ),
+                    token_ids_start,
+                    event_token_ids,
+                )
         finally:
             if save_completed:
                 self._record_saved_offset(req_meta, checkpoint_len)
@@ -1397,7 +1427,13 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             self._invalid_block_ids.clear()
         return invalid_block_ids
 
-    def _handle_request(self, req_meta: ReqMeta):
+    def _handle_request(self, req_meta: ReqMeta | LayerwiseTask):
+        if isinstance(req_meta, LayerwiseTask):
+            try:
+                req_meta.execute(self)
+            finally:
+                self.request_queue.task_done()
+            return
         try:
             self._load_request(req_meta)
         except Exception:
@@ -1415,39 +1451,27 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             self.set_finished_request(req_meta.req_id)
             self.request_queue.task_done()
 
-    def _load_request(self, req_meta: ReqMeta):
-        token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
-        req_id = req_meta.req_id
+    def iter_load_group_shards(
+        self, req_meta: ReqMeta, token_len: int
+    ) -> Iterable[
+        tuple[int, ChunkedTokenDatabase, list[tuple[int, int, StoreShardId, str]]]
+    ]:
+        assert req_meta.load_spec is not None
         mask_num = (
-            req_meta.load_spec.vllm_cached_tokens  # type: ignore[union-attr]
-            // self.block_size
-            * self.block_size
+            req_meta.load_spec.vllm_cached_tokens // self.block_size * self.block_size
         )
-
-        # Skip chunks the consumer's per-group spec wouldn't populate
-        # locally (e.g. SWA pre-window) even if the producer stored them.
         load_mask_per_group = self.coord.load_mask(req_meta.block_hashes, token_len)
         tail_key_boundaries = {
             boundary.group_id: boundary.num_tokens
-            for boundary in (
-                req_meta.load_spec.tail_key_boundaries  # type: ignore[union-attr]
-            )
+            for boundary in req_meta.load_spec.tail_key_boundaries
         }
-
-        addr_list: list[list[int]] = []
-        size_list: list[list[int]] = []
-        key_list: list[str] = []
-        block_id_list: list[int] = []
         for g_idx, db in enumerate(self.token_databases):
             if not self.group_participates[g_idx]:
                 continue
             mask = load_mask_per_group[g_idx]
-            chunks: list[tuple[int, int]] = []
-            store_shard_ids: list[StoreShardId] = []
+            items: list[tuple[int, int, StoreShardId, str]] = []
             for start, end, block_hash in db.process_tokens(
-                token_len,
-                req_meta.block_hashes,
-                mask_num,
+                token_len, req_meta.block_hashes, mask_num
             ):
                 block_index = start // db.store_layout.block_size
                 if block_index >= len(mask) or not mask[block_index]:
@@ -1460,14 +1484,66 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                         boundary_tokens // db.hash_block_size - 1
                     ]
                 for store_shard_id in db.store_layout.local_shard_ids:
-                    key_list.append(db.store_layout.key_for(store_shard_id, block_hash))
-                    chunks.append((start, end))
-                    store_shard_ids.append(store_shard_id)
-            g_addrs, g_sizes, g_block_ids = db.store_layout.prepare_values(
-                chunks,
-                req_meta.block_ids[g_idx],
-                store_shard_ids,
+                    items.append(
+                        (
+                            start,
+                            end,
+                            store_shard_id,
+                            db.store_layout.key_for(store_shard_id, block_hash),
+                        )
+                    )
+            if items:
+                yield g_idx, db, items
+
+    def get_non_stage_batch(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        block_ids: list[int],
+    ) -> list[int]:
+        """Execute a bulk GET batch and return failed destination block IDs."""
+        batch_bytes = _sum_batch_bytes(sizes)
+        t0 = time.perf_counter()
+        try:
+            res = self.store_service.get(keys, addrs, sizes)
+        except Exception as exc:
+            self._record_operation(
+                "load_get",
+                t0,
+                len(keys),
+                num_bytes=batch_bytes,
+                status="error",
+                num_failed_keys=len(keys),
             )
+            logger.warning("Non-stage Mooncake get failed: %s", exc)
+            return list(block_ids)
+        failed = [bid for rc, bid in zip(res, block_ids, strict=True) if rc < 0]
+        self._record_operation(
+            "load_get",
+            t0,
+            len(keys),
+            num_bytes=batch_bytes,
+            status="partial_failure" if failed else "ok",
+            num_failed_keys=len(failed),
+        )
+        return failed
+
+    def _load_request(self, req_meta: ReqMeta):
+        token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
+        req_id = req_meta.req_id
+
+        addr_list: list[list[int]] = []
+        size_list: list[list[int]] = []
+        key_list: list[str] = []
+        block_id_list: list[int] = []
+        for g_idx, db, items in self.iter_load_group_shards(req_meta, token_len):
+            g_addrs, g_sizes, g_block_ids = db.store_layout.prepare_values(
+                [(s, e) for s, e, _, _ in items],
+                req_meta.block_ids[g_idx],
+                [sid for _, _, sid, _ in items],
+            )
+            key_list.extend(k for _, _, _, k in items)
             addr_list.extend(g_addrs)
             size_list.extend(g_sizes)
             block_id_list.extend(g_block_ids)
@@ -1630,6 +1706,10 @@ class MooncakeStoreWorker:
 
     # Bare workers built with __new__ in tests read this default.
     _reuse_pd_transfer_engine: bool = False
+    use_layerwise: bool = False
+    layerwise_transfer_interval: int = 1
+    layerwise_prefetch_stages: int = 2
+    _layerwise: MooncakeStoreLayerwiseCoordinator | None = None
 
     @staticmethod
     def _create_mem_pool(
@@ -1671,6 +1751,15 @@ class MooncakeStoreWorker:
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
     ):
+        self._vllm_config = vllm_config
+        assert vllm_config.kv_transfer_config is not None
+        (
+            self.use_layerwise,
+            self.layerwise_transfer_interval,
+            self.layerwise_prefetch_stages,
+        ) = parse_layerwise_config(
+            vllm_config.kv_transfer_config.kv_connector_extra_config
+        )
         # Resolve before connecting so a missing build identity fails fast.
         cache_prefix = _resolve_cache_prefix(vllm_config)
         try:
@@ -1711,13 +1800,23 @@ class MooncakeStoreWorker:
         self.can_put = (
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         )
-        self.load_async = extra_config.get("load_async", True)
+        if self.use_layerwise:
+            if extra_config.get("load_async") is True:
+                logger.info_once(
+                    "Forcing load_async=False because use_layerwise=True embeds "
+                    "KV loads into the forward pass."
+                )
+            self.load_async = False
+        else:
+            self.load_async = extra_config.get("load_async", True)
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
             self.kv_role == "kv_consumer"
             and not extra_config.get("enable_lookup", True)
             and not self.can_put
         )
+        if self.use_layerwise and not self._capacity_only:
+            validate_layerwise_config(vllm_config, kv_cache_config)
         self.cache_config = vllm_config.cache_config
         self._is_hma_required = len(kv_cache_config.kv_cache_groups) > 1
         self.block_size, self.hash_block_size = resolve_kv_cache_block_sizes(
@@ -1754,6 +1853,25 @@ class MooncakeStoreWorker:
             local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
 
         self.store = MooncakeDistributedStore()
+        if self.use_layerwise and not self._capacity_only:
+            has_range_get = hasattr(
+                self.store, "batch_get_into_multi_buffer_ranges"
+            ) or hasattr(self.store, "batch_get_from_multi_buffer_ranges")
+            if not has_range_get or not all(
+                hasattr(self.store, attr)
+                for attr in (
+                    "batch_put_session_start",
+                    "batch_put_from_multi_buffer_ranges",
+                    "batch_put_session_end",
+                    "batch_put_session_revoke",
+                    "batch_get_session_start",
+                    "batch_get_session_end",
+                )
+            ):
+                raise RuntimeError(
+                    "MooncakeStoreConnector use_layerwise=True requires "
+                    "mooncake-transfer-engine>=0.3.14 with Session API support."
+                )
         self.store_service = MooncakeStoreService(self.store)
         setup_mooncake_store(
             self.store, store_config, local_hostname, engine=shared_engine
@@ -1828,7 +1946,9 @@ class MooncakeStoreWorker:
         self.kv_send_thread: KVCacheStoreSendingThread | None = None
         # Pool of load-receive threads
         self.kv_recv_threads: list[KVCacheStoreRecvingThread] = []
-        self.num_recv_threads = max(1, envs.VLLM_MOONCAKE_LOAD_RECV_THREADS)
+        self.num_recv_threads = (
+            1 if self.use_layerwise else max(1, envs.VLLM_MOONCAKE_LOAD_RECV_THREADS)
+        )
         # Device KV regions (addr -> len) registered with the store.
         self._device_regions: dict[int, int] = {}
         # Device regions unregistered for sleep and not yet registered again.
@@ -2573,6 +2693,12 @@ class MooncakeStoreWorker:
             ready_events_recving.append(ready_event_recving)
         for ready_event_recving in ready_events_recving:
             ready_event_recving.wait()
+        if self.use_layerwise:
+            if self.can_put:
+                ready_event_sending.wait()
+            self._layerwise = MooncakeStoreLayerwiseCoordinator(
+                self, kv_caches, draft_layer_names(self._vllm_config)
+            )
         logger.info(
             "Started %d Mooncake KV-load receive thread(s)", self.num_recv_threads
         )
@@ -2591,6 +2717,16 @@ class MooncakeStoreWorker:
                 raise RuntimeError(f"Mooncake register_buffer failed for {addr:#x}")
             self._released_regions.discard(addr)
 
+    def bind_connector_metadata(self, metadata: MooncakeStoreConnectorMetadata) -> None:
+        if self._capacity_only or not self.use_layerwise:
+            return
+        assert self._layerwise is not None
+        self._layerwise.bind_connector_metadata(metadata)
+
+    def clear_connector_metadata(self) -> None:
+        if self._layerwise is not None:
+            self._layerwise.clear_connector_metadata()
+
     def start_load_kv(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async loads.
 
@@ -2599,6 +2735,10 @@ class MooncakeStoreWorker:
         the critical path while preserving compute-I/O overlap.
         """
         if self._capacity_only:
+            return
+        if self.use_layerwise:
+            assert self._layerwise is not None
+            self._layerwise.start_load_kv(metadata)
             return
 
         for request in metadata.requests:
@@ -2611,12 +2751,26 @@ class MooncakeStoreWorker:
 
         assert self.load_async, "load_async must be True for better performance."
 
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        if self._layerwise is not None:
+            self._layerwise.wait_for_layer_load(layer_name)
+
+    def save_kv_layer(self, layer_name: str) -> None:
+        if self._layerwise is not None:
+            self._layerwise.save_kv_layer(layer_name)
+
     def wait_for_save(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async stores with CUDA event synchronization.
 
         Runs after the forward launch for compute-I/O overlap.
         """
         if self._capacity_only or not self.can_put:
+            if self._layerwise is not None:
+                self._layerwise.wait_for_save(metadata)
+            return
+        if self.use_layerwise:
+            assert self._layerwise is not None
+            self._layerwise.wait_for_save(metadata)
             return
 
         # A request may be re-admitted in the step reporting its preemption.
@@ -2684,7 +2838,7 @@ class MooncakeStoreWorker:
             return KVConnectorTransferResults(done_sending, done_recving)
 
         failed_recving: set[str] = set()
-        if self.load_async:
+        if self.load_async or self.use_layerwise:
             for recv_thread in self.kv_recv_threads:
                 failed_recving |= recv_thread.get_and_clear_failed_requests()
 
@@ -2984,6 +3138,8 @@ class MooncakeStoreWorker:
         if store is None:
             return
         self.store = None
+        if self._layerwise is not None:
+            self._layerwise.clear_connector_metadata()
         deadline = time.monotonic() + 5.0
         for thread in (self.kv_send_thread, *self.kv_recv_threads):
             if thread is None:

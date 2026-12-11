@@ -20,6 +20,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     ReqMeta,
     RequestTracker,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layerwise import (
+    parse_layerwise_config,
+    validate_layerwise_config,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
 )
@@ -116,6 +120,8 @@ def _partial_tail_non_mamba_puts(
 class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
 
+    use_layerwise: bool = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -124,7 +130,16 @@ class MooncakeStoreScheduler:
         assert vllm_config.kv_transfer_config is not None
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         kvc_extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        self.load_async = kvc_extra_config.get("load_async", True)
+        self.use_layerwise, _, _ = parse_layerwise_config(kvc_extra_config)
+        if self.use_layerwise:
+            if kvc_extra_config.get("load_async") is True:
+                logger.info_once(
+                    "Forcing load_async=False because use_layerwise=True embeds "
+                    "KV loads into the forward pass."
+                )
+            self.load_async = False
+        else:
+            self.load_async = kvc_extra_config.get("load_async", True)
         self.lookup_async = kvc_extra_config.get("lookup_async", False)
         # Skips lookup CPU cost on instances that never load KV from the store.
         self.enable_lookup = kvc_extra_config.get("enable_lookup", True)
@@ -171,6 +186,7 @@ class MooncakeStoreScheduler:
         self._store_coord: MooncakeStoreCoordinator | None = None
         self.enable_partial_hash_hits = False
         if not self._capacity_only:
+            validate_layerwise_config(vllm_config, kv_cache_config)
             assert all(map(is_mamba_prefix_caching_group, mamba_groups.values())), (
                 "MooncakeStoreScheduler requires prefix caching for Mamba layers"
             )
@@ -394,6 +410,29 @@ class MooncakeStoreScheduler:
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
+            if (
+                self.use_layerwise
+                and not is_consumer
+                and load_spec is not None
+                and load_spec.can_load
+            ):
+                request_tracker.num_saved_tokens = (
+                    load_spec.kvpool_cached_tokens
+                    // self._block_size
+                    * self._block_size
+                )
+                save_meta = ReqMeta.from_request_tracker(
+                    request_tracker,
+                    self._block_size,
+                    self._hash_block_size,
+                    load_spec=None,
+                    skip_save=False,
+                    block_hashes=request_real.block_hashes,
+                    num_prompt_tokens=request_real.num_prompt_tokens,
+                    save_partial_tail=self.enable_partial_hash_hits,
+                )
+                if save_meta is not None:
+                    meta.add_request(save_meta)
 
         # Handle cached (running) requests
         cached_reqs = scheduler_output.scheduled_cached_reqs
