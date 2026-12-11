@@ -37,6 +37,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -1613,6 +1614,45 @@ class KVCacheStoreRecvingThread(KVTransferThread):
 # ============================================================
 
 
+def _probe_master(address: str, timeout_s: float = 2.0) -> None:
+    """Check that a host:port master accepts a TCP connection.
+
+    Mooncake's setup retries an unreachable master for minutes and cannot be
+    interrupted, so a restore checks the master first. An HA backend address
+    bounds its own leader discovery and is not probed.
+
+    Args:
+        address: The configured master_server_address.
+        timeout_s: How long to wait for the connection, in seconds.
+
+    Raises:
+        OSError: The master refused, timed out or did not resolve.
+
+    """
+    if "://" in address:
+        return
+    host, _, port = address.rpartition(":")
+    socket.create_connection((host.strip("[]"), int(port)), timeout=timeout_s).close()
+
+
+def _all_ranks_connected(connected: bool) -> bool:
+    """Return whether every rank of this engine connected to the store.
+
+    Args:
+        connected: Whether this rank connected.
+
+    Returns:
+        True only if all tensor, context and pipeline parallel ranks did.
+
+    """
+    flag = torch.tensor([int(connected)])
+    for group in (get_tp_group(), get_pcp_group(), get_pp_group()):
+        torch.distributed.all_reduce(
+            flag, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+        )
+    return bool(flag.item())
+
+
 def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
     """Return the PD TransferEngine this store client should attach to."""
     shared = get_shared_transfer_engine()
@@ -1628,8 +1668,9 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
-    # Bare workers built with __new__ in tests read this default.
+    # Bare workers built with __new__ in tests read these defaults.
     _reuse_pd_transfer_engine: bool = False
+    _connected: bool = True
 
     @staticmethod
     def _create_mem_pool(
@@ -1755,9 +1796,10 @@ class MooncakeStoreWorker:
 
         self.store = MooncakeDistributedStore()
         self.store_service = MooncakeStoreService(self.store)
-        setup_mooncake_store(
-            self.store, store_config, local_hostname, engine=shared_engine
-        )
+        self._store_config = store_config
+        self._kv_connector_stats_lock = threading.Lock()
+        self.kv_connector_stats = MooncakeStoreConnectorStats()
+        self._connect(local_hostname, engine=shared_engine)
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment
@@ -1834,8 +1876,6 @@ class MooncakeStoreWorker:
         # Device regions unregistered for sleep and not yet registered again.
         self._released_regions: set[int] = set()
         self.finished_store_req: set[str] = set()
-        self._kv_connector_stats_lock = threading.Lock()
-        self.kv_connector_stats = MooncakeStoreConnectorStats()
 
         self._kv_cache_config = kv_cache_config
         self.token_dbs: list[ChunkedTokenDatabase] = []
@@ -2383,7 +2423,7 @@ class MooncakeStoreWorker:
                 seen_storage_ptrs.add(base_addr)
                 region_len = cache_storage.nbytes()
                 if register_kv:
-                    ret = self.store.register_buffer(base_addr, region_len)
+                    ret = self._register_buffer(base_addr, region_len)
                     if ret != 0:
                         logger.error(
                             "register_buffer failed for addr %#x len %d: %d",
@@ -2470,7 +2510,7 @@ class MooncakeStoreWorker:
                 registered_len = registered_buffers.get(base_addr)
                 if registered_len is None:
                     if register_kv:
-                        ret = self.store.register_buffer(base_addr, region_len)
+                        ret = self._register_buffer(base_addr, region_len)
                         if ret != 0:
                             mem_kind = "host" if is_host_resident else "device"
                             raise RuntimeError(
@@ -2576,6 +2616,25 @@ class MooncakeStoreWorker:
         logger.info(
             "Started %d Mooncake KV-load receive thread(s)", self.num_recv_threads
         )
+        if not self._connected:
+            self._released_regions.update(self._device_regions)
+
+    def _register_buffer(self, addr: int, length: int) -> int:
+        """Register a KV region with the store; while disconnected, leave it
+        for the next restore.
+
+        Args:
+            addr: The region's start address.
+            length: The region's length in bytes.
+
+        Returns:
+            The store's return code, or 0 while disconnected.
+
+        """
+        if not self._connected:
+            return 0
+        assert self.store is not None
+        return self.store.register_buffer(addr, length)
 
     def unregister_kv_caches(self) -> None:
         """Unregister device KV buffers after the engine has drained transfers."""
@@ -2586,10 +2645,64 @@ class MooncakeStoreWorker:
 
     def restore_kv_caches(self) -> None:
         """Register the released regions again: same addresses, new pages."""
+        if not self._connected:
+            return
         for addr in list(self._released_regions):
             if self.store.register_buffer(addr, self._device_regions[addr]) != 0:
                 raise RuntimeError(f"Mooncake register_buffer failed for {addr:#x}")
             self._released_regions.discard(addr)
+
+    def checkpoint_prepare(self) -> None:
+        """Close the store client, so the checkpoint holds no transfer engine,
+        RDMA registration or master session. The engine has already drained
+        transfers and unregistered the KV cache."""
+        if self._connected:
+            self._connected = False
+            assert self.store is not None
+            if self.store.close() != 0:
+                raise RuntimeError("Mooncake store close failed")
+        self._released_regions.update(self._device_regions)
+
+    def checkpoint_restore(self) -> None:
+        """Connect from this process's current address."""
+        self._connect(rdma_utils.get_requester_local_hostname(get_ip()))
+
+    def _connect(self, local_hostname: str, engine: Any | None = None) -> None:
+        """Connect to the store, at start-up or restore. Unless every rank of
+        the engine connects, all of them serve without the store until the
+        next restore.
+
+        Args:
+            local_hostname: The address this client registers with the master.
+            engine: An existing TransferEngine to attach to, or None.
+
+        Raises:
+            RuntimeError: A rank that connected could not close its client.
+
+        """
+        start = time.perf_counter()
+        try:
+            _probe_master(self._store_config.master_server_address)
+            setup_mooncake_store(
+                self.store, self._store_config, local_hostname, engine=engine
+            )
+            connected = True
+        except (OSError, RuntimeError):
+            logger.exception("Mooncake store unreachable from %s", local_hostname)
+            connected = False
+        # Rank 0 answers lookups for every rank, so the ranks connect together.
+        self._connected = _all_ranks_connected(connected)
+        self._record_kv_connector_operation(
+            "connect",
+            time.perf_counter() - start,
+            0,
+            status="ok" if self._connected else "error",
+        )
+        if not self._connected:
+            logger.error("Mooncake store unreachable; serving without it")
+            assert self.store is not None
+            if connected and self.store.close() != 0:
+                raise RuntimeError("Mooncake store close failed")
 
     def start_load_kv(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async loads.
@@ -2623,6 +2736,13 @@ class MooncakeStoreWorker:
         assert self.kv_send_thread is not None
         for req_id in metadata.preempted_req_ids:
             self.kv_send_thread.delete_finished_stored_request(req_id)
+
+        if not self._connected:
+            # Nothing is written, but each job still reports back.
+            for request in metadata.requests:
+                if request.can_save:
+                    self.kv_send_thread.finish_store_job(request)
+            return
 
         current_event = None
         for request in metadata.requests:
@@ -2765,7 +2885,7 @@ class MooncakeStoreWorker:
         hit covering all `num_tokens` is re-derived below the request end so
         the last token is recomputed for sampling.
         """
-        if self._capacity_only:
+        if self._capacity_only or not self._connected:
             return MooncakeLookupResult(0)
 
         token_len = self.coord.align_lookup_length(num_tokens)
@@ -3060,19 +3180,7 @@ class LookupKeyServer:
                         self.socket.send(RESP_ERR)
 
                 elif msg_type == RESET_MSG:
-                    try:
-                        # Drain in-flight puts before wiping the master;
-                        # otherwise stale puts can repopulate it post-reset.
-                        # Safe across HMA: store.remove_all wipes the underlying
-                        # flat key space, clearing every (group_id, hash) entry.
-                        if self.store_worker.kv_send_thread is not None:
-                            self.store_worker.kv_send_thread.request_queue.join()
-                        self.store_worker.store.remove_all(force=True)
-                        logger.info("Mooncake store reset via remove_all succeeded.")
-                        self.socket.send(RESP_OK)
-                    except Exception as e:
-                        logger.error("Mooncake remove_all failed: %s", e)
-                        self.socket.send(RESP_ERR)
+                    self.socket.send(self._handle_reset())
 
                 else:
                     logger.warning(
@@ -3083,6 +3191,30 @@ class LookupKeyServer:
 
         self.thread = threading.Thread(target=process_request, daemon=True)
         self.thread.start()
+
+    def _handle_reset(self) -> bytes:
+        """Wipe the store for a RESET and return the reply frame.
+
+        A rank that serves without the store has no client to call, and
+        nothing it holds is in the store, so it acknowledges without one.
+        """
+        if not self.store_worker._connected:
+            logger.info("Mooncake store not connected; nothing to reset.")
+            return RESP_OK
+        try:
+            # Drain in-flight puts before wiping the master;
+            # otherwise stale puts can repopulate it post-reset.
+            # Safe across HMA: store.remove_all wipes the underlying
+            # flat key space, clearing every (group_id, hash) entry.
+            if self.store_worker.kv_send_thread is not None:
+                self.store_worker.kv_send_thread.request_queue.join()
+            assert self.store_worker.store is not None
+            self.store_worker.store.remove_all(force=True)
+            logger.info("Mooncake store reset via remove_all succeeded.")
+            return RESP_OK
+        except Exception as e:
+            logger.error("Mooncake remove_all failed: %s", e)
+            return RESP_ERR
 
     def close(self):
         self.socket.close(linger=0)
