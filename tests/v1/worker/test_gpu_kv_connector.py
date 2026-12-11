@@ -22,6 +22,7 @@ from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     KVConnectorOutput,
 )
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
@@ -261,6 +262,34 @@ def test_polled_checksums_stay_with_their_loads(monkeypatch: pytest.MonkeyPatch)
     assert output.kv_connector_output.finished_recving == {"a"}
     assert output.kv_connector_output.kv_checksums == [copies[0].record]
     copies[0].copy_event.synchronize.assert_called_once()
+
+
+def test_failed_output_keeps_polled_checksums(monkeypatch: pytest.MonkeyPatch):
+    """The KV output salvaged from a step whose output fails carries the loads
+    held for it and their checksums, already copied to host memory."""
+    connector, copies = _checksum_connector(
+        monkeypatch,
+        KVConnectorTransferResults(finished_recving={"a"}),
+        KVConnectorTransferResults(finished_recving={"b"}),
+    )
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    failed_output = object.__new__(AsyncOutput)
+    failed_output.copy_event = Mock()
+    failed_output.copy_event.synchronize.side_effect = RuntimeError("bad step")
+    failed_output.take_kv_transfer_results = connector.transfer_results_taker()
+    failed_output.model_runner_output = _empty_output()
+    failed_output.model_runner_output.kv_connector_output = connector.post_forward(
+        set()
+    )
+    connector.poll()
+
+    with pytest.raises(RuntimeError, match="bad step"):
+        connector.add_kv_checksums(failed_output).get_output()
+    salvaged = failed_output.get_kv_connector_output()
+    assert salvaged is not None and salvaged.finished_recving == {"a", "b"}
+    assert salvaged.kv_checksums == [copy.record for copy in copies]
+    # Copies are ordered on one stream: the last covers the others.
+    copies[-1].copy_event.synchronize.assert_called_once_with()
 
 
 def test_no_forward_leaves_checksum_wait_to_output_reader(
