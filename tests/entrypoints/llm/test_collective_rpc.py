@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+from huggingface_hub import constants
 
 from ...utils import create_new_process_for_each_test
 
@@ -19,7 +20,14 @@ def test_model_inspection_requires_explicit_call(vllm_runner):
         gpu_memory_utilization=0.1,
     ) as runner:
         llm = runner.llm
-        assert repr(llm) == f"LLM(model={model_name!r})"
+        summary = repr(llm)
+        # The summary mirrors `model_config.model` in a single line. Under
+        # HF_HUB_OFFLINE=1, EngineArgs resolves the repo id to the local
+        # snapshot cache path before ModelConfig is created, so the summary
+        # then shows that path instead of the repo id.
+        assert summary == f"LLM(model={llm.model_config.model!r})"
+        if not constants.HF_HUB_OFFLINE:
+            assert summary == f"LLM(model={model_name!r})"
 
         inspection = llm.get_model_inspection()
         assert "TransformersForCausalLM" in inspection
