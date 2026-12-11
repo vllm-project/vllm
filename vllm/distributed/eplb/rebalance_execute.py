@@ -55,8 +55,8 @@ class AsyncEplbLayerResult:
     New physical→logical mapping for layers_idx, on CPU.
     Shape: (num_physical_experts)
     """
-    transfer_metadata: TransferMetadata
-    """Metadata describing what was received during transfer_layer."""
+    transfer_metadata: TransferMetadata | None
+    """Metadata from transfer_layer, or None when the layer is unchanged."""
     consumed_event: CpuGpuEvent
     """
     Event used to synchronize access to the intermediate buffer. The async worker calls
@@ -782,6 +782,11 @@ def rearrange_expert_weights_inplace(
         new_global_expert_indices_cpu = new_global_expert_indices.cpu().numpy()
 
     for layer_idx in range(num_moe_layers):
+        if rank_mapping is None and np.array_equal(
+            old_global_expert_indices_cpu[layer_idx],
+            new_global_expert_indices_cpu[layer_idx],
+        ):
+            continue
         transfer_metadata = move_to_buffer(
             num_local_experts=num_local_physical_experts,
             old_indices=old_global_expert_indices_cpu[layer_idx],

@@ -180,6 +180,7 @@ def _transfer_cycle(
         # move_to_workspace.
         # We sync the rebalanced flag across ranks before each iteration so
         # all ranks make a coordinated decision to continue or stop.
+        transferred_layers = 0
         while layer_idx < num_layers:
             if (
                 state.ft_reset_epoch != reset_epoch
@@ -189,6 +190,15 @@ def _transfer_cycle(
             if state.ft_reset_epoch == reset_epoch:
                 model_state.worker_progress = 2 * layer_idx
             stopping = state.async_worker_stop.is_set()
+            layer_changed = (
+                is_profile
+                or physical_to_logical_map_cpu is None
+                or new_physical_to_logical_map is None
+                or not torch.equal(
+                    physical_to_logical_map_cpu[layer_idx],
+                    new_physical_to_logical_map[layer_idx],
+                )
+            )
             flag = torch.tensor(
                 [
                     int(
@@ -198,6 +208,7 @@ def _transfer_cycle(
                         and policy_error is None
                     ),
                     int(policy_error is not None and not stopping),
+                    int(layer_changed),
                 ],
                 dtype=torch.int32,
                 device="cpu",
@@ -226,32 +237,41 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
-            transfer_metadata = transfer_layer(
-                old_layer_indices=physical_to_logical_map_cpu[layer_idx],
-                new_layer_indices=new_physical_to_logical_map[layer_idx],
-                expert_weights=model_state.model.expert_weights[layer_idx],
-                expert_weights_buffer=model_state.expert_buffer,
-                communicator=communicator,
-                ep_group=eplb_group,
-                is_profile=is_profile,
-                stream=stream,
-                layer_idx=layer_idx,
-                enable_migration_batching=(
-                    state.parallel_config.eplb_config.migration_batching_enabled
-                ),
-                migration_batches=(
-                    # This is only the current layer's schedule; it does not
-                    # combine transfers from different layers.
-                    migration_batches_by_layer[layer_idx]
-                    if migration_batches_by_layer is not None
-                    else None
-                ),
-            )
+            if int(flag[2].item()) == 0:
+                # Skip unchanged layers; keep a final-layer sentinel so
+                # _move_to_workspace resets rebalanced cleanly.
+                if layer_idx < num_layers - 1:
+                    layer_idx += 1
+                    continue
+                transfer_metadata = None
+            else:
+                transferred_layers += 1
+                transfer_metadata = transfer_layer(
+                    old_layer_indices=physical_to_logical_map_cpu[layer_idx],
+                    new_layer_indices=new_physical_to_logical_map[layer_idx],
+                    expert_weights=model_state.model.expert_weights[layer_idx],
+                    expert_weights_buffer=model_state.expert_buffer,
+                    communicator=communicator,
+                    ep_group=eplb_group,
+                    is_profile=is_profile,
+                    stream=stream,
+                    layer_idx=layer_idx,
+                    enable_migration_batching=(
+                        state.parallel_config.eplb_config.migration_batching_enabled
+                    ),
+                    migration_batches=(
+                        # This is only the current layer's schedule; it does not
+                        # combine transfers from different layers.
+                        migration_batches_by_layer[layer_idx]
+                        if migration_batches_by_layer is not None
+                        else None
+                    ),
+                )
 
-            # Wait until all writes to expert_buffer have finished before making the
-            # AsyncEplbLayerResult visible to the main thread.
-            if stream is not None:
-                stream.synchronize()
+                # Wait until all writes to expert_buffer have finished before
+                # making the AsyncEplbLayerResult visible to the main thread.
+                if stream is not None:
+                    stream.synchronize()
 
             # Do not publish a stale transfer. The next layer's collective
             # coordinates cancellation with peers still finishing this layer.
@@ -287,9 +307,10 @@ def _transfer_cycle(
             and not state.async_worker_stop.is_set()
         ):
             logger.info(
-                "Async EPLB rearranged %d/%d layers of %s in %.2f s.",
+                "Async EPLB rearranged %d/%d layers (%d changed) of %s in %.2f s.",
                 layer_idx,
                 num_layers,
+                transferred_layers,
                 model_state.model_name,
                 time.perf_counter() - t_start,
             )
