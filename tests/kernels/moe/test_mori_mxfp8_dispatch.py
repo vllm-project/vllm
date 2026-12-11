@@ -28,7 +28,6 @@ if not current_platform.is_rocm():
     pytest.skip("MoRI MXFP8 dispatch is ROCm only.", allow_module_level=True)
 
 from tests.kernels.moe.utils import make_dummy_moe_config  # noqa: E402
-from vllm._aiter_ops import rocm_aiter_ops  # noqa: E402
 from vllm.model_executor.layers.fused_moe.all2all_utils import (  # noqa: E402
     MXFP8_GROUP_SIZE,
     maybe_make_prepare_finalize,
@@ -61,23 +60,6 @@ requires_aiter_on_gfx950 = pytest.mark.skipif(
     not (on_gfx950() and _aiter_available()),
     reason="needs AITER on gfx950",
 )
-
-
-@pytest.fixture
-def aiter_moe_env(monkeypatch):
-    """Enable AITER MoE, which MoRI EPv1 requires.
-
-    rocm_aiter_ops caches the env on the class, so it has to be re-derived
-    after the change and once more after monkeypatch rolls it back.
-    """
-    monkeypatch.delenv("VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4", raising=False)
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "0")
-    rocm_aiter_ops.refresh_env_variables()
-    yield
-    monkeypatch.undo()
-    rocm_aiter_ops.refresh_env_variables()
 
 
 def _w4a16_moe():

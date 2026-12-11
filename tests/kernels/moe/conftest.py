@@ -37,6 +37,25 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture
+def aiter_moe_env(monkeypatch):
+    """Enable AITER MoE kernels.
+
+    rocm_aiter_ops caches the env on the class, so it has to be re-derived
+    after the change and once more after monkeypatch rolls it back.
+    """
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.delenv("VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4", raising=False)
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "0")
+    rocm_aiter_ops.refresh_env_variables()
+    yield
+    monkeypatch.undo()
+    rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.fixture
 def subtests(request):
     return request.config.getoption("--subtests")
 

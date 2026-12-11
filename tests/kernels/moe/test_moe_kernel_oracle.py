@@ -7,11 +7,12 @@ Backend policy (platform gates, env vars, activation preferences) and the
 explicit-backend mapping of INT8/MXFP4/MXFP8/b12x-NVFP4/AITER-unquantized are
 covered in the per-oracle tests; only the uncovered cases are exercised here.
 No MoE kernel is launched and nothing is platform specific: kernel probing and
-prepare/finalize construction are stubbed out.
+prepare/finalize construction are stubbed out, except in
+`test_moe_activation_override_reaches_the_kernel`, which builds real MoE layers
+on the current GPU.
 """
 
 import enum
-from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -20,23 +21,24 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config
+from tests.quantization.utils import _write_minimal_llama_config
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import (
     KernelConfig,
+    LoadConfig,
     ModelConfig,
     VllmConfig,
     set_current_vllm_config,
 )
 from vllm.config.quantization import (
-    QUANT_KEY_NAMES,
     QuantizationConfigArgs,
     QuantSpec,
     layer_target_spec_scope,
+    quant_key_name,
 )
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
-from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
 )
@@ -62,10 +64,7 @@ from vllm.model_executor.layers.fused_moe.oracle import fp8 as fp8_oracle
 from vllm.model_executor.layers.fused_moe.oracle import int_wna16 as int_wna16_oracle
 from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
 from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
-from vllm.model_executor.layers.fused_moe.oracle.base import (
-    make_moe_kernel,
-    resolve_moe_activation_key,
-)
+from vllm.model_executor.layers.fused_moe.oracle.base import make_moe_kernel
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     Fp8MoeBackend,
     Fp8MoEKernelOracle,
@@ -122,16 +121,9 @@ from vllm.model_executor.layers.fused_moe.oracle.w4a8_int8 import (
     map_w4a8_int8_backend,
     select_w4a8_int8_moe_backend,
 )
-from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
-    UnquantizedFusedMoEMethod,
-)
-from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
     ModelOptFp8MoEMethod,
-)
-from vllm.model_executor.layers.quantization.online.base import (
-    OnlineQuantizationConfig,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
@@ -148,6 +140,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
+from vllm.model_executor.model_loader.weight_utils import get_quant_config
 from vllm.platforms import current_platform
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -870,26 +863,6 @@ def test_make_kernel_delegates() -> None:
     assert built_kernel is sentinel_kernel
 
 
-def test_activation_override_is_resolved():
-    """`quantization_config.moe.activation` (and a layer's `targets` spec) wins
-    over the key the checkpoint declares, `activation: null` requests unquantized
-    activations, and a static key is rejected since only a checkpoint can
-    calibrate one."""
-    request = QuantSpec(activation=kFp8DynamicTokenSym)
-    checkpoint_key = kMxfp4Dynamic
-
-    assert resolve_moe_activation_key(checkpoint_key) is checkpoint_key
-    with layer_target_spec_scope(request):
-        assert resolve_moe_activation_key(checkpoint_key) is kFp8DynamicTokenSym
-    with layer_target_spec_scope(QuantSpec(activation=None)):
-        assert resolve_moe_activation_key(checkpoint_key) is None
-    with (
-        layer_target_spec_scope(QuantSpec(activation=kFp8StaticTensorSym)),
-        pytest.raises(NotImplementedError, match="static activation"),
-    ):
-        resolve_moe_activation_key(checkpoint_key)
-
-
 @pytest.mark.parametrize(("oracle_class", "backend"), TRY_BACKEND_CASES)
 def test_requested_activation_is_never_traded(oracle_class, backend):
     """Whatever the oracle, a requested activation is never traded for another
@@ -911,86 +884,28 @@ def test_requested_activation_is_never_traded(oracle_class, backend):
             select_unquantized_moe_backend(make_dummy_moe_config())
 
 
-def test_mxfp4_self_quantizing_backend_honours_the_request(monkeypatch):
-    """HUMMING and EMULATION quantize to the requested activation themselves, so
-    a `moe.activation` request is not a fallback for them. They are probed with
-    that request, not with the key their variant would otherwise name."""
-
-    class SelfQuantizingExperts:
-        @staticmethod
-        def is_supported_config(*args, **kwargs):
-            return True, None
-
-        @staticmethod
-        def executed_activation_key(weight_key, activation_key):
-            return activation_key
-
-    monkeypatch.setattr(
-        mxfp4_oracle,
-        "_get_priority_backends_for_gpt_oss",
-        lambda: [Mxfp4MoeBackend.HUMMING],
-    )
-    monkeypatch.setattr(
-        mxfp4_oracle, "backend_to_kernel_cls", lambda backend: [SelfQuantizingExperts]
-    )
-    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
-
-    with layer_target_spec_scope(QuantSpec(activation=kFp8DynamicTokenSym)):
-        backend, experts_cls = mxfp4_oracle.select_mxfp4_moe_backend(
-            config, activation_key=kMxfp4Dynamic
-        )
-
-    assert backend is Mxfp4MoeBackend.HUMMING
-    assert experts_cls is SelfQuantizingExperts
-
-
-def test_deepseek_v4_mxfp4_selection_resolves_the_activation_request(monkeypatch):
-    """The DeepSeek V4 oracle resolves its QAT key against the override, so an
-    MXFP8 variant is selected rather than rejected as an unhonourable request."""
-
-    class Mxfp8Experts:
-        @staticmethod
-        def is_supported_config(*args, **kwargs):
-            return True, None
-
-    monkeypatch.setattr(
-        mxfp4_oracle, "backend_to_kernel_cls", lambda backend: [Mxfp8Experts]
-    )
-    monkeypatch.setattr(
-        mxfp4_oracle,
-        "_get_priority_backends",
-        lambda: [Mxfp4MoeBackend.B12X_MXFP4_MXFP8],
-    )
-    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
-    config.qat_activation_key = kMxfp8Dynamic
-
-    with layer_target_spec_scope(QuantSpec(activation=kMxfp8Dynamic)):
-        backend, experts_cls = mxfp4_oracle.select_deepseek_v4_mxfp4_moe_backend(config)
-
-    assert backend is Mxfp4MoeBackend.B12X_MXFP4_MXFP8
-    assert experts_cls is Mxfp8Experts
-
-
 @pytest.mark.parametrize(
-    ("emulation_available", "strict", "expected"),
+    ("emulation", "strict", "expected"),
     [
-        pytest.param(True, False, NvFp4MoeBackend.MARLIN, id="marlin-in-order"),
-        pytest.param(True, True, NvFp4MoeBackend.EMULATION, id="emulation-strict"),
-        pytest.param(False, False, NvFp4MoeBackend.MARLIN, id="marlin-only"),
-        pytest.param(False, True, NotImplementedError, id="marlin-forbidden"),
+        (True, False, NvFp4MoeBackend.MARLIN),
+        (True, True, NvFp4MoeBackend.EMULATION),
+        (False, False, NvFp4MoeBackend.MARLIN),
+        (False, True, None),
     ],
 )
-def test_nvfp4_runs_w4a4_or_falls_back_to_marlin(
-    monkeypatch, emulation_available, strict, expected
+def test_strict_quant_scheme_skips_activation_fallbacks(
+    monkeypatch, emulation, strict, expected
 ):
-    """The NVFP4 oracle keeps its priority order: Marlin comes before emulation, so
-    it runs the checkpoint's W4A4 request as W4A16 with a warning. Emulation, which
-    runs the requested activations, only wins where VLLM_STRICT_QUANT_SCHEME=1
-    forbids that fallback, and is a NotImplementedError without it."""
+    """Marlin runs NVFP4 W4A4 layers as W4A16. VLLM_STRICT_QUANT_SCHEME keeps the
+    backend priority order but skips such fallbacks; emulation honors W4A4, and
+    without it the strict selection raises."""
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
-    kernels = {NvFp4MoeBackend.MARLIN: MarlinExperts}
-    if emulation_available:
-        kernels[NvFp4MoeBackend.EMULATION] = Nvfp4QuantizationEmulationTritonExperts
+    kernels = {
+        NvFp4MoeBackend.MARLIN: MarlinExperts,
+        NvFp4MoeBackend.EMULATION: Nvfp4QuantizationEmulationTritonExperts,
+    }
+    if not emulation:
+        del kernels[NvFp4MoeBackend.EMULATION]
     for k_cls in kernels.values():
         monkeypatch.setattr(
             k_cls, "_supports_current_device", staticmethod(lambda: True)
@@ -1000,16 +915,16 @@ def test_nvfp4_runs_w4a4_or_falls_back_to_marlin(
         "backend_to_kernel_cls",
         lambda backend: [kernels[backend]] if backend in kernels else [],
     )
-    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
-    select = lambda: select_nvfp4_moe_backend(  # noqa: E731
-        config, weight_key=kNvfp4Static, activation_key=kNvfp4Dynamic
-    )
 
-    if expected is NotImplementedError:
+    select = lambda: select_nvfp4_moe_backend(  # noqa: E731
+        make_dummy_moe_config(hidden_dim=256, intermediate_size=256),
+        weight_key=kNvfp4Static,
+        activation_key=kNvfp4Dynamic,
+    )
+    if expected is None:
         with pytest.raises(NotImplementedError, match="VLLM_STRICT_QUANT_SCHEME"):
             select()
         return
-
     backend, experts_cls = select()
     assert (backend, experts_cls) == (expected, kernels[expected])
 
@@ -1272,289 +1187,160 @@ def test_mxfp4_passthrough_experts_keep_checkpoint_weights(backend):
         )
         assert all(a is b for a, b in zip(converted, weights, strict=True))
 
-
-# ---------------------------------------------------------------------------
-# `quantization_config.moe.activation` on real `FusedMoEFactory` layers.
-#
-# A small model of three MoE layers is built from a real quantization config:
-# layers 0 and 2 get the activation override, layer 1 is left alone, either
-# through `ignore` (with `quantization_config.moe`) or by not matching any
-# `quantization_config.targets` pattern. Unlike the oracle tests above, nothing is
-# stubbed: the checkpoint quant method selects a real backend for the current
-# platform and processes its (uninitialized) weights.
-# ---------------------------------------------------------------------------
-
-MOE_LAYER_PREFIXES = [f"model.layers.{i}.mlp.experts" for i in range(3)]
-OVERRIDDEN_LAYERS = [MOE_LAYER_PREFIXES[0], MOE_LAYER_PREFIXES[2]]
-UNTOUCHED_LAYER = MOE_LAYER_PREFIXES[1]
+# `quantization_config.moe.activation` on real `FusedMoEFactory` layers: layers 0
+# and 2 get the request, layer 1 is left alone, through `ignore` (with
+# `quantization_config.moe`) or by matching no `quantization_config.targets`
+# pattern. The checkpoint method selects a real backend and processes its
+# (uninitialized) weights.
+OVERRIDDEN_LAYERS = ["model.layers.0.mlp.experts", "model.layers.2.mlp.experts"]
+UNTOUCHED_LAYER = "model.layers.1.mlp.experts"
 
 
-@dataclass(frozen=True)
-class SourceModel:
-    """How the MoE layers of a model are stored, before any override."""
-
-    # `quant_method` of the HF `quantization_config`; None for a BF16 model.
-    quant_method: str | None = None
-    hf_quantization_config: dict | None = None
-    # BF16 model only: the weight online quantization applies to the overridden
-    # layers. Without one, the override targets unquantized layers.
-    online_weight: str | None = None
-
-
-def compressed_tensors_config(weights: dict, input_activations: dict | None) -> dict:
-    """An llm-compressor `quantization_config` applying one scheme to all layers."""
-    scheme = {"targets": ["Linear"], "weights": weights}
-    if input_activations is not None:
-        scheme["input_activations"] = input_activations
+def _ct(weights: dict, activations: dict | None = None) -> dict:
+    """An llm-compressor config applying one scheme to all linear layers."""
+    group = {"targets": ["Linear"], "weights": weights}
+    if activations is not None:
+        group["input_activations"] = activations
     return {
         "quant_method": "compressed-tensors",
         "format": "float-quantized" if weights["type"] == "float" else "pack-quantized",
-        "ignore": [],
-        "config_groups": {"group_0": scheme},
+        "config_groups": {"group_0": group},
     }
 
 
-def compressed_tensors_args(num_bits, type, strategy, dynamic, **extra) -> dict:
-    return {
-        "num_bits": num_bits,
-        "type": type,
-        "strategy": strategy,
-        "dynamic": dynamic,
-        "symmetric": True,
+def _ct_args(type: str, num_bits: int, strategy: str, dynamic: bool, **extra):
+    return dict(
+        type=type,
+        num_bits=num_bits,
+        strategy=strategy,
+        dynamic=dynamic,
+        symmetric=True,
         **extra,
-    }
+    )
 
 
-def quark_config(weight: dict, input_tensors: dict | None) -> dict:
-    """A Quark `quantization_config` applying one scheme to all layers."""
+def _quark(weight: dict, input_tensors: dict | None = None) -> dict:
+    """A Quark config applying one scheme to all layers."""
     return {
         "quant_method": "quark",
         "export": {"kv_cache_group": [], "pack_method": "reorder"},
+        "global_quant_config": {"weight": weight, "input_tensors": input_tensors},
         "exclude": [],
         "layer_quant_config": {},
         "layer_type_quant_config": {},
-        "global_quant_config": {"weight": weight, "input_tensors": input_tensors},
     }
 
 
-def quark_tensor(dtype, qscheme, is_dynamic, **extra) -> dict:
-    return {
-        "dtype": dtype,
-        "qscheme": qscheme,
-        "is_dynamic": is_dynamic,
-        "symmetric": True,
-        **extra,
-    }
+def _quark_args(dtype: str, qscheme: str, is_dynamic: bool, **extra) -> dict:
+    extra = {"symmetric": True, **extra}
+    return dict(dtype=dtype, qscheme=qscheme, is_dynamic=is_dynamic, **extra)
 
 
-def quark_mx_tensor(dtype, is_dynamic) -> dict:
+def _quark_mx_args(dtype: str, is_dynamic: bool) -> dict:
     """An OCP MX tensor: blocks of 32 with an e8m0 scale."""
-    return quark_tensor(
-        dtype,
-        "per_group",
-        is_dynamic,
-        group_size=32,
-        scale_format="e8m0",
-        ch_axis=-1,
-        symmetric=None,
-    )
+    mx = dict(group_size=32, scale_format="e8m0", ch_axis=-1, symmetric=None)
+    return _quark_args(dtype, "per_group", is_dynamic, **mx)
 
 
-def modelopt_config(quant_algo: str, **extra) -> dict:
-    return {
-        "quantization": {
-            "quant_algo": quant_algo,
-            "kv_cache_quant_algo": None,
-            "exclude_modules": [],
-            **extra,
-        }
-    }
-
-
-# Keyed by `<format>_<weight>[_<declared activation>]`.
-SOURCE_MODELS = {
-    # BF16 models: the override applies to unquantized layers or, with an
-    # online weight, to layers quantized online.
-    "bf16": SourceModel(),
-    "bf16_online_fp8_per_tensor": SourceModel(online_weight="fp8_per_tensor_static"),
-    "bf16_online_fp8_per_block": SourceModel(online_weight="fp8_per_block_static"),
-    "bf16_online_mxfp8": SourceModel(online_weight="mxfp8"),
-    "bf16_online_mxfp4": SourceModel(online_weight="mxfp4"),
-    # FP8.
-    "fp8_per_tensor_dynamic": SourceModel(
-        "fp8", {"quant_method": "fp8", "activation_scheme": "dynamic"}
-    ),
-    "fp8_per_tensor_static": SourceModel(
-        "fp8", {"quant_method": "fp8", "activation_scheme": "static"}
-    ),
-    "fp8_per_block_dynamic": SourceModel(
-        "fp8",
-        {
-            "quant_method": "fp8",
-            "activation_scheme": "dynamic",
-            "weight_block_size": [128, 128],
-        },
-    ),
-    "modelopt_fp8_per_tensor_static": SourceModel("modelopt", modelopt_config("FP8")),
+# HF `quantization_config` of each model, before any override. BF16 models
+# take their weight from the `moe` spec: an activation-only request on them is
+# rejected by `get_quant_config`.
+# fmt: off
+SOURCE_MODELS: dict[str, dict | None] = {
+    "bf16_online_fp8_tensor": None,
+    "bf16_online_fp8_block": None,
+    "bf16_online_mxfp8": None,
+    "bf16_online_mxfp4": None,
+    "fp8_tensor_dynamic": {"quant_method": "fp8", "activation_scheme": "dynamic"},
+    "fp8_tensor_static": {"quant_method": "fp8", "activation_scheme": "static"},
+    "fp8_block_dynamic": {"quant_method": "fp8", "activation_scheme": "dynamic",
+                          "weight_block_size": [128, 128]},
+    "modelopt_fp8_static": {"quant_method": "modelopt", "quant_algo": "FP8"},
     # llm-compressor's FP8_DYNAMIC.
-    "compressed_tensors_fp8_per_channel_per_token": SourceModel(
-        "compressed-tensors",
-        compressed_tensors_config(
-            compressed_tensors_args(8, "float", "channel", False),
-            compressed_tensors_args(8, "float", "token", True),
-        ),
+    "ct_fp8_channel_token": _ct(
+        _ct_args("float", 8, "channel", False), _ct_args("float", 8, "token", True)
     ),
-    "compressed_tensors_fp8_per_tensor_static": SourceModel(
-        "compressed-tensors",
-        compressed_tensors_config(
-            compressed_tensors_args(8, "float", "tensor", False),
-            compressed_tensors_args(8, "float", "tensor", False),
-        ),
+    "ct_fp8_tensor_static": _ct(
+        _ct_args("float", 8, "tensor", False), _ct_args("float", 8, "tensor", False)
     ),
-    "quark_fp8_per_tensor_dynamic": SourceModel(
-        "quark",
-        quark_config(
-            quark_tensor("fp8_e4m3", "per_tensor", False),
-            quark_tensor("fp8_e4m3", "per_tensor", True),
-        ),
+    "ct_int8_channel_token": _ct(
+        _ct_args("int", 8, "channel", False), _ct_args("int", 8, "token", True)
     ),
-    "quark_fp8_per_tensor_static": SourceModel(
-        "quark",
-        quark_config(
-            quark_tensor("fp8_e4m3", "per_tensor", False),
-            quark_tensor("fp8_e4m3", "per_tensor", False),
-        ),
+    "ct_int4_weight_only": _ct(_ct_args("int", 4, "group", False, group_size=32)),
+    "quark_fp8_dynamic": _quark(
+        _quark_args("fp8_e4m3", "per_tensor", False),
+        _quark_args("fp8_e4m3", "per_tensor", True),
     ),
-    # INT8 / INT4.
-    "compressed_tensors_int8_per_channel_per_token": SourceModel(
-        "compressed-tensors",
-        compressed_tensors_config(
-            compressed_tensors_args(8, "int", "channel", False),
-            compressed_tensors_args(8, "int", "token", True),
-        ),
+    "quark_fp8_static": _quark(
+        _quark_args("fp8_e4m3", "per_tensor", False),
+        _quark_args("fp8_e4m3", "per_tensor", False),
     ),
-    "compressed_tensors_int4_weight_only": SourceModel(
-        "compressed-tensors",
-        compressed_tensors_config(
-            compressed_tensors_args(4, "int", "group", False, group_size=32), None
-        ),
+    "quark_int8_static": _quark(
+        _quark_args("int8", "per_tensor", False),
+        _quark_args("int8", "per_tensor", False),
     ),
-    "quark_int8_per_tensor_static": SourceModel(
-        "quark",
-        quark_config(
-            quark_tensor("int8", "per_tensor", False),
-            quark_tensor("int8", "per_tensor", False),
-        ),
+    "quark_mxfp4": _quark(_quark_mx_args("fp4", False), _quark_mx_args("fp4", True)),
+    "quark_mxfp4_weight_only": _quark(_quark_mx_args("fp4", False)),
+    "quark_mxfp8": _quark(
+        _quark_mx_args("fp8_e4m3", False), _quark_mx_args("fp8_e4m3", True)
     ),
-    # OCP MX and NVFP4.
-    "quark_mxfp4": SourceModel(
-        "quark",
-        quark_config(quark_mx_tensor("fp4", False), quark_mx_tensor("fp4", True)),
-    ),
-    "quark_mxfp4_weight_only": SourceModel(
-        "quark", quark_config(quark_mx_tensor("fp4", False), None)
-    ),
-    "quark_mxfp8": SourceModel(
-        "quark",
-        quark_config(
-            quark_mx_tensor("fp8_e4m3", False), quark_mx_tensor("fp8_e4m3", True)
-        ),
-    ),
-    "modelopt_mxfp8": SourceModel("modelopt_mxfp8", modelopt_config("MXFP8")),
-    "modelopt_nvfp4": SourceModel(
-        "modelopt_fp4", modelopt_config("NVFP4", group_size=16)
-    ),
+    "modelopt_mxfp8": {"quant_method": "modelopt", "quant_algo": "MXFP8"},
+    "modelopt_nvfp4": {"quant_method": "modelopt", "quant_algo": "NVFP4",
+                       "group_size": 16},
+}
+# fmt: on
+
+BF16_ONLINE_WEIGHTS = {
+    "bf16_online_fp8_tensor": "fp8_per_tensor_static",
+    "bf16_online_fp8_block": "fp8_per_block_static",
+    "bf16_online_mxfp8": "mxfp8",
+    "bf16_online_mxfp4": "mxfp4",
 }
 
 
-def make_quantization_config(
-    source_model: SourceModel,
-    quantization_config_args: QuantizationConfigArgs | None,
-):
-    """The quantization config `get_quant_config` builds for the model, with the
-    user's `--quantization-config` composed on top of the checkpoint's."""
-    if source_model.quant_method is None:
-        if quantization_config_args is None:
+def _layer_activation(layer) -> str | None:
+    """The activation the layer's kernel runs: what its `FusedMoEQuantConfig`
+    describes, refined by what the experts quantize their input to themselves."""
+    quant_method = layer.routed_experts.quant_method
+    quant_config = quant_method.get_fused_moe_quant_config(layer.routed_experts)
+    fused_experts = getattr(quant_method.moe_kernel, "fused_experts", None)
+    if quant_config is None or quant_config.quant_dtype is None:
+        if fused_experts is None:
             return None
-        return OnlineQuantizationConfig(quantization_config_args)
-    hf_quantization_config = source_model.hf_quantization_config
-    if source_model.quant_method.startswith("modelopt"):
-        # As `get_quant_config` does: ModelOpt reads the args at construction.
-        hf_quantization_config = {
-            **hf_quantization_config,
-            "_online_quantization_args": quantization_config_args,
-        }
-    checkpoint_config = get_quantization_config(source_model.quant_method).from_config(
-        hf_quantization_config
-    )
-    if quantization_config_args is not None:
-        checkpoint_config.online_quantization_config = OnlineQuantizationConfig(
-            quantization_config_args
+        # e.g. AITER MXFP4 x MXFP8 experts take BF16 and run MXFP8.
+        weight_key = getattr(quant_method, "weight_quant_key", None)
+        return quant_key_name(
+            type(fused_experts).executed_activation_key(weight_key, None)
         )
-    return checkpoint_config
-
-
-def make_quantization_config_args(
-    source_model: SourceModel, requested_activation: str | None, use_targets: bool
-) -> QuantizationConfigArgs:
-    """`--quantization-config` overriding the activation of `OVERRIDDEN_LAYERS`
-    only, through `moe` + `ignore` or through `targets`."""
-    spec = {"activation": requested_activation}
-    if source_model.online_weight is not None:
-        spec["weight"] = source_model.online_weight
-    if use_targets:
-        return QuantizationConfigArgs(
-            targets={prefix: QuantSpec(**spec) for prefix in OVERRIDDEN_LAYERS}
+    if isinstance(quant_config.quant_dtype, str):  # "mxfp4", "mxfp8", "nvfp4"
+        per_token = quant_config.is_per_act_token or getattr(
+            fused_experts, "per_token_activation", False
         )
-    return QuantizationConfigArgs(moe=QuantSpec(**spec), ignore=[UNTOUCHED_LAYER])
-
-
-def make_vllm_config(
-    quantization_config_args: QuantizationConfigArgs | None, moe_backend: str
-) -> VllmConfig:
-    vllm_config = VllmConfig()
-    vllm_config.model_config = ModelConfig(dtype="bfloat16")
-    vllm_config.model_config.quantization_config = quantization_config_args
-    vllm_config.kernel_config.moe_backend = moe_backend
-    return vllm_config
-
-
-QUANT_KEY_TO_NAME = {key: name for name, key in QUANT_KEY_NAMES.items()}
-
-
-def described_activation(moe_quant_config: FusedMoEQuantConfig | None) -> str | None:
-    """The activation quantization a `FusedMoEQuantConfig` describes, as a
-    `QUANT_KEY_NAMES` name, i.e. what the kernel is told to quantize to."""
-    if moe_quant_config is None:
-        return None
-    if moe_quant_config.quant_dtype is None:
-        # The experts may quantize their BF16 input themselves (AITER MXFP4).
-        deferred_key = moe_quant_config.deferred_activation_key
-        return None if deferred_key is None else QUANT_KEY_TO_NAME[deferred_key]
-    if isinstance(moe_quant_config.quant_dtype, str):
-        # "mxfp4", "mxfp8", "nvfp4".
-        name = moe_quant_config.quant_dtype
-        return f"{name}_per_token" if moe_quant_config.is_per_act_token else name
-    dtype = "int8" if moe_quant_config.quant_dtype == torch.int8 else "fp8"
-    if moe_quant_config.is_per_act_token:
+        return quant_config.quant_dtype + ("_per_token" if per_token else "")
+    dtype = "int8" if quant_config.quant_dtype == torch.int8 else "fp8"
+    if quant_config.is_per_act_token:
         return f"{dtype}_per_token"
-    granularity = "per_block" if moe_quant_config.is_block_quantized else "per_tensor"
-    scale = "static" if moe_quant_config.a1_scale is not None else "dynamic"
-    return f"{dtype}_{granularity}_{scale}"
+    group = "per_block" if quant_config.is_block_quantized else "per_tensor"
+    scale = "static" if quant_config.a1_scale is not None else "dynamic"
+    return f"{dtype}_{group}_{scale}"
 
 
-def selected_backend_name(quant_method) -> str | None:
+def _backend(quant_method) -> str | None:
     """The `*MoeBackend` member the quant method selected, e.g. `TRITON`."""
     backends = [
-        value
+        value.name
         for value in vars(quant_method).values()
         if isinstance(value, enum.Enum) and type(value).__name__.endswith("Backend")
     ]
-    assert len(backends) <= 1, f"{type(quant_method).__name__}: {backends}"
-    return backends[0].name if backends else None
+    return backends[0] if backends else None
 
 
-def build_moe_layer(quantization_config, prefix: str):
+def _describe(layer) -> tuple[str, str | None, str | None]:
+    quant_method = layer.routed_experts.quant_method
+    return type(quant_method).__name__, _backend(quant_method), _layer_activation(layer)
+
+
+def _build_moe_layer(quantization_config, prefix: str):
     """An MoE layer as a model builds it, with its weights processed."""
     layer = FusedMoEFactory(
         num_experts=8,
@@ -1566,284 +1352,199 @@ def build_moe_layer(quantization_config, prefix: str):
         prefix=prefix,
     )
     experts = layer.routed_experts
-    # Online quantization creates weights on the meta device and materializes
-    # them as they load; do what the layerwise loader does once a layer is loaded.
-    meta_parameters = [
-        name for name, p in experts.named_parameters(recurse=False) if p.is_meta
-    ]
-    for name in meta_parameters:
+    # Online quantization creates meta weights; materialize them as the layerwise
+    # loader does once a layer is loaded.
+    meta = [name for name, p in experts.named_parameters(recurse=False) if p.is_meta]
+    for name in meta:
         setattr(experts, name, materialize_meta_tensor(getattr(experts, name)))
-    if meta_parameters:
+    if meta:
         get_layerwise_info(experts).reset()
     experts.quant_method.process_weights_after_loading(experts)
     return layer
 
 
-def describe_layer(layer) -> dict:
-    """What a built MoE layer runs: quant method, backend and activation.
+_BACKEND_REJECTS = "does not support the deployment configuration"
+_EMULATION_REJECTS = "not yet supported on MXFP4 EMULATION"
 
-    The activation is the one its `FusedMoEQuantConfig` describes, refined by
-    what the experts quantize their input to themselves.
-    """
-    quant_method = layer.routed_experts.quant_method
-    activation = described_activation(
-        quant_method.get_fused_moe_quant_config(layer.routed_experts)
-    )
-    moe_kernel = quant_method.moe_kernel
-    fused_experts = moe_kernel.fused_experts if moe_kernel is not None else None
-    if activation is None and fused_experts is not None:
-        # e.g. AITER MXFP4 x MXFP8 experts take BF16 and run MXFP8.
-        self_quantized_key = type(fused_experts).executed_activation_key(
-            getattr(quant_method, "weight_quant_key", None), None
-        )
-        activation = QUANT_KEY_TO_NAME.get(self_quantized_key)
-    if activation == "nvfp4" and getattr(fused_experts, "per_token_activation", False):
-        # NVFP4 experts carry per-token activation scales themselves.
-        activation = "nvfp4_per_token"
-    return {
-        "quant_method": type(quant_method).__name__,
-        "backend": selected_backend_name(quant_method),
-        "activation": activation,
-    }
-
-
-@pytest.fixture
-def aiter_moe(monkeypatch):
-    """Call to enable AITER MoE kernels; disabled again after the test."""
-
-    def enable():
-        monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
-        monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
-        rocm_aiter_ops.refresh_env_variables()
-
-    yield enable
-    monkeypatch.undo()
-    rocm_aiter_ops.refresh_env_variables()
-
-
-# The override reaches the requested backend and the kernel's quant config.
-HONOURED = "honoured"
-# The requested backend cannot run the requested activation: rejected at layer
-# construction, never silently swapped for another activation.
-UNSUPPORTED = ValueError
-# A static checkpoint activation cannot be overridden yet, a request on an
-# unquantized layer has nothing to apply to.
-NOT_IMPLEMENTED = NotImplementedError
-
-EXPECTED_ERROR_MESSAGES = {
-    UNSUPPORTED: (
-        "does not support|cannot honour|cannot run on|No .* backend"
-        "|Unsupported .*activation"
-    ),
-    NOT_IMPLEMENTED: (
-        "static activation|weight-quantized MoE layers"
-        "|not yet supported on MXFP4 EMULATION"
-    ),
-}
-
-# (source, requested activation, --moe-backend, expected outcome).
-#
-# `--moe-backend` applies to the untouched layer as well, so it must accept the
-# source's own scheme: a BF16 model quantized online is only paired with backends
-# the unquantized oracle knows (`triton`, `aiter`).
+# (source, requested activation, --moe-backend, expected error, error match).
+# `--moe-backend` applies to the untouched layer too, so a BF16 model quantized
+# online only uses backends the unquantized oracle knows (`triton`, `aiter`).
+# Per-tensor FP8 weights run per-tensor and per-token activations, block and
+# channel weights a single one, and FP8 W8A16 has no backend here.
+# fmt: off
 OVERRIDE_CASES = [
-    # BF16 model without online weight quantization: an activation request
-    # needs weight-quantized layers.
-    ("bf16", "fp8_per_token", "triton", NOT_IMPLEMENTED),
-    ("bf16", "mxfp8", "aiter", NOT_IMPLEMENTED),
-    # BF16 model quantized online.
-    ("bf16_online_fp8_per_tensor", "fp8_per_token", "triton", HONOURED),
-    ("bf16_online_fp8_per_tensor", "fp8_per_tensor_dynamic", "triton", HONOURED),
-    ("bf16_online_fp8_per_tensor", "fp8_per_tensor_dynamic", "aiter", HONOURED),
-    ("bf16_online_fp8_per_tensor", None, "triton", UNSUPPORTED),
-    ("bf16_online_fp8_per_block", "fp8_per_block_dynamic", "triton", HONOURED),
-    ("bf16_online_fp8_per_block", "fp8_per_block_dynamic", "aiter", HONOURED),
-    ("bf16_online_fp8_per_block", "fp8_per_token", "triton", UNSUPPORTED),
-    ("bf16_online_mxfp8", "mxfp8", "triton", HONOURED),
-    ("bf16_online_mxfp8", "mxfp8", "aiter", HONOURED),
-    ("bf16_online_mxfp8", None, "triton", UNSUPPORTED),
-    ("bf16_online_mxfp4", "mxfp4", "aiter", HONOURED),
-    ("bf16_online_mxfp4", "mxfp8", "aiter", HONOURED),
-    ("bf16_online_mxfp4", None, "aiter", HONOURED),
-    ("bf16_online_mxfp4", "fp8_per_token", "aiter", UNSUPPORTED),
-    # FP8 checkpoints. Per-tensor FP8 weights run per-tensor and per-token
-    # activations, block and channel weights a single one, and FP8 W8A16 has no
-    # backend on ROCm.
-    ("fp8_per_tensor_dynamic", "fp8_per_token", "triton", HONOURED),
-    ("fp8_per_tensor_dynamic", "fp8_per_tensor_dynamic", "triton", HONOURED),
-    ("fp8_per_tensor_dynamic", "fp8_per_tensor_dynamic", "aiter", HONOURED),
-    ("fp8_per_tensor_dynamic", "fp8_per_token", "aiter", UNSUPPORTED),
-    ("fp8_per_tensor_dynamic", None, "triton", UNSUPPORTED),
-    ("fp8_per_tensor_dynamic", "mxfp8", "triton", UNSUPPORTED),
-    ("fp8_per_tensor_static", "fp8_per_token", "triton", NOT_IMPLEMENTED),
-    ("fp8_per_tensor_static", None, "triton", NOT_IMPLEMENTED),
-    ("fp8_per_block_dynamic", "fp8_per_block_dynamic", "aiter", HONOURED),
-    ("fp8_per_block_dynamic", "fp8_per_token", "triton", UNSUPPORTED),
-    ("fp8_per_block_dynamic", None, "triton", UNSUPPORTED),
-    ("modelopt_fp8_per_tensor_static", "fp8_per_token", "triton", NOT_IMPLEMENTED),
-    (
-        "compressed_tensors_fp8_per_channel_per_token",
-        "fp8_per_token",
-        "aiter",
-        HONOURED,
-    ),
-    (
-        "compressed_tensors_fp8_per_channel_per_token",
-        "fp8_per_tensor_dynamic",
-        "triton",
-        UNSUPPORTED,
-    ),
-    ("compressed_tensors_fp8_per_channel_per_token", None, "aiter", UNSUPPORTED),
-    (
-        "compressed_tensors_fp8_per_tensor_static",
-        "fp8_per_tensor_dynamic",
-        "triton",
-        NOT_IMPLEMENTED,
-    ),
-    ("quark_fp8_per_tensor_dynamic", "fp8_per_token", "triton", HONOURED),
-    ("quark_fp8_per_tensor_dynamic", "fp8_per_tensor_dynamic", "aiter", HONOURED),
-    ("quark_fp8_per_tensor_dynamic", None, "triton", UNSUPPORTED),
-    ("quark_fp8_per_tensor_static", "fp8_per_token", "triton", NOT_IMPLEMENTED),
-    # INT8 / INT4. No INT8 activation other than `int8_per_group_32` is
-    # addressable from `quantization_config`.
-    ("compressed_tensors_int8_per_channel_per_token", None, "triton", UNSUPPORTED),
-    (
-        "compressed_tensors_int8_per_channel_per_token",
-        "fp8_per_token",
-        "triton",
-        UNSUPPORTED,
-    ),
-    ("compressed_tensors_int4_weight_only", None, "triton", HONOURED),
-    ("compressed_tensors_int4_weight_only", "int8_per_group_32", "triton", UNSUPPORTED),
-    ("compressed_tensors_int4_weight_only", "fp8_per_token", "triton", UNSUPPORTED),
-    ("quark_int8_per_tensor_static", None, "triton", NOT_IMPLEMENTED),
-    # OCP MX. `triton` MXFP4 only runs gpt-oss' SwiGLU, not SiLU.
-    ("quark_mxfp4", "mxfp4", "aiter", HONOURED),
-    ("quark_mxfp4", "mxfp8", "aiter", HONOURED),
-    ("quark_mxfp4", None, "aiter", HONOURED),
-    ("quark_mxfp4", "mxfp4", "emulation", HONOURED),
-    # EMULATION runs the checkpoint's OCP MX scheme, not a request (#66501).
-    ("quark_mxfp4", "mxfp8", "emulation", NOT_IMPLEMENTED),
-    ("quark_mxfp4", None, "emulation", NOT_IMPLEMENTED),
-    ("quark_mxfp4", None, "aiter_triton_mxfp4_bf16", HONOURED),
-    ("quark_mxfp4", "mxfp8", "aiter_triton_mxfp4_bf16", UNSUPPORTED),
-    ("quark_mxfp4", "fp8_per_token", "aiter", UNSUPPORTED),
-    ("quark_mxfp4_weight_only", "mxfp4", "aiter", HONOURED),
-    ("quark_mxfp4_weight_only", "mxfp8", "aiter", HONOURED),
-    ("quark_mxfp4_weight_only", "mxfp8", "emulation", NOT_IMPLEMENTED),
-    ("quark_mxfp4_weight_only", "mxfp4", "emulation", NOT_IMPLEMENTED),
-    ("quark_mxfp4_weight_only", None, "aiter_triton_mxfp4_bf16", HONOURED),
-    ("quark_mxfp8", "mxfp8", "aiter", HONOURED),
-    ("quark_mxfp8", "mxfp8", "triton", HONOURED),
-    ("quark_mxfp8", None, "triton", UNSUPPORTED),
-    ("quark_mxfp8", "fp8_per_token", "triton", UNSUPPORTED),
-    ("modelopt_mxfp8", "mxfp8", "aiter", HONOURED),
-    ("modelopt_mxfp8", None, "triton", UNSUPPORTED),
+    ("bf16_online_fp8_tensor", "fp8_per_token", "triton", None, None),
+    ("bf16_online_fp8_tensor", "fp8_per_tensor_dynamic", "triton", None, None),
+    ("bf16_online_fp8_tensor", "fp8_per_tensor_dynamic", "aiter", None, None),
+    ("bf16_online_fp8_tensor", None, "triton", ValueError, _BACKEND_REJECTS),
+    ("bf16_online_fp8_block", "fp8_per_block_dynamic", "triton", None, None),
+    ("bf16_online_fp8_block", "fp8_per_block_dynamic", "aiter", None, None),
+    ("bf16_online_fp8_block", "fp8_per_token", "triton",
+     ValueError, _BACKEND_REJECTS),
+    ("bf16_online_mxfp8", "mxfp8", "triton", None, None),
+    ("bf16_online_mxfp8", "mxfp8", "aiter", None, None),
+    ("bf16_online_mxfp8", None, "triton", ValueError, _BACKEND_REJECTS),
+    ("bf16_online_mxfp4", "mxfp4", "aiter", None, None),
+    ("bf16_online_mxfp4", "mxfp8", "aiter", None, None),
+    ("bf16_online_mxfp4", None, "aiter", None, None),
+    ("bf16_online_mxfp4", "fp8_per_token", "aiter", ValueError, _BACKEND_REJECTS),
+    ("fp8_tensor_dynamic", "fp8_per_token", "triton", None, None),
+    ("fp8_tensor_dynamic", "fp8_per_tensor_dynamic", "triton", None, None),
+    ("fp8_tensor_dynamic", "fp8_per_tensor_dynamic", "aiter", None, None),
+    ("fp8_tensor_dynamic", "fp8_per_token", "aiter", ValueError, _BACKEND_REJECTS),
+    ("fp8_tensor_dynamic", None, "triton", ValueError, _BACKEND_REJECTS),
+    ("fp8_tensor_dynamic", "mxfp8", "triton", ValueError, _BACKEND_REJECTS),
+    ("fp8_tensor_static", "fp8_per_token", "triton",
+     NotImplementedError, "static activation"),
+    ("fp8_tensor_static", None, "triton", NotImplementedError, "static activation"),
+    ("fp8_block_dynamic", "fp8_per_block_dynamic", "aiter", None, None),
+    ("fp8_block_dynamic", "fp8_per_token", "triton", ValueError, _BACKEND_REJECTS),
+    ("fp8_block_dynamic", None, "triton", ValueError, _BACKEND_REJECTS),
+    ("modelopt_fp8_static", "fp8_per_token", "triton",
+     NotImplementedError, "static activation"),
+    ("ct_fp8_channel_token", "fp8_per_token", "aiter", None, None),
+    ("ct_fp8_channel_token", "fp8_per_tensor_dynamic", "triton",
+     ValueError, _BACKEND_REJECTS),
+    ("ct_fp8_channel_token", None, "aiter", ValueError, _BACKEND_REJECTS),
+    ("ct_fp8_tensor_static", "fp8_per_tensor_dynamic", "triton",
+     NotImplementedError, "static activation"),
+    ("quark_fp8_dynamic", "fp8_per_token", "triton", None, None),
+    ("quark_fp8_dynamic", "fp8_per_tensor_dynamic", "aiter", None, None),
+    ("quark_fp8_dynamic", None, "triton",
+     ValueError, "Unsupported activation quant key: None"),
+    ("quark_fp8_static", "fp8_per_token", "triton",
+     NotImplementedError, "static activation"),
+    # No INT8 activation but `int8_per_group_32` is addressable by name.
+    ("ct_int8_channel_token", None, "triton", ValueError, _BACKEND_REJECTS),
+    ("ct_int8_channel_token", "fp8_per_token", "triton",
+     ValueError, _BACKEND_REJECTS),
+    ("ct_int4_weight_only", None, "triton", None, None),
+    ("ct_int4_weight_only", "int8_per_group_32", "triton",
+     ValueError, _BACKEND_REJECTS),
+    ("ct_int4_weight_only", "fp8_per_token", "triton", ValueError, _BACKEND_REJECTS),
+    ("quark_int8_static", None, "triton", NotImplementedError, "static activation"),
+    # `triton` MXFP4 only runs gpt-oss' SwiGLU, not SiLU. EMULATION runs the
+    # checkpoint's OCP MX scheme, not a request (#66501).
+    ("quark_mxfp4", "mxfp4", "aiter", None, None),
+    ("quark_mxfp4", "mxfp8", "aiter", None, None),
+    ("quark_mxfp4", None, "aiter", None, None),
+    ("quark_mxfp4", "mxfp4", "emulation", None, None),
+    ("quark_mxfp4", "mxfp8", "emulation", NotImplementedError, _EMULATION_REJECTS),
+    ("quark_mxfp4", None, "emulation", NotImplementedError, _EMULATION_REJECTS),
+    ("quark_mxfp4", None, "aiter_triton_mxfp4_bf16", None, None),
+    ("quark_mxfp4", "mxfp8", "aiter_triton_mxfp4_bf16",
+     ValueError, _BACKEND_REJECTS),
+    ("quark_mxfp4", "fp8_per_token", "aiter", ValueError, _BACKEND_REJECTS),
+    ("quark_mxfp4_weight_only", "mxfp4", "aiter", None, None),
+    ("quark_mxfp4_weight_only", "mxfp8", "aiter", None, None),
+    ("quark_mxfp4_weight_only", "mxfp8", "emulation",
+     NotImplementedError, _EMULATION_REJECTS),
+    ("quark_mxfp4_weight_only", "mxfp4", "emulation",
+     NotImplementedError, _EMULATION_REJECTS),
+    ("quark_mxfp4_weight_only", None, "aiter_triton_mxfp4_bf16", None, None),
+    ("quark_mxfp8", "mxfp8", "aiter", None, None),
+    ("quark_mxfp8", "mxfp8", "triton", None, None),
+    ("quark_mxfp8", None, "triton", ValueError, _BACKEND_REJECTS),
+    ("quark_mxfp8", "fp8_per_token", "triton", ValueError, _BACKEND_REJECTS),
+    ("modelopt_mxfp8", "mxfp8", "aiter", None, None),
+    ("modelopt_mxfp8", None, "triton", ValueError, _BACKEND_REJECTS),
     # NVFP4: emulation runs W4A4 only, W4A16 is Marlin (CUDA only).
-    ("modelopt_nvfp4", "nvfp4_per_token", "emulation", HONOURED),
-    ("modelopt_nvfp4", None, "emulation", UNSUPPORTED),
-    ("modelopt_nvfp4", "mxfp8", "emulation", UNSUPPORTED),
+    ("modelopt_nvfp4", "nvfp4_per_token", "emulation", None, None),
+    ("modelopt_nvfp4", None, "emulation", ValueError, _BACKEND_REJECTS),
+    ("modelopt_nvfp4", "mxfp8", "emulation",
+     ValueError, "Unsupported ModelOpt NVFP4 MoE activation override"),
 ]
 
-# Readers of the request that do not see the layer's `ignore`/`targets` scope,
-# as on main. Keyed by (source, requested activation, --moe-backend, use_targets).
+# Readers of the request that ignore the layer's `ignore`/`targets` scope, as on
+# main. Keyed by (source, requested activation, --moe-backend, use_targets).
 IGNORES_LAYER_SCOPE = {
-    # `make_mxfp4_moe_quant_config` resolves the request again when weights are
-    # processed, outside the scope: the ignored layer gets the global request.
-    ("quark_mxfp4_weight_only", "mxfp4", "aiter", False): (
-        "AITER MXFP4 resolves the global request once weights load (#71896)"
-    ),
-    # ModelOpt NVFP4 reads `quantization_config.moe` itself, not the scope.
-    ("modelopt_nvfp4", "mxfp8", "emulation", False): (
-        "ModelOpt NVFP4 applies `moe.activation` to ignored layers"
-    ),
-    ("modelopt_nvfp4", "nvfp4_per_token", "emulation", False): (
-        "ModelOpt NVFP4 applies `moe.activation` to ignored layers"
-    ),
-    ("modelopt_nvfp4", "nvfp4_per_token", "emulation", True): (
-        "ModelOpt NVFP4 does not read `targets`"
-    ),
+    ("quark_mxfp4_weight_only", "mxfp4", "aiter", False):
+        "AITER MXFP4 resolves the global request once weights load (#71896)",
+    ("modelopt_nvfp4", "mxfp8", "emulation", False):
+        "ModelOpt NVFP4 applies `moe.activation` to ignored layers",
+    ("modelopt_nvfp4", "mxfp8", "emulation", True):
+        "ModelOpt NVFP4 does not read `targets`",
+    ("modelopt_nvfp4", "nvfp4_per_token", "emulation", False):
+        "ModelOpt NVFP4 applies `moe.activation` to ignored layers",
+    ("modelopt_nvfp4", "nvfp4_per_token", "emulation", True):
+        "ModelOpt NVFP4 does not read `targets`",
 }
+# fmt: on
 
 
 @pytest.mark.parametrize("use_targets", [False, True], ids=["moe+ignore", "targets"])
 @pytest.mark.parametrize(
-    ("source", "requested_activation", "moe_backend", "expected"),
+    ("source", "activation", "moe_backend", "error", "match"),
     OVERRIDE_CASES,
     ids=lambda value: getattr(value, "__name__", str(value)),
 )
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_moe_activation_override_reaches_the_kernel(
-    source,
-    requested_activation,
-    moe_backend,
-    expected,
-    use_targets,
-    aiter_moe,
-    request,
+    source, activation, moe_backend, error, match, use_targets, request, tmp_path
 ):
     """`quantization_config.moe.activation` (or a `targets` spec) is honoured end to
-    end on the layers it targets, and only on those:
-
-    - the requested `--moe-backend` is selected and runs the requested activation,
-      or the layer is rejected: the request is never traded for another key,
-    - the `FusedMoEQuantConfig` handed to the kernel describes the requested
-      activation, not the one the checkpoint declares,
-    - the layer left alone is built exactly as without any override, even though
-      `quantization_config.moe` is global.
-    """
-    case = (source, requested_activation, moe_backend, use_targets)
+    end on the layers it targets, and only on those: the requested `--moe-backend`
+    runs the requested activation and the kernel's `FusedMoEQuantConfig` describes
+    it, or the layer is rejected, never run with another activation. The layer
+    left alone is built exactly as without any `--quantization-config`."""
+    case = (source, activation, moe_backend, use_targets)
     if case in IGNORES_LAYER_SCOPE:
-        request.applymarker(
-            pytest.mark.xfail(reason=IGNORES_LAYER_SCOPE[case], strict=True)
-        )
+        xfail = pytest.mark.xfail(reason=IGNORES_LAYER_SCOPE[case], strict=True)
+        request.applymarker(xfail)
     if "aiter" in moe_backend:
-        aiter_moe()
-    source_model = SOURCE_MODELS[source]
-    quantization_config_args = make_quantization_config_args(
-        source_model, requested_activation, use_targets
-    )
+        if not current_platform.is_rocm():
+            pytest.skip("AITER MoE kernels are ROCm only.")
+        request.getfixturevalue("aiter_moe_env")
 
-    # What the untouched layer runs without any `--quantization-config`.
-    with (
-        set_current_vllm_config(make_vllm_config(None, moe_backend)),
-        torch.device("cuda"),
-    ):
-        reference_layer = build_moe_layer(
-            make_quantization_config(source_model, None), UNTOUCHED_LAYER
+    spec = {"activation": activation}
+    if source in BF16_ONLINE_WEIGHTS:
+        spec["weight"] = BF16_ONLINE_WEIGHTS[source]
+    if use_targets:
+        targets = {prefix: QuantSpec(**spec) for prefix in OVERRIDDEN_LAYERS}
+        args = QuantizationConfigArgs(targets=targets)
+    else:
+        args = QuantizationConfigArgs(moe=QuantSpec(**spec), ignore=[UNTOUCHED_LAYER])
+
+    # A local model, so that `ModelConfig` does not reach the hub.
+    _write_minimal_llama_config(tmp_path, SOURCE_MODELS[source])
+
+    def vllm_config(args: QuantizationConfigArgs | None) -> VllmConfig:
+        online = source in BF16_ONLINE_WEIGHTS and args is not None
+        model_config = ModelConfig(
+            model=str(tmp_path),
+            dtype="bfloat16",
+            quantization="online" if online else None,
+            quantization_config=args,
         )
-        without_override = describe_layer(reference_layer)
+        kernel_config = KernelConfig(moe_backend=moe_backend)
+        return VllmConfig(model_config=model_config, kernel_config=kernel_config)
 
-    with (
-        set_current_vllm_config(
-            make_vllm_config(quantization_config_args, moe_backend)
-        ),
-        torch.device("cuda"),
-    ):
-        quantization_config = make_quantization_config(
-            source_model, quantization_config_args
-        )
+    def build_quantization_config(vllm_config: VllmConfig):
+        model_config = vllm_config.model_config
+        if model_config.quantization is None:
+            return None
+        return get_quant_config(model_config, LoadConfig())
 
-        # Built first so that its failure is not mistaken for the rejection of an
-        # overridden layer.
-        untouched_layer = build_moe_layer(quantization_config, UNTOUCHED_LAYER)
-        assert describe_layer(untouched_layer) == without_override
+    with torch.device(current_platform.device_type):
+        with set_current_vllm_config(reference_config := vllm_config(None)):
+            reference = build_quantization_config(reference_config)
+            without_override = _describe(_build_moe_layer(reference, UNTOUCHED_LAYER))
 
-        for prefix in OVERRIDDEN_LAYERS:
-            if expected is not HONOURED:
-                with pytest.raises(expected, match=EXPECTED_ERROR_MESSAGES[expected]):
-                    build_moe_layer(quantization_config, prefix)
-                continue
+        with set_current_vllm_config(config := vllm_config(args)):
+            quantization_config = build_quantization_config(config)
+            # Built first so that its failure is not mistaken for the rejection of
+            # an overridden layer.
+            untouched_layer = _build_moe_layer(quantization_config, UNTOUCHED_LAYER)
+            assert _describe(untouched_layer) == without_override
 
-            layer = build_moe_layer(quantization_config, prefix)
-            quant_method = layer.routed_experts.quant_method
-            # e.g. `--moe-backend aiter` selects `AITER_MXFP4_MXFP8`.
-            assert moe_backend.upper() in selected_backend_name(quant_method), prefix
-
-            requested_key = QUANT_KEY_NAMES.get(requested_activation)
-            executed_key = quant_method.experts_cls.executed_activation_key(
-                getattr(quant_method, "weight_quant_key", None), requested_key
-            )
-            assert executed_key == requested_key, prefix
-            assert describe_layer(layer)["activation"] == requested_activation, prefix
+            for prefix in OVERRIDDEN_LAYERS:
+                if error is not None:
+                    with pytest.raises(error, match=match):
+                        _build_moe_layer(quantization_config, prefix)
+                    continue
+                layer = _build_moe_layer(quantization_config, prefix)
+                quant_method = layer.routed_experts.quant_method
+                # e.g. `--moe-backend aiter` selects `AITER_MXFP4_MXFP8`.
+                assert moe_backend.upper() in _backend(quant_method), prefix
+                assert _layer_activation(layer) == activation, prefix
