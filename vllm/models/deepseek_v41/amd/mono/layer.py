@@ -59,14 +59,21 @@ from .stages import gemv as stages_gemv
 from .stages import moe, seam
 from .stages.dims import Dims as StageDims
 from .stages.ixp import ixp_prefetch, stage_ixp
-from .stages.moe_shape import EXPERTS, SORT_NETS, TOPK, MoeBuild, route_shape
+from .stages.moe_shape import (
+    EXPERTS,
+    SORT_NETS,
+    TAG_FREE_TPS,
+    TOPK,
+    MoeBuild,
+    route_shape,
+)
 
 _STREAM = fx.Stream(None)
 MAX_TOKENS = 48
 # routed experts and top-k of the DSpark draft's layers, on the tuned paths at
 # TP4 / TP8
 DRAFT_ROUTING = (128, 3)
-# At TP4 the tp4_tuned extras (tag-free peer words, a shorter pre-MoE chain,
+# At TP4 / TP8 the tp4_tuned extras (tag-free peer words, a shorter pre-MoE chain,
 # `MonoBuild.tp4_tuned`) serve steps of up to this many rows (1 - 4 requests
 # with 5 DSpark drafts); wider steps keep the plain tuned build.
 TP4_TUNED_MAX_ROWS = 24
@@ -176,14 +183,14 @@ class MonoBuild:
 
     @property
     def tp4_tuned(self) -> bool:
-        """The tuned build of a target compress-ratio-2 layer at TP4, for steps of
+        """The tuned build of a target compress-ratio-2 layer at TP4 / TP8, for steps of
         up to `TP4_TUNED_MAX_ROWS` rows: its FFN seam and MoE all-gathers move
         tag-free words, and the serial chain in front of the MoE is shortened
-        (all bit-exact against the generic code). Other tuned builds at TP4
+        (all bit-exact against the generic code). Other tuned builds at TP4 / TP8
         (ratios 0 and 1, the DSpark draft, wider steps) keep the plain tuned build."""
         return (
             self.tuned
-            and self.tp == 4
+            and self.tp in TAG_FREE_TPS
             and self.tokens <= TP4_TUNED_MAX_ROWS
             and self.ratio == 2
             and (self.experts, self.topk, self.ug_groups, self.swa_width)
@@ -193,8 +200,13 @@ class MonoBuild:
     @property
     def dense_seam(self) -> bool:
         """The FFN seam's peer all-gather moves tag-free words: every layer's K2
-        and the FFN launch at TP4, for steps of up to `TP4_TUNED_MAX_ROWS` rows."""
-        return self.tuned_seam and self.tp == 4 and self.tokens <= TP4_TUNED_MAX_ROWS
+        and the FFN launch at TP4 / TP8, for steps of up to `TP4_TUNED_MAX_ROWS`
+        rows."""
+        return (
+            self.tuned_seam
+            and self.tp in TAG_FREE_TPS
+            and self.tokens <= TP4_TUNED_MAX_ROWS
+        )
 
     @property
     def tuned_front(self) -> bool:
@@ -368,9 +380,18 @@ def dense_bytes(tp: int) -> int:
 
 
 def peer_alloc_bytes(tp: int) -> int:
-    """The runner's peer buffer: both parities' tagged halves, then at TP4 each
-    parity's tag-free ATTN and FFN regions (``dense_shift``)."""
-    return 2 * peer_half_bytes(tp) + (4 * dense_bytes(tp) if tp == 4 else 0)
+    """The runner's peer buffer: both parities' tagged halves, then at TP4 / TP8
+    each parity's tag-free ATTN and FFN regions (``dense_shift``) and the
+    tag-free waits' sticky error word (``dense_err_offset``)."""
+    return 2 * peer_half_bytes(tp) + (
+        4 * dense_bytes(tp) + 256 if tp in TAG_FREE_TPS else 0
+    )
+
+
+def dense_err_offset(tp: int) -> int:
+    """Byte offset of the tag-free waits' sticky error word in a rank's
+    peer buffer (past the tag-free regions; `common.sync.dense_poll`)."""
+    return 2 * peer_half_bytes(tp) + 4 * dense_bytes(tp)
 
 
 def dense_shift(tp: int, ep):
@@ -1134,6 +1155,9 @@ def run_ffn(
         # and the MoE's push
         dshift = dense_shift(tp, ep)
         ca["dense_own"] = preg(own + dshift, 0, "attn")
+        # bounded tag-free waits flag this rank's sticky error word
+        start = own - fx.Int64(ep & 1) * fx.Int64(peer_half_bytes(tp))
+        ca["dense_err"] = cb["dense_err"] = preg(start, dense_err_offset(tp), "err")
         if const_expr(part is not None):
             ca["dense_peers"] = [preg(b + dshift, 0, "attn") for b in bases]
         if const_expr(key.tp4_tuned and not fuse):

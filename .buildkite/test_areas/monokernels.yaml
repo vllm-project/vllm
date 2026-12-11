@@ -95,6 +95,7 @@ steps:
   - >-
     pytest -v -s
     "tests/models/test_dsv41_mono_k1_extras.py::test_k1_index_projections_match[8]"
+    tests/models/test_dsv41_mono_k1_extras.py::test_tag_free_peer_words_tp8_match_generic
 
 - label: ':amd: (MI300) DeepSeek-V4.1 gfx942 Mono Decode Layers'
   key: dsv41-mono-decode-layers-gfx942-amd

@@ -311,6 +311,10 @@ def stage_reduce_slice(c, task, reduce=True):
     assert n <= THREADS
     fused = c.get("fused")
     dense = c.get("dense_own")
+    # read before any dynamic branch: FlyDSL carries every name used as a
+    # method-call base inside a dynamic if / for (`c.get(...)` -> `c`) as scf
+    # state, and `c` holds Mailbox.put, which has no IR values
+    dense_err = c.get("dense_err")
     fs = []
     for i in range_constexpr(-(-MIX * KT // THREADS)):
         e = fx.min(tid + THREADS * i, MIX * KT - 1)
@@ -346,7 +350,8 @@ def stage_reduce_slice(c, task, reduce=True):
                         [
                             (dense, dense_pair(src, t, s, col), 2)
                             for src in range(c["d"].tp)
-                        ]
+                        ],
+                        err=dense_err,
                     )
                 else:
                     own = preg(c["sym"], 0, "attn")

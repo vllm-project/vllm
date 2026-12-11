@@ -2949,13 +2949,18 @@ def reduce_pair(c, task, idx):
     s, tp = c["S"], c["d"].tp
     a = c["args"]
     dense = "dense_own" in c
+    # outside the dynamic if (see seam.stage_reduce_slice)
+    dense_err = c.get("dense_err")
     if idx < s * RED_COLS // 2:
         tuned = c["rs"].tuned
         t = udiv(idx, RED_COLS // 2, tuned)
         col = task * RED_COLS + 2 * umod(idx, RED_COLS // 2, tuned)
         if const_expr(dense):
             acc0, acc1 = sum_partials(
-                dense_poll, c["dense_own"], lambda src: dense_pair(src, t, s, col), tp
+                lambda specs: dense_poll(specs, err=dense_err),
+                c["dense_own"],
+                lambda src: dense_pair(src, t, s, col),
+                tp,
             )
         else:
             own = preg(c["sym"], c["ffn_off"], "ffn")

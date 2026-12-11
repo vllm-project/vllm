@@ -7,6 +7,9 @@ they must match bit for bit:
   `ixp` (K1 computes the compressor's kv_score and the indexer's weights_proj)
   has the same outputs as without it, bit for bit, and K1's projections match
   `torch.mm` of the layer's normed input.
+- Tag-free peer words at TP8 (`MonoBuild.dense_seam` / `tp4_tuned`): the
+  tuned layers at TP8 match the generic builds (tagged words) bit for bit, and
+  no tag-free wait gives up (the sticky error word stays 0).
 
 Every case runs the eager step, then the same step captured in a CUDA graph
 and replayed, merged K2 + K1 chains where the runner merges the width."""
@@ -365,3 +368,80 @@ def test_k1_index_projections_match(monkeypatch: pytest.MonkeyPatch, tp: int):
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
     multi_process_parallel(monkeypatch, tp, 1, _ixp_worker)
+
+
+# ---------------------------------------------------------------- tag-free words at TP8
+
+
+def _both(generic, runner, mws, s, inputs):
+    """The chain on the generic and on the tuned runner, eager and replayed."""
+    M = inputs[0].shape[0]
+    ref, ref_g = _eager_and_replayed(
+        lambda: _chain(generic, mws, s, inputs, generic.merges(M)), s["swa_cache"]
+    )
+    got, got_g = _eager_and_replayed(
+        lambda: _chain(runner, mws, s, inputs, runner.merges(M)), s["swa_cache"]
+    )
+    return ref, ref_g, got, got_g
+
+
+def _check_tag_free(rank: int, tp: int, device) -> None:
+    from vllm.distributed import get_tp_group
+    from vllm.models.deepseek_v41.amd.mono.layer import dense_err_offset
+    from vllm.models.deepseek_v41.amd.mono.runner import DSV41MonoLayer
+
+    group = get_tp_group().cpu_group
+    kw = dict(plain_fp8_kv=True, merge_widths=_merge_widths(tp))
+    runner = DSV41MonoLayer(tp, rank, group, device, **kw)
+    # the generic builds: the tagged peer words, the bit-for-bit reference
+    generic = DSV41MonoLayer(tp, rank, group, device, generic=True, **kw)
+    off = dense_err_offset(tp)
+    assert runner.peer.bytes is not None
+    err = runner.peer.bytes[off : off + 4].view(torch.int32)
+    for ratio in (0, 2):
+        layers = [
+            _layer_weights(tp, rank, device, 6000 + 10 * i, ratio, 2 + i)
+            for i in range(NL)
+        ]
+        mws = [w[0] for w in layers]
+        kv_norm, cos_sin = layers[0][1], layers[0][2]
+        for R, T in TARGET:
+            M = R * T
+            b = runner.build(M, ratio)
+            # the shorter pre-MoE chain: ratio-2 layers on the two-group ug split
+            tuned = ratio == 2 and b.ug_groups == 2
+            assert b.dense_seam and b.tp4_tuned == tuned, (M, ratio)
+            assert not generic.build(M, ratio).dense_seam
+            s = _decode_step(max(ratio, 1), R, T, kv_norm, cos_sin, 17 + 10 * M)
+            if not ratio:
+                s.update(topk=None, comp_cache=None, comp_block_table=None)
+            inputs = _inputs(M, device, 23 + M)
+            ref, ref_g, got, got_g = _both(generic, runner, mws, s, inputs)
+            assert int(err.item()) == 0, (
+                f"rank {rank} ratio {ratio} M {M}: wait gave up"
+            )
+            for name, a, c in (("eager", got, ref), ("graph", got_g, ref_g)):
+                for i, (x, y) in enumerate(zip(a, c)):
+                    assert torch.equal(x.view(torch.uint8), y.view(torch.uint8)), (
+                        f"rank {rank} ratio {ratio} M {M} {name}: output {i} differs"
+                    )
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _tag_free_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        _check_tag_free(rank, tp_size, device)
+
+
+@pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
+@pytest.mark.timeout(1800, method="thread")
+def test_tag_free_peer_words_tp8_match_generic(monkeypatch: pytest.MonkeyPatch):
+    if torch.accelerator.device_count() < 8:
+        pytest.skip("needs 8 GPUs")
+    pytest.importorskip("flydsl")
+    multi_process_parallel(monkeypatch, 8, 1, _tag_free_worker)

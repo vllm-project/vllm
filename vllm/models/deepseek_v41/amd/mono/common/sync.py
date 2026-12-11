@@ -243,14 +243,38 @@ def dense_put(a, i, words):
     bo.buffer_store(v, rsrc(a.value), i, cache_modifier=CM_SYS)
 
 
-def dense_poll(specs, batch=POLL_MAX):
+DENSE_SPIN_LIMIT = 1 << 22  # re-polls before a tag-free wait gives up
+
+
+@traced
+def _spin_bounded(load_all, pending):
+    """`_spin`, giving up after DENSE_SPIN_LIMIT re-polls."""
+    v = load_all()
+    spins = fx.Int32(0)
+    while pending(v) & (spins < DENSE_SPIN_LIMIT):
+        rocdl.s_sleep(1)
+        v = load_all()
+        spins = spins + 1
+    return v
+
+
+@traced
+def _flag_if(bad, err):
+    """The sticky error word `err` := 1 where `bad`."""
+    if bad:
+        bo.buffer_store(fx.Int32(1), rsrc(err.value), 0, cache_modifier=CM_SYS)
+
+
+def dense_poll(specs, batch=POLL_MAX, err=None):
     """`Mailbox.poll` of tag-free words: specs = [(Addr, word index, nwords in
     {1, 2})]. Re-loads all until none is 0 (one round trip after the last
     producer lands), zeroes the words read, and returns them decoded."""
     if const_expr(len(specs) == 0):
         return []
     if const_expr(len(specs) > batch):
-        return dense_poll(specs[:batch], batch) + dense_poll(specs[batch:], batch)
+        return dense_poll(specs[:batch], batch, err) + dense_poll(
+            specs[batch:], batch, err
+        )
     nw = sum(n for _, _, n in specs)
 
     def load_all():
@@ -272,7 +296,11 @@ def dense_poll(specs, batch=POLL_MAX):
             bad = bad | (v[e] == fx.Int32(0))
         return bad
 
-    v = _spin(load_all, pending)
+    # bounded: past DENSE_SPIN_LIMIT re-polls the sticky error word `err` (an
+    # Addr; the runner asserts it is 0) is set and the stale words are taken
+    v = _spin_bounded(load_all, pending)
+    if const_expr(err is not None):
+        _flag_if(pending(v), err)
     outs, e = [], 0
     for a, i, n in specs:
         zero = (

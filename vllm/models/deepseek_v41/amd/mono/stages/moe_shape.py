@@ -42,6 +42,11 @@ SORT_NETS = {
 }
 
 
+# The TP sizes whose tuned builds move tag-free peer words (`layer.MonoBuild
+# .tp4_tuned` / `dense_seam`).
+TAG_FREE_TPS = (4, 8)
+
+
 @dataclass(frozen=True, slots=True)
 class MoeBuild:
     tokens: int
@@ -79,8 +84,8 @@ class RouteShape:
 
     @property
     def tp4_tuned(self) -> bool:
-        """The TP4 tuned build (``layer.MonoBuild.tp4_tuned``)."""
-        return self.tuned and self.tp == 4
+        """The TP4 / TP8 tuned build (``layer.MonoBuild.tp4_tuned``)."""
+        return self.tuned and self.tp in TAG_FREE_TPS
 
     @property
     def dims(self) -> Dims:

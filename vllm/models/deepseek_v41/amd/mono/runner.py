@@ -42,11 +42,12 @@ from .layer import (
     build_mono_k1,
     build_mono_k2,
     build_mono_k2k1,
+    dense_err_offset,
     peer_alloc_bytes,
     scratch_bytes,
 )
 from .stages.dims import Dims as MoeDims
-from .stages.moe_shape import EXPERTS, TOPK
+from .stages.moe_shape import EXPERTS, TAG_FREE_TPS, TOPK
 
 __all__ = ["BLOCKS", "MAX_TOKENS", "AttnWeights", "DSV41MonoLayer", "MonoLayerWeights"]
 
@@ -603,6 +604,12 @@ class DSV41MonoLayer:
         assert self.supports(M), M
         a = w.attn
         assert a is not None
+        if self.tp in TAG_FREE_TPS and a.layer_id == 0:
+            # once a step: a tag-free wait that gave up (its sticky word,
+            # `common.sync.dense_poll`) fails the step instead of hanging
+            off, pb = dense_err_offset(self.tp), self.peer.bytes
+            assert pb is not None
+            torch._assert_async(pb[off : off + 4].view(torch.int32)[0] == 0)
         merges = self.merges(M)
         assert not defer or merges
         par = a.layer_id & 1 if merges else 0
