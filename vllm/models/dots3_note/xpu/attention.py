@@ -274,8 +274,8 @@ class Dots3NoteFlashAttnPrefillBackend(FlashAttnPrefillBackend):
     """FA3 varlen prefill for the NOTE SWA MLA dimensions."""
 
     @classmethod
-    def supports_mla_dimensions(cls, dims: MLADimensions) -> bool:
-        return dims == MLADimensions(
+    def supports_mla_dimensions(cls, mla_dimensions: MLADimensions) -> bool:
+        return mla_dimensions == MLADimensions(
             qk_nope_head_dim=192,
             qk_rope_head_dim=64,
             v_head_dim=128,
@@ -346,24 +346,6 @@ class Dots3NoteMLAMetadataBuilder(TritonMLAMetadataBuilder):
         self.sliding_window = windows.pop()
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
-    def _reserve_attn_logits_workspace(self) -> None:
-        if not is_workspace_manager_initialized():
-            return
-        batch = self.vllm_config.scheduler_config.max_num_seqs
-        max_query_len = self.reorder_batch_threshold or 1
-        gather_len = (self.sliding_window + max_query_len - 1 + 7) // 8 * 8
-        current_workspace_manager().get_simultaneous(
-            (
-                (
-                    batch,
-                    gather_len,
-                    self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim,
-                ),
-                self.model_config.dtype,
-            ),
-            ((batch, gather_len), torch.bool),
-        )
-
     def _build_decode(
         self,
         block_table_tensor: torch.Tensor,
@@ -416,7 +398,7 @@ class Dots3NoteMLAMetadataBuilder(TritonMLAMetadataBuilder):
             device=self.device,
         )
         metadata.prefill.chunked_context = None
-        metadata.prefill.sliding_window = sliding_metadata  # type: ignore[attr-defined]
+        metadata.prefill.sliding_window = sliding_metadata  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
         if metadata.num_decodes > 0 and metadata.num_prefills > 0:
             query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
             for chunk in sliding_metadata.chunks:

@@ -184,18 +184,6 @@ def apply_rotary_pos_emb(
     return q, k
 
 
-class WhisperPositionalEmbedding(nn.Embedding):
-    def __init__(
-        self, num_positions: int, embedding_dim: int, padding_idx: int | None = None
-    ):
-        super().__init__(num_positions, embedding_dim)
-
-    def forward(self, input_ids, past_key_values_length=0):
-        return self.weight[
-            past_key_values_length : past_key_values_length + input_ids.shape[1]
-        ]
-
-
 class WhisperAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper."""
 
@@ -264,6 +252,7 @@ class WhisperAttention(nn.Module):
             query_states = query_states.view(-1, self.num_heads, self.head_dim)
             key_states = key_states.view(-1, self.num_heads, self.head_dim)
             value_states = value_states.view(-1, self.num_heads, self.head_dim)
+            assert max_seqlen_q is not None and max_seqlen_kv is not None
             if rotary_cos is not None and rotary_sin is not None:
                 query_states, key_states = apply_rotary_pos_emb(
                     query_states, key_states, rotary_cos, rotary_sin
