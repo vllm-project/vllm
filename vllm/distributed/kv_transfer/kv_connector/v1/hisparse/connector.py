@@ -225,6 +225,10 @@ class HiSparseConnectorScheduler:
 class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     """Join the scheduler coordinator to the worker's transfer engine."""
 
+    @property
+    def can_load_external_tokens(self) -> bool:
+        return False
+
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str:
         return "BLHNC" if vllm_config.model_config.use_mla else "BLNHC"

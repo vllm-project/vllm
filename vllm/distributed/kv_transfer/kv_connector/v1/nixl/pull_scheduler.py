@@ -33,6 +33,13 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        from vllm.config.kv_transfer import hisparse_pd_enabled
+
+        self._hisparse_pd = hisparse_pd_enabled(vllm_config.kv_transfer_config)
+        if self._hisparse_pd:
+            from .hisparse_pd import validate_config
+
+            validate_config(vllm_config)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -61,7 +68,19 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
 
         if params is not None and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
+            if getattr(self, "_hisparse_pd", False):
+                exported = params.get("remote_num_tokens")
+                if (
+                    type(exported) is not int
+                    or not 0 < exported < request.num_prompt_tokens
+                ):
+                    return 0, False
             actual = self._get_remote_prefill_token_count(request)
+            if (
+                getattr(self, "_hisparse_pd", False)
+                and params["remote_num_tokens"] != actual
+            ):
+                return 0, False
             count = actual - num_computed_tokens
             if count > 0:
                 return count, True

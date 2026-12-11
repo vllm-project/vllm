@@ -523,11 +523,9 @@ class HiSparsePrefillStagingPlan:
         res_cols = device_block_table.shape[1]
         device_blocks = torch.where(
             device_col < res_cols,
-            torch.gather(
-                device_block_table.to(torch.int64)[rep_row],
-                1,
-                device_col.clamp(max=max(res_cols - 1, 0)),
-            ),
+            device_block_table[
+                rep_row[:, None], device_col.clamp(max=max(res_cols - 1, 0))
+            ].to(torch.int64),
             torch.zeros_like(device_col),
         )
         gpu_rows = device_blocks * device_block_size + position % device_block_size

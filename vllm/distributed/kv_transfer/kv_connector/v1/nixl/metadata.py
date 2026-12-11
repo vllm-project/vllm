@@ -107,6 +107,15 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    region_names: list[str] | None = None
+    hisparse_pd: bool = False
+    hisparse_host: bool = False
+    region_block_sizes: list[int] = field(default_factory=list)
+    region_pages_per_block: list[int] = field(default_factory=list)
+    region_page_strides: list[int] = field(default_factory=list)
+    region_token_sizes: list[int] = field(default_factory=list)
+    region_kernel_elements: list[int] = field(default_factory=list)
+    region_kernel_strides: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -228,6 +237,11 @@ def compute_nixl_compatibility_hash(
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
     }
+    if vllm_config.kv_transfer_config is not None:
+        from vllm.config.kv_transfer import hisparse_pd_enabled
+
+        if hisparse_pd_enabled(vllm_config.kv_transfer_config):
+            factors["hisparse_pd"] = 3
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.
