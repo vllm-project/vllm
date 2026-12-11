@@ -25,7 +25,7 @@ steps:
       'pytest -v -s tests/ir &&
       pytest -v -s tests/kernels/ir'
 
-- label: ":intel: (B70) Qwen3.5 Shared Expert Decode (B1)"
+- label: ":intel: (BMG) Qwen3.5 Shared Expert Decode (B1)"
   key: qwen35-shared-expert-decode
   timeout_in_minutes: 20
   device: intel_gpu_k8s

@@ -171,12 +171,22 @@ class PCPManager:
             raise NotImplementedError(
                 "MRV2 PCP does not support encoder-decoder models yet."
             )
+        if supports_mm_inputs and model_config.is_mm_prefix_lm:
+            raise NotImplementedError(
+                "MRV2 PCP does not support bidirectional multimodal PrefixLM."
+            )
         if supports_mm_inputs and not (
             current_platform.is_cuda()
-            and model_config.architecture == "DeepseekV41ForCausalLM"
+            and model_config.architecture
+            in (
+                "DeepseekV41ForCausalLM",
+                "KimiVLForConditionalGeneration",
+                "KimiK25ForConditionalGeneration",
+            )
         ):
             raise NotImplementedError(
-                "MRV2 PCP supports MM inputs only for DeepSeek-V4.1 on CUDA."
+                "MRV2 PCP supports MM inputs on CUDA for DeepSeek-V4.1, "
+                "Kimi-VL, and Kimi-K2.5/K2.6."
             )
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
@@ -193,17 +203,6 @@ class PCPManager:
             # Dense MLA prefill sizes its DCP KV gather from each rank's own
             # chunk rows, so the ranks' collectives diverge (#53573).
             raise NotImplementedError("MRV2 PCP + DCP supports sparse MLA models only.")
-        if (
-            is_sparse_mla
-            and parallel_config.decode_context_parallel_size == 1
-            and cudagraph_mode != CUDAGraphMode.NONE
-            and getattr(model_config.hf_text_config, "model_type", None)
-            not in ("deepseek_v32", "glm_moe_dsa")
-        ):
-            raise NotImplementedError(
-                "MRV2 sparse MLA PCP supports CUDA graphs only for DeepSeek-V3.2 "
-                "and GLM-5.2/5.3. Set -cc.cudagraph_mode=NONE."
-            )
         if (
             cudagraph_mode.has_full_cudagraphs()
             and not cudagraph_mode.separate_routine()

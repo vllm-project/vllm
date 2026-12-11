@@ -28,7 +28,7 @@ from vllm.utils.math_utils import cdiv
 
 from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
-from .cache import CacheConfig
+from .cache import QUANTIZED_MAMBA_SSM_DTYPES, CacheConfig
 from .compilation import (
     CompilationConfig,
     CompilationMode,
@@ -49,11 +49,16 @@ from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
 from .load import LoadConfig
 from .logging import LoggingConfig
 from .lora import LoRAConfig
-from .mamba import MambaBackendEnum, MambaConfig
+from .mamba import (
+    MambaBackendEnum,
+    MambaConfig,
+    decode_backend_ssm_dtypes,
+    prefill_backend_ssm_dtypes,
+)
 from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ParallelConfig
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -62,8 +67,10 @@ from .structured_outputs import StructuredOutputsConfig
 from .utils import (
     CompileFactors,
     SupportsCompileFactors,
+    assert_runtime_defaults_resolved,
     config,
     get_field,
+    is_runtime_default,
     replace,
 )
 from .watchdog_config import WatchdogConfig
@@ -158,7 +165,7 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         # recipe can start.
         # HYV4 also runs without torch.compile, preserving runtime-shape
         # kernel selection during graph capture.
-        # Qwen3.5 runs the eager vllm/models/qwen3_5/amd model.
+        # Qwen3.5 and Qwen4Exp run eager models under vllm/models/*/amd.
         # GLM DSA benefits from breakable CUDA graphs on ROCm.
         return (
             frozenset(
@@ -169,6 +176,10 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4MTPModel",
                     "GlmMoeDsaForCausalLM",
                     "DeepseekV32MTPModel",
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForConditionalGeneration",
+                    "Qwen4ExpMTP",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -598,7 +609,14 @@ class VllmConfig:
             "profiler": get_factors(self.profiler_config),
             "observability": get_factors(self.observability_config),
             "compilation": get_factors(self.compilation_config),
-            "kernel": get_factors(self.kernel_config),
+            "kernel": (
+                self.kernel_config.compile_factors(include_ir_impls=False)
+                if self.kernel_config is not None
+                and self.compilation_config is not None
+                and self.compilation_config.mode == CompilationMode.NONE
+                and not self.compilation_config.compile_mm_encoder
+                else get_factors(self.kernel_config)
+            ),
             "kv_transfer": get_factors(self.kv_transfer_config),
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
@@ -707,12 +725,26 @@ class VllmConfig:
         return 0
 
     @property
+    def num_spec_tokens_for_verification(self) -> int:
+        """Draft positions reserved in the target model's state and CUDA graphs."""
+        speculative_config = self.speculative_config
+        if (
+            speculative_config is not None
+            and speculative_config.prefill_skip_draft_verification
+        ):
+            return 0
+        return self.num_speculative_tokens
+
+    @property
     def num_scheduled_spec_tokens(self) -> int:
-        """See `SpeculatorConfig.num_scheduled_spec_tokens`."""
+        """Draft tokens the speculator requests and the target can verify."""
         speculative_config = self.speculative_config
         if speculative_config is None:
             return self.num_speculative_tokens
-        return speculative_config.speculator_config.num_scheduled_spec_tokens
+        return min(
+            self.num_spec_tokens_for_verification,
+            speculative_config.speculator_config.num_scheduled_spec_tokens,
+        )
 
     @property
     def num_lookahead_tokens(self) -> int:
@@ -784,7 +816,7 @@ class VllmConfig:
         from the other would under-size EAGLE by a full request width, which is
         the failure this property exists to prevent.
         """
-        return 1 + self.num_speculative_tokens
+        return 1 + self.num_spec_tokens_for_verification
 
     def get_decode_cudagraph_query_lens(self, decode_query_len: int) -> dict[int, int]:
         """Map each uniform decode query length of a target-shaped runner, whose
@@ -1117,7 +1149,7 @@ class VllmConfig:
             value: Default value (static or callable).
 
         """
-        if getattr(config_obj, key) is None:
+        if is_runtime_default(getattr(config_obj, key)):
             # Some config values are known before initialization and are
             # hard coded.
             # Other values depend on the user given configuration, so they are
@@ -1776,16 +1808,22 @@ class VllmConfig:
         if self.lora_config is not None:
             self.lora_config.verify_with_parallel_config(self.parallel_config)
             self.lora_config.verify_with_kernel_config(self.kernel_config)
-            self.lora_config.verify_with_model_config(self.model_config)
+            self.lora_config.verify_with_compilation_config(self.compilation_config)
+            if self.model_config is not None:
+                self.lora_config.verify_with_model_config(self.model_config)
+            if self.speculative_config is not None:
+                self.lora_config.verify_with_speculative_config(
+                    self.speculative_config, self.scheduler_config
+                )
 
-        if (
-            self.mamba_config.enable_stochastic_rounding
-            and self.cache_config.mamba_ssm_cache_dtype != "float16"
+        if self.mamba_config.enable_stochastic_rounding and (
+            self.cache_config.mamba_ssm_cache_dtype
+            not in ("float16", *QUANTIZED_MAMBA_SSM_DTYPES)
         ):
             raise ValueError(
                 "Stochastic rounding for Mamba cache requires "
-                "the SSM cache to be float16. Please set it explicitly, "
-                "by specifying `--mamba-ssm-cache-dtype float16`, or disable "
+                "the SSM cache to be float16, int8 or fp8. Please set it "
+                "explicitly, e.g. `--mamba-ssm-cache-dtype float16`, or disable "
                 "stochastic rounding by not specifying "
                 "`--enable-mamba-cache-stochastic-rounding`."
             )
@@ -1980,7 +2018,7 @@ class VllmConfig:
         if not breakable_cudagraph_enabled and (
             self.compilation_config.backend == "eager"
             or (
-                self.compilation_config.mode is not None
+                not is_runtime_default(self.compilation_config.mode)
                 and self.compilation_config.mode != CompilationMode.VLLM_COMPILE
             )
         ):
@@ -2007,14 +2045,14 @@ class VllmConfig:
 
         current_platform.apply_config_platform_defaults(self)
 
-        if self.compilation_config.mode is None:
+        if is_runtime_default(self.compilation_config.mode):
             if self.optimization_level > OptimizationLevel.O0:
                 self.compilation_config.mode = CompilationMode.VLLM_COMPILE
             else:
                 self.compilation_config.mode = CompilationMode.NONE
 
         # By default, enable torch wrapping only when using custom Inductor lowering
-        if self.compilation_config.ir_enable_torch_wrap is None:
+        if is_runtime_default(self.compilation_config.ir_enable_torch_wrap):
             self.compilation_config.ir_enable_torch_wrap = (
                 self.compilation_config.mode == CompilationMode.VLLM_COMPILE
                 and self.compilation_config.backend == "inductor"
@@ -2050,11 +2088,6 @@ class VllmConfig:
             # CompilationConfig only covers an explicit flag; this covers the
             # optimization-level default.
             cc.custom_ops.append("+rotary_embedding")
-        if self.kernel_config.enable_flashinfer_autotune is None:
-            raise ValueError(
-                "KernelConfig.enable_flashinfer_autotune must be set after applying "
-                "optimization level defaults."
-            )
 
         self._maybe_disable_dynamic_sd_for_data_parallel()
 
@@ -2248,6 +2281,10 @@ class VllmConfig:
             )
         current_platform.check_and_update_config(self)
 
+        # Model and platform hooks can disable chunked prefill or change its budget.
+        if self.model_config is not None:
+            self.resolve_unchunked_prefill()
+
         # After the platform hook, which has the last word on async scheduling.
         if (
             self.diffusion_config is not None
@@ -2278,10 +2315,22 @@ class VllmConfig:
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
+        self._validate_kv_checksum()
 
         # Re-compute compile ranges after platform-specific config updates
         # (e.g., XPU may lower max_num_batched_tokens when MLA is enabled)
         self._set_compile_ranges()
+
+        if (
+            self.parallel_config.all2all_timeout_seconds is not None
+            and self.parallel_config.all2all_backend not in ALL2ALL_TIMEOUT_BACKENDS
+        ):
+            raise ValueError(
+                "--all2all-timeout-seconds needs an all2all backend with a "
+                "configurable GPU timeout "
+                f"({', '.join(ALL2ALL_TIMEOUT_BACKENDS)}), but the backend in use is"
+                f" {self.parallel_config.all2all_backend!r}."
+            )
 
         if self.parallel_config.all2all_backend == "moonep":
             if (
@@ -2415,12 +2464,16 @@ class VllmConfig:
             )
         if (
             self.speculative_config is not None
-            and self.speculative_config.prefill_context_kv_only
+            and (
+                self.speculative_config.prefill_context_kv_only
+                or self.speculative_config.prefill_skip_draft_verification
+            )
             and not (self.kv_transfer_config and self.kv_transfer_config.is_kv_producer)
         ):
             raise ValueError(
-                "prefill_context_kv_only is for a P/D prefill instance: it needs a "
-                "kv_transfer_config that produces KV (kv_producer or kv_both)."
+                "prefill_context_kv_only or prefill_skip_draft_verification "
+                "is for a P/D prefill instance: it needs a kv_transfer_config "
+                "that produces KV (kv_producer or kv_both)."
             )
         self._verify_aux_output_compatibility()
 
@@ -2524,6 +2577,8 @@ class VllmConfig:
         # Log the custom passes that are enabled
         self.compilation_config.pass_config.log_enabled_passes()
         self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
+        # Must stay last, after every RuntimeDefault field has been resolved.
+        assert_runtime_defaults_resolved(self)
 
     def _set_max_num_scheduled_tokens(self):
         """In most cases, the scheduler may schedule a batch with as many tokens as the
@@ -3484,8 +3539,8 @@ class VllmConfig:
             else self.kv_transfer_config.kv_cache_access()
         )
         unsupported = None
-        if not current_platform.is_cuda_alike():
-            unsupported = "it is only supported on CUDA and ROCm"
+        if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+            unsupported = "it is only supported on CUDA, ROCm and XPU"
         elif cache_config.kv_cache_memory_bytes is not None:
             unsupported = (
                 "it sizes the KV cache from measured memory, which "
@@ -3514,13 +3569,16 @@ class VllmConfig:
                 "custom_mem_pool allocates the KV cache from a connector's "
                 "memory pool, which a driver-mapped cache cannot use"
             )
-        elif current_platform.is_rocm() and KVCacheAccess.REGISTERS in kv_cache_access:
-            # TODO: drop once UCX handles HSA_EXT_POINTER_TYPE_HSA_VMEM and
-            # hsa_amd_portable_export_dmabuf accepts VMM ranges.
+        elif (
+            current_platform.is_rocm() or current_platform.is_xpu()
+        ) and KVCacheAccess.REGISTERS in kv_cache_access:
+            # TODO: drop for ROCm once UCX handles HSA_EXT_POINTER_TYPE_HSA_VMEM
+            # and hsa_amd_portable_export_dmabuf accepts VMM ranges.
+            platform_name = "ROCm" if current_platform.is_rocm() else "XPU"
             unsupported = (
-                "on ROCm, UCX and RDMA cannot yet register driver-mapped memory, "
-                "which connectors that register the KV cache (e.g. NIXL, Mooncake, "
-                "MoRIIO, UMBP) require"
+                f"on {platform_name}, UCX and RDMA cannot yet register "
+                "driver-mapped memory, which connectors that register the KV "
+                "cache (e.g. NIXL, Mooncake, MoRIIO, UMBP) require"
             )
         exports_fd = KVCacheAccess.EXPORTS_FD in kv_cache_access
         if exports_fd and (requested is False or unsupported is not None):
@@ -3559,13 +3617,6 @@ class VllmConfig:
         if not spec_config or not spec_config.enable_adaptive_verification:
             return
 
-        if self.lora_config is not None:
-            # The per-token LoRA mapping is built from CPU placeholder boundaries,
-            # while the trimmed batch's true boundaries are decided on the GPU.
-            raise ValueError(
-                "Adaptive verification is not currently compatible with LoRA"
-            )
-
         if not self.compilation_config.cudagraph_mode.has_full_cudagraphs():
             raise ValueError(
                 "Adaptive verification requires full CUDA graphs. Use cudagraph "
@@ -3599,6 +3650,30 @@ class VllmConfig:
                 "with pipeline parallelism"
             )
 
+    def _validate_kv_checksum(self) -> None:
+        """Validate `kv_transfer_config.enable_kv_checksum` against the platform
+        and parallel setup."""
+        if (
+            self.kv_transfer_config is None
+            or not self.kv_transfer_config.enable_kv_checksum
+        ):
+            return
+        from vllm.distributed.kv_transfer.kv_checksum.checksum import (
+            kv_checksum_platform_supported,
+        )
+
+        if not kv_checksum_platform_supported():
+            raise ValueError(
+                "KV checksums (enable_kv_checksum) need Triton on CUDA, ROCm or XPU."
+            )
+        if (
+            self.parallel_config.decode_context_parallel_size > 1
+            or self.parallel_config.prefill_context_parallel_size > 1
+        ):
+            raise ValueError(
+                "KV checksums (enable_kv_checksum) do not support context parallelism."
+            )
+
     def _validate_batch_sharded_sampling(self) -> None:
         """Validate `enable_batch_sharded_sampling` against the rest of the config."""
         if not self.parallel_config.enable_batch_sharded_sampling:
@@ -3630,24 +3705,6 @@ class VllmConfig:
                 "return_sampling_mask is set and the batch-sharded gather does "
                 "not forward sampling masks"
             )
-
-        if self.lora_config is not None:
-            target_modules = self.lora_config.target_modules
-            # Default targets include lm_head. Explicit targets may name it
-            # directly or with a module prefix (e.g. language_model.lm_head).
-            targets_lm_head = target_modules is None or any(
-                target == "lm_head" or target.endswith(".lm_head")
-                for target in target_modules
-            )
-            if targets_lm_head:
-                # compute_logits_local() skips the TP logits gather, and the
-                # lm_head LoRA delta can only be applied after that gather
-                # (LogitsProcessorWithLoRA raises on skip_gather).
-                blockers.append(
-                    "it does not yet work with LoRA when the lm_head is targeted, "
-                    "whose delta requires the TP logits gather that batch-sharded "
-                    "sampling skips"
-                )
 
         if blockers:
             raise ValueError(
@@ -3773,6 +3830,48 @@ class VllmConfig:
                     "The CPU model runner without Triton does not yet support: "
                     f"{', '.join(unsupported)}"
                 )
+
+    def resolve_unchunked_prefill(self, *, no_kv_cache: bool = False) -> None:
+        """Validate the step budget, or fit the context after KV cache discovery."""
+        scheduler = self.scheduler_config
+        if no_kv_cache:
+            if scheduler.enable_chunked_prefill:
+                logger.warning("Disabling chunked prefill for model without KV cache")
+                scheduler.enable_chunked_prefill = False
+            if self.cache_config.enable_prefix_caching:
+                logger.warning(
+                    "Disabling prefix caching for model without KV cache: "
+                    "there are no blocks to share (see vllm-project/vllm#55049)."
+                )
+                self.cache_config.enable_prefix_caching = False
+
+        limit = scheduler.max_unchunked_prompt_len(
+            self.speculative_config, self.is_mm_encoder_only
+        )
+        if limit is None:
+            return
+        # Generation (including draft models) admits at most max_model_len - 1
+        # input tokens.
+        model = self.model_config
+        output_slots = 1 if model.runner_type in ("generate", "draft") else 0
+        if limit >= model.max_model_len - output_slots:
+            return
+        if not no_kv_cache or limit <= 0:
+            raise ValueError(
+                f"Chunked prefill is disabled, but one step fits only {limit} "
+                "prompt tokens with the configured budget and draft slots. "
+                "Increase max_num_batched_tokens (and max_num_scheduled_tokens, "
+                f"if set), or decrease max_model_len ({model.max_model_len})."
+            )
+        # Workers are already sized, so fit the context to the step budget.
+        logger.warning(
+            "Lowering max_model_len from %d to %d for a model without KV "
+            "cache. Increase --max-num-batched-tokens (and "
+            "--max-num-scheduled-tokens, if set) to accept longer prompts.",
+            model.max_model_len,
+            limit + output_slots,
+        )
+        model.max_model_len = limit + output_slots
 
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
@@ -3900,6 +3999,46 @@ class VllmConfig:
         if mamba_block_size_is_set and not self.cache_config.enable_prefix_caching:
             raise ValueError(
                 "--mamba-block-size can only be set with --enable-prefix-caching"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_mamba_ssm_cache_dtype(self) -> "VllmConfig":
+        """Check the SSM state dtype against what the Mamba backends declare."""
+        ssm_dtype = self.cache_config.mamba_ssm_cache_dtype
+        if ssm_dtype not in QUANTIZED_MAMBA_SSM_DTYPES:
+            return self
+        use_replayssm = self.cache_config.use_replayssm
+        for kind, backend, supported in (
+            (
+                "decode",
+                self.mamba_config.backend,
+                decode_backend_ssm_dtypes(self.mamba_config.backend, use_replayssm),
+            ),
+            (
+                "prefill",
+                self.mamba_config.prefill_backend,
+                prefill_backend_ssm_dtypes(self.mamba_config.prefill_backend),
+            ),
+        ):
+            if ssm_dtype not in supported:
+                name = backend.value + (
+                    " ReplaySSM" if kind == "decode" and use_replayssm else ""
+                )
+                raise ValueError(
+                    f"--mamba-ssm-cache-dtype {ssm_dtype} is not supported by "
+                    f"the {name} Mamba {kind} backend (supported: "
+                    f"{', '.join(supported)})"
+                )
+        # Limits of the FlashInfer ReplaySSM scaled-state kernel.
+        if self.mamba_config.ssu_algorithm not in (None, "auto"):
+            raise ValueError(
+                f"--mamba-ssm-cache-dtype {ssm_dtype} requires the automatic "
+                "SSU algorithm"
+            )
+        if self.model_config is not None and self.model_config.dtype != torch.bfloat16:
+            raise ValueError(
+                f"--mamba-ssm-cache-dtype {ssm_dtype} requires BF16 activations"
             )
         return self
 
