@@ -343,10 +343,11 @@ def _decisions_read_strategy(model_config: "ModelConfig | None") -> str | None:
     return strategy.__name__
 
 
-def _build_rust_frontend_args_dict(
-    args: argparse.Namespace,
-    model_config: "ModelConfig | None" = None,
+def rust_frontend_args(
+    args: argparse.Namespace, model_config: "ModelConfig | None"
 ) -> dict[str, Any]:
+    """The `--args-json` object for `vllm-rs frontend`: the non-default
+    arguments and the settings Python resolves for it."""
     from vllm.entrypoints.common.startup import jsonify_non_default_args
 
     args_dict = jsonify_non_default_args(
@@ -418,9 +419,7 @@ def probe_rust_frontend(
     model_config: "ModelConfig | None" = None,
 ) -> RustFrontendVerdict:
     """Run `vllm-rs frontend --dry-run` to check support and capabilities."""
-    args_json = json.dumps(
-        _build_rust_frontend_args_dict(args, model_config=model_config), sort_keys=True
-    )
+    args_json = json.dumps(rust_frontend_args(args, model_config), sort_keys=True)
     proc = subprocess.run(
         [binary_path, "frontend", "--dry-run", "--args-json", args_json],
         stdin=subprocess.DEVNULL,
@@ -511,9 +510,6 @@ class RustFrontendProcessManager:
             inherited_fds.append(grpc_fd)
         if stats_update_address is not None:
             cmd.extend(["--coordinator-address", stats_update_address])
-
-        args_dict = _build_rust_frontend_args_dict(args, model_config=model_config)
-
         # `--log-level` and `--logging-config` default to
         # argparse.SUPPRESS, so get_non_default_args() never sees them;
         # cli/main.py has already merged them into `args.logging_config`.
@@ -535,6 +531,7 @@ class RustFrontendProcessManager:
                     "Python logging only, not to the Rust frontend's logs."
                 )
 
+        args_dict = rust_frontend_args(args, model_config)
         args_json = json.dumps(args_dict, sort_keys=True)
         cmd.extend(["--args-json", args_json])
 
@@ -878,9 +875,7 @@ def report_usage_stats(
     )
 
     # CompilationMode is an IntEnum; report the name for readability in dashboards.
-    compilation_mode = (
-        compilation_config.mode.name if compilation_config.mode is not None else None
-    )
+    compilation_mode = compilation_config.mode.name
 
     # Speculative decoding fields default to None when spec decode is disabled.
     spec_decode_method = (
