@@ -189,7 +189,7 @@ def _run_abort_scenario(*, release: bool) -> list[bool]:
         if release:
             for receiver in receivers:
                 worker = SimpleNamespace(mm_receiver_cache=receiver)
-                WorkerWrapperBase._apply_mm_cache(worker, output)  # type: ignore
+                WorkerWrapperBase._apply_mm_cache(worker, output)
 
         stored = []
         for i in range(N_FILLERS):
@@ -256,7 +256,7 @@ def test_request_aborted_after_dispatch_is_still_read_under_ring_pressure():
         for receiver in receivers:
             worker = SimpleNamespace(mm_receiver_cache=receiver)
             step = copy.deepcopy(dispatched)  # each worker gets its own copy
-            WorkerWrapperBase._apply_mm_cache(worker, step)  # type: ignore
+            WorkerWrapperBase._apply_mm_cache(worker, step)
             loaded = step.scheduled_new_reqs[0].mm_features[0].data
             assert loaded is not None
             pixels = loaded["pixel_values"].data
@@ -321,7 +321,7 @@ def test_request_rejected_while_paused_releases_its_features():
 
     assert core._reject_add_while_paused(request)
 
-    core._send_finish_outputs_to_client.assert_called_once()  # type: ignore[attr-defined]
+    core._send_finish_outputs_to_client.assert_called_once()  # ty: ignore[missing-attribute]
     assert scheduler.schedule().unread_mm_features == request.mm_features
 
 
@@ -441,7 +441,7 @@ def test_aborted_n_children_do_not_free_an_image_another_request_needs():
         output = scheduler.schedule()
         for receiver in receivers:
             worker = SimpleNamespace(mm_receiver_cache=receiver)
-            WorkerWrapperBase._apply_mm_cache(worker, output)  # type: ignore
+            WorkerWrapperBase._apply_mm_cache(worker, output)
 
         for i in range(N_FILLERS):
             key = f"filler_{i}"
