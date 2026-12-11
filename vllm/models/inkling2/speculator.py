@@ -67,11 +67,17 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):  # unref: ignore[unused-class]
         sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
         state = hidden.new_zeros(num_reqs, self.model.config.markov_rank)
         prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+        # Each step's index and position columns are made contiguous once for
+        # all steps, and the drafts are stored once.
+        idx_steps = idx_map.t().contiguous()
+        pos_steps = sample_pos.t().contiguous()
+        drafts = []
         for i in range(n_spec):
             state, bias = self.model.markov_step(state, prev, context[i])
             if self.draft_logits is None:
                 prev = self.model.markov_argmax(base_logits[:, i], bias)
             else:
                 logits = self.model.markov_logits(base_logits[:, i], bias)
-                prev = self._sample_logits(logits, idx_map[:, i], sample_pos[:, i], i)
-            self.draft_tokens[:num_reqs, i] = prev
+                prev = self._sample_logits(logits, idx_steps[i], pos_steps[i], i)
+            drafts.append(prev)
+        self.draft_tokens[:num_reqs, :n_spec] = torch.stack(drafts, dim=1)

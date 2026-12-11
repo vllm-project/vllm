@@ -40,7 +40,7 @@ from ..speculator_config import Inkling2DSparkSpeculatorConfig
 from .ops.attention import block_decode_attention, plan_decode_attention
 from .ops.dspark import (
     add_softcap,
-    markov_gate,
+    markov_step,
     mix_rmsnorm,
     qk_norm_rope_,
     rope_,
@@ -335,10 +335,12 @@ class Inkling2MarkovHead(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """One recurrence step; returns the new state and the TP-local bias."""
         assert self.fold_weight is not None and self.fold_bias is not None
-        inputs = torch.cat([state, self.markov_w1(prev_tokens)], dim=-1)
+        # The embedding gather, the `[state, embedding]` GEMM onto the fp32
+        # context and the gate in one launch.
         weight = self.rnn_proj.weight[:, : 2 * self.markov_rank]
-        raw = torch.addmm(context, inputs, weight.T, out_dtype=torch.float32)
-        state, latent = markov_gate(raw, state)
+        state, latent = markov_step(
+            state, prev_tokens, self.markov_w1.weight, weight, context
+        )
         return state, torch.addmm(self.fold_bias, latent, self.fold_weight.T)
 
 
