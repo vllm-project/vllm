@@ -44,7 +44,7 @@ def _prepare_workload(args):
         revision=args.revision,
         trust_remote_code=args.trust_remote_code,
     )
-    workload = make_workload(tokenizer, revision)
+    workload = make_workload(tokenizer, revision, args.workload_multiplier)
     requests = workload["requests"]
     config = {
         "benchmark_checkout": subprocess.check_output(
@@ -58,6 +58,8 @@ def _prepare_workload(args):
         "host_gib": args.host_pool_gib,
         "kv_bytes_per_rank": args.kv_cache_memory_bytes,
         "tensor_parallel_size": TP_SIZE,
+        "max_num_seqs": args.max_num_seqs,
+        "workload_multiplier": args.workload_multiplier,
         "workload": [
             {key: value for key, value in request.items() if key != "input_ids"}
             for request in requests
@@ -82,7 +84,6 @@ def _run_policy(output_dir, policy):
     from vllm import LLM, SamplingParams, TokensPrompt, __version__
     from vllm import _C_stable_libtorch as extension
     from vllm.config import AttentionConfig, KVTransferConfig
-    from vllm.v1.hisparse.whole_layer import BATCH
 
     if not hasattr(torch.ops._C_cache_ops, "hisparse_layer_lru"):
         raise RuntimeError(
@@ -126,7 +127,7 @@ def _run_policy(output_dir, policy):
         enforce_eager=True,
         seed=0,
         max_model_len=max(LENGTHS) + output_tokens + 64,
-        max_num_seqs=BATCH,
+        max_num_seqs=config.get("max_num_seqs", 64),
         max_num_batched_tokens=4096,
         kv_cache_memory_bytes=config["kv_bytes_per_rank"],
         kv_cache_dtype="fp8_e4m3",
@@ -285,6 +286,16 @@ def main():
     parser.add_argument("--host-pool-gib", type=int, default=24)
     parser.add_argument("--output-tokens", type=int, default=384)
     parser.add_argument(
+        "--max-num-seqs", type=int, default=64, help="Scheduler capacity (default: 64)"
+    )
+    parser.add_argument(
+        "--workload-multiplier",
+        type=int,
+        choices=range(1, 5),
+        default=1,
+        help="Multiply the 64-prompt workload by this factor",
+    )
+    parser.add_argument(
         "--workload-only",
         action="store_true",
         help="Generate prompts without loading weights",
@@ -295,6 +306,10 @@ def main():
     if args.policy:
         _run_policy(args.output_dir, args.policy)
         return
+    from vllm.v1.hisparse.whole_layer import MAX_BATCH_SIZE
+
+    if not 1 <= args.max_num_seqs <= MAX_BATCH_SIZE:
+        parser.error(f"--max-num-seqs must be between 1 and {MAX_BATCH_SIZE}.")
     if (
         args.output_tokens < 2
         or args.host_pool_gib <= 0

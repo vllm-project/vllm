@@ -339,7 +339,7 @@ class HiSparseConnectorWorker:
 
         self.layer_hot_cache = None
         if device.type == "cuda" and layer_lru_enabled(self.vllm_config):
-            self.layer_hot_cache = LayerHotCache(host_num_blocks, device)
+            self.layer_hot_cache = LayerHotCache(host_num_blocks, max_num_reqs, device)
             for runtime in self.leader_runtimes:
                 runtime.layer_hot_cache = self.layer_hot_cache
         request_state_indices = {

@@ -6,7 +6,6 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.v1.hisparse.whole_layer import (
-    BATCH,
     PACKED,
     PAGE,
     SLOTS,
@@ -18,7 +17,7 @@ pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA onl
 
 
 class LayerLruTestCache:
-    def __init__(self, host, num_requests):
+    def __init__(self, host, num_requests, batch_capacity=64):
         device = torch.device("cuda")
         self.host = host.pin_memory()
         self.hot = torch.zeros(
@@ -32,14 +31,15 @@ class LayerLruTestCache:
         self.indices = torch.empty_like(self.topk)
         self.counts = torch.empty(num_requests, dtype=torch.int32, device=device)
         self.swap_src = torch.full(
-            (BATCH, PACKED), -1, dtype=torch.int32, device=device
+            (num_requests, PACKED), -1, dtype=torch.int32, device=device
         )
         self.swap_dst = torch.full_like(self.swap_src, -1)
-        self.swap_counts = torch.empty(BATCH, dtype=torch.int32, device=device)
+        self.swap_counts = torch.empty(num_requests, dtype=torch.int32, device=device)
         self.step_error = torch.empty(1, dtype=torch.int32, device=device)
-        self.workspace = LayerLruWorkspace(self.topk)
-        self.owners = torch.zeros((BATCH, 3), dtype=torch.int32, device=device)
+        self.workspace = LayerLruWorkspace(self.topk, batch_capacity)
+        self.owners = torch.zeros((batch_capacity, 3), dtype=torch.int32, device=device)
         self.requests = torch.arange(num_requests, dtype=torch.int32, device=device)
+        self.request_states = self.requests
         shape = (num_requests, 1)
         self.source = torch.ones(shape, dtype=torch.int32, device=device)
         self.resident = torch.zeros_like(self.source)
@@ -58,7 +58,7 @@ class LayerLruTestCache:
         self.cache_ops.hisparse_layer_lru(
             self.topk,
             self.requests,
-            self.requests,
+            self.request_states,
             self.source,
             self.resident,
             self.hot_blocks,
@@ -143,6 +143,27 @@ def test_hisparse_full_pool_preserves_cache():
 
     resolve_and_gather(frame=3, first_row=group_rows, num_rows=num_hot_rows)
     assert_kv(first_row=group_rows)
+
+
+@pytest.mark.parametrize("num_requests", [1, 256])
+def test_hisparse_batch_capacity_256(num_requests):
+    """Request state 255 can share slots and reuse cached rows on the next step."""
+    device = torch.device("cuda")
+    host = torch.arange(2 * PAGE, dtype=torch.int32)[:, None].repeat(1, 4)
+    cache = LayerLruTestCache(host, num_requests, batch_capacity=256)
+    cache.request_states = cache.requests + (256 - num_requests)
+    cache.topk[:, :4] = torch.arange(4, dtype=torch.int32, device=device)
+
+    for frame, expected_copies in [(1, 4), (2, 0)]:
+        cache.resolve_and_gather(frame, SLOTS // 4)
+        assert cache.step_error.item() == 0
+        assert cache.swap_counts.sum().item() == expected_copies
+        assert (cache.counts == 4).all()
+        rows = cache.indices[:, :4].long()
+        assert (rows >= 0).all()
+        assert torch.equal(rows, rows[0].expand_as(rows))
+        expected = host[PAGE : PAGE + 4].expand(num_requests, -1, -1)
+        assert torch.equal(cache.hot.flatten(0, 1)[rows].cpu(), expected)
 
 
 def test_hisparse_fixed_input_attention_matches_native():

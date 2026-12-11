@@ -112,7 +112,7 @@ Set `layer_hot_cache` to `true` in `kv_connector_extra_config` to opt in.
 
 ```bash
 vllm serve QSA_MODEL \
-  --enforce-eager --max-num-seqs 64 --pipeline-parallel-size 1 \
+  --enforce-eager --max-num-seqs 256 --pipeline-parallel-size 1 \
   --kv-cache-dtype fp8_e4m3 --enable-prefix-caching \
   --kv-transfer-config '{
     "kv_connector": "HiSparseConnector",
@@ -122,9 +122,10 @@ vllm serve QSA_MODEL \
 ```
 
 The current implementation requires NVIDIA CUDA, eager execution, a pipeline
-parallel size of 1, `max_num_seqs=64`, and speculative decoding disabled. It
-applies to supported QSA decode batches that read KV from the host. Ineligible
-batches use the native per-request resolver. If the shared cache cannot fit a
+parallel size of 1, `max_num_seqs` between 1 and 256, and speculative decoding
+disabled. The shared workspace follows `max_num_seqs`.
+The cache applies to supported QSA decode batches that read KV from the host.
+Ineligible batches use the native per-request resolver. If the shared cache cannot fit a
 step's selected rows, the worker rejects that decode step before returning its
 tokens.
 

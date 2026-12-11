@@ -20,7 +20,7 @@ using vllm::hisparse::get_physical_hot_row;
 using vllm::hisparse::store_hot_index;
 using vllm::hisparse::translate_topk_entry;
 
-constexpr int kBatch = 64;
+constexpr int kMaxBatchSize = 256;
 constexpr int kTopK = 2051;
 constexpr int kWidth = 513;
 constexpr int kBlock = 2112;
@@ -75,6 +75,9 @@ struct Args {
   int* queue_ranks;
   uint64_t* queue_tile_counts;
   int rows;
+  int batch_capacity;
+  int queue_size;
+  int queue_blocks;
   int requests_size;
   int frame;
   int logical_stride;
@@ -120,8 +123,8 @@ __global__ void route(Args p) {
   }
 
   if (lane == 0) {
-    const bool active = state >= 0 && state < kBatch && hot0 > 0 && hot1 > 0 &&
-                        p.leased[req] != 0;
+    const bool active = state >= 0 && state < p.batch_capacity && hot0 > 0 &&
+                        hot1 > 0 && p.leased[req] != 0;
     p.bank[q] = active ? state : -1;
     if (active && atomicCAS(p.bank_seen + state, -1, q) != -1)
       atomicOr(p.status, kUnsupported);
@@ -232,13 +235,15 @@ __global__ void plan_misses(Args p) {
 
 // Queue entries are stable request-state slot IDs. A step can reorder the
 // query rows or transfer ownership of the backing hot pages.
-constexpr int kQueueSize = kBatch * kGroupsPerBank;
 constexpr int kQueueThreads = 256;
-constexpr int kQueueBlocks = (kQueueSize + kQueueThreads - 1) / kQueueThreads;
-constexpr int kCountBits = 17;
+constexpr int kPrefixThreads = 512;
+constexpr int kPrefixItems = 3;
+constexpr int kCountBits = 19;
 constexpr uint64_t kCountMask = (1ull << kCountBits) - 1;
-static_assert(kQueueSize <= kCountMask);
-static_assert(kQueueBlocks <= 512);
+static_assert(kMaxBatchSize * kGroupsPerBank <= kCountMask);
+static_assert(kMaxBatchSize * kGroupsPerBank <=
+              kQueueThreads * kPrefixThreads * kPrefixItems);
+static_assert(3 * kCountBits <= 64);
 
 enum SlotClass { kEmpty, kCold, kHit, kInactive };
 
@@ -254,7 +259,7 @@ __device__ __forceinline__ int class_count(uint64_t counts, int kind) {
 
 __global__ void probe_queue_tiles(Args p) {
   const int i = blockIdx.x * kQueueThreads + threadIdx.x;
-  const int slot = i < kQueueSize ? queue_live_slot(p, p.lru_queue[i]) : -1;
+  const int slot = i < p.queue_size ? queue_live_slot(p, p.lru_queue[i]) : -1;
   int kind = kInactive;
   if (slot >= 0) {
     kind = kEmpty;
@@ -283,7 +288,7 @@ __global__ void probe_queue_tiles(Args p) {
       kind == kInactive ? 0 : 1ull << (kind * kCountBits);
   Scan(scratch).ExclusiveSum(increment, prefix, total);
   if (threadIdx.x == 0) p.queue_tile_counts[blockIdx.x] = total;
-  if (i < kQueueSize) {
+  if (i < p.queue_size) {
     const int rank = kind == kInactive
                          ? threadIdx.x - class_count(prefix, kEmpty) -
                                class_count(prefix, kCold) -
@@ -293,15 +298,24 @@ __global__ void probe_queue_tiles(Args p) {
   }
 }
 
+template <int ItemsPerThread>
 __global__ void prefix_queue_tiles(Args p) {
-  using Scan = cub::BlockScan<uint64_t, 512>;
+  using Scan = cub::BlockScan<uint64_t, kPrefixThreads>;
   __shared__ typename Scan::TempStorage scratch;
-  const int tile = threadIdx.x;
-  const uint64_t count = tile < kQueueBlocks ? p.queue_tile_counts[tile] : 0;
-  uint64_t prefix, total;
+  const int first_tile = threadIdx.x * ItemsPerThread;
+  uint64_t count[ItemsPerThread], prefix[ItemsPerThread], total;
+#pragma unroll
+  for (int i = 0; i < ItemsPerThread; ++i) {
+    const int tile = first_tile + i;
+    count[i] = tile < p.queue_blocks ? p.queue_tile_counts[tile] : 0;
+  }
   Scan(scratch).ExclusiveSum(count, prefix, total);
-  if (tile < kQueueBlocks) p.queue_tile_counts[tile] = prefix;
-  if (tile == 0) p.queue_tile_counts[kQueueBlocks] = total;
+#pragma unroll
+  for (int i = 0; i < ItemsPerThread; ++i) {
+    const int tile = first_tile + i;
+    if (tile < p.queue_blocks) p.queue_tile_counts[tile] = prefix[i];
+  }
+  if (threadIdx.x == 0) p.queue_tile_counts[p.queue_blocks] = total;
 }
 
 __global__ void admit(Args p) {
@@ -313,16 +327,16 @@ __global__ void admit(Args p) {
   p.miss_offsets[shard] = prefix;
   if (shard == 0) {
     *p.miss_total = total;
-    const uint64_t counts = p.queue_tile_counts[kQueueBlocks];
+    const uint64_t counts = p.queue_tile_counts[p.queue_blocks];
     *p.available = class_count(counts, kEmpty) + class_count(counts, kCold);
-    if (total > *p.available || total > kBatch * kPacked / 4)
+    if (total > *p.available || total > p.rows * kPacked / 4)
       atomicOr(p.status, kCapacity);
   }
 }
 
 __global__ void rebuild_queue(Args p) {
   const int i = blockIdx.x * kQueueThreads + threadIdx.x;
-  if (i >= kQueueSize) return;
+  if (i >= p.queue_size) return;
   const int tag = p.lru_queue[i];
   if (*p.status != 0) {
     // The caller always swaps the queue buffers after submitting the op.
@@ -333,7 +347,7 @@ __global__ void rebuild_queue(Args p) {
   const int kind = info >> kCountBits;
   const int local = info & kCountMask;
   const uint64_t preceding = p.queue_tile_counts[blockIdx.x];
-  const uint64_t totals = p.queue_tile_counts[kQueueBlocks];
+  const uint64_t totals = p.queue_tile_counts[p.queue_blocks];
   const int empty = class_count(totals, kEmpty);
   const int candidates = empty + class_count(totals, kCold);
   const int hits = class_count(totals, kHit);
@@ -397,20 +411,17 @@ __global__ void publish_plan(Args p) {
     if (threadIdx.x == 0) {
       p.swap_counts[q] = 0;
       if (q == 0) atomicOr(p.step_error, status);
-      if (q < p.rows) p.valid_counts[q * p.valid_stride] = 0;
+      p.valid_counts[q * p.valid_stride] = 0;
     }
-    if (q < p.rows) {
-      for (int col = threadIdx.x; col < kTopK; col += blockDim.x) {
-        p.raw[q * kTopK + col] = -1;
-        p.output[q * p.output_stride + col] = -1;
-      }
+    for (int col = threadIdx.x; col < kTopK; col += blockDim.x) {
+      p.raw[q * kTopK + col] = -1;
+      p.output[q * p.output_stride + col] = -1;
     }
     return;
   }
   if (threadIdx.x == 0) {
     p.swap_counts[q] = max(0, min(kPacked, *p.miss_total * 4 - q * kPacked));
   }
-  if (q >= p.rows) return;
   const int base = q * kTopK;
   int32_t* raw = p.raw + base;
   int32_t* output = p.output + q * p.output_stride;
@@ -438,17 +449,19 @@ __global__ void publish_plan(Args p) {
   }
 }
 
-cudaError_t layer_sort_bytes(size_t* size, cudaStream_t stream) {
+cudaError_t layer_sort_bytes(size_t* size, int batch_capacity,
+                             cudaStream_t stream) {
   return cub::DeviceRadixSort::SortKeys(
       nullptr, *size, static_cast<const uint32_t*>(nullptr),
-      static_cast<uint32_t*>(nullptr), kBatch * kWidth, 0, 32, stream);
+      static_cast<uint32_t*>(nullptr), batch_capacity * kWidth, 0, 32, stream);
 }
 
 cudaError_t layer_plan(const Args& p, size_t size, cudaStream_t stream) {
   if (auto err = cudaMemsetAsync(p.status, 0, sizeof(int), stream);
       err != cudaSuccess)
     return err;
-  if (auto err = cudaMemsetAsync(p.bank_seen, -1, kBatch * sizeof(int), stream);
+  if (auto err = cudaMemsetAsync(p.bank_seen, -1,
+                                 p.batch_capacity * sizeof(int), stream);
       err != cudaSuccess)
     return err;
 
@@ -460,17 +473,21 @@ cudaError_t layer_plan(const Args& p, size_t size, cudaStream_t stream) {
   if (result != cudaSuccess) return result;
   find_shard_bounds<<<1, kThreads, 0, stream>>>(p);
 
-  probe_queue_tiles<<<kQueueBlocks, kQueueThreads, 0, stream>>>(p);
-  prefix_queue_tiles<<<1, 512, 0, stream>>>(p);
+  probe_queue_tiles<<<p.queue_blocks, kQueueThreads, 0, stream>>>(p);
+  if (p.queue_blocks <= kPrefixThreads) {
+    prefix_queue_tiles<1><<<1, kPrefixThreads, 0, stream>>>(p);
+  } else {
+    prefix_queue_tiles<kPrefixItems><<<1, kPrefixThreads, 0, stream>>>(p);
+  }
   plan_misses<<<kShards, kThreads, 0, stream>>>(p);
   admit<<<1, kShards, 0, stream>>>(p);
   return cudaPeekAtLastError();
 }
 
 cudaError_t layer_commit(const Args& p, cudaStream_t stream) {
-  rebuild_queue<<<kQueueBlocks, kQueueThreads, 0, stream>>>(p);
+  rebuild_queue<<<p.queue_blocks, kQueueThreads, 0, stream>>>(p);
   commit_misses<<<kShards, kThreads, 0, stream>>>(p);
-  publish_plan<<<kBatch, kThreads, 0, stream>>>(p);
+  publish_plan<<<p.rows, kThreads, 0, stream>>>(p);
   return cudaPeekAtLastError();
 }
 
@@ -478,8 +495,16 @@ using Tensor = torch::stable::Tensor;
 using TensorList = std::vector<Tensor>;
 
 struct WorkspaceLayout {
+  explicit WorkspaceLayout(int capacity)
+      : batch_capacity(capacity),
+        queue_size(capacity * kGroupsPerBank),
+        queue_blocks((queue_size + kQueueThreads - 1) / kQueueThreads) {}
+
+  const int batch_capacity;
+  const int queue_size;
+  const int queue_blocks;
   int size = 0;
-  constexpr int reserve(int words) {
+  int reserve(int words) {
     const int offset = size;
     size += words;
     return offset;
@@ -487,29 +512,33 @@ struct WorkspaceLayout {
 
   // Status, miss count, and capacity are visible to the Python resolver.
   const int diagnostics = reserve(4);
-  const int tile_counts = reserve(2 * (kQueueBlocks + 1));
-  const int bank = reserve(kBatch);
-  const int bank_seen = reserve(kBatch);
-  const int input_keys = reserve(kBatch * kWidth);
-  const int sorted_keys = reserve(kBatch * kWidth);
-  const int planned_rows = reserve(kBatch * kTopK);
-  const int planned_counts = reserve(kBatch);
+  const int tile_counts = reserve(2 * (queue_blocks + 1));
+  const int bank = reserve(batch_capacity);
+  const int bank_seen = reserve(batch_capacity);
+  const int input_keys = reserve(batch_capacity * kWidth);
+  const int sorted_keys = reserve(batch_capacity * kWidth);
+  const int planned_rows = reserve(batch_capacity * kTopK);
+  const int planned_counts = reserve(batch_capacity);
   const int shard_bounds = reserve(kShards + 1);
-  const int locations = reserve(kBatch * kWidth);
-  const int miss_ranks = reserve(kBatch * kWidth);
+  const int locations = reserve(batch_capacity * kWidth);
+  const int miss_ranks = reserve(batch_capacity * kWidth);
   const int miss_offsets = reserve(kShards);
-  const int evict_order = reserve(kQueueSize);
-  const int queue_ranks = reserve(kQueueSize);
+  const int evict_order = reserve(queue_size);
+  const int queue_ranks = reserve(queue_size);
 };
-constexpr WorkspaceLayout kWorkspace;
 
-std::tuple<int64_t, int64_t> layer_lru_workspace(const Tensor& anchor) {
+std::tuple<int64_t, int64_t> layer_lru_workspace(const Tensor& anchor,
+                                                 int64_t batch_capacity) {
+  STD_TORCH_CHECK(batch_capacity > 0 && batch_capacity <= kMaxBatchSize,
+                  "Invalid HiSparse layer LRU batch capacity");
+  const WorkspaceLayout layout(static_cast<int>(batch_capacity));
   const torch::stable::accelerator::DeviceGuard guard(
       anchor.get_device_index());
   size_t bytes = 0;
-  const auto error = layer_sort_bytes(&bytes, get_current_cuda_stream());
+  const auto error = layer_sort_bytes(&bytes, layout.batch_capacity,
+                                      get_current_cuda_stream());
   STD_TORCH_CHECK(error == cudaSuccess, cudaGetErrorString(error));
-  return {kWorkspace.size, bytes};
+  return {layout.size, bytes};
 }
 
 void hisparse_layer_lru(const Tensor& logical, const Tensor& requests,
@@ -531,15 +560,21 @@ void hisparse_layer_lru(const Tensor& logical, const Tensor& requests,
   };
   STD_TORCH_CHECK(
       logical.dim() == 2 && logical.size(1) == kTopK && logical.size(0) > 0 &&
-          logical.size(0) <= kBatch && frame > 0 && frame <= INT_MAX &&
-          attention_stride > 0 && attention_stride <= INT_MAX &&
-          host_rows > 0 && host_rows <= INT_MAX && slots_per_bank > 0 &&
+          frame > 0 && frame <= INT_MAX && attention_stride > 0 &&
+          attention_stride <= INT_MAX && host_rows > 0 &&
+          host_rows <= INT_MAX && slots_per_bank > 0 &&
           slots_per_bank <= kGroupsPerBank && requests.is_contiguous() &&
           request_states.is_contiguous() && host_epoch.is_contiguous() &&
           leased.is_contiguous() && source.dim() == 2 && resident.dim() == 2 &&
           hot.dim() == 2 && hot.size(1) >= 2 && cache.size() == 5 &&
           output.size() == 6,
       "Invalid HiSparse layer LRU arguments");
+  const Tensor& owners = cache[4];
+  STD_TORCH_CHECK(owners.dim() == 2 && owners.size(1) == 3 &&
+                      owners.size(0) >= logical.size(0) &&
+                      owners.size(0) <= kMaxBatchSize,
+                  "Invalid HiSparse layer LRU batch capacity");
+  const WorkspaceLayout layout(static_cast<int>(owners.size(0)));
   const int rows = logical.size(0);
   const int request_count = request_states.numel();
   check(logical, Scalar::Int, rows * kTopK);
@@ -553,15 +588,13 @@ void hisparse_layer_lru(const Tensor& logical, const Tensor& requests,
   check(leased, Scalar::Int, request_count);
   for (size_t i = 0; i < cache.size(); ++i) {
     check(cache[i], i == 1 ? Scalar::UInt32 : Scalar::Int,
-          i == 4 ? kBatch * 3 : kQueueSize);
+          i == 4 ? layout.batch_capacity * 3 : layout.queue_size);
     STD_TORCH_CHECK(cache[i].is_contiguous(),
                     "LRU cache buffers must be contiguous");
   }
-  constexpr int kMinimumOutputSizes[] = {
-      kTopK, kTopK, 1, kBatch * kPacked, kBatch * kPacked, kBatch};
+  constexpr int kOutputWidths[] = {kTopK, kTopK, 1, kPacked, kPacked, 1};
   for (size_t i = 0; i < output.size(); ++i) {
-    check(output[i], Scalar::Int,
-          i < 3 ? rows * kMinimumOutputSizes[i] : kMinimumOutputSizes[i]);
+    check(output[i], Scalar::Int, rows * kOutputWidths[i]);
     STD_TORCH_CHECK(i == 1 || i == 2 || output[i].is_contiguous(),
                     "LRU output buffers must be contiguous");
   }
@@ -569,7 +602,7 @@ void hisparse_layer_lru(const Tensor& logical, const Tensor& requests,
                       output[1].size(1) == kTopK && output[2].dim() == 1 &&
                       output[2].size(0) >= rows,
                   "Invalid HiSparse layer LRU output shape");
-  check(scratch, Scalar::Int, kWorkspace.size);
+  check(scratch, Scalar::Int, layout.size);
   check(sort_temp, Scalar::Byte, 1);
   check(step_error, Scalar::Int, 1);
 
@@ -596,30 +629,33 @@ void hisparse_layer_lru(const Tensor& logical, const Tensor& requests,
       input(host_epoch),
       input(leased),
       buffer(cache[4]),
-      work + kWorkspace.bank,
-      reinterpret_cast<uint32_t*>(work + kWorkspace.input_keys),
-      reinterpret_cast<uint32_t*>(work + kWorkspace.sorted_keys),
+      work + layout.bank,
+      reinterpret_cast<uint32_t*>(work + layout.input_keys),
+      reinterpret_cast<uint32_t*>(work + layout.sorted_keys),
       sort_temp.mutable_data_ptr(),
       buffer(output[3]),
       buffer(output[4]),
       buffer(output[5]),
       work + 1,
-      work + kWorkspace.planned_rows,
-      work + kWorkspace.planned_counts,
+      work + layout.planned_rows,
+      work + layout.planned_counts,
       work,
       buffer(step_error),
-      work + kWorkspace.bank_seen,
-      work + kWorkspace.shard_bounds,
-      work + kWorkspace.locations,
-      work + kWorkspace.miss_ranks,
-      work + kWorkspace.miss_offsets,
+      work + layout.bank_seen,
+      work + layout.shard_bounds,
+      work + layout.locations,
+      work + layout.miss_ranks,
+      work + layout.miss_offsets,
       work + 2,
-      work + kWorkspace.evict_order,
+      work + layout.evict_order,
       input(cache[2]),
       buffer(cache[3]),
-      work + kWorkspace.queue_ranks,
-      reinterpret_cast<uint64_t*>(work + kWorkspace.tile_counts),
+      work + layout.queue_ranks,
+      reinterpret_cast<uint64_t*>(work + layout.tile_counts),
       rows,
+      layout.batch_capacity,
+      layout.queue_size,
+      layout.queue_blocks,
       static_cast<int>(std::min(
           {static_cast<int64_t>(request_count), hot.size(0), source.size(0)})),
       static_cast<int>(frame),
@@ -648,7 +684,9 @@ void hisparse_layer_lru(const Tensor& logical, const Tensor& requests,
 }  // namespace
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, layer_lru) {
-  layer_lru.def("hisparse_layer_lru_workspace(Tensor anchor) -> (int, int)");
+  layer_lru.def(
+      "hisparse_layer_lru_workspace(Tensor anchor, int batch_capacity) -> "
+      "(int, int)");
   layer_lru.def(
       "hisparse_layer_lru(Tensor logical, Tensor requests, Tensor states, "
       "Tensor source, Tensor resident, Tensor hot, Tensor valid_queries, "

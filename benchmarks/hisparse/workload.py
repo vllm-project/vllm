@@ -47,7 +47,7 @@ def resolve_corpus_revision(revision):
     return result.stdout.strip()
 
 
-def make_workload(tokenizer, revision):
+def make_workload(tokenizer, revision, multiplier=1):
     archive = subprocess.check_output(
         [
             "git",
@@ -92,9 +92,9 @@ def make_workload(tokenizer, revision):
     )
     requests, warmups = [], []
     for bucket, length in enumerate(LENGTHS):
-        # Two four-way prefix groups and eight independent requests per bucket.
-        for group in range(10):
-            document = bucket * 10 + group + 1
+        # Each set has two four-way prefix groups and eight independent requests.
+        for group in range(10 * multiplier):
+            document = bucket * 10 * multiplier + group + 1
             opening = tokenizer.encode(
                 "<|im_start|>system\nAnswer based on the supplied engineering notes.\n"
                 "<|im_end|>\n<|im_start|>user\n"
@@ -104,7 +104,7 @@ def make_workload(tokenizer, revision):
             offset = (document * 10333) % len(corpus)
             end = offset + length - 64 - len(opening)
             prefix = opening + corpus[offset:end] + corpus[: max(0, end - len(corpus))]
-            shared = group < 2
+            shared = group % 10 < 2
             if shared:
                 warmups.append(prefix + warm_suffix)
             for question in range(4 if shared else 1):

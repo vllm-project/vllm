@@ -18,13 +18,12 @@ if TYPE_CHECKING:
     )
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
 
-BATCH = 64
+MAX_BATCH_SIZE = 256
 TOPK = 2051
 PACKED = 2048
 PAGE = 2112
 SLOTS = 4102
 GROUPS_PER_BANK = SLOTS // 4
-QUEUE_SLOTS = BATCH * GROUPS_PER_BANK
 
 
 def layer_lru_enabled(config: VllmConfig) -> bool:
@@ -35,18 +34,21 @@ def layer_lru_enabled(config: VllmConfig) -> bool:
         and config.model_config.enforce_eager
         and config.speculative_config is None
         and config.parallel_config.pipeline_parallel_size == 1
-        and config.scheduler_config.max_num_seqs == BATCH
+        and 0 < config.scheduler_config.max_num_seqs <= MAX_BATCH_SIZE
     )
 
 
 class LayerHotCache:
     """Worker-local host page epochs and hot-slot ownership for a decode step."""
 
-    def __init__(self, num_host_blocks: int, device: torch.device) -> None:
+    def __init__(
+        self, num_host_blocks: int, max_num_seqs: int, device: torch.device
+    ) -> None:
+        self.max_num_seqs = max_num_seqs
         self.frame = 0
         self.host_epoch_cpu = np.zeros(num_host_blocks, dtype=np.int32)
         self.host_epoch = torch.zeros(num_host_blocks, dtype=torch.int32, device=device)
-        self.leases = torch.zeros(BATCH, dtype=torch.int32, device=device)
+        self.leases = torch.zeros(max_num_seqs, dtype=torch.int32, device=device)
         self.step_error = torch.zeros(1, dtype=torch.int32, device=device)
 
     def start_step(
@@ -69,23 +71,26 @@ class LayerHotCache:
                     epochs[transfer.host_block_id] = self.frame
         async_tensor_h2d(epochs, out=self.host_epoch)
         leased = set(metadata.layer_hot_leases)
-        flags = np.zeros(BATCH, dtype=np.int32)
+        flags = np.zeros(self.max_num_seqs, dtype=np.int32)
         for row, req in enumerate(request_ids or ()):
             flags[row] = req in leased
         async_tensor_h2d(flags, out=self.leases)
 
 
 class LayerLruWorkspace:
-    def __init__(self, anchor: torch.Tensor) -> None:
+    def __init__(self, anchor: torch.Tensor, max_num_seqs: int) -> None:
         device = anchor.device
-        words, sort_bytes = torch.ops._C_cache_ops.hisparse_layer_lru_workspace(anchor)
+        queue_slots = max_num_seqs * GROUPS_PER_BANK
+        words, sort_bytes = torch.ops._C_cache_ops.hisparse_layer_lru_workspace(
+            anchor, max_num_seqs
+        )
         self.scratch = torch.empty(words, dtype=torch.int32, device=device)
         self.sort_temp = torch.empty(sort_bytes, dtype=torch.uint8, device=device)
         self.slot_hosts = torch.full(
-            (QUEUE_SLOTS,), -1, dtype=torch.int32, device=device
+            (queue_slots,), -1, dtype=torch.int32, device=device
         )
-        self.slot_age = torch.zeros(QUEUE_SLOTS, dtype=torch.uint32, device=device)
-        self.lru_queue = torch.arange(QUEUE_SLOTS, dtype=torch.int32, device=device)
+        self.slot_age = torch.zeros(queue_slots, dtype=torch.uint32, device=device)
+        self.lru_queue = torch.arange(queue_slots, dtype=torch.int32, device=device)
         self.next_lru_queue = torch.empty_like(self.lru_queue)
 
 
@@ -104,6 +109,8 @@ def resolve(
     slots_per_bank: int = GROUPS_PER_BANK,
 ) -> bool:
     state = runtime.layer_hot_cache
+    assert state is not None
+    rows = topk.size(0)
     runtime._layer_pool_plan = None
     if (
         device_handle is None
@@ -116,28 +123,29 @@ def resolve(
         or device_handle.view.block_size != PAGE
         or runtime.hot_buffer_stride != SLOTS
         or topk.shape[1] != TOPK
-        or not 0 < len(topk) <= BATCH
+        or not 0 < rows <= state.max_num_seqs
     ):
         invalidate_native_if_needed(runtime)
         return False
 
     w = getattr(runtime, "_layer_workspace", None)
     if w is None:
-        w = runtime._layer_workspace = LayerLruWorkspace(topk)
+        w = runtime._layer_workspace = LayerLruWorkspace(topk, state.max_num_seqs)
     owners = getattr(runtime, "_layer_owners", None)
     if owners is None:
-        owners = torch.zeros((BATCH, 3), dtype=torch.int32, device=runtime.device)
+        owners = torch.zeros(
+            (state.max_num_seqs, 3), dtype=torch.int32, device=runtime.device
+        )
         runtime._layer_owners = owners
     group = runtime.index_group
     ss = group.shared_topk
     device_table = device_handle.block_table
     hot = runtime.hot_block_table
     plans = (
-        ss.swap_host_physical_rows.view(-1)[: BATCH * PACKED].view(BATCH, PACKED),
-        ss.swap_device_physical_rows.view(-1)[: BATCH * PACKED].view(BATCH, PACKED),
-        ss.swap_counts[:BATCH],
+        ss.swap_host_physical_rows.view(-1)[: rows * PACKED].view(rows, PACKED),
+        ss.swap_device_physical_rows.view(-1)[: rows * PACKED].view(rows, PACKED),
+        ss.swap_counts[:rows],
     )
-    assert plans[2].numel() == BATCH
     args = (
         topk,
         reqs,

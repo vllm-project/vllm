@@ -9,7 +9,7 @@ import torch
 
 from vllm.distributed.kv_transfer.kv_transfer_state import get_kv_transfer_group
 from vllm.v1.hisparse.runtime import HiSparseRuntime
-from vllm.v1.hisparse.whole_layer import BATCH, LayerHotCache, LayerLruWorkspace
+from vllm.v1.hisparse.whole_layer import LayerHotCache, LayerLruWorkspace
 
 
 def _layout(buffers):
@@ -35,6 +35,7 @@ class Extension:
         worker = get_kv_transfer_group().connector_worker
         runtimes = worker.leader_runtimes
         state = worker.layer_hot_cache
+        max_num_seqs = worker.vllm_config.scheduler_config.max_num_seqs
         if not runtimes or (state is not None) != shared:
             raise RuntimeError(
                 "The worker did not select the requested HiSparse policy."
@@ -42,18 +43,20 @@ class Extension:
 
         if shared:
             buffers = [
-                self._ab_layer_buffers(worker.request_state_indices, runtime)
+                self._ab_layer_buffers(
+                    worker.request_state_indices, max_num_seqs, runtime
+                )
                 for runtime in runtimes
             ]
         else:
             # Keep the same extra GPU allocations live in the native control.
             if not hasattr(self, "_ab_workspace_hold"):
                 self._ab_workspace_hold = [
-                    self._ab_layer_buffers(worker.request_state_indices)
+                    self._ab_layer_buffers(worker.request_state_indices, max_num_seqs)
                     for _ in runtimes
                 ]
                 self._ab_state_hold = LayerHotCache(
-                    worker.host_num_blocks, runtimes[0].device
+                    worker.host_num_blocks, max_num_seqs, runtimes[0].device
                 )
             buffers = self._ab_workspace_hold
             state = self._ab_state_hold
@@ -74,17 +77,19 @@ class Extension:
             "host_blocks": worker.host_num_blocks,
         }
 
-    def _ab_layer_buffers(self, anchor, runtime=None):
+    def _ab_layer_buffers(self, anchor, max_num_seqs, runtime=None):
         if runtime is None:
-            workspace = LayerLruWorkspace(anchor)
-            owners = torch.zeros((BATCH, 3), dtype=torch.int32, device=anchor.device)
+            workspace = LayerLruWorkspace(anchor, max_num_seqs)
+            owners = torch.zeros(
+                (max_num_seqs, 3), dtype=torch.int32, device=anchor.device
+            )
         else:
             with runtime.index_group.copy_stream:
                 if runtime._layer_workspace is None:
-                    runtime._layer_workspace = LayerLruWorkspace(anchor)
+                    runtime._layer_workspace = LayerLruWorkspace(anchor, max_num_seqs)
                 if runtime._layer_owners is None:
                     runtime._layer_owners = torch.zeros(
-                        (BATCH, 3), dtype=torch.int32, device=anchor.device
+                        (max_num_seqs, 3), dtype=torch.int32, device=anchor.device
                     )
                 workspace, owners = runtime._layer_workspace, runtime._layer_owners
         return dict(vars(workspace), owners=owners)

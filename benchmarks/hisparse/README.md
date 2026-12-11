@@ -36,6 +36,11 @@ The native control reserves matching workspace and state buffers. The
 benchmark verifies the two policies use the same CUDA extension, GPU KV
 capacity, and workspace before reporting the comparison.
 
+Pass `--max-num-seqs 256` to compare the policies at a larger scheduler
+capacity with the same 64 prompts. To submit 256 prompts, also pass
+`--workload-multiplier 4`. The actual decode concurrency depends on available
+KV capacity.
+
 Throughput measures the output tokens over the elapsed generate call,
 including prefill. TPOT uses each request's first and last token timestamps.
 H2D measures the decode KV payload from the copy plans. The H2D pass
