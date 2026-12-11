@@ -78,7 +78,7 @@ class HcUpGateMixSmallM:
         num_k_tiles = low_rank // 32
         # Shift alternating rows by 16 banks for the warp's vector loads.
         smem_row_stride = low_rank + (32 if low_rank % 64 == 0 else 0)
-        allocator = cutlass.memory.SmemAllocator()
+        allocator = cutlass.utils.SmemAllocator()
         shared_bytes = max(
             rows_per_cta * smem_row_stride * 2, STREAMS * rows_per_cta * COLUMNS * 4
         )
