@@ -194,9 +194,9 @@ def test_auto_mode_setup_respects_size_limit(
 
 
 class _ThreadedGroup:
-    """In-process stand-in for a ``world_size``-rank group: one thread per rank.
+    """In-process stand-in for a `world_size`-rank group: one thread per rank.
 
-    ``all_reduce`` is a real MIN collective across the threads, so the ranks pair
+    `all_reduce` is a real MIN collective across the threads, so the ranks pair
     up in whatever order the code issues collectives.
     """
 
@@ -250,10 +250,10 @@ def _construct_on_all_ranks(
 ) -> list:
     """Construct the backend on every rank of a single-node TP group.
 
-    Only the hardware and install probes are faked: ranks in ``no_p2p_ranks``
-    cannot reach any peer, ranks in ``no_kernel_ranks`` cannot load the
-    FlashInfer kernels, and ``nvlink`` is the NVML verdict for the group's GPUs.
-    Without ``functional_p2p`` the driver reports P2P that the write/readback
+    Only the hardware and install probes are faked: ranks in `no_p2p_ranks`
+    cannot reach any peer, ranks in `no_kernel_ranks` cannot load the
+    FlashInfer kernels, and `nvlink` is the NVML verdict for the group's GPUs.
+    Without `functional_p2p` the driver reports P2P that the write/readback
     test then fails. Returns the constructed backend, or the raised exception,
     per rank.
     """

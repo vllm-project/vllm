@@ -87,8 +87,8 @@ def _group_can_attempt_mnnvl(
 
 
 def _can_p2p(rank: int, world_size: int, functional: bool = False) -> bool:
-    """Whether GPU ``rank`` can access every peer. Trusts the driver's report
-    under ``VLLM_SKIP_P2P_CHECK`` unless ``functional``; otherwise runs the
+    """Whether GPU `rank` can access every peer. Trusts the driver's report
+    under `VLLM_SKIP_P2P_CHECK` unless `functional`; otherwise runs the
     cached write/readback test, which is collective over the world group."""
     trust_driver = envs.VLLM_SKIP_P2P_CHECK and not functional
     if trust_driver:
@@ -115,7 +115,7 @@ def _is_fully_connected(
 ) -> bool:
     """Return whether the group's GPUs on this node are all linked by NVLink.
 
-    Collective over ``group``: every rank contributes its physical device ID,
+    Collective over `group`: every rank contributes its physical device ID,
     so every rank queries the same set of devices.
     """
     # device.index is a visible ordinal, not a logical local ID.

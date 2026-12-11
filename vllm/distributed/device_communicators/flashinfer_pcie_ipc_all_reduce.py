@@ -5,8 +5,8 @@
 This backend targets small tensor-parallel all-reduces on a single PCIe-only
 node.  Its workspace has a stricter lifetime and stream contract than the
 existing FlashInfer MNNVL/TRT-LLM all-reduce implementation, so it intentionally
-lives behind a separate wrapper. ``VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC``
-selects auto (unset), forced (``1``) or disabled (``0``) mode.
+lives behind a separate wrapper. `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC`
+selects auto (unset), forced (`1`) or disabled (`0`) mode.
 """
 
 from collections.abc import Sequence
@@ -63,7 +63,7 @@ def _pcie_ipc_kernels_load() -> bool:
 class FlashInferPcieIpcAllReduce:
     """vLLM lifecycle wrapper for FlashInfer's PCIe IPC all-reduce.
 
-    ``force=False`` is auto mode (see ``VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC``):
+    `force=False` is auto mode (see `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC`):
     every unmet condition declines silently and dispatch falls through. Every
     check is rank-invariant or agreed across ranks, before any IPC allocation.
     """
@@ -177,7 +177,7 @@ class FlashInferPcieIpcAllReduce:
 
     def _decline(self, msg: str, *args: Any, late: bool = False) -> None:
         """Stay disabled. Warn if forced on; in auto mode log at info if the
-        backend was already reported as selected (``late``), else at debug."""
+        backend was already reported as selected (`late`), else at debug."""
         self.disabled = True
         if self.force:
             logger.warning_once(msg, *args)
