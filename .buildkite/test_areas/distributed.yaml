@@ -462,9 +462,13 @@ steps:
   - tests/distributed/test_pynccl
   - tests/distributed/test_events
   - tests/distributed/test_multiproc_executor.py
+  - tests/models/qwen4_exp/test_tpsp.py
+  - vllm/models/qwen4_exp/
+  - vllm/config/attention.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
+  - pytest -v -s tests/models/qwen4_exp/test_tpsp.py -k "qsa_grouped_prefill_equivalence or qsa_tp_prefill_preserves_selection"
   - pytest -v -s tests/distributed/test_pynccl.py
   - pytest -v -s tests/distributed/test_events.py
   # test multi-node TP with multiproc executor (simulated on single node)
