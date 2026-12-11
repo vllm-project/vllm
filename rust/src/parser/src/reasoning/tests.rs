@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks, decode_ids};
 use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution, Tokenizer as _};
+use xgrammar_structural_tag::ToolChoice;
+use xgrammar_structural_tag::format::{Format, TokenValue};
 
 use super::{
     CohereCmdReasoningParser, DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser,
@@ -14,6 +16,7 @@ use super::{
     ReasoningParser, ReasoningParserContext, Result, SeedOssReasoningParser,
     Step3p5ReasoningParser,
 };
+use crate::output_grammar::OutputGrammarContext;
 
 pub(crate) const THINK_START_ID: u32 = 256;
 pub(crate) const THINK_END_ID: u32 = 257;
@@ -359,39 +362,59 @@ fn delimited_families_end_reasoning_only_at_the_dedicated_end_token() {
 }
 
 /// One family whose tool-call opener ends reasoning without `</think>`: name,
-/// constructor, and the opener in [`fake_tokenizer`].
+/// constructor, the opener in [`fake_tokenizer`], and the token the opener
+/// begins with, if any.
 type ImplicitEndCase = (
     &'static str,
     fn(ReasoningParserContext) -> Result<Box<dyn ReasoningParser>>,
     &'static str,
+    Option<&'static str>,
 );
 
 fn implicit_end_families() -> Vec<ImplicitEndCase> {
     vec![
-        ("qwen3", Qwen3ReasoningParser::create, "<tool_call>"),
-        ("glm45", Glm45ReasoningParser::create, "<tool_call>"),
-        ("glm47", Glm47ReasoningParser::create, "<tool_call>"),
+        (
+            "qwen3",
+            Qwen3ReasoningParser::create,
+            "<tool_call>",
+            Some("<tool_call>"),
+        ),
+        (
+            "glm45",
+            Glm45ReasoningParser::create,
+            "<tool_call>",
+            Some("<tool_call>"),
+        ),
+        (
+            "glm47",
+            Glm47ReasoningParser::create,
+            "<tool_call>",
+            Some("<tool_call>"),
+        ),
         (
             "minimax_m2",
             MiniMaxM2ReasoningParser::create,
             "<minimax:tool_call>",
+            Some("<minimax:tool_call>"),
         ),
         (
             "deepseek_v4",
             DeepSeekV4ReasoningParser::create,
             "<｜DSML｜tool_calls>",
+            None,
         ),
         (
             "kimi_k2",
             KimiK2ReasoningParser::create,
             "<|tool_calls_section_begin|>",
+            Some("<|tool_calls_section_begin|>"),
         ),
     ]
 }
 
 #[test]
 fn tool_call_opener_ends_reasoning_and_stays_content() {
-    for (name, create, opener) in implicit_end_families() {
+    for (name, create, opener, _) in implicit_end_families() {
         let wire = format!("reason{opener}call");
         // Every split, including inside the opener, as the frontend streams it.
         for split in 0..=wire.len() {
@@ -422,7 +445,7 @@ fn tool_call_opener_ends_reasoning_and_stays_content() {
 #[test]
 fn ordinary_tool_call_opener_stays_reasoning() {
     let tokenizer = fake_tokenizer();
-    for (name, create, opener) in implicit_end_families() {
+    for (name, create, opener, _) in implicit_end_families() {
         let mut parser = create(ReasoningParserContext {
             tokenizer: Arc::new(fake_tokenizer()),
         })
@@ -725,4 +748,43 @@ fn delimited_framing_preserves_body_token_attributions() {
     assert_eq!(collected.content_text, "    answer");
     assert_eq!(collected.reasoning_ids, [3, 4]);
     assert_eq!(collected.content_ids, [9]);
+}
+
+/// The output grammar keeps the token each family's opener begins with out of
+/// reasoning, so it never accepts an opener there that the parser would take
+/// as the end of reasoning; the model reaches a tool call through `</think>`.
+/// DeepSeek V4's opener begins with text and excludes nothing.
+#[test]
+fn grammar_excludes_opener_tokens_from_reasoning() {
+    let tool_choice = ToolChoice::auto();
+    let ctx = OutputGrammarContext {
+        tools: &[],
+        tool_choice: &tool_choice,
+        tool_strict_level: Default::default(),
+        parallel_tool_calls: true,
+        answer: None,
+    };
+    let visible = Format::const_string("visible");
+    for (name, create, _, token) in implicit_end_families() {
+        let mut parser = create(ReasoningParserContext {
+            tokenizer: Arc::new(fake_tokenizer()),
+        })
+        .unwrap();
+        parser.initialize(&[THINK_START_ID]).unwrap();
+
+        let format = parser.wrap_visible_format(&ctx, &visible).unwrap();
+
+        let Some(Format::Sequence(outer)) = format else {
+            panic!("{name}: {format:?}");
+        };
+        let Format::Sequence(reasoning) = &outer.elements[0] else {
+            panic!("{name}: {outer:?}");
+        };
+        let Format::AnyTokens(body) = &reasoning.elements[0] else {
+            panic!("{name}: {reasoning:?}");
+        };
+        let expected: Vec<TokenValue> =
+            std::iter::once("</think>").chain(token).map(TokenValue::from).collect();
+        assert_eq!(body.exclude_tokens, expected, "{name}");
+    }
 }

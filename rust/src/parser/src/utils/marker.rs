@@ -336,6 +336,15 @@ impl Marker {
     pub fn as_str(&self) -> &str {
         &self.text
     }
+
+    /// The spelling of the marker token the marker begins with, if it begins
+    /// with one.
+    pub fn leading_token(&self) -> Option<&str> {
+        self.guards
+            .first()
+            .filter(|guard| guard.range.start == 0)
+            .map(|guard| &self.text[guard.range.clone()])
+    }
 }
 
 /// Anything the scanning helpers accept as a marker, viewed through

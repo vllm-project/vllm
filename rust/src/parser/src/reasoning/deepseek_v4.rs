@@ -16,7 +16,9 @@ use super::{
 /// `<think>`/`</think>` delimiters.
 ///
 /// A `<｜DSML｜tool_calls>` emitted before `</think>` ends reasoning and starts
-/// the tool calls.
+/// the tool calls. Unlike single-token openers, the output grammar does not
+/// keep it out of reasoning, since it begins with an ordinary `<`; see
+/// `DelimitedReasoningParser::reasoning_format`.
 pub struct DeepSeekV4ReasoningParser {
     inner: DelimitedReasoningParser,
 }

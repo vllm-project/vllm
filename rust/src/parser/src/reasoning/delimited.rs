@@ -72,6 +72,7 @@ impl DelimitedReasoningParserBuilder {
     /// such as a tool-call opener the model emits before closing its
     /// reasoning. The marker itself stays in the content, for the tool parser.
     /// Accepts an `Option`, so a tokenizer without the opener token adds none.
+    /// The output grammar excludes from reasoning the token a marker begins with.
     pub(crate) fn with_implicit_ends(mut self, markers: impl IntoIterator<Item = Marker>) -> Self {
         self.implicit_ends.extend(markers);
         self
@@ -232,7 +233,12 @@ impl DelimitedReasoningParser {
     /// The parser opens reasoning only on the start token and leaves it only on
     /// the end token, so a delimiter spelled by ordinary tokens never opens or
     /// closes reasoning. The body excludes the end token, which is therefore
-    /// the only way out of reasoning.
+    /// the only way out of reasoning. It also excludes the token an implicit-end
+    /// marker begins with, which the parser treats as control there, so the
+    /// grammar keeps the explicit end mandatory rather than leaving reasoning
+    /// at the opener. A marker that begins with text (DeepSeek V4's
+    /// `<｜DSML｜tool_calls>`) is not excluded: masking its token would turn the
+    /// model aside after the leading text is already accepted.
     fn reasoning_format(&self) -> Format {
         let mut elements = Vec::new();
         if !self.current_in_reasoning {
@@ -241,7 +247,10 @@ impl DelimitedReasoningParser {
             }
             elements.push(Format::token(self.start.as_str()));
         }
-        elements.push(Format::any_tokens_excluding(&[self.end.as_str()]));
+        let excluded: Vec<&str> = std::iter::once(self.end.as_str())
+            .chain(self.implicit_ends.iter().filter_map(Marker::leading_token))
+            .collect();
+        elements.push(Format::any_tokens_excluding(&excluded));
         elements.push(Format::token(self.end.as_str()));
         if !self.after_end.is_empty() {
             elements.push(Format::const_string(self.after_end));
