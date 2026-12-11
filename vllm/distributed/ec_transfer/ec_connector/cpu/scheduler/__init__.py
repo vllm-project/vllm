@@ -8,6 +8,7 @@ for the ECCPUConnector.
 """
 
 import time
+from collections import Counter
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -108,6 +109,16 @@ class ECCPUScheduler:
             if isinstance(raw_p2p, bool)
             else str(raw_p2p).strip().lower() in ("true", "1", "yes")
         )
+        self._publication_reuse_enabled = (
+            self._nixl_enabled
+            and self._is_producer
+            and not self._is_consumer
+            and vllm_config.is_mm_encoder_only
+            and ec_config.ec_connector == "ECCPUConnector"
+        )
+        self._publication_pins: dict[str, set[str]] = {}
+        # Row counts remain authoritative if save pressure revokes a pin.
+        self._publication_rows: dict[str, tuple[int, set[str]]] = {}
         # NIXL fields default to None/empty so the gate-off path is untouched.
         self._data: Any = None
         # Set at teardown if the data transport may still write into the
@@ -244,6 +255,49 @@ class ECCPUScheduler:
             return False
         entry = self._cache.get(identifier)
         return entry is not None and entry.ready
+
+    def get_cache_publication_rows(
+        self, request: "Request", input_id: int
+    ) -> int | None:
+        if not self._publication_reuse_enabled:
+            return None
+        feature = request.mm_features[input_id]
+        mm_hash = feature.identifier
+        requested_rows = feature.mm_position.get_num_embeds()
+        claim = self._publication_rows.get(mm_hash)
+        if claim is not None and claim[0] != requested_rows:
+            return claim[0]
+        entry = self._cache.get(mm_hash)
+        if entry is None or entry.stale or entry.shape is None:
+            return None
+        num_embeds = entry.shape[0]
+        if entry.ready or num_embeds != requested_rows:
+            return num_embeds
+        return None
+
+    def commit_cache_publication(
+        self, request: "Request", input_ids: list[int], start: int, end: int
+    ) -> None:
+        for input_id in input_ids:
+            feature = request.mm_features[input_id]
+            pos = feature.mm_position
+            first = max(0, start - pos.offset)
+            last = min(pos.length, end - pos.offset)
+            if first >= last:
+                continue
+            first_row, last_row = pos.get_embeds_indices_in_range(first, last)
+            if first_row == last_row:
+                continue
+            mm_hash = feature.identifier
+            claim = self._publication_rows.get(mm_hash)
+            if claim is None:
+                claim = (pos.get_num_embeds(), set())
+                self._publication_rows[mm_hash] = claim
+            claim[1].add(request.request_id)
+            pins = self._publication_pins.setdefault(request.request_id, set())
+            if mm_hash not in pins:
+                self._cache.pin(mm_hash)
+                pins.add(mm_hash)
 
     def bind_encoder_cache_query(
         self, query: Callable[["Request", int], int | None]
@@ -611,7 +665,22 @@ class ECCPUScheduler:
                 feature.mm_position.get_num_embeds(),
                 get_encoder_output_width(self._vllm_config, feature.modality),
             )
-            entry = self._cache.alloc(mm_hash, self._num_blocks(shape), shape)
+            n_blocks = self._num_blocks(shape)
+            entry = self._cache.alloc(mm_hash, n_blocks, shape)
+            if entry is None and self._publication_pins:
+                counts = Counter(
+                    key for pins in self._publication_pins.values() for key in pins
+                )
+                keys = self._cache.pins_to_release_for_allocation(n_blocks, counts)
+                if keys:
+                    # Saves take priority over unpublished descriptors.
+                    for req_id, pins in list(self._publication_pins.items()):
+                        for key in pins & keys:
+                            self._cache.unpin(key)
+                        pins.difference_update(keys)
+                        if not pins:
+                            del self._publication_pins[req_id]
+                    entry = self._cache.alloc(mm_hash, n_blocks, shape)
             if entry is not None:
                 self._pending_saves[mm_hash] = list(entry.block_ids)
 
@@ -748,20 +817,38 @@ class ECCPUScheduler:
     ) -> tuple[bool, "dict[str, Any] | None"]:
         for feature in request.mm_features:
             self._deferred_since.pop((request.request_id, feature.identifier), None)
+            claim = self._publication_rows.get(feature.identifier)
+            if claim is not None:
+                claim[1].discard(request.request_id)
+                if not claim[1]:
+                    del self._publication_rows[feature.identifier]
         if not (self._nixl_enabled and self._is_producer):
             return False, None
         if not request.mm_features:
             return False, None
 
-        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
+        try:
+            return False, self._build_transfer_params(request)
+        finally:
+            for mm_hash in self._publication_pins.pop(request.request_id, ()):
+                self._cache.unpin(mm_hash)
 
-        for feature in request.mm_features:
-            mm_hash = feature.identifier
+    def _build_transfer_params(self, request: "Request") -> dict[str, Any]:
+        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
+        for mm_hash, item in items.items():
             entry = self._cache.get(mm_hash)
-            if entry is None or entry.stale:
-                # Keep the original media when the consumer cannot fetch
-                # the encoding, including if a reset invalidated it.
-                items[mm_hash]["metadata"] = {}
+            if (
+                entry is None
+                or entry.stale
+                or entry.shape is None
+                or any(
+                    entry.shape[0]
+                    != request.mm_features[i].mm_position.get_num_embeds()
+                    for i in item["item_indices"]
+                )
+            ):
+                # Keep the original media when the cached encoding is unusable.
+                item["metadata"] = {}
                 logger.debug(
                     "EC producer: mm_hash=%s unavailable at request_finished; "
                     "announcing no metadata so the media is not rewritten away",
@@ -774,9 +861,8 @@ class ECCPUScheduler:
             # A read arriving before the save lands is NACKed NACK_NOT_READY,
             # which the consumer retries on a later step rather than treating
             # as a miss.
-            assert entry.shape is not None
             size_bytes = len(entry.block_ids) * self._region.block_size_bytes
-            items[mm_hash].update(
+            item.update(
                 peer_host=self._peer_host,
                 peer_port=self._peer_port,
                 size_bytes=size_bytes,
@@ -787,7 +873,7 @@ class ECCPUScheduler:
             request.request_id,
             items,
         )
-        return False, items
+        return items
 
     def reset(self) -> None:
         """Stop serving encodings computed before a model weight update.
@@ -796,9 +882,17 @@ class ECCPUScheduler:
         released, but are never served again (see `EmbeddingCache.reset`).
         """
         self._cache.reset()
+        # Publication pins have no in-flight copy to protect after invalidation.
+        for pins in self._publication_pins.values():
+            for mm_hash in pins:
+                self._cache.unpin(mm_hash)
+        self._publication_pins.clear()
+        self._publication_rows.clear()
 
     def shutdown(self) -> None:
         self._pending_saves.clear()
+        self._publication_pins.clear()
+        self._publication_rows.clear()
         self._republish_candidates.clear()
         self._pending_loads.clear()
         self._load_acks.clear()

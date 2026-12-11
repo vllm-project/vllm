@@ -63,7 +63,7 @@ steps:
   key: shardq-metadata-b200
   automatic_shard: true
   device: b200-k8s
-  num_gpus: 2
+  num_devices: 2
   timeout_in_minutes: 10
   source_file_dependencies:
     - vllm/config/attention.py

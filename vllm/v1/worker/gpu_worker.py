@@ -76,7 +76,6 @@ from vllm.model_executor.model_loader.base_loader import (
     get_bound_model_loader,
     unbind_model_loader,
 )
-from vllm.model_executor.model_loader.weight_cache.utils import ExternalWeightCharges
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
@@ -84,6 +83,7 @@ from vllm.model_executor.model_loader.weight_checksum import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
+from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
     create_worker_profiler,
@@ -888,7 +888,9 @@ class Worker(WorkerBase):
     ) -> dict[tuple[int, int], KVConnectorHandshakeMetadata] | None:
         """Get KV connector metadata from this worker if available.
 
-        Returned dict is keyed by `(pp_rank, tp_rank)`.
+        Returned dict is keyed by `(pp_rank, tp_rank)`. Under PCP without DCP,
+        the other PCP ranks hold copies of PCP rank 0's KV cache, so only PCP
+        rank 0 reports.
         """
         if not has_kv_transfer_group():
             return None
@@ -902,13 +904,12 @@ class Worker(WorkerBase):
         pp_rank = get_pp_group().rank_in_group
         tp_rank = get_tp_group().rank_in_group
         parallel_config = self.vllm_config.parallel_config
-        if (
-            parallel_config.prefill_context_parallel_size > 1
-            and parallel_config.decode_context_parallel_size > 1
-        ):
-            tp_rank += (
-                get_pcp_group().rank_in_group * parallel_config.tensor_parallel_size
-            )
+        if parallel_config.prefill_context_parallel_size > 1:
+            pcp_rank = get_pcp_group().rank_in_group
+            if parallel_config.decode_context_parallel_size > 1:
+                tp_rank += pcp_rank * parallel_config.tensor_parallel_size
+            elif pcp_rank > 0:
+                return None
         return {(pp_rank, tp_rank): metadata}
 
     def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:

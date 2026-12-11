@@ -576,6 +576,21 @@ def test_offloading_skips_scratch_group():
     assert offloading_config.worker_kv_bytes_per_block == page_size
 
 
+@pytest.mark.parametrize("mamba", [False, True])
+def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
+    kv_cache_config = (
+        _make_mamba_hybrid_kv_cache_config() if mamba else _make_kv_cache_config()
+    )
+    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": 1 << 30})
+
+    offloading_config = build_offloading_config(config, kv_cache_config)
+    scheduler_config = SchedulerOffloadConfig.from_spec(
+        MockOffloadingSpec(offloading_config), config, kv_cache_config
+    )
+
+    assert scheduler_config.sync_load_budget_bytes == (0 if mamba else 1 << 30)
+
+
 def test_hisparse_offloads_only_indexer_group():
     source = make_kv_cache_group(
         ["source"],

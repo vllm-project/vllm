@@ -68,6 +68,161 @@ async fn responses_stream_terminal(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn responses_log_outputs_logs_complete_outputs_and_stream_deltas() {
+    let mut logs = Vec::new();
+    for stream in [false, true] {
+        logs.push(
+            output_logs_for_request(
+                log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+                reasoning_then_content_output_specs(),
+                "/v1/responses",
+                json!({"input": "hello", "stream": stream}),
+            )
+            .await,
+        );
+    }
+    expect_test::expect![[r#"
+        DEBUG message=generated response details token_ids=[61441, 71, 114, 101, 101, 116, 46, 61442, 72, 105, 33]
+        INFO message=generated response output="Hi!" finish_reason="length"
+        ---
+        DEBUG message=generated response details stream="delta" token_ids=[61441, 71, 114, 101, 101, 116, 46, 61442]
+        INFO message=generated response stream="delta" output="[reasoning: Greet.]"
+        DEBUG message=generated response details stream="delta" token_ids=[72, 105]
+        INFO message=generated response stream="delta" output="Hi"
+        DEBUG message=generated response details stream="delta" token_ids=[33]
+        INFO message=generated response stream="delta" output="!" finish_reason="length"
+        INFO message=generated response stream="complete" output="Hi!" finish_reason="length""#]].assert_eq(&logs.join("\n---\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_omits_hidden_reasoning_deltas() {
+    let logs = output_logs_for_request(
+        log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+        reasoning_then_content_output_specs(),
+        "/v1/responses",
+        json!({"input": "hello", "stream": true, "include_reasoning": false}),
+    )
+    .await;
+    expect_test::expect![[r#"
+        DEBUG message=generated response details stream="delta" token_ids=[72, 105]
+        INFO message=generated response stream="delta" output="Hi"
+        DEBUG message=generated response details stream="delta" token_ids=[33]
+        INFO message=generated response stream="delta" output="!" finish_reason="length"
+        INFO message=generated response stream="complete" output="Hi!" finish_reason="length""#]]
+    .assert_eq(&logs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_without_deltas_respects_max_log_len() {
+    let mut logs = Vec::new();
+    for stream in [false, true] {
+        let mut options = log_outputs(crate::config::OutputLogging::Complete);
+        options.log_outputs.max_log_len = Some(1);
+        logs.push(
+            output_logs_for_request(
+                options,
+                reasoning_then_content_output_specs(),
+                "/v1/responses",
+                json!({"input": "hello", "stream": stream}),
+            )
+            .await,
+        );
+    }
+    expect_test::expect![[r#"
+        DEBUG message=generated response details token_ids=[61441]
+        INFO message=generated response output="H" finish_reason="length"
+        ---
+        INFO message=generated response stream="complete" output="H" finish_reason="length""#]]
+    .assert_eq(&logs.join("\n---\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_disabled_logs_nothing() {
+    for stream in [false, true] {
+        let logs = output_logs_for_request(
+            log_outputs(crate::config::OutputLogging::Disabled),
+            reasoning_then_content_output_specs(),
+            "/v1/responses",
+            json!({"input": "hello", "stream": stream}),
+        )
+        .await;
+        assert!(logs.is_empty(), "{logs}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_describes_tool_calls_without_text() {
+    let mut logs = Vec::new();
+    for stream in [false, true] {
+        let output = output_logs_for_request(
+            log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+            weather_tool_call_output_specs(),
+            "/v1/responses",
+            json!({"input": "hello", "stream": stream, "tools": [weather_function_tool()]}),
+        )
+        .await;
+        logs.push(
+            output
+                .lines()
+                .filter(|line| line.starts_with("INFO"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    expect_test::expect![[r#"
+        INFO message=generated response output="[tool_calls: get_weather({\"city\":\"Paris\"})]" finish_reason="stop"
+        ---
+        INFO message=generated response stream="delta" output="[reasoning: Need tool.]"
+        INFO message=generated response stream="delta" output="[tool_calls: {\"city\":\"Paris\"}]" finish_reason="stop"
+        INFO message=generated response stream="complete" output="[tool_calls: get_weather({\"city\":\"Paris\"})]" finish_reason="stop""#]].assert_eq(&logs.join("\n---\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_flushes_text_released_at_finish() {
+    let logs = output_logs_for_request(
+        log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+        vec![(
+            token_ids("Hello<tool_ca"),
+            Some(EngineCoreFinishReason::Length),
+        )],
+        "/v1/responses",
+        json!({"input": "hello", "stream": true, "tools": [weather_function_tool()]}),
+    )
+    .await;
+    expect_test::expect![[r#"
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111, 60, 116, 111, 111, 108, 95, 99, 97]
+        INFO message=generated response stream="delta" output="Hello<tool_ca" finish_reason="length"
+        INFO message=generated response stream="complete" output="Hello<tool_ca" finish_reason="length""#]].assert_eq(&logs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_keeps_deltas_before_a_stream_error() {
+    let logs = output_logs_for_request(
+        log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+        vec![
+            (token_ids("Hello"), None),
+            (token_ids("!"), Some(EngineCoreFinishReason::Error)),
+        ],
+        "/v1/responses",
+        json!({"input": "hello", "stream": true}),
+    )
+    .await;
+    expect_test::expect![[r#"
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111]
+        INFO message=generated response stream="delta" output="Hello"
+        DEBUG message=generated response details stream="delta" token_ids=[33]
+        INFO message=generated response stream="delta" output="!""#]]
+    .assert_eq(&logs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn responses_empty_model_uses_served_model() {
     let (app, engine_task) = test_app_with_engine_handle().await;
     let response = responses_stream_terminal(&app, json!({"model": "", "input": "hello"})).await;
@@ -1513,4 +1668,103 @@ async fn responses_store_dependent_features_are_rejected() {
     .await;
     engine_task.await.expect("mock engine task");
     assert_eq!(json["status"], "completed");
+}
+
+/// `/v1/responses/render` returns the tokens `/v1/responses` prefills for the
+/// same body: instructions, reasoning effort, tools, function call history and
+/// template kwargs all go through the route's own conversion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_render_matches_the_prompt_responses_prefills() {
+    let backend = hf_chat_backend(REASONING_TEMPLATE).await;
+    let body = json!({"max_output_tokens": 2048, "stream": true,
+        "instructions": "Be precise.",
+        "reasoning": {"effort": "high"},
+        "chat_template_kwargs": {"prompt_prefix": "history:"},
+        "tools": [weather_function_tool()], "tool_choice": "none",
+        "input": [{"role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather",
+                "arguments": "{\"city\":\"Paris\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "sunny"}]});
+
+    let mut render_app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend.clone(), None, None),
+        lora_modules: Vec::new(),
+    }));
+    let mut render_body = body.clone();
+    render_body["model"] = json!("render-model");
+    render_body["request_id"] = json!("render");
+    let (status, rendered) = post_json(&mut render_app, "/v1/responses/render", render_body).await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    assert_eq!(rendered["request_id"], "resp_render");
+    assert_eq!(rendered["model"], "render-model");
+    assert_eq!(rendered["stream"], true);
+    assert!(rendered.get("stream_options").is_none(), "{rendered}");
+    assert_eq!(rendered["sampling_params"]["max_tokens"], 2048);
+    let rendered_ids: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+    assert_eq!(
+        rendered_ids,
+        token_ids(
+            "history:high|true|system::Be precise.;user::Hi;assistant::;get_weather(call_1);tool::sunny;call_1;"
+        )
+    );
+
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), rendered_ids),
+    )
+    .await;
+    let mut served_body = body;
+    served_body["model"] = json!("Qwen/Qwen1.5-0.5B-Chat");
+    let (status, response) = post_json(&mut app, "/v1/responses", served_body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
+}
+
+/// Like Python's stateless render endpoint, `previous_response_id` is a 400.
+#[tokio::test]
+async fn responses_render_rejects_previous_response_id() {
+    let (status, json) = post_json(
+        &mut test_render_app(),
+        "/v1/responses/render",
+        json!({"model": "render-model", "input": "hi", "previous_response_id": "resp_1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "previous_response_id");
+}
+
+/// Responses render carries the request-level fields into the generate
+/// request, with the transfer params hoisted out of `vllm_xargs`, like
+/// Python's `render_responses_request`.
+#[tokio::test]
+async fn responses_render_carries_request_fields() {
+    let (status, json) = post_json(
+        &mut test_render_app(),
+        "/v1/responses/render",
+        json!({"model": "render-model", "input": "hi", "max_output_tokens": 12,
+            "stream": true, "cache_salt": "request-salt", "priority": 3,
+            "kv_transfer_params": {"do_remote_prefill": true},
+            "ec_transfer_params": {"remote": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["model"], "render-model");
+    assert_eq!(json["stream"], true);
+    assert_eq!(json["sampling_params"]["max_tokens"], 12);
+    assert_eq!(json["cache_salt"], "request-salt");
+    assert_eq!(json["priority"], 3);
+    assert_eq!(
+        json["kv_transfer_params"],
+        json!({"do_remote_prefill": true})
+    );
+    assert_eq!(json["ec_transfer_params"], json!({"remote": true}));
+    assert!(
+        json["sampling_params"].get("vllm_xargs").is_none(),
+        "{json}"
+    );
 }

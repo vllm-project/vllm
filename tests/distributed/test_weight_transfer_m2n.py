@@ -1923,7 +1923,13 @@ def test_m2n_llm_repeated_updates_keep_captured_graphs():
         for token in (11, 12):
             ray.get(trainer.send.remote(token), timeout=300)
             assert ray.get(receiver.check.remote(token), timeout=300)[1] == graphs
-        ray.get(trainer.close.remote(), timeout=60)
+        ray.get(
+            [
+                trainer.close.remote(),
+                receiver.shutdown_weight_transfer_engine.remote(),
+            ],
+            timeout=60,
+        )
     finally:
         if trainer is not None:
             ray.kill(trainer)

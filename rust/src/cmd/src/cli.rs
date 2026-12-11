@@ -7,6 +7,7 @@
 //! - Engine args: <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/engine/arg_utils.py#L657-L1311>
 //! - Environment variables: <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/envs.py#L472>
 
+mod args_json;
 mod logging;
 mod media;
 mod model;
@@ -31,6 +32,7 @@ use serde_with::{DefaultOnNull, OneOrMany, serde_as};
 use thiserror_ext::AsReport as _;
 use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
+use vllm_chat::ModelRegistry;
 use vllm_chat::ToolStrictLevel;
 use vllm_chat::multimodal::MmLimitPerPrompt;
 use vllm_engine_core_client::TransportMode;
@@ -53,11 +55,13 @@ use vllm_server::{
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
 
-use crate::cli::logging::LoggingConfig;
+pub use crate::cli::args_json::ArgsJsonError;
+use crate::cli::args_json::parse_runtime_args_json;
+use crate::cli::logging::LoggingArgs;
 use crate::cli::media::MediaArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::ssl::SslArgs;
-use crate::cli::unsupported::{Fixed, UnsupportedArgs, warn_noops};
+use crate::cli::unsupported::{Fixed, UnsupportedArgs};
 
 /// Top-level parser for the `vllm-rs` binary.
 #[derive(Debug, Parser)]
@@ -74,20 +78,18 @@ pub struct Cli {
 impl Cli {
     /// The level of the Rust frontend's own logs for this command.
     pub fn log_level(&self) -> LogLevel {
-        self.runtime()
-            .map_or_else(LogLevel::from_env, SharedRuntimeArgs::effective_log_level)
+        self.logging().map_or_else(LogLevel::from_env, LoggingArgs::effective_log_level)
     }
 
     /// The formatter of the Rust frontend's own logs for this command.
     pub fn log_formatter(&self) -> LogFormatter {
-        self.runtime()
-            .map_or_else(LogFormatter::default, SharedRuntimeArgs::log_formatter)
+        self.logging().map_or_else(LogFormatter::default, LoggingArgs::log_formatter)
     }
 
-    fn runtime(&self) -> Option<&SharedRuntimeArgs> {
+    fn logging(&self) -> Option<&LoggingArgs> {
         match &self.command {
-            Command::Serve(args) => Some(&args.runtime),
-            Command::Frontend(args) => Some(&args.runtime),
+            Command::Serve(args) => Some(&args.logging),
+            Command::Frontend(args) => Some(&args.logging),
             _ => None,
         }
     }
@@ -127,6 +129,10 @@ impl Cli {
 
 /// Supported top-level CLI commands.
 #[derive(Debug, Subcommand)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "parsed once per process, so boxing the arguments would only burden callers"
+)]
 pub enum Command {
     /// Run the Rust OpenAI frontend as a Python-supervised worker.
     Frontend(FrontendArgs),
@@ -162,10 +168,6 @@ pub struct RenderArgs {
     /// HTTP bind port.
     #[arg(long, default_value_t = 8000)]
     port: u16,
-    /// TCP port for the gRPC Render service, bound on the HTTP host. When not
-    /// set, no gRPC server is started.
-    #[arg(long)]
-    grpc_port: Option<u16>,
     /// Public model names accepted by the API.
     #[arg(long, num_args = 0..)]
     served_model_name: Vec<String>,
@@ -271,8 +273,8 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
-    /// Python's media fetching and decoding settings, each set only through
-    /// its environment variable; the render server fetches media too.
+    /// Python's media access, fetching and decoding settings; the render
+    /// server fetches media too.
     #[command(flatten)]
     pub media: MediaArgs,
     /// TLS options for HTTPS/mTLS.
@@ -303,11 +305,10 @@ impl RenderArgs {
             skip_model_name_validation: self.skip_model_name_validation,
             host: self.host,
             port: self.port,
-            grpc_port: self.grpc_port,
             tool_call_parser: self.tool_call_parser,
             reasoning_parser: self.reasoning_parser,
             tool_strict_level: self.tool_strict_level,
-            renderer: self.renderer,
+            renderer: self.renderer.clone(),
             chat_template: self.chat_template,
             default_chat_template_kwargs: self.default_chat_template_kwargs.unwrap_or_default(),
             reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
@@ -321,6 +322,7 @@ impl RenderArgs {
             dtype: self.dtype.model_dtype(),
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
+            media_access: self.media.media_access(),
             tls,
         }
     }
@@ -598,8 +600,7 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
 
-    /// Python's media fetching and decoding settings, each set only through
-    /// its environment variable.
+    /// Python's media access, fetching and decoding settings.
     #[command(flatten)]
     #[serde(flatten)]
     pub media: MediaArgs,
@@ -998,21 +999,6 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub profiler_config: Option<ProfilerConfig>,
 
-    /// Log level of the Rust frontend and the managed Python engine, one of
-    /// Python's level names (CRITICAL, ERROR, WARNING, INFO, DEBUG, NOTSET; any
-    /// case). Overrides `--logging-config.log_level` and `VLLM_LOGGING_LEVEL`.
-    #[arg(long)]
-    #[serde(default)]
-    pub log_level: Option<LogLevel>,
-
-    /// vLLM logging configuration as a JSON object. The Rust frontend's own
-    /// logs honor `log_level` and `formatter` (`text` or `json`); the
-    /// remaining fields apply to Python logging only. The Python supervisor
-    /// sends the resolved `log_level` and `formatter`.
-    #[arg(long, value_parser = parse_json::<LoggingConfig>, value_name = "JSON")]
-    #[serde(default)]
-    pub logging_config: Option<LoggingConfig>,
-
     /// Unsupported Python vLLM frontend arguments recognized but not yet
     /// implemented in Rust.
     #[educe(Debug(ignore))]
@@ -1029,9 +1015,14 @@ pub struct FrontendConfig {
 }
 
 impl FrontendConfig {
-    /// Build the server that serves this engine-core engine.
-    pub fn into_server(self) -> Server {
-        Server::new(self.server, LlmSource::EngineCore(self.engine_core))
+    /// Build the server that serves this engine-core engine with the model
+    /// families in `registry`.
+    pub fn into_server(self, registry: ModelRegistry) -> Server {
+        Server::new(
+            self.server,
+            LlmSource::EngineCore(self.engine_core),
+            registry,
+        )
     }
 }
 
@@ -1093,39 +1084,6 @@ impl SharedRuntimeArgs {
             serde_json::to_string(config)
                 .expect("structured outputs config serialization should not fail")
         })
-    }
-
-    /// The level of the Rust frontend's own logs, with Python's precedence:
-    /// `--log-level`, then `--logging-config.log_level`, then
-    /// `VLLM_LOGGING_LEVEL`, then `INFO`. `RUST_LOG` still refines it per
-    /// target (`vllm_tracing`).
-    pub fn effective_log_level(&self) -> LogLevel {
-        self.log_level
-            .or_else(|| self.logging_config.as_ref()?.log_level)
-            .unwrap_or_else(LogLevel::from_env)
-    }
-
-    /// The formatter of the Rust frontend's own logs,
-    /// `--logging-config.formatter`, `text` by default.
-    pub fn log_formatter(&self) -> LogFormatter {
-        self.logging_config
-            .as_ref()
-            .and_then(|config| config.formatter)
-            .unwrap_or_default()
-    }
-
-    /// Return the logging config as JSON for managed Python engine forwarding,
-    /// with the level resolved as for this frontend, or `None` when no logging
-    /// argument is given and the engine reads the env vars itself.
-    pub fn logging_config_json(&self) -> Option<String> {
-        if self.log_level.is_none() && self.logging_config.is_none() {
-            return None;
-        }
-        let config = LoggingConfig {
-            log_level: Some(self.effective_log_level()),
-            ..self.logging_config.clone().unwrap_or_default()
-        };
-        Some(serde_json::to_string(&config).expect("logging config serialization should not fail"))
     }
 
     /// Return the per-modality limits as JSON for managed Python engine
@@ -1235,7 +1193,7 @@ impl SharedRuntimeArgs {
             reasoning_parser: self.reasoning_parser.clone(),
             tool_strict_level: self.tool_strict_level,
             structured_outputs_backend: self.structured_outputs_backend(),
-            renderer: self.renderer,
+            renderer: self.renderer.clone(),
             language_model_only: self.language_model_only,
             chat_template: self.chat_template.clone(),
             decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
@@ -1245,6 +1203,7 @@ impl SharedRuntimeArgs {
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
+            media_access: self.media.media_access(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
@@ -1537,8 +1496,8 @@ fn parse_byte_count(value: &str) -> Result<usize, String> {
     value.trim().parse().map_err(|_| format!("`{value}` is not a number of bytes"))
 }
 
-/// Deserialize JSON, naming the path of a failing field, such as
-/// `logging_config.formatter` in `--args-json`.
+/// Deserialize JSON, naming the path of a failing field, such as `formatter`
+/// in `--logging-config`.
 fn from_json_str<T: DeserializeOwned>(value: &str) -> Result<T, String> {
     let mut deserializer = serde_json::Deserializer::from_str(value);
     let value =
@@ -1551,129 +1510,29 @@ fn parse_json<T: DeserializeOwned>(value: &str) -> Result<T, String> {
     from_json_str(value).map_err(|e| format!("invalid JSON object: {e}"))
 }
 
-fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, String> {
-    // --args-json is parsed with serde, so clap's env support does not run for
-    // the Python-supervised frontend path; Python passes the settings it
-    // resolves from the environment instead.
-    let mut deserializer = serde_json::Deserializer::from_str(value);
-    let args: SharedRuntimeArgs =
-        serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {
-            let path = error.path().to_string();
-            let (path, error) = if is_known_path(&path) {
-                (path, error.into_inner())
-            } else if let Some(failure) = failing_key(value) {
-                failure
-            } else {
-                return format!("invalid JSON arguments: {}", error.into_inner().as_report());
-            };
-            // Python resolves an environment variable into the argument bound
-            // to it, so name the variable too.
-            match env_bound_to::<SharedRuntimeArgs>(&path) {
-                Some(env) => {
-                    format!(
-                        "invalid JSON arguments: {path} ({env}): {}",
-                        error.as_report()
-                    )
-                }
-                None => format!("invalid JSON arguments: {path}: {}", error.as_report()),
-            }
-        })?;
-    deserializer
-        .end()
-        .map_err(|e| format!("invalid JSON arguments: {}", e.as_report()))?;
-    args.validate_mm_processor_cache()?;
-    if let Ok(object) = serde_json::from_str(value) {
-        warn_noops::<SharedRuntimeArgs>(&object);
-    }
-    if args.mm_processor_cache_type.is_some() {
-        return Err(
-            "`mm_processor_cache_type` is only supported by managed `vllm-rs serve` mode; \
-             the Python-supervised frontend cannot create the shm object-storage buffer"
-                .to_string(),
-        );
-    }
-    Ok(args)
-}
-
-/// The top-level key of the `--args-json` object `value` that fails to
-/// deserialize, with its error, for an error serde reports without a path:
-/// inside a `#[serde(flatten)]` group of `SharedRuntimeArgs`, serde loses it.
-///
-/// Every field but `model_tag` has a default, and serde checks each field on
-/// its own, so each key is deserialized alone next to `model_tag`.
-fn failing_key(value: &str) -> Option<(String, serde_json::Error)> {
-    let object: Map<String, Value> = serde_json::from_str(value).ok()?;
-    let model_tag = object.get_key_value("model_tag")?;
-    // `model_tag` goes first, since every other key is checked next to it.
-    let others = object.iter().filter(|&(key, _)| key != "model_tag");
-    std::iter::once(model_tag).chain(others).find_map(|(key, field)| {
-        let alone = Map::from_iter([
-            (model_tag.0.clone(), model_tag.1.clone()),
-            (key.clone(), field.clone()),
-        ]);
-        let error = serde_json::from_value::<SharedRuntimeArgs>(Value::Object(alone)).err()?;
-        Some((key.clone(), error))
-    })
-}
-
-/// Whether a serde error path names a field, rather than being empty (`.`) or
-/// starting at a field serde could not track (`?`).
-fn is_known_path(path: &str) -> bool {
-    path != "." && !path.starts_with('?')
-}
-
-/// The environment variable bound to the argument `id` of `T`, if any.
-fn env_bound_to<T: Args>(id: &str) -> Option<String> {
-    let cmd = T::augment_args(clap::Command::new("vllm-rs"));
-    let env = cmd.get_arguments().find(|arg| arg.get_id() == id)?.get_env()?;
-    Some(env.to_string_lossy().into_owned())
-}
-
-/// Parser for `--args-json`. Unlike a function value parser, it reports an
-/// error without echoing the JSON, which holds every non-default argument from
-/// Python and would bury the error.
-#[derive(Clone)]
-struct RuntimeArgsJsonParser;
-
-impl clap::builder::TypedValueParser for RuntimeArgsJsonParser {
-    type Value = SharedRuntimeArgs;
-
-    fn parse_ref(
-        &self,
-        cmd: &clap::Command,
-        _arg: Option<&clap::Arg>,
-        value: &OsStr,
-    ) -> Result<Self::Value, clap::Error> {
-        let error = |message: String| {
-            clap::Error::raw(
-                clap::error::ErrorKind::ValueValidation,
-                format!("{message}\n"),
-            )
-            .with_cmd(cmd)
-        };
-        let value = value.to_str().ok_or_else(|| error("--args-json is not valid UTF-8".into()))?;
-        parse_runtime_args_json(value).map_err(error)
-    }
-}
-
 /// Arguments for running the Rust frontend as a Python-bootstrapped worker.
 #[derive(Educe, Clone, Args, PartialEq)]
 #[educe(Debug)]
 pub struct FrontendArgs {
+    /// Only check whether this frontend can serve `--args-json`: run the
+    /// startup checks before the engine connection, print the verdict as one
+    /// JSON object on stdout, and exit. Needs no inherited sockets.
+    #[arg(long)]
+    pub dry_run: bool,
     /// Inherited listening socket file descriptor passed by the Python
     /// supervisor.
-    #[arg(long)]
-    pub listen_fd: i32,
+    #[arg(long, required_unless_present = "dry_run")]
+    pub listen_fd: Option<i32>,
     /// Inherited gRPC listening socket file descriptor passed by the Python
     /// supervisor. When not set, no gRPC server is started.
     #[arg(long)]
     pub grpc_listen_fd: Option<i32>,
     /// Inherited frontend input ROUTER listener file descriptor.
-    #[arg(long)]
-    pub input_listener_fd: i32,
+    #[arg(long, required_unless_present = "dry_run")]
+    pub input_listener_fd: Option<i32>,
     /// Inherited frontend output PULL listener file descriptor.
-    #[arg(long)]
-    pub output_listener_fd: i32,
+    #[arg(long, required_unless_present = "dry_run")]
+    pub output_listener_fd: Option<i32>,
     /// Optional Python-owned frontend-side DP coordinator socket address for
     /// external coordinator mode in the bootstrapped frontend path, i.e.,
     /// `stats_update_address`.
@@ -1690,28 +1549,63 @@ pub struct FrontendArgs {
     #[arg(long)]
     pub data_parallel_size: Option<usize>,
 
-    /// Shared frontend arguments as one JSON object.
-    #[arg(long = "args-json", value_parser = RuntimeArgsJsonParser, value_name = "JSON")]
-    pub runtime: SharedRuntimeArgs,
+    /// Logging of this process, as the Python supervisor resolves it.
+    #[command(flatten)]
+    pub logging: LoggingArgs,
+
+    /// Shared frontend arguments as one JSON object, from the Python
+    /// supervisor. The object is an internal contract, so clap takes it as a
+    /// string and [`Self::read_args_json`] reads it: a value in it the frontend
+    /// does not accept is a startup error, not a usage error.
+    #[arg(long = "args-json", value_name = "JSON")]
+    // It may hold the API key.
+    #[educe(Debug(ignore))]
+    pub args_json: String,
 }
 
 impl FrontendArgs {
+    /// Validate the multi-modal processor cache options: the Python-supervised
+    /// frontend has no shm cache, which only managed `vllm-rs serve` creates.
+    fn check_mm_shm_cache_support(runtime: &SharedRuntimeArgs) -> Result<(), String> {
+        runtime.validate_mm_processor_cache()?;
+        if runtime.mm_processor_cache_type.is_some() {
+            return Err(
+                "`--mm-processor-cache-type` is only supported by managed `vllm-rs serve` mode; \
+                 the Python-supervised frontend cannot create the shm object-storage buffer"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Read `--args-json`.
+    fn read_args_json(&self) -> Result<SharedRuntimeArgs, ArgsJsonError> {
+        parse_runtime_args_json(&self.args_json)
+    }
+
     /// Convert the CLI arguments into the OpenAI server's runtime config.
     ///
     /// The resulting config binds the Python-supplied transport addresses and
     /// inherits an already open HTTP listener from the supervisor process.
-    pub fn into_config(self) -> FrontendConfig {
-        let runtime = &self.runtime;
+    pub fn into_config(self) -> Result<FrontendConfig, ArgsJsonError> {
+        let runtime = &self.read_args_json()?;
+        Self::check_mm_shm_cache_support(runtime).map_err(ArgsJsonError::Rejected)?;
         let data_parallel_size = self.data_parallel_size.unwrap_or(self.engine_count);
-        FrontendConfig {
+        // The placeholder is never used: clap requires these unless
+        // `--dry-run`, which returns before any listener or transport is
+        // adopted.
+        let inherited = |fd: Option<i32>| fd.unwrap_or(-1);
+        Ok(FrontendConfig {
             server: runtime.server_config(
-                HttpListenerMode::InheritedFd { fd: self.listen_fd },
+                HttpListenerMode::InheritedFd {
+                    fd: inherited(self.listen_fd),
+                },
                 self.grpc_listen_fd.map(|fd| HttpListenerMode::InheritedFd { fd }),
             ),
             engine_core: runtime.engine_core_config(
                 TransportMode::Bootstrapped {
-                    input_listener_fd: self.input_listener_fd,
-                    output_listener_fd: self.output_listener_fd,
+                    input_listener_fd: inherited(self.input_listener_fd),
+                    output_listener_fd: inherited(self.output_listener_fd),
                     engine_start_index: self.engine_start_index,
                     engine_count: self.engine_count,
                     data_parallel_size,
@@ -1724,7 +1618,7 @@ impl FrontendArgs {
                 // The engine is launched and supervised by another process.
                 false,
             ),
-        }
+        })
     }
 }
 
@@ -1746,9 +1640,8 @@ pub struct ServeArgs {
     /// Unix domain socket path. If set, host and port arguments are ignored.
     #[arg(long)]
     pub uds: Option<String>,
-    /// TCP port for the gRPC Inference and Render services, and Control and
-    /// KvEvents when the server drives engine-core. When not set, no gRPC
-    /// server is started.
+    /// TCP port for the gRPC Inference service, and Control and KvEvents when
+    /// the server drives engine-core. When not set, no gRPC server is started.
     #[arg(long)]
     pub grpc_port: Option<u16>,
     /// Send token generation to a vllm.Inference gRPC endpoint. Set
@@ -1760,6 +1653,10 @@ pub struct ServeArgs {
     #[educe(Debug(ignore))]
     #[arg(long, hide = true, env = "VLLM_RS_DEBUG_CLI")]
     pub debug_cli: bool,
+
+    /// Logging of this process and the managed engine.
+    #[command(flatten)]
+    pub logging: LoggingArgs,
 
     /// Shared frontend arguments.
     #[command(flatten)]
@@ -1875,10 +1772,12 @@ impl ServeArgs {
         topology: &DataParallelTopology,
         client_handshake_address: Option<String>,
         mm_cache: Option<&MmCacheConfig>,
+        registry: &ModelRegistry,
     ) -> ManagedEngineConfig {
         let reasoning_parser = effective_engine_reasoning_parser(
             &self.runtime.reasoning_parser,
             &self.runtime.model.id,
+            registry,
         );
         let profiler_config = self.runtime.profiler_config_json();
         let hf_overrides = (!self.runtime.hf_overrides.is_empty()).then(|| {
@@ -1893,7 +1792,7 @@ impl ServeArgs {
 
         let mut managed_engine = self.managed_engine.clone();
         managed_engine.python_args.extend(self.runtime.model_args().python_args());
-        if let Some(logging_config) = self.runtime.logging_config_json() {
+        if let Some(logging_config) = self.logging.logging_config_json() {
             managed_engine
                 .python_args
                 .extend(["--logging-config".to_string(), logging_config]);
@@ -1945,8 +1844,12 @@ impl ServeArgs {
     }
 }
 
-fn effective_engine_reasoning_parser(selection: &ParserSelection, model: &str) -> Option<String> {
-    selection.resolve_reasoning_name(model).map(str::to_owned)
+fn effective_engine_reasoning_parser(
+    selection: &ParserSelection,
+    model: &str,
+    registry: &ModelRegistry,
+) -> Option<String> {
+    registry.resolve_reasoning_parser(selection, model).map(str::to_owned)
 }
 
 /// Allocate a fresh IPC handshake endpoint for a frontend that serves only its

@@ -121,15 +121,7 @@ HfOverrides = dict[str, Any] | Callable[[PreTrainedConfig], PreTrainedConfig]
 ModelImpl = Literal["auto", "vllm", "transformers", "terratorch"]
 LayerBlockType = Literal["attention", "linear_attention", "mamba"]
 
-_ATTENTION_LAYER_TYPES = frozenset(
-    {
-        "full_attention",
-        "indexed_attention",
-        # TODO: Delete below once Transformers 5.18.0 is the minimum required version.
-        "deepseek_sparse_attention",
-        "qwen_sparse_attention",
-    }
-)
+_ATTENTION_LAYER_TYPES = frozenset({"full_attention", "indexed_attention"})
 """`layer_types` spellings that consume a full attention KV cache. Sparse
 attention still caches every token, so it counts as attention here."""
 
@@ -483,6 +475,7 @@ class ModelConfig:
     mm_encoder_fp8_scale_path: InitVar[str | None] = None
     mm_encoder_fp8_scale_save_path: InitVar[str | None] = None
     mm_encoder_fp8_scale_save_margin: InitVar[float | None] = None
+    mm_encoder_fp8_scale_save_every_wrap: InitVar[bool | None] = None
     interleave_mm_strings: InitVar[bool | None] = None
     skip_mm_profiling: InitVar[bool | None] = None
     video_pruning_rate: InitVar[float | None] = None
@@ -629,6 +622,7 @@ class ModelConfig:
         mm_encoder_fp8_scale_path: str | None,
         mm_encoder_fp8_scale_save_path: str | None,
         mm_encoder_fp8_scale_save_margin: float | None,
+        mm_encoder_fp8_scale_save_every_wrap: bool | None,
         interleave_mm_strings: bool | None,
         skip_mm_profiling: bool | None,
         video_pruning_rate: float | None,
@@ -927,7 +921,7 @@ class ModelConfig:
                 mm_processor_kwargs, mm_processor_device
             )
 
-            mm_config_kwargs = dict(
+            mm_config_kwargs: dict[str, Any] = dict(
                 language_model_only=language_model_only,
                 limit_per_prompt=limit_mm_per_prompt,
                 enable_mm_embeds=enable_mm_embeds,
@@ -945,6 +939,9 @@ class ModelConfig:
                 mm_encoder_fp8_scale_path=mm_encoder_fp8_scale_path,
                 mm_encoder_fp8_scale_save_path=mm_encoder_fp8_scale_save_path,
                 mm_encoder_fp8_scale_save_margin=mm_encoder_fp8_scale_save_margin,
+                mm_encoder_fp8_scale_save_every_wrap=(
+                    mm_encoder_fp8_scale_save_every_wrap
+                ),
                 interleave_mm_strings=interleave_mm_strings,
                 skip_mm_profiling=skip_mm_profiling,
                 video_pruning_rate=video_pruning_rate,
@@ -960,19 +957,15 @@ class ModelConfig:
                 k: v for k, v in mm_config_kwargs.items() if v is not None
             }
 
-            self.multimodal_config = MultiModalConfig(**mm_config_kwargs)  # type: ignore[arg-type]
+            self.multimodal_config = MultiModalConfig(**mm_config_kwargs)
 
             pruning_spec = self.multimodal_config.get_video_pruning_spec()
             supported_pruning = self._model_info.supported_video_pruning_methods
-            if (
-                pruning_spec is not None
-                and supported_pruning
-                and pruning_spec[0] not in supported_pruning
-            ):
+            if pruning_spec is not None and pruning_spec[0] not in supported_pruning:
                 raise ValueError(
                     f"Video pruning method '{pruning_spec[0]}' is not "
                     f"supported by {self._model_info.architecture} "
-                    f"(supported methods: {supported_pruning})."
+                    f"(supported methods: {supported_pruning or 'none'})."
                 )
 
             if (
@@ -992,6 +985,11 @@ class ModelConfig:
             # Rebuild after multimodal_config exists so text-only mm_prefix
             # clearing is applied (and cached for later with_hf_config calls).
             self.model_arch_config = self.get_model_arch_config()
+        elif video_pruning_rate:
+            raise ValueError(
+                "Video pruning is not supported by text-only model "
+                f"{self._model_info.architecture}."
+            )
 
         if self.disable_sliding_window:
             # Set after get_and_verify_max_len to ensure that max_model_len
@@ -1730,7 +1728,25 @@ class ModelConfig:
                 dcp_over_tp = (
                     decode_context_parallel_size // prefill_context_parallel_size
                 )
-                if tensor_parallel_size <= total_num_kv_heads:
+                replicas_per_head = tensor_parallel_size // total_num_kv_heads
+                spans_kv_heads = (
+                    replicas_per_head >= 1
+                    and dcp_over_tp > replicas_per_head
+                    and self._model_info.supports_multi_kv_head_dcp
+                )
+                if spans_kv_heads:
+                    if (
+                        tensor_parallel_size % total_num_kv_heads
+                        or dcp_over_tp % replicas_per_head
+                    ):
+                        raise ValueError(
+                            "DCP groups spanning KV heads require equal TP replication "
+                            "per KV head, with dcp_size // pcp_size a multiple of "
+                            f"the replicas per KV head ({replicas_per_head})."
+                        )
+                    # Each KV head partitions its queries among its own replicas.
+                    dcp_over_tp = replicas_per_head
+                elif tensor_parallel_size <= total_num_kv_heads:
                     raise ValueError(
                         "Decode context parallelism for GQA/MQA requires "
                         f"`--tensor-parallel-size` ({tensor_parallel_size}) to be "
@@ -1744,10 +1760,8 @@ class ModelConfig:
                         "`--decode-context-parallel-size`."
                     )
 
-                max_dcp_size = (
-                    tensor_parallel_size // total_num_kv_heads
-                ) * prefill_context_parallel_size
-                if decode_context_parallel_size > max_dcp_size:
+                max_dcp_size = replicas_per_head * prefill_context_parallel_size
+                if dcp_over_tp > replicas_per_head:
                     raise ValueError(
                         "`--decode-context-parallel-size` "
                         f"({decode_context_parallel_size}) exceeds the maximum "

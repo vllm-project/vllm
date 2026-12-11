@@ -4,7 +4,9 @@
 from `history`, not the caches: each row selects its K best keys, and the output
 is attention over them. Indexer keys are E2M1 with a 6 per block of 16: exact."""
 
+from itertools import accumulate
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -21,7 +23,7 @@ from vllm.config import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.models.nemotron_shortcut.nvidia import sdsa
-from vllm.models.nemotron_shortcut.nvidia.sdsa import backend, prefill
+from vllm.models.nemotron_shortcut.nvidia.sdsa import attention, backend, prefill
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE, SdsaConfig
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import nvfp4_split_data_scale
@@ -95,7 +97,9 @@ class SdsaFixture:
     """One SDSA layer set up as a worker does, with `history`: 3 requests' keys and
     values at every position, and 7 spare pages per request, as next to Mamba."""
 
-    def __init__(self, config, sdsa_config=NVFP4_KEYS, slack=0, lock=True) -> None:
+    def __init__(
+        self, config, sdsa_config=NVFP4_KEYS, slack=0, lock=True, prefix="test.sdsa"
+    ) -> None:
         self.config, self.sdsa, self.slack = config, sdsa_config, slack
         heads = config.model_config.get_num_attention_heads(config.parallel_config)
         tokens = config.scheduler_config.max_num_batched_tokens
@@ -108,7 +112,7 @@ class SdsaFixture:
                 sdsa_config=sdsa_config,
                 buffers=sdsa.allocate_sdsa_buffers(config, sdsa_config.top_k),
                 cache_config=config.cache_config,
-                prefix="test.sdsa",
+                prefix=prefix,
             )
             self.table = torch.randperm(pages, dtype=torch.int32).view(3, -1)
             position = torch.arange(length)
@@ -289,13 +293,13 @@ class SdsaFixture:
             columns = torch.arange(plan.unions.shape[1], device="cuda")
             chosen = columns < layer.valid_counts[batch, None]
             if plan.core == "union":
-                bits = layer.mask[query][:, columns // 32] >> columns % 32
+                bits = plan.mask[query][:, columns // 32] >> columns % 32
                 chosen &= (bits & 1) > 0
             slots = plan.unions[batch].long().clamp(min=0)
             positions = self.position_of_slot[slots].masked_fill(~chosen, 2**40)
             positions = positions.sort(1).values[:, : self.sdsa.top_k]
             selected[decodes + query] = positions.masked_fill(positions == 2**40, -1)
-        for buffer in (layer.topk_indices, layer.valid_counts, layer.mask):
+        for buffer in (layer.topk_indices, layer.valid_counts, self.builders[0].mask):
             buffer.fill_(-0x5A5A5A5B)
         return selected
 
@@ -322,6 +326,29 @@ def test_sdsa_matches_reference(
     monkeypatch.setattr(gsd, "_sync_check_enabled", True)
     gsd._install_copy_checkers()
     fixture.run([spec])
+
+
+@torch.inference_mode()
+def test_mtp_head_attends_with_its_own_union_masks(workspace_init) -> None:
+    """An MTP head takes the main model's prefill plan. With the union core,
+    it must attend with the mask rows of its own selections, not those of the
+    main model's layer that ran before it."""
+    config = SdsaConfig(top_k=512, indexer_dtype="bf16", prefill_core="union")
+    spec = SHAPES[2]  # prefill_over_cached_keys: each row selects 512 of its keys
+    # 32 heads: groups of 4 rows, whose mask rows differ between the layers.
+    worker = worker_config(32, 16384, spec.compute_num_tokens())
+    main = SdsaFixture(worker, config, lock=False)
+    head = SdsaFixture(worker, config, prefix="test.mtp")
+    inputs = main.step(spec)
+    with set_forward_context(main.metadata, worker, slot_mapping=main.slot_mapping):
+        main.layer(*inputs)
+    inputs = head.step(spec)  # another indexer query, so other selections
+    head.metadata = {
+        name: main.metadata[main_name]
+        for name, main_name in zip(head.names, main.names)
+    }
+    with set_forward_context(head.metadata, worker, slot_mapping=head.slot_mapping):
+        head.check(inputs, head.layer(*inputs))
 
 
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
@@ -602,3 +629,201 @@ def test_nvfp4_writer_and_conversion_roundtrip() -> None:
             / original.float().square().mean()
         ).sqrt()
         assert relative_rmse.item() < 0.14
+
+
+@pytest.mark.parametrize("top_k", [512, 2048])
+def test_sdsa_retains_logical_selections_before_prefill_union(top_k):
+    """Unpad tiled query rows without converting their keys to physical slots."""
+    positions = torch.arange(top_k, device="cuda", dtype=torch.int32)[None, :]
+    offsets = 7 * torch.arange(5, device="cuda", dtype=torch.int32)[:, None]
+    positions = (positions + offsets) % top_k
+    positions[:, -3:] = -1
+    query_rows = torch.tensor([-1, 2, 0, -1, 1], device="cuda", dtype=torch.int32)
+    expected = positions.clone()
+    storage = torch.full((4, top_k + 16), -99, device="cuda", dtype=torch.int32)
+    output = storage[:, 8 : 8 + top_k]
+    prefill._store_logical_topk[(5,)](
+        positions,
+        query_rows,
+        output,
+        positions.stride(0),
+        output.stride(0),
+        top_k,
+    )
+    torch.testing.assert_close(output[:3], expected[[2, 4, 1]])
+    assert (output[3] == -99).all()
+    assert (storage[:, :8] == -99).all() and (storage[:, -8:] == -99).all()
+
+
+@pytest.mark.parametrize("prefill_fused", [False, True])
+@pytest.mark.parametrize("prefill_core", ["union", "token"])
+@pytest.mark.parametrize("query_lens", [(3, 3), (1, 5), (129, 5)])
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@torch.inference_mode()
+def test_sdsa_mtp_reuses_last_query_selection_until_refresh(
+    query_lens, prefill_fused, prefill_core, kv_cache_dtype, workspace_init
+):
+    """Reuse logical selections, keep writing attention K/V, then refresh."""
+    config = SdsaConfig(
+        indexer_dtype="bf16",
+        prefill_core=prefill_core,
+        prefill_fused=prefill_fused,
+        mtp_include_draft_tokens=False,
+    )
+    fixture = SdsaFixture(
+        worker_config(16, 8192, sum(query_lens), kv_cache_dtype, drafts=3), config
+    )
+    layer = fixture.layer
+    impl = cast(backend.SdsaAttentionImpl, layer.core.impl)
+    layer.enable_mtp_index_sharing()
+    seq_lens = (4096, 6144)
+    inputs = fixture.step(BatchSpec(list(seq_lens), list(query_lens)))
+    with set_forward_context(
+        fixture.metadata, fixture.config, slot_mapping=fixture.slot_mapping
+    ):
+        layer(*inputs)
+    logical = layer.topk_indices[: sum(query_lens)].clone()
+    buffers = (layer.topk_indices, layer.valid_counts, fixture.builders[0].mask)
+    snapshots = [buffer.clone() for buffer in buffers]
+    selected = fixture.selected_positions(sum(query_lens))
+    for buffer, snapshot in zip(buffers, snapshots):
+        buffer.copy_(snapshot)
+    torch.testing.assert_close(logical.sort(1).values, selected.sort(1).values.int())
+
+    last = torch.tensor(list(accumulate(query_lens)), device="cuda") - 1
+    layer.compact_topk_indices(last)
+    frozen = logical[last]
+    layer.skip_topk = True
+    for step in (1, 2):
+        lengths = [length + step for length in seq_lens]
+        inputs = fixture.step(BatchSpec(lengths, [1, 1]))
+        if step == 2:
+            fixture.slots[1] = -1
+        old_core = fixture.kv_cache.clone()
+        old_indexer = layer.indexer_cache.kv_cache.clone()
+        with set_forward_context(
+            fixture.metadata, fixture.config, slot_mapping=fixture.slot_mapping
+        ):
+            output = layer(None, None, *inputs[2:])
+        torch.testing.assert_close(layer.topk_indices[:2], frozen)
+        assert torch.equal(layer.indexer_cache.kv_cache, old_indexer)
+        slots = fixture.slots[:2]
+        live = slots >= 0
+        core_rows = fixture.kv_cache.view(-1, 2 * HEAD)
+        expected_kv = torch.cat((inputs[3].flatten(1), inputs[4].flatten(1)), -1)
+        cached = core_rows.view(E4M3).float() if impl.fp8_kv else core_rows
+        if impl.fp8_kv:
+            cached *= torch.tensor([K_SCALE] * HEAD + [V_SCALE] * HEAD, device="cuda")
+        torch.testing.assert_close(
+            cached[slots[live]].float(),
+            expected_kv[live].float(),
+            **(dict(rtol=0.07, atol=0.001) if impl.fp8_kv else dict(rtol=0, atol=0)),
+        )
+        old_core.view(-1, 2 * HEAD)[slots[live]] = core_rows[slots[live]]
+        assert torch.equal(fixture.kv_cache, old_core)
+        selected_slots = fixture.slot[fixture.request[:, None], frozen.clamp(min=0)]
+        keys, values = cached[selected_slots].float().chunk(2, -1)
+        query = inputs[2].float()
+        if impl.fp8_kv:
+            query = (query / Q_SCALE).to(E4M3).float() * Q_SCALE
+        scores = query @ keys.transpose(1, 2) * impl.scale
+        scores.masked_fill_(frozen[:, None] < 0, -torch.inf)
+        torch.testing.assert_close(
+            output.float(),
+            scores.softmax(-1) @ values,
+            **(
+                dict(rtol=0.06, atol=0.08)
+                if impl.fp8_kv
+                else dict(rtol=0.02, atol=0.01)
+            ),
+        )
+
+    layer.skip_topk = False
+    inputs = fixture.step(BatchSpec([length + 3 for length in seq_lens], [1, 1]))
+    scratch = layer.prefill_topk_indices.clone()
+    with set_forward_context(
+        fixture.metadata, fixture.config, slot_mapping=fixture.slot_mapping
+    ):
+        output = layer(*inputs)
+    fixture.check(inputs, output)
+    torch.testing.assert_close(layer.prefill_topk_indices, scratch)
+
+
+@pytest.mark.parametrize("top_k", [512, 2048])
+@pytest.mark.parametrize("route", ["dense", "fused", "split"])
+@pytest.mark.parametrize("rows_per_request", [1, 4])
+@torch.inference_mode()
+def test_sdsa_shared_mtp_keeps_new_keys(route, rows_per_request, top_k) -> None:
+    """Graph replays fill spare slots, then evict oldest logical keys, once."""
+    rows = 5 * rows_per_request
+    history = torch.randperm(top_k, generator=torch.Generator().manual_seed(0))
+    initial = torch.full((rows, top_k), -1, dtype=torch.int32)
+    lengths = (
+        torch.tensor(
+            [5, top_k + 2, -rows_per_request, top_k + 10, top_k - 1],
+            dtype=torch.int32,
+        )
+        + rows_per_request
+    )
+    for row in range(rows):
+        request = row // rows_per_request
+        if request == 0:
+            initial[row, :5] = torch.tensor([2, 0, 4, 1, 3])
+        elif request in (1, 2):
+            initial[row] = history
+        elif request == 3:
+            initial[row, 0] = (
+                lengths[request] - rows_per_request + row % rows_per_request
+            )
+        else:
+            initial[row, : top_k - 1] = torch.arange(top_k - 2, -1, -1)
+    # Offset views exercise unaligned pointers and a non-contiguous row stride.
+    storage = torch.full((rows + 2, top_k + 1), -2, dtype=torch.int32, device="cuda")
+    indices = storage[1:-1, :top_k]
+    indices.copy_(initial)
+    dense = (
+        None if route == "fused" else torch.zeros(5, dtype=torch.int32, device="cuda")
+    )
+    fused = (
+        None if route == "dense" else torch.zeros(5, dtype=torch.int32, device="cuda")
+    )
+
+    def update():
+        attention._include_mtp_draft_token[(rows,)](
+            indices, dense, fused, indices.stride(0), rows_per_request, top_k
+        )
+
+    update()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        update()
+    selected = [[key for key in row if key >= 0] for row in initial.tolist()]
+    use_fused = torch.arange(5) % 2 == 1
+    for step in range(4):
+        current = lengths + step
+        current[2] = 0  # graph padding must remain unchanged
+        if dense is not None:
+            dense.copy_(
+                current.masked_fill(use_fused, 0) if route == "split" else current
+            )
+        if fused is not None:
+            fused.copy_(
+                current.masked_fill(~use_fused, 0) if route == "split" else current
+            )
+        for row, keys in enumerate(selected):
+            position = int(current[row // rows_per_request]) - rows_per_request
+            position += row % rows_per_request
+            if position >= 0 and position not in keys:
+                if len(keys) == top_k:
+                    keys.remove(min(keys))
+                keys.append(position)
+        graph.replay()
+        # Replaying the same position twice must not insert it twice or evict twice.
+        graph.replay()
+        expected = torch.tensor(
+            [keys + [-1] * (top_k - len(keys)) for keys in selected], dtype=torch.int32
+        )
+        assert torch.equal(indices.cpu().sort(1).values, expected.sort(1).values)
+    assert bool((storage[0] == -2).all() & (storage[-1] == -2).all())
+    assert bool((storage[:, -1] == -2).all())

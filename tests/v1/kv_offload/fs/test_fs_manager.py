@@ -25,7 +25,9 @@ from vllm.v1.kv_offload.fs.manager import FSOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 _CTX = ReqContext(req_id="r1")
-_STEP_END = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+_STEP_END = ScheduleEndContext(
+    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+)
 _TRIGGER = StoreTrigger.ON_COMPUTE
 
 

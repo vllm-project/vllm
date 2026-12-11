@@ -321,7 +321,7 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
 
         # Track original modality for vision_chunk items
         if use_vision_chunk:
-            self._items_by_modality[input_modality].append(item)  # type: ignore
+            self._items_by_modality[input_modality].append(item)
             self._modality_order["vision_chunk"].append(original_modality)
         else:
             self._items_by_modality[original_modality].append(item)

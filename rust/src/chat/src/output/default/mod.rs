@@ -197,6 +197,7 @@ mod tests {
             response_template,
             tool_call_parser,
             reasoning_parser,
+            &crate::registry::builtin(),
         )?;
         DefaultChatOutputProcessor::new(request, &parsers, tool_strict_level)
     }
@@ -628,7 +629,7 @@ mod tests {
     #[test]
     fn explicit_beam_uses_the_model_response_template() {
         let beam = ParserSelection::Explicit("beam".to_string());
-        crate::parser::validate_parser_overrides(&beam, &beam).unwrap();
+        crate::registry::builtin().validate_parser_overrides(&beam, &beam).unwrap();
         assert!(keeps_special_tokens("other-model", &loaded_template(), &beam, &beam).unwrap());
 
         let error =
@@ -674,9 +675,12 @@ mod tests {
     #[test]
     fn auto_selects_qwen4_parsers() {
         let auto = ParserSelection::Auto;
-        assert_eq!(auto.resolve_tool_name("Qwen/Qwen4-35B-A3B"), Some("qwen4"));
         assert_eq!(
-            auto.resolve_reasoning_name("Qwen/Qwen4-35B-A3B"),
+            crate::registry::builtin().resolve_tool_parser(&auto, "Qwen/Qwen4-35B-A3B"),
+            Some("qwen4")
+        );
+        assert_eq!(
+            crate::registry::builtin().resolve_reasoning_parser(&auto, "Qwen/Qwen4-35B-A3B"),
             Some("qwen4")
         );
 

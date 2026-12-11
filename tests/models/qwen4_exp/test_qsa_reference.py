@@ -25,6 +25,7 @@ from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4 as qsa_nvfp4_ops
+from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
@@ -52,6 +53,10 @@ requires_sm89 = pytest.mark.skipif(
 requires_primts_nvfp4 = pytest.mark.skipif(
     current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
+)
+requires_triton_nvfp4 = pytest.mark.skipif(
+    not current_platform.has_device_capability(110),
+    reason="QSA uses the Triton NVFP4 kernel on SM11x-12x only",
 )
 
 
@@ -493,6 +498,16 @@ def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
         assert (packed[~written] == 0xFF).all()
 
 
+def _dequantize_nvfp4(cache):
+    data, scales = cache.split([128, 16], dim=-1)
+    codes = torch.stack((data & 15, data >> 4), dim=-1).flatten(-2).long()
+    grid = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")
+    values = grid[codes & 7] * torch.where(codes & 8 != 0, -1, 1)
+    return (
+        values * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
+    ).to(torch.bfloat16)
+
+
 @pytest.fixture
 def nvfp4_reader_inputs():
     """Strided K/V pages and selections with empty, full, and partial blocks."""
@@ -505,17 +520,6 @@ def nvfp4_reader_inputs():
             96, 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen
         )
         qsa_nvfp4_ops.qsa_store_nvfp4_cache(cache, slots, rows)
-
-    def dequantize(cache):
-        data, scales = cache.split([128, 16], dim=-1)
-        codes = torch.stack((data & 15, data >> 4), dim=-1).flatten(-2).long()
-        grid = torch.tensor(
-            [0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda", dtype=torch.float32
-        )
-        values = grid[codes & 7] * torch.where(codes & 8 != 0, -1, 1)
-        return (
-            values * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
-        ).to(torch.bfloat16)
 
     positions = torch.tensor([2, 3, 4, 5, 6, 31, 32, 33], device="cuda")
     # The indexer fills min(visible blocks, top-k) distinct IDs before padding.
@@ -551,8 +555,8 @@ def nvfp4_reader_inputs():
         cache=backing,
         k=k,
         v=v,
-        decoded_k=dequantize(k),
-        decoded_v=dequantize(v),
+        decoded_k=_dequantize_nvfp4(k),
+        decoded_v=_dequantize_nvfp4(v),
         table=torch.tensor([[3, 0, 5], [2, 4, 1]], device="cuda", dtype=torch.int32),
         token_to_req=torch.tensor([0] * 5 + [1] * 3, device="cuda", dtype=torch.int32),
         positions=positions,
@@ -690,6 +694,51 @@ def test_qsa_nvfp4_readers_match_reference_and_graph(is_prefill, nvfp4_reader_in
     )
 
 
+@requires_qsa_kernels
+@requires_triton_nvfp4
+@pytest.mark.parametrize("num_rows", [1, 8, 64, 256])
+def test_qsa_nvfp4_triton_correctness(num_rows):
+    """The Triton NVFP4 kernel matches dense attention over the dequantized
+    cache, split-K and single-split, with padded selections."""
+    gen = torch.Generator(device="cuda").manual_seed(29)
+    num_pages, block_topk = 64, 64
+    backing = torch.empty(num_pages, 2, 16, 288, device="cuda", dtype=torch.uint8)
+    k, v = backing.transpose(1, 2).split(144, dim=-1)
+    slots = torch.arange(num_pages * 16, device="cuda")
+    for cache in (k, v):
+        rows = torch.randn(
+            slots.numel(), 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen
+        )
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(cache, slots, rows)
+    table = torch.randperm(num_pages, device="cuda", generator=gen).int().view(2, 32)
+    token_to_req = torch.arange(num_rows, device="cuda", dtype=torch.int32) % 2
+    positions = torch.randint(300, 512, (num_rows,), device="cuda", generator=gen)
+    # Distinct visible blocks, valid entries first; row 0 is half padding.
+    scores = torch.rand(num_rows, 128, device="cuda", generator=gen)
+    visible = torch.arange(128, device="cuda") < ((positions + 1) // 4)[:, None]
+    blocks = scores.masked_fill(~visible, -1).topk(block_topk).indices.int()
+    blocks[0, block_topk // 2 :] = -1
+    q, gate = torch.randn(
+        2, num_rows, 16, 256, device="cuda", dtype=torch.bfloat16, generator=gen
+    )
+    out = torch.empty_like(q)
+    qsa_nvfp4_triton(q, k, v, blocks, table, token_to_req, positions, 4, out, gate)
+    logical = _expand_qsa_indices_reference(
+        blocks, positions, positions + 1, 4, 4 * block_topk
+    )
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        _dequantize_nvfp4(k),
+        _dequantize_nvfp4(v),
+        logical,
+        table,
+        token_to_req,
+        256**-0.5,
+    )
+    expected = (expected.float() * torch.sigmoid(gate.float())).to(expected.dtype)
+    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+
 def _make_nvfp4_mtp(tmp_path, share_topk):
     from transformers import Qwen4ExpConfig
 
@@ -740,8 +789,12 @@ def _make_nvfp4_mtp(tmp_path, share_topk):
 
 @pytest.fixture
 def nvfp4_owner(tmp_path, dist_init):
-    if current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("PrimTS NVFP4 requires SM100, SM103, or SM107")
+    if current_platform.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    ) and not current_platform.has_device_capability(110):
+        pytest.skip("The QSA owner serves NVFP4 on SM100, SM103, SM107 or SM11x-12x")
     config, mtp = _make_nvfp4_mtp(tmp_path, False)
     return config, mtp.layers[0].self_attn
 
@@ -805,6 +858,19 @@ def _nvfp4_owner_runner(data, primts_metadata, seq_lens, is_prefill, out, nvfp4_
             )
 
     return run
+
+
+@requires_qsa_kernels
+@requires_triton_nvfp4
+def test_qsa_nvfp4_triton_owner_correctness(nvfp4_reader_inputs, nvfp4_owner):
+    """The owner layer serves NVFP4 KV on SM12x."""
+    data = nvfp4_reader_inputs
+    out = torch.empty_like(data["q"])
+    seq_lens = torch.tensor([7, 34], device="cuda", dtype=torch.int32)
+    _nvfp4_owner_runner(data, None, seq_lens, False, out, nvfp4_owner)()
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
 
 
 @requires_qsa_kernels

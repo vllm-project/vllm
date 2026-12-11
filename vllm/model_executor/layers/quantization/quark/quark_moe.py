@@ -258,7 +258,7 @@ class QuarkMoEMethod(FusedMoEMethodBase):
 
     @staticmethod
     def get_moe_method(
-        quant_config: "QuarkConfig",  # type: ignore # noqa E501 # noqa F821
+        quant_config: "QuarkConfig",  # noqa E501 # noqa F821
         module: RoutedExperts,
         method_cls: type["QuarkMoEMethod"],
         weight_quant_key: QuantKey | None,
@@ -334,7 +334,7 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
         weight_config: dict[str, Any],
         pack_method: str,
         moe: FusedMoEConfig,
-        quant_config: "QuarkConfig | None" = None,  # type: ignore # noqa F821
+        quant_config: "QuarkConfig | None" = None,  # noqa F821
     ):
         super().__init__(moe, weight_quant_key, activation_quant_key)
 
@@ -1617,21 +1617,6 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
 
         self.static_input_scales = activation_quant_key == kFp8StaticTensorSym
 
-        # Select backend based on OCP MX scheme
-        if self.ocp_mx_scheme == "w_mxfp4":
-            # W4A16: weight-only MXFP4
-            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(moe)
-        elif self.ocp_mx_scheme == "w_mxfp4_a_fp8" and self.static_input_scales:
-            # W4A8: MXFP4 weights + static FP8 activations
-            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
-                moe, activation_key=kFp8StaticTensorSym
-            )
-        elif self.ocp_mx_scheme == "w_mxfp4_a_mxfp4":
-            # W4A4: MXFP4 weights + MXFP4 activations
-            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
-                moe, activation_key=kMxfp4Dynamic
-            )
-
         # Validation for unsupported schemes
         if any(
             self.ocp_mx_scheme.endswith(a_scheme)
@@ -1653,6 +1638,11 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         self.model_type = getattr(
             get_current_vllm_config().model_config.hf_config, "model_type", None
         )
+
+        if self.ocp_mx_scheme in ("w_mxfp4", "w_mxfp4_a_mxfp4", "w_mxfp4_a_fp8"):
+            self.mxfp4_backend, self.experts_cls = select_mxfp4_moe_backend(
+                moe, activation_key=activation_quant_key
+            )
 
         # If no native backend available, use emulation.
         if self.mxfp4_backend is Mxfp4MoeBackend.NONE:
@@ -2207,7 +2197,7 @@ class QuarkNvfp4MoEMethod(QuarkMoEMethod):
     def __init__(
         self,
         moe: FusedMoEConfig,
-        quant_config: "QuarkConfig",  # type: ignore # noqa E501 # noqa F821
+        quant_config: "QuarkConfig",  # noqa E501 # noqa F821
         activation_quant_key: QuantKey | None,
     ):
         super().__init__(moe, kNvfp4Static, activation_quant_key)

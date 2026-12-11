@@ -48,6 +48,10 @@ pub(in crate::routes) struct MessagesRequest {
 }
 
 impl MessagesRequest {
+    pub(in crate::routes) fn model(&self) -> &str {
+        &self.input.model
+    }
+
     pub(super) fn media_modalities(&self) -> impl Iterator<Item = MmModality> + '_ {
         self.input.messages.iter().filter_map(|message| {
             let InputMessage::User {
@@ -218,7 +222,7 @@ pub(super) struct ToolChoice {
     #[serde(flatten)]
     pub(super) kind: ToolChoiceKind,
     #[serde(default)]
-    pub(super) disable_parallel_tool_use: bool,
+    pub(super) disable_parallel_tool_use: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

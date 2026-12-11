@@ -314,7 +314,7 @@ class LoRAModel:
             # in the model it won’t error and model will be trained with A, B
             # loraified. C won’t exist in the safetensor but it will exist in
             # the target_modules of the adapter_config.json.
-            with safetensors.safe_open(lora_tensor_path, framework="pt") as f:  # type: ignore
+            with safetensors.safe_open(lora_tensor_path, framework="pt") as f:
                 # Load tensors if there are only expected modules.
                 cls._validate_lora_modules(
                     f.keys(),

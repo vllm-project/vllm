@@ -2,18 +2,26 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use thiserror_ext::AsReport as _;
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
 
-use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
+use super::{
+    ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext, tool_call_arguments_or_empty,
+};
 use crate::EffortValue;
 use crate::error::{Error, Result};
 use crate::reasoning::ReasoningControl;
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool};
 use crate::{AssistantContentBlock, AssistantToolCall};
+
+/// Config `model_type` of Inkling2 checkpoints.
+pub(crate) const INKLING2_MODEL_TYPE: &str = "inkling2";
+/// Config `model_type` of looped Inkling2 checkpoints.
+pub(crate) const INKLING2_LOOP_MODEL_TYPE: &str = "inkling2_loop";
 
 const MESSAGE_USER: &str = "<|message_user|>";
 const MESSAGE_MODEL: &str = "<|message_model|>";
@@ -362,6 +370,18 @@ impl InklingChatRenderer {
             self.write_text_block(out, role_token_id, Some(tool_name), &text)?;
         }
         Ok(())
+    }
+
+    pub fn create(ctx: RendererContext<'_>) -> Result<DynChatRenderer> {
+        let renderer = if matches!(
+            ctx.model_type,
+            INKLING2_MODEL_TYPE | INKLING2_LOOP_MODEL_TYPE
+        ) {
+            Self::new_inkling2(ctx.tokenizer, ctx.default_chat_template_kwargs)?
+        } else {
+            Self::new(ctx.tokenizer, ctx.default_chat_template_kwargs)?
+        };
+        Ok(Arc::new(renderer))
     }
 }
 

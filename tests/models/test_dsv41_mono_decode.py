@@ -26,6 +26,7 @@ class _Runner:
     def __init__(self):
         self.calls = []
         self.draft = None
+        self.plain_fp8_kv = False
         self.merge = False
 
     def merges(self, rows):
@@ -113,8 +114,9 @@ def run(monkeypatch):
         monkeypatch.setattr(md, "is_forward_context_available", lambda: True)
         monkeypatch.setattr(md, "get_forward_context", lambda: fc)
 
-        def pick(device, draft=None):
+        def pick(device, draft=None, plain_fp8_kv=False):
             runner.draft = draft
+            runner.plain_fp8_kv = plain_fp8_kv
             return runner
 
         monkeypatch.setattr(md, "_mono_runner", pick)
@@ -498,7 +500,7 @@ def _decoder_layer(engram=None, routing=TARGET_ROUTING, **attn):
         | {name: _linear() for name in md.ATTN_LINEARS_942}
         | attn
     )
-    backend = Mxfp4MoeBackend.AITER_MXFP4_BF16
+    backend = Mxfp4MoeBackend.AITER_MXFP4_MXFP8
     # On gfx942, create wraps process_weights_after_loading to copy the experts.
     quant_method = SimpleNamespace(
         mxfp4_backend=backend,
@@ -569,6 +571,33 @@ def test_layers_take_whole_or_ffn_launch(monkeypatch, layer, path):
     assert got == path
 
 
+@pytest.mark.parametrize(
+    "layer, path",
+    [
+        (_decoder_layer(kv_cache_dtype="fp8_e4m3"), "whole"),
+        (_decoder_layer(kv_cache_dtype="fp8_e4m3", compress_ratio=0), "whole"),
+        (
+            _decoder_layer(
+                kv_cache_dtype="fp8_e4m3", compressor=object(), indexer=_indexer()
+            ),
+            "whole",
+        ),
+        (_decoder_layer(kv_cache_dtype="fp8_e4m3", kv_mxfp8=True), "ffn"),
+        (_decoder_layer(kv_cache_dtype="fp8_e4m3", compressor=object()), "ffn"),
+    ],
+    ids=["standard", "window", "kv-source", "mxfp8-record", "compressor-only"],
+)
+def test_plain_fp8_kv_layers(monkeypatch, layer, path):
+    """A plain fp8 KV cache (--kv-cache-dtype fp8_e4m3) takes the whole-layer
+    kernels on gfx950 too; every layer, the FFN-only ones included, records it
+    for the runner the layers share."""
+    _deployment(monkeypatch)
+    mono = md.MonoDecodeLayer.create(layer, _config(cache_dtype="fp8_e4m3"))
+    got = None if mono is None else "ffn" if mono.ffn_only else "whole"
+    assert got == path
+    assert mono is not None and mono.plain_fp8_kv
+
+
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
 def test_decode_step_runs_ffn_launch(run, mode):
     out, calls = run(mode, ffn_only=True, metadata={"swa": _swa()})
@@ -600,7 +629,7 @@ def test_other_steps_reduce_wo_b_themselves(run, case):
     assert out is None and not calls
 
 
-def _config(monokernel=True, **parallel):
+def _config(monokernel=True, cache_dtype="auto", **parallel):
     parallel = (
         dict(enable_expert_parallel=False, enable_eplb=False, data_parallel_size=1)
         | parallel
@@ -615,6 +644,7 @@ def _config(monokernel=True, **parallel):
         ),
         parallel_config=SimpleNamespace(**parallel),
         kernel_config=SimpleNamespace(monokernel=monokernel),
+        cache_config=SimpleNamespace(cache_dtype=cache_dtype),
     )
 
 
@@ -719,7 +749,7 @@ def _mxfp4_activation_experts():
         (dict(parallel=dict(data_parallel_size=2)), "no expert"),
         (dict(parallel=dict(enable_eplb=True)), "no expert"),
         (dict(a4w4=True), "A8W4"),
-        (dict(layer=_other_backend), "AITER_MXFP4_BF16"),
+        (dict(layer=_other_backend), "AITER_MXFP4_MXFP8"),
         (dict(cus=128), "256 compute units"),
         (
             dict(cdna=3, layer=_fp8_experts),
@@ -816,6 +846,15 @@ def test_gfx942_layers(monkeypatch, layer, kind):
     assert _kind(md.MonoDecodeLayer.create(layer, _config())) == kind
 
 
+def test_gfx942_plain_fp8_kv_takes_ffn_launch(monkeypatch):
+    """Plain fp8 rows are served on gfx950 only: on gfx942 such a layer keeps
+    vLLM's attention and runs the FFN launch, on a runner without plain_fp8_kv."""
+    _deployment(monkeypatch, cdna=3, tp=4)
+    layer = _decoder_layer(kv_cache_dtype="fp8_e4m3")
+    mono = md.MonoDecodeLayer.create(layer, _config(cache_dtype="fp8_e4m3"))
+    assert mono is not None and _kind(mono) == "ffn top 6" and not mono.plain_fp8_kv
+
+
 def test_gfx942_tp2_runs_vllm_path(monkeypatch):
     """The gfx942 kernels are built for TP4 only. At TP2 every layer runs
     vLLM's path, and that is not an error."""
@@ -825,7 +864,7 @@ def test_gfx942_tp2_runs_vllm_path(monkeypatch):
 
 def test_gfx942_takes_any_moe_backend(monkeypatch):
     """The gfx942 kernels read their own copies of the experts, made before
-    vLLM's MoE backend converts them, so a backend other than AITER_MXFP4_BF16
+    vLLM's MoE backend converts them, so a backend other than AITER_MXFP4_MXFP8
     is not an error there."""
     _deployment(monkeypatch, cdna=3, tp=4)
     assert _kind(md.MonoDecodeLayer.create(_other_backend(), _config())) == "whole"

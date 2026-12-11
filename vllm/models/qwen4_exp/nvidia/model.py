@@ -99,10 +99,6 @@ from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
 
-# Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
-# TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
-_QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
-
 
 def without_modelopt_fp4(
     quant_config: QuantizationConfig | None,
@@ -312,7 +308,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 reduce_results=not self.use_hc_sequence_parallel,
                 overlap_ba_proj=True,
             )
-        elif layer_type in _QSA_LAYER_TYPES:
+        elif layer_type == "indexed_attention":
             use_qsa = getattr(config, "indexer_n_heads", None) is not None
             if not use_qsa:
                 self.self_attn = Qwen3NextAttention(
@@ -410,7 +406,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
-        elif self.layer_type in _QSA_LAYER_TYPES:
+        elif self.layer_type == "indexed_attention":
             attn_out = self.self_attn(
                 hidden_states=block_input,
                 positions=positions,
@@ -510,7 +506,7 @@ class Qwen4ExpModel(nn.Module):
         self._qsa_layer_ids = frozenset(
             layer_idx
             for layer_idx, layer_type in enumerate(config.layer_types)
-            if layer_type in _QSA_LAYER_TYPES
+            if layer_type == "indexed_attention"
             and getattr(config, "indexer_n_heads", None) is not None
         )
         # Reserved for all QSA layers to reuse; on the model, not a local, so

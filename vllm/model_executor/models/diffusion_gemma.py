@@ -18,20 +18,25 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
 from torch import nn
-from torch.nn import functional as F
 from transformers import AutoModel, DiffusionGemmaConfig
 
-from vllm.config import VllmConfig
-from vllm.config.compilation import CUDAGraphMode
+from vllm import envs, ir
+from vllm.config import VllmConfig, get_cached_compilation_config
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.model_executor.layers.activation import GeluAndMul
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    ReplicatedLinear,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -99,25 +104,72 @@ class DiffusionGemmaSelfConditioning(nn.Module):
     """
 
     def __init__(
-        self, hidden_size: int, self_conditioning_size: int, eps: float = 1e-6
+        self,
+        hidden_size: int,
+        self_conditioning_size: int,
+        eps: float = 1e-6,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
     ):
         super().__init__()
         self.pre_norm = RMSNorm(hidden_size, eps=eps)
         self.post_norm = RMSNorm(hidden_size, eps=eps, has_weight=False)
-        self.gate_proj = nn.Linear(hidden_size, self_conditioning_size, bias=False)
-        self.up_proj = nn.Linear(hidden_size, self_conditioning_size, bias=False)
-        self.down_proj = nn.Linear(self_conditioning_size, hidden_size, bias=False)
+        self.gate_up_proj = MergedColumnParallelLinear(
+            input_size=hidden_size,
+            output_sizes=[self_conditioning_size] * 2,
+            bias=False,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "gate_up_proj"),
+            return_bias=False,
+            disable_tp=True,
+        )
+        self.act_fn = GeluAndMul(approximate="tanh")
+        self.down_proj = ReplicatedLinear(
+            input_size=self_conditioning_size,
+            output_size=hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "down_proj"),
+            return_bias=False,
+        )
+        compilation_config = get_cached_compilation_config()
+        self._run: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+        if (
+            compilation_config.mode != CompilationMode.NONE
+            and compilation_config.backend != "eager"
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            self._run = torch.compile(
+                self._forward_impl,
+                dynamic=True,
+                backend=current_platform.simple_compile_backend,
+            )
+        else:
+            self._run = self._forward_impl
+
+    def _forward_impl(
+        self,
+        inputs_embeds: torch.Tensor,
+        soft_embeds: torch.Tensor,
+    ) -> torch.Tensor:
+        # Unwrap vLLM IR ops so Inductor can trace and fuse pre_norm / post_norm
+        # here (self-conditioning runs in prepare_inputs outside VllmBackend).
+        with ir.enable_torch_wrap(False):
+            if soft_embeds.dtype != inputs_embeds.dtype:
+                soft_embeds = soft_embeds.to(inputs_embeds.dtype)
+            x = self.pre_norm(soft_embeds)
+            x = self.act_fn(self.gate_up_proj(x))
+            sc_signal = self.down_proj(x)
+            return self.post_norm(inputs_embeds + sc_signal)
 
     def forward(
         self,
         inputs_embeds: torch.Tensor,
         soft_embeds: torch.Tensor,
     ) -> torch.Tensor:
-        x = self.pre_norm(soft_embeds)
-        sc_signal = self.down_proj(
-            F.gelu(self.gate_proj(x), approximate="tanh") * self.up_proj(x)
-        )
-        return self.post_norm(inputs_embeds + sc_signal)
+        if inputs_embeds.numel() == 0:
+            return inputs_embeds.clone()
+        return self._run(inputs_embeds, soft_embeds)
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +219,10 @@ class DiffusionGemmaForConditionalGeneration(
             "model.encoder.language_model.": "model.",
             "model.encoder.vision_tower.": "vision_tower.",
             "model.encoder.embed_vision.": "embed_vision.",
+        },
+        orig_to_new_stacked={
+            "self_conditioning.gate_proj.": ("self_conditioning.gate_up_proj.", 0),
+            "self_conditioning.up_proj.": ("self_conditioning.gate_up_proj.", 1),
         },
     )
 
@@ -274,6 +330,7 @@ class DiffusionGemmaForConditionalGeneration(
             hidden_size=text_config.hidden_size,
             self_conditioning_size=sc_size,
             eps=getattr(text_config, "rms_norm_eps", 1e-6),
+            prefix=maybe_prefix(prefix, "self_conditioning"),
         )
 
         # Only CUDA and ROCm launch these kernels; elsewhere the sampler runs
@@ -477,6 +534,78 @@ def _store_self_conditioning(
     # self-conditioning.
     keep = keep[:, None, None] & ~pin_mask[decode_slots, :, None]
     sc_embeds[decode_slots] = (soft_embeds * normalizer * keep).to(sc_embeds.dtype)
+
+
+def _apply_self_conditioning(
+    sc_module: DiffusionGemmaSelfConditioning,
+    decode_slots_np: np.ndarray,
+    decode_idx_np: np.ndarray,
+    query_start_loc_np: np.ndarray,
+    inputs_embeds: torch.Tensor,
+    sc_embeds: torch.Tensor,
+) -> None:
+    """Apply self-conditioning MLP to every decode request's canvas span.
+
+    Uses CPU metadata only (no GPU syncs) and batches all decode requests into
+    a single MLP call.
+    """
+    n_dec = len(decode_slots_np)
+    if n_dec == 0:
+        return
+    cl, h = sc_embeds.shape[1], sc_embeds.shape[-1]
+    starts = query_start_loc_np[decode_idx_np]
+    ends = query_start_loc_np[decode_idx_np + 1]
+    lengths = ends - starts
+    out_of_bounds = (lengths < 0) | (lengths > cl)
+    if bool(out_of_bounds.any()):
+        bad = int(np.flatnonzero(out_of_bounds)[0])
+        raise RuntimeError(
+            f"Self-conditioning span length {int(lengths[bad])} out of bounds "
+            f"for canvas length {cl} (slot {int(decode_slots_np[bad])})"
+        )
+
+    if n_dec == 1:
+        soft = sc_embeds[int(decode_slots_np[0]), : int(lengths[0])]
+    elif bool((lengths == cl).all()):
+        if bool((np.diff(decode_slots_np) == 1).all()):
+            s0 = int(decode_slots_np[0])
+            soft = sc_embeds[s0 : s0 + n_dec].reshape(n_dec * cl, h)
+        else:
+            slots_list = decode_slots_np.tolist()
+            slots_t = (
+                torch.tensor(slots_list, dtype=torch.long, device=sc_embeds.device)
+                if sc_embeds.device.type == "cpu"
+                else async_tensor_h2d(
+                    slots_list, dtype=torch.long, device=sc_embeds.device
+                )
+            )
+            soft = sc_embeds.index_select(0, slots_t).reshape(n_dec * cl, h)
+    else:
+        soft = torch.cat(
+            [
+                sc_embeds[slot, :ln]
+                for slot, ln in zip(
+                    decode_slots_np.tolist(), lengths.tolist(), strict=True
+                )
+            ],
+            dim=0,
+        )
+
+    if bool((starts[1:] == ends[:-1]).all()):
+        span = slice(int(starts[0]), int(ends[-1]))
+        inputs_embeds[span] = sc_module(inputs_embeds[span], soft)
+        return
+
+    spans = [
+        slice(int(s), int(e))
+        for s, e in zip(starts.tolist(), ends.tolist(), strict=True)
+    ]
+    inp_cat = torch.cat([inputs_embeds[sp] for sp in spans], dim=0)
+    out_cat = sc_module(inp_cat, soft)
+    for sp, chunk in zip(
+        spans, torch.split(out_cat, lengths.tolist(), dim=0), strict=True
+    ):
+        inputs_embeds[sp] = chunk
 
 
 class DiffusionGemmaRequestStates:
@@ -855,29 +984,6 @@ class DiffusionGemmaModelState(ModelState):
         self._pending_mm_embeds = (mm_embeds, is_mm_embed)
         return None
 
-    def _apply_self_conditioning(
-        self,
-        decode_slots_np: np.ndarray,
-        decode_idx_np: np.ndarray,
-        query_start_loc_np: np.ndarray,
-        inputs_embeds: torch.Tensor,
-        sc_embeds: torch.Tensor,
-    ) -> None:
-        # One self-conditioning MLP call per decode request, over that request's
-        # query span [start, end) = its canvas. The span is the full canvas (CL)
-        # or, for the final canvas truncated near max_model_len, fewer than CL
-        # positions. sc_embeds already holds probs @ embed_weight from the prior
-        # denoise step, masked to zero by the sampler for slots not denoising
-        # this step; only the MLP runs here. CPU metadata -> no GPU syncs.
-        for slot, idx in zip(decode_slots_np.tolist(), decode_idx_np.tolist()):
-            start = int(query_start_loc_np[idx])
-            end = int(query_start_loc_np[idx + 1])
-            canvas = slice(start, end)
-            soft = sc_embeds[slot, : end - start]
-            inputs_embeds[canvas] = self.model.self_conditioning(
-                inputs_embeds[canvas], soft.to(inputs_embeds.dtype)
-            )
-
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         states = self.diffusion_states
         num_tokens = input_batch.num_tokens
@@ -913,7 +1019,8 @@ class DiffusionGemmaModelState(ModelState):
             states.step_allowed = states.batch_allowed(
                 slots_np[is_decode_indices_np].tolist()
             )
-            self._apply_self_conditioning(
+            _apply_self_conditioning(
+                cast(DiffusionGemmaSelfConditioning, self.model.self_conditioning),
                 slots_np[is_decode_indices_np],
                 is_decode_indices_np,
                 input_batch.query_start_loc_np,

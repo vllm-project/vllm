@@ -11,6 +11,7 @@ from typing_extensions import override
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
     LoadStoreSpec,
@@ -38,13 +39,16 @@ from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.retention import RetentionLeases
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
+logger = init_logger(__name__)
+
+# How many finished req_ids to remember for detecting late accesses.
+_MAX_RECENTLY_FINISHED_REQ_IDS = 1024
+
 
 @dataclass(slots=True)
 class _RequestCacheAccess:
     """Cache keys observed by one request, grouped in prefix order."""
 
-    owner: object
-    cache_generation: int
     key_groups: dict[int, list[OffloadKey]] = field(default_factory=dict)
     seen_keys: set[OffloadKey] = field(default_factory=set)
     inserted_keys: set[OffloadKey] = field(default_factory=set)
@@ -54,7 +58,6 @@ class _RequestCacheAccess:
     # per request: a retry of a failed offer, or a re-offer after preemption,
     # is not another use of the content.
     counted_keys: set[OffloadKey] = field(default_factory=set)
-    finished: bool = False
 
 
 class CPUOffloadingManager(OffloadingManager):
@@ -99,8 +102,13 @@ class CPUOffloadingManager(OffloadingManager):
         self.max_tracker_size: int = max_tracker_size
         self.stores_skipped_in_current_batch: int = 0
         self.allocation_sizes_in_current_batch: list[int] = []
+        # Unfinished requests' cache accesses, by req_id. Dropped when the
+        # request finishes or the cache is reset. A req_id is assumed unique
+        # for the lifetime of its request.
+        self._request_accesses: dict[str, _RequestCacheAccess] = {}
+        # Recently finished req_ids, oldest first.
+        self._finished_req_ids: OrderedDict[str, None] = OrderedDict()
         self._chunk_stats = OffloadingConnectorStats()
-        self._cache_generation = 0
 
         self._retention = RetentionLeases(self._policy)
 
@@ -170,16 +178,17 @@ class CPUOffloadingManager(OffloadingManager):
             self.counts[key] = 1
 
     def _get_request_cache_access(self, req_context: ReqContext) -> _RequestCacheAccess:
-        state = req_context.get_state(_RequestCacheAccess)
-        if (
-            state is None
-            or state.owner is not self
-            or state.cache_generation != self._cache_generation
-        ):
-            state = _RequestCacheAccess(
-                owner=self, cache_generation=self._cache_generation
-            )
-            req_context.set_state(state)
+        state = self._request_accesses.get(req_context.req_id)
+        if state is None:
+            if req_context.req_id in self._finished_req_ids:
+                del self._finished_req_ids[req_context.req_id]
+                logger.warning(
+                    "Request %s used the CPU offload cache after it finished; "
+                    "tracking it as a new request.",
+                    req_context.req_id,
+                )
+            state = _RequestCacheAccess()
+            self._request_accesses[req_context.req_id] = state
         return state
 
     def _record_request_cache_access(
@@ -194,9 +203,6 @@ class CPUOffloadingManager(OffloadingManager):
         for key in keys:
             if key in state.seen_keys:
                 continue
-            assert not state.finished, (
-                "New cache keys observed after request finalization"
-            )
             group_idx = get_offload_group_idx(key)
             state.key_groups.setdefault(group_idx, []).append(key)
             state.seen_keys.add(key)
@@ -229,10 +235,23 @@ class CPUOffloadingManager(OffloadingManager):
             if chunk is not None and chunk.is_ready and at >= chunk.ready_time:
                 self._mark_demand(chunk, at)
 
+    # --- CPUOffloadingManager interface ---
+
+    def get_num_available_chunks(self) -> int:
+        """Chunks allocatable now: free plus idle (evictable) cached chunks."""
+        return self._get_num_free_chunks() + self._num_evictable_cache_chunks
+
+    def is_evictable(self, key: OffloadKey) -> bool | None:
+        chunk = self._policy.get(key)
+        if chunk is None:
+            return None
+        return chunk.ref_cnt == 0
+
     # --- OffloadingManager interface ---
 
     @override
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+        self._finished_req_ids.pop(req_context.req_id, None)
         self._get_request_cache_access(req_context)
         self._retention.on_new_request(req_context)
         return RequestOffloadingContext()
@@ -560,15 +579,13 @@ class CPUOffloadingManager(OffloadingManager):
         self, req_context: ReqContext
     ) -> _RequestCacheAccess | None:
         """Report the request's accesses to the policy and return its state."""
-        state = req_context.get_state(_RequestCacheAccess)
-        if (
-            state is None
-            or state.owner is not self
-            or state.cache_generation != self._cache_generation
-            or state.finished
-        ):
+        state = self._request_accesses.pop(req_context.req_id, None)
+        self._finished_req_ids[req_context.req_id] = None
+        self._finished_req_ids.move_to_end(req_context.req_id)
+        if len(self._finished_req_ids) > _MAX_RECENTLY_FINISHED_REQ_IDS:
+            self._finished_req_ids.popitem(last=False)
+        if state is None:
             return None
-        state.finished = True
         key_groups = []
         for group_idx in sorted(state.key_groups):
             keys = state.key_groups[group_idx]
@@ -601,8 +618,9 @@ class CPUOffloadingManager(OffloadingManager):
         # flushes in-flight load job IDs to the workers before any new stores
         # can begin, preventing a cross-direction data race on reused offload chunk IDs.
         self._policy.clear()
+        self._request_accesses.clear()
+        self._finished_req_ids.clear()
         self._retention.reset_cache()
-        self._cache_generation += 1
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
 

@@ -203,7 +203,7 @@ class PPHandler:
             for key in self.upstream_aux_keys:
                 tensors[key] = torch.zeros(
                     (max_num_tokens, decoder.config.hidden_size),
-                    dtype=dtype,
+                    dtype=decoder.aux_hidden_state_dtype or dtype,
                     device=self.device,
                 )
         return tensors

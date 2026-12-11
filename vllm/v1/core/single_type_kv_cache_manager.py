@@ -2300,12 +2300,24 @@ class MambaManager(SingleTypeKVCacheManager):
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
             blocks_allocated = request_id in self._allocated_block_reqs
-            num_table_new_blocks = max(
-                num_required_blocks
-                - len(new_computed_blocks)
-                - len(self.req_to_blocks[request_id]),
-                0,
-            )
+            req_blocks = self.req_to_blocks[request_id]
+            num_hit_blocks = len(new_computed_blocks) + len(req_blocks)
+            num_external_blocks = 0
+            if total_computed_tokens > num_local_computed_tokens and not req_blocks:
+                # Adopting an external hit: blocks before its last state are
+                # nulled, and the block holding that state is taken on top of
+                # the chunk's own blocks, so it stays outside the per-step cap.
+                num_skipped_blocks = (
+                    self.get_num_skipped_tokens(total_computed_tokens)
+                    // self.block_size
+                )
+                new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
+                num_local_blocks = num_skipped_blocks + len(new_computed_blocks)
+                num_hit_blocks = max(
+                    num_local_blocks, cdiv(total_computed_tokens, self.block_size)
+                )
+                num_external_blocks = num_hit_blocks - num_local_blocks
+            num_table_new_blocks = max(num_required_blocks - num_hit_blocks, 0)
             if num_table_new_blocks > 0:
                 table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
                 num_table_new_blocks = min(num_table_new_blocks, table_cap)
@@ -2331,7 +2343,7 @@ class MambaManager(SingleTypeKVCacheManager):
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
-            return num_new_blocks + num_evictable_computed_blocks
+            return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int

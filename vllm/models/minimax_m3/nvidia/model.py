@@ -35,6 +35,9 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import set_default_quant_scales
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_transfer_kv_layer,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
     fused_allreduce_gemma_rms_norm,
@@ -940,7 +943,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.index_k_norm = MiniMAXGemmaRMSNorm(
             self.idx_head_dim, eps=config.rms_norm_eps
         )
-        self.index_rotary_emb = self.rotary_emb
 
         # Attention-backend wiring.
         vllm_config = get_current_vllm_config()
@@ -1207,18 +1209,20 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             )
 
         output = torch.empty((num_tokens, self.q_size), dtype=dtype, device=device)
-        attn_output = self._run_attention(q, index_q, output)
+        attn_output = self._run_attention(q, index_q, output, self.layer_name)
         if self.use_sequence_parallel:
             return _row_parallel_reduce_scatter(attn_output, self.o_proj, self.gemm_rs)
         output, _ = self.o_proj(attn_output)
         return output
 
     @eager_break_during_capture
+    @maybe_transfer_kv_layer
     def _run_attention(
         self,
         query: torch.Tensor,
         index_query: torch.Tensor,
         output: torch.Tensor,
+        layer_name: str,
     ) -> torch.Tensor:
         # Single eager break around both: their split-K kernels read per-request
         # metadata and can't be captured into a cudagraph. The indexer writes its
@@ -1481,7 +1485,9 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         else:
             self.norm = PPMissingLayer()
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"],
+            config.hidden_size,
+            sequence_parallel=self.use_sequence_parallel,
         )
 
         # Configure cross-layer all-reduce/RMSNorm fusion: a layer whose FFN output
@@ -1573,7 +1579,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             # final norm (no pipeline parallelism, so no remote aux).
             return decode_step.run(hidden_states, positions)
 
-        num_tokens = hidden_states.shape[0]
+        num_tokens = positions.shape[0]
         forward_context = None
         if self.use_sequence_parallel:
             # MegaMoE reads the padding mask from the forward context; give it
@@ -1583,11 +1589,11 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 is_padding = forward_context.is_padding
                 forward_context.is_padding = sp_padding_mask(
                     is_padding[:num_tokens] if is_padding is not None else None,
-                    hidden_states,
+                    positions,
                 )
-            hidden_states = sp_shard(hidden_states)
-            if residual is not None:
-                residual = sp_shard(residual)
+            # Later stages receive this TP rank's rows.
+            if get_pp_group().is_first_rank:
+                hidden_states = sp_shard(hidden_states)
 
         # Aux hidden state k is the residual stream entering layer k. Under TP
         # it is only complete after layer k's input norm (or the final norm)
@@ -1614,13 +1620,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             self._maybe_add_hidden_state(
                 aux_hidden_states, self.end_layer, hidden_states, residual
             )
-            if self.use_sequence_parallel:
-                # PP transport expects tensors replicated across TP ranks.
-                hidden_size = hidden_states.shape[-1]
-                packed = torch.cat([hidden_states, residual, *aux_hidden_states], -1)
-                packed = sp_all_gather(packed)[:num_tokens]
-                hidden_states, residual, *aux_hidden_states = packed.split(
-                    hidden_size, dim=-1
+            if self.use_sequence_parallel and aux_hidden_states:
+                # The runner hands earlier stages' aux hidden states to the
+                # speculator as received, so they cross stages unsharded.
+                packed = sp_all_gather(torch.cat(aux_hidden_states, dim=-1))
+                aux_hidden_states = list(
+                    packed[:num_tokens].split(hidden_states.shape[-1], dim=-1)
                 )
             return IntermediateTensors(
                 {

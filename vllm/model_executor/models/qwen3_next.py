@@ -90,8 +90,6 @@ from .utils import (
     spec_decode_needs_target_embed,
 )
 
-KVCache = tuple[torch.Tensor, torch.Tensor]
-
 
 def _should_use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     config = vllm_config.model_config.hf_text_config

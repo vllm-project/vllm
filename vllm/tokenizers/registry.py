@@ -298,7 +298,7 @@ def get_tokenizer(
             "slowdown. Consider using a fast tokenizer instead."
         )
 
-    return tokenizer  # type: ignore
+    return tokenizer
 
 
 cached_get_tokenizer = lru_cache(get_tokenizer)

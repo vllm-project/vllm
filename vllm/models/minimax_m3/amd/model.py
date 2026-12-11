@@ -57,7 +57,6 @@ from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
-    RoutedExperts,
     RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
 )
@@ -76,13 +75,15 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
     MXFP8_VALUE_DTYPE,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp8Dynamic,
+    kNvfp4DynamicToken,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -458,30 +459,6 @@ class MiniMaxM3MoE(nn.Module):
                 f"the number of experts {config.num_local_experts}."
             )
 
-        # MiniMax-M3.1 like checkpoints (`quant_method: mxfp8`, `moe_quant_algo:
-        # NVFP4`) have no native NVFP4 MoE backend on ROCm: the routed experts must be
-        # re-quantized online.
-        experts_prefix = f"{prefix}.experts"
-        if (
-            isinstance(quant_config, ModelOptMxFp8Config)
-            and quant_config.moe_quant_algo == "NVFP4"
-            and not quant_config.is_layer_excluded(experts_prefix)
-            and (
-                quant_config.online_quantization_config is None
-                or quant_config.online_quantization_config.resolve_quant_method_cls(
-                    RoutedExperts, experts_prefix
-                )
-                is None
-            )
-        ):
-            raise NotImplementedError(
-                "This MiniMax model with NVFP4 MoE experts "
-                "(`moe_quant_algo: NVFP4`, `moe_quant_format: nvfp4-pack-quantized`) "
-                "is not supported on ROCm. Please use `--quantization-config.moe "
-                "mxfp8` (or `--quantization-config.moe mxfp4`) to re-quantize the "
-                "MoE to MXFP8 (or MXFP4) when loading to serve on ROCm."
-            )
-
         self.routed_scaling_factor = getattr(config, "routed_scaling_factor", 1.0)
         self.n_shared_experts = 1
 
@@ -560,6 +537,8 @@ class MiniMaxM3MoE(nn.Module):
             if self.use_aiter_moe_fse
             else RoutedScaleMode.OUTPUT,
             router_logits_dtype=self.gate.out_dtype,
+            # The NVFP4 checkpoint's input_global_scale values are placeholders.
+            qat_activation_key=kNvfp4DynamicToken,
             shared_experts=self.shared_experts,
             n_shared_experts=(
                 self.n_shared_experts if self.is_fused_shared_expert_enabled else None
@@ -821,7 +800,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.index_k_norm = MiniMAXGemmaRMSNorm(
             self.idx_head_dim, eps=config.rms_norm_eps
         )
-        self.index_rotary_emb = self.rotary_emb
 
         # Attention-backend wiring.
         vllm_config = get_current_vllm_config()

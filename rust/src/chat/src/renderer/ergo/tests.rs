@@ -485,6 +485,7 @@ async fn rendered_prompt_drives_the_ergo_output_parser() {
             &Err(HfTemplateError::Missing),
             &ergo,
             &ergo,
+            &crate::registry::builtin(),
         )
         .unwrap();
         let mut processor = DefaultChatOutputProcessor::new(&mut request, &parsers, None).unwrap();

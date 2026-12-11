@@ -230,8 +230,9 @@ impl pb::control_server::Control for ControlServiceImpl {
             model_id: self.state.chat.text().model_id().to_string(),
             served_model_name: self.state.primary_model_name().to_string(),
             served_model_aliases: served.iter().skip(1).cloned().collect(),
-            // GenerateRequest accepts both prompt representations.
-            supports_text_input: true,
+            // Without a tokenizer (`--skip-tokenizer-init`), text prompts,
+            // text output and stop strings are rejected.
+            supports_text_input: self.state.chat.text().has_tokenizer(),
             supports_token_ids_input: true,
             supports_lora: self.ready().supports_lora,
             supports_multimodal: self.state.chat.supports_multimodal(),
