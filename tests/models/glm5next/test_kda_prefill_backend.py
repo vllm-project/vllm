@@ -28,23 +28,54 @@ def test_rocm_flashkda_resolves_to_aiter(monkeypatch):
     assert backend == "aiter_flashkda"
 
 
+_AITER_0_1_31 = {"state_cache", "out", "checkpoint_offsets", "cu_seqlens_cpu"}
+
+
 @pytest.mark.parametrize(
-    ("params", "available"),
+    ("arch", "params", "available"),
     [
-        ({"state_cache", "out"}, False),
-        ({"state_cache", "out", "checkpoint_offsets", "cu_seqlens_cpu"}, True),
+        ("gfx950", _AITER_0_1_31, True),
+        ("gfx942", _AITER_0_1_31, True),
+        ("gfx90a", _AITER_0_1_31, False),
+        ("gfx950", {"state_cache", "out"}, False),
+        ("gfx950", set(), False),
     ],
-    ids=["aiter-0.1.30", "aiter-0.1.31"],
+    ids=["gfx950", "gfx942", "gfx90a", "aiter-0.1.30", "no-paged-entry"],
 )
-def test_flashkda_needs_aiter_0_1_31(monkeypatch, params, available):
-    """FlashKDA needs AITER v0.1.31 or later, the first release that takes host
-    sequence bounds and exports gfx950 prefill checkpoints."""
+def test_rocm_flashkda_requires_gfx942_or_gfx950_and_aiter_0_1_31(
+    monkeypatch, arch, params, available
+):
+    """`flashkda` on ROCm resolves to AITER on gfx942 and gfx950 with AITER
+    v0.1.31 or later (host sequence bounds), and otherwise raises naming the
+    requirement."""
+    import vllm._aiter_ops as aiter_ops
+    import vllm.platforms.rocm as rocm_platform
+
+    monkeypatch.setattr(kda.current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(aiter_ops, "is_aiter_found_and_supported", lambda: True)
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: arch == "gfx950")
+    monkeypatch.setattr(rocm_platform, "on_gfx942", lambda: arch == "gfx942")
     monkeypatch.setattr(
         rocm_aiter_ops,
         "_kda_flashkda_prefill_params",
         staticmethod(lambda: frozenset(params)),
     )
-    assert rocm_aiter_ops._kda_flashkda_paged_prefill_importable() is available
+
+    def resolve():
+        return kda._resolve_kda_prefill_backend(
+            "flashkda",
+            head_dim=128,
+            dtype=torch.bfloat16,
+            lower_bound=-5.0,
+            state_dtype=torch.float32,
+        )
+
+    if available:
+        assert resolve() == "aiter_flashkda"
+    else:
+        with pytest.raises(RuntimeError, match="AITER >= v0.1.31"):
+            resolve()
 
 
 @pytest.mark.parametrize("num_spec_decodes", [0, 1], ids=["no-spec", "spec"])
