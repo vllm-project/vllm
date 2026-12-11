@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, cast
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import Annotated, Any, cast
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers import (
     BatchFeature,
@@ -44,10 +45,19 @@ from vllm.transformers_utils.processors.fireredasr2 import (
     FireRedASR2FeatureExtractor,
 )
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .conformer_encoder import ConformerEncoder
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsTranscription,
     _require_is_multimodal,
@@ -303,13 +313,256 @@ class FireRedASR2MultiModalProcessor(
         ]
 
 
+# Frame buckets (10 ms fbank frames) for encoder CUDA graphs, up to 10.24 s.
+# Batches with longer audio run eagerly: the encoder is launch bound on short
+# audio, while graph memory grows with the square of the frame count.
+_ENCODER_CUDAGRAPH_FRAME_BUCKETS = (128, 256, 384, 512, 640, 768, 896, 1024)
+# Largest captured batch unless encoder_cudagraph_max_vision_items_per_batch
+# is set.
+_ENCODER_CUDAGRAPH_DEFAULT_MAX_ITEMS = 8
+
+
+def _copy_into_zeroed_prefix(dst: torch.Tensor, src: torch.Tensor) -> None:
+    # Replays can be shorter than the buffer in the frame dim too, not only
+    # in dim 0 as the manager's default padding assumes.
+    dst.zero_()
+    dst[tuple(slice(0, n) for n in src.shape)].copy_(src)
+
+
+def _cudagraph_axes(
+    max_items: int, max_frames: int
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """(batch size buckets, frame buckets), largest first so that smaller
+    captures reuse the graph pool."""
+    batch = {1 << i for i in range(max_items.bit_length()) if 1 << i < max_items}
+    frames = {b for b in _ENCODER_CUDAGRAPH_FRAME_BUCKETS if b < max_frames}
+    frames.add(min(max_frames, _ENCODER_CUDAGRAPH_FRAME_BUCKETS[-1]))
+    return (
+        tuple(sorted(batch | {max_items}, reverse=True)),
+        tuple(sorted(frames, reverse=True)),
+    )
+
+
+def _cudagraph_axis_keys(
+    axes: tuple[tuple[int, ...], ...], num_items: int, num_frames: int
+) -> tuple[int | None, ...]:
+    """The smallest bucket per axis that holds the batch. None when no bucket
+    does: no graph matches and the batch runs eagerly."""
+    return tuple(
+        min((b for b in axis if b >= n), default=None)
+        for axis, n in zip(axes, (num_items, num_frames))
+    )
+
+
+def _subsampled_frames(num_frames: int, context: int) -> int:
+    # Conv2dSubsampling (two 3x3 convs, stride 2) on the input padded by
+    # context - 1 frames.
+    t = num_frames + context - 1
+    return ((t - 3) // 2 + 1 - 3) // 2 + 1
+
+
+class FireRedASR2EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
+    """Encoder CUDA graphs for the FireRedASR2 audio tower.
+
+    One graph per (batch size, frame) bucket; a batch replays the smallest
+    graph that holds it. The conv subsampling runs eagerly while the replay
+    buffers are prepared; the graph covers the Conformer blocks and the
+    adapter.
+    """
+
+    model: "FireRedASR2Model"
+    config: Any
+    _parse_and_validate_audio_input: Any
+    _encoder_cudagraph_max_frames: int
+    _encoder_cudagraph_max_items: int
+
+    def _audio_encoder(self) -> ConformerEncoder:
+        return self.model.encoder.audio_encoder
+
+    def _subsampled_frames(self, num_frames: int) -> int:
+        context = self._audio_encoder().input_preprocessor.context
+        return _subsampled_frames(num_frames, context)
+
+    def _encoder_cudagraph_axes(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        return _cudagraph_axes(
+            self._encoder_cudagraph_max_items, self._encoder_cudagraph_max_frames
+        )
+
+    def _max_tokens_per_item(self) -> int:
+        frames = self._subsampled_frames(self._encoder_cudagraph_axes()[1][0])
+        return frames // self.model.encoder_projector.ds
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        max_budget = self._max_tokens_per_item() * self._encoder_cudagraph_max_items
+        return EncoderCudaGraphConfig(
+            modalities=["audio"],
+            buffer_keys=["hidden_states", "mask"],
+            out_hidden_size=self.config.hidden_size,
+            padding_logics={
+                "hidden_states": _copy_into_zeroed_prefix,
+                "mask": _copy_into_zeroed_prefix,
+            },
+            # The capture axes size each graph, so one token budget is enough.
+            paths={"default": EncoderCudaGraphPathConfig(min_token_budget=max_budget)},
+            capture_axes=self._encoder_cudagraph_axes(),
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        # The manager takes max // min as the largest batch size.
+        per_item = self._max_tokens_per_item()
+        return per_item, per_item * self._encoder_cudagraph_max_items
+
+    @staticmethod
+    def _audio_items(value: Any) -> list[torch.Tensor]:
+        if isinstance(value, torch.Tensor):
+            return list(value.unbind(0))
+        return list(value)
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        # Frame counts come from tensor shapes and token counts from the
+        # keep_on_cpu field, so this needs no device sync.
+        features = self._audio_items(mm_kwargs["input_features"])
+        token_lens = self._audio_items(mm_kwargs["fake_token_lengths"])
+        return [
+            EncoderItemSpec(input_size=f.shape[0], output_tokens=int(n))
+            for f, n in zip(features, token_lens)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        features = self._audio_items(mm_kwargs["input_features"])
+        selected: dict[str, Any] = {"input_features": [features[i] for i in indices]}
+        for key in ("speech_lengths", "fake_token_lengths"):
+            # Stack per-item views: indexing with a Python list would copy
+            # the index list to the device.
+            items = self._audio_items(mm_kwargs[key])
+            picked = [items[i] for i in indices]
+            selected[key] = torch.stack(picked)
+        num_frames = max(f.shape[0] for f in selected["input_features"])
+        selected[ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG] = _cudagraph_axis_keys(
+            self._encoder_cudagraph_axes(), len(indices), num_frames
+        )
+        return selected
+
+    def _batch_audio_features(
+        self, mm_kwargs: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        audio_input = self._parse_and_validate_audio_input(**mm_kwargs)
+        speech = audio_input["input_features"]
+        if isinstance(speech, list):
+            # Audios of different lengths are not stacked by the batched field.
+            speech = nn.utils.rnn.pad_sequence(speech, batch_first=True)
+        return speech, audio_input["speech_lengths"].to(torch.int32)
+
+    def _encoder_frontend(
+        self, mm_kwargs: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Conv subsampling, as in ConformerEncoder.forward."""
+        encoder = self._audio_encoder()
+        speech, speech_lengths = self._batch_audio_features(mm_kwargs)
+        speech = F.pad(
+            speech, (0, 0, 0, encoder.input_preprocessor.context - 1), "constant", 0.0
+        )
+        mask = encoder.padding_position_is_0(speech, speech_lengths)
+        hidden_states, _, mask = encoder.input_preprocessor(speech, mask)
+        return hidden_states, mask
+
+    def _encoder_blocks(
+        self, hidden_states: torch.Tensor, mask: torch.Tensor
+    ) -> torch.Tensor:
+        """Conformer blocks and adapter, as in ConformerEncoder.forward."""
+        encoder = self._audio_encoder()
+        pos_emb = encoder.positional_encoding(hidden_states)
+        for layer in encoder.layer_stack:
+            hidden_states = layer(
+                hidden_states, pos_emb, slf_attn_mask=mask, pad_mask=mask
+            )
+        lengths = mask[:, -1, :].sum(dim=-1)
+        output, _ = self.model.encoder_projector(hidden_states, lengths)
+        return output
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        num_items, num_frames = cast(tuple[int, int], axis_keys)
+        frames = self._subsampled_frames(num_frames)
+        hidden_states = torch.zeros(
+            num_items, frames, self._audio_encoder().odim, device=device, dtype=dtype
+        )
+        mask = torch.ones(num_items, 1, frames, device=device, dtype=torch.uint8)
+        return EncoderCudaGraphCaptureInputs(
+            values={"hidden_states": hidden_states, "mask": mask}
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        hidden_states, mask = self._encoder_frontend(mm_kwargs)
+        return EncoderCudaGraphReplayBuffers(
+            values={"hidden_states": hidden_states, "mask": mask}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self._encoder_blocks(values["hidden_states"], values["mask"])
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self._encoder_blocks(*self._encoder_frontend(mm_kwargs))
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        # The output is [batch, frames, hidden] with one padded row per item,
+        # not the flat layout scatter_output_slices expects.
+        output = outputs["default"]
+        for row, idx in enumerate(indices):
+            item = output[row, : per_item_out_tokens[idx]]
+            dest[idx] = item.clone() if clone else item
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     FireRedASR2MultiModalProcessor,
     info=FireRedASR2ProcessingInfo,
     dummy_inputs=FireRedASR2DummyInputsBuilder,
 )
 class FireRedASR2ForConditionalGeneration(
-    nn.Module, SupportsTranscription, SupportsMultiModal
+    nn.Module,
+    SupportsTranscription,
+    SupportsMultiModal,
+    FireRedASR2EncoderCudaGraphMixin,
 ):
     packed_modules_mapping = {
         "self_attn.qkv_proj": [
@@ -407,6 +660,16 @@ class FireRedASR2ForConditionalGeneration(
         config = vllm_config.model_config.hf_config
         self.config = config
         self.dtype = vllm_config.model_config.dtype
+        compilation_config = vllm_config.compilation_config
+        self._encoder_cudagraph_max_items = (
+            compilation_config.encoder_cudagraph_max_vision_items_per_batch
+            or _ENCODER_CUDAGRAPH_DEFAULT_MAX_ITEMS
+        )
+        self._encoder_cudagraph_max_frames = 0
+        if compilation_config.cudagraph_mm_encoder:
+            # max_length is in the feature extractor config, not the HF config.
+            processor = cached_processor_from_config(vllm_config.model_config)
+            self._encoder_cudagraph_max_frames = processor.feature_extractor.max_length
 
         with self._mark_composite_model(
             vllm_config,
@@ -436,13 +699,7 @@ class FireRedASR2ForConditionalGeneration(
         return decoder_outputs
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
-        audio_input = self._parse_and_validate_audio_input(**kwargs)
-
-        speech = audio_input["input_features"]
-        if isinstance(speech, list):
-            # Audios of different lengths are not stacked by the batched field.
-            speech = nn.utils.rnn.pad_sequence(speech, batch_first=True)
-        speech_lengths = audio_input["speech_lengths"].to(torch.int32)
+        speech, speech_lengths = self._batch_audio_features(kwargs)
         enc_output = self.model.get_encoder_outputs(
             speech=speech, speech_lengths=speech_lengths
         )
