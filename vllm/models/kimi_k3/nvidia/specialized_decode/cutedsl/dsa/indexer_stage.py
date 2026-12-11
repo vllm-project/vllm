@@ -20,7 +20,14 @@ import torch
 
 from vllm.utils.torch_utils import _encode_layer_name
 
+from ..common.policy import tp16_low_latency
 from .index import DIM, fp4_query_views, is_fp4_cache
+
+# K31_TP16_INDEXER: the TP16 x DCP16 8-row indexer chain (indexer_tp16, see
+# query_stage.py). Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE at TP16.
+_TP16_INDEXER = tp16_low_latency("K31_TP16_INDEXER")
+if _TP16_INDEXER:
+    from .indexer_tp16 import glue as _tp16_glue
 
 
 class IndexerStage:
@@ -49,6 +56,17 @@ class IndexerStage:
         self.fused = None
         # MXFP4 keys and query (indexer_kv_dtype="mxfp4", kimi_k3_indexer_uses_fp4).
         self.fp4 = indexer.use_fp4_cache
+
+    @property
+    def fused(self):
+        return self._fused
+
+    @fused.setter
+    def fused(self, value):
+        """Set by PreparedDsa.prepare_cache; prepares the layer's TP16 chain."""
+        self._fused = value
+        if _TP16_INDEXER:
+            _tp16_glue.on_fused(self, value)
 
     def query(self, q_fp8, rows):
         """The stock op's (query, its scales or None) of the first `rows` rows:
@@ -121,6 +139,10 @@ class IndexerStage:
             mqa_logits_mx_inputs,
         )
 
+        if _TP16_INDEXER:
+            done = _tp16_glue.try_merge(self, metadata, stride_rows, batch, q)
+            if done is not None:
+                return done
         indexer, n = self.indexer, self.local_topk
         index_md: Any = get_forward_context().attn_metadata[indexer.k_cache.prefix]
         decode, rows = index_md.decode, index_md.num_decode_tokens

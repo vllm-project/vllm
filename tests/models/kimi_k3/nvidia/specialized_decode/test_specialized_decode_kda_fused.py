@@ -359,6 +359,102 @@ def test_fused_ws_uneven_ctas(heads, requests, ctas, monkeypatch):
         prepared.executable.cache_clear()
 
 
+SPLIT_CASES = [
+    # (heads, requests, q): KdaSplitWS, KdaSplitWSGlobal (600 items), 96 heads
+    (12, 20, 5),
+    (12, 50, 6),
+    (96, 3, 6),
+    (12, 16, 6),
+]
+
+
+@pytest.mark.parametrize("split", ["ws", "wf", "persistent"])
+@pytest.mark.parametrize("conv_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("heads,requests,q", SPLIT_CASES)
+@torch.inference_mode()
+def test_split_ws_matches_fused_ws(heads, requests, q, conv_dtype, split, monkeypatch):
+    """VLLM_KIMI_K3_KDA_SPLIT_WS: the split prep + scan kernels (KdaSplitWS; wf:
+    KdaSplitWF, an item's prep and scan in one CTA; persistent: the DEP build's
+    KdaSplitPS) against KdaFusedWS on a deferred step with 0 to q pending tokens per
+    request and a padded row, eager and from a CUDA graph: every output, cache and
+    record is bitwise equal."""
+    monkeypatch.setattr(prepared, "KDA_SPLIT_WF", split == "wf")
+    monkeypatch.setattr(prepared, "FUSED_ITEMS", 0)
+    monkeypatch.setattr(prepared, "FUSED_WS_ITEMS", 0)
+    seed = heads + requests + q
+    gen = torch.Generator(device=DEVICE).manual_seed(seed)
+    dim, slots, max_reqs = heads * D, 1 + requests, requests + 3
+    conv = torch.randn(slots, 3 * dim, q + 2, device=DEVICE, generator=gen)
+    conv = conv.bfloat16().to(conv_dtype)
+    state = torch.randn(slots, heads, D, D, device=DEVICE, generator=gen) * 0.1
+    records = allocate_records(max_reqs, heads, q, D, torch.bfloat16, DEVICE)
+    records.correction.normal_(generator=gen)
+    records.key_gate.copy_(
+        torch.randn(records.key_gate.shape, device=DEVICE, generator=gen)
+    )
+    table = torch.arange(1, slots, dtype=torch.int32, device=DEVICE).view(-1, 1)
+    table[1] = 0
+    rows = torch.randperm(max_reqs, device=DEVICE, generator=gen)[:requests].int()
+    pending = torch.randint(
+        0, q + 1, (max_reqs,), dtype=torch.int32, device=DEVICE, generator=gen
+    )
+    pending[rows[0]], pending[rows[-1]] = 0, q
+    projected = _step_inputs(heads, seed, requests * q)
+    accepted = torch.ones(requests, dtype=torch.int32, device=DEVICE)
+
+    def run(use_graph):
+        caches = (conv.clone(), state.clone())
+        recs = (records.correction.clone(), records.key_gate.clone())
+        layer = _layer(
+            heads, seed, SimpleNamespace(correction=recs[0], key_gate=recs[1]), caches
+        )
+        policies = {(requests, q): (_pitch(heads), 0)}
+        persistent = split == "persistent" and prepared.KDA_SPLIT
+        kda = PreparedKda(layer, policies, True, persistent)
+        kda.prepare_caches(caches)
+        assert hasattr(kda.kernels[requests, q], "workspace") == prepared.KDA_SPLIT
+        out = torch.zeros(requests * q, dim, device=DEVICE, dtype=torch.bfloat16)
+        deferred = SimpleNamespace(record_rows=rows, pending=pending)
+        fn = lambda: kda.run(
+            projected, out, caches=caches, slots=table, accepted=accepted, q=q,
+            deferred=deferred,
+        )  # fmt: skip
+        if use_graph:
+            saved = [t.clone() for t in (*caches, *recs)]
+            fn()
+            torch.accelerator.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                fn()
+            for dst, src in zip((*caches, *recs), saved):
+                dst.copy_(src)
+            out.zero_()
+            graph.replay()
+        else:
+            fn()
+        torch.accelerator.synchronize()
+        return out, *caches, *recs
+
+    bits = lambda t: t.contiguous().view(torch.uint8)
+    try:
+        monkeypatch.setattr(prepared, "KDA_SPLIT", False)
+        prepared.executable.cache_clear()
+        fused = run(False)
+        monkeypatch.setattr(prepared, "KDA_SPLIT", True)
+        prepared.executable.cache_clear()
+        for use_graph in (False, True):
+            for name, a, b in zip(
+                ("out", "conv", "state", "correction", "key_gate"),
+                run(use_graph),
+                fused,
+            ):
+                torch.testing.assert_close(
+                    bits(a), bits(b), atol=0, rtol=0, msg=f"{name} graph={use_graph}"
+                )
+    finally:
+        prepared.executable.cache_clear()
+
+
 @pytest.mark.parametrize("path", ["ws", "fused"], indirect=True)
 @pytest.mark.parametrize("split", [1, 4], indirect=True)
 @torch.inference_mode()

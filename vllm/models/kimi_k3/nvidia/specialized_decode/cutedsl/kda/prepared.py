@@ -18,7 +18,11 @@ from . import fused_ws, specialized
 from .fused import KdaFused
 from .fused_ws import KdaFusedWS
 from .kernel import KdaSplit, KdaSplitB
+from .outquant import scale_bytes
+from .persistent import KdaSplitPS
 from .specialized import KdaWS
+from .split_owned import KdaSplitOwned, fb_owned_fragments
+from .split_ws import KdaSplitWF, KdaSplitWS, KdaSplitWSGlobal
 from .stream import KdaStream
 from .wide import KdaWide
 
@@ -117,14 +121,71 @@ FUSED_SPLIT = ((48, 8), (96, 4), (192, 2), (1 << 30, 1))
 # 48.7, R16 - / 80.8 / 76.2, R64 - / 254.4 / 247.4, R128 - / 491.2 / 468.9.
 FUSED_WS_ITEMS = 192
 
+# VLLM_KIMI_K3_KDA_SPLIT_WS: the steps that take KdaFusedWS run KdaSplitWS instead (the
+# same per-item math as a prep and a scan kernel, every output bitwise equal), the
+# global-block variant at SPLIT_GLOBAL_ITEMS. B300 serving, FP32 state and conv,
+# q6, 4 replayed, us per layer KdaFusedWS / KdaSplitWS: TP8 R28 30.9 / 24.5, R40
+# 41.3 / 30.5, R48 42.2 / 32.9, R64 56.8 / 43.1. Default on under
+# VLLM_KIMI_K3_HYBRID_EP_MOE (GB300 hybrid TP8 x DCP8 groups: R16 / R20 / R24 16.3 /
+# 16.5 / 17.9 us per layer) and VLLM_KIMI_K3_LOW_LATENCY_DECODE, off elsewhere; set
+# it to override.
+KDA_SPLIT = (
+    envs.VLLM_KIMI_K3_HYBRID_EP_MOE or envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
+    if envs.VLLM_KIMI_K3_KDA_SPLIT_WS is None
+    else envs.VLLM_KIMI_K3_KDA_SPLIT_WS
+)
+SPLIT_GLOBAL_ITEMS = range(577, 901)
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: the shared-block split runs as KdaSplitWF (an
+# item's prep and scan in one CTA, the operand block kept in shared memory).
+KDA_SPLIT_WF = envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE
+_split_workspaces: dict = {}
+
+
+def split_workspace(device, items, nbytes):
+    """The operand blocks `[items, nbytes]` of KdaSplitWS, shared by the layers
+    (one step's layers run in order on one stream)."""
+    blocks = _split_workspaces.get((device, nbytes))
+    if blocks is None or blocks.shape[0] < items:
+        rows = max(items, 1536)
+        blocks = torch.zeros(rows, nbytes, dtype=torch.uint8, device=device)
+        _split_workspaces[device, nbytes] = blocks
+    return blocks[:items]
+
+
 # VLLM_KIMI_K3_LOW_LATENCY_DECODE=1: RecoverSSM verify steps that take KdaSplit, for the
 # request counts by heads per rank in KDA_SPLIT_B_TABLE, run KdaSplitB (same bits: the
 # record slot read once and the convolution windows split over the output owners);
 # KDA_SPLIT_B_LEAN (heads -> request counts) adds the lean prologue (same bits) to
 # KdaSplitB. TP8 (12 heads per rank) one to eight requests and TP16 (6) one request:
-# measured faster in A/B (layer chain microbenchmark: in_proj -> core -> o_proj).
-KDA_SPLIT_B_TABLE = "12:1-8;6:1"
+# measured faster in A/B (layer chain microbenchmark: in_proj -> core -> o_proj). TP16
+# two to four requests are listed so that KdaSplitOwned below covers them.
+KDA_SPLIT_B_TABLE = "12:1-8;6:1-4"
 KDA_SPLIT_B_LEAN = "12:1-8"
+# KDA_SPLIT_OWNED (heads -> request counts, as KDA_SPLIT_B_TABLE): those KdaSplitB steps
+# of eight-CTA clusters, eight lanes per state row and q = 6 or 8 run KdaSplitOwned
+# instead (split_owned: each token's q / k and output owned by one CTA of the cluster;
+# the same bits) at two CTAs per SM. KDA layer microbenchmark (GB300, FP32 state and
+# conv, 4 replayed; us per layer exposed after the input projection, KdaSplitB /
+# KdaSplitOwned, two runs): TP8 q6 R1 4.26-4.74 / 3.36, R2 5.98 / 3.46-3.49, R3 6.05 /
+# 6.50; TP8 q8 R1 5.73-5.76 / 3.59-3.65, R2 7.33 / 3.78-3.79, R3 7.49 / 7.01; TP16 R1
+# q6 3.81 / 2.94, q8 4.54 / 3.20. TP16 q8 (KdaSplit / KdaSplitB / KdaSplitOwned, every
+# output bitwise equal to KdaSplit): R1 4.51 / 4.54 / 3.23, R2 7.36 / 5.38 / 3.55, R3
+# 8.93 / 7.68 / 3.65, R4 9.14 / 7.68 / 3.71. The default covers the faster steps; set it
+# to "" to keep KdaSplitB everywhere.
+KDA_SPLIT_OWNED = "12:1-2;6:1-4"
+
+
+def owned_schedule(schedule, heads, requests, tokens, gate_mode, has_bias):
+    """KdaSplitOwned's schedule for a KdaSplitB step (early, lanes, occupancy,
+    cluster, evict, lean), or None where it does not apply."""
+    early, lanes, _, cluster, evict, lean = (*schedule, 0, 0, 0)[:6]
+    if tokens not in (6, 8) or gate_mode not in (0, 1) or has_bias:
+        return None
+    if early != 1 or lanes != 8 or cluster != 8 or evict:
+        return None
+    if not kda_split_b_listed(KDA_SPLIT_OWNED, heads, requests):
+        return None
+    return (early, lanes, 2, cluster, 0, lean)
 
 
 def kda_split_b_listed(spec, heads, requests):
@@ -187,7 +248,17 @@ def stream_ctas(items, device):
     return -(-items // per)
 
 
-def core(specs, heads, gate_mode, has_bias, device, tokens, record, fused=False):
+def core(
+    specs,
+    heads,
+    gate_mode,
+    has_bias,
+    device,
+    tokens,
+    record,
+    fused=False,
+    persistent=False,
+):
     """The KDA core for a step shape: KdaWS, KdaStream, KdaWide or KdaSplit by the
     per-kind (request, head) item thresholds above (DEP's 96-head RecoverSSM
     verify takes KdaStream below KdaWS: TP1 R1 split / wide / stream 14.3 / 13.0 /
@@ -206,6 +277,22 @@ def core(specs, heads, gate_mode, has_bias, device, tokens, record, fused=False)
                 per = max(2, -(-items // sms))
                 ctas = -(-items // per)
                 mode = gate_mode % 2
+                if persistent:
+                    # The DEP build (every head on one rank): KdaSplitWSGlobal's
+                    # prep and a persistent pipelined scan, one CTA per SM (every
+                    # output bitwise equal to KdaFusedWS).
+                    return KdaSplitPS(
+                        heads, tokens, mode, has_bias, *streamed, items, rq, sms
+                    )
+                if KDA_SPLIT:
+                    cls = (
+                        KdaSplitWSGlobal
+                        if items in SPLIT_GLOBAL_ITEMS
+                        else KdaSplitWF
+                        if KDA_SPLIT_WF
+                        else KdaSplitWS
+                    )
+                    return cls(heads, tokens, mode, has_bias, *streamed, items, rq)
                 return KdaFusedWS(heads, tokens, mode, has_bias, *streamed, ctas)
         return KdaFused(heads, tokens, gate_mode % 2, has_bias, fused_split(items))
     sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -235,21 +322,81 @@ def core(specs, heads, gate_mode, has_bias, device, tokens, record, fused=False)
     if kda_split_b(heads, requests, tokens, record) and schedule[0] < 2:
         if kda_split_b_listed(KDA_SPLIT_B_LEAN, heads, requests):
             schedule = (*schedule, 0, 0, 0)[:5] + (1,)
+        owned = owned_schedule(schedule, heads, requests, tokens, gate_mode, has_bias)
+        if owned is not None:
+            return KdaSplitOwned(heads, requests, gate_mode, has_bias, owned, tokens)
         return KdaSplitB(heads, requests, gate_mode, has_bias, schedule, tokens)
     return KdaSplit(heads, requests, gate_mode, has_bias, schedule, tokens, record)
 
 
 @cache
 def executable(
-    specs, heads, gate_mode, has_bias, device, tokens=1, record=False, fused=False
+    specs,
+    heads,
+    gate_mode,
+    has_bias,
+    device,
+    tokens=1,
+    record=False,
+    fused=False,
+    persistent=False,
+    quant=False,
 ):
     args = tuple(fake(shape, stride, dtype) for shape, stride, dtype in specs)
     scalars = (cutlass.Float32(v) for v in (-5, 128**-0.5, 1e-6))
-    kernel = core(specs, heads, gate_mode, has_bias, device, tokens, record, fused)
+    kernel = core(
+        specs, heads, gate_mode, has_bias, device, tokens, record, fused, persistent
+    )
+    # `quant`: KdaSplitPS writes the output as MXFP8 (E4M3 codes [rows, dim] and
+    # 128x4-swizzled E8M0 scales, two operands after the workspace) instead of
+    # BF16; other kernels leave the quantization to the consumer.
+    quant = quant and isinstance(kernel, KdaSplitPS)
     with torch.accelerator.device_index(device):
-        return cute.compile(
-            kernel, *args[:13], *scalars, *args[13:], make_fake_stream()
-        )
+        if isinstance(kernel, KdaSplitOwned):  # operand F_B: fb_owned_fragments
+            owned = cute.compile(
+                kernel, *args[:13], *scalars, *args[13:], make_fake_stream()
+            )
+
+            def run_owned(*tensors):
+                return owned(*tensors)
+
+            run_owned.fbowned = True  # type: ignore[attr-defined]
+            return run_owned
+        if not isinstance(kernel, KdaSplitWS):
+            return cute.compile(
+                kernel, *args[:13], *scalars, *args[13:], make_fake_stream()
+            )
+        blocks = split_workspace(device, kernel.items, kernel.block_bytes)
+        if quant:
+            kernel.QUANT_OUT = True
+            rows, dim = specs[10][0]
+            exe = cute.compile(
+                kernel, *args[:13], *scalars, *args[13:], fake(*layout(blocks)),
+                fake((rows, dim), (dim, 1), torch.uint8),
+                fake((scale_bytes(rows, dim),), None, torch.uint8),
+                make_fake_stream(),
+            )  # fmt: skip
+            view = to_cute(blocks, 16)
+
+            def run(*tensors):  # (..., codes, scales, stream): the workspace first
+                return exe(*tensors[:-3], view, *tensors[-3:])
+
+            run.workspace = blocks  # type: ignore[attr-defined]
+            run.fbfrag = kernel.FBFRAG  # type: ignore[attr-defined]
+            run.quant = True  # type: ignore[attr-defined]
+            return run
+        exe = cute.compile(
+            kernel, *args[:13], *scalars, *args[13:], fake(*layout(blocks)),
+            make_fake_stream(),
+        )  # fmt: skip
+        view = to_cute(blocks, 16)
+
+        def run(*tensors):  # the workspace goes after the op's operands
+            return exe(*tensors[:-1], view, tensors[-1])
+
+        run.workspace = blocks  # type: ignore[attr-defined]
+        run.fbfrag = kernel.FBFRAG  # type: ignore[attr-defined]
+        return run
 
 
 def deferred_supported(backend, state, lower_bound):
@@ -263,6 +410,23 @@ def deferred_supported(backend, state, lower_bound):
     return backend == "triton" and supported(state, lower_bound)
 
 
+def fb_fragments(fb):
+    """F_B [H * 128, 128] (BF16) in the gate MMA's A-fragment order (KdaSplitWS
+    FBFRAG), as the same shape: for head h, warp w, m-tile m, k-chunk j and lane
+    (g, q) = (lane >> 2, lane & 3), the 16 contiguous bytes at row
+    ((4 h + w) * 2 + m) * 16 + 2 j + lane // 16, columns 8 (lane % 16) .. + 8 are
+    the words F_B[r, c:c + 2], F_B[r + 8, c:c + 2], F_B[r, c + 2:c + 4],
+    F_B[r + 8, c + 2:c + 4] with r = 128 h + 32 w + 16 m + g, c = 16 j + 4 q."""
+    heads = fb.shape[0] // 128
+    assert fb.shape == (heads * 128, 128) and fb.dtype == torch.bfloat16, (
+        fb.shape,
+        fb.dtype,
+    )
+    # rows (h, w, m, hi, g) x columns (j, q, word, e) -> (h, w, m, j, g, q, word, hi, e)
+    parts = fb.detach().contiguous().view(heads, 4, 2, 2, 8, 8, 4, 2, 2)
+    return parts.permute(0, 1, 2, 5, 4, 6, 7, 3, 8).contiguous().view(heads * 128, 128)
+
+
 def decode_conv_weight(weight):
     """The [3, width, D] (Q, K, V) decode layout of the [3 * D, 1, width] conv
     weight."""
@@ -271,7 +435,10 @@ def decode_conv_weight(weight):
 
 
 class PreparedKda:
-    def __init__(self, attention, policies, conv_dim_first):
+    """`persistent_scan`: the deferred RecoverSSM verify steps that would run
+    KdaFusedWS run KdaSplitPS (set by the DEP build, which holds every head)."""
+
+    def __init__(self, attention, policies, conv_dim_first, persistent_scan=False):
         bias, dt = attention.conv1d.bias, attention.dt_bias
         self.heads = attention.A_log.numel()
         self.dim, self.has_bias = self.heads * 128, bias is not None
@@ -290,6 +457,13 @@ class PreparedKda:
         self.lower_bound = attention.gate_lower_bound
         self.fused = False  # set by prepare_caches (deferred_supported)
         self.flushes = set()  # deferred steps that fold the replays first (keys)
+        self.persistent_scan = persistent_scan
+        self.fb_frag = None  # F_B in fragment order, when a kernel reads it
+        self.fb_owned = None  # F_B in KdaSplitOwned's order, when it runs
+        # The consumer (o_proj) takes the MXFP8 output (set before prepare_caches),
+        # and the verify step keys whose kernel writes it.
+        self.quant_out = False
+        self.quant_keys: set = set()
 
     @torch.no_grad()
     def process_weights_after_loading(self, attention):
@@ -297,6 +471,10 @@ class PreparedKda:
         conv_w, *_, norm = self.weights
         conv_w.copy_(decode_conv_weight(attention.conv1d.weight))
         norm.copy_(attention.o_norm.weight)
+        if self.fb_frag is not None:
+            self.fb_frag.copy_(fb_fragments(self.weights[2]))
+        if self.fb_owned is not None:
+            self.fb_owned.copy_(fb_owned_fragments(self.weights[2]))
 
     def _operands(self, caches, projected, slots, out, accepted=None, deferred=()):
         """Kernel tensors in launch order: 13 before the scalars, then F_B (and the
@@ -314,6 +492,7 @@ class PreparedKda:
     def prepare_caches(self, caches):
         """Policy keys: a batch, or (requests, tokens) for verify steps."""
         self.flushes = set()
+        self.quant_keys = set()
         self.fused = bool(self.records) and deferred_supported(
             self.backend, caches[1], self.lower_bound
         )
@@ -342,14 +521,31 @@ class PreparedKda:
                 *(self.heads, mode, self.has_bias, self.device.index, tokens),
                 record,
                 fused,
+                self.persistent_scan,
+                self.quant_out and record,
             )
+            if getattr(self.kernels[key], "quant", False):
+                self.quant_keys.add(key)
+            if getattr(self.kernels[key], "fbfrag", False) and self.fb_frag is None:
+                self.fb_frag = fb_fragments(self.weights[2])
+            if getattr(self.kernels[key], "fbowned", False) and self.fb_owned is None:
+                self.fb_owned = fb_owned_fragments(self.weights[2])
         return self
 
-    def run(self, projected, out, *, caches, slots, accepted=None, q=1, deferred=None):
+    def quantizes(self, rows, q):
+        """Whether the verify step of `rows` rows (`q` per request) writes the
+        MXFP8 output instead of `out` (`run` then needs `quant`)."""
+        return (rows // q, q) in self.quant_keys
+
+    def run(
+        self, projected, out, *, caches, slots, accepted=None, q=1, deferred=None,
+        quant=None,
+    ):  # fmt: skip
         """`accepted` [>= B] (verify steps of `q` tokens): `slots` is [>= B, q]
         contiguous, or [>= B, 1] (the checkpoints) under RecoverSSM. `deferred`
         (the KDA metadata's `recoverssm_deferred`): the record rows [>= B] and
-        pending counts of a deferred RecoverSSM step."""
+        pending counts of a deferred RecoverSSM step. `quant`: the (codes, scales)
+        of the MXFP8 output, for the steps `quantizes` reports."""
         batch = projected.shape[0]
         key, rows = batch, batch
         extra: tuple = ()
@@ -364,6 +560,13 @@ class PreparedKda:
                 if key in self.flushes:
                     deferred.flush()  # this core verifies from committed checkpoints
         tensors = self._operands(caches, projected, slots[:rows], out, accepted, extra)
+        if getattr(self.kernels[key], "fbfrag", False):  # F_B (operand 13) reordered
+            tensors = (*tensors[:13], self.fb_frag, *tensors[14:])
+        elif getattr(self.kernels[key], "fbowned", False):
+            tensors = (*tensors[:13], self.fb_owned, *tensors[14:])
         views = tuple(to_cute(t, 16) for t in tensors)
+        if key in self.quant_keys:
+            assert quant is not None, "this KDA core writes the MXFP8 output"
+            views += tuple(to_cute(t, 16) for t in quant)
         self.kernels[key](*views[:13], *self.scalars, *views[13:], stream(self.device))
         return out

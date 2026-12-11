@@ -12,6 +12,7 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     trtllm_gen_query_heads,
 )
 
+from ..cutedsl.common.policy import W112, W112_ROWS
 from ..cutedsl.dsa.attn_ds import TOPK
 from ..cutedsl.dsa.index import DIM, HEADS
 from ..cutedsl.dsa.prepared import QUERY_HEADS, PreparedDsa, dsa_on_flashinfer
@@ -86,12 +87,17 @@ WIDE_ROWS = {
 }
 
 
-def step_cap(dsa: bool, dcp: bool) -> int:
+def step_cap(dsa: bool, dcp: bool, tp: int = 0, present=None) -> int:
     """The most rows a specialized decode step takes: the crossover of every
     attention layer kind of the model (K3: MLA; K3.1: MLA and DSA), within what the
-    step's providers serve (PREPARED_MAX)."""
+    step's providers serve (PREPARED_MAX). `policy.W112`: a TP8 model
+    whose layers (`present`: their attention kinds) include no MLA-kind layer serves
+    up to W112_ROWS."""
     kinds = ("mla", "dsa") if dsa else ("mla",)
-    return min(PREPARED_MAX, *(SPECIALIZED_ROWS[kind, dcp] for kind in kinds))
+    cap = PREPARED_MAX
+    if W112 and tp == 8 and present is not None and "mla" not in present:
+        kinds, cap = tuple(k for k in kinds if k in present), W112_ROWS
+    return min((cap, *(SPECIALIZED_ROWS[kind, dcp] for kind in kinds)))
 
 
 def wide_caps(dcp: bool, recoverssm: bool = False) -> dict[str, int]:
@@ -191,7 +197,10 @@ class Attention:
             self.core = PreparedDsa(attention, pitches, rows, **policy)
         elif kind == "kda":
             mode = lambda b: (1 if b == 1 else 2 if b <= 8 else 0) if tp == 8 else 0
-            policies = {b: (pitch, mode(b)) for b in runtime.batches}
+            # Plain decode steps (q = 1) take the full step up to PREPARED_MAX rows.
+            policies = {
+                b: (pitch, mode(b)) for b in runtime.batches if b <= PREPARED_MAX
+            }
             q = runtime.q  # verify steps: B requests x q tokens (wide steps: verify)
             verify = [b // q for b in batches if q > 1 and b % q == 0]
             policies.update({(b, q): (pitch, int(tp == 8)) for b in verify})
@@ -318,11 +327,18 @@ class Attention:
         return attention.o_proj(local)[0]
 
 
-def dsa_scratch(runtime, cap):
+def dsa_scratch(runtime, cap, attention=None):
     """The DSA layers' shared rows (`cap`: one per prepared batch row): the BF16
     query (heads past the local ones stay zero), the normalized q_c, the indexer
     projection, FP8 query and head weights, and FlashInfer's flat top-k rows,
-    their counts, latent (up to 128 heads) and LSE."""
+    their counts, latent (up to 128 heads) and LSE. The head weights are FP32 when
+    `attention` is given and its indexer serves FP32 logits (`logits_dtype`, from
+    indexer_logits_dtype), as stock's FP32 MQA logits take them; else BF16. The
+    prepared indexer then computes the logits in that dtype (PreparedDsa)."""
+    indexer = getattr(attention, "dsa_indexer", None)
+    w_dtype = torch.bfloat16
+    if getattr(indexer, "logits_dtype", torch.bfloat16) == torch.float32:
+        w_dtype = torch.float32
     if "dsa.query" not in runtime.buffers:
         shape = (cap, QUERY_HEADS, 576)
         runtime.buffers["dsa.query"] = torch.zeros(
@@ -333,7 +349,7 @@ def dsa_scratch(runtime, cap):
         scratch(runtime, "dsa.qc", (cap, 1536)),
         scratch(runtime, "dsa.iq", (cap, HEADS * DIM)),
         scratch(runtime, "dsa.q_fp8", (cap, HEADS, DIM), torch.uint8),
-        scratch(runtime, "dsa.weights", (cap, HEADS)),
+        scratch(runtime, "dsa.weights", (cap, HEADS), w_dtype),
         (
             scratch(runtime, "dsa.fi_slots", (cap, TOPK), torch.int32),
             scratch(runtime, "dsa.fi_valid", (cap,), torch.int32),
@@ -380,7 +396,7 @@ def dcp_box(runtime, heads, dsa=False, flashinfer=False, partials="default"):
         # if WIDE_ROWS ever widens MLA).
         kind = "dsa" if dsa else "mla"
         wide = runtime.wide_batches(kind)
-        cap = max(PREPARED_MAX, *runtime.batches, *wide)
+        cap = max((PREPARED_MAX, *runtime.batches, *wide))
         if cap > ATTENTION_MAX:
             raise ValueError(f"DCP mailboxes of {cap} rows: at most {ATTENTION_MAX}")
         box = DcpBox(

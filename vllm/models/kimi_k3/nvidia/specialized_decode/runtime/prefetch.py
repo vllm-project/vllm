@@ -50,7 +50,7 @@ import torch
 from vllm.models.common.ops.moe_tail_fusion.primitives import to_cute
 
 from ..cutedsl.common.host import _checked, resolve_kernel
-from ..cutedsl.common.policy import batch_table
+from ..cutedsl.common.policy import batch_table, low_latency
 from ..cutedsl.common.prefetch import compile_kernel
 from ..cutedsl.moe.experts import PREFETCH_ROWS
 
@@ -70,6 +70,25 @@ NEXT_ATTENTION = {8: "1:96.100,2-3:96,4-7:64,8:32", 16: "1-8:1024"}
 # ahead prefetches still in flight when the experts exit delay the MoE tail's first
 # loads (its latent and weights land ~0.4 us later per layer, in-kernel stamps).
 EXPERTS_AHEAD = {8: "4-7:16", 16: ""}
+# TP16 B5-8 on the published MoE tail (moe.tail_runtime.PUB8), whose 16-CTA clusters
+# need whole SMs when the experts exit: K31_PUB8_AHEAD=<MiB> (default 16 with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE) moves their next-layer attention prefetch into the
+# experts (no side-stream CTAs), like TP8 B4-7.
+_PUB8_AHEAD = low_latency("K31_PUB8_AHEAD", "16", "")
+if low_latency("K31_PUB8") == "1" and _PUB8_AHEAD:
+    EXPERTS_AHEAD[16] = f"5-8:{int(_PUB8_AHEAD)}"
+# TP8 verify batches 9-16: stream 32 MiB of the next layer's weights from the experts
+# tail (measured faster in A/B (chain bench)). Default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+if low_latency("K31_E32") == "1":
+    EXPERTS_AHEAD[8] = EXPERTS_AHEAD[8] + ",9-16:32"
+# K31_S21E32W=<MiB>: TP8 verify batches 17-32 (with K31_S21W40=1: 17-40) stream that
+# many MiB of the next layer's weights from the experts in the same way. Default 16
+# MiB to 40 rows with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+_E32W = low_latency("K31_S21E32W", "16", "")
+if _E32W:
+    _hi = 40 if low_latency("K31_S21W40") == "1" else 32
+    EXPERTS_AHEAD[8] = EXPERTS_AHEAD[8] + f",17-{_hi}:{int(_E32W)}"
 
 
 def attention_weights(attention):

@@ -229,8 +229,14 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
+    VLLM_KIMI_K3_VERIFY_ROWS: int = 0
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
+    VLLM_KIMI_K3_DEP_SPLITK_GEMMS: bool = True
+    VLLM_KIMI_K3_FULL_STEP_112_ROWS: bool | None = None
+    VLLM_KIMI_K3_KDA_SPLIT_WS: bool | None = None
+    VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS: bool | None = None
+    VLLM_KIMI_K3_MARKOV_SHARD_ROWS: int | None = None
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -1774,15 +1780,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_HYBRID_EP_MOE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_HYBRID_EP_MOE", "0"))
     ),
-    # Kimi K3 specialized decode: the opt-in options for low-latency TP8 x DCP8
-    # verify steps (DSpark k = 4, one to eight requests): the tensor-core sparse
+    # Kimi K3 TP8 x DCP8 decode instances that serve a few requests each (P/D
+    # decode at 1-11 requests per engine, 5-55 verify rows) and TP16 x DCP16
+    # instances that serve one request: turn on the measured low-latency entries
+    # of the specialized decode step (DSA attention chain: the tensor-core sparse
     # decode, the DCP8 value spread, top-k digits and local split, the scorer
-    # prefetch, 40-row query tiles, KdaSplitB and four-CTA KDA clusters, the o_proj
-    # options and the TP8 x DCP8 target-logits HeadGather. Some change the
-    # reduction order. Validated on GB300 only.
+    # prefetch and tile schedule, 40-row query tiles; KdaSplitB and its
+    # token-owned variant (same bits), four-CTA KDA clusters and merged KDA
+    # flushes; the o_proj options; MoE front/experts/tail,
+    # the TP16 published MoE tails; next-layer prefetch; the TP8 x DCP8
+    # target-logits HeadGather), the drafter's fused linears, all-reduce + RMSNorm
+    # and (TP16) one-launch Markov draft steps, the one-launch next-step
+    # preparation of the GPU model runner and the deferred prompt release after
+    # a response ends. TP16 engines also take the TP16 indexer chain, routed
+    # experts, MoE tail, fused o_proj and fused sparse attention + DcpValue
+    # kernels (K31_TP16_*, vllm/k31_served_defaults.py). Each entry keeps its own
+    # eligibility checks; other TP/DCP sizes and row counts are unchanged. Some
+    # change the reduction order. Validated on GB300 only.
     "VLLM_KIMI_K3_LOW_LATENCY_DECODE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_LOW_LATENCY_DECODE", "0"))
     ),
+    # Kimi K3 specialized decode: verify rows per request (1 + speculative
+    # tokens). The per-batch policy tables are indexed by multiples of 5 rows;
+    # with 6 (k = 5), rows that only 6-token steps have take the entry of the
+    # nearest multiple of 5. Other values remap nothing. Unset: 6 with
+    # VLLM_KIMI_K3_LOW_LATENCY_DECODE and k = 5 (vllm/k31_served_defaults.py),
+    # else 0 (no remapped rows). A value set here is kept.
+    "VLLM_KIMI_K3_VERIFY_ROWS": lambda: int(os.getenv("VLLM_KIMI_K3_VERIFY_ROWS", "0")),
     # Kimi K3 only, and unrelated to the MoE flags above. Tap the pre-norm
     # AttnRes mixture, rather than the post-mixture sum, as the auxiliary
     # hidden state handed to a DFlash drafter. This changes the numerics the
@@ -1793,6 +1817,40 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use the SM100 BF16 GEMM-AR kernel for eligible Kimi-K3 row-parallel
     # attention projections. All TP ranks must belong to one NVLink domain.
     "VLLM_KIMI_K3_GEMM_AR": lambda: bool(int(os.getenv("VLLM_KIMI_K3_GEMM_AR", "1"))),
+    # Kimi K3 specialized decode at DEP (TP1 attention + EP MoE): the BF16
+    # projections the DEP step prepares (DSA input projection, q_b / wq_b and
+    # o_proj, MoE router and latent down projection) and its MXFP8 linears (KDA
+    # in_proj / o_proj, shared expert) run on the engine measured per weight
+    # shape and row count: a cluster split-K CuTe DSL GEMM with all of the
+    # step's rows in one token tile, cuBLAS / cuBLASLt, or the default kernel.
+    # FP32 accumulation throughout; only the split-K summation order differs.
+    # 0 keeps the default kernels.
+    "VLLM_KIMI_K3_DEP_SPLITK_GEMMS": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_DEP_SPLITK_GEMMS", "1"))
+    ),
+    # Kimi K3 specialized decode: TP8 verify steps of 65-112 rows run the full
+    # step. Unset: on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off; other
+    # engines (not TP8, or expert parallel) get 0 (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_FULL_STEP_112_ROWS": lambda: maybe_convert_bool(
+        os.getenv("VLLM_KIMI_K3_FULL_STEP_112_ROWS")
+    ),
+    # Kimi K3 specialized decode: the KDA steps that take the fused WS kernel run
+    # its prep + scan split (bitwise equal). Unset: on with
+    # VLLM_KIMI_K3_HYBRID_EP_MOE or VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+    "VLLM_KIMI_K3_KDA_SPLIT_WS": lambda: maybe_convert_bool(
+        os.getenv("VLLM_KIMI_K3_KDA_SPLIT_WS")
+    ),
+    # Kimi K3 specialized decode: the TP8 MoE tail's direct-poll entry reaches 32
+    # rows (same output bits). Unset: on with VLLM_KIMI_K3_LOW_LATENCY_DECODE.
+    "VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS": lambda: maybe_convert_bool(
+        os.getenv("VLLM_KIMI_K3_TP8_DIRECT_TAIL_32_ROWS")
+    ),
+    # Kimi K3 TP Markov drafter: the most sampled rows its sharded path serves.
+    # Unset: 256 with VLLM_KIMI_K3_HYBRID_EP_MOE, 320 with
+    # VLLM_KIMI_K3_LOW_LATENCY_DECODE, else 0 (its built-in cap).
+    "VLLM_KIMI_K3_MARKOV_SHARD_ROWS": lambda: maybe_convert_int(
+        os.getenv("VLLM_KIMI_K3_MARKOV_SHARD_ROWS")
+    ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``). All TP

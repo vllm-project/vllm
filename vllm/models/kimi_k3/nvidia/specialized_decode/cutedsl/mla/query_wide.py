@@ -79,16 +79,20 @@ def fi_heads(heads: int) -> int:
     return 128 if 64 < heads < 128 else heads
 
 
-def absorb_tokens(batch: int, heads: int = WIDE_HEADS) -> int:
-    """Tokens per MlaAbsorb tile: 16 up to 16 rows, 32 up to 32, else 64; below
-    WIDE_HEADS heads (the tiles then spread over CTAs) at most 32."""
-    tokens = 16 if batch <= 16 else 32 if batch <= 32 else 64
-    return tokens if heads >= WIDE_HEADS else min(tokens, 32)
+def absorb_tokens(batch: int) -> int:
+    """Tokens per MlaAbsorb tile: 16 up to 16 rows, else 32. Below WIDE_HEADS heads
+    the tiles spread over CTAs; at WIDE_HEADS and more (the DEP decode) a 64-token
+    tile's CTA (about 62 KB of shared memory: the W_UK slice, its rows and the
+    staged output) would not fit on an SM beside the FP32 indexer scorer's CTA (7
+    key stages, IndexerScore), so MlaAbsorb would wait for the scorer; a 32-token
+    one (about 48 KB) runs beside it. Each 16-token MMA tile is the same either
+    way, so the rows are the same bit for bit."""
+    return 16 if batch <= 16 else 32
 
 
 def absorb_splits(batch: int, heads: int) -> int:
     """CTAs per (part, head) of MlaAbsorb: each takes every splits-th token tile."""
-    tiles = -(-batch // absorb_tokens(batch, heads))
+    tiles = -(-batch // absorb_tokens(batch))
     return max(1, min(tiles, ABSORB_CTAS // (PARTS * heads)))
 
 
@@ -142,7 +146,7 @@ class MlaAbsorb(MlaQuery):
             release=release,
         )
         self.box_arg = 11  # the q mailbox follows the query rows
-        self.wide, self.tokens = True, absorb_tokens(batch, heads)
+        self.wide, self.tokens = True, absorb_tokens(batch)
         self.latent, self.tiles = 512 // PARTS, -(-batch // self.tokens)
         self.splits = absorb_splits(batch, heads)
         self.grid = (PARTS, heads, self.splits)

@@ -5,6 +5,7 @@ and the latent shard into a multicast mailbox row; the routing kernel polls all 
 logits, ranks the top16 (sigmoid + bias, renormalized) and Lamport-copies the latent."""
 
 import functools
+import os
 
 import cutlass as c
 import cutlass.cute as cute
@@ -14,7 +15,7 @@ from cutlass.cute.runtime import make_fake_stream
 
 from ..common.host import fake, stream, to_cute
 from ..common.mailbox import poll, rearm
-from ..common.policy import batch_table
+from ..common.policy import STEP_CAP, W112, batch_table, low_latency
 from ..common.primitives import (
     alloc,
     asm,
@@ -32,8 +33,9 @@ from ..common.primitives import (
 from ..gemm.projection import PreparedProjection
 from ..gemm.ws_gemm import WsGemm
 from .experts import PLAN_BYTES, plan_chunk
+from .experts_runtime import EXP8, EXP8_EARLY
 from .shared import compile_down, compile_shared, weight_maps
-from .tail_runtime import CAP
+from .tail_runtime import CAP, PUB8
 
 
 @asm(Int32)
@@ -368,6 +370,14 @@ SPLITS = {
     8: ("25-32:3", "9-12:12,13-16:6,17-24:8,25-40:6,41-64:3"),
     16: ("", "25-32:3"),
 }
+# K31_T8T_SD15=1: TP8 verify 13-16 rows (three requests at k = 4) run SharedDown on 12
+# SMs, as 9-12 rows do. On 6 SMs it outlasts the routed
+# experts whenever they take less, and the tail, launched after the side stream's last
+# kernel, starts only then (2-node TP8 + DCP8 131K profile windows: 34-54% of layers).
+# SharedDown computes each 64-row tile whole on one CTA, so the SM count does not
+# change its output. Default on with VLLM_KIMI_K3_LOW_LATENCY_DECODE, else off.
+if low_latency("K31_T8T_SD15") == "1":
+    SPLITS[8] = (SPLITS[8][0], SPLITS[8][1].replace("13-16:6", "13-16:12"))
 # Split-K shared-expert batches whose routing kernel releases the persistent experts
 # at entry (``RouteSitu.early``): their launch and prologue (mbarriers, tensor maps,
 # TMEM, x image; ~3.8 us after a late release at TP8 B5, all after the ids exist)
@@ -375,7 +385,19 @@ SPLITS = {
 # the shared expert's split-K gate/up GEMM has taken its SMs, so the early experts
 # do not starve it. GB300 TP8 K3.1 DSpark k=4 step, ms: DCP8 R1 136K 9.465 -> 9.371,
 # TP8 R1 32K 8.858 -> 8.794.
-EARLY_ROUTE = {8: "5-8:1", 16: ""}
+# TP16: the published verify batches (tail_runtime.PUB8), whose tail polls the shared
+# rows like TP8 B5-8's. K31_PUB8_JOIN=1 (default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE) keeps them ungated instead: the shared expert
+# on the side stream, the experts released after the ranking, and the tail launched
+# after the side stream's last kernel (as for the front tail), so it never holds SMs
+# while the experts and the shared expert still run.
+_join = low_latency("K31_PUB8_JOIN") == "1"
+EARLY_ROUTE = {8: "5-8:1", 16: "" if _join else PUB8[16]}
+# Split-K shared-expert batches whose down GEMM peer-stores its rows into the MoE
+# tail's RS mailboxes itself (`PreparedProjection.run_push`) instead of a push launch
+# after it; the same bytes in the same slots. K31_PUB8_DPUSH=1 (default on with
+# VLLM_KIMI_K3_LOW_LATENCY_DECODE): the TP16 published batches.
+DOWN_PUSH = {8: "", 16: PUB8[16] if low_latency("K31_PUB8_DPUSH") == "1" else ""}
 # Split batches whose front GEMM rows join the gate/up kernel as extra M-tiles (one
 # kernel instead of two that slow each other ~2x side by side). TP8 from 33 rows: on
 # verify steps at k = 4 (seven and eight requests), decode-step A/B at 131K context,
@@ -393,6 +415,24 @@ SHARED_TACTICS = {
         "1-8:128.8.1.3,9-16:64.16.1.3,17-32:64.32.1.3,33-64:64.64.1.3",
     ),
 }
+# W112: TP8 rows 65-112 (the full step past 64 rows) take the 33-64 rows' shape:
+# the fused shared expert, split (its down rows on SharedDown beside the routed
+# experts), with the MoE front rows merged into the gate/up kernel. Their routing is
+# the wide engine's (`SharedFront` `listed`). The split-K tactics are only the tables'
+# completion (those rows never run the split-K chain). SharedDown SMs (taken from the
+# routed experts' grid): 65-88 rows the whole batch on three SMs; 89-112 rows two
+# token halves on two SMs each (`shared.SharedDown`). K31_W112_SD=<table> overrides
+# (rows that run halves need an even SM count).
+W112_SD = os.environ.get("K31_W112_SD", "65-88:3,89-112:4")
+if W112:
+    FUSED = "9-112:1"
+    SPLIT += "," + W112_SD
+    SPLITS[8] = tuple(table + "," + W112_SD for table in SPLITS[8])
+    MERGED[8] = "33-112:1"
+    SHARED_TACTICS[768] = (
+        SHARED_TACTICS[768][0] + ",65-112:64.64.4.5",
+        SHARED_TACTICS[768][1] + ",65-112:64.64.1.6",
+    )
 
 
 @functools.cache
@@ -424,14 +464,20 @@ def front_geometry(batch, n, ks, kb=None, tg=None, rt=None, ch=None):
 
 @functools.cache
 def compile_route(
-    batch, shared, renorm, roles, device, polled=False, plan=False, early=None
+    batch, shared, renorm, roles, device, polled=False, plan=False, early=None,
+    rows=64,
 ):  # fmt: skip
-    """`early` (default: B<=2) releases the persistent experts at entry."""
+    """`early` (default: B<=2) releases the persistent experts at entry; `rows`: the
+    front mailbox's rows."""
     early = batch <= 2 if early is None else early
     kernel = RouteSitu(batch, shared, renorm, early, roles, polled, plan)
     f32 = c.Float32
     args: tuple = (fake((batch, 896), None, f32), fake((896,), None, f32))
-    args += (fake((batch, 16), None, c.Int32), fake((batch, 16)), fake((1, 64, WIDTH)))
+    args += (
+        fake((batch, 16), None, c.Int32),
+        fake((batch, 16)),
+        fake((1, rows, WIDTH)),
+    )
     args += (fake((batch, 3584)), fake((batch, 2 * shared), None, f32))
     args += (fake((batch, shared)), *(f32(v) for v in (1, 4, 25)))
     args += (fake((PLAN_BYTES,), None, c.Uint8),) * plan + (make_fake_stream(),)
@@ -440,11 +486,12 @@ def compile_route(
 
 
 @functools.cache
-def compile_publish(n, split, valid, batch, device, ks, geometry=None):
-    """Front GEMM that only publishes; routing then runs in the polled kernel."""
+def compile_publish(n, split, valid, batch, device, ks, geometry=None, rows=64):
+    """Front GEMM that only publishes; routing then runs in the polled kernel.
+    `rows`: the front mailbox's rows."""
     rt, kq, staged, tg, ch = geometry or front_geometry(batch, n, ks)
     kernel = WsGemm(n, 7168, batch, rt, kq, staged, split, valid, ks, tg, ch)
-    args: tuple = (fake((batch, 7168)), fake((n, 7168)), fake((1, 64, WIDTH)))
+    args: tuple = (fake((batch, 7168)), fake((n, 7168)), fake((1, rows, WIDTH)))
     args += (c.Int64(0), c.Int32(0), c.Int32(0), fake((batch, 896), None, c.Float32))
     with torch.accelerator.device_index(device):
         return cute.compile(kernel, *args, make_fake_stream())
@@ -453,11 +500,14 @@ def compile_publish(n, split, valid, batch, device, ks, geometry=None):
 class SharedFront:
     def __init__(
         self, moe, packed, box, storage, batches, beta, linear_beta, plan=None,
-        counters=None, q=1,
+        counters=None, q=1, listed=None,
     ):  # fmt: skip
         """`plan`: the experts' plan buffer, written by the routing kernel at B>8;
         `counters`: the fused shared expert's model-owned barrier counters; `q`: the
-        deployment's verify length (its SPLITS entries)."""
+        deployment's verify length (its SPLITS entries); `listed` (W112): the
+        wide experts' buffers (workspace, plan, routing lists) of the batches past
+        64 rows, which route with `wide.WideRouteSharded` from the front mailbox
+        (top16, the experts' routing lists and their wide MXFP8 plan)."""
         experts = moe.shared_experts
         gate_up, down = experts.gate_up_proj.weight, experts.down_proj.weight
         self.shared = shared = gate_up.shape[0] // 2
@@ -494,17 +544,47 @@ class SharedFront:
         self.plans: dict[int, tuple] = {}
         early = batch_table(EARLY_ROUTE[tp])
         self.early = {b for b in batches if early.get(b) and b <= 8 and b not in fused}
+        # K31_EXP8: the claimed grouped batches (experts_runtime.EXP8), which run no
+        # unit-table kernel, release the experts at the routing kernel's entry so
+        # their launch and prologue overlap routing (experts_runtime.EXP8_EARLY;
+        # the tail joins are unchanged).
+        release = {b for b in batches if b > 8 and EXP8_EARLY and EXP8[tp].get(b)}
+        push = batch_table(DOWN_PUSH[tp])
+        pushed = [b for b in batches if push.get(b) and b not in fused]
+        self.pushed = {b: self.down.push_kernel(b, tp) for b in pushed}
+        # W112 batches past 64 rows (merged): (routing kernel, its arguments,
+        # the routing lists the experts take in place of the ids). The routing kernel
+        # releases the experts at entry (the front kernel holds its TMEM by then).
+        self.listed: dict[int, tuple] = {}
+        rows = box.buffer.shape[1]  # the front mailbox's rows (STEP_CAP)
         for b in batches:
             views = tuple(t[:b] for t in storage)
             logits, gate, ids, weights, h, _, latent = map(to_cute, views)
-            front = compile_publish(n, n - shard, valid, b, dev, front_ks(b, n))
+            if listed is not None and b > 64 and b in self.merged:
+                from .wide import compile_sharded_route
+
+                route = compile_sharded_route(b, renorm, tp, dev, rows, early=True)
+                wide = (listed["plan"], listed["lists"], listed["workspace"])
+                tail = (*map(to_cute, wide), self.scalars[0])
+                work = (self.box[0], bias, ids, weights, *tail)
+                self.listed[b] = route, work, listed["lists"]
+                args = (logits, bias, ids, weights, self.box[0], latent, gate, h)
+                gate = compile_shared(tp, b, dev, True, geometry)
+                code = gate, compile_down(tp, b, dev, self.split[b])
+                self.plans[b] = views, None, None, None, args + self.scalars, (), code
+                continue
+            front = compile_publish(
+                n, n - shard, valid, b, dev, front_ks(b, n), rows=STEP_CAP
+            )
             planned = plan is not None and b > 8
             roles = (True, True, False)
-            released = b in self.early or None
+            released = b in self.early or b in release or None
             route = compile_route(
-                b, shared, renorm, roles, dev, True, planned, released
+                b, shared, renorm, roles, dev, True, planned, released, STEP_CAP
             )
-            situ = compile_route(b, shared, renorm, (False, False, True), dev)
+            situ = compile_route(
+                b, shared, renorm, (False, False, True), dev, rows=STEP_CAP
+            )
             args = (logits, bias, ids, weights, self.box[0], latent, gate, h)
             extra = (to_cute(plan),) if planned else ()
             code = None
@@ -531,6 +611,10 @@ class SharedFront:
             code[0](*work, s)
         else:
             front(to_cute(x), self.packed, *self.box, args[0], s)
+        if x.shape[0] in self.listed:  # the wide routing; the experts take the lists
+            sharded, routing, lists = self.listed[x.shape[0]]
+            sharded(*routing, s)
+            return lists, views[3], views[6]
         route(*args, *extra, s)
         return views[2], views[3], views[6]
 
@@ -538,7 +622,7 @@ class SharedFront:
         return batch in self.merged
 
     def planned(self, batch):
-        return bool(self.plans[batch][5])
+        return batch in self.listed or bool(self.plans[batch][5])
 
     def gated(self, batch):
         """`EARLY_ROUTE` batches: their split-K shared expert runs on the urgent
@@ -564,6 +648,10 @@ class SharedFront:
             return views[5], lambda: down(args[7], maps, *mailbox, stream(self.device))
         self.gate_up.run(x, views[1])
         situ(*args, s)
+        if x.shape[0] in self.pushed:
+            code, ring = self.pushed[x.shape[0]], (*tail.ring, Int32(CAP))
+            shared = self.down.run_push(code, views[4], views[5], tail.peers, *ring)
+            return shared, None
         shared = self.down.run(views[4], views[5])
         tail.push(shared)
         return shared, None

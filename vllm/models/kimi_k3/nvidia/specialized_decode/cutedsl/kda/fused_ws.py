@@ -283,7 +283,10 @@ class KdaFusedWS:
         psums = alloc(smem, Float32, (2, 64, 4))
         out_sums = alloc(smem, Float32, (2, 8, 4))
         dots = alloc(smem, Float32, (K, 2 * T + 1))
-        bars = smem.allocate(cutlass.Uint64, 12)
+        # Twelve mbarriers. SmemAllocator.allocate(Uint64, n) reserves a single
+        # Uint64 (n is its alignment), which left the other eleven past the
+        # allocation.
+        bars = alloc(smem, cutlass.Uint64, 12, align=8).iterator
         state_full, state_empty, ops_full, done = bars, bars + 2, bars + 4, bars + 8
 
         if tid == 0:

@@ -21,7 +21,7 @@ tile, times `group` heads, form one cluster.
   slice's owner (DSMEM), which adds the `split` partials in a fixed order; each
   column is rounded to BF16 (the projection's output) and quantized as DsaIndex
   does: the head amax over the 128 channels, a power-of-two scale (exact inverse),
-  FP8 bytes and the folded BF16 head weight."""
+  FP8 bytes and the folded head weight (BF16, or FP32 for FP32 indexer logits)."""
 
 import cutlass
 import cutlass.cute as cute
@@ -466,7 +466,7 @@ class IndexFrontMma:
                             store_b8(row + FP4_SCALES + head * 4 + warp, byte)
                         if tid == 0:
                             weight = wv_s[c] * Float32(FP4_WEIGHT)
-                            w_out[row0 + column, head] = BFloat16(weight)
+                            w_out[row0 + column, head] = w_out.element_type(weight)
                 elif column < valid:
                     amax = Float32(1e-10)
                     for w in cutlass.range_constexpr(4):
@@ -477,7 +477,7 @@ class IndexFrontMma:
                     q_out[b, head, tid] = fp8_bits(values[j] * inverse)
                     if tid == 0:
                         fold = (wv_s[c] * scale) * Float32((HEADS * DIM) ** -0.5)
-                        w_out[b, head] = BFloat16(fold)
+                        w_out[b, head] = w_out.element_type(fold)
 
     @cute.jit
     def reduced(self, lane_base, mailbox, s, c):

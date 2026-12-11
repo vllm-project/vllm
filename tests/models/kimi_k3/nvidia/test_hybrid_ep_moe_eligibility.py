@@ -120,3 +120,20 @@ def test_ineligible_layer_keeps_stock_path(monkeypatch, built, case):
     INELIGIBLE[case](moe)
     assert kimi.KimiMoE._hybrid_ep_layer(moe) is None
     assert built == []
+
+
+def test_factory_passes_front_gemm_to_bf16_layer(monkeypatch):
+    """The DepMoe factory itself (not a stand-in) takes `front_gemm` and hands it
+    to the BF16 layer, which an eligible hybrid layer (BF16 shared expert) gets."""
+    calls = []
+
+    class StandInBf16:
+        def __init__(self, module, batches, side_stream, *, front_gemm=False):
+            calls.append(front_gemm)
+
+    monkeypatch.setattr(dep, "DepMoeBf16", StandInBf16)
+    moe = _moe()
+    assert not dep._mx_shared(moe)
+    dep.DepMoe(moe, [1], None, front_gemm=True)
+    dep.DepMoe(moe, [1], None)
+    assert calls == [True, False]

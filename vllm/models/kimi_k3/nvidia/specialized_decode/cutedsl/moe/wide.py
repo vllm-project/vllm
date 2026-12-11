@@ -29,6 +29,7 @@ all-reduces; only accumulation orders differ.
 """
 
 import functools
+import os
 
 import cutlass
 import cutlass.cute as cute
@@ -85,7 +86,8 @@ def wide_batches(batches):
 # 752.0 / 620.2 (8-token units re-read the weights of experts with > 8 tokens); with
 # the sharded front B320 421.9 / 433.4. TRTLLM-Gen needs a finalized output (more rows
 # than the stock deferred-finalize limit, 128).
-ENGINES = "65-320:spec,321-1024:trtllm"
+# Override (runtime A/B): VLLM_K31_WIDE_ENGINES, a "rows:engine,..." table.
+ENGINES = os.environ.get("VLLM_K31_WIDE_ENGINES", "65-320:spec,321-1024:trtllm")
 # Shared expert placement per batch (side stream): "front" from the layer start, beside
 # the front GEMMs; "beside" after routing, beside the spec experts on the SMs their
 # ``BESIDE_GRID`` CTAs leave; "tail" after the experts, beside Finalize and the latent
@@ -159,16 +161,20 @@ class WideRouteSharded(WideRoute):
     router logits (FP32 words) and latent shard (BF16) in this rank's mailbox row of
     each token. The routing CTAs poll the logits (`RouteSitu`'s polled routing), the
     plan CTAs poll the latent row and write the MXFP8 plan; both re-arm what they
-    read (Lamport: no dependency wait on the data)."""
+    read (Lamport: no dependency wait on the data). `early` releases the experts at
+    entry (the merged front past 64 rows): their launch and prologue overlap routing,
+    and they still wait for this kernel's end before reading what it wrote."""
 
-    def __init__(self, batch, renorm, tp):
+    def __init__(self, batch, renorm, tp, early=False):
         super().__init__(batch, renorm, tp)
-        self.polled = True
+        self.polled, self.early = True, early
 
     @cute.kernel
     def kernel(self, args):
         mailbox, bias, ids, weights, plan, lists, workspace, scale = args
         tid, _, _, cta = thread()
+        if cutlass.const_expr(self.early):
+            cute.arch.griddepcontrol_launch_dependents()
         if cta < self.batch:
             self.route(None, bias, ids, weights, scale, cta, tid, mailbox)
             if tid < 16:  # this thread wrote ids[cta, tid] in ``publish``
@@ -193,7 +199,8 @@ class WideRouteSharded(WideRoute):
                 rearm(base)
                 words = [got[0, k] for k in range(4)]
                 plan_chunk(plan, token, tid, words, self.xsf)
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not self.early):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class WidePublish:
@@ -255,7 +262,7 @@ def compile_publish(batch, n, valid, shard, device):
 
 
 @functools.cache
-def compile_sharded_route(batch, renorm, tp, device, rows):
+def compile_sharded_route(batch, renorm, tp, device, rows, early=False):
     f32, i32, u8 = cutlass.Float32, cutlass.Int32, cutlass.Uint8
     args: tuple = (fake((1, rows, 3584 + 1792)), fake((896,), None, f32))
     args += (fake((batch, 16), None, i32), fake((batch, 16)))
@@ -263,7 +270,7 @@ def compile_sharded_route(batch, renorm, tp, device, rows):
     args += (fake((ExpertsGeometry(tp, WIDE_ROWS).workspace_bytes,), None, u8),)
     args += (f32(1), make_fake_stream())
     with torch.accelerator.device_index(device):
-        return cute.compile(WideRouteSharded(batch, renorm, tp), *args)
+        return cute.compile(WideRouteSharded(batch, renorm, tp, early), *args)
 
 
 @functools.cache
@@ -395,10 +402,25 @@ class WideMoE:
         for b in state.batches:
             defers = routed.moe_config.should_defer_moe_finalize(b)
             names[b] = engine(b, defers or not monolithic)
+            if experts is None and names[b] == "spec":
+                # No spec routed engine (K31_NVFP4_WIDE): the stock layer serves b.
+                del names[b]
+                continue
             if names[b] == "spec" and self.shared.get(b) == "beside":
                 experts.grids[b] = BESIDE_GRID
         state.reserve(max((b for b, n in names.items() if n == "spec"), default=0))
+        if experts is None:
+            from vllm.logger import init_logger
+
+            init_logger(__name__).info_once(
+                "K31_NVFP4_WIDE: wide trtllm MoE plans for %s (monolithic %s); "
+                "other rows stock",
+                tuple(sorted(names)),
+                monolithic,
+            )
         for b in state.batches:
+            if b not in names:
+                continue
             name = names[b]
             ids, weights = state.ids[:b], state.weights[:b]
             if name == "trtllm":
