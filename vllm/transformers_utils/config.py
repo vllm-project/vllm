@@ -222,6 +222,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     minicpm5_moe="MiniCPM5MoEConfig",
     minimax_m3_vl="MiniMaxM3VLConfig",  # Upstream class, hub code uses old schema
     minimax_m3_mtp="MiniMaxM3MTPConfig",
+    mistral_contrastive="MistralContrastiveConfig",
     ming_v3_asr="MingV3ASRConfig",
     moondream3="Moondream3Config",
     nemo_speechlm="Nemotron3_5TranscribeConfig",

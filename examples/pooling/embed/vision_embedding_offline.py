@@ -79,6 +79,30 @@ def run_e5_v(seed: int):
     print_embeddings(outputs[0].outputs.embedding)
 
 
+def run_mistral_contrastive(seed: int):
+    llm = LLM(
+        model="mistralai/Mistral-Multimodal-Embed-1B",
+        runner="pooling",
+        limit_mm_per_prompt={"image": 1},
+        seed=seed,
+    )
+
+    print("Text embedding output:")
+    outputs = llm.embed(text, use_tqdm=False)
+    print_embeddings(outputs[0].outputs.embedding)
+
+    print("Image embedding output:")
+    prompt = ""  # For image input, make sure that the prompt text is empty
+    outputs = llm.embed(
+        {
+            "prompt": prompt,
+            "multi_modal_data": multi_modal_data,
+        },
+        use_tqdm=False,
+    )
+    print_embeddings(outputs[0].outputs.embedding)
+
+
 def run_qwen3_vl(seed: int):
     try:
         from qwen_vl_utils import smart_resize
@@ -305,6 +329,7 @@ def run_vlm2vec_qwen2vl(seed: int):
 model_example_map = {
     "clip": run_clip,
     "e5_v": run_e5_v,
+    "mistral_contrastive": run_mistral_contrastive,
     "qwen3_vl": run_qwen3_vl,
     "siglip": run_siglip,
     "vlm2vec_phi3v": run_vlm2vec_phi3v,
