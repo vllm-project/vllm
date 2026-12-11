@@ -657,7 +657,8 @@ def test_bi_encoder_scoring_token_limits_with_slow_tokenizer():
         encoder_config=None,
     )
     processor.renderer = SimpleNamespace(
-        default_cmpl_tok_params=TokenizeParams(max_total_tokens=64)
+        default_cmpl_tok_params=TokenizeParams(max_total_tokens=64),
+        is_mistral_tokenizer=False,
     )
     processor.is_multimodal_model = False
     processor.architecture = "SiglipModel"
@@ -684,6 +685,32 @@ def test_bi_encoder_scoring_token_limits_with_slow_tokenizer():
         {"prompt": "The quick brown"},
         {"prompt": "cat"},
     ]
+
+
+def test_bi_encoder_scoring_passes_renderer_is_mistral_tokenizer():
+    class _FakeMistralTokenizer:
+        is_fast = True
+
+        def __call__(self, *args, **kwargs):
+            raise AssertionError("Mistral path must not request offset_mapping")
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return list(range(len(text.split())))
+
+        def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
+            words = ("The", "quick", "brown", "fox")
+            return " ".join(words[i] for i in token_ids)
+
+    processor = BiEncoderIOProcessor.__new__(BiEncoderIOProcessor)
+    processor.tokenizer = _FakeMistralTokenizer()
+    processor.renderer = SimpleNamespace(is_mistral_tokenizer=True)
+
+    truncated = processor._truncate_scoring_data(
+        ScoringData(data_1=["The quick brown fox"], data_2=["cat"]),
+        max_tokens_per_query=3,
+        max_tokens_per_doc=8,
+    )
+    assert truncated == ScoringData(data_1=["The quick brown"], data_2=["cat"])
 
 
 # =============================================================================

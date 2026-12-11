@@ -21,7 +21,6 @@ from vllm.renderers.chat_utils import (
     MultiModalItemTracker,
     parse_chat_message_content_parts,
 )
-from vllm.utils.mistral import is_mistral_tokenizer
 
 from .types import (
     ScoreContentPartParam,
@@ -48,9 +47,13 @@ def truncate_text_to_tokens(
     text: str,
     tokenizer,
     max_tokens: int,
+    *,
+    is_mistral: bool = False,
 ) -> str:
     """Truncate text to a maximum number of content tokens."""
-    return _truncate_text_to_tokens(text, tokenizer, max_tokens)[0]
+    return _truncate_text_to_tokens(text, tokenizer, max_tokens, is_mistral=is_mistral)[
+        0
+    ]
 
 
 _FALLBACK_SCAN_LIMIT = 32
@@ -152,6 +155,8 @@ def _truncate_text_to_tokens(
     text: str,
     tokenizer,
     max_tokens: int,
+    *,
+    is_mistral: bool = False,
 ) -> tuple[str, int]:
     """Return truncated text and its validated content-token count.
 
@@ -165,7 +170,6 @@ def _truncate_text_to_tokens(
     if max_tokens <= 0:
         return "", 0
 
-    is_mistral = is_mistral_tokenizer(tokenizer)
     if not is_mistral and not getattr(tokenizer, "is_fast", False):
         return _truncate_text_without_offsets(text, tokenizer, max_tokens)
     while text:
@@ -376,10 +380,14 @@ def truncate_score_content(
     content: str | list[dict[str, str]],
     tokenizer,
     max_tokens: int,
+    *,
+    is_mistral: bool = False,
 ) -> str | list[dict[str, str]]:
     """Limit text tokens across content blocks without dropping media blocks."""
     if isinstance(content, str):
-        return truncate_text_to_tokens(content, tokenizer, max_tokens)
+        return truncate_text_to_tokens(
+            content, tokenizer, max_tokens, is_mistral=is_mistral
+        )
 
     result = []
     for is_text, group in groupby(content, key=lambda part: part["type"] == "text"):
@@ -390,7 +398,10 @@ def truncate_score_content(
 
         # Tokenize adjacent text together: token counts are not additive.
         text, num_tokens = _truncate_text_to_tokens(
-            "".join(part["text"] for part in parts), tokenizer, max_tokens
+            "".join(part["text"] for part in parts),
+            tokenizer,
+            max_tokens,
+            is_mistral=is_mistral,
         )
         max_tokens -= num_tokens
         for part in parts:
