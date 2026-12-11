@@ -311,39 +311,45 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         ]
         self._next_obj_dev_id += len(nixl_files)
 
-        files_desc = self._agent.register_memory(nixl_files, "OBJ")
-        if files_desc is None:
-            logger.warning("register_memory (OBJ) failed for job %d", job_id)
-            self._pending_results.append(JobResult(job_id=job_id, success=False))
-            return
+        files_desc = None
+        obj_handle = None
+        xfer_handle = None
+        try:
+            files_desc = self._agent.register_memory(nixl_files, "OBJ")
+            if files_desc is None:
+                raise RuntimeError("register_memory (OBJ) returned no descriptors")
 
-        obj_handle = self._agent.prep_xfer_dlist("ObjAgent", files_desc.trim())
-        if not obj_handle:
-            logger.warning("prep_xfer_dlist (OBJ) failed for job %d", job_id)
-            self._agent.deregister_memory(files_desc)
-            self._pending_results.append(JobResult(job_id=job_id, success=False))
-            return
+            obj_handle = self._agent.prep_xfer_dlist("ObjAgent", files_desc.trim())
+            if not obj_handle:
+                raise RuntimeError("prep_xfer_dlist (OBJ) returned no handle")
 
-        xfer_handle = self._agent.make_prepped_xfer(
-            op,
-            self._dram_prepped_handle,
-            block_ids,
-            obj_handle,
-            np.arange(len(nixl_files), dtype=np.int32),
-        )
-        if not xfer_handle:
-            logger.warning("make_prepped_xfer failed for job %d", job_id)
-            self._agent.release_dlist_handle(obj_handle)
-            self._agent.deregister_memory(files_desc)
-            self._pending_results.append(JobResult(job_id=job_id, success=False))
-            return
+            xfer_handle = self._agent.make_prepped_xfer(
+                op,
+                self._dram_prepped_handle,
+                block_ids,
+                obj_handle,
+                np.arange(len(nixl_files), dtype=np.int32),
+            )
+            if not xfer_handle:
+                raise RuntimeError("make_prepped_xfer returned no handle")
 
-        state = self._agent.transfer(xfer_handle)
-        if state == "ERR":
-            logger.warning("agent.transfer failed for job %d", job_id)
-            self._agent.release_dlist_handle(obj_handle)
-            self._agent.deregister_memory(files_desc)
-            self._agent.release_xfer_handle(xfer_handle)
+            state = self._agent.transfer(xfer_handle)
+            if state == "ERR":
+                raise RuntimeError("transfer returned ERR")
+        except Exception as exc:
+            logger.warning("NIXL %s submission failed for job %d: %s", op, job_id, exc)
+            for method, handle in (
+                ("release_xfer_handle", xfer_handle),
+                ("release_dlist_handle", obj_handle),
+                ("deregister_memory", files_desc),
+            ):
+                if handle:
+                    try:
+                        getattr(self._agent, method)(handle)
+                    except Exception as cleanup_exc:
+                        logger.warning(
+                            "%s failed for job %d: %s", method, job_id, cleanup_exc
+                        )
             self._pending_results.append(JobResult(job_id=job_id, success=False))
             return
 
