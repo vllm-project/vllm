@@ -12,9 +12,9 @@ use std::collections::HashMap;
 
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
-    Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort, StringOrArray,
-    ToolChoiceValue, ToolReference, VllmXargs, default_true, deserialize_request_top_k,
-    deserialize_text_or_list,
+    Function, FunctionChoice, HostedToolReference, ImageDetail, InputAudio, ReasoningEffort,
+    StringOrArray, ToolChoiceValue, ToolReference, VllmXargs, default_true,
+    deserialize_request_top_k, deserialize_text_or_list,
 };
 use itertools::Either;
 use serde::de::{self, Deserializer};
@@ -137,7 +137,7 @@ pub enum ServiceTier {
 /// [`ResponsesResponse`], so they need no per-field plumbing in between.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ResponseEchoFields {
-    /// Accepted without built-in tools, which it would limit.
+    /// Only echoed: it limits hosted tool calls, and hosted tools never run.
     #[serde(default)]
     pub max_tool_calls: Option<u32>,
     /// Size-checked in validation.
@@ -200,9 +200,7 @@ pub enum PromptCacheTtl {
 /// One Responses API tool.
 ///
 /// The function tool is the chat-completions [`Function`] flattened next to
-/// `type`. Built-in tool types (web search, code interpreter, MCP, ...) are
-/// rejected during deserialization because this frontend has no built-in
-/// tool executor.
+/// `type`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponsesTool {
@@ -210,7 +208,31 @@ pub enum ResponsesTool {
     /// Function tools grouped under a namespace. The model sees each one as
     /// `<namespace>__<name>`; see `tools.rs`.
     Namespace(NamespaceTool),
+    // Hosted tools. This frontend has no tool server to run them, so like
+    // Python without `--tool-server` they are only echoed and the model never
+    // sees them.
+    ApplyPatch(BuiltInTool),
+    CodeInterpreter(BuiltInTool),
+    Computer(BuiltInTool),
+    ComputerUsePreview(BuiltInTool),
+    FileSearch(BuiltInTool),
+    ImageGeneration(BuiltInTool),
+    LocalShell(BuiltInTool),
+    Mcp(BuiltInTool),
+    ProgrammaticToolCalling(BuiltInTool),
+    Shell(BuiltInTool),
+    WebSearch(BuiltInTool),
+    #[serde(rename = "web_search_2025_08_26")]
+    WebSearch20250826(BuiltInTool),
+    WebSearchPreview(BuiltInTool),
+    #[serde(rename = "web_search_preview_2025_03_11")]
+    WebSearchPreview20250311(BuiltInTool),
 }
+
+/// The configuration of a hosted tool, echoed as sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BuiltInTool(pub serde_json::Map<String, Value>);
 
 /// Responses API `namespace` tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -241,6 +263,10 @@ pub enum ResponseToolChoice {
     /// `none` / `auto` / `required`.
     Value(ToolChoiceValue),
     Object(ResponseToolChoiceObject),
+    /// A hosted tool such as `{"type": "web_search_preview"}`. It never runs
+    /// here, so like Python without a tool server the model gets no tool to
+    /// call, and the choice is echoed as sent.
+    Hosted(HostedToolReference),
 }
 
 /// Object form of [`ResponseToolChoice`].
@@ -262,8 +288,8 @@ pub enum ResponseToolChoiceObject {
 ///
 /// `background`, `store=true` retention, and `previous_response_id` require
 /// server-side state, which this stateless frontend does not provide; see
-/// `validate.rs`. `max_tool_calls` limits built-in tool calls only, so with
-/// function tools alone it is accepted and echoed.
+/// `validate.rs`. Hosted tools are accepted and echoed but never run, so
+/// `max_tool_calls`, which limits them, is only echoed.
 /// `reasoning.encrypted_content`, `reasoning.summary`, and `text.verbosity`
 /// are accepted for Codex/Python compatibility, without generating encrypted
 /// state, summaries, or applying a verbosity policy. Other `include` values

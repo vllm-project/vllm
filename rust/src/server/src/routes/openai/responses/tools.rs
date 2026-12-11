@@ -96,6 +96,8 @@ fn merge_declared_tool(tools: &mut Vec<ResponsesTool>, declared: ResponsesTool) 
                 })),
             }
         }
+        // Hosted tools have no name to merge on.
+        built_in => tools.push(built_in),
     }
 }
 
@@ -165,6 +167,7 @@ impl ResponsesToolNames {
                         });
                     }
                 }
+                _ => {}
             }
         }
         (chat_tools, Self { namespaced })
@@ -206,7 +209,7 @@ impl ResponsesToolNames {
             .iter()
             .filter_map(|tool| match tool {
                 ResponsesTool::Namespace(namespace) => Some(namespace),
-                ResponsesTool::Function(_) => None,
+                _ => None,
             })
             .flat_map(|namespace| {
                 namespace
@@ -407,6 +410,7 @@ mod tests {
                         .map(|NamespacedTool::Function(f)| function(f))
                         .join(", ")
                 ),
+                built_in => format!("{built_in:?}"),
             })
             .collect()
     }
