@@ -19,6 +19,7 @@ from transformers.models.cosmos3_edge.image_processing_cosmos3_edge import (
 )
 
 from vllm.config import VllmConfig
+from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -28,6 +29,11 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.models.nemotron_h.common.model import (
+    NemotronHAttention,
+    NemotronHMLPDecoderLayer,
+    NemotronHModel,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.parse import ImageSize
@@ -41,11 +47,6 @@ from .interfaces import (
     SupportsPP,
 )
 from .lfm2_siglip2 import Siglip2VisionTransformer
-from .nemotron_h import (
-    NemotronHAttention,
-    NemotronHMLPDecoderLayer,
-    NemotronHModel,
-)
 from .qwen2_5_vl import (
     Qwen2_5_VLImageEmbeddingInputs,
     Qwen2_5_VLImageInputs,
@@ -62,6 +63,7 @@ from .qwen3_vl import (
 )
 from .utils import (
     AutoWeightsLoader,
+    PPMissingLayer,
     WeightsMapper,
     maybe_prefix,
 )
@@ -342,13 +344,10 @@ class Cosmos3EdgeProcessingInfo(Qwen3VLProcessingInfo):
 
 
 class Cosmos3EdgeMultiModalProcessor(Qwen3VLMultiModalProcessor):
-    @staticmethod
-    def _expands_only_video_token(_hf_processor: ProcessorMixin) -> bool:
-        # Cosmos renders each video as a full
-        # <|vision_start|><|video_pad|><|vision_end|> placeholder, and its
-        # reference processor replaces that entire triplet with timestamped,
-        # per-frame vision sequences.
-        return False
+    # The HF processor replaced the chat template's outer
+    # `<|vision_start|>`/`<|vision_end|>` before Transformers 5.25 too.
+    # TODO: remove once Transformers 5.25 is the minimum supported version.
+    _expands_only_video_token = False
 
 
 class Cosmos3EdgeDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
@@ -498,12 +497,15 @@ class Cosmos3EdgeForCausalLM(nn.Module):
                 "-": NemotronHMLPDecoderLayer,
             },
         )
-        self.lm_head = ParallelLMHead(
-            text_config.vocab_size,
-            text_config.hidden_size,
-            quant_config=self.quant_config,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        if get_pp_group().is_last_rank:
+            self.lm_head = ParallelLMHead(
+                text_config.vocab_size,
+                text_config.hidden_size,
+                quant_config=self.quant_config,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+        else:
+            self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(text_config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors

@@ -28,13 +28,11 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2ForCausalLM,
     DeepseekV2MLP,
     DeepseekV2MoE,
-    _try_load_fp8_indexer_wk,
     get_spec_layer_idx_from_weight_name,
 )
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
     copy_pp_buffers,
-    get_pp_missing_layer_names,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
     make_layers,
@@ -190,7 +188,6 @@ class DeepseekV32Model(torch.nn.Module):
         self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
         # DSA is always sparse (has index_topk); allocate the shared top-k
         # buffer the indexer writes and the sparse MLA backend reads.
-        self.is_v32 = True
         # On the model, not a local: the MTP proposer shares it with the draft.
         self.topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
@@ -227,19 +224,22 @@ class DeepseekV32Model(torch.nn.Module):
             prefix=f"{prefix}.layers",
         )
         speculative_config = vllm_config.speculative_config
+        attention_config = vllm_config.attention_config
+        self.residual_sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
         # Preserve LoRA's global row mapping and auxiliary-state layouts.
-        self.shardq_sequence_parallel = (
-            parallel_config.pipeline_parallel_size == 1
+        self.use_residual_sequence_parallel = (
+            self.residual_sp_min_tokens > 0
+            and parallel_config.tensor_parallel_size > 1
+            and parallel_config.pipeline_parallel_size == 1
+            and parallel_config.prefill_context_parallel_size == 1
+            and parallel_config.decode_context_parallel_size == 1
             and vllm_config.lora_config is None
+            and attention_config.hisparse_config is None
             and (
                 speculative_config is None
                 or not speculative_config.uses_aux_hidden_states
             )
             and not envs.VLLM_BATCH_INVARIANT
-            and all(layer.self_attn.use_shardq for layer in self.layers)
-        )
-        self.shardq_min_tokens = (
-            vllm_config.attention_config.sparse_mla_shard_q_min_tokens
         )
 
         if get_pp_group().is_last_rank:
@@ -250,7 +250,10 @@ class DeepseekV32Model(torch.nn.Module):
             config, self.topk_indices_buffer, range(config.num_hidden_layers)
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states"], config.hidden_size, self.pp_buffers
+            ["hidden_states"],
+            config.hidden_size,
+            self.pp_buffers,
+            sequence_parallel=self.use_sequence_parallel,
         )
 
         self.aux_hidden_state_layers = tuple[int, ...]()
@@ -268,9 +271,9 @@ class DeepseekV32Model(torch.nn.Module):
     ) -> torch.Tensor | IntermediateTensors:
         full_num_tokens = positions.shape[0]
         use_sequence_parallel = self.use_sequence_parallel or (
-            self.shardq_sequence_parallel
+            self.use_residual_sequence_parallel
             and is_sequence_parallel_active(
-                True, full_num_tokens, self.shardq_min_tokens
+                True, full_num_tokens, self.residual_sp_min_tokens
             )
         )
         attn_in = None
@@ -295,7 +298,8 @@ class DeepseekV32Model(torch.nn.Module):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             copy_pp_buffers(intermediate_tensors, self.pp_buffers)
-        # Later PP stages receive the TP-reduced residual stream, like an embedding.
+        # Later PP stages receive the TP-reduced residual stream, like an embedding;
+        # with sequence-parallel MoE, each TP rank receives its own rows.
         residual = None
 
         if use_sequence_parallel:
@@ -306,11 +310,12 @@ class DeepseekV32Model(torch.nn.Module):
             ):
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
+                    forward_context.is_padding, positions
                 )
-            hidden_states = sp_shard(hidden_states)
-            if attn_in is not None:
-                attn_in = sp_shard(attn_in)
+            if get_pp_group().is_first_rank:
+                hidden_states = sp_shard(hidden_states)
+                if attn_in is not None:
+                    attn_in = sp_shard(attn_in)
 
         aux_hidden_states = []
         for idx, layer in enumerate(
@@ -325,10 +330,8 @@ class DeepseekV32Model(torch.nn.Module):
             attn_in = None
 
         if not get_pp_group().is_last_rank:
-            # PP send/recv needs full-token, TP-replicated tensors.
             if self.use_sequence_parallel:
-                hidden_states = sp_all_gather(hidden_states + residual)
-                hidden_states = hidden_states[:full_num_tokens]
+                hidden_states = hidden_states + residual
             else:
                 hidden_states = residual + tensor_model_parallel_all_reduce(
                     hidden_states
@@ -363,15 +366,13 @@ class DeepseekV32Model(torch.nn.Module):
         return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # DSA-only: MLA (fused_qkv_a_proj) + the fused indexer wk/weights_proj +
-        # routed experts. No MHA (qkv_proj) or ROCm shared-expert-fusion paths.
+        # DSA-only: MLA (fused_qkv_a_proj) + routed experts. No MHA (qkv_proj)
+        # or ROCm shared-expert-fusion paths.
         stacked_params_mapping = [
             ("gate_up_proj", "gate_proj", 0),
             ("gate_up_proj", "up_proj", 1),
             ("fused_qkv_a_proj", "q_a_proj", 0),
             ("fused_qkv_a_proj", "kv_a_proj_with_mqa", 1),
-            ("wk_weights_proj", "wk", 0),
-            ("wk_weights_proj", "weights_proj", 1),
         ]
         expert_params_mapping = fused_moe_make_expert_params_mapping(
             self,
@@ -382,29 +383,13 @@ class DeepseekV32Model(torch.nn.Module):
             num_redundant_experts=self.num_redundant_experts,
         )
 
-        pp_missing_layer_names = get_pp_missing_layer_names(self)
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
-        # Reordering loaders (e.g. runai_streamer) can split an FP8 indexer wk
-        # weight/scale pair across load_weights() calls; keep the pending
-        # buffer on the model so pairs survive the call boundary.
-        _pending_wk_fp8 = getattr(self, "_pending_indexer_wk_fp8", None)
-        if _pending_wk_fp8 is None:
-            self._pending_indexer_wk_fp8 = _pending_wk_fp8 = {}
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
             # MTP / nextn layers are loaded by the MTP model, not here.
             if get_spec_layer_idx_from_weight_name(self.config, name) is not None:
-                continue
-            if _try_load_fp8_indexer_wk(
-                name,
-                loaded_weight,
-                _pending_wk_fp8,
-                params_dict,
-                loaded_params,
-                pp_missing_layer_names,
-            ):
                 continue
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
@@ -477,6 +462,10 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
     model_cls = DeepseekV32Model
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        self.packed_modules_mapping = {
+            **self.packed_modules_mapping,
+            "wk_weights_proj": ["wk", "weights_proj"],
+        }
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if self.config.model_type == "glm_moe_dsa":
             enable_glm52_low_latency_gemm(self, vllm_config.model_config.dtype)
