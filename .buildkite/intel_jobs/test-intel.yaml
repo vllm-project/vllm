@@ -141,7 +141,7 @@ steps:
     commands:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-        'pytest -v -s tests/entrypoints/multimodal/openai/chat_completion/test_audio_in_video.py &&
+        'pytest -v -s tests/entrypoints/e2e/multimodal/openai/chat_completion/test_audio_in_video.py &&
         pytest -v -s tests/benchmarks/test_serve_cli.py'
   - label: ":intel: (BMG) Quantization test"
     key: xpu-quantization-test
@@ -160,10 +160,13 @@ steps:
     source_file_dependencies:
       - vllm/
       - .buildkite/intel_jobs/test-intel.yaml
+      - tests/kernels/moe/test_ocp_mx_moe.py
+      - tests/quantization/test_auto_round.py
     commands:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh
         'pytest -v -s tests/quantization/test_auto_round.py &&
+        pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_packed_mxfp4_xpu_strict_activation &&
         pytest -v -s
         tests/quantization/test_online.py
         --deselect=tests/quantization/test_online.py::test_online_quantization_loads_real_weights
