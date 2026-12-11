@@ -304,9 +304,9 @@ class DFlashSpeculator(DraftModelSpeculator):
             else target_model
         )
         self._aux_combined_by_target = (
-            self.vllm_config.parallel_config.pipeline_parallel_size == 1
-            and supports_draft_combine(target)
+            supports_draft_combine(target)
             and supports_combine_on_target(self.model)
+            and self.vllm_config.parallel_config.pipeline_parallel_size == 1
         )
         if self._aux_combined_by_target:
             target.set_draft_combine(self.model.combine_hidden_states)
