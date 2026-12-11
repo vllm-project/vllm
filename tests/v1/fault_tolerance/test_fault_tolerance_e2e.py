@@ -574,12 +574,11 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive, reba
 
     Survivors keep serving with a smaller DP group, including processed FP8
     weights whose checkpoint layout differs from their runtime layout. The
-    static EPLB case exercises scale-down without an EPLB transfer group.
+    static EPLB case reloads missing experts without an EPLB transfer group.
 
-    SIGKILLing rank 0's worker leaves its EngineCore DEAD while the other ranks
-    detect the peer fault and go UNHEALTHY. The orchestrator then sends
-    `scale_down` with `removed_dp_ranks=[0]` to every survivor.
-
+    SIGKILLing the victim's worker leaves its EngineCore DEAD while the other
+    ranks detect the peer fault and go UNHEALTHY. The orchestrator then sends
+    `scale_down` with the victim's rank in `removed_dp_ranks` to every survivor.
 
     Also verifies that a DEAD engine rejects `retry`: recovery is gated on
     UNHEALTHY, so trying `retry` on the victim records a rejection reason.
@@ -597,7 +596,8 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive, reba
     if quantization is not None:
         eplb_args.extend(["--quantization", quantization])
     dp_size = 4
-    victim_rank = 0
+    # The static placement gives rank 1 experts that have no surviving replica.
+    victim_rank = 0 if rebalance else 1
     with _ft_manager(eplb_args, dp_size=dp_size) as servers:
         assert len(servers) == dp_size
         servers_by_rank = _servers_by_rank(servers, dp_size)
