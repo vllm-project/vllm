@@ -361,20 +361,22 @@ class _ExpertWeights:
     ring1: tuple[torch.Tensor, ...] | None = None
 
 
-def _ring1_layers(shapes, ring1=True, own_first=True):
-    """Fake kernel layers whose expert tensors are the first (or, own_first
-    False, second) halves of `[local + local]` storages holding a known copy."""
+def _ring1_layers(shapes, ring1=True, own_first=True, dtypes=(torch.uint8,) * 4):
+    """Fake kernel layers whose expert tensors are uint8 views of the first (or,
+    own_first False, second) halves of `[local + local]` storages of `dtypes`
+    holding a known copy."""
     weights, layers, copies = {}, {}, {}
     for i in (FIRST_LAYER, LAST_LAYER):
         storages, own, copy = [], [], []
-        for n, shape in enumerate(shapes):
-            st = torch.arange(2 * shape[0] * shape[1], dtype=torch.uint8).view(
+        for n, (shape, dtype) in enumerate(zip(shapes, dtypes, strict=True)):
+            raw = torch.arange(2 * shape[0] * shape[1], dtype=torch.uint8).view(
                 2 * shape[0], shape[1]
             ) + (i + n)
+            st = raw.view(dtype)
             half = st[: shape[0]] if own_first else st[shape[0] :]
             storages.append(st)
-            own.append(half)
-            copy.append(st[shape[0] :].clone())
+            own.append(half.view(torch.uint8))
+            copy.append(raw[shape[0] :].clone())
         w13, w2, w13s, w2s = own
         weights[i] = _ExpertWeights(w13, w2, w13s, w2s)
         rep = SimpleNamespace(ring1=ring1, storages=tuple(storages))
@@ -383,11 +385,23 @@ def _ring1_layers(shapes, ring1=True, own_first=True):
     return layers, weights, copies
 
 
-def test_ring1_shared_views_the_ring1_placement_copies() -> None:
+# The expert parameters' storage dtypes: MXFP4 weights and E8M0 scales, either
+# typed or as raw bytes.
+_EXPERT_STORAGE_DTYPES = [
+    pytest.param((torch.uint8,) * 4, id="uint8"),
+    pytest.param(
+        (torch.float4_e2m1fn_x2,) * 2 + (torch.float8_e8m0fnu,) * 2, id="fp4_e8m0"
+    ),
+]
+
+
+@pytest.mark.parametrize("dtypes", _EXPERT_STORAGE_DTYPES)
+def test_ring1_shared_views_the_ring1_placement_copies(dtypes) -> None:
     """The kernels' ring1 copies are the second halves of the placement's
-    storages, viewed (no copy) in the own tensors' shapes and order."""
+    storages, viewed (no copy) in the own tensors' shapes and order, whatever
+    the storages' dtype."""
     shapes = [(4, 6), (4, 3), (4, 2), (4, 1)]  # w13, w2, w13 scales, w2 scales
-    layers, weights, copies = _ring1_layers(shapes)
+    layers, weights, copies = _ring1_layers(shapes, dtypes=dtypes)
     out = ring1_shared(layers, weights)
     assert out is not None and out.keys() == weights.keys()
     for i, lw in out.items():
