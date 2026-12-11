@@ -1351,7 +1351,10 @@ class VllmConfig:
                 "--kv-offloading-size."
             )
         kv_transfer_config = self.kv_transfer_config
-        if hisparse_host_pool_gib(kv_transfer_config) == hisparse_config.auto_total_host_mem_gib:
+        if (
+            hisparse_host_pool_gib(kv_transfer_config)
+            == hisparse_config.auto_total_host_mem_gib
+        ):
             return
         if kv_transfer_config is not None and any(
             kv_transfer_config.has_connector(name)

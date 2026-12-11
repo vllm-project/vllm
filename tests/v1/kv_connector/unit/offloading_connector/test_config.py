@@ -639,7 +639,9 @@ def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
     )
 
     config = _make_vllm_config()
-    config.attention_config.hisparse_config.auto_total_host_mem_gib = auto_total_host_mem_gib
+    config.attention_config.hisparse_config.auto_total_host_mem_gib = (
+        auto_total_host_mem_gib
+    )
 
     offloading_config = build_offloading_config(config, kv_cache_config)
 

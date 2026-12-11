@@ -27,7 +27,7 @@ request ────► HiSparseCoordinator ── host blocks + residency polic
 
 ## Enabling HiSparse
 
-Set the host memory budget on `hisparse_config`:
+Set the total host memory budget on `hisparse_config`:
 
 ```bash
 vllm serve DSA_MODEL --attention-config.hisparse_config.auto_total_host_mem_gib 64
@@ -54,8 +54,8 @@ vllm serve DSA_MODEL --kv-transfer-config '{
 ```
 
 The flag sizes the indexer tier by token count rather than bytes, so the two
-pools always cover the same tokens. It also counts the tier's copies: one when
-the TP ranks share it (single-node MLA on CUDA or XPU), otherwise one per rank,
+pools always cover the same tokens. It also counts the tier's copies: one per
+node when the TP ranks share it (MLA on CUDA or XPU), otherwise one per rank,
 which an explicit `cpu_bytes_to_use` must include.
 
 For P/D, keep the NIXL `--kv-transfer-config` and add the same flag; vLLM
@@ -69,9 +69,9 @@ vllm serve DSA_MODEL \
 
 A `--kv-transfer-config` that already contains `HiSparseConnector` or a KV
 offloading connector is used as written, without
-`hisparse_config.auto_total_host_mem_gib`: set `host_pool_gib` on `HiSparseConnector`,
-and add an `OffloadingConnector` with its own `cpu_bytes_to_use` to keep prefix
-caching effective.
+`hisparse_config.auto_total_host_mem_gib`: set `host_pool_gib` on
+`HiSparseConnector`, and add an `OffloadingConnector` with its own
+`cpu_bytes_to_use` to keep prefix caching effective.
 
 `host_pool_gib` is the usable host-cache capacity per data-parallel replica,
 not a node-wide memory budget.

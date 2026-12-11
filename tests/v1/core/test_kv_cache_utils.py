@@ -293,7 +293,10 @@ def test_hisparse_host_pool_counts_indexer_offload_copies(
         },
     )
     config, groups, _ = _hisparse_mla_layout_inputs(
-        monkeypatch, kv_transfer_config, HiSparseConfig(auto_total_host_mem_gib=1), tp_size=4
+        monkeypatch,
+        kv_transfer_config,
+        HiSparseConfig(auto_total_host_mem_gib=1),
+        tp_size=4,
     )
     (indexer,) = [g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER]
     host_budget = 1000 * 64 * 1024
