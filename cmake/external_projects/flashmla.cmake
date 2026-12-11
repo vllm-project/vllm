@@ -19,7 +19,7 @@ else()
   FetchContent_Declare(
         flashmla
         GIT_REPOSITORY https://github.com/vllm-project/FlashMLA
-        GIT_TAG 847ef308bb7a6828c8117301f5a5a84a095a90e8
+        GIT_TAG b18ed7442d7da2fdc38eac11436e28acc04cb1e6
         GIT_PROGRESS TRUE
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
@@ -52,23 +52,13 @@ install(FILES "${FLASHMLA_VENDOR_DIR}/flash_mla_interface.py"
 # Only build FlashMLA kernels if we are building for something compatible with 
 # sm90a
 
-set(SUPPORT_ARCHS)
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3)
-    list(APPEND SUPPORT_ARCHS "9.0a")
-endif()
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-    # CUDA 12.9 has introduced "Family-Specific Architecture Features"
-    # this supports all compute_10x family
-    list(APPEND SUPPORT_ARCHS "10.0f")
-    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.4)
-        list(APPEND SUPPORT_ARCHS "10.7f")
-    endif()
-elseif(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
-    list(APPEND SUPPORT_ARCHS "10.0a")
-endif()
-
-
-cuda_archs_loose_intersection(FLASH_MLA_ARCHS "${SUPPORT_ARCHS}" "${CUDA_ARCHS}")
+# CUDA 12.9 introduced the family-specific targets (10.0f).
+cuda_archs_for_compiler(FLASH_MLA_ARCHS "${CUDA_ARCHS}"
+    12.3: 9.0a
+    12.8: 10.0a
+    12.9: 10.0f # overrides 10.0a
+    13.4: 10.7f
+)
 if(FLASH_MLA_ARCHS)
     message(STATUS "FlashMLA CUDA architectures: ${FLASH_MLA_ARCHS}")
     set(VLLM_FLASHMLA_GPU_FLAGS ${VLLM_GPU_FLAGS})

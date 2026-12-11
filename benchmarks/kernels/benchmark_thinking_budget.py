@@ -28,7 +28,7 @@ class ReasoningConfig:
     turn_end_token_ids: list[int] = []
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class BenchmarkCase:
     req_states: RequestState
     state: ThinkingBudgetState

@@ -241,11 +241,11 @@ class MiMoVisionAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor,
     ) -> torch.Tensor:
-        """Window attention with the per-head sink applied to key 0.
+        """Window attention with the per-head sink as a null softmax logit.
 
-        The reference adds `sinks[h]` to the logit of each sequence's first
-        key, which the Triton prefill kernel supports directly, so the softmax
-        normalizes over the biased scores in one pass.
+        The sink only enlarges the softmax denominator and carries no value.
+        Biasing the first key instead makes every patch of a flat-colour image
+        produce the same output, so the language model loses the image.
         """
         from vllm.v1.attention.ops.triton_prefill_attention import (
             context_attention_fwd,
@@ -272,7 +272,7 @@ class MiMoVisionAttention(nn.Module):
             sliding_window_q=w,
             sliding_window_k=w,
             sinks=sinks,
-            sinks_bias_key0=True,
+            sinks_bias_key0=False,
         )
         return output
 
@@ -909,13 +909,12 @@ class MiMoV2OmniProcessingInfo(BaseProcessingInfo):
     def get_num_frames_with_most_features(
         self,
         seq_len: int,
-        mm_counts: Mapping[str, int],
+        num_videos: int,
         max_frames_per_video: int = 14,
     ) -> int:
-        max_videos = mm_counts.get("video", 0)
         max_total_frames = self._get_max_video_frames(seq_len)
         max_frames_per_video = min(
-            max_total_frames // max(max_videos, 1), max_frames_per_video
+            max_total_frames // max(num_videos, 1), max_frames_per_video
         )
         return max(max_frames_per_video, 1)
 
@@ -929,7 +928,9 @@ class MiMoV2OmniProcessingInfo(BaseProcessingInfo):
         return self.get_num_video_tokens(
             image_width=target_width,
             image_height=target_height,
-            num_frames=self.get_num_frames_with_most_features(seq_len, mm_counts),
+            num_frames=self.get_num_frames_with_most_features(
+                seq_len, mm_counts.get("video", 0)
+            ),
             image_processor=image_processor,
             mm_kwargs={},
         )
@@ -1237,7 +1238,7 @@ class MiMoV2OmniDummyInputsBuilder(BaseDummyInputsBuilder[MiMoV2OmniProcessingIn
     ) -> MultiModalDataDict:
         target_width, target_height = self.info.get_image_size_with_most_features()
         target_num_frames = self.info.get_num_frames_with_most_features(
-            seq_len, mm_counts
+            seq_len, mm_counts.get("video", 0)
         )
 
         return {
@@ -1266,6 +1267,8 @@ class MiMoV2OmniForCausalLM(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant, SupportsEagle3
 ):
     supports_encoder_tp_data = True
+
+    packed_modules_mapping = MiMoV2FlashForCausalLM.packed_modules_mapping
 
     # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(

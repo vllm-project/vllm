@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -36,7 +37,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 
-logger = init_logger(__name__)
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 
 def prepare_deepseek_fp8_x_sf(x: torch.Tensor, x_sf: torch.Tensor) -> torch.Tensor:
@@ -65,6 +67,31 @@ class TrtLlmFp8ExpertsBase:
     """Fp8 TRTLLM-Gen MoE kernels. Shared base for modular and monolithic
     interfaces.
     """
+
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+            prepare_fp8_moe_layer_for_fi,
+        )
+
+        return prepare_fp8_moe_layer_for_fi(
+            layer=layer,
+            w13=w13,
+            w2=w2,
+            w13_scale=w13_scale,
+            w13_input_scale=w13_input_scale,
+            w2_scale=w2_scale,
+            w2_input_scale=w2_input_scale,
+            is_trtllm=True,
+        )
 
     kept_constants: tuple[str, ...] = (
         "_g1_alphas",
@@ -113,10 +140,15 @@ class TrtLlmFp8ExpertsBase:
                 "parameters only for block-scaled weights with a SwiGLU "
                 f"activation, but got {weight_key} and {moe_config.activation}"
             )
-        if moe_config.num_experts > 2048:
+        num_experts = (
+            moe_config.num_logical_experts
+            if cls.is_monolithic()
+            else moe_config.num_experts
+        )
+        if num_experts > 2048:
             return False, (
                 "FlashInfer TRTLLM routing supports at most 2048 experts, "
-                f"but got {moe_config.num_experts}"
+                f"but got {num_experts}"
             )
         return True, None
 
@@ -224,7 +256,7 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
             or moe_parallel_config.use_deepep_v2_kernels
             or moe_parallel_config.use_fi_nvl_one_sided_kernels
             or moe_parallel_config.use_fi_nvl_two_sided_kernels
-        ) and not moe_parallel_config.enable_eplb
+        )
 
     @staticmethod
     def _supports_quant_scheme(
@@ -363,7 +395,12 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
 class TrtLlmFp8ExpertsMonolithic(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsMonolithic):
     """Fp8 TRTLLM-Gen MoE kernels. Supports monolithic interface."""
 
-    def supports_routing_replay_capture(self) -> bool:
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        return True
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
         return True
 
     def __init__(

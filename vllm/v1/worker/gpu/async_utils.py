@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
-from collections.abc import Iterator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -23,10 +23,11 @@ from vllm.v1.worker.utils import raise_if_nan_logits
 
 if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
+    from vllm.distributed.kv_transfer.kv_checksum.worker import PendingKVChecksums
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StepTimingSample:
     forward_ms: float
     drafter_ms: float
@@ -35,16 +36,16 @@ class StepTimingSample:
     full_cudagraph: bool
 
 
-def _timing_event() -> torch.cuda.Event:
-    return torch.cuda.Event(enable_timing=True)
+def _timing_event() -> torch.Event:
+    return torch.Event(enable_timing=True)
 
 
-@dataclass
+@dataclass(slots=True)
 class StepTimingEvents:
-    forward_start: torch.cuda.Event = field(default_factory=_timing_event)
-    forward_end: torch.cuda.Event = field(default_factory=_timing_event)
-    drafter_start: torch.cuda.Event = field(default_factory=_timing_event)
-    drafter_end: torch.cuda.Event = field(default_factory=_timing_event)
+    forward_start: torch.Event = field(default_factory=_timing_event)
+    forward_end: torch.Event = field(default_factory=_timing_event)
+    drafter_start: torch.Event = field(default_factory=_timing_event)
+    drafter_end: torch.Event = field(default_factory=_timing_event)
 
 
 class StepTimingCollector:
@@ -61,7 +62,7 @@ class StepTimingCollector:
         self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int]]] = []
 
     @contextlib.contextmanager
-    def collect(self) -> Iterator[list[StepTimingSample]]:
+    def collect(self) -> Generator[list[StepTimingSample]]:
         """Time every step run in this block.
 
         The yielded list holds one sample per timed step once the block exits;
@@ -120,20 +121,27 @@ class AsyncOutput(AsyncModelRunnerOutput):
         model_runner_output: ModelRunnerOutput,
         sampler_output: SamplerOutput,
         num_sampled_tokens: torch.Tensor,
-        main_stream: torch.cuda.Stream,
-        copy_stream: torch.cuda.Stream,
+        main_stream: torch.Stream,
+        copy_stream: torch.Stream,
         check_ep_fault: bool,
         pending_aux_output: "PendingAuxOutput | None",
+        num_drafted_tokens_per_req: torch.Tensor | None = None,
+        num_verified_tokens_per_req: torch.Tensor | None = None,
+        take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
     ):
+        self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
         # the one where the tensors were created.
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
+        self.copy_stream = copy_stream
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
-        # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
-        self.copy_event = torch.cuda.Event(blocking=True)
+        self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
+        self.num_verified_tokens_per_req = num_verified_tokens_per_req
+        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
+        self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
@@ -153,6 +161,16 @@ class AsyncOutput(AsyncModelRunnerOutput):
             if sampler_output.num_nans is not None:
                 self.num_nans = async_copy_to_np(sampler_output.num_nans)
             self.num_sampled_tokens_np = async_copy_to_np(num_sampled_tokens)
+            self.num_drafted_tokens_per_req_np = (
+                async_copy_to_np(num_drafted_tokens_per_req)
+                if num_drafted_tokens_per_req is not None
+                else None
+            )
+            self.num_verified_tokens_per_req_np = (
+                async_copy_to_np(num_verified_tokens_per_req)
+                if num_verified_tokens_per_req is not None
+                else None
+            )
             self.sampling_mask_tensors: SamplingMaskTensors | None = None
             if sampler_output.sampling_mask_tensors is not None:
                 self.sampling_mask_tensors = (
@@ -175,8 +193,19 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
             self.copy_event.record(copy_stream)
 
+    def wait_for_stream(self, main_stream: torch.Stream) -> None:
+        """Delay output readiness until work queued on main_stream completes."""
+        self.copy_stream.wait_stream(main_stream)
+        self.copy_event.record(self.copy_stream)
+
     def get_output(self) -> ModelRunnerOutput:
-        self.copy_event.synchronize()
+        try:
+            self.copy_event.synchronize()
+        finally:
+            if self.take_kv_transfer_results is not None:
+                # Include transfers that finished while the GPU ran this step.
+                # On failure, they are reported with the step's KV output.
+                self.take_kv_transfer_results(self.model_runner_output)
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.
@@ -187,6 +216,12 @@ class AsyncOutput(AsyncModelRunnerOutput):
         for token_ids, num_tokens in zip(sampled_token_ids, num_sampled_tokens):
             del token_ids[num_tokens:]
         self.model_runner_output.sampled_token_ids = sampled_token_ids
+        if self.num_drafted_tokens_per_req_np is not None:
+            assert self.num_verified_tokens_per_req_np is not None
+            num_drafted = self.num_drafted_tokens_per_req_np.tolist()
+            num_verified = self.num_verified_tokens_per_req_np.tolist()
+            self.model_runner_output.num_drafted_tokens_per_req = num_drafted
+            self.model_runner_output.num_verified_tokens_per_req = num_verified
 
         if self.sampling_mask_tensors is not None:
             self.model_runner_output.sampling_masks = (
@@ -210,6 +245,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.model_runner_output.aux_output_connector_output = (
                 self.pending_aux_output.process_output()
             )
+            self.model_runner_output.aux_dropped_objects = (
+                self.pending_aux_output.take_dropped_objects()
+            )
 
         if self._has_fault is not None and self._has_fault.item():
             mask = get_ep_all2all_manager().query_active_mask()
@@ -232,13 +270,13 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
         model_runner_output: ModelRunnerOutput,
         pooler_output: PoolerOutput,
         finished_mask: list[bool],
-        main_stream: torch.cuda.Stream,
-        copy_stream: torch.cuda.Stream,
+        main_stream: torch.Stream,
+        copy_stream: torch.Stream,
     ):
         self.model_runner_output = model_runner_output
         self.pooler_output = pooler_output
-        # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
-        self.copy_event = torch.cuda.Event(blocking=True)
+        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
+        self.copy_event = torch.Event(blocking=True)
 
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
@@ -274,30 +312,75 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
         return self.model_runner_output.kv_connector_output
 
 
+class KVChecksumCopy:
+    """A step's KV checksums on their way to host memory."""
+
+    def __init__(
+        self,
+        pending: "PendingKVChecksums",
+        main_stream: torch.Stream,
+        copy_stream: torch.Stream,
+    ):
+        # Holds the device values until the copy is done.
+        self.pending = pending
+        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
+        self.copy_event = torch.Event(blocking=True)
+        with stream(copy_stream, main_stream):
+            copy_stream.wait_stream(main_stream)
+            self.record = pending.enqueue_async_cpu_copy()
+            self.copy_event.record(copy_stream)
+
+
+class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
+    """An output carrying the record of `kv_checksums`, which are copied to host
+    memory on their own event so that the output's own copy need not wait for
+    them."""
+
+    def __init__(
+        self,
+        output: ModelRunnerOutput | AsyncModelRunnerOutput,
+        kv_checksums: KVChecksumCopy,
+    ):
+        self.output = output
+        self.kv_checksums = kv_checksums
+
+    def get_output(self) -> ModelRunnerOutput:
+        try:
+            if isinstance(self.output, AsyncModelRunnerOutput):
+                return self.output.get_output()
+            return self.output
+        finally:
+            # Also on failure, as the KV output is then salvaged.
+            self.kv_checksums.copy_event.synchronize()
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.output.get_kv_connector_output()
+
+
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:
     return x.to("cpu", non_blocking=True, copy=True).numpy()
 
 
-def new_d2h_stream(device: torch.device | int | None = None) -> torch.cuda.Stream:
+def new_d2h_stream(device: torch.device | int | None = None) -> torch.Stream:
     """Create a stream for non_blocking D2H copies.
 
     It must only carry copies: compute anything it copies on the producer stream
     first (see `conf_compute_utils.new_external_d2h_stream()`).
     """
     if not current_platform.is_confidential_compute():
-        return torch.cuda.Stream(device)
+        return torch.Stream(device)
     from vllm.v1.conf_compute_utils import new_external_d2h_stream
 
     return new_external_d2h_stream(device)
 
 
 @contextlib.contextmanager
-def stream(to_stream: torch.cuda.Stream, from_stream: torch.cuda.Stream):
-    """Lightweight version of torch.cuda.stream() context manager which
+def stream(to_stream: torch.Stream, from_stream: torch.Stream):
+    """Lightweight accelerator stream context manager which
     avoids current_stream and device lookups.
     """
     try:
-        torch.cuda.set_stream(to_stream)
+        torch.accelerator.set_stream(to_stream)
         yield
     finally:
-        torch.cuda.set_stream(from_stream)
+        torch.accelerator.set_stream(from_stream)
