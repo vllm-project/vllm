@@ -90,6 +90,25 @@ def _scheduler_output(
     return output
 
 
+def test_multi_connector_is_phased_only_if_all_children_are():
+    """One child at a single submission point would leave its jobs
+    unsubmitted at the other phase."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+
+    def multi(*flags: bool) -> MultiConnector:
+        connector = MultiConnector.__new__(MultiConnector)
+        connector._connectors = [
+            Mock(supports_phased_load_submission=flag) for flag in flags
+        ]
+        return connector
+
+    assert multi(True, True).supports_phased_load_submission
+    assert not multi(True, False).supports_phased_load_submission
+    assert not multi().supports_phased_load_submission
+
+
 def _input_batch() -> SimpleNamespace:
     return SimpleNamespace(idx_mapping=torch.tensor([0]), req_ids=["r"], num_tokens=1)
 
