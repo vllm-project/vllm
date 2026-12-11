@@ -1225,6 +1225,7 @@ def test_aiter_int4_experts_reject_router_weight_on_input():
     ("backend", "arch", "activation"),
     [
         ("AITER_MXFP4_BF16", "gfx950", "SWIGLUOAI"),
+        ("AITER_MXFP4_BF16", "gfx950", "RELU2_NO_MUL"),
         ("AITER_MXFP4_MXFP8", "gfx950", "SILU"),
         ("AITER_MXFP4_MXFP4", "gfx950", "SILU"),
         ("AITER_TRITON_MXFP4_BF16", "gfx942", "SWIGLUOAI"),
@@ -1288,10 +1289,7 @@ def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
         AiterMxfp4Experts,
         AiterMxfp4Mxfp8Experts,
     )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kMxfp4Dynamic,
-        kMxfp4Static,
-    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Static
 
     _assert_aiter_supported()
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
@@ -1310,18 +1308,20 @@ def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
         AiterMxfp4Experts, config, kMxfp4Static, None, config.activation_format
     )
     assert supported, reason
-    rejected = [
-        (AiterMxfp4Mxfp8Experts, config, None),
-        (AiterMxfp4Experts, config, kMxfp4Dynamic),
-        (AiterMxfp4Experts, replace(config, in_dtype=torch.float16), None),
-        (AiterMxfp4Experts, replace(config, has_bias=True), None),
-    ]
-    for experts_cls, moe_config, activation_key in rejected:
-        supported, reason = experts_cls.is_supported_config(
-            experts_cls,
+    supported, reason = AiterMxfp4Mxfp8Experts.is_supported_config(
+        AiterMxfp4Mxfp8Experts, config, kMxfp4Static, None, config.activation_format
+    )
+    assert not supported
+    assert reason == "this model or layout keeps its AITER activation policy"
+    for moe_config in (
+        replace(config, in_dtype=torch.float16),
+        replace(config, has_bias=True),
+    ):
+        supported, reason = AiterMxfp4Experts.is_supported_config(
+            AiterMxfp4Experts,
             moe_config,
             kMxfp4Static,
-            activation_key,
+            None,
             moe_config.activation_format,
         )
         assert not supported

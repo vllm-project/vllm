@@ -990,7 +990,6 @@ class AiterMxfp4Experts(AiterExperts):
     ) -> tuple[bool, str | None]:
         if moe_config.activation == MoEActivation.RELU2_NO_MUL and (
             rocm_aiter_ops.get_aiter_activation_type("relu2") is None
-            or cls.executed_activation_key(weight_key, activation_key) is not None
             or moe_config.in_dtype != torch.bfloat16
             or moe_config.has_bias
         ):
