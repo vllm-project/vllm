@@ -67,6 +67,12 @@ class SingleTypeKVCacheManager(ABC):
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
+    # Whether the capped admission estimate is the base one, `cap` minus the
+    # live-suffix blocks with `ref_cnt == 1`. A flag rather than a check of
+    # which methods are overridden: a subclass may wrap
+    # `get_num_blocks_to_allocate` and still delegate to that estimate.
+    uses_recyclable_admission_cap: ClassVar[bool] = False
+
     # Keep this group's longer prefix until external cache lookup completes.
     retains_longer_hit: bool = False
 
@@ -311,11 +317,8 @@ class SingleTypeKVCacheManager(ABC):
         """
         if (
             not shared_block_ids
+            or not self.uses_recyclable_admission_cap
             or self.max_admission_blocks_per_request is None
-            or type(self).get_num_blocks_to_allocate
-            is not SingleTypeKVCacheManager.get_num_blocks_to_allocate
-            or type(self).get_num_blocks_to_reserve
-            is not SingleTypeKVCacheManager.get_num_blocks_to_reserve
         ):
             return 0
         blocks = self.req_to_blocks.get(request_id)
@@ -1157,6 +1160,8 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         launch both writes and reads across requests (Inkling's short-conv
         taps) cannot: such a request waits a step, as with Mamba."""
 
+    uses_recyclable_admission_cap: ClassVar[bool] = True
+
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
         params = config.params
@@ -1521,6 +1526,9 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
                 + self.num_speculative_tokens * self.max_in_flight_steps
             )
 
+    # Reserves through `get_num_blocks_to_reserve` instead.
+    uses_recyclable_admission_cap: ClassVar[bool] = False
+
     @classmethod
     def max_admission_blocks(
         cls,
@@ -1822,6 +1830,8 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         attention_chunk_size: int
+
+    uses_recyclable_admission_cap: ClassVar[bool] = True
 
     @classmethod
     def max_admission_blocks(
