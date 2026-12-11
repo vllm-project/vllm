@@ -424,3 +424,168 @@ def test_rms_norm(
                 True,  # is_scale_transposed
             ),
         )
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "hidden_size"),
+    [
+        (0, 4096),
+        (16, 2048),
+        (16, 4096),
+        (260, 4096),
+        (9, 4224),
+        (16, 5120),
+        (16, 7168),
+        (16, 8192),
+        (8, 12288),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("add_residual", [False, True])
+@pytest.mark.parametrize("group_size", [None, [1, 64], [1, 128]])
+@torch.inference_mode()
+def test_rms_norm_quant_register_resident_tiers(
+    default_vllm_config,
+    num_tokens: int,
+    hidden_size: int,
+    dtype: torch.dtype,
+    add_residual: bool,
+    group_size: list[int] | None,
+) -> None:
+    """Exercise every register-resident block schedule tier (including partial
+    tail warps at H=4224/7168, H=4096 decode/prefill split, and M=0 empty)."""
+    set_random_seed(0)
+    torch.set_default_device("cuda")
+    quant_dtype = current_platform.fp8_dtype()
+    layer = RMSNorm(hidden_size, EPS).to(dtype=dtype)
+    layer.weight.data.normal_(mean=1.0, std=0.1)
+    scale = 1.0 / hidden_size
+    x = torch.randn(num_tokens, hidden_size, dtype=dtype) * scale
+    residual = (
+        torch.randn(num_tokens, hidden_size, dtype=dtype) * scale
+        if add_residual
+        else None
+    )
+
+    if num_tokens == 0:
+        ops_out, ops_scales, ops_residual = ops_impl(
+            layer.weight, x, quant_dtype, residual, None, group_size, 0
+        )
+        assert ops_out.shape == (0, hidden_size)
+        return
+
+    ref_out, ref_scales, ref_residual = ref_impl(
+        layer, x, quant_dtype, residual, None, group_size
+    )
+    ops_out, ops_scales, ops_residual = ops_impl(
+        layer.weight, x, quant_dtype, residual, None, group_size, 0
+    )
+
+    assert torch.allclose(ref_scales, ops_scales, rtol=1e-2, atol=1e-8)
+    ulp = fp8_ulp_distance(ref_out, ops_out)
+    max_outliers = ulp.numel() // 100_000 + 8
+    assert int(ulp.max()) <= 1
+    assert int((ulp > 0).sum().item()) <= max_outliers
+    if add_residual:
+        assert torch.allclose(ref_residual, ops_residual)
+
+
+@pytest.mark.parametrize("group_size", [None, [1, 128]])
+@pytest.mark.parametrize("add_residual", [False, True])
+@torch.inference_mode()
+def test_rms_norm_quant_unaligned_and_cuda_graph(
+    default_vllm_config,
+    group_size: list[int] | None,
+    add_residual: bool,
+) -> None:
+    """Verify fallback on unaligned pointers and bit-exact CUDA Graph replay."""
+    set_random_seed(0)
+    torch.set_default_device("cuda")
+    quant_dtype = current_platform.fp8_dtype()
+    hidden_size = 4096
+    layer = RMSNorm(hidden_size, EPS).to(dtype=torch.bfloat16)
+    layer.weight.data.normal_(mean=1.0, std=0.1)
+
+    # 8-byte-aligned but not 16-byte-aligned base pointer offset (and non-8-elem
+    # stride) must safely fall back to the existing vec4/scalar path.
+    offset = 4 if group_size is not None else 1
+    pad = 4 if group_size is not None else 1
+    x_buf_u = torch.randn(8, hidden_size + pad, dtype=torch.bfloat16) / hidden_size
+    x_unaligned = x_buf_u[:, offset : offset + hidden_size]
+    assert x_unaligned.data_ptr() % 16 != 0
+    residual_u = (
+        torch.randn(8, hidden_size, dtype=torch.bfloat16) / hidden_size
+        if add_residual
+        else None
+    )
+    ref_out, ref_scales, ref_res = ref_impl(
+        layer, x_unaligned, quant_dtype, residual_u, None, group_size
+    )
+    ops_out, ops_scales, ops_res = ops_impl(
+        layer.weight, x_unaligned, quant_dtype, residual_u, None, group_size, 0
+    )
+    assert torch.allclose(ref_scales, ops_scales, rtol=1e-2, atol=1e-8)
+    assert int(fp8_ulp_distance(ref_out, ops_out).max()) <= 1
+    if add_residual:
+        assert torch.allclose(ref_res, ops_res)
+
+    # CUDA Graph capture & replay with mutated inputs.
+    if not current_platform.is_cuda():
+        return
+    m = 16
+    x_buf = torch.randn(m, hidden_size, dtype=torch.bfloat16) / hidden_size
+    r_buf = (
+        torch.randn(m, hidden_size, dtype=torch.bfloat16) / hidden_size
+        if add_residual
+        else None
+    )
+    out_buf = torch.empty(m, hidden_size, dtype=quant_dtype)
+    sc_buf = torch.empty(
+        (m, hidden_size // group_size[1] if group_size is not None else 1),
+        dtype=torch.float32,
+    )
+
+    def run_op(out_t, x_t, sc_t, r_t):
+        if group_size is not None:
+            torch.ops._C.rms_norm_per_block_quant(
+                out_t,
+                x_t,
+                layer.weight,
+                sc_t,
+                EPS,
+                None,
+                r_t,
+                group_size[1],
+                False,
+            )
+        else:
+            torch.ops._C.rms_norm_dynamic_per_token_quant(
+                out_t, x_t, layer.weight, sc_t, EPS, None, r_t
+            )
+
+    run_op(out_buf, x_buf, sc_buf, r_buf)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_op(out_buf, x_buf, sc_buf, r_buf)
+
+    for _ in range(5):
+        new_x = torch.randn(m, hidden_size, dtype=torch.bfloat16) / hidden_size
+        new_r = (
+            torch.randn(m, hidden_size, dtype=torch.bfloat16) / hidden_size
+            if add_residual
+            else None
+        )
+        x_buf.copy_(new_x)
+        if r_buf is not None:
+            r_buf.copy_(new_r)
+        graph.replay()
+
+        out_ref = torch.empty_like(out_buf)
+        sc_ref = torch.empty_like(sc_buf)
+        r_ref = new_r.clone() if new_r is not None else None
+        run_op(out_ref, new_x, sc_ref, r_ref)
+        assert torch.equal(out_buf.view(torch.uint8), out_ref.view(torch.uint8))
+        assert torch.equal(sc_buf, sc_ref)
+        if r_buf is not None:
+            assert torch.equal(r_buf, r_ref)
