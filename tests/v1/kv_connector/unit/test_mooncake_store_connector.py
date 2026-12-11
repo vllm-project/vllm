@@ -3,6 +3,7 @@
 
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -17,7 +18,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 from tests.v1.kv_connector.unit.test_multi_connector import _lookahead_connector_config
 from vllm import SamplingParams
 from vllm.config import KVEventsConfig, set_current_vllm_config
-from vllm.distributed.kv_events import BlockStored
+from vllm.distributed.kv_events import MEDIUM_CPU, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
@@ -280,7 +281,7 @@ def _make_block_stored(
         token_ids=[1, 2, 3],
         block_size=16,
         lora_id=None,
-        medium="cpu",
+        medium=MEDIUM_CPU,
         lora_name=None,
         group_idx=group_idx,
     )
@@ -533,7 +534,7 @@ def test_get_kv_connector_kv_cache_events_keeps_empty_worker_contribution():
 
 def _aggregate_store_events(
     worker_events: list[list[BlockStored]],
-    replication_factors: tuple[int, ...],
+    replication_factors: Sequence[int] | Mapping[int, int],
 ) -> list[BlockStored]:
     combined = mooncake_store_connector.MooncakeStoreKVEvents(
         num_workers=1,
@@ -614,6 +615,24 @@ def test_store_events_use_each_groups_replication_factor():
     )
 
     assert events == [full_attention, replicated_attention]
+
+
+def test_store_events_accept_sparse_core_group_replication_factors():
+    replicated = _make_block_stored(b"a", group_idx=0)
+    sharded = _make_block_stored(b"b", group_idx=2)
+    unknown = _make_block_stored(b"c", group_idx=9)
+
+    events = _aggregate_store_events(
+        [
+            [replicated, sharded, unknown],
+            [replicated, sharded, unknown],
+            [sharded],
+            [sharded],
+        ],
+        replication_factors={0: 2, 2: 1},
+    )
+
+    assert events == [replicated, sharded]
 
 
 def test_update_connector_output_and_take_events():

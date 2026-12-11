@@ -533,6 +533,40 @@ class MooncakeStoreScheduler:
                 block_ids[group_id] for group_id in self._store_group_ids
             )
 
+    def _attach_event_token_ids(
+        self,
+        req_meta: ReqMeta,
+        request: Request,
+        block_sizes: Sequence[int],
+    ) -> None:
+        """Attach the token range the job's store events announce."""
+        if not self.enable_kv_events:
+            return
+        coord = self._store_coord
+        assert coord is not None
+        if not req_meta.boundary_puts and not coord.num_hash_lookahead_tokens:
+            return
+        ranges: list[tuple[int, int]] = []
+        if req_meta.token_len_chunk > 0:
+            ranges.append((req_meta.token_ids_start, req_meta.token_len_chunk))
+        for put in req_meta.boundary_puts or ():
+            if put.num_tokens <= 0:
+                continue
+            block_size = block_sizes[put.group_id]
+            start = (cdiv(put.num_tokens, block_size) - 1) * block_size
+            ranges.append((start, put.num_tokens))
+        if not ranges:
+            return
+        needed_start = min(start for start, _ in ranges)
+        needed_end = max(end for _, end in ranges)
+        req_meta.num_hash_lookahead_tokens = coord.num_hash_lookahead_tokens
+        req_meta.token_ids_start = needed_start
+        req_meta.token_ids = list(
+            request.all_token_ids[
+                needed_start : needed_end + coord.num_hash_lookahead_tokens
+            ]
+        )
+
     def _reference_save_blocks(self, requests: list[ReqMeta]) -> None:
         """Take a GPU block reference for every store job this step emits.
 
@@ -562,15 +596,11 @@ class MooncakeStoreScheduler:
             ):
                 req_meta.can_save = False
                 continue
-            if self.enable_kv_events and coord.num_hash_lookahead_tokens:
+            if self.enable_kv_events and (
+                req_meta.boundary_puts or coord.num_hash_lookahead_tokens
+            ):
                 request, _ = self._unfinished_requests[req_meta.req_id]
-                req_meta.num_hash_lookahead_tokens = coord.num_hash_lookahead_tokens
-                req_meta.token_ids = list(
-                    request.all_token_ids[
-                        req_meta.token_ids_start : req_meta.token_len_chunk
-                        + coord.num_hash_lookahead_tokens
-                    ]
-                )
+                self._attach_event_token_ids(req_meta, request, block_sizes)
             req_meta.store_job_id = store_job_id = self._next_store_job_id
             self._next_store_job_id += 1
             block_ids = [put.block_id for put in req_meta.boundary_puts or []]
@@ -687,14 +717,12 @@ class MooncakeStoreScheduler:
         )
         coord = self._store_coord
         assert coord is not None
+        block_sizes = [g.block_size for g in coord.kv_cache_groups]
         req_meta.boundary_puts = [
-            *_partial_tail_non_mamba_puts(
-                coord,
-                req_meta,
-                [g.block_size for g in coord.kv_cache_groups],
-            ),
+            *_partial_tail_non_mamba_puts(coord, req_meta, block_sizes),
             *mamba_puts,
         ]
+        self._attach_event_token_ids(req_meta, request, block_sizes)
         pinned_block_ids = list(
             dict.fromkeys(put.block_id for put in req_meta.boundary_puts)
         )
