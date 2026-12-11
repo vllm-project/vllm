@@ -730,7 +730,7 @@ def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
 
     launch()
     reference = finalize()
-    usp.attach_prequant(rows, a1, a1_scale, expert_map)
+    usp.attach_prequant(rows, a1, a1_scale, local_index=expert_map)
     launch()
     prequant = finalize()
     assert usp.take_prequant(rows) is None, "the experts did not take the rows"
