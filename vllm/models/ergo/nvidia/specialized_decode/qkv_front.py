@@ -90,6 +90,7 @@ class QkvFrontKernel(muse.QkvFrontKernel):
     def __init__(self, tiles: int, kind: str) -> None:
         assert 1 <= tiles <= MAX_ROWS // 8 and kind in KINDS
         self.tiles, self.kind = tiles, kind
+        # Fewer stages above 40 rows: the wider x boxes must fit in SMEM.
         self.stages, self.splits = (STAGES if tiles <= 5 else 6), SPLITS
         self.elem_bytes = 1 if kind == "fp8" else 2
         self.x_box_bytes = tiles * 8 * muse.BOXK * 2

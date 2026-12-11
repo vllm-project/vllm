@@ -230,7 +230,7 @@ class SpecializedDecode:
         self.layers = layers
         self.first_norm = layers[0].attention_norm
 
-        # The captured row counts every kernel takes.
+        # Of the captured row counts, those every kernel takes.
         self.decode_rows = config.rows
         self.rows = tuple(b for b in config.rows if b <= qf.MAX_ROWS)
         capacity = max(self.rows, default=self.q)
@@ -281,7 +281,6 @@ class SpecializedDecode:
         attention_boundary = FusedBoundary(group.device_group, parts=1, **boundary)
         dense_boundary = FusedBoundary(group.device_group, parts=1, **boundary)
         moe_boundary = FusedBoundary(group.device_group, parts=2, **boundary)
-        rows = self.rows
         self.decode_layers = tuple(
             DecodeLayer(
                 layer,
@@ -290,7 +289,7 @@ class SpecializedDecode:
                 if isinstance(layer.feed_forward, ErgoMoE)
                 else dense_boundary,
                 layers[i + 1].attention_norm if i + 1 < len(layers) else backbone.norm,
-                rows,
+                self.rows,
             )
             for i, layer in enumerate(layers)
         )

@@ -21,7 +21,7 @@ All weights are FP32. Not bitwise the stock path: the stock all-reduce sums
 in its own order, and the gated add is fused differently.
 
 The MoE boundary's routed partial is finalized and published by its own
-launch first (`_RoutedPublishKernel`): per token, the sum over this rank's
+launch first (`publish_kernel`): per token, the sum over this rank's
 routes of `weight * bf16(route * rsqrt(mean(route**2) + eps) * expert_norm[slot])`
 (the stock `fused_post_expert_finalize` with `round_routes`), multicast into
 this rank's slot. Every partial is thus published by a kernel that waits on
@@ -128,13 +128,15 @@ class _ErgoBoundaryKernel:
         self,
         *,
         tp: int,
+        rank: int,
         capacity: int,
         parts: int,
         eps: float,
+        expert_eps: float,
         timeout_ns: int,
     ) -> None:
-        self.tp, self.capacity, self.parts = tp, capacity, parts
-        self.eps, self.timeout_ns = eps, timeout_ns
+        self.tp, self.rank, self.capacity, self.parts = tp, rank, capacity, parts
+        self.eps, self.expert_eps, self.timeout_ns = eps, expert_eps, timeout_ns
 
     @cute.jit
     def __call__(
@@ -308,19 +310,8 @@ class _ErgoBoundaryKernel:
             bf16x8_to_packed_u32x4(result.to(BFloat16)),
         )
 
-
-class _RoutedPublishKernel:
-    """This rank's routed partial of each row (grid `(m, 8)`, clusters of 8
-    CTAs, 8 columns per thread; each route's sum of squares is the cluster's
-    32 warp sums exchanged through distributed shared memory), multicast into
-    the routed mailbox at NEXT_STAGE, which then becomes ACTIVE_STAGE."""
-
-    def __init__(self, *, tp: int, rank: int, capacity: int, expert_eps: float):
-        self.tp, self.rank, self.capacity = tp, rank, capacity
-        self.expert_eps = expert_eps
-
     @cute.jit
-    def __call__(
+    def publish(
         self,
         routes: cute.Tensor,
         permuted_idx: cute.Tensor,
@@ -334,7 +325,7 @@ class _RoutedPublishKernel:
         m: Int32,
         stream: cuda.CUstream,
     ) -> None:
-        self.kernel(
+        self.publish_kernel(
             routes, permuted_idx, topk_ids, topk_weights, norm_scale,
             stage_state, multicast, local_offset, num_local,
         ).launch(
@@ -347,7 +338,7 @@ class _RoutedPublishKernel:
         )  # fmt: skip
 
     @cute.kernel
-    def kernel(
+    def publish_kernel(
         self,
         routes: cute.Tensor,
         permuted_idx: cute.Tensor,
@@ -359,6 +350,11 @@ class _RoutedPublishKernel:
         local_offset: Int32,
         num_local: Int32,
     ) -> None:
+        """This rank's routed partial of each row (grid `(m, 8)`, clusters of 8
+        CTAs, 8 columns per thread; each route's sum of squares is the
+        cluster's 32 warp sums exchanged through distributed shared memory),
+        multicast into the routed mailbox at NEXT_STAGE, which then becomes
+        ACTIVE_STAGE. Launched before the boundary, which only consumes."""
         tidx, _, _ = cute.arch.thread_idx()
         token, cy, _ = cute.arch.block_idx()
         smem = cu_utils.SmemAllocator()
@@ -438,15 +434,32 @@ class _RoutedPublishKernel:
 
 
 @functools.cache
-def _compile(tp: int, capacity: int, parts: int, eps: float, mailbox_numel: int):
+def _compile(
+    tp: int,
+    rank: int,
+    capacity: int,
+    parts: int,
+    eps: float,
+    expert_eps: float,
+    mailbox_numel: int,
+    local_experts: int,
+):
+    """The boundary and, with two parts, the routed publisher."""
     assert_not_capturing("the Ergo boundary")
+    kernel = _ErgoBoundaryKernel(
+        tp=tp,
+        rank=rank,
+        capacity=capacity,
+        parts=parts,
+        eps=eps,
+        expert_eps=expert_eps,
+        timeout_ns=SPIN_TIMEOUT_NS,
+    )
     vector = make_fake_compact_tensor(Float32, (H,), assumed_align=32)
     mailbox = make_fake_compact_tensor(BFloat16, (mailbox_numel,), assumed_align=16)
     stage = make_fake_compact_tensor(Int32, (2,), assumed_align=4)
-    return cute.compile(
-        _ErgoBoundaryKernel(
-            tp=tp, capacity=capacity, parts=parts, eps=eps, timeout_ns=SPIN_TIMEOUT_NS
-        ),
+    consumer = cute.compile(
+        kernel,
         mailbox,
         stage,
         mailbox,
@@ -461,30 +474,24 @@ def _compile(tp: int, capacity: int, parts: int, eps: float, mailbox_numel: int)
         Int32(capacity),
         current_cu_stream(),
     )
-
-
-@functools.cache
-def _compile_publish(
-    tp: int, rank: int, capacity: int, expert_eps: float, local_experts: int
-):
-    assert_not_capturing("the Ergo routed publisher")
+    if parts == 1:
+        return consumer, None
     index = make_fake_dynamic_compact_tensor(Int32, alignment=4, divisibility=TOP_K)
-    return cute.compile(
-        _RoutedPublishKernel(
-            tp=tp, rank=rank, capacity=capacity, expert_eps=expert_eps
-        ),
+    publisher = cute.compile(
+        kernel.publish,
         make_fake_dynamic_compact_tensor(BFloat16, alignment=16, divisibility=H),
         index,
         index,
         make_fake_dynamic_compact_tensor(Float32, alignment=4, divisibility=TOP_K),
         make_fake_compact_tensor(Float32, (local_experts * H,), assumed_align=32),
-        make_fake_compact_tensor(Int32, (2,), assumed_align=4),
+        stage,
         Int64(0),
         Int32(0),
         Int32(local_experts),
         Int32(capacity),
         current_cu_stream(),
     )
+    return consumer, publisher
 
 
 class FusedBoundary:
@@ -518,8 +525,21 @@ class FusedBoundary:
         if (experts is not None) != (self.parts == 2):
             raise ValueError("the experts' finalize goes with two parts")
         mailbox = self.mailboxes[0]
-        consumer = _compile(
-            mailbox.tp, self.capacity, self.parts, float(eps), mailbox.tensor.numel()
+        norm_scale, local_offset, expert_eps = (
+            experts
+            if experts is not None
+            else (torch.zeros(1, H, device=mailbox.tensor.device), 0, 0.0)
+        )
+        local = norm_scale.numel() // H
+        consumer, publisher = _compile(
+            mailbox.tp,
+            mailbox.rank,
+            self.capacity,
+            self.parts,
+            float(eps),
+            float(expert_eps),
+            mailbox.tensor.numel(),
+            local,
         )
         *weights, shared_scale = layer_weights
         if (shared_scale is not None) != (self.parts == 2):
@@ -532,15 +552,12 @@ class FusedBoundary:
             if weight is None or weight.shape != (H,) or weight.dtype != torch.float32:
                 raise ValueError(f"boundary weights must be FP32 [{H}]")
             views.append(to_cute(weight.contiguous(), 32))
+        if experts is not None and (
+            norm_scale.dtype != torch.float32 or norm_scale.shape != (local, H)
+        ):
+            raise ValueError(f"expert norm scales must be FP32 [local, {H}]")
         finalize = None
-        if experts is not None:
-            norm_scale, local_offset, expert_eps = experts
-            local = norm_scale.numel() // H
-            if norm_scale.dtype != torch.float32 or norm_scale.shape != (local, H):
-                raise ValueError(f"expert norm scales must be FP32 [local, {H}]")
-            publisher = _compile_publish(
-                mailbox.tp, mailbox.rank, self.capacity, float(expert_eps), local
-            )
+        if publisher is not None:
             finalize = (
                 publisher,
                 to_cute(norm_scale.contiguous().view(-1), 32),

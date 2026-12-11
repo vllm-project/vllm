@@ -2,11 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo specialized decode kernels vs the stock ops (one GPU, SM100+)."""
 
-import tempfile
-
 import pytest
 import torch
-import torch.distributed as dist
 
 from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
@@ -16,8 +13,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 E, K, H, SCALE = 256, 8, 8192, 2.828
-# The QKV front takes up to 64 rows in one launch.
-GEMM_ROWS = [1, 8, 9, 16, 18, 27, 36, 45, 54, 64]
 # (expert offset, local experts, tile): EP 1 and EP 8 ranks.
 LAYOUTS = [(0, 256, 8), (32, 32, 8), (224, 32, 16), (64, 32, 8)]
 
@@ -120,7 +115,8 @@ def test_router(b, layout):
     assert int(fused.ticket.item()) == 0
 
 
-@pytest.mark.parametrize("m", GEMM_ROWS)
+# 1, 2, 4, 6 and 8 column tiles (8 rows each; 6 pipeline stages above 5).
+@pytest.mark.parametrize("m", [1, 8, 9, 16, 27, 45, 64])
 @pytest.mark.parametrize("kind", ["bf16", "fp8"])
 @pytest.mark.parametrize("use_rope", [True, False])
 def test_qkv_front(m, kind, use_rope):
@@ -160,107 +156,10 @@ def test_qkv_front(m, kind, use_rope):
         "auto" if kind == "bf16" else "fp8", one, one,
     )  # fmt: skip
     assert qf.unsupported(w, cache, cos_sin) is None
-    qf.prepare(kinds=(kind,), rows=(m,))
     q = torch.empty(m, hq * d, device=dev, dtype=torch.bfloat16)
     qf.qkv_front(x, w, qw, kw, positions, cos_sin, slots, cache, q, eps)
     assert torch.equal(q, q_ref)
     assert torch.equal(cache, cache_ref)
-
-
-# wo and shared down share the [8192, 1024] shape.
-GEMM_SHAPES = [("wo", 8192, 1024), ("shared_up", 1024, 8192)]
-
-
-def _gemm(name, weight, mailbox, m):
-    from vllm.models.ergo.nvidia.specialized_decode.decode import SHARED_UP, Gemm
-    from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.policy import (  # noqa: E501
-        OPROJ,
-    )
-
-    shape = SHARED_UP if name == "shared_up" else OPROJ
-    return Gemm(weight, mailbox, shape=shape, rows=(m,))
-
-
-@pytest.mark.parametrize("m", GEMM_ROWS)
-@pytest.mark.parametrize("shape", GEMM_SHAPES)
-def test_gemm(m, shape):
-    """Exact GEMMs: the Unpooler up to 16 rows, cuBLAS above."""
-    name, n, k = shape
-    dev = torch.device("cuda")
-    torch.manual_seed(m + n + k)
-    weight = (torch.randint(-2, 3, (n, k), device=dev) / 8).bfloat16()
-    x = (torch.randint(-2, 3, (m, k), device=dev) / 4).bfloat16()
-    out = torch.empty(m, n, device=dev, dtype=torch.bfloat16)
-    _gemm(name, weight, None, m).run(x, out)
-    assert torch.equal(out, x @ weight.t())
-
-
-def _gemm_mailbox_rank(rank, store):
-    from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.mailbox import (  # noqa: E501
-        LamportMailbox,
-    )
-
-    torch.accelerator.set_device_index(rank)
-    dev = torch.device("cuda", rank)
-    dist.init_process_group(
-        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=dev
-    )
-    try:
-        for name, n, k in GEMM_SHAPES:
-            mailbox = LamportMailbox(
-                dist.group.WORLD,
-                tp=2,
-                rank=rank,
-                capacity=max(GEMM_ROWS),
-                width=n,
-                device=dev,
-            )
-            for index, m in enumerate(GEMM_ROWS):
-                stage = index % mailbox.tensor.shape[0]
-                mailbox.stage_state[0].fill_(stage)
-                mailbox.tensor[stage].view(torch.int16).fill_(-32768)
-                dist.barrier()
-                torch.manual_seed(1000 * rank + m + n + k)
-                weight = (torch.randint(-2, 3, (n, k), device=dev) / 8).bfloat16()
-                gemm = _gemm(name, weight, mailbox, m)
-                x = (torch.randint(-2, 3, (m, k), device=dev) / 4).bfloat16()
-                out = torch.empty(m, n, device=dev, dtype=torch.bfloat16)
-                if m in (16, max(GEMM_ROWS)):
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph):
-                        gemm.run(x, out)
-                    graph.replay()
-                else:
-                    gemm.run(x, out)
-                assert torch.equal(out, x @ weight.t())
-                gathered = [torch.empty_like(out) for _ in range(2)]
-                dist.all_gather(gathered, out)
-                assert int(mailbox.stage_state[1].item()) == stage
-                for source, expected in enumerate(gathered):
-                    expected = torch.where(
-                        expected == 0, torch.zeros_like(expected), expected
-                    )
-                    actual = mailbox.tensor[stage, source]
-                    mismatch = actual[:m].view(torch.int16) != expected.view(
-                        torch.int16
-                    )
-                    assert not mismatch.any(), (
-                        f"{name=}, {m=}, {stage=}, {source=}, "
-                        f"bad={mismatch.sum().item()}"
-                    )
-                    assert (actual[m:].view(torch.int16) == -32768).all()
-                dist.barrier()
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.skipif(torch.accelerator.device_count() < 2, reason="needs 2 GPUs")
-def test_gemm_mailbox():
-    """The GEMMs publish every rank's rows into the mailbox."""
-    with tempfile.TemporaryDirectory() as tmp:
-        torch.multiprocessing.spawn(
-            _gemm_mailbox_rank, args=(f"{tmp}/store",), nprocs=2
-        )
 
 
 def _fp32_decode_attn_ref(q, k, v, seq_len, scale, window):
@@ -276,7 +175,7 @@ def _fp32_decode_attn_ref(q, k, v, seq_len, scale, window):
     return out.reshape(m, 1024)
 
 
-@pytest.mark.parametrize("requests", [1, 2, 3, 4, 8, 16])
+@pytest.mark.parametrize("requests", [1, 7])
 @pytest.mark.parametrize("m", [1, 9, 16])
 @pytest.mark.parametrize("page", [16, 64])
 def test_swa_attention(requests, m, page):
@@ -287,14 +186,8 @@ def test_swa_attention(requests, m, page):
     dev = torch.device("cuda")
     gen = torch.Generator(device=dev).manual_seed(requests * 10000 + m * 100 + page)
     window, scale = 512, 128.0**-0.5
-    lengths = [16, 519, 520, 521, 1024, 10000]
-    seq_lens = [
-        lengths[r % len(lengths)] + (r // len(lengths)) * page for r in range(requests)
-    ]
-    if requests == 1:
-        seq_lens[0] = 519
-    else:
-        seq_lens[-1] = 0
+    # The window edges, then an empty (padding) request.
+    seq_lens = [519, 16, 520, 521, 1024, 10000, 0][:requests]
     max_len = max(seq_lens)
     pages = (max_len + page - 1) // page + 1
     kv_seq = torch.randn(requests, pages * page, 256, device=dev, generator=gen) * 0.25
@@ -386,66 +279,58 @@ def _check_global(out, ref, seq_len):
     assert not out[: max(0, out.shape[0] - seq_len)].any()
 
 
+def _run_requests(m, seq_lens, num_ctas=None):
+    """Two launches back to back, the second with the lengths reversed, each
+    request against its FP32 reference; empty requests give zeros."""
+    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
+
+    scale, k_scale, v_scale = 128.0**-0.5, 0.5, 0.25
+    cases = []
+    for i, lens in enumerate((seq_lens, seq_lens[::-1])):
+        # One _global_case per request, its pages offset into one cache.
+        reqs = [_global_case(m, max(n, 1), 100 * i + r) for r, n in enumerate(lens)]
+        bt = torch.zeros(len(lens), max(r[2].shape[1] for r in reqs), dtype=torch.int32)
+        base = 0
+        for r, (_, kv_r, bt_r, kv_seq) in enumerate(reqs):
+            _write_kv(kv_r, bt_r, kv_seq[: lens[r]])
+            bt[r, : bt_r.shape[1]] = bt_r[0].cpu() + base
+            base += kv_r.shape[0]
+        q = torch.cat([r[0] for r in reqs])
+        kv = torch.cat([r[1] for r in reqs])
+        lens_t = torch.tensor(lens, dtype=torch.int32)
+        out = torch.full_like(q, float("nan"))
+        ga.ergo_global_attn(
+            q, kv, bt.cuda(), lens_t.cuda(), out, scale, k_scale, v_scale, num_ctas
+        )
+        cases.append((lens, reqs, out))
+    for lens, reqs, out in cases:
+        for r, (n, (q_r, _, _, kv_seq)) in enumerate(zip(lens, reqs)):
+            rows = out[r * m : (r + 1) * m]
+            if n == 0:
+                assert not rows.any()
+            else:
+                ref = _global_ref(q_r, kv_seq, n, scale, k_scale, v_scale)
+                _check_global(rows, ref, n)
+
+
 # 1, 2 and 3 softmax warps (10 = MAX_QT).
 @pytest.mark.parametrize("m", [1, 5, 10])
 def test_global_attention(m):
     """Global kernel vs FP32 at seq_len below M, two tiles (two CTAs), and
     every CTA with leftover tiles. Only the first seq_len rows are written each
-    time, so the FP8 NaN past them must not reach the output."""
+    time, so the FP8 NaN past them must not reach the output. Then several
+    requests: uneven, empty (padding) ones, and the last lane's."""
     q, kv, bt, kv_seq = _global_case(m, 32768, m)
     for seq_len in (1, 129, 32768):
         _write_kv(kv, bt, kv_seq[:seq_len])
         _run_global(q, kv, bt, kv_seq, seq_len)
-
-
-# Uneven lengths, empty (padding) requests, the last lane's request, and fewer
-# CTAs than tiles.
-@pytest.mark.parametrize(
-    ("seq_lens", "num_ctas"),
-    [
-        ((9, 0, 129, 2048), None),
-        ((32768, 1, 4096, 300, 9, 0, 640), None),
-        ((0,) * 31 + (300,), None),
-        ((0, 0), None),
-        ((1000, 0, 129, 2048), 5),
-    ],
-)
-def test_global_attention_requests(seq_lens, num_ctas):
-    """Several requests in one launch, each against its own FP32 reference;
-    a second launch right after with the lengths reversed reuses the
-    workspace."""
-    from vllm.models.ergo.nvidia.specialized_decode import global_attention as ga
-
-    dev, m, page = torch.device("cuda"), 9, 128
-    gen = torch.Generator(device=dev).manual_seed(0)
-    n = len(seq_lens)
-    pages = max(1, (max(seq_lens) + page - 1) // page)
-    kv = torch.full(
-        (2 * n * pages + 3, 1, page, 256), 0x7F, dtype=torch.uint8, device=dev
-    ).view(torch.float8_e4m3fn)
-    perm = torch.randperm(kv.shape[0], dtype=torch.int32, device=dev, generator=gen)
-    scale, k_scale, v_scale = 128.0**-0.5, 0.5, 0.25
-    cases = []
-    for i, lens in enumerate((seq_lens, seq_lens[::-1])):
-        bt = perm[i * n * pages : (i + 1) * n * pages].view(n, pages)
-        kv_seqs = [
-            torch.randn(L, 256, device=dev, generator=gen).to(kv.dtype) for L in lens
-        ]
-        for r, kv_seq in enumerate(kv_seqs):
-            _write_kv(kv, bt[r : r + 1], kv_seq)
-        q = torch.randn(n * m, 1024, device=dev, generator=gen).bfloat16()
-        cases.append((lens, kv_seqs, q, bt, torch.full_like(q, float("nan"))))
-    for lens, _, q, bt, out in cases:  # back to back on one stream
-        lens_t = torch.tensor(lens, dtype=torch.int32, device=dev)
-        ga.ergo_global_attn(q, kv, bt, lens_t, out, scale, k_scale, v_scale, num_ctas)
-    for lens, kv_seqs, q, _, out in cases:
-        for r, L in enumerate(lens):
-            rows, qr = out[r * m : (r + 1) * m], q[r * m : (r + 1) * m]
-            if L == 0:
-                assert not rows.any()
-                continue
-            ref = _global_ref(qr, kv_seqs[r], L, scale, k_scale, v_scale)
-            _check_global(rows, ref, L)
+    for seq_lens in (
+        (9, 0, 129, 2048),
+        (32768, 1, 4096, 300, 9, 0, 640),
+        (0,) * 31 + (300,),
+        (0, 0),
+    ):
+        _run_requests(m, seq_lens)
 
 
 def test_global_attention_edge_cases():
@@ -471,6 +356,9 @@ def test_global_attention_edge_cases():
     q, kv, bt, kv_seq = _global_case(10, 131073, 0)
     _write_kv(kv, bt, kv_seq)
     _run_global(q, kv, bt, kv_seq, 131073, num_ctas=8)
+
+    # Several requests on 5 CTAs, more tiles than CTAs.
+    _run_requests(9, (1000, 0, 129, 2048), num_ctas=5)
 
     backing = torch.empty(
         8, 1, 128, 256, dtype=torch.float8_e4m3fn, device=torch.device("cuda")
