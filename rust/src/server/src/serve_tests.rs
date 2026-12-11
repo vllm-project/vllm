@@ -149,6 +149,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         trust_request_chat_template: false,
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
+        mm_hasher_algorithm: Default::default(),
         mm_processor_kwargs: HashMap::new(),
         media_access: Default::default(),
         media_concurrency: NonZeroUsize::MIN,
