@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -219,17 +221,30 @@ class WorkerSentinel:
         self.retry(ft_request)
         eplb_state = model_runner.eplb_state
         async_worker = eplb_state.async_worker
-        eplb_state.stop_async_loop()
-        if async_worker is not None and async_worker.is_alive():
-            eplb_state.async_worker = async_worker
-            logger.warning(
-                "[FT] Skipping EPLB peer disconnect while transfers may still "
-                "be running; peer resources will remain allocated."
-            )
-        else:
+        policy_process = eplb_state.policy_process
+        eplb_state.async_worker_stop.set()
+
+        def disconnect_eplb_peers() -> None:
+            eplb_state.stop_async_loop()
             for ms in eplb_state.model_states.values():
                 if isinstance(ms.communicator, NixlEplbCommunicator):
                     ms.communicator.disconnect_ranks(sorted(dead_ep_ranks))
+
+        def wait_for_eplb() -> None:
+            if policy_process is not None:
+                policy_process.close()
+            if async_worker is not None:
+                async_worker.join()
+            # Shutdown may have already closed the cleanup executor.
+            with suppress(RuntimeError):
+                self._device_cleanup_executor.submit(
+                    self._run_device_cleanup, [disconnect_eplb_peers]
+                )
+
+        threading.Thread(
+            target=wait_for_eplb, name="FTEplbCleanup", daemon=True
+        ).start()
+
         if self.worker.parallel_config.all2all_backend == "nixl_ep":
             newly_dead_ep_ranks = compute_dead_ep_ranks(
                 ft_request.params["newly_dead_dp_ranks"], tp_size, pcp_size
