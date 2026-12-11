@@ -235,6 +235,10 @@ class _Engine:
             )
             if pending is not None:
                 checksums.append(pending.enqueue_async_cpu_copy())
+        if checksums:
+            # The copies are asynchronous; the model runner also waits for them
+            # before the scheduler reads the values.
+            torch.accelerator.synchronize()
         requests = [self.scheduler.requests[i] for i in output.num_scheduled_tokens]
         model_runner_output = create_model_runner_output(requests)
         # Like the model runner, sample nothing for a prefill not yet done.

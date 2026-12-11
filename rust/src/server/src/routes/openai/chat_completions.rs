@@ -9,9 +9,7 @@ use std::result::Result;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, future};
@@ -57,8 +55,8 @@ use crate::routes::output_log::{
 use crate::state::AppState;
 use crate::utils::npy_base64;
 use crate::utils::{
-    InstrumentStreamExt as _, ResolvedRequestContext, openai_sse_stream, resolve_request_context,
-    sse_response, unix_timestamp,
+    InstrumentStreamExt as _, Json, ResolvedRequestContext, openai_sse_stream,
+    resolve_request_context, sse_response, unix_timestamp,
 };
 
 /// Lower a chat completion request for `/v1/chat/completions/render`.
@@ -84,9 +82,8 @@ pub(crate) fn lower_chat_request(
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<ChatCompletionRequest>, JsonRejection>,
+    Json(body): Json<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body?;
     let stream = body.stream;
     let request_context =
         resolve_request_context(&headers, "chatcmpl-", body.request_id.as_deref())?;
