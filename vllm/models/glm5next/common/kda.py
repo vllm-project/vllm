@@ -376,7 +376,8 @@ def _is_aiter_kda_decode_supported(
     tests: bfloat16 activations and conv state, an fp32 recurrent state,
     head_dim 128, a width-4 conv and no draft-verify rows. Without a lower
     bound the Triton kernel falls back to -5.0 while AITER switches to the
-    unbounded gate, so that config keeps Triton."""
+    unbounded gate, so that config keeps Triton. The kernel reads
+    `conv1d.weight` itself, which needs AITER v0.1.31 or later."""
     return (
         query_len == 1
         and dtype == torch.bfloat16
@@ -385,7 +386,7 @@ def _is_aiter_kda_decode_supported(
         and head_dim == 128
         and conv_size == 4
         and lower_bound is not None
-        and bool(rocm_aiter_ops.is_kda_gluon_decode_available())
+        and bool(rocm_aiter_ops.is_kda_gluon_decode_fused_conv1d_available())
     )
 
 
@@ -633,7 +634,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # built in process_weights_after_loading.
         self._fi_conv_weight: torch.Tensor | None = None
         self._fi_norm_weight: torch.Tensor | None = None
-        self._register_decode_conv1d_weight()
 
         self.kda_prefill_conv = _resolve_kda_prefill_conv(
             additional_config.get("kda_prefill_conv", "auto")
@@ -725,55 +725,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     vllm_config.model_config.dtype,
                 ),
             )
-
-    def _register_decode_conv1d_weight(self) -> None:
-        """Register `decode_conv1d_weight`, the q|k|v conv weight in the
-        `[3, conv_size, dim]` layout AITER's decode kernel reads (None when
-        that kernel is not used).
-
-        It is allocated once, so cudagraphs keep its address, and refreshed
-        from `conv1d.weight` by `process_weights_after_loading` (after a
-        load, a layerwise reload or a kernel-format in-place reload) and
-        after every `conv1d.weight` shard load, which covers refits through
-        `load_weights` outside the reload lifecycle.
-        """
-        decode_conv1d_weight = None
-        if self.kda_decode_backend == "aiter":
-            weight = self.conv1d.weight
-            decode_conv1d_weight = torch.empty(
-                3,
-                self.conv_size,
-                self.local_projection_size,
-                dtype=weight.dtype,
-                device=weight.device,
-            )
-            load_shard = weight.weight_loader
-
-            def weight_loader(
-                param: torch.Tensor,
-                loaded_weight: torch.Tensor,
-                loaded_shard_id: int,
-            ) -> None:
-                load_shard(param, loaded_weight, loaded_shard_id)
-                self._copy_decode_conv1d_weight()
-
-            delattr(weight, "weight_loader")
-            set_weight_attrs(weight, {"weight_loader": weight_loader})
-        self.register_buffer(
-            "decode_conv1d_weight", decode_conv1d_weight, persistent=False
-        )
-
-    @torch.no_grad()
-    def _copy_decode_conv1d_weight(self) -> None:
-        decode_weight, weight = self.decode_conv1d_weight, self.conv1d.weight
-        # Meta while a layerwise reload counts and buffers the loads (a copy
-        # here would be counted as loaded elements); its finalize calls
-        # process_weights_after_loading.
-        if decode_weight is None or decode_weight.is_meta or weight.is_meta:
-            return
-        decode_weight.copy_(
-            weight.view(3, self.local_projection_size, self.conv_size).transpose(1, 2)
-        )
 
     def _flashkda_prefill(
         self,
@@ -969,9 +920,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         return self.kda_decode_backend in ("flashinfer", "aiter")
 
     def process_weights_after_loading(self) -> None:
-        """Build FlashInfer's conv and norm weights, or refresh AITER's conv
-        weight, from the loaded weights; reloads refill them in place."""
-        self._copy_decode_conv1d_weight()
+        """Build FlashInfer's conv and norm weights from the loaded weights;
+        reloads refill them in place."""
         if self.kda_decode_backend != "flashinfer":
             return
         conv_weight = self.conv1d.weight.view(
@@ -1103,9 +1053,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if metadata.num_prefills or n == 0:
             return 0
         assert metadata.non_spec_state_indices_tensor is not None
-        assert self.decode_conv1d_weight is not None
+        weight = self.conv1d.weight
         # The [N, 1] indices: the block-table column can be strided, which the
-        # flat form rejects.
+        # flat form rejects. The kernel reads the [3C, 1, K] conv parameter
+        # itself, as [3C, K], so refits need no copy.
         rocm_aiter_ops.kda_fused_recurrent_packed_decode(
             mixed_qkv=qkv[:n],
             g=g1[0, :n],
@@ -1116,7 +1067,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             initial_state=state,
             ssm_state_indices=metadata.non_spec_state_indices_tensor[:n].unsqueeze(1),
             conv_state=conv_state,
-            conv_weight=self.decode_conv1d_weight,
+            conv_weight=weight.view(weight.size(0), weight.size(-1)),
             out_gate=g2[:n],
             norm_weight=self.o_norm.weight,
             norm_eps=self.o_norm.eps,

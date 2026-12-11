@@ -322,10 +322,16 @@ def test_aiter_decode_route_follows_replayed_step(
                 with monkeypatch.context() as env:
                     env.setenv("VLLM_ROCM_USE_AITER", use_aiter)
                     rocm_aiter_ops.refresh_env_variables()
-                    if use_aiter == "1" and not (
-                        rocm_aiter_ops.is_kda_gluon_decode_available()
-                    ):
-                        pytest.skip("Needs AITER's Gluon KDA decode kernel (CDNA4+)")
+                    if use_aiter == "1":
+                        if not rocm_aiter_ops.is_kda_gluon_decode_available():
+                            pytest.skip(
+                                "Needs AITER's Gluon KDA decode kernel (CDNA4+)"
+                            )
+                        # A failing probe would turn the layer's AITER decode
+                        # off without an error, so it fails the test instead.
+                        assert (
+                            rocm_aiter_ops.is_kda_gluon_decode_fused_conv1d_available()
+                        ), "AITER's KDA decode needs v0.1.31 (ROCm/aiter#7225)"
                     layers[name] = Glm5NextLinearAttention(
                         config, vllm_config, prefix=f"model.layers.{index}.linear_attn"
                     )
@@ -347,8 +353,8 @@ def test_aiter_decode_route_follows_replayed_step(
         else:  # Input projections.
             param.normal_(0, param.shape[1] ** -0.5)
     layers["aiter"].load_state_dict(triton_layer.state_dict())
-    # load_state_dict skips the weight loaders and the non-persistent decode
-    # conv weight; vLLM's loaders end with this hook.
+    # load_state_dict skips the weight loaders; vLLM's loaders end with this
+    # hook.
     for layer in layers.values():
         layer.process_weights_after_loading()
     # get_state_shape orients the conv state by the process-wide layout: (dim,

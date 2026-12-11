@@ -14,9 +14,9 @@ import torch
 from torch import nn
 from transformers import Glm5NextConfig, Glm5NextTextConfig
 
+from vllm import _aiter_ops as aiter_ops
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.lora.layers import ColumnParallelLinearWithLoRA
-from vllm.model_executor.layers.attention import is_deferred_attention_layer
 from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.model_executor.model_loader.reload.layerwise import (
@@ -194,24 +194,14 @@ def test_decode_reads_refitted_fused_conv(conv1d, monkeypatch):
         assert torch.equal(weight, torch.cat(weights).squeeze(1))
 
 
-def _aiter_layout(weights: list[torch.Tensor]) -> torch.Tensor:
-    return torch.stack([weight.squeeze(1).transpose(0, 1) for weight in weights])
-
-
 def test_aiter_decode_reads_refitted_fused_conv(conv1d, monkeypatch):
-    """AITER's decode reads `decode_conv1d_weight`, a `[3, K, C]` copy of
-    `conv1d.weight`. Refits through load_weights, the layerwise reload and the
-    kernel-format in-place reload must refresh it in place, at the address
+    """AITER's single-launch decode also reads `conv1d.weight` itself (as
+    `[3C, K]`, ROCm/aiter#7225), so refits through load_weights, the layerwise
+    reload and the kernel-format in-place reload all reach it, at the address
     FULL cudagraphs capture."""
     layer = _decode_layer(conv1d)
-    layer.conv_size = KERNEL
     layer.o_norm = SimpleNamespace(weight=None, eps=1e-6)
     layer.kda_decode_backend = "aiter"
-    layer._register_decode_conv1d_weight()
-    # The layerwise reload processes deferred attention layers after every
-    # other layer, so this hook runs after conv1d's weight is restored.
-    assert is_deferred_attention_layer(layer)
-    data_ptr = layer.decode_conv1d_weight.data_ptr()
     _patch_one_decode_step(monkeypatch, layer)
     seen = []
     monkeypatch.setattr(
@@ -226,16 +216,16 @@ def test_aiter_decode_reads_refitted_fused_conv(conv1d, monkeypatch):
             torch.zeros(1, 1, 1, CHANNELS),
             torch.zeros(1, 1, 1),
             torch.zeros(1, 1, 1, CHANNELS),
-            g2=torch.zeros(1, 1, CHANNELS),
+            torch.zeros(1, 1, CHANNELS),
         )
-        return seen.pop()
+        weight = seen.pop()
+        assert weight.data_ptr() == conv1d.weight.data_ptr()
+        return weight
 
     for seed in (0, 1):
         weights = _checkpoint_weights(seed)
         _load(conv1d, weights)
-        weight = decode()
-        assert weight.data_ptr() == data_ptr
-        assert torch.equal(weight, _aiter_layout(weights))
+        assert torch.equal(decode(), torch.cat(weights).squeeze(1))
 
     reload = _checkpoint_weights(seed=2)
     model = nn.Sequential(layer)
@@ -243,9 +233,7 @@ def test_aiter_decode_reads_refitted_fused_conv(conv1d, monkeypatch):
     initialize_layerwise_reload(model)
     _load(conv1d, reload)
     finalize_layerwise_reload(model, SimpleNamespace(dtype=torch.float32))
-    weight = decode()
-    assert weight.data_ptr() == data_ptr
-    assert torch.equal(weight, _aiter_layout(reload))
+    assert torch.equal(decode(), torch.cat(reload).squeeze(1))
 
     # Kernel-format weights are copied into the parameters, bypassing the
     # loader, and the post-load hooks run under weights_already_processed().
@@ -261,6 +249,35 @@ def test_aiter_decode_reads_refitted_fused_conv(conv1d, monkeypatch):
         weights_path=None,
         is_checkpoint_format=False,
     )
-    weight = decode()
-    assert weight.data_ptr() == data_ptr
-    assert torch.equal(weight, _aiter_layout(kernel_format))
+    assert torch.equal(decode(), torch.cat(kernel_format).squeeze(1))
+
+
+@pytest.mark.parametrize(
+    ("kernel_args", "supported"),
+    [({"stride_cs_slot"}, False), ({"stride_cs_slot", "stride_cw_group"}, True)],
+    ids=["aiter-0.1.30", "aiter-0.1.31"],
+)
+def test_aiter_decode_needs_fused_conv_support(monkeypatch, kernel_args, supported):
+    """AITER's decode kernel reads the fused conv weight from v0.1.31
+    (ROCm/aiter#7225); with an older AITER the layer keeps the Triton decode."""
+    monkeypatch.setattr(aiter_ops, "is_aiter_found_and_supported", lambda: True)
+    monkeypatch.setattr(
+        kda.rocm_aiter_ops, "is_kda_gluon_decode_available", lambda: True
+    )
+    monkeypatch.setattr(
+        kda.rocm_aiter_ops,
+        "_kda_gluon_decode_kernel_args",
+        lambda: frozenset(kernel_args),
+    )
+    assert (
+        kda._is_aiter_kda_decode_supported(
+            head_dim=128,
+            conv_size=KERNEL,
+            query_len=1,
+            dtype=torch.bfloat16,
+            conv_state_dtype=torch.bfloat16,
+            state_dtype=torch.float32,
+            lower_bound=-5.0,
+        )
+        is supported
+    )
