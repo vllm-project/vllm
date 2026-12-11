@@ -7659,24 +7659,37 @@ async fn generate_content_parts_through_shm_cache_reach_a_non_consumer_engine() 
         .expect("create shm cache"),
     );
     cache.set_n_readers(1);
-    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
-        b"engine-generate-shm-content-parts",
-        |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
-        |request| {
-            let features = request.mm_features.as_ref().expect("multimodal features");
-            assert_eq!(features.len(), 1);
-            let data = features[0].data.as_ref().expect("feature data");
-            assert!(data.contains_key("address"), "{:?}", data.keys());
-            assert!(!features[0].is_metadata_only);
-        },
+    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
+        default_ready_response(),
         Arc::new(FakeChatBackend::with_multimodal_model_info(
             qwen_multimodal_model_info(),
         )),
+        Some(cache),
+        |state| state,
+        |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                let features = request.mm_features.as_ref().expect("multimodal features");
+                assert_eq!(features.len(), 1);
+                let data = features[0].data.as_ref().expect("feature data");
+                assert!(data.contains_key("address"), "{:?}", data.keys());
+                assert!(!features[0].is_metadata_only);
+                let outputs =
+                    engine_outputs_for_request(&request.request_id, default_stream_output_specs());
+                send_outputs(push, outputs).await;
+            })
+        },
     )
     .await;
 
     let (status, json) = post_json(
-        &mut multimodal_generate_app(chat.with_mm_processor_cache(Some(cache))),
+        &mut build_router_with_gates(
+            state,
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        ),
         "/inference/v1/generate",
         json!({
             "token_ids": token_ids,

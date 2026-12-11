@@ -156,20 +156,25 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
     }
 
     fn signature_mac(&self, key: &str, address: usize, monotonic_id: u32) -> HmacSha256 {
-        let mut payload = Sha256::digest(key.as_bytes()).to_vec();
-        payload.extend_from_slice(&(address as u64).to_le_bytes());
-        payload.extend_from_slice(&monotonic_id.to_le_bytes());
         let mut mac = HmacSha256::new_from_slice(&self.ring_buffer.auth_secret())
             .expect("HMAC accepts keys of any size");
-        mac.update(&payload);
+        mac.update(&Sha256::digest(key.as_bytes()));
+        mac.update(&(address as u64).to_le_bytes());
+        mac.update(&monotonic_id.to_le_bytes());
         mac
     }
 
-    /// Whether `(address, monotonic_id)` is the handle of a cached object and
-    /// `signature` signs it.
-    pub fn is_handle(&self, address: usize, monotonic_id: u32, signature: &[u8]) -> bool {
-        self.id_index.get(&monotonic_id).is_some_and(|key| {
-            self.key_index[key].address == address
+    /// Whether `(address, monotonic_id)` is the handle of the object cached
+    /// under `key` and `signature` signs it, as readers verify it.
+    pub fn is_handle(
+        &self,
+        key: &str,
+        address: usize,
+        monotonic_id: u32,
+        signature: &[u8],
+    ) -> bool {
+        self.key_index.get(key).is_some_and(|entry| {
+            (entry.address, entry.monotonic_id) == (address, monotonic_id)
                 && (self.signature_mac(key, address, monotonic_id)).verify_slice(signature).is_ok()
         })
     }
@@ -413,21 +418,26 @@ mod tests {
         let (address, id) = storage.put("hash-a", &body(108), ()).unwrap();
         let signature = storage.make_signature("hash-a", address, id);
 
-        assert!(storage.is_handle(address, id, &signature));
-        assert!(!storage.is_handle(address + 8, id, &signature));
-        assert!(!storage.is_handle(address, id + 1, &signature));
-        assert!(!storage.is_handle(address, id, &signature[1..]));
+        assert!(storage.is_handle("hash-a", address, id, &signature));
+        assert!(!storage.is_handle("hash-a", address + 8, id, &signature));
+        assert!(!storage.is_handle("hash-a", address, id + 1, &signature));
+        assert!(!storage.is_handle("hash-a", address, id, &signature[1..]));
         let forged = storage.make_signature("hash-b", address, id);
-        assert!(!storage.is_handle(address, id, &forged));
+        assert!(!storage.is_handle("hash-a", address, id, &forged));
 
         // An evicted handle names no cached object.
         storage.hand_out(id);
         storage.untouch(id);
         storage.set_reader_count(address, 1);
         put_handed_out(&mut storage, "hash-b");
-        storage.put("hash-c", &body(108), ()).unwrap();
+        let (address_c, id_c) = storage.put("hash-c", &body(108), ()).unwrap();
         assert!(!storage.is_cached("hash-a"));
-        assert!(!storage.is_handle(address, id, &signature));
+        assert!(!storage.is_handle("hash-a", address, id, &signature));
+
+        // A handle is only valid under the key it was signed for.
+        let signature_c = storage.get_signature("hash-c").unwrap();
+        assert!(storage.is_handle("hash-c", address_c, id_c, &signature_c));
+        assert!(!storage.is_handle("hash-b", address_c, id_c, &signature_c));
     }
 
     #[test]

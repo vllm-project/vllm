@@ -168,9 +168,9 @@ pub trait MmHandouts: Send + Sync {
     /// Count one read by every reader of each shm handle in `features`, as
     /// the workers read it once for the engine request carrying `features`.
     ///
-    /// A handle that does not name a cached item, such as one forged by a
-    /// client, fails the whole request and counts nothing: its read never
-    /// happens.
+    /// A handle that is not the one cached under the feature's key, which the
+    /// workers verify it against, such as one forged by a client, fails the
+    /// whole request and counts nothing: its read never happens.
     fn hand_out(&self, features: &[MmFeatureSpec]) -> Result<()>;
 }
 
@@ -186,8 +186,11 @@ where
             else {
                 continue;
             };
+            let key = (feature.mm_hash.as_deref())
+                .filter(|hash| !hash.is_empty())
+                .unwrap_or(&feature.identifier);
             match handle_of(item) {
-                Some((address, id, signature)) if inner.is_handle(address, id, &signature) => {
+                Some((address, id, signature)) if inner.is_handle(key, address, id, &signature) => {
                     ids.push(id);
                 }
                 _ => return Err(Error::InvalidHandle { index }),
@@ -324,7 +327,7 @@ impl<Entry: MmCacheEntry> Drop for MmCachePins<Entry> {
 
 /// The `(address, monotonic_id, signature)` handle of an address item built
 /// by [`address_as_item`].
-fn handle_of(item: &MmKwargsItem) -> Option<(usize, u32, Vec<u8>)> {
+fn handle_of(item: &MmKwargsItem) -> Option<(usize, u32, [u8; 32])> {
     let int = |key: &str| match item.get(key)?.data.as_ref()? {
         MmKwargValue::Int(value) => Some(*value),
         _ => None,
@@ -338,7 +341,9 @@ fn handle_of(item: &MmKwargsItem) -> Option<(usize, u32, Vec<u8>)> {
             MmKwargValue::Int(byte) => u8::try_from(*byte).ok(),
             _ => None,
         })
-        .collect::<Option<_>>()?;
+        .collect::<Option<Vec<_>>>()?
+        .try_into()
+        .ok()?;
     Some((
         usize::try_from(int("address")?).ok()?,
         u32::try_from(int("monotonic_id")?).ok()?,
@@ -417,17 +422,18 @@ mod tests {
         )])
     }
 
-    fn feature(item: &MmKwargsItem) -> MmFeatureSpec {
+    /// The feature sending `item` cached under `hash`.
+    fn feature(hash: &str, item: &MmKwargsItem) -> MmFeatureSpec {
         MmFeatureSpec {
             data: Some(item.clone()),
             modality: MmModality::Image,
-            identifier: String::new(),
+            identifier: hash.to_owned(),
             mm_position: PlaceholderRange {
                 offset: 0,
                 length: 1,
                 is_embed: None,
             },
-            mm_hash: None,
+            mm_hash: Some(hash.to_owned()),
             is_metadata_only: false,
         }
     }
@@ -439,12 +445,12 @@ mod tests {
         item: MmKwargsItem,
     ) -> MmKwargsItem {
         let item = cache.pins().put_or_inline(hash, (item, ())).0;
-        cache.hand_out(&[feature(&item)]).unwrap();
+        cache.hand_out(&[feature(hash, &item)]).unwrap();
         item
     }
 
     /// The 32 signature bytes of an address item.
-    fn signature_of(item: &MmKwargsItem) -> Vec<u8> {
+    fn signature_of(item: &MmKwargsItem) -> [u8; 32] {
         handle_of(item).expect("address item").2
     }
 
@@ -502,10 +508,10 @@ mod tests {
         let signature = signature_of(&item);
 
         let inner = cache.inner.lock();
-        assert_eq!(signature.as_slice(), inner.make_signature("hash-a", 0, 0));
+        assert_eq!(signature, inner.make_signature("hash-a", 0, 0));
         // Not over another key, and not over another handle.
-        assert_ne!(signature.as_slice(), inner.make_signature("hash-b", 0, 0));
-        assert_ne!(signature.as_slice(), inner.make_signature("hash-a", 0, 1));
+        assert_ne!(signature, inner.make_signature("hash-b", 0, 0));
+        assert_ne!(signature, inner.make_signature("hash-a", 0, 1));
     }
 
     #[test]
@@ -578,10 +584,20 @@ mod tests {
         forged.get_mut("monotonic_id").unwrap().data = Some(MmKwargValue::Int(1));
         let inline = item_with_tensor(8);
         let error = cache
-            .hand_out(&[feature(&item), feature(&inline), feature(&forged)])
+            .hand_out(&[
+                feature("hash-a", &item),
+                feature("hash-inline", &inline),
+                feature("hash-a", &forged),
+            ])
             .unwrap_err();
         assert!(
             matches!(error, Error::InvalidHandle { index: 2 }),
+            "{error:?}"
+        );
+        // A valid handle sent under another key, which workers would reject.
+        let error = cache.hand_out(&[feature("hash-b", &item)]).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidHandle { index: 0 }),
             "{error:?}"
         );
 
