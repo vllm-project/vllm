@@ -401,6 +401,9 @@ vllm serve kakaocorp/kanana-2-v-decide-3b-2611 --trust-remote-code
   similarities at the checkpoint's `decision_temperature`, so picks and
   probabilities match `model.system_one()`. `confidence` and `usage` follow
   the definitions on this page instead.
+- There are no labels, so `label_mass` is 1 and `confidence` is the chosen
+  option's probability. `usage.input_tokens` counts each question's prompt
+  and each distinct option once, and `output_tokens` is 0.
 - A JSON state is written as compact JSON. Images go in `images`; a state
   with image parts, or text spelling `<|image_pad|>`, returns 400.
 - `images` are placed before the state, at most 10, resized to between
