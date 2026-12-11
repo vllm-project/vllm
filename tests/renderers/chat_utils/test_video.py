@@ -21,6 +21,7 @@ from vllm.renderers.chat_utils.types import (
     ChatCompletionContentPartAudioParam,
     ChatCompletionContentPartVideoParam,
 )
+from vllm.utils.mem_constants import MiB_bytes
 from vllm.utils.serial_utils import tensor2base64
 
 from .utils import (
@@ -177,7 +178,7 @@ async def test_parse_chat_messages_soundtrack_fetch_error_reports_video_url(
     video = create_long_gop_video(num_frames=2)
 
     def get_bytes(*args: object, max_bytes: int | None, **kwargs: object) -> bytes:
-        if max_bytes != audio_max_mb * 1024 * 1024:
+        if max_bytes != audio_max_mb * MiB_bytes:
             return video
         response = requests.Response()
         response.status_code = HTTPStatus.NOT_FOUND
