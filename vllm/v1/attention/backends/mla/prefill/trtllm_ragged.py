@@ -36,6 +36,8 @@ def is_cute_dsl_mla_prefill_supported(
 class TrtllmRaggedPrefillBackend(MLAPrefillBackend):
     """TRT-LLM Ragged backend for MLA prefill."""
 
+    # trtllm-gen has no float16 ragged attention kernels.
+    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
     supported_mla_dimensions: ClassVar[list[MLADimensions]] = [
         MLADimensions(
             qk_nope_head_dim=128,

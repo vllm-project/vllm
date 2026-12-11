@@ -360,6 +360,26 @@ class TestAutoSelectMLAPrefillBackend:
             backend = _auto_select_mla_prefill_backend(selector_config)
             assert backend.get_name() == "TRTLLM_RAGGED"
 
+    @pytest.mark.skipif(
+        not (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(100)
+        ),
+        reason="TRTLLM_RAGGED is the default MLA prefill on SM100 only.",
+    )
+    def test_blackwell_float16_does_not_use_trtllm(self):
+        """trtllm-gen has no float16 ragged attention kernels, so a float16
+        model with GLM MLA dimensions must get another prefill backend."""
+        dims = MLADimensions(qk_nope_head_dim=192, qk_rope_head_dim=64, v_head_dim=256)
+        selected = {
+            dtype: _auto_select_mla_prefill_backend(
+                MLAPrefillSelectorConfig(dtype=dtype, mla_dimensions=dims)
+            ).get_name()
+            for dtype in (torch.bfloat16, torch.float16)
+        }
+        assert selected[torch.bfloat16] == "TRTLLM_RAGGED"
+        assert selected[torch.float16] != "TRTLLM_RAGGED"
+
     def test_platform_hook_raises_propagates(self):
         selector_config = MLAPrefillSelectorConfig(
             dtype=torch.bfloat16,
