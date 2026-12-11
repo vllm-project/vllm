@@ -418,7 +418,7 @@ class RoutedMoE:
         unpooler: Any,
         routing: Any,
         buffers: dict[str, torch.Tensor],
-        aux_stream: torch.cuda.Stream,
+        aux_stream: torch.Stream,
     ):
         self.index, self.moe, self.ops = index, moe, ops
         self.pooler, self.pooler_index = pooler, pooler_index

@@ -200,7 +200,7 @@ class CudaGraphManager:
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
-        self.capture_stream: torch.cuda.Stream | None = None
+        self.capture_stream: torch.Stream | None = None
 
         self._graphs_captured = False
 
@@ -448,7 +448,7 @@ class CudaGraphManager:
         """Run the prepared forward eagerly before capturing this descriptor."""
         forward_fn(CUDAGraphMode.NONE)
 
-    def _capture_stream(self, desc: BatchExecutionDescriptor) -> torch.cuda.Stream:
+    def _capture_stream(self, desc: BatchExecutionDescriptor) -> torch.Stream:
         """Capture on the stream used by the microbatch threads."""
         if desc.num_ubatches > 1:
             assert self.ubatch_runner is not None
@@ -460,7 +460,7 @@ class CudaGraphManager:
         self,
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.Stream | None = None,
     ) -> None:
         """Capture CUDA graphs.
 

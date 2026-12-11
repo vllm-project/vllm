@@ -321,7 +321,7 @@ def test_fast_verify_cudagraph_replay_follows_new_lengths(page, ql, n, window):
         pytest.skip("too many requests for the full-attention grid on this device")
     longest = 40000 if n <= 24 else 3000
     case = _make_case([longest] * n, 32, 4, window, ql, page=page)
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         assert case.run()

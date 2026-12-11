@@ -60,7 +60,7 @@ class Meta:
 def graph_replay_time_us(fns, iters: int = 20) -> float:
     """Median time of one captured graph that runs every `fns` entry once, per
     entry, in microseconds."""
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for fn in fns:

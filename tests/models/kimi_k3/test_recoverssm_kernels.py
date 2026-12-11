@@ -597,7 +597,7 @@ def test_cute_verify_cuda_graph_replay(window):
         )
 
     graph = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     with torch.cuda.stream(stream):
         run()
         stream.synchronize()

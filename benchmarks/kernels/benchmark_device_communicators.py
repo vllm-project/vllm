@@ -421,7 +421,7 @@ class CommunicatorBenchmark:
                 return None
 
             torch.accelerator.synchronize()
-            stream = torch.cuda.Stream()
+            stream = torch.Stream()
             with torch.cuda.stream(stream):
                 graph_input = tensor.clone()
 
@@ -615,7 +615,7 @@ class CommunicatorBenchmark:
                     continue
                 g_inp = inp.clone()
                 graph = torch.cuda.CUDAGraph()
-                stream = torch.cuda.Stream()
+                stream = torch.Stream()
                 stream.wait_stream(torch.cuda.current_stream())
                 calls = spy.call_count
                 with (

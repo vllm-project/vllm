@@ -134,7 +134,7 @@ def test_launch_from_another_stream_waits_for_the_previous_one():
     from a different stream must not start before the previous one ends."""
     args = _make([20011] * 4)
     _flint(*args, None)
-    stream_a, stream_b = torch.cuda.Stream(), torch.cuda.Stream()
+    stream_a, stream_b = torch.Stream(), torch.Stream()
     torch.accelerator.synchronize()
     with torch.cuda.stream(stream_a):
         torch.cuda._sleep(100_000_000)  # ~50 ms at ~2 GHz

@@ -18,7 +18,7 @@ from vllm.platforms import current_platform
 
 
 def capture(fn, repeats):
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(5):

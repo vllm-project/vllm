@@ -463,7 +463,7 @@ def test_v41_fused_save_compress_and_insert(
     run()
     graph = None
     if use_graph:
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             run()
@@ -1612,7 +1612,7 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         for output, cache in zip(observed, caches):
             output.copy_(cache)
 
-    auxiliary = [torch.cuda.Stream()] if use_aux else None
+    auxiliary = [torch.Stream()] if use_aux else None
     attention = SimpleNamespace(
         use_pcp=False,
         compressor=compressor,
@@ -1643,7 +1643,7 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
     run()
     graph = None
     if use_graph:
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             run()
@@ -3373,7 +3373,7 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
     index_cache = torch.full((1, 128, 132), 165, dtype=torch.uint8, device="cuda")
 
     order: list[str] = []
-    streams: dict[str, torch.cuda.Stream] = {}
+    streams: dict[str, torch.Stream] = {}
 
     compressor = DeepseekCompressor.__new__(DeepseekCompressor)
     torch.nn.Module.__init__(compressor)
@@ -3411,7 +3411,7 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch):
         forward_q=forward_q,
     )
     rotary = SimpleNamespace(cos_sin_cache=torch.randn(32, 64, device="cuda"))
-    aux_streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    aux_streams = [torch.Stream(), torch.Stream()]
 
     def wq_b(qr_, qr_scale):
         order.append("wq_b")
@@ -3492,7 +3492,7 @@ def test_v41_rocm_csa2_reindex_pipeline():
     index_weights_out = torch.full((num_tokens, 32), 4.0, device="cuda")
 
     order: list[str] = []
-    streams: dict[str, torch.cuda.Stream] = {}
+    streams: dict[str, torch.Stream] = {}
 
     def forward_q(qr_, qr_scale, indexer_weights_, positions_, rotary_emb):
         order.append("forward_q")
@@ -3501,7 +3501,7 @@ def test_v41_rocm_csa2_reindex_pipeline():
 
     indexer = SimpleNamespace(forward_q=forward_q)
     rotary = SimpleNamespace(cos_sin_cache=torch.randn(32, 64, device="cuda"))
-    aux0 = torch.cuda.Stream()
+    aux0 = torch.Stream()
 
     def wq_b(qr_, qr_scale):
         order.append("wq_b")

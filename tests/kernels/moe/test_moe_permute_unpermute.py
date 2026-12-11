@@ -364,7 +364,7 @@ def test_moe_permute_scratch_isolated_across_execution_slots(monkeypatch) -> Non
     runs = []
     for i, n_token in enumerate((1, 7, 33, 64)):
         ubatch = i // 2
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with workspace.use_workspace_lane(i % 2), torch.cuda.stream(stream):
             hidden = torch.randn((n_token, 2048), dtype=torch.bfloat16, device=device)

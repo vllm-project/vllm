@@ -60,7 +60,7 @@ def test_fault_flag_is_retained_until_copied(monkeypatch):
     mgr = FakeManager()
     monkeypatch.setattr(async_utils, "get_ep_all2all_manager", lambda: mgr)
     main_stream = torch.cuda.current_stream()
-    copy_stream = torch.cuda.Stream()
+    copy_stream = torch.Stream()
     returned: list[weakref.ref] = []
     orig = mgr.query_fault
 

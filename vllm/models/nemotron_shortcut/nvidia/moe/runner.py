@@ -100,7 +100,7 @@ class StagedDispatch(NamedTuple):
 
 
 # One per device, shared by all layers, so their collectives keep their order.
-_side_streams: dict[torch.device, torch.cuda.Stream] = {}
+_side_streams: dict[torch.device, torch.Stream] = {}
 
 
 def _launch_on_side_stream(
@@ -116,7 +116,7 @@ def _launch_on_side_stream(
     """
     side = _side_streams.get(device)
     if side is None:
-        side = _side_streams[device] = torch.cuda.Stream(device)
+        side = _side_streams[device] = torch.cuda.Stream(device)  # noqa: TID251
     done.record(current_stream())
     side.wait_event(done)
     with torch.cuda.stream(side):

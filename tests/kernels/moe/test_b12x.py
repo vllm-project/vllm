@@ -1346,7 +1346,7 @@ def test_b12x_moe_cuda_graph_replay(
         expected = apply().clone()
         lock_workspace()
         graph = torch.cuda.CUDAGraph()
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         with torch.cuda.graph(graph, stream=stream):
             actual = apply()
         graph.replay()
@@ -1544,7 +1544,7 @@ def test_b12x_compressed_csf_scales_match_decoded_scales(
         graphs, outputs = [], []
         for tokens in token_counts:
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+            with torch.cuda.graph(graph, stream=torch.Stream()):
                 outputs.append(apply(True, tokens))
             graphs.append(graph)
         # Replays must expand the newly routed experts' scales themselves.

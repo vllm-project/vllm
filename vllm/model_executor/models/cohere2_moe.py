@@ -389,7 +389,7 @@ class Cohere2Moe(nn.Module):
         return final_hidden_states.view(orig_shape)
 
 
-def _make_dual_stream(vllm_config: VllmConfig) -> torch.cuda.Stream | None:
+def _make_dual_stream(vllm_config: VllmConfig) -> torch.Stream | None:
     """Side stream shared by all decoder layers, or None when the dual stream
     is disabled (token threshold 0) or unsupported."""
     token_threshold = envs.VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD
@@ -413,7 +413,7 @@ def _make_dual_stream(vllm_config: VllmConfig) -> torch.cuda.Stream | None:
     )
     # Dedicated stream: the global aux_stream() is used by the shared-expert
     # and LoRA overlaps inside the MoE branch.
-    return torch.cuda.Stream()
+    return torch.Stream()
 
 
 @dataclasses.dataclass(slots=True)
@@ -424,7 +424,7 @@ class _DualStreamState:
     events and `join_pending` are per layer, since a layer has at most one
     fork in flight. DBO would need one state per ubatch."""
 
-    stream: torch.cuda.Stream
+    stream: torch.Stream
     token_threshold: int
     fork_event: torch.cuda.Event = dataclasses.field(default_factory=torch.cuda.Event)
     join_event: torch.cuda.Event = dataclasses.field(default_factory=torch.cuda.Event)
@@ -439,7 +439,7 @@ class Cohere2MoeDecoderLayer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         *,
-        moe_stream: torch.cuda.Stream | None = None,
+        moe_stream: torch.Stream | None = None,
     ):
         super().__init__()
         self.config = config

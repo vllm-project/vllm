@@ -491,7 +491,7 @@ def test_engram_hash_replay(query_len, capture, strided_positions, large_hashes)
     op = state
     graph = None
     if capture:
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             for _ in range(3):
@@ -1029,7 +1029,7 @@ def test_engram_use_thp_lookup_and_fallback(monkeypatch, register_fails, use_thp
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 def test_engram_shared_prefetch_stream_waits_per_layer(monkeypatch):
     """Consuming a layer must not wait for later layers on the shared stream."""
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     modules = []
     for _ in range(2):
         module = Engram.__new__(Engram)
@@ -1048,14 +1048,14 @@ def test_engram_shared_prefetch_stream_waits_per_layer(monkeypatch):
     # Independent CUDA streams can serialize; check the requested dependency
     # instead of assuming the second lookup is still running at a given time.
     waits = []
-    wait_event = torch.cuda.Stream.wait_event
+    wait_event = torch.cuda.Stream.wait_event  # noqa: TID251
 
     def record_wait_event(consumer, event):
         waits.append((consumer, event))
         return wait_event(consumer, event)
 
     with monkeypatch.context() as patch:
-        patch.setattr(torch.cuda.Stream, "wait_event", record_wait_event)
+        patch.setattr(torch.cuda.Stream, "wait_event", record_wait_event)  # noqa: TID251
         rows = modules[0].embed(hashes[:, 0])
 
     assert modules[0]._prefetch_done is not None
@@ -1214,7 +1214,7 @@ def test_engram_constructor_honors_offload(monkeypatch, cpu_offload):
     monkeypatch.setattr(
         engram_ops, "ColumnParallelLinear", lambda *a, **k: torch.nn.Identity()
     )
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     with torch.device("cuda"):
         module = Engram(
             config, None, layout, 0, False, "engram", prefetch_stream=stream
@@ -1335,7 +1335,7 @@ def _run_engram_prepared_rows(
     engram = Engram.__new__(Engram)
     torch.nn.Module.__init__(engram)
     engram.embed_tokens = layer
-    engram._prefetch_stream = torch.cuda.Stream() if cpu_offload else None
+    engram._prefetch_stream = torch.Stream() if cpu_offload else None
     engram._prefetch_done = torch.cuda.Event() if cpu_offload else None
     # Exercise the production eager boundaries even when the test process
     # imported Engram before breakable graphs were enabled.
@@ -1385,7 +1385,7 @@ def _run_engram_prepared_rows(
             cap.add_eager(lambda: None)
         out.copy_(embed(src))
 
-    warmup = torch.cuda.Stream()
+    warmup = torch.Stream()
     warmup.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(warmup):
         step()

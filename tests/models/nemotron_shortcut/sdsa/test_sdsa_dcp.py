@@ -233,7 +233,7 @@ def test_keep_global_top_k_cudagraph() -> None:
     comm = Comm(Ranks(1), 0)
     eager = keep(comm, scores, local_top)
     graph = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
         replayed = keep(comm, scores, local_top)

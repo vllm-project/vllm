@@ -146,7 +146,7 @@ class DSparkDeepseekV4Model(nn.Module):
         # SM80 and SM90 compute the draft layers' mHC coefficients on a side
         # stream too, as the target's.
         mhc_stream = (
-            torch.cuda.Stream()
+            torch.cuda.Stream()  # noqa: TID251
             if supports_ampere_mhc_overlap(current_vllm_config)
             else None
         )

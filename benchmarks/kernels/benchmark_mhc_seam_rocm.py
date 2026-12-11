@@ -389,7 +389,7 @@ def main() -> None:
     from aiter.ops.mega_mhc import mega_mhc_shuffle_fn
 
     base_weights = load_weights(args, args.hidden)
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     rows = []
     for t_index, tokens in enumerate(args.tokens):
         for mode in args.modes:

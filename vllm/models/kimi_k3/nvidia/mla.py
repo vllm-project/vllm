@@ -146,7 +146,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
-        aux_stream: torch.cuda.Stream | None = None,
+        aux_stream: torch.Stream | None = None,
         use_rope: bool = False,
         non_causal_multi_token_decode: bool = False,
         run_gemm_rs_ar: bool = False,
@@ -215,7 +215,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         self.q_proj: ColumnParallelLinear | None = None
         self.kv_a_proj_with_mqa: ReplicatedLinear | None = None
         self.g_proj: ColumnParallelLinear | None = None
-        self.aux_stream: torch.cuda.Stream | None = None
+        self.aux_stream: torch.Stream | None = None
         self._gate_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
 
         # Kimi-K3: low-rank Q and KV projections share one input projection.

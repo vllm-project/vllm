@@ -491,7 +491,7 @@ def test_query_stays_valid_when_cutlass_plan_appears_on_replay(
             assert query.dtype == torch.float8_e4m3fn
             observed_ptrs.append(query.data_ptr())
 
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
 
     with torch.cuda.stream(stream), override_forward_context(forward_context):
         capture = BreakableCUDAGraphCapture()

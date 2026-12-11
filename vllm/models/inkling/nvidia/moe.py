@@ -473,7 +473,7 @@ class InklingMoE(nn.Module):
         # multi-stream overlap). The routed GEMM runs on the default stream and
         # the sink chain on the aux stream, joined via these two events by
         # ``maybe_execute_in_parallel``.
-        self._sink_stream: torch.cuda.Stream | None = aux_stream()
+        self._sink_stream: torch.Stream | None = aux_stream()
         self._sink_events = (torch.cuda.Event(), torch.cuda.Event())
 
     def _select_routed(

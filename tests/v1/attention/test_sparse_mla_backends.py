@@ -1646,7 +1646,7 @@ def test_index_group_convert_during_piecewise_capture():
 
     vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
     marker = torch.zeros(1, device=device)
-    capture_stream = torch.cuda.Stream(device=device)
+    capture_stream = torch.Stream(device=device)
     # torch.cuda.stream routes through vLLM's patched torch.cuda.set_stream,
     # so current_stream() tracks the capture stream as in production.
     with (
@@ -4898,7 +4898,7 @@ def test_flashattn_shared_indices_match_independent_conversion(
             for impl, cache in zip(impls, caches)
         ]
 
-    stream = torch.cuda.Stream(device=device)
+    stream = torch.Stream(device=device)
     stream.wait_stream(current_stream())
     with torch.cuda.stream(stream):
         run()  # Warm up the conversion and FA3 kernels before capture.

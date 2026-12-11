@@ -213,7 +213,7 @@ def vllm_config():
 def _check_replay(fn, refill):
     """fn() captured once in a CUDA graph, replayed after refill() writes new
     inputs in place: the same result as an eager call on them."""
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     with torch.cuda.stream(stream):
         fn()
     torch.accelerator.synchronize()

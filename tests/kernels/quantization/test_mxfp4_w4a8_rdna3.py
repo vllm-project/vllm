@@ -137,7 +137,7 @@ def test_w4a8_gemv_cuda_graph():
     x = torch.randn(2, 512, device="cuda", dtype=torch.bfloat16)
     eager = torch.ops._rocm_C.mxfp4_w4a8_gemv_rdna3(x, w_q, w_s)
 
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         torch.ops._rocm_C.mxfp4_w4a8_gemv_rdna3(x, w_q, w_s)

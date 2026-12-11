@@ -89,12 +89,12 @@ def mm_ranges_buffer(device: torch.device, rows: int) -> torch.Tensor:
 
 
 # Side stream for a mixed batch's decodes, per device.
-_SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
+_SIDE_STREAMS: dict[torch.device, torch.Stream] = {}
 
 
-def _side_stream(device: torch.device) -> torch.cuda.Stream:
+def _side_stream(device: torch.device) -> torch.Stream:
     if device not in _SIDE_STREAMS:
-        _SIDE_STREAMS[device] = torch.cuda.Stream(device)
+        _SIDE_STREAMS[device] = torch.Stream(device)
     return _SIDE_STREAMS[device]
 
 

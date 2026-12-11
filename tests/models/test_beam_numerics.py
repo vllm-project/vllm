@@ -363,7 +363,7 @@ def test_attention_fusions_replay_with_changed_positions_and_gates(rotary_dim):
         )
         return beam_output_gate(nq, gate, bias, num_heads=6, head_dim=128), nk
 
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         run()

@@ -97,7 +97,7 @@ class KimiK3MultiTokenPredictorLayer(nn.Module):
         # KimiDecoderLayer can parse ``layer_idx`` and pick MLA (full attn).
         # Own aux stream for the MLA g_proj output-gate overlap (DeepseekV4
         # convention: the MTP block creates its own stream).
-        aux_stream = torch.cuda.Stream()
+        aux_stream = torch.Stream()
         self.mtp_block = KimiDecoderLayer(
             block_config, vllm_config, prefix=prefix, aux_stream=aux_stream
         )

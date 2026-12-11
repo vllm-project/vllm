@@ -1140,7 +1140,7 @@ def test_amd_prepare_groups_reuses_jit_across_batch_shapes(monkeypatch):
 
 
 def _capture(fn):
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         fn()

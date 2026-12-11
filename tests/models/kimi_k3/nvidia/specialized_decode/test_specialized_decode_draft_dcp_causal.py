@@ -334,7 +334,7 @@ def test_native_graph_replays_new_lengths(k, reqs):
         for live in sorted({1, reqs}):
             set_lens(capture_ctx, live)
             run()
-            side = torch.cuda.Stream()
+            side = torch.Stream()
             side.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(side):
                 run()

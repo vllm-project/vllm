@@ -718,7 +718,7 @@ def test_triton_moe_padding_survives_direct_reload(
         _forward(layer, x, topk_weights, topk_ids)
     torch.accelerator.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+    with torch.cuda.graph(graph, stream=torch.Stream()):
         graph_output = _forward(layer, x, topk_weights, topk_ids)
 
     begin_direct_reload(layer)

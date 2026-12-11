@@ -358,7 +358,7 @@ def test_deepseek_v41_mhc_overlap_preserves_outputs_on_replay(
     )
     args = (residual, fn, scale, base, 1e-20, 1e-6, 1e-6, 2.0, 20)
     kwargs = dict(pre_mix=pre_mix, x=x, norm_weight=weight, norm_eps=1e-20)
-    side = torch.cuda.Stream()
+    side = torch.Stream()
 
     def run():
         outputs = mhc_pre_delayed_overlap(*args, **kwargs, stream=side)
@@ -595,7 +595,7 @@ def test_deepseek_v41_decoder_mixes_match_torch(
             or not is_deep_gemm_supported()
         ):
             pytest.skip("SM100 DeepGEMM required for overlap")
-        decoder.mhc_stream = torch.cuda.Stream()
+        decoder.mhc_stream = torch.Stream()
     if mhc_mode in ("eager", "piecewise", "large_batch"):
 
         def unexpected_overlap(*args, **kwargs):
@@ -881,7 +881,7 @@ def test_deep_gemm_mega_mhc_correctness(num_tokens, hidden_size):
         torch.testing.assert_close(result, ref, atol=atol, rtol=rtol)
 
     if num_tokens:
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             # DeepGEMM initializes barriers per stream before capture.
@@ -1994,7 +1994,7 @@ def test_deepseek_v41_rocm_decoder_overlap_matches_serial(
     )
     # Warm-up and capture share one stream, as in the model runner; Mega-MHC's
     # scratch is per stream.
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
 
     def capture(mode):
         with set_forward_context(

@@ -142,7 +142,7 @@ def overlap_for(batch, policy=None, dcp=False, wide=False, split=False):
 @cache
 def side_stream(device_index):
     """The DSA layers' query side stream of a device."""
-    return torch.cuda.Stream(device=device_index)
+    return torch.Stream(device=device_index)
 
 
 class QueryNorm:

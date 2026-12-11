@@ -952,7 +952,7 @@ def test_paged_checkpoint_can_resume_with_graph_replay(
     resume_idx = torch.tensor([8, 10], device="cuda", dtype=torch.int32)
     resume_warm = torch.tensor([True, False], device="cuda", dtype=torch.bool)
     before = cache.clone()
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         _run_paged(tail, cache, resume_idx, resume_warm, use_fused=True)

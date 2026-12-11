@@ -397,7 +397,7 @@ def test_balanced_dcp_decode_matches_one_launch(ctxs):
     assert torch.isfinite(o1.float()).all() and torch.isfinite(l1).all()
 
     # Graph capture: the same launches replayed (cache built inside the graph).
-    s = torch.cuda.Stream()
+    s = torch.Stream()
     s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s):
         A.folded_decode(*args, **kwargs, table_cache={})
@@ -554,7 +554,7 @@ def test_causal_cake_balanced_matches_one_launch(ctxs):
     assert e_bal < 1.5 * e_one + 2e-3, (e_bal, e_one)
     assert torch.isfinite(o1.float()).all()
 
-    s = torch.cuda.Stream()
+    s = torch.Stream()
     s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s):
         A.folded_decode(*args, **kwargs, table_cache={})

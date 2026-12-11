@@ -165,8 +165,8 @@ def test_boundary_in_cuda_graph(rows):
         True,
     )
     want = mhc.mhc_post_pre(*args)
-    side = torch.cuda.Stream()
-    capture = torch.cuda.Stream()
+    side = torch.Stream()
+    capture = torch.Stream()
     graph = torch.cuda.CUDAGraph()
     # Launches of the coefficients share the ticket counters, so the side
     # stream starts after the boundary above, as the model's boundaries do.

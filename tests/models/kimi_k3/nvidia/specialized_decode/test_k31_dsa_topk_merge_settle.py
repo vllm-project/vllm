@@ -173,7 +173,7 @@ def test_merge_settle_all_matches_pairwise(rank0, monkeypatch):
                     rows_out = torch.full((ROWS, TOPK), -9, **i32)
                     valid_out = torch.full((ROWS,), -9, **i32)
                     if late:
-                        side = torch.cuda.Stream()
+                        side = torch.Stream()
                         with torch.cuda.stream(side):
                             torch.cuda._sleep(1_000_000)
                             for rank in LATE:

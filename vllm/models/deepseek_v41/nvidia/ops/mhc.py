@@ -250,7 +250,7 @@ def mhc_pre_delayed_ampere(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
     *,
-    stream: torch.cuda.Stream | None = None,
+    stream: torch.Stream | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """`mhc_pre_delayed_tilelang` on SM80: the CuTe DSL kernels, with the
     coefficients on `stream` when given (join it before reading them)."""
@@ -449,7 +449,7 @@ def mhc_pre_delayed_overlap(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-6,
     *,
-    stream: torch.cuda.Stream,
+    stream: torch.Stream,
     layer_input: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare the input on the caller stream and coefficients on another stream.
@@ -568,7 +568,7 @@ def mhc_shifted_post_pre(
     norm_eps: float = 1e-6,
     capture_aux: bool = False,
     *,
-    stream: torch.cuda.Stream | None = None,
+    stream: torch.Stream | None = None,
     reduce_results: bool = False,
     boundary_weight: torch.Tensor | None = None,
 ) -> tuple[

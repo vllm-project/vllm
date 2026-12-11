@@ -132,7 +132,7 @@ def _check_all_reduce_mhc(arm, rank):
         empty_quantized_layer_input,
     )
 
-    boundaries = Boundaries(arm, torch.cuda.Stream())
+    boundaries = Boundaries(arm, torch.Stream())
     step = 0
     for rows in (1, 6, 48, 384):
         mix = _mix(rows)
@@ -217,7 +217,7 @@ def _check_boundaries(arm, rank):
     fn = torch.randn(mix_size, HC * HIDDEN, generator=generator, device="cuda") * 0.02
     scale = torch.tensor([0.5, 0.25, 1.0], device="cuda")
     base = torch.randn(mix_size, generator=generator, device="cuda")
-    side = torch.cuda.Stream()
+    side = torch.Stream()
     boundaries = Boundaries(arm, side)
     step = 0
     for rows in (1, 6, 48, 384):

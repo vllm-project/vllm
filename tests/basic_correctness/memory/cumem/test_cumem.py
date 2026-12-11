@@ -717,7 +717,7 @@ def test_cudagraph_pool_sleep(level):
 
     def capture() -> list:
         graph = torch.cuda.CUDAGraph()
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         with (
             capture_pool(handle, on) as pool,
             torch.cuda.graph(graph, pool=pool, stream=stream),

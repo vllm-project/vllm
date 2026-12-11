@@ -99,7 +99,7 @@ def fill_cache(view, bytes_per_token, cos_sin, device):
 
 def time_graph(fn, iters=100, warmup=5):
     """Capture `fn` in a CUDA graph and time its replay."""
-    s = torch.cuda.Stream()
+    s = torch.Stream()
     s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s):
         for _ in range(3):

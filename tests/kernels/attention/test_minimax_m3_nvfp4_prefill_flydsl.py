@@ -240,7 +240,7 @@ def test_bitwise_next_to_mfma_waves(n_tok, ctx):
             return _prefill(q, cache, topk, table, req, pos, 1)
 
     # A high-priority queue, so the spinner never waits behind the attention.
-    main, side = torch.cuda.Stream(), torch.cuda.Stream(priority=-1)
+    main, side = torch.Stream(), torch.cuda.Stream(priority=-1)  # noqa: TID251
     ref = run(main)
     torch.accelerator.synchronize()
     spin = mfma_spinner(torch.cuda.get_device_properties(0).multi_processor_count)

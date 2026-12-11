@@ -293,7 +293,7 @@ class EngramPrefetch:
         self._async = pool.fetch_mode == "async"
         self._fetch: EngramFetch | None = None
         if self._async:
-            self._stream = torch.cuda.Stream(priority=-1)
+            self._stream = torch.cuda.Stream(priority=-1)  # noqa: TID251
             self._done = [torch.cuda.Event() for _ in tables]
 
     def start(self, ids: torch.Tensor) -> None:

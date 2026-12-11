@@ -338,7 +338,7 @@ def test_dual_stream_on_by_default_on_cuda(monkeypatch) -> None:
     )
     vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(use_ubatching=False))
 
-    assert isinstance(cohere2_moe._make_dual_stream(vllm_config), torch.cuda.Stream)
+    assert isinstance(cohere2_moe._make_dual_stream(vllm_config), torch.Stream)
 
 
 @pytest.mark.parametrize(
@@ -435,7 +435,7 @@ class _SlowStreamRecordingMLP(torch.nn.Module):
     def __init__(self, weight: torch.Tensor):
         super().__init__()
         self.weight = weight
-        self.streams: list[torch.cuda.Stream] = []
+        self.streams: list[torch.Stream] = []
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         self.streams.append(torch.cuda.current_stream())
@@ -453,7 +453,7 @@ def test_fork_overlaps_on_side_stream_and_join_waits(monkeypatch) -> None:
     weight = torch.randn(64, 64, device="cuda")
     attention_output = torch.randn_like(hidden_states)
     mlp = _SlowStreamRecordingMLP(weight)
-    moe_stream = torch.cuda.Stream()
+    moe_stream = torch.Stream()
     layer = _make_decoder(
         attention=_Branch(attention_output),
         mlp=mlp,

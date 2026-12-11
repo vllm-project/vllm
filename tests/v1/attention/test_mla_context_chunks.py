@@ -234,7 +234,7 @@ def test_continuation_merge_matches_an_out_of_place_merge():
 
     # A busy side stream staggers the merge kernel's thread blocks, which
     # exposes the race.
-    side_stream = torch.cuda.Stream()
+    side_stream = torch.Stream()
     busy = torch.randn(8192, 8192, dtype=torch.bfloat16, device=device)
     for _ in range(20):
         output, output_lse = init_mla_context_partial(

@@ -1184,7 +1184,7 @@ def test_rdna4_concurrent_decode_has_per_call_state(kernel):
         torch.randn(1, hkv * group, HEAD, device=dev).to(dtype)
         for dtype in (torch.float16, torch.bfloat16)
     ]
-    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    streams = [torch.Stream(), torch.Stream()]
     outputs = []
     torch.accelerator.synchronize()
     for stream, query in zip(streams, queries):

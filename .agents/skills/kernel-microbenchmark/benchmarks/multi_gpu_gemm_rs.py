@@ -91,8 +91,8 @@ def check_correctness(
 def capture_graph(
     run: Callable[[], None],
     cpu_group: dist.ProcessGroup,
-) -> tuple[torch.cuda.CUDAGraph, torch.cuda.Stream]:
-    stream = torch.cuda.Stream()
+) -> tuple[torch.cuda.CUDAGraph, torch.Stream]:
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     dist.barrier(group=cpu_group)
     with torch.cuda.stream(stream):

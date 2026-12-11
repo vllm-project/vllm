@@ -792,7 +792,7 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             self._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(
                 self.weight
             )
-        self._prefetch_stream: torch.cuda.Stream | None = None
+        self._prefetch_stream: torch.Stream | None = None
         self._prefetch_buffer: torch.Tensor | None = None
         self._prefetch_alloc_lock = threading.Lock()
         self._prefetch_rows = max_total_tokens * self.etp_data_parallel_size
@@ -883,9 +883,7 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
                             "pinned PLE prefetch buffer must be allocated "
                             "eagerly, before cudagraph capture"
                         )
-                    self._prefetch_stream = torch.cuda.Stream(
-                        device=self._uva_weight.device
-                    )
+                    self._prefetch_stream = torch.Stream(device=self._uva_weight.device)
                     buffer = torch.empty(
                         self._prefetch_rows,
                         self._num_ngram_heads,

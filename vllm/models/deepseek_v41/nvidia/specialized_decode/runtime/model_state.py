@@ -92,7 +92,7 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         # lookback gather that runs beside a metadata graph reads it.
         self._req_states: RequestState | None = None
         # The gather's side stream and the event recorded after it.
-        self._lookback_side: tuple[torch.cuda.Stream, torch.cuda.Event] | None = None
+        self._lookback_side: tuple[torch.Stream, torch.cuda.Event] | None = None
         # The batch whose lookback gather was issued beside its metadata graph,
         # and the event that ends it.
         self._staged_lookback: tuple[InputBatch, torch.cuda.Event] | None = None
@@ -126,7 +126,7 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         if self.lookback_token_ids is None or self._req_states is None:
             return
         if self._lookback_side is None:
-            self._lookback_side = (torch.cuda.Stream(), torch.cuda.Event())
+            self._lookback_side = (torch.Stream(), torch.cuda.Event())
         self._join_staged_lookback()
         stream, event = self._lookback_side
         stream.wait_stream(current_stream())
@@ -204,7 +204,7 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         block_tables: BlockTables,
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.Stream | None = None,
     ) -> None:
         # Record the metadata build of every decode step the FULL decode graphs
         # serve, on dummy batches of that step's shape.

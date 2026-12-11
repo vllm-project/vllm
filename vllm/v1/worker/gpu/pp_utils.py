@@ -25,7 +25,7 @@ PP_POSITIONS_KEY = "pp_positions"
 class PendingRecv:
     """Per-step slot data for a deferred postprocess on the main stream."""
 
-    event: torch.cuda.Event
+    event: torch.Event
 
     sampled_tokens: torch.Tensor  # [num_reqs, sample_len]
     num_sampled: torch.Tensor  # [num_reqs]
@@ -98,7 +98,7 @@ class PPHandler:
         self.num_speculative_steps = num_speculative_steps
         self.device = device
         self.main_stream = torch.cuda.current_stream(device)
-        self.broadcast_stream = torch.cuda.Stream(device)
+        self.broadcast_stream = torch.Stream(device)
         self._broadcast_ready = False
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry

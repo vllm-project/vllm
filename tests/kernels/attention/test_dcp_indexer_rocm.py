@@ -79,7 +79,7 @@ def test_empty_shard_and_graph_replay():
     scores = torch.tensor([[1.0, 4.0, -float("inf"), float("nan")]], device="cuda")
     out = torch.empty_like(indices)
     empty = pack_dcp_candidates(scores[:, :0], indices, 0, 2, 1)
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):

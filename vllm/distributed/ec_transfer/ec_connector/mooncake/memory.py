@@ -320,7 +320,7 @@ class ProducerMemoryPool:
         if pool.device.type == "cuda":
             stream = getattr(self._local, "stream", None)
             if stream is None:
-                stream = torch.cuda.Stream(device=pool.device)
+                stream = torch.Stream(device=pool.device)
                 self._local.stream = stream
             with torch.cuda.stream(stream):
                 for destination, source in zip(staged, tensors):

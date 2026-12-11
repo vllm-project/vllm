@@ -568,7 +568,7 @@ def test_nvfp4_ple_cuda_lookup_and_graph_replay(monkeypatch, pinned):
     def lookup():
         return lookup_fn(ids)
 
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):
@@ -3060,7 +3060,7 @@ def test_amd_pinned_embedding_output_written_under_cudagraph_capture(
         return out.copy_(module.ngram_embedding.sync_lookup(ids).flatten(-2))
 
     graph = torch.cuda.CUDAGraph()
-    warmup_stream = torch.cuda.Stream(device="cuda:0")
+    warmup_stream = torch.Stream(device="cuda:0")
     warmup_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(warmup_stream):
         for _ in range(3):

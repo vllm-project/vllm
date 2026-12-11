@@ -693,7 +693,7 @@ def test_parallel_decode_graph_replay_resets_counters(monkeypatch, query_len, fu
         torch.tensor((case * reqs)[:reqs], dtype=torch.int32, device="cuda")
         for case in cases
     ]
-    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    streams = [torch.Stream(), torch.Stream()]
     graphs, inputs, outputs, counters = [], [], [], []
     monkeypatch.setenv("VLLM_ROCM_PARALLEL_INDEX_TOPK", "0")
     for stream in streams:
@@ -710,7 +710,7 @@ def test_parallel_decode_graph_replay_resets_counters(monkeypatch, query_len, fu
         inputs.append(seq)
         outputs.append(compared)
         counters.append(
-            _buffers(1, rows, cols, score.device.index, stream.cuda_stream)[1]
+            _buffers(1, rows, cols, score.device.index, stream.native_handle)[1]
         )
     assert counters[0].data_ptr() != counters[1].data_ptr()
     snapshots = []

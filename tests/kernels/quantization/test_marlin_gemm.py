@@ -360,7 +360,7 @@ def test_marlin_persistent_locks_cuda_graph_streams(workspace_init):
     quant_type = scalar_types.uint4b8
     w_ref, qweight, scales = marlin_quantize(weight, quant_type, 128)
     zeros = marlin_make_empty(scales.device)
-    streams = [torch.cuda.Stream() for _ in inputs]
+    streams = [torch.Stream() for _ in inputs]
     graphs = [torch.cuda.CUDAGraph() for _ in inputs]
     locks = []
     outputs = []

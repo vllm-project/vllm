@@ -170,9 +170,7 @@ class Hf3fsClient:
             self._cuda_ops: ModuleType | None = None
             if current_platform.is_cuda():
                 self._cuda_ops = _load_cuda_shm_ops()
-                self.stream = torch.cuda.Stream(device=device)
-            else:
-                self.stream = torch.Stream(device=device)
+            self.stream = torch.Stream(device=device)
 
         except Exception:
             self._release_resources()
@@ -308,7 +306,7 @@ class Hf3fsClient:
                     self.shm_r_tensor,
                     self.r_pinned,
                     tensors,
-                    self.stream.cuda_stream,
+                    self.stream.native_handle,
                 )
             return
 
@@ -339,7 +337,7 @@ class Hf3fsClient:
                     tensors,
                     self.shm_w_tensor,
                     self.w_pinned,
-                    self.stream.cuda_stream,
+                    self.stream.native_handle,
                 )
             return
 

@@ -48,7 +48,7 @@ def _torch_cuda_wrapper():
     # Replace cuda APIs with xpu APIs. Each callable gets its own functools.partial
     # so it is not the same object as torch.xpu.* (Torch Dynamo _get_handlers()
     # asserts on duplicate registration when cuda aliases xpu directly).
-    torch.cuda.Stream = torch.xpu.Stream
+    torch.cuda.Stream = torch.xpu.Stream  # noqa: TID251
     torch.cuda.default_stream = partial(torch.xpu.current_stream)
     torch.cuda.current_stream = partial(torch.xpu.current_stream)
     torch.cuda.stream = partial(torch.xpu.stream)

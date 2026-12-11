@@ -173,7 +173,7 @@ def test_deepseek_v41_moe_routes_without_hash_table(
         image_sentinel_base_id=IMAGE_SENTINEL_BASE_ID if vision else None,
     )
     if use_cudagraph:
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             for _ in range(3):

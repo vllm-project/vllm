@@ -466,7 +466,7 @@ class CandidateOverlap:
 
     def __init__(self, consumer: SparseMQAIndexer) -> None:
         self.consumer = consumer
-        self.stream = torch.cuda.Stream()
+        self.stream = torch.Stream()
         self.done = torch.cuda.Event()
         self.warmed = False
         self._forked = False

@@ -213,7 +213,7 @@ TIERS = (4, 8, 16)
 # A row moves to a split tier when longer than MOVE (num, den) of a pair's share of
 # the batch's keys (sum / pairs). Swept on GB300 at 1/2, 3/4, 1: 1 is best.
 MOVE = (1, 1)
-_STREAMS: dict[torch.device, list[torch.cuda.Stream]] = {}
+_STREAMS: dict[torch.device, list[torch.Stream]] = {}
 _TIER_WORKSPACE: dict[torch.device, torch.Tensor] = {}
 _SMS: dict[torch.device, int] = {}
 
@@ -248,13 +248,13 @@ def tier_workspace_bytes(rows: int, splits: int, heads: int, lora: int) -> int:
     return rows * splits * -(-heads // 128) * 128 * (lora + 1) * 4
 
 
-def _streams(device: torch.device, count: int) -> list[torch.cuda.Stream]:
+def _streams(device: torch.device, count: int) -> list[torch.Stream]:
     """`count` streams, the first the highest priority, each next one lower."""
     streams = _STREAMS.setdefault(device, [])
-    low, high = torch.cuda.Stream.priority_range()
+    low, high = torch.cuda.Stream.priority_range()  # noqa: TID251
     while len(streams) < count:
         priority = min(low, high + len(streams))
-        streams.append(torch.cuda.Stream(device, priority=priority))
+        streams.append(torch.cuda.Stream(device, priority=priority))  # noqa: TID251
     return streams[:count]
 
 

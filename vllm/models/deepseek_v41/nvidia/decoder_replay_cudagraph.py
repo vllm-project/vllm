@@ -76,7 +76,7 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
     def capture_replay_graphs(
         self,
         prepare: Callable[[BatchExecutionDescriptor], None],
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.Stream | None = None,
     ) -> None:
         """Capture each size on the replay batch `prepare` sets on the layers.
 

@@ -575,7 +575,7 @@ def test_rocm_mxfp8_block32_split_k_first_use_in_capture(packed):
     torch.manual_seed(0)
     g, cfg, args, expected = _split_k_case(packed)
     out = torch.zeros_like(expected, dtype=torch.bfloat16)
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         g._launch(*args, out, cfg)
@@ -852,7 +852,7 @@ def test_rocm_mxfp8_fused_quant_cuda_graph_capture(warm_counters):
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 0.5
     expected = _stock(x, weight, weight_scale)
 
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     if warm_counters:
         with torch.cuda.stream(stream):
             warm = rocm_mxfp8_block32_gemm_quant(

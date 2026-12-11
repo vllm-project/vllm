@@ -164,7 +164,7 @@ def test_replay_graph_matches_eager(monkeypatch, moe_backend, ids_dtype):
     @contextmanager
     def fake_graph_capture(device, stream=None):
         if stream is None:
-            stream = torch.cuda.Stream(device=device)
+            stream = torch.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream):
             yield GraphCaptureContext(stream)

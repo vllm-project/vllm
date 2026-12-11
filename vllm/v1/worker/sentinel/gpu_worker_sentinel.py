@@ -218,7 +218,7 @@ class WorkerSentinel:
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:
         """Query the mask on a side stream."""
-        with torch.cuda.stream(torch.cuda.Stream()):
+        with torch.cuda.stream(torch.Stream()):
             mask = get_ep_all2all_manager().query_active_mask()
             return {"mask": mask.tolist()}
 

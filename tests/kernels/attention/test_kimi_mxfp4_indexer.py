@@ -150,7 +150,7 @@ def test_indexer_piecewise_replay_refreshes_batch_metadata(return_scores):
         # A downstream graph segment must see the current eager op's writes.
         return out.clone()
 
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for batch in batches:

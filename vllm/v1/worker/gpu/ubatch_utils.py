@@ -350,11 +350,11 @@ class UBatchRunner:
             else None
             for _ in range(self.num_ubatches)
         ]
-        self.comm_stream = torch.cuda.Stream(
+        self.comm_stream = torch.cuda.Stream(  # noqa: TID251
             device=device, priority=dbo_comm_stream_priority()
         )
         # Threads and graph capture must use the same compute stream.
-        self.capture_stream = torch.cuda.Stream(device=device)
+        self.capture_stream = torch.Stream(device=device)
         # The microbatch threads plus the thread that starts them.
         self.ready_barrier = threading.Barrier(self.num_ubatches + 1)
         if self.parallel_config.dbo_schedule == "all-reduce-overlap":

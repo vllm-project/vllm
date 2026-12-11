@@ -26,8 +26,8 @@ MIN_PACKED_BUFFER_BYTES = 64 * 1024 * 1024
 # stream they were allocated on, so fresh streams at every call would strand the
 # packed buffers' reserved memory per call. See gh-52950.
 @cache
-def _get_streams(device_idx: int, num_buffers: int) -> tuple[torch.cuda.Stream, ...]:
-    return tuple(torch.cuda.Stream(device=device_idx) for _ in range(num_buffers))
+def _get_streams(device_idx: int, num_buffers: int) -> tuple[torch.Stream, ...]:
+    return tuple(torch.Stream(device=device_idx) for _ in range(num_buffers))
 
 
 # ── Packed layout (shared by NCCL and IPC) ─────────────────────────────
@@ -106,7 +106,7 @@ def grow_buffer(
 
 
 def _record_sources(
-    srcs: list[torch.Tensor], device: torch.device, stream: torch.cuda.Stream
+    srcs: list[torch.Tensor], device: torch.device, stream: torch.Stream
 ) -> None:
     """Keep GPU `srcs` alive until their copies end: on `stream` on `device`, on
     the source device's current stream (where `copy_` runs) on another GPU."""

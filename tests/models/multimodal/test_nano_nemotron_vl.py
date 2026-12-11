@@ -862,7 +862,7 @@ def test_nemotron_device_resize_does_not_wait_for_the_gpu():
     frames, next_frames = torch.randint(
         0, 256, (2, 8, 360, 640, 3), dtype=torch.uint8
     ).unbind()
-    stream, other = torch.cuda.Stream(_DEVICE), torch.cuda.Stream(_DEVICE)
+    stream, other = torch.Stream(_DEVICE), torch.Stream(_DEVICE)
     with torch.cuda.stream(stream):
         expected = cvcuda_bicubic_resize(frames, (224, 384), _DEVICE)
         next_expected = cvcuda_bicubic_resize(next_frames, (224, 384), _DEVICE)

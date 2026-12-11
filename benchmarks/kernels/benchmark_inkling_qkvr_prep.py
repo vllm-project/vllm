@@ -95,7 +95,7 @@ def capture(implementation, inputs):
     def run():
         outputs[:] = implementation.fused_qkvr_prep(*inputs)
 
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):

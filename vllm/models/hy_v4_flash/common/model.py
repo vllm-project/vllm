@@ -43,7 +43,7 @@ class HYV4FlashModelMixin(nn.Module):
     def init_engram(self, vllm_config: VllmConfig, prefix: str) -> None:
         self.loaded_parts: dict[str, set[Any]] = {}
         self.engram_hash: FlashNgramHashState | None = None
-        self.engram_prefetch_stream: torch.cuda.Stream | None = None
+        self.engram_prefetch_stream: torch.Stream | None = None
         self.local_engram_layer_ids = [
             layer_id
             for layer_id in self.config.engram_layer_ids or ()
@@ -58,7 +58,7 @@ class HYV4FlashModelMixin(nn.Module):
             )
             # A shared stream serializes host-table reads across Engram layers.
             self.engram_prefetch_stream = (
-                torch.cuda.Stream(device=vllm_config.device_config.device)
+                torch.Stream(device=vllm_config.device_config.device)
                 if engram_config.cpu_offload
                 else None
             )

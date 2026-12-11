@@ -761,7 +761,7 @@ def run_kda_projection_overlap(
     hidden_states: torch.Tensor,
     packed_weight: torch.Tensor,
     f_b_weight: torch.Tensor,
-    aux_stream: torch.cuda.Stream,
+    aux_stream: torch.Stream,
     events: tuple[torch.cuda.Event, torch.cuda.Event],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the TP8 KDA decode projection branches concurrently.

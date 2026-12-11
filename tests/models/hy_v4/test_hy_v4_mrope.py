@@ -138,7 +138,7 @@ def test_token_rope_index_is_valid_while_capturing():
 
     pool = torch.cuda.graph_pool_handle()
     seen = []
-    with torch.cuda.stream(torch.cuda.Stream()):
+    with torch.cuda.stream(torch.Stream()):
         # An earlier graph of the pool leaves data in the blocks the rows reuse.
         earlier = BreakableCUDAGraphCapture(pool=pool)
         with earlier:

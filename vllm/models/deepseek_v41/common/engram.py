@@ -1717,7 +1717,7 @@ class Engram(nn.Module):
     training kernel).
     """
 
-    _prefetch_stream: torch.cuda.Stream | None = None
+    _prefetch_stream: torch.Stream | None = None
     _prefetch_done: torch.cuda.Event | None = None
     _batch: EngramBatch | None = None
     # A model's own TP all-gather of a 2-D tensor's last dimension for the
@@ -1733,7 +1733,7 @@ class Engram(nn.Module):
         layer_hash_index: int,
         use_sequence_parallel: bool,
         prefix: str,
-        prefetch_stream: torch.cuda.Stream | None = None,
+        prefetch_stream: torch.Stream | None = None,
     ) -> None:
         super().__init__()
         # Layers sharing one stream serialize their offloaded lookups, so they
@@ -1809,7 +1809,7 @@ class Engram(nn.Module):
             self._prefetch_stream = None
             return
         if self._prefetch_stream is None:
-            self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
+            self._prefetch_stream = torch.Stream(device=self.staged_rows.device)
         self._prefetch_done = torch.cuda.Event()
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:

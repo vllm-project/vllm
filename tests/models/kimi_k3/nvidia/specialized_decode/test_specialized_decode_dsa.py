@@ -660,7 +660,7 @@ def test_query_wait_polls_mailbox(batch, fp8):
     mailbox = torch.full((64, q_heads, width), 0xFF, device=dev, dtype=torch.uint8)
     mailbox[:batch, :gathered] = 0x11
     mailbox[batch - 1, gathered - 1, -16:] = 0xFF  # the last published chunk
-    polling, filling = torch.cuda.Stream(), torch.cuda.Stream()
+    polling, filling = torch.Stream(), torch.Stream()
     done = torch.cuda.Event()
     torch.accelerator.synchronize()
     with torch.cuda.stream(polling):
@@ -1500,7 +1500,7 @@ def test_flashinfer_sparse_core_tp(
     # no kernel stalls on it) gives the same rows.
     eager = latent.clone()
     torch.accelerator.synchronize()
-    graph, capture = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    graph, capture = torch.cuda.CUDAGraph(), torch.Stream()
     capture.wait_stream(torch.cuda.current_stream())
     with torch.cuda.graph(graph, stream=capture):
         fi.run(query, mla, topk_buffer[:batch], md)
@@ -2152,7 +2152,7 @@ def run_layer_step(
                 assert fused is not None
                 torch.accelerator.synchronize()
                 g = torch.cuda.CUDAGraph()
-                capture = torch.cuda.Stream()
+                capture = torch.Stream()
                 capture.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.graph(g, stream=capture):
                     for _ in range(3):

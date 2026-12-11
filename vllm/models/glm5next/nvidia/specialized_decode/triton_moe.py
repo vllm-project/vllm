@@ -19,7 +19,7 @@ logger = init_logger(__name__)
 
 def build_triton_moe(layers, policy):
     shared = sorted(policy.tokens("shared_expert", "cute"))
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stages = {}
     for layer in layers:
         if layer._mlp_is_moe:

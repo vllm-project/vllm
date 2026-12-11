@@ -326,7 +326,7 @@ class FusedMarkov:
             self.noise = torch.empty(
                 NOISE_ROWS * self.vocab, dtype=torch.float32, device=self.device
             )
-            self.stream = torch.cuda.Stream(device=self.device)
+            self.stream = torch.Stream(device=self.device)
         main = torch.cuda.current_stream(self.device)
         assert self.stream is not None
         self.stream.wait_stream(main)
@@ -833,7 +833,7 @@ class ShardedMarkov:
             self.noise = torch.empty(
                 NOISE_ROWS * self.vs, dtype=torch.float32, device=self.device
             )
-            self.stream = torch.cuda.Stream(device=self.device)
+            self.stream = torch.Stream(device=self.device)
         assert self.stream is not None
         main = torch.cuda.current_stream(self.device)
         self.stream.wait_stream(main)

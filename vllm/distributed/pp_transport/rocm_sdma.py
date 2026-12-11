@@ -242,17 +242,17 @@ class SdmaCopyEngines:
             raise RuntimeError("PP SDMA copies need gfx950 (MI355X)")
 
     @staticmethod
-    def wait_flag(stream: torch.cuda.Stream, addr: int, at_least: int) -> None:
+    def wait_flag(stream: torch.Stream, addr: int, at_least: int) -> None:
         mask = 0xFFFF_FFFF_FFFF_FFFF
         gte = _HIP_STREAM_WAIT_VALUE_GTE
         if err := _hip().hipStreamWaitValue64(
-            stream.cuda_stream, addr, at_least, gte, mask
+            stream.native_handle, addr, at_least, gte, mask
         ):
             raise RuntimeError(f"hipStreamWaitValue64 failed: {err}")
 
     @staticmethod
-    def write_flag(stream: torch.cuda.Stream, addr: int, value: int) -> None:
-        if err := _hip().hipStreamWriteValue64(stream.cuda_stream, addr, value, 0):
+    def write_flag(stream: torch.Stream, addr: int, value: int) -> None:
+        if err := _hip().hipStreamWriteValue64(stream.native_handle, addr, value, 0):
             raise RuntimeError(f"hipStreamWriteValue64 failed: {err}")
 
     def __init__(
@@ -296,9 +296,7 @@ class SdmaCopyEngines:
             for _ in range(_RING)
         ]
 
-    def copy(
-        self, stream: torch.cuda.Stream, layout: dict, rows: dict, seq: int
-    ) -> None:
+    def copy(self, stream: torch.Stream, layout: dict, rows: dict, seq: int) -> None:
         """Queue, behind `stream`'s work, the copy of each key's first `rows`
         rows into the peer's receive region and the publish of `full = seq`,
         and make `stream` wait for them."""

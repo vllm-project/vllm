@@ -880,7 +880,7 @@ def test_store_waits_for_kv_written_on_the_compute_stream(server, monkeypatch):
 
     monkeypatch.setattr(server.clients[0], "batch_put_ranges_from_ptr", put)
     try:
-        with torch.cuda.stream(torch.cuda.Stream()):
+        with torch.cuda.stream(torch.Stream()):
             torch.cuda._sleep(1 << 28)
             source.fill_(7)
             job = worker.wait(worker.store([_block_plan("k", source)]))

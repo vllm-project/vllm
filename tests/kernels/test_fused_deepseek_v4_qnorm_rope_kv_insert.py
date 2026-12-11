@@ -637,7 +637,7 @@ def test_q_interleaved_survives_graph_replay(n_heads: int):
         )
 
     # Capture takes its warmup on a side stream.
-    side = torch.cuda.Stream()
+    side = torch.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
         for _ in range(3):

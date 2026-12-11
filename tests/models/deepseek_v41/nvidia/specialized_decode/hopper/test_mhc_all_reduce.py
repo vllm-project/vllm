@@ -127,7 +127,7 @@ def _check(rank: int) -> None:
         mhc_coefficients,
     )
 
-    side = torch.cuda.Stream()
+    side = torch.Stream()
     step = 0
     for rows in (1, 6, mhc.SM90_MHC_ALL_REDUCE_MAX_TOKENS):
         b = _boundary(rows)

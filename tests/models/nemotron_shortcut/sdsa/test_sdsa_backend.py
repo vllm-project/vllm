@@ -535,7 +535,7 @@ def test_decode_cudagraph_replays_changed_metadata(
     worker.compilation_config.max_cudagraph_capture_size = rows  # them without a model
     fixture = SdsaFixture(worker, config)
     graph = CUDAGraphWrapper(fixture.layer, worker, CUDAGraphMode.FULL)
-    stream = torch.cuda.Stream()  # CUDA graphs capture off the default stream
+    stream = torch.Stream()  # CUDA graphs capture off the default stream
     batch = BatchDescriptor(rows, 3, uniform=True)
     q = context // 4
     steps = [[q - 1, 2 * q + 1, 3 * q - 1], [3 * q + 1, q, 7], [2 * q, 3, 0], [0, 0, 0]]

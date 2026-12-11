@@ -48,7 +48,7 @@ class EngramPrefetch:
     """The WKV chains of a decode step's Engram layers, on one side stream."""
 
     def __init__(self, engrams: list[Engram], max_rows: int) -> None:
-        self.stream = torch.cuda.Stream()
+        self.stream = torch.cuda.Stream()  # noqa: TID251
         self._buffers: dict[Engram, tuple[torch.Tensor, torch.cuda.Event]] = {
             engram: (
                 torch.empty(

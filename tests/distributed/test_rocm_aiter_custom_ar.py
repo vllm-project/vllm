@@ -206,7 +206,7 @@ def graph_allreduce_expandable_segments(
 
         # Without the guard, AITER stages the VMM-backed input through a copy.
         unguarded = get_tp_group().graph_capture(
-            GraphCaptureContext(torch.cuda.Stream(device=device))
+            GraphCaptureContext(torch.Stream(device=device))
         )
         assert capture_allreduce(unguarded) == 1
         assert capture_allreduce(graph_capture(device=device)) == 0

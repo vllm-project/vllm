@@ -486,7 +486,7 @@ def test_scalar_multistream_concurrent(dist_init, dtype):
     serial_b = _run_op(x_b, wq_b, wz_b, ws_b)
     torch.accelerator.synchronize()
 
-    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+    s1, s2 = torch.Stream(), torch.Stream()
     for _ in range(25):
         with torch.cuda.stream(s1):
             out_a = _run_op(x_a, wq_a, wz_a, ws_a)

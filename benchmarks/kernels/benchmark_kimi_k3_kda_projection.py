@@ -25,7 +25,7 @@ ProjectionOutput = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 def _capture(
     fn: Callable[[], list[ProjectionOutput]],
 ) -> tuple[torch.cuda.CUDAGraph, list[ProjectionOutput]]:
-    capture_stream = torch.cuda.Stream()
+    capture_stream = torch.Stream()
     capture_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(capture_stream):
         fn()
@@ -164,7 +164,7 @@ def main() -> None:
             ("sequential", sequential)
         ]
         if num_tokens <= KDA_PROJECTION_OVERLAP_MAX_TOKENS:
-            aux_stream = torch.cuda.Stream()
+            aux_stream = torch.Stream()
             events = [
                 (torch.cuda.Event(), torch.cuda.Event())
                 for _ in range(args.weight_sets)
@@ -172,7 +172,7 @@ def main() -> None:
 
             def overlap(
                 hidden_states: list[torch.Tensor] = hidden_states,
-                aux_stream: torch.cuda.Stream = aux_stream,
+                aux_stream: torch.Stream = aux_stream,
                 events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = events,
             ) -> list[ProjectionOutput]:
                 return [
