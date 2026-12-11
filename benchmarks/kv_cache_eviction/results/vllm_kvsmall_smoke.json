@@ -1,0 +1,43 @@
+{
+  "tag": "kvsmall_smoke",
+  "created_utc": "2026-12-11T17:14:21.682055+00:00",
+  "policy": "native",
+  "engine": {
+    "model": "/home/jhb/huggingface/Qwen3-0.6B",
+    "gpu": "RTX 5060 Laptop 8GB",
+    "enable_prefix_caching": true,
+    "max_model_len": 1024,
+    "gpu_memory_utilization": 0.55,
+    "kv_cache_memory_bytes": 268435456,
+    "max_tokens": 8,
+    "temperature": 0.0
+  },
+  "cases": [
+    {
+      "utc": "2026-12-11T17:14:21.672046+00:00",
+      "tag": "kvsmall_smoke",
+      "policy": "native",
+      "workload": "shared",
+      "seed": 1,
+      "n_requests": 20,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "kv_cache_memory_bytes": 268435456,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 20,
+      "ttft_p50_ms": 55.945634841918945,
+      "ttft_p95_ms": 63.04335594177246,
+      "prompt_tokens": 5970,
+      "cached_tokens": 4864,
+      "cache_hit_rate": 0.8147403685092127,
+      "wall_seconds": 0.11958475500068744,
+      "generated_tokens": 160,
+      "output_tokens_per_s": 1337.9631876912758,
+      "note": "APC enabled; reset before case; one engine per policy"
+    }
+  ]
+}

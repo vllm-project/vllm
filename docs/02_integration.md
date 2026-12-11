@@ -1,6 +1,6 @@
 # 02 · BlockPool 集成说明
 
-状态：**代码已实现 + CPU 运行时验证通过；真实 vLLM GPU 运行时待验证**。
+状态：**代码已实现；CPU stub 与真实 vLLM GPU 运行时均已验证，性能结论见 `06_gpu_experiments.md`**。
 
 ## 1. 修改清单（相对 4cc0dd4）
 
@@ -45,12 +45,12 @@ pool = BlockPool(..., eviction_policy="2q",
   **加载真实的修改版 `block_pool.py`**，验证默认 LRU 顺序、四种策略下
   free queue 与策略候选集合一致、pinned 双请求命中、request_id 去重、
   reset 清空。共 10 项集成测试通过。
-- 该测试使用的是简化的 free-queue stub，**不等价于 vLLM 官方
-  `test_prefix_caching.py`；也没有运行 torch / `vllm._C`**。因此当前结论只能写
-  “BlockPool 策略接入已完成并通过 CPU 侧运行时验证”，不能写
-  “已在真实 vLLM 推理中验证”。
-- 完整验证需要：安装 cu132 预编译环境 → 运行官方 prefix cache 测试 →
-  RTX 5060 + Qwen3-0.6B 同容量 A/B 实验。见 `docs/05_status_and_resume.md`。
+- 该 stub 测试使用的是简化的 free-queue，**不等价于 vLLM 官方
+  `test_prefix_caching.py`**；它只证明埋点与候选集合一致。
+- 完整环境已安装 cu132 预编译依赖；通过 `PYTHONPATH` 强制导入本项目 worktree 后，
+  RTX 5060 + Qwen3-0.6B 上已真实跑通 native / 2q / arc / prefix_cost_2q 四种策略。
+- 官方 `test_prefix_caching.py` 中与本项目相关的 10 个 node 已通过；全量 253 项未跑。
+- 真实 A/B 的结论是**负/中性**：不做性能提升声明，详见 `docs/06_gpu_experiments.md`。
 
 ## 5. 复杂度（结构分析，不是基准测试结论）
 

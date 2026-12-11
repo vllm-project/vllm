@@ -7,33 +7,38 @@
 
 | 状态 | 内容 |
 | --- | --- |
-| ✅ 阶段性成果 | 源码生命周期分析、LRU/2Q/ARC/PrefixCostAware-2Q 纯 Python 实现、64 项 CPU 测试、CPU Trace 模拟器与 60 行实验 CSV |
-| ✅ 阶段性成果 | BlockPool 策略埋点 + Coordinator 参数透传 + touch request_id；真实 `block_pool.py` 经 stub 运行时验证 |
-| ⏳ 计划 / 进行中 | cu132 完整 GPU 环境安装、官方 prefix cache 测试、RTX 5060 + Qwen3-0.6B 同容量 A/B 推理实验 |
-| ❌ 尚未完成 | 真实 GPU 的 TTFT / 吞吐提升结论；上游 PR 合并 |
+| ✅ 已完成 | 源码生命周期分析、LRU/2Q/ARC/PrefixCostAware-2Q 纯 Python 实现、64 项自研测试 |
+| ✅ 已完成 | BlockPool 策略埋点 + Coordinator 参数透传 + `touch(request_id=...)`；默认路径兼容 |
+| ✅ 已完成 | cu132 GPU 环境安装、真实 vLLM + RTX 5060 + Qwen3-0.6B 推理跑通 |
+| ✅ 已完成 | 全容量与受限容量真实 A/B（4 策略 × 4 负载 × 3 seed，正序+逆序控制），共 144 行 CSV |
+| ✅ 已完成 | 官方 `test_prefix_caching.py` 相关 10 个 node 回归通过 |
+| ⚠️ 结论 | **性能结论为负/中性**：全容量无差异；受限 multi_session 下 PC2Q 命中率相对 native 下降约 7%；不做 TTFT/吞吐提升声明 |
+| ❌ 未完成 | 官方全量回归、在线 serving / 多卡 / 更多 seed、上游 PR 合并 |
 
 **不要把模拟器里的 +4.33% 多会话命中率写成“vLLM 性能提升 4.33%”。**
-详见 `docs/05_status_and_resume.md`。
+真实 GPU 结果见 `docs/06_gpu_experiments.md`，状态与简历表达见 `docs/05_status_and_resume.md`。
 
 ## 环境与隔离
 
 ```
-WSL2 Ubuntu 22.04  ·  Python 3.12.16 (~/.venvs/vllm-kv-cache)  ·  uv 0.13.6
-GPU: RTX 5060 Laptop 8GB  ·  Qwen3-0.6B 已在 ~/.cache/huggingface/hub
-Worktree: ~/vllm-opt/vllm-kv-cache (kv-cache-eviction)
-另一个项目: ~/vllm-opt/vllm-src (feature/jitserve-v1-integration)，互不干扰
+WSL2 Ubuntu 22.04  ·  Python 3.12.16
+CPU venv: /home/jhb/.venvs/vllm-kv-cache   （pytest 9.2.0）
+GPU venv: /home/jhb/vllm-opt/.venv         （vLLM 0.35.0+precompiled, torch 2.14.0+cu132）
+GPU: RTX 5060 Laptop 8GB  ·  模型: /home/jhb/huggingface/Qwen3-0.6B
+Worktree: /home/jhb/vllm-opt/vllm-kv-cache (kv-cache-eviction)
+另一个项目: /home/jhb/vllm-opt/vllm-src (feature/jitserve-v1-integration)，互不干扰
 ```
 
 固定版本矩阵见 `docs/00_environment.md`。cu132 而非 cu130：该提交的
 commit-scoped wheel 索引只有 cu132。
 
-## 快速复现（无需 GPU）
+## 快速复现：CPU（无需 GPU）
 
 ```bash
 cd ~/vllm-opt/vllm-kv-cache
-source ~/.venvs/vllm-kv-cache/bin/activate
+source /home/jhb/.venvs/vllm-kv-cache/bin/activate
 
-# 1. 全部 CPU 测试：策略语义 + 模拟器 + 真实 BlockPool 埋点
+# 1. 64 项自研测试：策略语义 + 模拟器 + 真实 BlockPool 埋点
 python -m pytest tests/kv_cache_opt -q --confcutdir=tests/kv_cache_opt
 
 # 2. CPU trace 实验（4 workload × 5 policy × 3 seed）
@@ -43,16 +48,46 @@ python benchmarks/kv_cache_eviction/run_simulation.py \
 python benchmarks/kv_cache_eviction/summarize.py
 ```
 
-`--confcutdir` 用于跳过仓库根目录 `tests/conftest.py` 对 `tblib` 的依赖；
-本项目测试只依赖 pytest，不安装整套 vLLM dev requirements。
+`--confcutdir` 用于跳过仓库根目录 `tests/conftest.py` 对 `tblib` 的依赖。
 
-## 启用策略（GPU 环境就绪后）
+## 快速复现：真实 GPU A/B
 
 ```bash
-export VLLM_KV_EVICTION_POLICY=prefix_cost_2q   # lru | 2q | arc | prefix_cost_2q
+cd ~/vllm-opt/vllm-kv-cache
+source /home/jhb/vllm-opt/.venv/bin/activate
+export PYTHONPATH="$PWD"
+
+./run_gpu_ab.sh           # 全容量，正序
+./run_gpu_ab_small.sh     # 64 MiB KV cache，正序
+./run_gpu_ab_small_rev.sh # 64 MiB KV cache，逆序（控制启动偏差）
+
+python benchmarks/kv_cache_eviction/summarize_gpu.py --tag-prefix gpu_ab
+python benchmarks/kv_cache_eviction/summarize_gpu.py --tag-prefix small_ab
+python benchmarks/kv_cache_eviction/summarize_gpu.py --tag-prefix small_ab_rev
 ```
 
-不设置该变量时行为与原生 vLLM 完全一致。
+官方回归子集：
+
+```bash
+PYTHONPATH="$PWD" python -m pytest -q --confcutdir=tests/v1/core \
+  tests/v1/core/test_prefix_caching.py::test_reset_prefix_cache \
+  tests/v1/core/test_prefix_caching.py::test_prefix_cache_stats_disabled \
+  tests/v1/core/test_prefix_caching.py::test_maybe_evict_cached_block \
+  tests/v1/core/test_prefix_caching.py::test_null_parent_block_hash \
+  tests/v1/core/test_prefix_caching.py::test_block_removed_event_group_idx \
+  tests/v1/core/test_prefix_caching.py::test_emit_cached_block_events \
+  tests/v1/core/test_prefix_caching.py::test_emit_cached_block_events_disabled \
+  tests/v1/core/test_prefix_caching.py::test_emit_cached_block_events_zero_cached
+```
+
+## 启用策略
+
+```bash
+export VLLM_KV_EVICTION_POLICY=prefix_cost_2q   # 2q | arc | prefix_cost_2q；native/空值关闭
+```
+
+不设置该变量时行为与原生 vLLM 完全一致。注意该 precompiled build 的扩展模块是
+`vllm._C_stable_libtorch`，不是 `vllm._C`。
 
 ## 目录
 
@@ -60,9 +95,9 @@ export VLLM_KV_EVICTION_POLICY=prefix_cost_2q   # lru | 2q | arc | prefix_cost_2
 kv_cache_opt/            纯 Python 模拟器、workload、路径加载器
 vllm/v1/core/eviction_policy.py   策略实现（真实 vLLM 集成点）
 vllm/v1/core/block_pool.py        BlockPool 埋点（相对基线 +139 行）
-tests/kv_cache_opt/      64 项 CPU 测试（含 stub 版 BlockPool 集成测试）
-benchmarks/kv_cache_eviction/     run_simulation.py / summarize.py / results/
-docs/                    环境、源码分析、集成、算法、实验、状态与简历
+tests/kv_cache_opt/      64 项自研测试（含 stub 版 BlockPool 集成测试）
+benchmarks/kv_cache_eviction/     CPU/GPU 实验脚本、summarizer、results/
+docs/00..06              环境、源码分析、集成、算法、CPU/GPU 实验、状态与简历
 ```
 
 ## 官方参考

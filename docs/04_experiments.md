@@ -61,7 +61,8 @@ python benchmarks/kv_cache_eviction/summarize.py
    如实报告：策略并非全面占优。
 5. CPU 事件开销（模拟器内 `perf_counter` 计时，含计时器本身成本）：
    原生 LRU hit/free/victim 约 0.10–0.19 µs，PC2Q 约 0.75–1.33 µs。
-   即策略元数据维护有明显额外开销；真实 vLLM 关键路径开销**尚未测量**。
+   即策略元数据维护有明显额外开销；真实 GPU 的端到端 A/B 见 `06_gpu_experiments.md`，
+   其中未观察到稳定的 TTFT / 吞吐收益，且受限 multi_session 命中率反而下降。
 6. 因此当前可以写的结论是：
    “在块级 CPU 模拟器的多会话偏斜负载下，自研策略使重计算 token 下降约 3%（3 seed 均值）”；
    **不能**写成“vLLM 推理性能提升 3%”或“TTFT 降低 3%”。
@@ -70,7 +71,7 @@ python benchmarks/kv_cache_eviction/summarize.py
 
 - 全部 60 行运行都通过 `SimPool.validate()`：free queue 与策略候选集合一致、
   无重复/负数 ref_cnt、ghost history 与 lazy heap 有界。
-- 单元测试：54 项全部通过（策略语义、并发命中、双释放顺序、随机操作序列、
+- 单元测试：64 项全部通过（策略语义、并发命中、双释放顺序、随机操作序列、
   ARC ghost、PC2Q 链价值与 cost 权重、模拟器生命周期）。
 - 原始 CSV/JSON 已保存在 `benchmarks/kv_cache_eviction/results/`；
   不提交大文件，结果集当前规模很小（<100 KB）。

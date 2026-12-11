@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source /home/jhb/vllm-opt/.venv/bin/activate
+cd /home/jhb/vllm-opt/vllm-kv-cache
+export PYTHONPATH=/home/jhb/vllm-opt/vllm-kv-cache
+
+RESULTS=benchmarks/kv_cache_eviction/results
+WORKLOADS=(shared scan multi_session mixed)
+SEEDS=(1 2 3)
+
+for policy in native 2q arc prefix_cost_2q; do
+    tag="gpu_ab_${policy}"
+    echo "START ${policy} $(date -u +%FT%TZ)" >&2
+    python benchmarks/kv_cache_eviction/run_vllm_bench.py \
+        --policy "${policy}" \
+        --workloads "${WORKLOADS[@]}" \
+        --seeds "${SEEDS[@]}" \
+        --n 60 \
+        --tag "${tag}" \
+        > "${RESULTS}/${tag}.log" 2>&1
+    echo "DONE ${policy} $(date -u +%FT%TZ)" >&2
+done
+
+echo ALL_DONE

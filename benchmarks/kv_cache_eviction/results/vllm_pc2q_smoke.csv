@@ -1,0 +1,2 @@
+tag,utc,policy,workload,seed,n_requests,model,gpu,ttft_count,ttft_p50_ms,ttft_p95_ms,wall_seconds,generated_tokens,note
+pc2q_smoke,2026-12-11T16:55:40.048471+00:00,prefix_cost_2q,multi_session,1,20,/home/jhb/huggingface/Qwen3-0.6B,RTX 5060 Laptop 8GB,0,,,0.14978484400126035,160,APC enabled; capacity/seed fixed; single run (repeat for stats)
