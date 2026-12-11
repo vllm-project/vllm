@@ -292,11 +292,17 @@ def test_online_linear_methods_resolve_activation_quant_key(
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_fp8_ptpc_error_names_pinned_linear_backend(default_vllm_config) -> None:
-    """PTPC under a pinned weight-only backend blames the flag, not the GPU."""
+    """PTPC under a pinned weight-only backend blames the flag, not the GPU.
+    Without FP8 hardware no W8A8 kernel exists, so the GPU is to blame."""
     default_vllm_config.model_config = ModelConfig(dtype="bfloat16")
     default_vllm_config.kernel_config.linear_backend = "marlin"
     method = Fp8PtpcOnlineLinearMethod()
-    with pytest.raises(ValueError, match="--linear-backend=marlin selected it"):
+    expected = (
+        "--linear-backend=marlin selected it"
+        if current_platform.supports_fp8()
+        else r"Requires SM89\+ for Cutlass FP8"
+    )
+    with pytest.raises(ValueError, match=expected):
         method.create_weights(
             _TestLinear(),
             input_size_per_partition=128,
