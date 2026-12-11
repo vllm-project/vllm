@@ -1799,3 +1799,226 @@ def test_aiter_fa_metadata_build_does_not_sync(sliding_window, num_speculative_t
         assert chunks.total_token_per_batch == []
         assert chunks.swa_metadata is not None
         assert chunks.swa_metadata.swa_total_tokens == 32 + (16 - 1) + 1
+
+
+# Paged FP8 prefill on the gfx950 ASM kernel ----------------------------------
+def test_paged_fp8_prefill_blocks_per_page():
+    """The ASM kernel only takes the shapes it supports; anything else keeps the
+    Triton FP8 prefill and says why."""
+    from vllm.v1.attention.backends.rocm_aiter_fa import (
+        paged_fp8_prefill_blocks_per_page,
+    )
+
+    def check(**overrides):
+        kwargs = dict(
+            on_gfx950=True,
+            head_sizes={256},
+            num_kv_heads={1},
+            num_queries_per_kv={8},
+            kernel_block_size=32,
+            attention_block_size=2112,
+            has_kernel=True,
+        )
+        kwargs.update(overrides)
+        return paged_fp8_prefill_blocks_per_page(**kwargs)
+
+    assert check() == (2, [])
+    assert check(kernel_block_size=64, attention_block_size=64) == (1, [])
+    for overrides in (
+        dict(on_gfx950=False),
+        dict(head_sizes={128}),
+        dict(head_sizes={128, 256}),
+        dict(num_kv_heads={2}),
+        dict(num_queries_per_kv={6}),
+        dict(num_queries_per_kv={4, 8}),
+        dict(kernel_block_size=48),
+        dict(attention_block_size=16),
+        dict(has_kernel=False),
+    ):
+        blocks_per_page, reasons = check(**overrides)
+        assert blocks_per_page is None and len(reasons) == 1, overrides
+
+
+def test_paged_fp8_prefill_tables():
+    """Each sequence's pages point at the first kernel block of each 64 tokens of
+    its row; the last page holds the remainder."""
+    from vllm.v1.attention.backends.rocm_aiter_fa import paged_fp8_prefill_tables
+
+    seq_lens = torch.tensor([64, 65, 1, 200], dtype=torch.int32, device="cpu")
+    width, blocks_per_page, first_row = 10, 2, 3
+    kv_indptr, positions, last = paged_fp8_prefill_tables(
+        seq_lens, first_row, width, blocks_per_page
+    )
+    assert kv_indptr.tolist() == [0, 1, 3, 4, 8]
+    rows = [3, 4, 4, 5, 6, 6, 6, 6]
+    pages = [0, 0, 1, 0, 0, 1, 2, 3]
+    assert positions.tolist() == [
+        r * width + p * blocks_per_page for r, p in zip(rows, pages)
+    ]
+    assert last.tolist() == [64, 1, 1, 8]
+
+
+@pytest.mark.parametrize("q_scale", [1.0, 4.0])
+def test_aiter_fa_paged_fp8_prefill_matches_reference(monkeypatch, q_scale):
+    """At the Qwen3.8-2.4T TP8 shape (8 query heads, 1 KV head, head size 256,
+    64-token attention blocks of 32-token kernel blocks, scattered), a decode,
+    extends and a pure prefill take one ASM paged call for all of the prefill
+    rows and match the FP8-query reference."""
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_standard_kv_cache_spec,
+        create_vllm_config,
+    )
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.platforms.rocm import on_gfx950
+    from vllm.v1.attention.backends import rocm_aiter_fa
+    from vllm.v1.attention.backends.rocm_aiter_fa import (
+        AiterFlashAttentionBackend,
+        AiterFlashAttentionImpl,
+        AiterFlashAttentionMetadataBuilder,
+    )
+
+    if not on_gfx950() or rocm_aiter_fa._get_mha_batch_prefill_func() is None:
+        pytest.skip("needs gfx950 and AITER's FP8 paged-varlen prefill kernel")
+    _assert_aiter_supported()
+    monkeypatch.setattr(rocm_aiter_ops, "_SHUFFLE_KV_CACHE_ENABLED", False)
+    set_random_seed(0)
+    head_size, num_q_heads, num_kv_heads = 256, 8, 1
+    attention_block, kernel_block = 64, 32
+    ratio = attention_block // kernel_block
+    batch_spec = BatchSpec(
+        seq_lens=[500, 700, 333, 90, 64], query_lens=[1, 96, 40, 24, 64]
+    )
+    num_attention_blocks = 64
+    num_blocks = num_attention_blocks * ratio
+    config = create_vllm_config(
+        dtype="bfloat16",
+        max_num_batched_tokens=1024,
+        block_size=attention_block,
+        hf_config_override={
+            "num_attention_heads": num_q_heads,
+            "num_key_value_heads": num_kv_heads,
+            "head_dim": head_size,
+        },
+    )
+    config.cache_config.cache_dtype = "fp8"
+    config.attention_config.use_prefill_query_quantization = True
+    scale = head_size**-0.5
+
+    with set_current_vllm_config(config):
+        layer = Attention(
+            num_q_heads,
+            head_size,
+            scale,
+            num_kv_heads,
+            cache_config=config.cache_config,
+            prefix="layer",
+            attn_backend=AiterFlashAttentionBackend,
+        )
+        builder = AiterFlashAttentionMetadataBuilder(
+            create_standard_kv_cache_spec(config).copy_with_new_block_size(
+                kernel_block
+            ),
+            ["layer"],
+            config,
+            torch.device("cuda"),
+        )
+        assert builder.paged_fp8_prefill_blocks_per_page == ratio
+        common = create_common_attn_metadata(
+            batch_spec, kernel_block, torch.device("cuda"), max_block_idx=num_blocks
+        )
+        # Kernel blocks of attention block m are m * ratio + j, as the KV cache
+        # manager lays them out, and the attention blocks are scattered.
+        attention_blocks = torch.randperm(num_attention_blocks, device="cpu")
+        width = common.block_table_tensor.shape[1]
+        table = torch.zeros(
+            batch_spec.batch_size, width, dtype=torch.int32, device="cpu"
+        )
+        used = 0
+        for i, seq_len in enumerate(batch_spec.seq_lens):
+            n = -(-seq_len // attention_block)
+            blocks = attention_blocks[used : used + n]
+            used += n
+            kernel_ids = (
+                blocks[:, None] * ratio + torch.arange(ratio, device="cpu")
+            ).reshape(-1)
+            table[i, : len(kernel_ids)] = kernel_ids.to(torch.int32)
+        common.block_table_tensor = table.cuda()
+        # Building the page tables must not wait for the GPU.
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            with torch.device("cpu"):
+                metadata = builder.build(0, common)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+    assert metadata.extend_metadata is not None
+    assert metadata.extend_metadata.paged_fp8_prefill is not None
+    impl = layer.impl
+    assert isinstance(impl, AiterFlashAttentionImpl)
+    layer._q_scale.fill_(q_scale)
+
+    fp8_dtype = current_platform.fp8_dtype()
+    kv_cache = torch.empty(
+        num_blocks, num_kv_heads, kernel_block, 2 * head_size, dtype=fp8_dtype
+    )
+    shape = (num_blocks, kernel_block, num_kv_heads, head_size)
+    key = torch.randn(shape).to(fp8_dtype).to(torch.bfloat16)
+    value = torch.randn(shape).to(fp8_dtype).to(torch.bfloat16)
+    # Keys past each request's last token must be masked out of the scores.
+    for i, seq_len in enumerate(batch_spec.seq_lens):
+        last = common.block_table_tensor[i, (seq_len - 1) // kernel_block]
+        key[last, (seq_len - 1) % kernel_block + 1 :] = 200.0
+    impl.do_kv_cache_update(
+        layer,
+        key.view(-1, num_kv_heads, head_size),
+        value.view(-1, num_kv_heads, head_size),
+        kv_cache,
+        torch.arange(num_blocks * kernel_block, dtype=torch.int64),
+    )
+    keys, values = [], []
+    for i, (seq_len, query_len) in enumerate(
+        zip(batch_spec.seq_lens, batch_spec.query_lens)
+    ):
+        pos = torch.arange(seq_len - query_len, seq_len)
+        blocks = common.block_table_tensor[i, pos // kernel_block]
+        keys.append(key[blocks, pos % kernel_block])
+        values.append(value[blocks, pos % kernel_block])
+    query = torch.randn(
+        batch_spec.compute_num_tokens(), num_q_heads, head_size, dtype=torch.bfloat16
+    )
+    reference = ref_paged_attn(
+        (query.float() / q_scale).to(fp8_dtype).float() * q_scale,
+        key.float(),
+        value.float(),
+        batch_spec.query_lens,
+        batch_spec.seq_lens,
+        common.block_table_tensor,
+        scale,
+    )
+
+    mha_batch_prefill_func = rocm_aiter_fa._get_mha_batch_prefill_func()
+    calls = []
+
+    def counting(*args, **kwargs):
+        calls.append(args[0].shape[0])
+        return mha_batch_prefill_func(*args, **kwargs)
+
+    monkeypatch.setattr(rocm_aiter_fa, "_get_mha_batch_prefill_func", lambda: counting)
+    output = torch.empty_like(query)
+    impl.forward(
+        layer, query, torch.cat(keys), torch.cat(values), kv_cache, metadata, output
+    )
+    # One call takes every extend and prefill row; the decode keeps its kernel.
+    assert calls == [sum(batch_spec.query_lens[1:])]
+    torch.testing.assert_close(output[:1].float(), reference[:1], atol=6e-2, rtol=1e-1)
+    start = 1
+    for i, query_len in enumerate(batch_spec.query_lens[1:], start=1):
+        rows = slice(start, start + query_len)
+        error = (
+            (output[rows].float() - reference[rows]).norm() / reference[rows].norm()
+        ).item()
+        assert error < 3e-2, f"request {i}: relative L2 {error}"
+        start += query_len

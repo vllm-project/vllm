@@ -205,6 +205,22 @@ blocks. Other layers and
 batches use the AITER kernels. Muse Spark (128 / 16 heads of 64) is one model with
 this shape. The entry point is `vllm/v1/attention/ops/rocm_gqa_verify.py`.
 
+### ROCM_AITER_FA paged FP8 prefill
+
+With `--attention-config.use_prefill_query_quantization=true` on ROCm gfx950
+(MI355X), `ROCM_AITER_FA` attends each prefill chunk to its whole cached prefix with
+one call to AITER's FP8 paged-varlen ASM kernel instead of Triton
+`unified_attention` when every layer of the KV cache group has:
+
+- head size 256, one KV head on each rank and a power-of-two GQA ratio;
+- an FP8 KV cache (`--kv-cache-dtype fp8`) and an attention block size that is a
+  multiple of 64 tokens (`--block-size 64`).
+
+The kernel reads the cache as 64-token pages. The backend logs once whether the
+kernel is on, and if not, why; the FP8-query prefill then keeps
+`unified_attention`. Qwen3.8-2.4T-A95B at TP8 (64 / 4 heads of 256) is one model
+with this shape.
+
 ### FlashInfer Cake
 
 `CAKE` is the `FLASHINFER` backend with its paged decode and prefill calls on

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with AiterFlashAttention."""
 
+import functools
+import os
 from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
@@ -68,6 +70,138 @@ def _uses_fast_verify(vllm_config: VllmConfig | None, kv_cache_dtype: str) -> bo
     from vllm.platforms.rocm import on_gfx950
 
     return on_gfx950()
+
+
+# The gfx950 head-256 FP8 paged-varlen ASM prefill kernel (ROCm/aiter#4971)
+# reads the KV cache as 64-token pages.
+_PAGED_PREFILL_PAGE_SIZE = 64
+_PAGED_PREFILL_HEAD_SIZE = 256
+# AITER builds without this code object still have mha_batch_prefill_func, but
+# run its slower CK kernel without a warning.
+_PAGED_PREFILL_CODE_OBJECT = os.path.join(
+    "gfx950", "fmha_v3_fwd", "fwd_hd256_fp8_causal_paged_varlen.co"
+)
+
+
+@functools.cache
+def _get_mha_batch_prefill_func():
+    """AITER's `mha_batch_prefill_func`, or None without the gfx950 ASM kernel."""
+    try:
+        from aiter.jit.core import AITER_ASM_DIR
+        from aiter.ops.mha import mha_batch_prefill_func
+    except ImportError:
+        return None
+    if not os.path.isfile(os.path.join(AITER_ASM_DIR, _PAGED_PREFILL_CODE_OBJECT)):
+        return None
+    return mha_batch_prefill_func
+
+
+def paged_fp8_prefill_blocks_per_page(
+    *,
+    on_gfx950: bool,
+    head_sizes: set[int],
+    num_kv_heads: set[int],
+    num_queries_per_kv: set[int],
+    kernel_block_size: int,
+    attention_block_size: int,
+    has_kernel: bool,
+) -> tuple[int | None, list[str]]:
+    """Kernel blocks per 64-token page for the paged FP8 prefill, or why not.
+
+    The caller has already decided that every layer takes the FP8-query prefill
+    (`use_prefill_query_quantization`). The ASM kernel then replaces that path's
+    Triton `unified_attention` call when the shapes fit it.
+    """
+    reasons = []
+    if not on_gfx950:
+        reasons.append("it needs gfx950")
+    if head_sizes != {_PAGED_PREFILL_HEAD_SIZE}:
+        reasons.append(f"it needs head size 256, got {sorted(head_sizes)}")
+    # The 64-token page view of the interleaved K/V cache needs one KV head.
+    if num_kv_heads != {1}:
+        reasons.append(f"it needs 1 KV head per rank, got {sorted(num_kv_heads)}")
+    # AITER runs CK instead of the ASM kernel for other GQA ratios.
+    if len(num_queries_per_kv) != 1 or any(n & (n - 1) for n in num_queries_per_kv):
+        reasons.append(
+            f"it needs one power-of-two GQA ratio, got {sorted(num_queries_per_kv)}"
+        )
+    if _PAGED_PREFILL_PAGE_SIZE % kernel_block_size != 0:
+        reasons.append(f"the kernel block size {kernel_block_size} does not divide 64")
+    # A page's kernel blocks are adjacent in memory only inside one attention
+    # block.
+    if attention_block_size % _PAGED_PREFILL_PAGE_SIZE != 0:
+        reasons.append(
+            f"the attention block size {attention_block_size} is not a multiple "
+            "of 64 (start vLLM with --block-size 64)"
+        )
+    if not has_kernel:
+        reasons.append("AITER has no gfx950 FP8 paged-varlen prefill kernel")
+    if reasons:
+        return None, reasons
+    return _PAGED_PREFILL_PAGE_SIZE // kernel_block_size, []
+
+
+def paged_fp8_prefill_tables(
+    seq_lens: torch.Tensor, first_row: int, block_table_width: int, blocks_per_page: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """CPU tables for one `mha_batch_prefill_func` call over whole sequences.
+
+    Returns the page offsets per sequence, the flat block-table position of each
+    page's first kernel block, and each sequence's last page length.
+    """
+    page = _PAGED_PREFILL_PAGE_SIZE
+    num_pages = (seq_lens.cpu() + page - 1) // page
+    kv_indptr = torch.zeros(len(num_pages) + 1, dtype=torch.int32, device="cpu")
+    torch.cumsum(num_pages, dim=0, out=kv_indptr[1:])
+    rows = torch.repeat_interleave(
+        torch.arange(
+            first_row, first_row + len(num_pages), dtype=torch.int64, device="cpu"
+        ),
+        num_pages,
+    )
+    page_in_seq = torch.arange(
+        int(kv_indptr[-1]), dtype=torch.int64, device="cpu"
+    ) - torch.repeat_interleave(kv_indptr[:-1].long(), num_pages)
+    block_positions = rows * block_table_width + page_in_seq * blocks_per_page
+    last_page_lens = (seq_lens.cpu() - (num_pages - 1) * page).to(torch.int32)
+    return kv_indptr, block_positions, last_page_lens
+
+
+def paged_fp8_prefill_cache_views(
+    key_cache: torch.Tensor, value_cache: torch.Tensor, blocks_per_page: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """View the split K and V caches as [pages, 64, 1, head_size].
+
+    The caches come from `_split_kv_cache`: [kernel_blocks, block_size, 1,
+    head_size] with K and V interleaved per token, so the token stride is twice
+    the head size, and a page is `blocks_per_page` adjacent kernel blocks.
+    AITER rejects a token stride smaller than heads * head stride, so the views
+    use the head size as the (unused, single) head stride.
+    """
+    num_blocks, block_size, num_heads, head_size = key_cache.shape
+    block_stride, token_stride, _, element_stride = key_cache.stride()
+    if (
+        num_heads != 1
+        or element_stride != 1
+        or value_cache.stride() != key_cache.stride()
+        or block_stride != block_size * token_stride
+    ):
+        raise ValueError(
+            "the paged FP8 prefill needs one KV head and kernel blocks back to "
+            f"back in memory, got K shape {tuple(key_cache.shape)}, K strides "
+            f"{key_cache.stride()}, V strides {value_cache.stride()}"
+        )
+    size = (
+        num_blocks // blocks_per_page,
+        block_size * blocks_per_page,
+        num_heads,
+        head_size,
+    )
+    stride = (block_stride * blocks_per_page, token_stride, head_size, 1)
+    return (
+        key_cache.as_strided(size, stride, key_cache.storage_offset()),
+        value_cache.as_strided(size, stride, value_cache.storage_offset()),
+    )
 
 
 if current_platform.is_rocm():
@@ -392,11 +526,22 @@ class AiterChunkContextMetadata:
 
 
 @dataclass(slots=True)
+class AiterPagedFp8PrefillMetadata:
+    """Page tables for one causal `mha_batch_prefill_func` call over the extends."""
+
+    kv_indptr: torch.Tensor
+    kv_page_indices: torch.Tensor
+    kv_last_page_lens: torch.Tensor
+    blocks_per_page: int
+
+
+@dataclass(slots=True)
 class AiterFlashAttentionChunkPrefillMetadata:
     max_query_len: int
     max_seq_len: int
     query_start_loc: torch.Tensor
     chunk_context_metadata: AiterChunkContextMetadata
+    paged_fp8_prefill: AiterPagedFp8PrefillMetadata | None = None
 
 
 @dataclass(slots=True)
@@ -595,6 +740,63 @@ class AiterFlashAttentionExtendKernel(
 _AITER_FA_EXTEND_KERNEL = AiterFlashAttentionExtendKernel()
 
 
+class AiterPagedFp8PrefillKernel(
+    VllmJitKernel["AiterPagedFp8PrefillKernel.CompileKey"]
+):
+    """Warm the AITER batch-prefill module of the paged FP8 prefill.
+
+    AITER builds it on first use, which otherwise stalls the first prefill.
+    """
+
+    QUERY_LEN = 16
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        qhead_per_kvhead: int
+
+    def get_warmup_keys(  # type: ignore[override]
+        self, *, qhead_per_kvhead: int
+    ) -> list[CompileKey]:
+        return [self.CompileKey(qhead_per_kvhead=qhead_per_kvhead)]
+
+    def compile(self, compile_key: CompileKey) -> None:
+        mha_batch_prefill_func = _get_mha_batch_prefill_func()
+        assert mha_batch_prefill_func is not None
+        device = torch.device(current_platform.device_type)
+        fp8 = current_platform.fp8_dtype()
+        head = _PAGED_PREFILL_HEAD_SIZE
+        query = torch.zeros(
+            self.QUERY_LEN, compile_key.qhead_per_kvhead, head, device=device
+        ).to(fp8)
+        cache = torch.zeros(1, _PAGED_PREFILL_PAGE_SIZE, 1, head, device=device).to(fp8)
+
+        def ints(*values: int) -> torch.Tensor:
+            return torch.tensor(values, dtype=torch.int32, device=device)
+
+        one = torch.ones(1, dtype=torch.float32, device=device)
+        mha_batch_prefill_func(
+            query,
+            cache,
+            cache,
+            ints(0, self.QUERY_LEN),
+            ints(0, 1),
+            ints(0),
+            self.QUERY_LEN,
+            self.QUERY_LEN,
+            softmax_scale=head**-0.5,
+            causal=True,
+            kv_last_page_lens=ints(self.QUERY_LEN),
+            q_descale=one,
+            k_descale=one,
+            v_descale=one,
+        )
+        torch.accelerator.synchronize()
+        self._compiled_cache[compile_key] = True
+
+
+_AITER_PAGED_FP8_PREFILL_KERNEL = AiterPagedFp8PrefillKernel()
+
+
 class AiterFlashAttentionMetadataBuilder(
     AttentionMetadataBuilder[AiterFlashAttentionMetadata]
 ):
@@ -636,6 +838,9 @@ class AiterFlashAttentionMetadataBuilder(
         swa_tables_needed = False
         fp8_query: list[bool] = []
         windowed: list[bool] = []
+        head_sizes: set[int] = set()
+        kv_heads: set[int] = set()
+        queries_per_kv: set[int] = set()
         layers = get_layers_from_vllm_config(self.vllm_config, Attention)
         for name, layer in layers.items():
             if name not in layer_names:
@@ -669,6 +874,9 @@ class AiterFlashAttentionMetadataBuilder(
                 )
                 fp8_layer = False
             fp8_query.append(fp8_layer)
+            head_sizes.add(layer.impl.head_size)
+            kv_heads.add(layer.impl.num_kv_heads)
+            queries_per_kv.add(layer.impl.num_queries_per_kv)
             if (
                 layer.kv_sharing_target_layer_name is not None
                 or layer.kv_cache_update_bypass
@@ -723,6 +931,41 @@ class AiterFlashAttentionMetadataBuilder(
         # and workspace, and its pure prefills keep the BF16 path, while its
         # eligible layers' extends still take the FP8 call.
         self.fp8_extend_query = bool(fp8_query) and all(fp8_query)
+        # On gfx950 the ASM paged kernel takes the FP8-query prefill instead of
+        # Triton `unified_attention` when the shapes fit it.
+        self.paged_fp8_prefill_blocks_per_page: int | None = None
+        if self.fp8_extend_query:
+            from vllm.platforms.rocm import on_gfx950
+
+            gfx950 = on_gfx950()
+            self.paged_fp8_prefill_blocks_per_page, reasons = (
+                paged_fp8_prefill_blocks_per_page(
+                    on_gfx950=gfx950,
+                    head_sizes=head_sizes,
+                    num_kv_heads=kv_heads,
+                    num_queries_per_kv=queries_per_kv,
+                    kernel_block_size=self.block_size,
+                    attention_block_size=self.cache_config.block_size,
+                    # Only import the AITER op when it could be used.
+                    has_kernel=gfx950 and _get_mha_batch_prefill_func() is not None,
+                )
+            )
+            if self.paged_fp8_prefill_blocks_per_page is not None:
+                logger.info_once(
+                    "AITER FA: FP8-query prefill runs on the paged ASM kernel "
+                    "(64-token pages of %d kernel blocks).",
+                    self.paged_fp8_prefill_blocks_per_page,
+                )
+                if vllm_config.kernel_config.enable_jit_warmup:
+                    _AITER_PAGED_FP8_PREFILL_KERNEL.register_warmup(
+                        qhead_per_kvhead=next(iter(queries_per_kv))
+                    )
+            else:
+                logger.info_once(
+                    "AITER FA: FP8-query prefill keeps Triton unified_attention, "
+                    "the paged ASM kernel is off because %s.",
+                    "; ".join(reasons),
+                )
         self.extend_workspace = (
             None
             if self.fp8_extend_query
@@ -819,6 +1062,32 @@ class AiterFlashAttentionMetadataBuilder(
                 layer._v_scale_float,
             )
         self.k_scale, self.v_scale = k_scale_tables, v_scale_tables
+
+    def _build_paged_fp8_prefill(
+        self,
+        block_table: torch.Tensor,
+        seq_lens: torch.Tensor,
+        first_row: int,
+    ) -> AiterPagedFp8PrefillMetadata:
+        """Page tables for the extend rows, built without waiting for the GPU.
+
+        Kernel blocks of attention block m are numbered m * ratio + j, and the
+        attention block is a multiple of 64 tokens, so a page's first kernel
+        block id is divisible by blocks_per_page and the quotient is the page id.
+        """
+        blocks_per_page = self.paged_fp8_prefill_blocks_per_page
+        assert blocks_per_page is not None
+        kv_indptr, block_positions, last_page_lens = paged_fp8_prefill_tables(
+            seq_lens, first_row, block_table.shape[1], blocks_per_page
+        )
+        positions = async_tensor_h2d(block_positions, self.device)
+        page_ids = block_table.reshape(-1)[positions] // blocks_per_page
+        return AiterPagedFp8PrefillMetadata(
+            kv_indptr=async_tensor_h2d(kv_indptr, self.device),
+            kv_page_indices=page_ids.to(torch.int32),
+            kv_last_page_lens=async_tensor_h2d(last_page_lens, self.device),
+            blocks_per_page=blocks_per_page,
+        )
 
     def build(
         self,
@@ -1042,11 +1311,19 @@ class AiterFlashAttentionMetadataBuilder(
             query_start_loc_device = common_attn_metadata.query_start_loc[
                 num_decodes : num_decodes + num_extends + 1
             ]
+            paged_fp8_prefill = None
+            if self.paged_fp8_prefill_blocks_per_page is not None:
+                paged_fp8_prefill = self._build_paged_fp8_prefill(
+                    common_attn_metadata.block_table_tensor,
+                    seq_lens_for_extend,
+                    num_decodes,
+                )
             extend_metadata = AiterFlashAttentionChunkPrefillMetadata(
                 max_query_len=query_lens_for_extend.max().item(),
                 max_seq_len=seq_lens[num_extends_slice].max().item(),
                 query_start_loc=query_start_loc_device - query_start_loc_device[0],
                 chunk_context_metadata=chunk_context_metadata,
+                paged_fp8_prefill=paged_fp8_prefill,
             )
 
         attn_metadata = AiterFlashAttentionMetadata(
@@ -1232,6 +1509,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
 
         assert self.num_heads % self.num_kv_heads == 0
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
+        self._paged_fp8_prefill_unsupported = False
 
         self._fast_verify = _uses_fast_verify(
             get_current_vllm_config_or_none(), kv_cache_dtype
@@ -1361,6 +1639,59 @@ class AiterFlashAttentionImpl(AttentionImpl):
             sink_ptr=self.sinks,
         )
 
+    def _paged_fp8_prefill(
+        self,
+        paged: AiterPagedFp8PrefillMetadata,
+        query_fp8: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        q_scale: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_scale: torch.Tensor,
+    ) -> bool:
+        """One causal ASM call over each sequence's cached prefix and new tokens.
+
+        Returns False, once logged, when this layer's cache can't be viewed as
+        64-token pages, so the caller keeps `unified_attention`.
+        """
+        if self._paged_fp8_prefill_unsupported:
+            return False
+        try:
+            key_pages, value_pages = paged_fp8_prefill_cache_views(
+                key_cache, value_cache, paged.blocks_per_page
+            )
+        except ValueError as e:
+            logger.warning_once("AITER FA: keeping unified_attention because %s.", e)
+            self._paged_fp8_prefill_unsupported = True
+            return False
+        mha_batch_prefill_func = _get_mha_batch_prefill_func()
+        assert mha_batch_prefill_func is not None
+        # Causal is aligned to the end of each sequence (AITER's bottom-right
+        # mask), which is where the new tokens are. Do not pass block_table: it
+        # selects AITER's 2D page table, which runs CK without a warning.
+        mha_batch_prefill_func(
+            query_fp8,
+            key_pages,
+            value_pages,
+            cu_seqlens_q,
+            paged.kv_indptr,
+            paged.kv_page_indices,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale=self.scale,
+            causal=True,
+            out=output,
+            kv_last_page_lens=paged.kv_last_page_lens,
+            q_descale=q_scale.view(1),
+            k_descale=k_scale.view(1),
+            v_descale=v_scale.view(1),
+        )
+        return True
+
     def extend_forward(
         self,
         attn_metadata: AiterFlashAttentionMetadata,
@@ -1403,9 +1734,26 @@ class AiterFlashAttentionImpl(AttentionImpl):
             query_fp8, _ = ops.scaled_fp8_quant(
                 query.reshape(num_tokens, -1), scale=q_scale
             )
+            query_fp8 = query_fp8.view(num_tokens, self.num_heads, self.head_size)
+            assert attn_metadata.extend_metadata is not None
+            paged = attn_metadata.extend_metadata.paged_fp8_prefill
+            if paged is not None and self._paged_fp8_prefill(
+                paged,
+                query_fp8,
+                key_cache,
+                value_cache,
+                output,
+                cu_seqlens_q,
+                max_seqlen_q,
+                max_seqlen_k,
+                q_scale,
+                k_scale,
+                v_scale,
+            ):
+                return
             descale_shape = (seq_lens.shape[0], self.num_kv_heads)
             unified_attention(
-                q=query_fp8.view(num_tokens, self.num_heads, self.head_size),
+                q=query_fp8,
                 k=key_cache,
                 v=value_cache,
                 out=output,
