@@ -51,12 +51,6 @@ KV_CACHE_DTYPES: dict[str, "CacheDtype"] = {"fp8": "fp8", "fp8_e4m3": "fp8"}
 # "auto", is BF16).
 INDEXER_KV_DTYPES: dict[str, "CacheDtype"] = {"fp8": "fp8", "fp8_e4m3": "fp8"}
 
-# KV connectors the executor runs with. A connector's per-layer hooks
-# (`wait_for_layer_load`, `save_kv_layer`) wrap the stock attention layers,
-# which the executor's steps skip; these connectors' per-layer hooks are no-ops
-# and they move KV around the forward instead (`start_load_kv`, `wait_for_save`).
-STEP_LEVEL_KV_CONNECTORS = ("SimpleCPUOffloadConnector",)
-
 # The dtypes a cache can have in a DecodeConfig. Only fp8 is accepted today; BF16 is
 # named so that stages can already declare it.
 CacheDtype = Literal["bf16", "fp8"]
@@ -225,16 +219,8 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         "(VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME unset)": (
             not envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME
         ),
-        "no LoRA or batch invariance, and no KV transfer other than "
-        + " or ".join(STEP_LEVEL_KV_CONNECTORS)
-        + " (CPU KV offload)": (
-            vllm_config.lora_config is None
-            and (
-                vllm_config.kv_transfer_config is None
-                or vllm_config.kv_transfer_config.kv_connector
-                in STEP_LEVEL_KV_CONNECTORS
-            )
-            and not envs.VLLM_BATCH_INVARIANT
+        "no LoRA or batch invariance": (
+            vllm_config.lora_config is None and not envs.VLLM_BATCH_INVARIANT
         ),
         f"a KV block size of {PAGE_SIZE} (--block-size {PAGE_SIZE})": (
             cache.block_size == PAGE_SIZE
@@ -244,6 +230,13 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
             -(-int(vllm_config.model_config.max_model_len) // PAGE_SIZE) <= MAX_PAGES
         ),
     }
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
+
+    connector_reason = unsupported_kv_connector_for_fused_decode(vllm_config)
+    if connector_reason is not None:
+        requirements[connector_reason] = False
     return [need for need, ok in requirements.items() if not ok]
 
 

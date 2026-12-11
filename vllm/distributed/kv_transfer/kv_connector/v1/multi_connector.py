@@ -297,6 +297,19 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     @classmethod
+    def requires_layerwise_kv_hooks(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        children = [
+            cls._build_child_config(kv_transfer_config, c)
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return not children or any(
+            KVConnectorFactory.get_connector_class(c).requires_layerwise_kv_hooks(c)
+            for c in children
+        )
+
+    @classmethod
     def requests_sliding_window_replay(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:

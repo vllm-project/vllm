@@ -47,7 +47,7 @@ one `ValueError` listing every reason (default-deny):
 
 - **Config, in the model's `__init__`** (`runtime/spec.py`): pipeline, data,
   expert, decode- or prefill-context parallelism, EPLB, DBO / ubatching, LoRA,
-  KV connectors or offloading, routed-expert capture, speculative decoding
+  KV connectors that require per-layer hooks, routed-expert capture, speculative decoding
   other than DSpark (or dynamic, or more than 11 speculative tokens), sleep mode, weight transfer, CPU weight offload, stock torch.compile, the V1
   model runner, a KV cache dtype other than FP8 (E4M3) or bf16, a block size
   that is not a multiple of 16, block-FP8 experts not re-quantized to a4w4.

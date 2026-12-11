@@ -58,13 +58,15 @@ class DecodeConfig:
             reasons.append("requires a bf16 or fp8 (e4m3) KV cache")
         if cc.block_size is not None and cc.block_size % 16:
             reasons.append("requires a KV cache block size that is a multiple of 16")
-        if cc.kv_offloading_size is not None:
-            reasons.append("does not support KV cache offloading")
         if config.lora_config is not None:
             reasons.append("does not support LoRA")
-        transfer = config.kv_transfer_config
-        if transfer is not None and transfer.kv_connector is not None:
-            reasons.append("does not support a KV connector")
+        from vllm.distributed.kv_transfer.kv_connector.utils import (
+            unsupported_kv_connector_for_fused_decode,
+        )
+
+        connector_reason = unsupported_kv_connector_for_fused_decode(config)
+        if connector_reason is not None:
+            reasons.append(connector_reason)
         spec = config.speculative_config
         if spec is not None:
             if getattr(spec, "method", None) not in SPEC_METHODS:

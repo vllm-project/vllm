@@ -303,6 +303,10 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         return False
 
     @classmethod
+    def requires_layerwise_kv_hooks(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return kv_transfer_config.kv_role != "kv_consumer"
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         """Prefer a head-major block layout (LBHNC) for non-MLA models.
 

@@ -66,6 +66,9 @@ def unsupported(vllm_config) -> str | None:
 
     from vllm import envs
     from vllm.config import CompilationMode, CUDAGraphMode
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
     from vllm.platforms import current_platform
 
     from .decode import provider_requirements
@@ -160,8 +163,9 @@ def unsupported(vllm_config) -> str | None:
             "KV cache dtypes but BF16 and FP8 E4M3",
         ),
         (cache.block_size != 16, "KV cache block sizes but 16"),
-        (vllm_config.kv_transfer_config is not None, "KV transfer"),
         (envs.VLLM_BATCH_INVARIANT, "batch-invariant mode"),
     )
     reason = next((reason for failed, reason in checks if failed), None)
+    if reason is None:
+        reason = unsupported_kv_connector_for_fused_decode(vllm_config)
     return reason if reason is not None else provider_requirements(vllm_config)

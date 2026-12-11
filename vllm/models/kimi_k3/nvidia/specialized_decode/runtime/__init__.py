@@ -104,6 +104,9 @@ def unsupported(vllm_config) -> str | None:
 
     from vllm import envs
     from vllm.config import CompilationMode, CUDAGraphMode
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
     from vllm.platforms import current_platform
 
     parallel, spec = vllm_config.parallel_config, vllm_config.speculative_config
@@ -239,6 +242,8 @@ def unsupported(vllm_config) -> str | None:
         ),
     )
     reason = next((reason for failed, reason in checks if failed), None)
+    if reason is None:
+        reason = unsupported_kv_connector_for_fused_decode(vllm_config)
     if reason is None and dsa:
         reason = dsa_unsupported(vllm_config)
     return reason

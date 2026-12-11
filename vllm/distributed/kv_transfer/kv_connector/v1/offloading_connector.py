@@ -6,7 +6,7 @@ from typing import Any
 
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorBase_V1,
@@ -82,6 +82,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def supports_transfer_polling(self) -> bool:
         return True
+
+    @classmethod
+    def requires_layerwise_kv_hooks(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return False
 
     @property
     def has_unordered_loads(self) -> bool:

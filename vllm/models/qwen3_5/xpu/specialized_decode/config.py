@@ -108,10 +108,9 @@ def validate_deployment(config: VllmConfig) -> None:
             "alternate KV/SSM execution paths are unqualified",
         ),
         (
-            bool(cache.enable_extensible_kv_cache) or bool(cache.kv_offloading_size),
-            "KV rebinding/offloading is unqualified",
+            bool(cache.enable_extensible_kv_cache),
+            "extensible KV cache rebinding is unqualified",
         ),
-        (config.kv_transfer_config is not None, "KV transfer/rebinding is unqualified"),
         (
             config.weight_transfer_config is not None,
             "external weight transfer is unqualified",
@@ -134,6 +133,13 @@ def validate_deployment(config: VllmConfig) -> None:
         (model.max_model_len > 40960, "context lengths above 40960 are unqualified"),
     )
     reasons = [reason for failed, reason in checks if failed]
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        unsupported_kv_connector_for_fused_decode,
+    )
+
+    connector_reason = unsupported_kv_connector_for_fused_decode(config)
+    if connector_reason is not None:
+        reasons.append(connector_reason)
     if current_platform.is_xpu():
         device = torch.device("xpu", torch.xpu.current_device())
         props = torch.xpu.get_device_properties(device)

@@ -152,6 +152,10 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         return KVCacheAccess.REGISTERS
 
     @classmethod
+    def requires_layerwise_kv_hooks(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return False
+
+    @classmethod
     def only_restores_canonical_kv(cls, kv_transfer_config: KVTransferConfig) -> bool:
         # Objects are whole blocks this cache layout stored. The derived
         # namespace fingerprints every per-layer spec, and engines whose other
