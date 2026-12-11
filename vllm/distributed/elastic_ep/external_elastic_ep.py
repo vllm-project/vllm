@@ -489,10 +489,17 @@ class ExternalElasticEPScaleCoordinator:
         # Resolve competing transitions on the control store before mirroring
         # the exact snapshot, including topology certainty on failure.
         status = self._update_shared_status(control_store, epoch, transition)
+        failure = status.error
         if reconfig_store is not None:
-            self._update_shared_status(reconfig_store, epoch, lambda _: status)
-        if status.error is not None and phase != ExternalElasticEPScalePhase.FAILED:
-            raise RuntimeError(status.error)
+            mirrored = self._update_shared_status(
+                reconfig_store, epoch, lambda _: status
+            )
+            failure = failure or mirrored.error
+            if failure is None and not status.terminal:
+                # A peer may have recorded failure on the control store only.
+                failure = self._get_error(control_store, epoch)
+        if failure is not None and phase != ExternalElasticEPScalePhase.FAILED:
+            raise RuntimeError(failure)
 
     def accept_request(
         self,
@@ -559,16 +566,17 @@ class ExternalElasticEPScaleCoordinator:
 
     def record_participation(
         self, operation_id: str, *, finished: bool = False, error: str | None = None
-    ) -> None:
+    ) -> ExternalElasticEPSubmission:
         submission = self._submission
         if submission is None or submission.request.operation_id != operation_id:
             raise ExternalElasticEPScaleConflict("No matching accepted request.")
         self._submission = msgspec.structs.replace(
             submission,
-            started=submission.started or error is None,
+            started=submission.started or (not finished and error is None),
             finished=finished or error is not None,
             error=error,
         )
+        return self._submission
 
     def validate_request(
         self,

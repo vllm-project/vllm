@@ -314,7 +314,7 @@ class EngineCoreClient(ABC):
 
     async def record_external_elastic_ep_participation(
         self, operation_id: str, *, finished: bool = False, error: str | None = None
-    ) -> None:
+    ) -> ExternalElasticEPSubmission:
         raise NotImplementedError
 
     async def get_external_elastic_ep_status(
@@ -1820,8 +1820,8 @@ class DPAsyncMPClient(AsyncMPClient):
 
     async def record_external_elastic_ep_participation(
         self, operation_id: str, *, finished: bool = False, error: str | None = None
-    ) -> None:
-        await asyncio.to_thread(
+    ) -> ExternalElasticEPSubmission:
+        return await asyncio.to_thread(
             self._get_external_eep_coordinator().record_participation,
             operation_id,
             finished=finished,

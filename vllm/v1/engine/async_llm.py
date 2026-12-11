@@ -1502,6 +1502,17 @@ class AsyncLLM(EngineClient):
                 receipt = await self.engine_core.accept_external_elastic_ep_request(
                     request
                 )
+                if (
+                    not receipt.started
+                    and not receipt.finished
+                    and self.vllm_config.parallel_config.data_parallel_size
+                    == request.new_data_parallel_size
+                ):
+                    receipt = (
+                        await self.engine_core.record_external_elastic_ep_participation(
+                            request.operation_id, finished=True
+                        )
+                    )
                 acknowledgment.set_result(receipt)
                 if receipt.started or receipt.finished:
                     return
@@ -1548,14 +1559,21 @@ class AsyncLLM(EngineClient):
             )
             task, acknowledgment, replaying = self._start_elastic_ep_submission(request)
             receipt = await asyncio.shield(acknowledgment)
-            if replaying or receipt.finished:
-                status = await self.get_external_elastic_ep_status()
-                if status is not None and status.operation_id == operation_id:
-                    return status
-                if receipt.error is not None:
-                    raise ExternalElasticEPScaleConflict(receipt.error)
-            await asyncio.shield(task)
-            return await self.get_external_elastic_ep_status()
+            if receipt.finished and not receipt.started and receipt.error is None:
+                return None
+            if not receipt.finished:
+                if replaying:
+                    status = await self.get_external_elastic_ep_status()
+                    if status is not None and status.operation_id == operation_id:
+                        return status
+                await asyncio.shield(task)
+            status = await self.get_external_elastic_ep_status()
+            if status is None or status.operation_id != operation_id:
+                raise ExternalElasticEPScaleConflict(
+                    receipt.error
+                    or f"Operation {operation_id} is no longer the current resize."
+                )
+            return status
         if operation_id is not None or base_topology_token is not None:
             raise ValueError(
                 "operation_id and base_topology_token are required together."
@@ -1576,7 +1594,7 @@ class AsyncLLM(EngineClient):
                 new_data_parallel_size
             )
             await self._scale_elastic_ep(new_data_parallel_size, drain_timeout, None)
-        return await self.get_external_elastic_ep_status()
+        return None
 
     async def _scale_elastic_ep(
         self,

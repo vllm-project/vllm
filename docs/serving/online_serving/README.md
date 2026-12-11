@@ -224,11 +224,16 @@ client's `instance_id` for identifying the runtime.
 
 The token binds a new request to the observed runtime and topology. A restart
 behind the same Service URL or an intervening resize makes the old token stale.
-Retry the identical request with its original token and drain timeout. A retry
-can observe the retained operation after the token advances. A stale new
-request or changed parameters for the same operation ID return HTTP 409.
-A target equal to the current DP size is a no-op. Status describes the last
-actual resize. Reconcile each operation before submitting a successor.
+Retry the identical request with its original token and drain timeout. A
+blocking retry can return status for that operation after the token advances.
+Once a successor becomes current, a blocking retry for the earlier resize
+returns HTTP 409. A stale new request or changed parameters for the same operation
+ID also return HTTP 409. Reconcile each operation before submitting a successor.
+
+A target equal to the current DP size succeeds without creating an epoch.
+The blocking request returns a success message and the nonblocking request
+returns a finished local receipt with `started: false`. Status continues to
+describe the last actual resize.
 
 When `topology_known` is false, the effective size is the last known size. This
 is normal while a commit is active: continue observing or replaying that

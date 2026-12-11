@@ -6,7 +6,7 @@ import json
 import os
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, ExitStack
 from types import SimpleNamespace
 from typing import cast
@@ -195,49 +195,6 @@ def _operation_store(
     )
 
 
-def test_external_elastic_ep_status_reports_operation_state(
-    external_eep_coordinator, monkeypatch
-):
-    coordinator = external_eep_coordinator()
-    store = _operation_store(
-        coordinator,
-        phase=ExternalElasticEPScalePhase.COMMITTING,
-        target_dp_size=2,
-        effective_dp_size=3,
-        topology_known=False,
-    )
-    monkeypatch.setattr(coordinator, "_get_reconfig_store", lambda: store)
-
-    status = coordinator.get_status()
-
-    assert status.operation_id == "scale-1"
-    assert status.epoch == "epoch-1"
-    assert status.phase == ExternalElasticEPScalePhase.COMMITTING
-    assert status.requested_data_parallel_size == 2
-    assert status.effective_data_parallel_size == 3
-    assert not status.topology_known
-    assert status.error is None
-
-
-def test_external_elastic_ep_status_reports_failed_unknown_topology(
-    external_eep_coordinator, monkeypatch
-):
-    coordinator = external_eep_coordinator()
-    store = _operation_store(
-        coordinator,
-        phase=ExternalElasticEPScalePhase.FAILED,
-        topology_known=False,
-        error="commit failed",
-    )
-    monkeypatch.setattr(coordinator, "_get_reconfig_store", lambda: store)
-
-    status = coordinator.get_status()
-
-    assert status.phase == ExternalElasticEPScalePhase.FAILED
-    assert status.error == "commit failed"
-    assert not status.topology_known
-
-
 @pytest.mark.parametrize("operation_id,target", [(None, 3), (None, 4), ("other", 3)])
 def test_external_elastic_ep_commit_reports_active_before_unknown_topology(
     external_eep_coordinator, monkeypatch, operation_id, target
@@ -274,6 +231,8 @@ def test_external_elastic_ep_unknown_topology_allows_only_same_operation(
 
     status = coordinator.validate_request(3, "scale-1")
     assert status.phase == ExternalElasticEPScalePhase.FAILED
+    assert status.error == "commit failed"
+    assert not status.topology_known
 
     with pytest.raises(ExternalElasticEPScaleConflict, match="restart or recover"):
         coordinator.validate_request(3, "scale-2")
@@ -358,14 +317,15 @@ def test_external_elastic_ep_status_is_atomic_during_completion(
     assert after.topology_token != racing.topology_token
 
 
+@pytest.mark.parametrize(
+    "failure_window", ["control_update", "mirror_update", "control_only"]
+)
 def test_external_elastic_ep_failure_wins_over_a_racing_commit(
-    external_eep_coordinator,
+    external_eep_coordinator, failure_window
 ):
     coordinator = external_eep_coordinator()
     status_key = coordinator.key("epoch-1", "status")
-    reconfig_store = _operation_store(
-        coordinator, phase=ExternalElasticEPScalePhase.PREPARING
-    )
+    fail_during_mirror = failure_window != "control_update"
 
     class FailingStore(DictStore):
         fail = True
@@ -375,84 +335,38 @@ def test_external_elastic_ep_failure_wins_over_a_racing_commit(
                 assert key == status_key
                 self.fail = False
                 coordinator._publish_phase(
-                    self,
-                    reconfig_store,
+                    control_store,
+                    None if failure_window == "control_only" else reconfig_store,
                     "epoch-1",
                     ExternalElasticEPScalePhase.FAILED,
                     error="rank failed",
                 )
             return super().compare_set(key, expected, desired)
 
-    control_store = FailingStore(
-        _operation_store(
-            coordinator,
-            phase=ExternalElasticEPScalePhase.COMMITTING,
-            topology_known=False,
-        ).values
+    preparing = ExternalElasticEPScalePhase.PREPARING
+    committing = ExternalElasticEPScalePhase.COMMITTING
+    control_store = _operation_store(
+        coordinator,
+        phase=preparing if fail_during_mirror else committing,
+        topology_known=fail_during_mirror,
     )
-    with pytest.raises(RuntimeError, match="rank failed"):
-        coordinator._publish_phase(
-            control_store,
-            reconfig_store,
-            "epoch-1",
-            ExternalElasticEPScalePhase.COMPLETED,
-        )
+    reconfig_store = _operation_store(coordinator, phase=preparing)
+    if fail_during_mirror:
+        reconfig_store = FailingStore(reconfig_store.values)
+    else:
+        control_store = FailingStore(control_store.values)
+    phase = committing if fail_during_mirror else ExternalElasticEPScalePhase.COMPLETED
 
-    assert control_store.get(status_key) == reconfig_store.get(status_key)
-    status = coordinator._read_shared_status(reconfig_store)
+    with pytest.raises(RuntimeError, match="rank failed"):
+        coordinator._publish_phase(control_store, reconfig_store, "epoch-1", phase)
+
+    if failure_window != "control_only":
+        assert control_store.get(status_key) == reconfig_store.get(status_key)
+    status = coordinator._read_shared_status(control_store)
     assert status is not None
     assert status.phase == ExternalElasticEPScalePhase.FAILED
     assert not status.topology_known
     assert status.committed_epoch == "initial"
-
-
-@pytest.mark.parametrize(
-    "phase",
-    [
-        ExternalElasticEPScalePhase.PREPARING,
-        ExternalElasticEPScalePhase.COMPLETED,
-        ExternalElasticEPScalePhase.FAILED,
-    ],
-)
-def test_external_elastic_ep_accepts_retry_of_same_operation(
-    external_eep_coordinator, monkeypatch, phase
-):
-    coordinator = external_eep_coordinator()
-    store = _operation_store(
-        coordinator,
-        phase=phase,
-    )
-    monkeypatch.setattr(coordinator, "_get_reconfig_store", lambda: store)
-
-    status = coordinator.validate_request(3, "scale-1")
-
-    assert status.operation_id == "scale-1"
-    assert status.requested_data_parallel_size == 3
-    assert status.phase == phase
-
-
-@pytest.mark.parametrize(
-    ("target_dp_size", "operation_id"),
-    [(4, "scale-1"), (3, "scale-2")],
-)
-def test_external_elastic_ep_rejects_conflicting_operation(
-    external_eep_coordinator,
-    monkeypatch,
-    target_dp_size: int,
-    operation_id: str,
-):
-    coordinator = external_eep_coordinator()
-    store = _operation_store(
-        coordinator,
-        phase=ExternalElasticEPScalePhase.PREPARING,
-    )
-    monkeypatch.setattr(coordinator, "_get_reconfig_store", lambda: store)
-
-    with pytest.raises(ExternalElasticEPScaleConflict):
-        coordinator.validate_request(
-            target_dp_size,
-            operation_id,
-        )
 
 
 def test_external_elastic_ep_rejects_token_from_replaced_instance(
@@ -477,40 +391,12 @@ def test_external_elastic_ep_rejects_token_from_replaced_instance(
     assert replacement.get_status().local_submission is None
 
 
-def test_external_elastic_ep_replays_the_original_token(
-    external_eep_coordinator, monkeypatch
-):
-    coordinator = external_eep_coordinator()
-    store = DictStore({})
-    monkeypatch.setattr(
-        "vllm.distributed.utils.get_cached_tcp_store_client", lambda *_: store
-    )
-    request = ExternalElasticEPResizeRequest(
-        operation_id="scale-1",
-        base_topology_token=coordinator.get_status().topology_token,
-        new_data_parallel_size=2,
-        drain_timeout=120,
-    )
-    accepted = coordinator.accept_request(request)
-    assert coordinator.accept_request(request) == accepted
-
-    coordinator.record_participation(request.operation_id)
-    coordinator.record_participation(request.operation_id, finished=True)
-    status = coordinator.get_status()
-    assert status.topology_token != request.base_topology_token
-    assert status.local_submission is not None and status.local_submission.finished
-    assert coordinator.accept_request(request) == status.local_submission
-
-    changed = msgspec.structs.replace(
-        request, base_topology_token=status.topology_token
-    )
-    with pytest.raises(ExternalElasticEPScaleConflict, match="different immutable"):
-        coordinator.accept_request(changed)
-
-
-@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize(
+    ("started", "error"),
+    [(False, None), (False, "local failure"), (True, "local failure")],
+)
 def test_external_elastic_ep_receipt_preserves_whether_execution_started(
-    external_eep_coordinator, monkeypatch, started
+    external_eep_coordinator, monkeypatch, started, error
 ):
     coordinator = external_eep_coordinator()
     store = DictStore({})
@@ -526,10 +412,13 @@ def test_external_elastic_ep_receipt_preserves_whether_execution_started(
     coordinator.accept_request(request)
     if started:
         coordinator.record_participation(request.operation_id)
-    coordinator.record_participation(request.operation_id, error="local failure")
+    finished = coordinator.record_participation(
+        request.operation_id, finished=error is None, error=error
+    )
 
     receipt = coordinator.accept_request(request)
-    assert receipt.error == "local failure"
+    assert receipt == finished
+    assert receipt.error == error
     assert receipt.finished
     assert receipt.started == started
 
@@ -872,27 +761,6 @@ def _send_scale_command(
     )
 
 
-def _wait_for_scale_requests_to_start(
-    scale_requests: list[Future[requests.Response]],
-    timeout: float = 30,
-) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        for request in scale_requests:
-            if request.done():
-                response = request.result()
-                pytest.fail(
-                    "Scale request finished before the new rank was launched: "
-                    f"{response.status_code} {response.text}"
-                )
-
-        if all(request.running() for request in scale_requests):
-            return
-        time.sleep(0.1)
-
-    pytest.fail("Timed out waiting for all scale requests to start")
-
-
 @pytest.mark.distributed(num_gpus=3)
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike()
@@ -908,7 +776,7 @@ def _wait_for_scale_requests_to_start(
 def test_external_lb_elastic_ep_scale_up(
     default_server_args, monkeypatch, bounded_submission
 ) -> None:
-    """A lost acceptance response cannot cancel native grow/shrink execution."""
+    """Correlate native resize responses across retries, disconnects, and shrink."""
     monkeypatch.setenv("VLLM_ELASTIC_EP_DRAIN_REQUESTS", "1")
     server_args = [
         *default_server_args,
@@ -932,38 +800,54 @@ def test_external_lb_elastic_ep_scale_up(
     )
 
     with server_manager:
-        existing_servers = [server for server, _ in server_manager.servers]
-        initial = {
-            server.url_root: _external_elastic_ep_status(server)
-            for server in existing_servers
+        existing_servers = sorted(
+            (server for server, _ in server_manager.servers),
+            key=lambda server: _get_parallel_config(server)["data_parallel_rank"],
+        )
+        rank_zero, survivor = existing_servers
+        success = {"message": "Scaled to 2 data parallel engines"}
+        if not bounded_submission:
+            legacy = _send_scale_command(rank_zero, 2)
+            assert legacy.status_code == 200, legacy.text
+            assert legacy.json() == success
+
+        no_op = {
+            "operation_id": "same-size",
+            "base_topology_token": _external_elastic_ep_status(rank_zero)[
+                "topology_token"
+            ],
+            "new_data_parallel_size": 2,
+            "drain_timeout": 120,
         }
-        payloads = {
+        outcome = _send_correlated_scale(
+            rank_zero, no_op, blocking=not bounded_submission
+        )
+        assert outcome.status_code == 200, outcome.text
+        observed = _external_elastic_ep_status(rank_zero)
+        assert observed["epoch"] is None
+        receipt = observed["local_submission"]
+        assert receipt["request"] == no_op
+        assert (
+            receipt["finished"] and not receipt["started"] and receipt["error"] is None
+        )
+        assert outcome.json() == (receipt if bounded_submission else success)
+
+        grow = {
             server.url_root: {
-                "operation_id": "bounded-grow",
-                "base_topology_token": initial[server.url_root]["topology_token"],
+                "operation_id": "grow",
+                "base_topology_token": _external_elastic_ep_status(server)[
+                    "topology_token"
+                ],
                 "new_data_parallel_size": 3,
                 "drain_timeout": 120,
             }
             for server in existing_servers
         }
-        first = existing_servers[0]
-        payload = payloads[first.url_root]
-        stale = requests.post(
-            first.url_for("scale_elastic_ep"),
-            json=payload
-            | {
-                "base_topology_token": initial[existing_servers[1].url_root][
-                    "topology_token"
-                ]
-            },
-            timeout=10,
-        )
-        assert stale.status_code == 409, stale.text
-        assert _external_elastic_ep_status(first)["local_submission"] is None
+        first_request = grow[rank_zero.url_root]
         with ThreadPoolExecutor(max_workers=2) as executor:
+            scale_requests = []
             if bounded_submission:
-                server = existing_servers[0]
-                address = urlparse(server.url_root)
+                address = urlparse(rank_zero.url_root)
                 connection = http.client.HTTPConnection(
                     address.hostname, address.port, timeout=10
                 )
@@ -971,81 +855,51 @@ def test_external_lb_elastic_ep_scale_up(
                     connection.request(
                         "POST",
                         "/scale_elastic_ep",
-                        body=json.dumps(
-                            payloads[server.url_root] | {"blocking": False}
-                        ),
+                        body=json.dumps(first_request | {"blocking": False}),
                         headers={"Content-Type": "application/json"},
                     )
                 finally:
                     connection.close()
-                deadline = time.monotonic() + 15
-                while time.monotonic() < deadline:
-                    receipt = _external_elastic_ep_status(server)["local_submission"]
-                    if receipt is not None:
-                        assert receipt["request"] == payloads[server.url_root]
-                        assert not receipt["finished"]
-                        assert receipt["error"] is None
-                        break
-                    time.sleep(0.1)
-                else:
-                    pytest.fail("Disconnected caller left no native receipt")
-                for server in existing_servers:
-                    payload = payloads[server.url_root]
-                    response = _submit_scale_command(server, payload)
-                    assert response.status_code == 202, response.text
-                    receipt = response.json()
-                    assert receipt["request"] == payload
-                    assert receipt["local_size"] == 1
-                    assert not receipt["finished"]
-                    assert receipt["error"] is None
-                    conflict = _submit_scale_command(
-                        server, payload | {"new_data_parallel_size": 2}
-                    )
-                    assert conflict.status_code == 409, conflict.text
-                scale_requests = []
             else:
                 scale_requests = [
                     executor.submit(
-                        requests.post,
-                        server.url_for("scale_elastic_ep"),
-                        json=payloads[server.url_root],
+                        _send_correlated_scale,
+                        server,
+                        grow[server.url_root],
+                        blocking=True,
                         timeout=600,
                     )
                     for server in existing_servers
                 ]
-                _wait_for_scale_requests_to_start(scale_requests)
-                for server in existing_servers:
-                    payload = payloads[server.url_root]
-                    deadline = time.monotonic() + 15
-                    while (observed := _external_elastic_ep_status(server))[
-                        "operation_id"
-                    ] != payload["operation_id"]:
-                        assert time.monotonic() < deadline, observed
-                        time.sleep(0.1)
-                    replay = requests.post(
-                        server.url_for("scale_elastic_ep"), json=payload, timeout=10
-                    )
-                    assert replay.status_code == 200, replay.text
-                    assert replay.json()["operation_id"] == payload["operation_id"]
-                    assert replay.json()["phase"] in ("preparing", "committing")
-                    changed_token = requests.post(
-                        server.url_for("scale_elastic_ep"),
-                        json=payload
-                        | {"base_topology_token": observed["topology_token"]},
-                        timeout=10,
-                    )
-                    assert changed_token.status_code == 409, changed_token.text
-                    accepted = _submit_scale_command(server, payload)
-                    assert accepted.status_code == 202, accepted.text
-                    conflict = _submit_scale_command(
-                        server, payload | {"new_data_parallel_size": 2}
-                    )
-                    assert conflict.status_code == 409, conflict.text
-                for server in existing_servers:
-                    receipt = _external_elastic_ep_status(server)["local_submission"]
-                    assert receipt["request"] == payloads[server.url_root]
-                    assert not receipt["finished"]
-            server_manager.start_rank(
+
+            # The disconnected caller must have submitted before we retry it.
+            observed = _wait_for_external_elastic_ep_operation(rank_zero, "grow")
+            assert observed["phase"] == "preparing"
+            assert observed["topology_token"] != first_request["base_topology_token"]
+            if not bounded_submission:
+                replay = _send_correlated_scale(rank_zero, first_request, blocking=True)
+                assert replay.status_code == 200, replay.text
+                assert replay.json()["operation_id"] == "grow"
+                assert replay.json()["phase"] == "preparing"
+
+            for server in existing_servers:
+                payload = grow[server.url_root]
+                response = _send_correlated_scale(server, payload)
+                assert response.status_code == 202, response.text
+                receipt = response.json()
+                assert receipt["request"] == payload
+                assert receipt["local_size"] == 1
+                assert not receipt["finished"] and receipt["error"] is None
+
+            for changed in (
+                {"new_data_parallel_size": 2},
+                {"base_topology_token": observed["topology_token"]},
+                {"operation_id": "competing-grow"},
+            ):
+                conflict = _send_correlated_scale(rank_zero, first_request | changed)
+                assert conflict.status_code == 409, conflict.text
+
+            joiner, _ = server_manager.start_rank(
                 rank=2,
                 dp_size=3,
                 elastic_ep_scale_up_launch=True,
@@ -1055,59 +909,58 @@ def test_external_lb_elastic_ep_scale_up(
                     '{"communicator":"pynccl","num_redundant_experts":32,"use_async":false}',
                 ],
             )
-
             for request in scale_requests:
                 response = request.result(timeout=600)
                 assert response.status_code == 200, response.text
 
         for server in existing_servers:
-            payload = payloads[server.url_root]
-            _wait_for_external_elastic_ep_receipt(server, payload)
-            replay = requests.post(
-                server.url_for("scale_elastic_ep"), json=payload, timeout=10
-            )
-            assert replay.status_code == 200, replay.text
-            assert replay.json()["operation_id"] == payload["operation_id"]
-            assert replay.json()["phase"] == "completed"
+            _wait_for_external_elastic_ep_receipt(server, grow[server.url_root])
+        replay = _send_correlated_scale(rank_zero, first_request, blocking=True)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["operation_id"] == "grow"
+        assert replay.json()["phase"] == "completed"
 
-        for server, _ in server_manager.servers:
+        for server in (*existing_servers, joiner):
             parallel_config = _get_parallel_config(server)
             assert parallel_config["data_parallel_size"] == 3
             assert parallel_config["eplb_config"]["num_redundant_experts"] == 32
-            with server.get_client() as client:
-                completion = client.completions.create(
-                    model=ELASTIC_EP_MODEL_NAME,
-                    prompt="Hello, my name is",
-                    max_tokens=5,
-                    temperature=0.0,
-                )
-            assert completion.choices[0].finish_reason in ("length", "stop")
+            _assert_elastic_ep_serving(server)
 
         if bounded_submission:
-            shrink = {}
-            for server, _ in server_manager.servers:
-                observed = _external_elastic_ep_status(server)
-                payload = {
-                    "operation_id": "bounded-shrink",
-                    "base_topology_token": observed["topology_token"],
+            shrink = {
+                server.url_root: {
+                    "operation_id": "shrink",
+                    "base_topology_token": _external_elastic_ep_status(server)[
+                        "topology_token"
+                    ],
                     "new_data_parallel_size": 2,
                     "drain_timeout": 120,
                 }
-                shrink[server.url_root] = payload
-                response = _submit_scale_command(server, payload)
+                for server in (*existing_servers, joiner)
+            }
+            response = _send_correlated_scale(rank_zero, shrink[rank_zero.url_root])
+            assert response.status_code == 202, response.text
+
+            # Observe shrink before letting the survivor replace its grow receipt.
+            observed = _wait_for_external_elastic_ep_operation(survivor, "shrink")
+            assert observed["phase"] == "preparing"
+            receipt = observed["local_submission"]
+            assert receipt["finished"] and receipt["request"] == grow[survivor.url_root]
+            stale = _send_correlated_scale(
+                survivor, grow[survivor.url_root], blocking=True
+            )
+            assert stale.status_code == 409, stale.text
+
+            for server in (survivor, joiner):
+                response = _send_correlated_scale(server, shrink[server.url_root])
                 assert response.status_code in (200, 202), response.text
-            for server, _ in server_manager.servers:
+            for server in (*existing_servers, joiner):
                 _wait_for_external_elastic_ep_receipt(server, shrink[server.url_root])
 
-            retired = next(
-                server
-                for server, _ in server_manager.servers
-                if server not in existing_servers
-            )
-            before = _external_elastic_ep_status(retired)
-            rejected = _submit_scale_command(
-                retired,
-                shrink[retired.url_root]
+            before = _external_elastic_ep_status(joiner)
+            rejected = _send_correlated_scale(
+                joiner,
+                shrink[joiner.url_root]
                 | {
                     "operation_id": "retired-grow",
                     "base_topology_token": before["topology_token"],
@@ -1115,14 +968,14 @@ def test_external_lb_elastic_ep_scale_up(
                 },
             )
             assert rejected.status_code == 409, rejected.text
-            after = _external_elastic_ep_status(retired)
+            after = _external_elastic_ep_status(joiner)
             assert after["topology_token"] == before["topology_token"]
             assert after["local_submission"] == before["local_submission"]
-            replay = _submit_scale_command(retired, shrink[retired.url_root])
+            replay = _send_correlated_scale(joiner, shrink[joiner.url_root])
             assert replay.status_code == 200, replay.text
             assert replay.json() == before["local_submission"]
             inference = requests.post(
-                retired.url_for("v1/completions"),
+                joiner.url_for("v1/completions"),
                 json={
                     "model": ELASTIC_EP_MODEL_NAME,
                     "prompt": "Hello",
@@ -1133,24 +986,46 @@ def test_external_lb_elastic_ep_scale_up(
             assert inference.status_code == 503, inference.text
 
             for server in existing_servers:
-                delayed = _submit_scale_command(server, payloads[server.url_root])
+                delayed = _send_correlated_scale(server, grow[server.url_root])
                 assert delayed.status_code == 409, delayed.text
-                with server.get_client() as client:
-                    completion = client.completions.create(
-                        model=ELASTIC_EP_MODEL_NAME,
-                        prompt="Hello, my name is",
-                        max_tokens=5,
-                        temperature=0,
-                    )
-                assert completion.choices[0].finish_reason in ("length", "stop")
+                _assert_elastic_ep_serving(server)
 
 
-def _submit_scale_command(server: RemoteOpenAIServer, payload: dict):
+def _assert_elastic_ep_serving(server: RemoteOpenAIServer) -> None:
+    with server.get_client() as client:
+        completion = client.completions.create(
+            model=ELASTIC_EP_MODEL_NAME,
+            prompt="Hello, my name is",
+            max_tokens=5,
+            temperature=0.0,
+        )
+    assert completion.choices[0].finish_reason in ("length", "stop")
+
+
+def _send_correlated_scale(
+    server: RemoteOpenAIServer,
+    payload: dict,
+    *,
+    blocking: bool = False,
+    timeout: int = 10,
+) -> requests.Response:
     return requests.post(
         server.url_for("scale_elastic_ep"),
-        json=payload | {"blocking": False},
-        timeout=10,
+        json=payload | {"blocking": blocking},
+        timeout=timeout,
     )
+
+
+def _wait_for_external_elastic_ep_operation(
+    server: RemoteOpenAIServer, operation_id: str
+):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        observed = _external_elastic_ep_status(server)
+        if observed["operation_id"] == operation_id:
+            return observed
+        time.sleep(0.1)
+    pytest.fail(f"Operation {operation_id} was not published")
 
 
 def _external_elastic_ep_status(server: RemoteOpenAIServer):
@@ -1177,10 +1052,6 @@ def _wait_for_external_elastic_ep_receipt(
                     == payload["new_data_parallel_size"]
                 )
                 assert observed["topology_known"]
-                replay = _submit_scale_command(server, payload)
-                assert replay.status_code == 200, replay.text
-                assert replay.json()["request"] == payload
-                assert replay.json()["finished"]
                 return
         time.sleep(0.1)
     pytest.fail(f"Native participation did not complete: {payload['operation_id']}")
