@@ -129,6 +129,11 @@ def _load_completed_runs(
     ]
 
 
+@dataclass
+class _CleanupState:
+    succeeded: bool = False
+
+
 def run_benchmark(
     server: ServerProcess | None,
     bench_cmd: list[str],
@@ -139,6 +144,7 @@ def run_benchmark(
     output_path: Path,
     dry_run: bool,
     validate_result: Callable[[dict[str, object]], bool] | None = None,
+    cleanup: _CleanupState | None = None,
 ):
     print("[BEGIN BENCHMARK]")
     print(f"Benchmark overrides: {bench_overrides}")
@@ -182,6 +188,9 @@ def run_benchmark(
 
         server.run_subcommand(benchmark_cmd)
         server.after_bench(benchmark_cmd)
+        if cleanup is not None:
+            # Validation or publication can still fail after a successful reset.
+            cleanup.succeeded = True
 
         pending_path = Path(result_dir) / output_path.name
         with pending_path.open("rb") as f:
@@ -326,10 +335,12 @@ def run_comb(
         run_number: int,
         output_path: Path,
     ):
+        cleanup = _CleanupState()
         try:
             return run_benchmark(
                 server,
                 bench_cmd,
+                cleanup=cleanup,
                 serve_overrides=serve_comb,
                 bench_overrides=bench_overrides,
                 run_number=run_number,
@@ -358,7 +369,7 @@ def run_comb(
             )
             print(f"[FAILED BENCHMARK] run={run_number}: {type(exc).__name__}: {exc}")
             print(f"Failure details: {failure_path}")
-            if server is not None:
+            if server is not None and not cleanup.succeeded:
                 try:
                     server.after_bench(bench_overrides.apply_to_cmd(bench_cmd))
                 except Exception as reset_error:

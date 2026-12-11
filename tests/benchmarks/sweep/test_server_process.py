@@ -572,8 +572,9 @@ def test_cached_workload_resume_needs_no_server(
 
 
 @pytest.mark.parametrize("workload_var", [None, "request_rate", "max_concurrency"])
+@pytest.mark.parametrize("custom_cleanup", [False, True])
 def test_zero_completed_results_remain_retryable(
-    tmp_path, sweep_commands, workload_var
+    tmp_path, sweep_commands, workload_var, custom_cleanup
 ):
     """Successful cleanup cannot make an all-failed inference result complete."""
     from vllm.benchmarks.sweep.serve_workload import run_comb_workload
@@ -611,9 +612,23 @@ def test_zero_completed_results_remain_retryable(
             workload_var=workload_var,
             workload_value=1,
         )
-    with ServerProcess(command, [], show_stdout=True) as server:
+    cleanup = []
+    if custom_cleanup:
+        cleanup = [
+            sys.executable,
+            "-c",
+            "import sys; print('cleanup', file=open(sys.argv[1], 'a'))",
+            str(events),
+        ]
+    with ServerProcess(command, cleanup, show_stdout=True) as server:
         server.wait_until_ready(timeout=10)
         assert run(server, bench_cmd + ["--completed", "0"], **kwargs) == []
+        recorded = events.read_text().splitlines()
+        if custom_cleanup:
+            assert recorded.count("cleanup") == 1
+        else:
+            resets = [line for line in recorded if json.loads(line)[0] == "reset"]
+            assert len(resets) == len(ServerProcess.VLLM_RESET_CACHE_ENDPOINTS)
         output = tmp_path / "results"
         assert not list(output.rglob("run=0.json"))
         assert len(list(output.rglob("run=0.failure.json"))) == 1
