@@ -25,6 +25,19 @@ requires_gpu = pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="CUDA or ROCm required"
 )
 
+
+def _on_gfx942() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942
+
+    return on_gfx942()
+
+
+requires_gfx942 = pytest.mark.skipif(
+    not _on_gfx942(), reason="e4m3fnuz is the FP8 format of gfx942"
+)
+
 _ROPE = {
     "mrope_interleaved": True,
     "mrope_section": [12, 10, 10],
@@ -61,7 +74,9 @@ def _rotate_reference(x, positions):
     return torch.cat((nope, rotated.to(x.dtype)), dim=-1)
 
 
-def _fwht_quantize_reference(vectors):
+def _fwht_quantize_reference(vectors, fp8_dtype=None):
+    fp8_dtype = fp8_dtype or current_platform.fp8_dtype()
+    fp8_max = torch.finfo(fp8_dtype).max
     x = vectors.float()
     stride = 1
     while stride < 128:
@@ -70,8 +85,10 @@ def _fwht_quantize_reference(vectors):
         x = torch.stack((left + right, left - right), dim=1).reshape(vectors.shape)
         stride *= 2
     x = x * 128**-0.5
-    scale = torch.exp2(torch.ceil(torch.log2(x.abs().amax(-1).clamp_min(1e-4) / 448)))
-    quant = (x / scale[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+    scale = torch.exp2(
+        torch.ceil(torch.log2(x.abs().amax(-1).clamp_min(1e-4) / fp8_max))
+    )
+    quant = (x / scale[:, None]).clamp(-fp8_max, fp8_max).to(fp8_dtype)
     return quant, scale
 
 
@@ -752,10 +769,15 @@ def _hadamard(n, device):
 @requires_rocm
 @pytest.mark.parametrize("rows", [0, 1, 37, 1024])
 @pytest.mark.parametrize("strided", [False, True], ids=["bf16", "strided_fp32"])
-def test_amd_fwht_quantize_matches_dense_hadamard(rows, strided):
+@pytest.mark.parametrize(
+    "fp8_dtype",
+    [None, torch.float8_e4m3fn, torch.float8_e4m3fnuz],
+    ids=["platform", "e4m3fn", "e4m3fnuz"],
+)
+def test_amd_fwht_quantize_matches_dense_hadamard(rows, strided, fp8_dtype):
     """FP8 codes and power-of-two scales round the orthonormal Hadamard
-    transform to within half an e4m3 ulp, bitwise equal to the NVIDIA reference.
-    """
+    transform to within half an e4m3 ulp, bitwise equal to the reference, for
+    both OCP e4m3 (gfx950) and e4m3fnuz (gfx942)."""
     from vllm.models.hy_v4_flash.amd.indexpool_ops import fwht_quantize
 
     magnitude = 10 ** (torch.rand(rows, 1, device="cuda") * 6 - 3)
@@ -765,17 +787,144 @@ def test_amd_fwht_quantize_matches_dense_hadamard(rows, strided):
         data[1, 5] = 3e4
     vectors = data[:, 64:192] if strided else data[:, :128].bfloat16()
 
-    quant, scale = fwht_quantize(vectors)
+    quant, scale = fwht_quantize(vectors, fp8_dtype)
 
+    expected_dtype = fp8_dtype or current_platform.fp8_dtype()
+    fp8_max = torch.finfo(expected_dtype).max
+    assert quant.dtype == expected_dtype
     exact = vectors.double() @ _hadamard(128, "cuda") * 128**-0.5
     amax = exact.abs().amax(-1).clamp_min(1e-4)
-    assert torch.equal(scale.double(), torch.exp2(torch.ceil(torch.log2(amax / 448))))
+    assert torch.equal(
+        scale.double(), torch.exp2(torch.ceil(torch.log2(amax / fp8_max)))
+    )
+    if expected_dtype == torch.float8_e4m3fnuz:
+        # 0x80 is NaN in e4m3fnuz; the paged scorer would drop that key.
+        assert not bool((quant.view(torch.uint8) == 0x80).any())
     scale = scale.double()[:, None]
     error = (quant.double() * scale - exact).abs()
     assert bool((error <= (2**-4 + 1e-5) * exact.abs() + 2**-10 * scale).all())
-    expected_quant, expected_scale = _fwht_quantize_reference(vectors)
+    expected_quant, expected_scale = _fwht_quantize_reference(vectors, fp8_dtype)
     assert torch.equal(quant.view(torch.uint8), expected_quant.view(torch.uint8))
     assert torch.equal(scale.float().flatten(), expected_scale)
+
+
+def _decode_e4m3(codes, fnuz):
+    c = codes.view(torch.uint8).to(torch.int64)
+    exponent = (c >> 3) & 0xF
+    mantissa = (c & 0x7).double() / 8
+    bias = 8 if fnuz else 7
+    magnitude = torch.where(
+        exponent == 0,
+        mantissa * 2.0 ** (1 - bias),
+        (1 + mantissa) * torch.exp2((exponent - bias).double()),
+    )
+    value = torch.where(c >= 0x80, -magnitude, magnitude)
+    nan = c == 0x80 if fnuz else (c & 0x7F) == 0x7F
+    return torch.where(nan, torch.nan, value)
+
+
+def _indexpool_logits_reference(q, k, k_scales, weights):
+    truth = ((k @ q.T).clamp_min(0) * weights).sum(-1) * k_scales
+    magnitude = ((k.abs() @ q.abs().T) * weights.abs()).sum(-1) * k_scales
+    return truth, magnitude
+
+
+def _within_fp32_accumulation(got, truth, magnitude, terms):
+    bound = terms * 2.0**-22 * magnitude + 2.0**-126
+    return bool(((got.double() - truth).abs() <= bound).all())
+
+
+@pytest.mark.parametrize(
+    "fp8_dtype",
+    [torch.float8_e4m3fnuz, torch.float8_e4m3fn],
+    ids=["e4m3fnuz", "e4m3fn"],
+)
+def test_e4m3_reference_decoder_matches_torch(fp8_dtype):
+    codes = torch.arange(256, dtype=torch.uint8)
+    expected = codes.view(fp8_dtype).double()
+    got = _decode_e4m3(codes, fp8_dtype == torch.float8_e4m3fnuz)
+    assert torch.equal(got.isnan(), expected.isnan())
+    assert torch.equal(got.nan_to_num(), expected.nan_to_num())
+
+
+@requires_gfx942
+@torch.inference_mode()
+@pytest.mark.parametrize("heads", [16, 64])
+@pytest.mark.parametrize(
+    "lengths",
+    [[1], [63, 64, 65], [1000, 4096, 129]],
+    ids=["one", "page_edges", "long"],
+)
+def test_amd_indexpool_logits_e4m3fnuz_gfx942(heads, lengths):
+    from vllm.models.hy_v4_flash.amd.indexpool_ops import fwht_quantize
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        rocm_fp8_paged_mqa_logits,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    assert current_platform.fp8_dtype() == torch.float8_e4m3fnuz
+    device = torch.device("cuda")
+    init_workspace_manager(device)
+    page, dim, rows = 64, 128, len(lengths)
+    pages = [(n + page - 1) // page for n in lengths]
+    num_pages = sum(pages)
+    width = max(pages) * page
+
+    def spread(n):
+        data = torch.randn(n, dim, device=device)
+        return (data * 10 ** (torch.rand(n, 1, device=device) * 6 - 3)).bfloat16()
+
+    k_codes, k_scales = fwht_quantize(spread(num_pages * page))
+    q_codes, q_scales = fwht_quantize(spread(rows * heads))
+    assert k_codes.dtype == q_codes.dtype == torch.float8_e4m3fnuz
+    weights = torch.randn(rows, heads, device=device) * q_scales.view(rows, heads)
+
+    cache = torch.empty(num_pages, page * (dim + 4), dtype=torch.uint8, device=device)
+    cache[:, : page * dim] = k_codes.view(torch.uint8).view(num_pages, page * dim)
+    cache[:, page * dim :] = k_scales.float().view(num_pages, page).view(torch.uint8)
+    order = torch.randperm(num_pages, device=device).int()
+    table = torch.zeros(rows, max(pages), dtype=torch.int32, device=device)
+    begin = 0
+    for row, count in enumerate(pages):
+        table[row, :count] = order[begin : begin + count]
+        begin += count
+
+    logits = rocm_fp8_paged_mqa_logits(
+        q_codes.view(rows, 1, heads, dim),
+        cache.view(num_pages, page, 1, dim + 4),
+        weights,
+        torch.tensor(lengths, dtype=torch.int32, device=device)[:, None],
+        table,
+        None,
+        width,
+        cache_layout="NORMAL",
+    )
+
+    k_bytes = k_codes.view(torch.uint8).view(num_pages, page, dim)
+    q_bytes = q_codes.view(torch.uint8).view(rows, heads, dim)
+    got, truth, wrong, magnitude = [], [], [], []
+    for row, length in enumerate(lengths):
+        physical = table[row, : pages[row]].long()
+        k = k_bytes[physical].reshape(-1, dim)[:length]
+        scales = k_scales.view(num_pages, page)[physical].reshape(-1)[:length]
+        q = q_bytes[row]
+        w = weights[row].double()
+        exact, bound = _indexpool_logits_reference(
+            _decode_e4m3(q, True), _decode_e4m3(k, True), scales.double(), w
+        )
+        misread, _ = _indexpool_logits_reference(
+            _decode_e4m3(q, False), _decode_e4m3(k, False), scales.double(), w
+        )
+        got.append(logits[row, :length])
+        truth.append(exact)
+        wrong.append(misread)
+        magnitude.append(bound)
+    got, truth = torch.cat(got), torch.cat(truth)
+    wrong, magnitude = torch.cat(wrong), torch.cat(magnitude)
+
+    assert bool(torch.isfinite(got).all())
+    assert _within_fp32_accumulation(got, truth, magnitude, dim + heads)
+    assert not _within_fp32_accumulation(got, wrong, magnitude, dim + heads)
 
 
 def _rope_planes(kind):
