@@ -63,7 +63,7 @@ def _maybe_dequant(tile):
 
 @lru_cache(maxsize=1)
 def _is_sm80() -> bool:
-    """True on sm_80 (A100/A30): selects the wide FP8 byte-decode tiles."""
+    """True on sm_80 (A100/A30): selects the sm_80 tuning table."""
     return current_platform.get_device_capability() == (8, 0)
 
 
@@ -653,6 +653,55 @@ def _select_sm100_config(
     return 64, 1, 2
 
 
+def _select_sm80_config(
+    base_programs: int, use_prefill_config: bool, is_fp8: bool
+) -> tuple[int, int, int]:
+    """(block_n, target_splits, num_warps) tuned on sm_80 (A100, 108 SMs).
+
+    Split thresholds follow A100's 108-SM wave boundaries: 216 CTAs/wave for
+    4-warp FP8 byte-decode (cutoffs at 54 and 108 programs) and 432 CTAs/wave
+    for 1-warp BF16 (cutoffs at 54, 108, and 216 programs).
+    """
+    if is_fp8:
+        if base_programs <= 3:
+            return 32, 64, 4
+        if base_programs <= 15:
+            return 128, 64, 4
+        if base_programs <= 32:
+            return 128, 8, 4
+        if base_programs <= 54:
+            return 128, 4, 4
+        if base_programs <= 64:
+            return 128, 8, 4
+        if base_programs <= 108:
+            return 128, 2, 4
+        if base_programs <= 128:
+            return 128, 4, 4
+        if base_programs <= 320:
+            return 128, 2, 4
+        return 128, 1, 4
+    # bf16 K/V cache.
+    if base_programs > 2048:
+        return (32, 1, 1) if use_prefill_config else (64, 1, 2)
+    if base_programs <= 1:
+        return 32, 64, 4
+    if base_programs <= 8:
+        return 64, 64, 2
+    if base_programs <= 24:
+        return 64, 8, 2
+    if base_programs <= 54:
+        return 32, 8, 1
+    if base_programs <= 108:
+        return 32, 4, 1
+    if base_programs <= 216:
+        return 32, 2, 1
+    if base_programs <= 272:
+        return 64, 4, 2
+    if base_programs <= 512:
+        return 64, 2, 2
+    return 64, 1, 2
+
+
 def _select_config(
     num_rows: int,
     num_kv_heads: int,
@@ -666,8 +715,8 @@ def _select_config(
     on use_prefill_config (capture-stable: at FULL-graph capture max_query_len is
     the uniform decode/verify length). This default table was tuned on GB300;
     sm_120 (RTX PRO 6000 Blackwell) dispatches to _select_sm120_config instead,
-    sm_90 (Hopper) to _select_sm90_config, and sm_100 (B200/GB200) to
-    _select_sm100_config.
+    sm_90 (Hopper) to _select_sm90_config, sm_100 (B200/GB200) to
+    _select_sm100_config, and sm_80 (A100/A30) to _select_sm80_config.
     """
     base_programs = num_rows * num_kv_heads
     if _is_sm120():
@@ -680,6 +729,10 @@ def _select_config(
         )
     elif _is_sm100():
         BLOCK_N, target_splits, num_warps = _select_sm100_config(
+            base_programs, use_prefill_config, is_fp8
+        )
+    elif _is_sm80():
+        BLOCK_N, target_splits, num_warps = _select_sm80_config(
             base_programs, use_prefill_config, is_fp8
         )
     elif base_programs > 2048:
@@ -700,10 +753,6 @@ def _select_config(
         BLOCK_N, target_splits, num_warps = 64, 4, 2
     else:
         BLOCK_N, target_splits, num_warps = 64, 1, 2
-    if is_fp8 and _is_sm80():
-        # Wider tiles measured faster for the byte-decode path on A100;
-        # unmeasured on sm_86, which keeps the table's tiles.
-        BLOCK_N, num_warps = 128, 4
     num_tiles = triton.cdiv(num_columns, BLOCK_N)
     # Never more splits than tiles, never empty.
     num_splits = min(target_splits, num_tiles)
