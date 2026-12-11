@@ -273,3 +273,49 @@ def test_shuffle_rows_contiguous_output():
 
     # Verify output is contiguous
     assert output.is_contiguous()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "row_width,col_offset",
+    [
+        (96, 0),  # 16-byte aligned row stride and start: vectorized copy
+        (97, 0),  # unaligned row stride: element-wise copy
+        (96, 1),  # unaligned start pointer: element-wise copy
+    ],
+)
+def test_shuffle_rows_strided_input(
+    dtype: torch.dtype, row_width: int, col_offset: int
+):
+    """Rows of a column slice must be read with the input's row stride."""
+    if not current_platform.is_cuda():
+        pytest.skip("shuffle_rows requires CUDA")
+
+    num_rows, hidden_size, canary = 8, 64, 88.0
+    base = torch.full((num_rows, row_width), canary, device="cuda", dtype=dtype)
+    input_tensor = base[:, col_offset : col_offset + hidden_size]
+    input_tensor.copy_(torch.randn(num_rows, hidden_size, device="cuda", dtype=dtype))
+    assert not input_tensor.is_contiguous()
+    # Includes repeated rows and an out-of-range sentinel, which yields zeros.
+    dst2src_map = torch.tensor(
+        [3, 0, 3, 1, 7, num_rows, 5, 2, 6], device="cuda", dtype=torch.int32
+    )
+
+    output = shuffle_rows(input_tensor, dst2src_map)
+
+    expected = torch.zeros(len(dst2src_map), hidden_size, device="cuda", dtype=dtype)
+    valid = dst2src_map < num_rows
+    expected[valid] = input_tensor[dst2src_map[valid].long()]
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    assert not (output == canary).any()
+
+
+def test_shuffle_rows_rejects_strided_columns():
+    """Elements within a row must be contiguous."""
+    if not current_platform.is_cuda():
+        pytest.skip("shuffle_rows requires CUDA")
+
+    input_tensor = torch.randn(128, 16, device="cuda", dtype=torch.float16).t()
+    dst2src_map = torch.arange(16, device="cuda", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="rows must be contiguous"):
+        shuffle_rows(input_tensor, dst2src_map)
