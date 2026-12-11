@@ -344,8 +344,6 @@ class KimiVLForConditionalGeneration(
             self.language_model.make_empty_intermediate_tensors
         )
 
-        self.media_placeholder: int = self.config.media_placeholder_token_id
-
         self.model_config = model_config
 
     # -- SupportsEncoderCudaGraph protocol methods --

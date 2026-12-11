@@ -8,7 +8,7 @@ import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import pytest
 import torch
@@ -45,6 +45,11 @@ from vllm.v1.engine.core import (
 )
 from vllm.v1.executor.abstract import Executor
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
+from vllm.v1.fault_tolerance.engine_core_sentinel import (
+    EngineCoreSentinel,
+    FaultTolerancePause,
+)
+from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
 
@@ -751,11 +756,12 @@ def _cadenced_dp_engine_core(
     core.step_counter = 0
     core.pending_pause = False
     core.ignore_start_dp_wave = False
+    core.scheduler = MagicMock(**{"collect_dp_state.return_value": None})
     synced: list[int] = []
 
-    def scripted_sync(dp_group, has_unfinished, pending_pause):
+    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
         synced.append(core.step_counter)
-        return results.pop(0)
+        return *results.pop(0), None
 
     monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(scripted_sync))
     return core, synced
@@ -790,6 +796,65 @@ def test_dp_sync_interval_idle_pause_consensus_on_first_step(monkeypatch):
     assert synced == [1]
     assert core.ignore_start_dp_wave
     assert not core.pending_pause
+
+
+def test_scheduler_dp_state_syncs_every_step(monkeypatch):
+    """A scheduler that provides DP state forces the all-reduce every step and
+    receives the synced DP state back each time."""
+    core, _ = _cadenced_dp_engine_core(monkeypatch, [], dp_sync_interval=32)
+    core.scheduler.collect_dp_state.return_value = [1.0, 2.0, 3.0]
+    states = [[4.0] * 3, [1.0, 2.0, 3.0]]
+    results = [True, True, False]
+
+    def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
+        assert (has_unfinished, pending_pause) == (True, False)
+        assert scheduler_state == [1.0, 2.0, 3.0]
+        return results.pop(0), False, states
+
+    monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(scripted_sync))
+    for expected in (True, True, False):
+        assert DPEngineCoreProc._has_global_unfinished_reqs(core, True) is expected
+    assert core.scheduler.update_dp_state.call_args_list == [
+        call(states, all_idle=False),
+        call(states, all_idle=False),
+        call(states, all_idle=True),
+    ]
+
+
+@pytest.mark.parametrize(
+    "generation_paused", [False, True], ids=["ft", "generation+ft"]
+)
+def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
+    core, _ = _cadenced_dp_engine_core(
+        monkeypatch, [(False, generation_paused), (False, False)], 1
+    )
+    core.engine_index = 0
+    core.output_queue = MagicMock()
+    core.model_executor = MagicMock(failure_callback=None, is_failed=False)
+    core.scheduler = MagicMock()
+    core._checkpoint_state = CheckpointState.RUNNING
+    core._kv_cache_reclaimable = False
+    core.enable_fault_tolerance = True
+    config = core.vllm_config.parallel_config
+    config.data_parallel_size = 2
+    sentinel = core.ft_sentinel = EngineCoreSentinel(core, config)
+    monkeypatch.setattr(sentinel, "_prepare_round", MagicMock())
+    monkeypatch.setattr(sentinel, "_recover_and_vote", MagicMock())
+    monkeypatch.setattr(ParallelConfig, "has_unfinished_dp", lambda *_: False)
+
+    if generation_paused:
+        core._pause_complete()
+    core.engines_running = core._has_global_unfinished_reqs(False)
+    sentinel.on_fault(FaultTolerancePause())
+    core.model_executor.collective_rpc.assert_not_called()
+    sentinel.scale_down(FaultToleranceRequest("scale_down", {"removed_dp_ranks": [1]}))
+
+    if generation_paused:
+        # Resume as soon as recovery completes, before the next engine step.
+        core.resume_scheduler()
+    assert not core.ignore_start_dp_wave
+    assert core.engines_running
+    assert core._has_global_unfinished_reqs(False)
 
 
 @pytest.mark.parametrize(
@@ -843,6 +908,7 @@ def test_paused_dp_rank_ignores_start_wave(paused):
 def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
     """A bare EngineCoreProc holding just the state pause_scheduler touches."""
     core = object.__new__(EngineCoreProc)
+    core.vllm_config = VllmConfig()
     core._checkpoint_state = CheckpointState.RUNNING
     core._checkpoint_error = None
     core._kv_cache_reclaimable = False
@@ -851,6 +917,7 @@ def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
     scheduler = MagicMock()
     core.scheduler = scheduler
     scheduler.has_requests.return_value = False
+    scheduler.aux_output_connector.flush_metadata.return_value = None
     core.batch_queue = None
     core.engines_running = False
     core._idle_state_callbacks = []
@@ -963,23 +1030,32 @@ def _executor_calls(core: EngineCoreProc) -> list[str]:
 
 
 def test_checkpoint_prepare_then_restore_run_in_order():
-    """Preparing drains, then discards the KV cache and releases external
-    state. Restoring brings external state back before the KV cache wakes and
-    scheduling resumes. Repeating either is a no-op."""
+    """Preparing drains and releases the KV cache and external state. Restoring
+    suffixes the startup KV engine id, then brings them back. Repeating is a
+    no-op."""
     core, scheduler = _pausable_engine_core_proc()
     core.vllm_config = MagicMock()
     core.model_executor.is_sleeping = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
-    scheduler.get_kv_connector.return_value = None
+    kv_connector = MagicMock()
+    kv_connector.supports_checkpoint.return_value = True
+    scheduler.get_kv_connector.return_value = kv_connector
+    core.vllm_config.kv_transfer_config.engine_id = "source"
+    core._startup_kv_engine_id = "source"
+    # Record the connector calls among the executor calls.
+    core.model_executor.attach_mock(kv_connector, "kv_connector")
+    core.model_executor.get_kv_connector_handshake_metadata.return_value = []
 
     assert core.checkpoint_prepare("wait") is None
     assert core.checkpoint_prepare("wait") is None
     assert core.checkpoint_state() == (CheckpointState.PREPARED, None)
     assert core.reject_new_requests
     assert _executor_calls(core) == [
+        "kv_connector.supports_checkpoint",
         "synchronize_device",
         "discard",
+        "kv_connector.checkpoint_prepare",
         "checkpoint_prepare",
         "synchronize_device",
     ]
@@ -988,9 +1064,60 @@ def test_checkpoint_prepare_then_restore_run_in_order():
     core.checkpoint_restore()
     core.checkpoint_restore()
     assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
-    assert _executor_calls(core) == ["checkpoint_restore", "wake_up"]
+    assert _executor_calls(core) == [
+        "checkpoint_restore",
+        "kv_connector.checkpoint_restore",
+        "wake_up",
+        "get_kv_connector_handshake_metadata",
+    ]
+    engine_id = core.vllm_config.kv_transfer_config.engine_id
+    assert engine_id.startswith("source_") and len(engine_id) == len("source_") + 16
+    core.model_executor.collective_rpc.assert_any_call(
+        "checkpoint_restore", None, (engine_id,), None
+    )
     scheduler.set_pause_state.assert_called_with(PauseState.UNPAUSED)
     assert not core.reject_new_requests
+
+    # Another cycle replaces the suffix instead of adding one.
+    assert core.checkpoint_prepare("wait") is None
+    core.checkpoint_restore()
+    next_engine_id = core.vllm_config.kv_transfer_config.engine_id
+    assert next_engine_id.startswith("source_") and next_engine_id != engine_id
+    assert len(next_engine_id) == len(engine_id)
+
+
+def test_checkpoint_restore_without_kv_transfer_passes_no_engine_id():
+    """Workers whose `checkpoint_restore` takes no arguments keep working."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.vllm_config = MagicMock(kv_transfer_config=None)
+    core.model_executor.is_sleeping = False
+    core._reset_caches = MagicMock()  # type: ignore[method-assign]
+    core.reject_new_requests = False
+    scheduler.get_kv_connector.return_value = None
+
+    assert core.checkpoint_prepare("wait") is None
+    core.checkpoint_restore()
+
+    core.model_executor.collective_rpc.assert_any_call(
+        "checkpoint_restore", None, (), None
+    )
+
+
+def test_checkpoint_prepare_refuses_unsupported_kv_connector():
+    """A KV connector whose process checkpoint cannot be restored makes the
+    engine refuse to prepare, with nothing paused."""
+    core, scheduler = _pausable_engine_core_proc()
+    core.vllm_config = MagicMock()
+    core.model_executor.is_sleeping = False
+    kv_connector = MagicMock()
+    kv_connector.supports_checkpoint.return_value = False
+    scheduler.get_kv_connector.return_value = kv_connector
+
+    refusal = core.checkpoint_prepare("wait")
+    assert refusal is not None and "does not support process checkpoints" in refusal
+    kv_connector.supports_checkpoint.assert_called_once_with(core.vllm_config)
+    assert core.checkpoint_state() == (CheckpointState.RUNNING, None)
+    scheduler.set_pause_state.assert_not_called()
 
 
 @pytest.mark.parametrize("deferred", [False, True])
@@ -1042,6 +1169,7 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
     """Keeping the connector's cache steps the in-process engine until its
     pending work, such as connector stores, is done; a reset does not step."""
     core = object.__new__(EngineCore)
+    core.vllm_config = VllmConfig()
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
     core.model_executor = MagicMock()

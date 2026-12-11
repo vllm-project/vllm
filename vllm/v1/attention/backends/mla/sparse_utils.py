@@ -169,7 +169,7 @@ class ConvertReqIndexToGlobalIndexKernel(
 
         # Only token == -1 should propagate as -1
         is_invalid_tok = tok < 0
-        is_prefill = False
+        is_prefill = tl.zeros_like(is_invalid_tok)
         if HAS_PREFILL:
             prefill_req_id = tl.load(prefill_request_id_ptr + token_id)
             is_prefill = prefill_req_id >= 0

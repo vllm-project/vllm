@@ -25,7 +25,6 @@ from vllm.distributed import (
     get_pcp_group,
 )
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
     apply_candidate_mask as _apply_candidate_mask,
@@ -93,7 +92,6 @@ if TYPE_CHECKING:
     )
     from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
 
-logger = init_logger(__name__)
 
 # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
 MXFP4_BLOCK_SIZE = 32
@@ -1479,6 +1477,25 @@ class SparseAttnIndexer(CustomOp):
                 pad_value=0 if use_fp4_cache else -float("inf"),
             )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
+
+            if current_platform.is_rocm():
+                from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+                    _GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
+                    _max_decode_logits_rows,
+                )
+
+                _GFX942_FLYDSL_DECODE_TOP_K_KERNEL.register_warmup(
+                    topk_tokens=topk_tokens,
+                    compress_ratio=compress_ratio,
+                    width=dcp_decode_logits_width(
+                        max_model_len,
+                        self.dcp_world_size,
+                        parallel_config.cp_kv_cache_interleave_size,
+                    ),
+                    max_rows=_max_decode_logits_rows(
+                        vllm_config.scheduler_config.max_num_batched_tokens
+                    ),
+                )
 
             if self.dcp_world_size > 1 and current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
