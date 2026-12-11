@@ -1039,12 +1039,6 @@ class NemotronH_Nano_VL_V2(
             llm_hidden_size = config.text_config.hidden_size
 
             quant_config = vllm_config.quant_config
-            # A recipe found only in `text_config` covers the language model;
-            # the vision modules keep only an explicit online overlay.
-            if getattr(config, "quantization_config", None) is None and getattr(
-                config.text_config, "quantization_config", None
-            ):
-                quant_config = getattr(quant_config, "online_quantization_config", None)
             # Build in the model dtype: a cast afterwards would also cast
             # quantized weights and their scales.
             with set_default_torch_dtype(llm_dtype):
