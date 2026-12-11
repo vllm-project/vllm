@@ -318,6 +318,19 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
         for lora in loras_map.values():
             self.add_adapter(lora)
 
+    def check_pin_capacity(self, lora_int_id: int) -> None:
+        """Raise unless pinning tensor adapter `lora_int_id` leaves a CPU cache slot
+        for other adapters."""
+        cache = self._adapter_manager._registered_adapters
+        if lora_int_id not in cache.pinned_items and len(cache.pinned_items) + 1 >= (
+            cache.capacity
+        ):
+            raise RuntimeError(
+                "LoRA weight updates pin each adapter in the CPU LoRA cache, so "
+                "--max-cpu-loras must be at least the number of such adapters + 1 "
+                f"(it is {cache.capacity})."
+            )
+
     def add_adapter(self, lora_request: LoRARequest) -> bool:
         # Note that this method is not thread-safe. It may be invoked multiple
         # times for the same adapter when using multiple API servers.
@@ -325,6 +338,8 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
         # the single-threaded core engine loop.
 
         with gpu_sync_allowed():
+            if isinstance(lora_request, _TensorLoRARequest):
+                self.check_pin_capacity(lora_request.lora_int_id)
             if (
                 lora_request.lora_int_id not in self.list_adapters()
                 or lora_request.load_inplace
@@ -337,15 +352,33 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
 
                 # Remove the existing adapter if it exists
                 # Use case for LoRA inplace
-                self._adapter_manager.remove_adapter(lora.id)
-
-                # Loading succeeded, now check if we will exceed cache capacity and
-                # evict if the oldest adapter if so
-                if len(self._adapter_manager) + 1 > self._adapter_manager.capacity:
-                    assert isinstance(self._adapter_manager, LRUCacheLoRAModelManager)
-                    self._adapter_manager.remove_oldest_adapter()
-                # Then add the new adapter to the cache
-                loaded = self._adapter_manager.add_adapter(lora)
+                manager = self._adapter_manager
+                assert isinstance(manager, LRUCacheLoRAModelManager)
+                old = manager.get_adapter(lora.id)
+                old_pinned = lora.id in manager._registered_adapters.pinned_items
+                manager.remove_adapter(lora.id)
+                try:
+                    # Loading succeeded, now check if we will exceed cache capacity
+                    # and evict if the oldest adapter if so
+                    if len(manager) + 1 > manager.capacity:
+                        manager.remove_oldest_adapter()
+                    # Then add the new adapter to the cache
+                    loaded = manager.add_adapter(lora)
+                    if isinstance(lora_request, _TensorLoRARequest):
+                        # Tensor adapters have no path to reload from if evicted.
+                        manager._pin_lora_in_cpu_cache(lora.id)
+                    manager.activate_adapter(lora.id)
+                except BaseException:
+                    # Bad shapes only fail here: keep serving the old revision.
+                    try:
+                        manager.remove_adapter(lora.id)
+                        if old is not None:
+                            manager.add_adapter(old)
+                            if old_pinned:
+                                manager._pin_lora_in_cpu_cache(lora.id)
+                    except Exception:
+                        logger.exception("Failed to restore LoRA adapter %d", lora.id)
+                    raise
             else:
                 # If the lora is already loaded, just touch it to
                 # update its position in the caches
@@ -353,5 +386,5 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
                     self._adapter_manager.get_adapter(lora_request.lora_int_id)
                     is not None
                 )
-            self._adapter_manager.activate_adapter(lora_request.lora_int_id)
+                self._adapter_manager.activate_adapter(lora_request.lora_int_id)
         return loaded

@@ -12,6 +12,7 @@ use thiserror::Error;
 use thiserror_ext::Macro;
 use tokio::sync::{Mutex, RwLock};
 use tracing::info;
+use uuid::Uuid;
 use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
@@ -440,6 +441,41 @@ impl LoraManager {
         })?;
 
         Ok(self.adapters.write().await.shift_remove(lora_name).unwrap_or(adapter))
+    }
+
+    /// Adapter for a LoRA weight update session. Each session gets a fresh
+    /// `memory://` path, so prefix-cache keys never mix revisions.
+    pub async fn prepare_weight_update(
+        &self,
+        base_model_names: &[String],
+        lora_name: String,
+        is_3d_lora_weight: bool,
+    ) -> Result<LoadedLora, LoadLoraError> {
+        if lora_name.is_empty() {
+            bail_invalid_adapter!("lora_name must not be empty");
+        }
+        if base_model_names.contains(&lora_name) {
+            return Err(LoadLoraError::BaseModelName { lora_name });
+        }
+        let _guard = self.update_lock.lock().await;
+        let lora_int_id = match self.adapters.read().await.get(&lora_name) {
+            Some(existing) => existing.lora_int_id,
+            None => self.id_counter.fetch_add(1, Ordering::Relaxed) + 1,
+        };
+        let lora_path = format!("memory://{lora_name}@{}", Uuid::new_v4().simple());
+        Ok(LoadedLora {
+            lora_name,
+            lora_int_id,
+            lora_path,
+            base_model_name: None,
+            is_3d_lora_weight,
+        })
+    }
+
+    /// Serve the adapter that a finished LoRA weight update loaded.
+    pub async fn commit_weight_update(&self, adapter: LoadedLora) {
+        let _guard = self.update_lock.lock().await;
+        self.adapters.write().await.insert(adapter.lora_name.clone(), adapter);
     }
 }
 
