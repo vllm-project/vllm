@@ -162,8 +162,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // vLLM specific endpoints
         .route("/tokenize", post(tokenize::tokenize))
-        .route("/detokenize", post(tokenize::detokenize))
-        .route("/v1/kv_connector/rpc", post(kv_connector::kv_connector_rpc));
+        .route("/detokenize", post(tokenize::detokenize));
 
     // Without a read strategy Python answers 501 too, so these routes give
     // Python's messages instead of pointing at the Python frontend.
@@ -297,7 +296,9 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     }
 
     if has_engine_core {
-        router = router.route("/kv_event_sources", get(kv_event_sources::kv_event_sources));
+        router = router
+            .route("/kv_event_sources", get(kv_event_sources::kv_event_sources))
+            .route("/v1/kv_connector/rpc", post(kv_connector::kv_connector_rpc));
     }
 
     if let Some(profiler) = &state.profiler {
