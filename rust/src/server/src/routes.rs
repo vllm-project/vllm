@@ -29,11 +29,11 @@ mod world_size;
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
+use axum::Router;
+use axum::extract::{MatchedPath, Request};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{MethodRouter, get, post};
-use axum::{Json, Router};
 use tower::ServiceExt as _;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
@@ -41,17 +41,15 @@ use tracing::{info, warn};
 use crate::middleware;
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
 use crate::state::AppState;
+use crate::utils::Json;
 
 const SCALE_OUT_DISABLED_MESSAGE: &str =
     "Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.";
 
 /// Scale-out routes that Python registers together with
 /// `/inference/v1/generate` but the Rust frontend does not implement yet.
-const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] = &[
-    "/v1/responses/render",
-    "/v1/chat/completions/derender",
-    "/v1/completions/derender",
-];
+const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] =
+    &["/v1/chat/completions/derender", "/v1/completions/derender"];
 
 async fn disabled_scale_out() -> (StatusCode, Json<ErrorResponse>) {
     (
@@ -189,7 +187,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         );
     }
 
-    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 5] = [
+    let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 6] = [
         ("/inference/v1/generate", post(inference::generate)),
         (
             "/inference/v1/abort_requests",
@@ -206,6 +204,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         (
             "/v1/messages/render",
             post(render::render_messages::<AppState>),
+        ),
+        (
+            "/v1/responses/render",
+            post(render::render_responses::<AppState>),
         ),
     ];
     if gates.scale_out {
@@ -313,10 +315,9 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     let enable_access_log = state.access_log.enabled;
     let mut router = router
         .with_state(state.clone())
-        .layer(match state.api_server_options.request_body_limit_bytes {
-            Some(limit) => DefaultBodyLimit::max(limit),
-            None => DefaultBodyLimit::disable(),
-        })
+        .layer(middleware::request_body_layer(
+            state.api_server_options.request_body_limit_bytes,
+        ))
         .layer(middleware::request_runtime_layer(state.clone()))
         .layer(from_fn_with_state(
             state.clone(),
