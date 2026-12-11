@@ -1067,26 +1067,46 @@ def all_reduce_batch_invariant_worker(
 
     comm = get_tp_group().device_communicator
     dtypes = (
-        (torch.bfloat16, torch.uint16),
-        (torch.float16, torch.uint16),
-        (torch.float32, torch.uint32),
+        (torch.bfloat16, torch.uint16, 20, -8),
+        (torch.float16, torch.uint16, 13, -13),
+        (torch.float32, torch.uint32, 20, -8),
     )
-    # Test both unaligned H=5 (switches between fallback and CustomAllreduce
-    # across M) and ca_comm=None fallback (--disable-custom-all-reduce / PCIe).
+    # Use order-sensitive (+B, -B, tiny) terms so any rank-order reversal
+    # (including numel%16!=0 vs numel%16==0 vectorization or CustomAllreduce
+    # crossover on unaligned H=5) changes the rounded result.
     for ca_comm, hidden_size in ((comm.ca_comm, 5), (None, 1024)):
         monkeypatch.setattr(comm, "ca_comm", ca_comm)
-        for dtype, bits in dtypes:
-            gen = torch.Generator(device=device).manual_seed(1234 + rank)
-            x = torch.randn(
-                (129, hidden_size), dtype=dtype, device=device, generator=gen
-            ) * (10.0**rank)
+        for dtype, bits, log2_big, log2_tiny in dtypes:
+            numel = 129 * hidden_size
+            gen = torch.Generator().manual_seed(1234 + hidden_size)
+            big = (torch.rand(numel, generator=gen, dtype=torch.float64) + 1) * (
+                2.0**log2_big
+            )
+            tiny = (
+                torch.rand(numel, tp_size - 2, generator=gen, dtype=torch.float64) + 1
+            ) * (
+                (torch.randint(0, 2, (numel, tp_size - 2), generator=gen) * 2 - 1)
+                * 2.0**log2_tiny
+            )
+            terms = torch.cat([big[:, None], -big[:, None], tiny], dim=1)
+            order = torch.argsort(torch.rand(numel, tp_size, generator=gen), dim=1)
+            x = (
+                torch.gather(terms, 1, order)[:, rank]
+                .to(dtype)
+                .view(129, hidden_size)
+                .to(device)
+            )
             x[0, 0] = -0.0
             ref = tensor_model_parallel_all_reduce(x[:1].contiguous())[0]
-            for m in (3, 8, 129):
+            for m in (3, 8, 16, 129):
                 out = tensor_model_parallel_all_reduce(x[:m].contiguous())[0]
                 assert torch.equal(out.view(bits), ref.view(bits)), (
                     f"mismatch for ca_comm={ca_comm is not None}, {dtype}, M={m}"
                 )
+
+    f64 = torch.full((3, 5), 1e100 * (rank + 1), dtype=torch.float64, device=device)
+    f64_expected = 1e100 * (tp_size * (tp_size + 1) // 2)
+    assert torch.all(tensor_model_parallel_all_reduce(f64) == f64_expected)
 
     empty = torch.empty((0, 1024), dtype=torch.bfloat16, device=device)
     assert tensor_model_parallel_all_reduce(empty).shape == empty.shape
@@ -1108,6 +1128,7 @@ def all_reduce_batch_invariant_worker(
             )
 
 
-@multi_gpu_test(num_gpus=4)
+@multi_gpu_test(num_gpus=2)
 def test_all_reduce_batch_invariant(monkeypatch: pytest.MonkeyPatch):
-    multi_process_parallel(monkeypatch, 4, 1, all_reduce_batch_invariant_worker)
+    tp_size = 4 if torch.accelerator.device_count() >= 4 else 2
+    multi_process_parallel(monkeypatch, tp_size, 1, all_reduce_batch_invariant_worker)

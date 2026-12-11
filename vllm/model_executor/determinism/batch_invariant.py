@@ -1221,15 +1221,14 @@ def _fixed_order_sum_kernel(
     out_ptr,  # (numel,)
     numel,
     stride_rank,
-    WORLD_SIZE: tl.constexpr,
+    WORLD_SIZE,
     BLOCK_SIZE: tl.constexpr,
     LARGE: tl.constexpr,
 ):
-    """Sum `WORLD_SIZE` contributions in ascending rank order, fp32 accumulator.
+    """Sum `WORLD_SIZE` contributions in ascending rank order.
 
-    An output element sums exactly `WORLD_SIZE` values in a compile-time
-    constant order and rounds once, so the result depends only on the rank
-    ordering and never on how many elements are being reduced.
+    Keep `WORLD_SIZE` as a runtime loop bound rather than `tl.constexpr` so LLVM
+    does not reorder unrolled fp16/bf16 additions across vectorization widths.
     """
     pid = tl.program_id(0)
     if LARGE:
@@ -1238,10 +1237,11 @@ def _fixed_order_sum_kernel(
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < numel
 
-    acc = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    for r in tl.static_range(1, WORLD_SIZE):
+    acc_dtype = tl.float64 if src_ptr.dtype.element_ty == tl.float64 else tl.float32
+    acc = tl.load(src_ptr + offs, mask=mask, other=0.0).to(acc_dtype)
+    for r in range(1, WORLD_SIZE):
         vals = tl.load(src_ptr + r * stride_rank + offs, mask=mask, other=0.0)
-        acc += vals.to(tl.float32)
+        acc += vals.to(acc_dtype)
 
     tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
 
