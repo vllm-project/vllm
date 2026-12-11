@@ -530,11 +530,8 @@ def _get_backend_priorities(
     backends = []
     if on_gfx115x():
         backends.append(AttentionBackendEnum.ROCM_RDNA_ATTN)
-    # An explicit AITER MHA opt-in (VLLM_ROCM_USE_AITER=1 on CDNA, see
-    # is_mha_enabled) must outrank ROCM_ATTN, which is otherwise picked
-    # whenever it is valid (#46596). ROCM_ATTN stays right behind it so
-    # configs AITER FA rejects (e.g. head sizes outside 64/128/256) keep
-    # falling back to it.
+    # ROCM_ATTN stays next so layers AITER FA rejects (e.g. head sizes other
+    # than 64/128/256) still fall back to it.
     if rocm_aiter_ops.is_mha_enabled():
         if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
             backends.insert(0, AttentionBackendEnum.ROCM_AITER_FA_GLUON)
