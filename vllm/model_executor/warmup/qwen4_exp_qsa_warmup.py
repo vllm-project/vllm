@@ -29,7 +29,10 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     for layer in worker.get_model().modules():
         if indexer is None and isinstance(layer, qsa_module.QSAIndexer):
             indexer = layer
-        elif isinstance(layer, attn_module.Qwen4ExpQSAAttention):
+        elif isinstance(layer, attn_module.Qwen4ExpQSAAttention) and not getattr(
+            layer.impl, "is_octave", False
+        ):
+            # Octave layers run the CUDA_OCTAVE kernels, not the Triton ones.
             owners.setdefault(layer.impl.is_nvfp4, layer)
     if indexer is None:
         return

@@ -40,6 +40,7 @@ from vllm.model_executor.models.utils import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
     kv_cache_dtype_str_to_dtype,
     nvfp4_kv_cache_full_dim,
@@ -366,6 +367,19 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         """Decode batch bounds stay fixed and addresses reference runner buffers."""
 
 
+_OCTAVE_CACHE_DTYPES: tuple[CacheDType, ...] = (
+    "octave_k3v4",
+    "octave_k3v3",
+    "octave_k3v3_compact",
+)
+# Octave main cache: rows per octave_decode_sparse call (bounds the split
+# workspace). The KV split count targets one CTA per SM (the 64-token decode
+# kernel runs one block per SM; a second wave doubles the time), at most 32
+# splits.
+_OCTAVE_SPARSE_ROWS_PER_CALL = 4096
+_OCTAVE_SPARSE_MAX_SPLITS = 32
+
+
 class Qwen4ExpQSABackend(AttentionBackend):
     """Full-attention backend used by the merged QSA owner."""
 
@@ -379,10 +393,22 @@ class Qwen4ExpQSABackend(AttentionBackend):
         "fp8",
         "fp8_e4m3",
         "nvfp4",
+        # Octave packed slots (CUDA_OCTAVE kernels).
+        *_OCTAVE_CACHE_DTYPES,
     ]
 
     # The owner writes K/V before calling the sparse attention implementation.
     forward_includes_kv_cache_update: bool = False
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        if not spec.kv_quant_mode.is_octave:
+            return spec
+        from vllm.v1.attention.backends.cuda_octave_attn import (
+            CudaOctaveAttentionBackend,
+        )
+
+        return CudaOctaveAttentionBackend.customize_spec(spec)
 
     @staticmethod
     def get_name() -> str:
@@ -435,9 +461,16 @@ class Qwen4ExpQSAImpl(
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
+        self.is_octave = kv_cache_dtype in _OCTAVE_CACHE_DTYPES
+        if not self.is_octave and kv_cache_dtype not in (
+            "auto",
+            "bfloat16",
+            "fp8",
+            "fp8_e4m3",
+            "nvfp4",
+        ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA requires a BF16, FP8-e4m3, NVFP4 or Octave main KV cache"
             )
         self.num_heads = num_heads
         self.head_size = head_size
@@ -457,6 +490,46 @@ class Qwen4ExpQSAImpl(
         self.index_group = index_group
         if self.is_nvfp4 and index_group is not None:
             raise NotImplementedError("QSA NVFP4 does not support HiSparse")
+        if self.is_octave:
+            self._init_octave(index_group)
+
+    def _init_octave(self, index_group) -> None:
+        """Octave main cache: CUDA_OCTAVE store + sparse decode kernels."""
+        from vllm.config import get_current_vllm_config
+        from vllm.v1.attention.ops import cuda_octave as co
+        from vllm.v1.attention.ops import rocm_octave as sq
+
+        if index_group is not None:
+            raise NotImplementedError(
+                "QSA with an Octave cache does not support HiSparse"
+            )
+        rope_dim = sq.rope_dim_from_hf_config(
+            get_current_vllm_config().model_config.hf_text_config, self.head_size
+        )
+        co.check_platform(self.head_size, rope_dim)
+        sq.register_rope_dim(self.head_size, rope_dim)
+        self.octave_fmt = sq.OctaveFormat.from_cache_dtype(
+            self.kv_cache_dtype, self.head_size, rope_dim
+        )
+        self.octave_ops = co.load_ops()
+        co.check_slot_bytes(self.octave_fmt, self.kv_cache_dtype)
+        self._octave_signs: torch.Tensor | None = None
+        co.log_once(
+            f"qsa:{self.kv_cache_dtype}",
+            "Qwen4Exp QSA main KV: %s, %d B per (token, KV head) slot, "
+            "store=octave_cache_store, attention=octave_decode_sparse over the "
+            "indexer-selected tokens (selection resolved in the kernel, output "
+            "gate fused into the split merge)",
+            self.kv_cache_dtype,
+            self.octave_fmt.slot_bytes,
+        )
+
+    def _octave_sign_bits(self, device: torch.device) -> torch.Tensor:
+        from vllm.v1.attention.ops import rocm_octave as sq
+
+        if self._octave_signs is None or self._octave_signs.device != device:
+            self._octave_signs = sq.sign_bits(self.head_size).to(device)
+        return self._octave_signs
 
     def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
         """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
@@ -473,6 +546,21 @@ class Qwen4ExpQSAImpl(
         slot_mapping: torch.Tensor,
     ) -> None:
         """Scatter K/V using the same layout and scales as the fused writer."""
+        if self.is_octave:
+            n = slot_mapping.shape[0]
+            if n == 0:
+                return
+            signs = self._octave_sign_bits(key.device)
+            self.octave_ops.octave_cache_store(
+                key[:n].view(n, self.num_kv_heads, self.head_size),
+                value[:n].view(n, self.num_kv_heads, self.head_size),
+                kv_cache,
+                slot_mapping,
+                signs,
+                signs,
+                self.octave_fmt.kernel_code,
+            )
+            return
         cache_head_size = self.cache_head_size
         key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_head_size, dim=-1)
         if self.is_nvfp4:
@@ -518,6 +606,19 @@ class Qwen4ExpQSAImpl(
         token_to_req = token_to_req[:num_tokens]
         out = output[:num_tokens]
         output_gate = output_gate[:num_tokens]
+        if self.is_octave:
+            self._octave_attend(
+                layer.indexer.compress_ratio,
+                query,
+                kv_cache,
+                block_indices,
+                attn_metadata.block_table,
+                token_to_req,
+                positions,
+                out,
+                output_gate,
+            )
+            return output
         if self.is_nvfp4:
             nvidia_metadata = cast(Qwen4ExpQSANvidiaMetadata, attn_metadata)
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
@@ -661,6 +762,90 @@ class Qwen4ExpQSAImpl(
         )
         return output
 
+    def _octave_attend(
+        self,
+        compress_ratio: int,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        block_ids: torch.Tensor,
+        block_table: torch.Tensor,
+        token_to_req: torch.Tensor,
+        positions: torch.Tensor,
+        out: torch.Tensor,
+        output_gate: torch.Tensor,
+    ) -> None:
+        """Sparse attention over the Octave cache: the kernel maps each
+        selection column of `qsa_selected_tokens` (block_ids row, position,
+        block-table row of token_to_req) to its physical slot and reads it
+        packed; no index or K/V buffer is materialized. The output gate is
+        applied in the split merge."""
+        if positions is None:
+            raise NotImplementedError("Octave QSA needs per-row query positions")
+        if kv_cache.stride(3) != 1:
+            raise NotImplementedError(
+                f"Octave QSA cannot read the main KV cache strides {kv_cache.stride()}"
+            )
+        device = query.device
+        num_rows = query.shape[0]
+        q = query.view(num_rows, self.num_heads, self.head_size)
+        o = out.view(num_rows, self.num_heads, self.head_size)
+        signs = self._octave_sign_bits(device)
+        ids = block_ids if block_ids.dtype == torch.int32 else block_ids.to(torch.int32)
+        if ids.stride(-1) != 1:
+            ids = ids.contiguous()
+        # The kernel reads int32 or int64 positions (no cast per layer and step).
+        pos = (
+            positions
+            if positions.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            else positions.to(torch.int32)
+        )
+        req = token_to_req.to(torch.int32)
+        bt = (
+            block_table
+            if block_table.dtype == torch.int32
+            else block_table.to(torch.int32)
+        )
+        hkv = kv_cache.shape[1]
+        sms = num_compute_units(
+            device.index
+            if device.index is not None
+            else torch.accelerator.current_device_index()
+        )
+        gate = output_gate.view(num_rows, self.num_heads, self.head_size)
+        for r0 in range(0, num_rows, _OCTAVE_SPARSE_ROWS_PER_CALL):
+            r1 = min(num_rows, r0 + _OCTAVE_SPARSE_ROWS_PER_CALL)
+            n = r1 - r0
+            # one CTA per (query token, KV head, split): split long selections
+            # when there are few query tokens (decode / verify)
+            splits = max(
+                1,
+                min(_OCTAVE_SPARSE_MAX_SPLITS, sms // max(1, n * hkv)),
+            )
+            mid_o = torch.empty(
+                (n, self.num_heads, splits, self.head_size + 2),
+                dtype=torch.float32,
+                device=device,
+            )
+            self.octave_ops.octave_decode_sparse(
+                o[r0:r1],
+                q[r0:r1],
+                kv_cache,
+                ids[r0:r1],
+                pos[r0:r1],
+                req[r0:r1],
+                bt,
+                mid_o,
+                signs,
+                signs,
+                self.scale,
+                splits,
+                self.octave_fmt.kernel_code,
+                compress_ratio,
+                1,
+                gate[r0:r1],
+            )
+
     def attend(
         self,
         layer: torch.nn.Module,
@@ -761,9 +946,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "fp8",
             "fp8_e4m3",
             "nvfp4",
+            *_OCTAVE_CACHE_DTYPES,
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA requires a BF16, FP8-e4m3, NVFP4 or Octave main KV cache"
             )
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
@@ -857,13 +1043,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, model_config
         )
-        # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
+        # uint8 storage must hold e4m3, nvfp4 or Octave bytes (not fp8_e5m2).
         if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
             self.kv_cache_torch_dtype == torch.uint8
-            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
+            and self.kv_cache_dtype
+            not in ("fp8", "fp8_e4m3", "nvfp4", *_OCTAVE_CACHE_DTYPES)
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
+                "Qwen4Exp QSA requires BF16, FP8-e4m3, NVFP4 or Octave (uint8) cache "
+                "storage"
             )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
@@ -908,6 +1096,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.flashinfer_qsa_supported = (
             index_group is None
             and not self.impl.is_nvfp4
+            and not self.impl.is_octave
             and is_flashinfer_qsa_supported(
                 self.kv_cache_torch_dtype,
                 self.indexer.compress_ratio,
@@ -921,7 +1110,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels. FP8 caches need Triton fp8 support.
         self.use_fused_qsa_prepare = (
-            self.use_fused_qk_norm_rope_gate
+            not self.impl.is_octave
+            and self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
             and (
                 self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
@@ -988,7 +1178,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             topk_buffer_width=self.indexer.output_width,
             is_index_group_leader=True,
             state_content_bytes=(
-                2 * self.impl.cache_head_size if self.impl.is_nvfp4 else None
+                2 * self.impl.cache_head_size
+                if self.impl.is_nvfp4
+                else self.impl.octave_fmt.slot_bytes
+                if self.impl.is_octave
+                else None
             ),
         )
         return FullAttentionManager.layer_config(spec)
