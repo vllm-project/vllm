@@ -17,7 +17,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
-from vllm.model_executor.layers.fused_moe.moe_output import route_major_moe_output
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -34,6 +34,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
 )
+from vllm.triton_utils import tl, triton
 
 if TYPE_CHECKING:
     from aiter import ActivationType
@@ -520,6 +521,54 @@ def _ones(numel: int, device: torch.device) -> torch.Tensor:
     return torch.ones(numel, dtype=torch.float32, device=device)
 
 
+_ROUTE_BLOCK = 1024
+
+
+@triton.jit(do_not_specialize=["num_routes", "topk_ids_stride_m"])
+def _route_major_permuted_idx_kernel(
+    topk_ids,
+    expert_mask,
+    permuted_idx,
+    num_routes,
+    topk_ids_stride_m,
+    TOP_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    route = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = route < num_routes
+    ids = tl.load(
+        topk_ids + (route // TOP_K) * topk_ids_stride_m + route % TOP_K,
+        mask=valid,
+        other=-1,
+    )
+    local = ids >= 0
+    if expert_mask is not None:
+        local &= tl.load(expert_mask + tl.maximum(ids, 0), mask=valid, other=0) != 0
+    tl.store(permuted_idx + route, tl.where(local, route, -1), mask=valid)
+
+
+def _route_major_permuted_idx(
+    topk_ids: torch.Tensor, expert_mask: torch.Tensor | None
+) -> torch.Tensor:
+    """`[num_tokens, top_k]` int32: `t * top_k + k` for route (t, k), `-1` for
+    padding (`topk_ids < 0`) and for experts AITER's 0/1 mask puts elsewhere."""
+    num_tokens, top_k = topk_ids.shape
+    num_routes = num_tokens * top_k
+    permuted_idx = torch.empty(
+        num_tokens, top_k, dtype=torch.int32, device=topk_ids.device
+    )
+    _route_major_permuted_idx_kernel[(triton.cdiv(num_routes, _ROUTE_BLOCK),)](
+        topk_ids,
+        expert_mask,
+        permuted_idx,
+        num_routes,
+        topk_ids.stride(0),
+        TOP_K=top_k,
+        BLOCK=_ROUTE_BLOCK,
+    )
+    return permuted_idx
+
+
 def rocm_aiter_relu2_mxfp4_routes(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -877,15 +926,16 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         output: torch.Tensor,
     ) -> None:
         """Hand one unweighted row per route to the post-GEMM2 hook."""
-        num_tokens, top_k = topk_ids.shape
         # AITER takes the 0/1 expert mask, not the -1/local-slot map, and
         # leaves the rows of routes to other ranks zero.
-        unfinalized = route_major_moe_output(
-            routes.view(num_tokens, top_k, -1),
-            topk_weights,
-            topk_ids,
-            None,
-            expert_mask=expert_map,
+        unfinalized = UnfinalizedMoEOutput(
+            gemm2_permuted=routes.view(topk_ids.numel(), routes.shape[-1]),
+            expert_weights=topk_weights,
+            expanded_idx_to_permuted_idx=_route_major_permuted_idx(
+                topk_ids, expert_map
+            ),
+            route_major=True,
+            topk_ids=topk_ids,
         )
         self._run_post_gemm2_hook(unfinalized, output)
 

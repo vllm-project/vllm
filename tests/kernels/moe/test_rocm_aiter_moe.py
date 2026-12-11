@@ -996,6 +996,35 @@ def test_aiter_post_gemm2_hook_marks_remote_routes():
     torch.testing.assert_close(unfinalized.expanded_idx_to_permuted_idx, expected)
 
 
+@pytest.mark.parametrize("num_tokens", [1, 130, 1000])
+@pytest.mark.parametrize("use_mask", [False, True])
+@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
+def test_aiter_route_major_permuted_idx(num_tokens, use_mask, ids_dtype):
+    """Route (t, k) maps to `t * top_k + k`; padding routes and routes to
+    experts outside AITER's 0/1 mask map to `-1`, for strided `topk_ids` too."""
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        _route_major_permuted_idx,
+    )
+
+    num_experts, top_k = 64, 8
+    torch.manual_seed(num_tokens)
+    scores = torch.rand(num_tokens, num_experts, device="cuda")
+    topk_ids = scores.topk(top_k + 1, dim=-1).indices.to(ids_dtype)[:, :top_k]
+    topk_ids[::3] = -1
+    local = topk_ids >= 0
+    mask = None
+    if use_mask:
+        mask = torch.zeros(num_experts + 1, dtype=torch.int32, device="cuda")
+        mask[16:32] = 1
+        local &= mask[topk_ids.clamp(min=0)] == 1
+
+    idx = torch.arange(num_tokens * top_k, dtype=torch.int32, device="cuda")
+    expected = torch.where(local, idx.view(num_tokens, top_k), -1)
+    torch.testing.assert_close(
+        _route_major_permuted_idx(topk_ids, mask), expected, atol=0, rtol=0
+    )
+
+
 @pytest.mark.skipif(
     # AITER only ships an asm tkw1 build for CDNA 3/4 today; not an
     # architectural limit, so widen this if gfx1250 gets one too.
