@@ -69,6 +69,7 @@ class ToolCallSlot:
         "_streamed_joined",
         "extend_open_value",
         "open_value_streams",
+        "open_value_may_be_null",
         "_name_window",
         "_name_parts_seen",
         "_json_name",
@@ -80,11 +81,12 @@ class ToolCallSlot:
         self._args_parts: list[str] = []
         self._args_joined: str | None = ""
         self.name_sent: bool = False
-        self.string_keys: set[str] | None = None
+        self.string_keys: dict[str, bool | None] | None = None
         self._streamed_parts: list[str] = []
         self._streamed_joined: str | None = ""
         self.extend_open_value: ArgValueExtender | None = None
         self.open_value_streams: bool = False
+        self.open_value_may_be_null: bool = False
         self._name_window = ""
         self._name_parts_seen = 0
         self._json_name: str | None = None
@@ -144,6 +146,9 @@ class ParserEngine(Parser):
     """
 
     _streaming_engine_cls: type[StreamingParserEngine] = StreamingParserEngine
+    # Whether string values of keys missing from the tool schema may stream.
+    # Enable only when the arg converter never retypes or renames such keys.
+    _stream_undeclared_string_args: bool = False
 
     def __init__(
         self,
@@ -390,22 +395,28 @@ class ParserEngine(Parser):
 
     @staticmethod
     def _safe_arg_prefix(
-        json_str: str, string_keys: set[str] | None = None
-    ) -> tuple[str, bool]:
+        json_str: str,
+        string_keys: dict[str, bool | None] | None = None,
+        stream_undeclared: bool = False,
+    ) -> tuple[str, bool, bool]:
         """Return the prefix of *json_str* up to the last top-level value.
 
         Middle values (followed by a comma) are stable across streaming
         ticks and included.  The trailing value is excluded for non-string
         values because type coercion may change its serialised form between
         ticks, which would violate the `startswith(prev)` prefix invariant.
-        String values for keys in `string_keys` are prefix-stable, so stream
-        their unterminated content instead of buffering long arguments until
-        the closing tag arrives.
+        String values for keys `string_keys` maps to `False` are prefix-stable,
+        so stream their unterminated content instead of buffering long
+        arguments until the closing tag arrives.  A nullable key (mapped to
+        `True`) is held while its value can still become `null`; a key mapped
+        to `None` is held.  Keys missing from `string_keys` stream only with
+        `stream_undeclared`.
 
         Also returns whether the returned prefix stops inside that trailing
         string, so streamed text may be appended to it.  This holds even when
         *json_str* closes the string: converters serialise an open raw value
-        as a closed JSON string.
+        as a closed JSON string.  The last element reports that a nullable
+        value was held, so the next delta should reconvert it.
         """
         last_colon = -1
         last_key: str | None = None
@@ -438,15 +449,25 @@ class ParserEngine(Parser):
                 last_key = pending_key
                 pending_key = None
         if last_colon < 0:
-            return "", False
+            return "", False, False
         end = last_colon + 1
         while end < len(json_str) and json_str[end] in (" ", "\t", "\n", "\r"):
             end += 1
+        policy: bool | None = False
+        if string_keys is not None:
+            policy = (
+                None
+                if last_key is None
+                else string_keys.get(last_key, False if stream_undeclared else None)
+            )
+        nullable = policy is True
         if end >= len(json_str) or json_str[end] != '"':
-            return json_str[:end], False
-        if string_keys is not None and last_key not in string_keys:
-            return json_str[:end], False
+            # A nullable value coerced to `null` may still grow into a string.
+            return json_str[:end], False, nullable and json_str.startswith("null", end)
+        if policy is None:
+            return json_str[:end], False, False
 
+        close = len(json_str)
         escape = False
         for i in range(end + 1, len(json_str)):
             c = json_str[i]
@@ -457,25 +478,38 @@ class ParserEngine(Parser):
                 escape = True
                 continue
             if c == '"':
-                return json_str[:i], True
-        return json_str, True
+                close = i
+                break
+        if nullable:
+            try:
+                value = json.loads(json_str[end:close] + '"')
+            except json.JSONDecodeError:
+                value = None
+            if value is not None and "null".startswith(value.strip(" \t\n\r").lower()):
+                return json_str[:end], False, True
+        return json_str[:close], True, False
 
     @staticmethod
-    def _streamable_string_keys(properties: dict) -> set[str] | None:
-        """Return keys whose trailing string values can safely stream.
+    def _streamable_string_keys(properties: dict) -> dict[str, bool | None] | None:
+        """Map declared keys to how their trailing string values stream.
 
         `None` means there is no schema, so all string values keep their
         JSON representation as strings.  With a schema, only fields that can
         remain strings are safe to emit before the value is closed; fields
-        coerced to bool/number/null/object/array may serialize differently.
+        coerced to bool/number/object/array may serialize differently and
+        map to `None`.  A nullable string only becomes `null` for the text
+        `null`, so it maps to `True` and streams once its value cannot be
+        that; a plain string maps to `False`.
         """
         if not properties:
             return None
 
-        streamable: set[str] = set()
+        streamable: dict[str, bool | None] = {}
         for key, schema in properties.items():
-            if set(extract_types_from_schema(schema)) == {"string"}:
-                streamable.add(key)
+            types = set(extract_types_from_schema(schema))
+            streamable[key] = (
+                "null" in types if types in ({"string"}, {"string", "null"}) else None
+            )
         return streamable
 
     def _fix_arg_types(self, args_json: str, func_name: str) -> str:
@@ -1160,7 +1194,11 @@ class ParserEngine(Parser):
                 slot.append_streamed(diff)
                 return diff
             slot.extend_open_value = None
-        elif structural is not None and structural.isdisjoint(raw_delta):
+        elif (
+            structural is not None
+            and not slot.open_value_may_be_null
+            and structural.isdisjoint(raw_delta)
+        ):
             return None
 
         try:
@@ -1177,7 +1215,10 @@ class ParserEngine(Parser):
             current_json = self._fix_arg_types(current_json, slot.name)
 
         prev = slot.streamed_json
-        safe_json, value_streams = self._safe_arg_prefix(current_json, slot.string_keys)
+        safe_json, value_streams, may_be_null = self._safe_arg_prefix(
+            current_json, slot.string_keys, self._stream_undeclared_string_args
+        )
+        slot.open_value_may_be_null = may_be_null
 
         if not safe_json:
             self._hold_open_value(slot)
@@ -1191,7 +1232,7 @@ class ParserEngine(Parser):
             return None
 
         slot.streamed_json = safe_json
-        if self._arg_value_extender is not None:
+        if self._arg_value_extender is not None and not may_be_null:
             # Deltas that only extend the open value skip the conversion above.
             slot.extend_open_value = self._arg_value_extender(slot.args)
             slot.open_value_streams = value_streams

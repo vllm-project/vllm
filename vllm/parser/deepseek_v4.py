@@ -325,6 +325,8 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
 
 class DeepSeekV4Parser(ParserEngine):
     parser_config = staticmethod(deepseek_v4_config)
+    # The DSML converter keeps undeclared values as typed.
+    _stream_undeclared_string_args = True
 
     def __init__(
         self,

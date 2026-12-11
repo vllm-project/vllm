@@ -263,13 +263,10 @@ def test_partial_tag_after_gt_is_held_back(partial_tag):
     assert config.arg_value_extender(raw) is None
 
 
-def test_long_string_argument_streams_before_close():
-    # Regression for #52846: a string body has no ">" so it used to be
-    # buffered until the closing parameter tag arrived.
-    body = "A" * 4096
+def _stream_text_argument(body, schema, chunk_size, name="text"):
     text = (
         '<｜DSML｜ calls>\n<｜DSML｜ invoke name="emit">\n'
-        f'<｜DSML｜ parameter name="text" string="true">{body}'
+        f'<｜DSML｜ parameter name="{name}" string="true">{body}'
         "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
     )
     tools = [
@@ -279,7 +276,7 @@ def test_long_string_argument_streams_before_close():
                 "name": "emit",
                 "parameters": {
                     "type": "object",
-                    "properties": {"text": {"type": "string"}},
+                    "properties": {"text": schema},
                 },
             },
         }
@@ -287,14 +284,69 @@ def test_long_string_argument_streams_before_close():
     tokenizer, tokens = tokenizer_for(text, False)
     parser = parser_for(tokenizer, {"thinking": False})
     results = replay_streaming(
-        parser, tokens, chunk_size=32, finished_on_last=True, tools=tools
+        parser, tokens, chunk_size=chunk_size, finished_on_last=True, tools=tools
     )
-    arg_chunks = [
+    return [
         tool_call.function.arguments
         for result in results
         if result
         for tool_call in result.tool_calls or []
         if tool_call.function and tool_call.function.arguments
     ]
+
+
+_NULLABLE_STRING_SCHEMAS = [
+    {"type": ["string", "null"]},
+    {"anyOf": [{"type": "string"}, {"type": "null"}]},
+]
+
+
+@pytest.mark.parametrize(
+    ("schema", "name"),
+    [
+        ({"type": "string"}, "text"),
+        *((schema, "text") for schema in _NULLABLE_STRING_SCHEMAS),
+        ({"type": "string"}, "undeclared"),
+    ],
+    ids=["string", "string_or_null", "any_of_string_null", "undeclared_key"],
+)
+def test_long_string_argument_streams_before_close(schema, name):
+    # Regression for #52846 and #70614: a string body has no ">" so it used
+    # to be buffered until the closing parameter tag arrived.
+    body = "A" * 4096
+    arg_chunks = _stream_text_argument(body, schema, chunk_size=32, name=name)
     assert len(arg_chunks) > len(body) // 64
+    assert json.loads("".join(arg_chunks)) == {name: body}
+
+
+@pytest.mark.parametrize(
+    "schema", _NULLABLE_STRING_SCHEMAS, ids=["string_or_null", "any_of_string_null"]
+)
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("null", None),
+        ("NULL", None),
+        (" null\n", " null\n"),
+        ("nul", "nul"),
+        ("nullable", "nullable"),
+    ],
+)
+def test_nullable_string_argument_streams_valid_json(schema, body, expected):
+    # A nullable value must not stream as a string while it can still
+    # become `null`.
+    arg_chunks = _stream_text_argument(body, schema, chunk_size=1)
+    assert json.loads("".join(arg_chunks)) == {"text": expected}
+
+
+@pytest.mark.parametrize(
+    "schema", _NULLABLE_STRING_SCHEMAS, ids=["string_or_null", "any_of_string_null"]
+)
+def test_nullable_string_streams_once_it_cannot_be_null(schema):
+    # A chunk ending exactly at `null` coerces the value to JSON `null`; the
+    # next character makes it a string again, which must start streaming.
+    body = "null" + "A" * 512
+    arg_chunks = _stream_text_argument(body, schema, chunk_size=1)
+    assert len(arg_chunks) > len(body) // 2
+    assert max(map(len, arg_chunks)) < 16
     assert json.loads("".join(arg_chunks)) == {"text": body}
