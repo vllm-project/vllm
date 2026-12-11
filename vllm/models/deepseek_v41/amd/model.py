@@ -93,7 +93,7 @@ from vllm.models.deepseek_v41.amd.mono_decode import flush as mono_flush
 from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
-from vllm.platforms.rocm import on_gfx942
+from vllm.platforms.rocm import on_gfx942, on_gfx1250
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -515,9 +515,10 @@ class DeepseekV4DecoderLayer(nn.Module):
                 # First layer: the stream is the embedding broadcast to hc
                 # copies and the identity pre-mix selects copy 0.
                 residual = x.unsqueeze(1).expand(-1, self.hc_mult, -1).contiguous()
-                # gfx942 projects the expanded residual with the unfolded hc_attn_fn,
-                # which AITER takes; the equal hc copies only reorder the additions.
-                unfolded = on_gfx942()
+                # gfx942 and gfx1250 project the expanded residual with the unfolded
+                # hc_attn_fn, which AITER takes; the equal hc copies only reorder
+                # the additions.
+                unfolded = on_gfx942() or on_gfx1250()
                 if not unfolded:
                     assert self.hc_attn_fn_broadcast is not None
                 residual, post_mix, res_mix, x, attn_pre = mhc_pre(
