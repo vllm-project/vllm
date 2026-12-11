@@ -18,6 +18,7 @@ from openai.types.responses import (
     ResponseReasoningItem,
     ResponseReasoningTextDeltaEvent,
     ResponseReasoningTextDoneEvent,
+    ResponseStatus,
     ResponseTextConfig,
     ResponseTextDeltaEvent,
 )
@@ -59,6 +60,7 @@ from vllm.entrypoints.openai.responses.context import (
 from vllm.entrypoints.openai.responses.protocol import (
     ResponseCompletedEvent,
     ResponseCreatedEvent,
+    ResponseFailedEvent,
     ResponseIncompleteEvent,
     ResponseRawMessageAndToken,
     ResponsesRequest,
@@ -2707,3 +2709,190 @@ async def test_streaming_parallel_tool_calls(
         if event.type == "response.output_item.done"
     ] == args[:num_calls]
     assert [item.arguments for item in events[-1].response.output] == args[:num_calls]
+
+
+def _make_stored_response(
+    response_id: str, status: ResponseStatus = "completed"
+) -> ResponsesResponse:
+    request = ResponsesRequest(request_id=response_id, input="test")
+    return ResponsesResponse.from_request(
+        request=request,
+        sampling_params=SamplingParams(max_tokens=1),
+        model_name="test-model",
+        created_time=0,
+        output=[],
+        status=status,
+    )
+
+
+class TestBoundedResponsesStore:
+    def _make_bounded_serving(
+        self, monkeypatch: pytest.MonkeyPatch, max_entries: int = 2
+    ) -> OpenAIServingResponses:
+        monkeypatch.setattr(envs, "VLLM_ENABLE_RESPONSES_API_STORE", True)
+        monkeypatch.setattr(envs, "VLLM_RESPONSES_API_STORE_MAX_ENTRIES", max_entries)
+        return _make_serving_instance()
+
+    @pytest.mark.asyncio
+    async def test_lru_evicts_related_stores_together(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        serving = self._make_bounded_serving(monkeypatch, max_entries=2)
+        for rid in ("resp-1", "resp-2", "resp-3"):
+            serving.event_store[rid] = (deque(), asyncio.Event())
+            await serving._store_response(
+                _make_stored_response(rid, "completed"),
+                messages=[{"role": "user", "content": rid}],
+            )
+
+        expected = {"resp-2", "resp-3"}
+        assert set(serving.response_store) == expected
+        assert set(serving.msg_store) == expected
+        assert set(serving.event_store) == expected
+
+    @pytest.mark.asyncio
+    async def test_retrieve_refreshes_lru_order(self, monkeypatch: pytest.MonkeyPatch):
+        serving = self._make_bounded_serving(monkeypatch, max_entries=2)
+        for rid in ("resp-1", "resp-2"):
+            await serving._store_response(
+                _make_stored_response(rid, "completed"),
+                messages=[{"role": "user", "content": rid}],
+            )
+
+        res = await serving.retrieve_responses(
+            "resp-1", starting_after=None, stream=False
+        )
+        assert isinstance(res, ResponsesResponse)
+
+        await serving._store_response(
+            _make_stored_response("resp-3", "completed"),
+            messages=[{"role": "user", "content": "resp-3"}],
+        )
+        assert set(serving.response_store) == {"resp-1", "resp-3"}
+        assert set(serving.msg_store) == {"resp-1", "resp-3"}
+
+    @pytest.mark.asyncio
+    async def test_active_responses_protected_and_evicted_on_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        serving = self._make_bounded_serving(monkeypatch, max_entries=1)
+        await serving._store_response(
+            _make_stored_response("queued-1", "queued"), messages=[]
+        )
+        await serving._store_response(
+            _make_stored_response("prog-1", "in_progress"), messages=[]
+        )
+        await serving._store_response(
+            _make_stored_response("done-1", "completed"), messages=[]
+        )
+        await serving._store_response(
+            _make_stored_response("done-2", "completed"), messages=[]
+        )
+        assert set(serving.response_store) == {"queued-1", "prog-1", "done-2"}
+
+        reader_started = asyncio.Event()
+        allow_failure = asyncio.Event()
+
+        async def _crashing_stream(*args, **kwargs):
+            reader_started.set()
+            await allow_failure.wait()
+            if False:
+                yield
+            raise RuntimeError("background stream failure")
+
+        serving.responses_stream_generator = _crashing_stream  # type: ignore[method-assign]
+        req = ResponsesRequest(
+            request_id="queued-1", input="hi", stream=True, background=True, store=True
+        )
+        producer = asyncio.create_task(serving._run_background_request_stream(req))
+        await reader_started.wait()
+
+        async def _read_stream():
+            return [
+                ev
+                async for ev in serving.responses_background_stream_generator(
+                    "queued-1"
+                )
+            ]
+
+        reader = asyncio.create_task(_read_stream())
+        await asyncio.sleep(0)
+        allow_failure.set()
+
+        with pytest.raises(RuntimeError, match="background stream failure"):
+            await producer
+        events = await asyncio.wait_for(reader, timeout=2.0)
+
+        assert len(events) == 1
+        assert isinstance(events[0], ResponseFailedEvent)
+        assert events[0].type == "response.failed"
+        assert events[0].sequence_number == 0
+        assert events[0].response.id == "queued-1"
+        assert events[0].response.status == "failed"
+        assert serving.response_store["queued-1"].status == "failed"
+        assert set(serving.response_store) == {"prog-1", "queued-1"}
+        assert "done-2" not in serving.msg_store
+
+    @pytest.mark.asyncio
+    async def test_disconnected_stream_leaves_no_orphan_msg_store(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        serving = self._make_bounded_serving(monkeypatch, max_entries=10)
+        request = ResponsesRequest(
+            request_id="resp-disc", input="hello", stream=True, store=True
+        )
+
+        async def _slow_processor(*args, **kwargs):
+            await asyncio.sleep(10)
+            if False:
+                yield
+
+        serving._process_simple_streaming_events = _slow_processor  # type: ignore[method-assign]
+        gen = serving.responses_stream_generator(
+            request=request,
+            sampling_params=SamplingParams(max_tokens=16),
+            result_generator=_empty_context_generator(),
+            context=SimpleContext(),
+            model_name="test-model",
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(request_id=request.request_id),
+            stored_messages=[{"role": "user", "content": "hello"}],
+        )
+        first = await anext(gen)
+        assert first.type == "response.created"
+        await gen.aclose()
+
+        assert "resp-disc" not in serving.msg_store
+        assert "resp-disc" not in serving.response_store
+
+    @pytest.mark.asyncio
+    async def test_completed_request_commits_response_and_messages_together(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        serving = self._make_bounded_serving(monkeypatch, max_entries=10)
+        request = ResponsesRequest(
+            request_id="resp-ok", input="hello", stream=False, store=True
+        )
+        context = SimpleContext()
+        context.append_output(_make_request_output("world", [1]))
+        msgs = [{"role": "user", "content": "hello"}]
+
+        res = await serving.responses_full_generator(
+            request=request,
+            sampling_params=SamplingParams(max_tokens=16),
+            result_generator=_empty_context_generator(),
+            context=context,
+            model_name="test-model",
+            tokenizer=MagicMock(),
+            request_metadata=RequestResponseMetadata(request_id=request.request_id),
+            stored_messages=msgs,
+        )
+        assert isinstance(res, ResponsesResponse)
+        assert serving.response_store["resp-ok"] is res
+        assert serving.msg_store["resp-ok"] == msgs
+
+    def test_invalid_max_store_entries_raises(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(envs, "VLLM_ENABLE_RESPONSES_API_STORE", True)
+        monkeypatch.setattr(envs, "VLLM_RESPONSES_API_STORE_MAX_ENTRIES", 0)
+        with pytest.raises(ValueError, match="VLLM_RESPONSES_API_STORE_MAX_ENTRIES"):
+            _make_serving_instance()
