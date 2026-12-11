@@ -111,6 +111,15 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> 
         );
     }
 
+    // TODO: return the scores on the generate API too. Render validates the
+    // request it returns here as well.
+    if request.sampling_params.inner.return_activation_scores {
+        bail_invalid_request!(
+            param = "return_activation_scores",
+            "`return_activation_scores` is not supported on the generate and render APIs."
+        );
+    }
+
     Ok(())
 }
 
@@ -128,6 +137,14 @@ mod tests {
             "sampling_params": {}
         }))
         .expect("parse request")
+    }
+
+    #[test]
+    fn validate_request_rejects_return_activation_scores() {
+        let mut request = base_request();
+        request.sampling_params.inner.return_activation_scores = true;
+        assert!(validate_request(&request).is_err());
+        assert!(validate_request(&base_request()).is_ok());
     }
 
     #[test]

@@ -439,6 +439,7 @@ mod tests {
                 sampling_mask: Some(SamplingMask {
                     rows: vec![vec![token_id]],
                 }),
+                activation_scores: None,
             },
             finished: finished.map(Box::new),
         };

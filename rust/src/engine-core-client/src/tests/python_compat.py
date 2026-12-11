@@ -49,6 +49,7 @@ class EngineCoreSamplingParams(msgspec.Struct, dict=True, omit_defaults=True):
     _eos_token_id: int | None = None
     _all_stop_token_ids: set[int] = set()
     routed_experts_prompt_start: int = 0
+    return_activation_scores: bool = False
     output_kind: RequestOutputKind = RequestOutputKind.DELTA
 
 
@@ -140,6 +141,7 @@ class EngineCoreOutput(
     error: RequestError | None = None
     watermarking: bool | None = None
     aux_objects: list[tuple[str, int, int]] | None = None
+    new_activation_scores: object | None = None
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):
@@ -193,6 +195,7 @@ request = EngineCoreRequest(
         _eos_token_id=151645,
         _all_stop_token_ids={151643, 151645},
         routed_experts_prompt_start=1,
+        return_activation_scores=True,
         output_kind=RequestOutputKind.FINAL_ONLY,
     ),
     pooling_params=None,
@@ -305,6 +308,13 @@ outputs = EngineCoreOutputs(
                 np.arange(4, dtype=np.uint8).reshape(2, 1, 2).dtype.str,
                 [2, 1, 2],
                 msgspec.msgpack.Ext(3, np.arange(4, dtype=np.uint8).tobytes()),
+            ],
+            new_activation_scores=[
+                np.dtype(np.float32).str,
+                [2, 2],
+                msgspec.msgpack.Ext(
+                    3, np.array([[0.25, 0.3], [-1.5, 2.0]], np.float32).tobytes()
+                ),
             ],
         )
     ],
@@ -577,6 +587,7 @@ class EngineCoreReadyResponse:
     config_hash: str | None = None
     enable_expert_parallel: bool = False
     supports_prompt_logprobs: bool = True
+    supports_activation_scores: bool = False
     allow_missing_mm_embeddings: bool = False
     is_kv_consumer: bool = False
     writes_aux_objects: bool = False
@@ -634,6 +645,7 @@ ready_response = EngineCoreReadyResponse(
     config_hash="0123456789",
     enable_expert_parallel=True,
     supports_prompt_logprobs=False,
+    supports_activation_scores=True,
     allow_missing_mm_embeddings=True,
     is_kv_consumer=True,
     writes_aux_objects=True,
