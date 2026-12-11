@@ -122,3 +122,32 @@ def test_reasoning(
 
     assert reasoning == param_dict["reasoning"]
     assert content == param_dict["content"]
+
+
+def test_streaming_delta_with_think_end_through_response_end(ernie45_tokenizer):
+    """One multi-token delta (spec decode, stream_interval > 1) carrying
+    </think> through </response> must stream the same content as
+    non-streaming extraction, and end detection must agree."""
+    parser = ReasoningParserManager.get_reasoning_parser(parser_name)(ernie45_tokenizer)
+    previous_text = "abc\n"
+    delta_text = "</think>\n\n<response>\ndef\n</response>\n"
+    previous_ids = ernie45_tokenizer.encode(previous_text, add_special_tokens=False)
+    delta_ids = ernie45_tokenizer.encode(delta_text, add_special_tokens=False)
+    current_ids = previous_ids + delta_ids
+
+    delta = parser.extract_reasoning_streaming(
+        previous_text,
+        previous_text + delta_text,
+        delta_text,
+        previous_ids,
+        current_ids,
+        delta_ids,
+    )
+
+    _, content = parser.extract_reasoning(previous_text + delta_text, request=None)
+    assert content == "\ndef\n"
+    assert delta.content == content
+    assert not delta.reasoning
+    assert not parser.is_reasoning_end(previous_ids)
+    assert parser.is_reasoning_end(current_ids)
+    assert parser.is_reasoning_end_streaming(current_ids, delta_ids)
