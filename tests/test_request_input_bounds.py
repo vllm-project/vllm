@@ -47,6 +47,7 @@ def prompt_embeds_processor():
     model_config = Mock(
         max_model_len=16,
         max_logprobs=20,
+        max_prompt_logprobs=None,
         logits_processors=None,
         is_diffusion=False,
         return_sampling_mask=False,

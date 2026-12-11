@@ -60,6 +60,8 @@ pub struct RenderConfig {
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     pub max_model_len: Option<u32>,
     pub max_logprobs: Option<i32>,
+    /// Prompt-specific cap; zero disables prompt scoring.
+    pub max_prompt_logprobs: Option<i32>,
     /// LoRA adapters whose names are accepted as the request model. Rendering
     /// does not depend on adapter weights, so they are not loaded.
     pub lora_modules: Vec<LoraModulePath>,
@@ -83,6 +85,9 @@ impl RenderConfig {
     pub fn validate(&self, registry: &ModelRegistry) -> Result<()> {
         registry.validate_renderer_selection(&self.renderer)?;
         registry.validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
+        if self.max_prompt_logprobs.is_some_and(|cap| cap < -1) {
+            bail!("max_prompt_logprobs must be non-negative or -1");
+        }
         if self.max_logprobs.is_some_and(|value| value < -1) {
             bail!("max_logprobs must be non-negative or -1");
         }
@@ -250,7 +255,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
     }
     let max_model_len = config.max_model_len.unwrap_or(u32::MAX);
     let text = TextRequestProcessor::new(loaded.text_backend, max_model_len)
-        .with_max_logprobs(config.max_logprobs);
+        .with_logprob_limits(config.max_logprobs, config.max_prompt_logprobs);
     let chat = ChatRequestProcessor::new(loaded.chat_backend, model_dtype, config.max_model_len)
         .with_tool_strict_level(config.tool_strict_level)
         .with_reasoning_effort_map(
@@ -371,6 +376,7 @@ mod tests {
             chat_template_content_format: ChatTemplateContentFormatOption::Auto,
             max_model_len: Some(128),
             max_logprobs: None,
+            max_prompt_logprobs: None,
             lora_modules: Vec::new(),
             language_model_only: false,
             dtype: None,
