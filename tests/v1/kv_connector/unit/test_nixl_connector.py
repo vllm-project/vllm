@@ -5025,25 +5025,22 @@ def test_transfer_mode_changes_compatibility_hash():
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("mode", ["pull", "push"])
-def test_mamba_checkpoint_backoff_compatibility_hash(mode):
+@pytest.mark.parametrize("key", ["mamba_checkpoint_backoff", "rebuild_sliding_window"])
+def test_prefill_cut_compatibility_hash(mode, key):
     # Push mode registers D's blocks at the cut D mirrors before P computes, so
-    # the handshake must reject a P and D that disagree on the Mamba checkpoint
-    # backoff. Pull mode follows P's count, and the default leaves the hash as
-    # it was.
+    # the handshake must reject a P and D that disagree on a setting that moves
+    # it (the Mamba checkpoint backoff, the SWA replay's one-token backoff).
+    # Pull mode follows P's count, and the default leaves the hash as it was.
     default_hash = compute_nixl_compatibility_hash(
         create_vllm_config(), "FLASH_ATTN", transfer_mode=mode
     )
     off_hash = compute_nixl_compatibility_hash(
-        create_vllm_config(
-            kv_connector_extra_config={"mamba_checkpoint_backoff": False}
-        ),
+        create_vllm_config(kv_connector_extra_config={key: False}),
         "FLASH_ATTN",
         transfer_mode=mode,
     )
     on_hash = compute_nixl_compatibility_hash(
-        create_vllm_config(
-            kv_connector_extra_config={"mamba_checkpoint_backoff": True}
-        ),
+        create_vllm_config(kv_connector_extra_config={key: True}),
         "FLASH_ATTN",
         transfer_mode=mode,
     )

@@ -14,11 +14,28 @@ from tests.v1.kv_connector.unit.utils import (
     MockKVConnector,
     create_model_runner_output,
 )
+from vllm.config import (
+    CacheConfig,
+    KVTransferConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
+from vllm.models.deepseek_v4.compressor import (
+    CompressorStateCache,
+    dsv4_swa_replay_enabled,
+)
+from vllm.platforms import current_platform
+from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     MLAAttentionSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
@@ -240,6 +257,67 @@ def test_state_rebuilt_by_replay_is_not_prefix_cached():
     second_state = scheduler.kv_cache_manager.get_blocks(second.request_id).blocks[2]
     live = [b for b in second_state if not b.is_null]
     assert live and not {b.block_id for b in live} & {b.block_id for b in first_state}
+
+
+@pytest.mark.parametrize("rebuild_sliding_window", [True, False])
+def test_deepseek_v4_replays_when_the_connector_asks(rebuild_sliding_window):
+    """When the KV connector asks (here NIXL with `rebuild_sliding_window`),
+    DeepSeek-V4 on CUDA and ROCm keeps its SWA cache and compressor states out
+    of prefix caching, so the 256-token compressed KV alone decides a hit.
+    Otherwise, and on other platforms, every group stays prefix-cacheable, at a
+    4-token hash unit."""
+    cache_config = CacheConfig(
+        block_size=256, cache_dtype="fp8_ds_mla", enable_prefix_caching=True
+    )
+    vllm_config = VllmConfig(
+        cache_config=cache_config,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"rebuild_sliding_window": True}
+            if rebuild_sliding_window
+            else {},
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        layers = [
+            DeepseekV4SWACache(
+                head_dim=512,
+                window_size=128,
+                dtype=torch.uint8,
+                prefix="swa",
+                cache_config=cache_config,
+                bounded_replay=dsv4_swa_replay_enabled(vllm_config),
+            ),
+            CompressorStateCache(2048, torch.float32, compress_ratio=4, prefix="c4"),
+            CompressorStateCache(
+                1024, torch.float32, compress_ratio=128, prefix="c128"
+            ),
+        ]
+    compressed = FullAttentionManager.layer_config(
+        MLAAttentionSpec(
+            block_size=256, num_kv_heads=1, head_size=512, dtype=torch.uint8
+        )
+    )
+    layer_configs = [compressed] + [x.get_kv_cache_config(vllm_config) for x in layers]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({f"layer{i}": layer_config})
+            for i, layer_config in enumerate(layer_configs)
+        ],
+    )
+
+    replay = rebuild_sliding_window and current_platform.is_cuda_alike()
+    assert kv_cache_config.prefix_cacheable_group_ids == (
+        (0,) if replay else (0, 1, 2, 3)
+    )
+    # Group block sizes 256, 64, 4, 8: without replay their GCD is the hash unit.
+    assert resolve_kv_cache_block_sizes(kv_cache_config, vllm_config) == (
+        256,
+        256 if replay else 4,
+    )
 
 
 def test_replay_only_chunks_make_progress():

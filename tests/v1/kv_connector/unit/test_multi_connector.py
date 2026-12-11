@@ -1546,6 +1546,39 @@ def test_multi_connector_role_follows_children(
     assert config.is_kv_producer is producer
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("child_extras", "expected"),
+    [
+        ([{}], False),
+        ([{"rebuild_sliding_window": True}], True),
+        ([{"rebuild_sliding_window": True}, {}], False),
+    ],
+    ids=["nixl-off", "nixl-on", "multi-one-child-off"],
+)
+def test_nixl_requests_sliding_window_replay(child_extras, expected):
+    """NIXL asks for SWA bounded replay only with `rebuild_sliding_window`;
+    a MultiConnector asks only if every child does."""
+    children = [
+        {
+            "kv_connector": "NixlConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": extra,
+        }
+        for extra in child_extras
+    ]
+    if len(children) == 1:
+        config = KVTransferConfig(**children[0])
+    else:
+        config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": children},
+        )
+    connector_cls = KVConnectorFactory.get_connector_class(config)
+    assert connector_cls.requests_sliding_window_replay(config) is expected
+
+
 @pytest.mark.parametrize("multi", [False, True])
 @pytest.mark.parametrize(
     ("kv_role", "bidirectional", "expected"),

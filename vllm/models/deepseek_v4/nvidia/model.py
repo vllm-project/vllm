@@ -77,6 +77,10 @@ from vllm.models.common.ops.sequence_parallel import (
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.common.eplb_util import collect_moe_layers
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
+from vllm.models.deepseek_v4.compressor import (
+    dsv4_swa_replay_enabled,
+    dsv4_swa_replay_model_state_cls,
+)
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
     DeepseekV4FlashInferMLAAttention,
     DeepseekV4FlashInferSM120Attention,
@@ -1396,6 +1400,13 @@ class DeepseekV4ForCausalLM(
         )
 
         self.set_moe_parameters()
+        # SWA replay (a KV connector asks for it) needs the replay-aware model
+        # state, as on ROCm.
+        if dsv4_swa_replay_enabled(vllm_config):
+            self.get_model_state_cls = dsv4_swa_replay_model_state_cls
+
+    # No engram lookback; read by the replay model state.
+    token_lookback_depth = 0
 
     def set_moe_parameters(self) -> None:
         collect_moe_layers(

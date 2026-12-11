@@ -885,7 +885,11 @@ class CombineTopkSwaIndicesKernel(
                 left = 0
                 right = 0
             left_add = tl.maximum(left - (WINDOW_SIZE - 1), 0)
-            swa_start = tl.maximum(pos - (WINDOW_SIZE - 1) - left_add, 0)
+            # The gathered buffer holds SWA rows from gather_start only: SWA
+            # bounded replay keeps no window KV below a request's replay start.
+            swa_start = tl.maximum(
+                tl.maximum(pos - (WINDOW_SIZE - 1) - left_add, 0), gather_start
+            )
             swa_len = pos + right - swa_start + 1
 
             offset = tl.arange(0, PADDED_TOP_K)
@@ -1089,6 +1093,7 @@ def build_flashinfer_mixed_sparse_indices(
     prefill_right_visible: torch.Tensor | None = None,
     max_image_tokens: int = 0,
     num_rows: int | None = None,
+    replay_start: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build the FlashInfer DSV4 sparse-index matrix for decode-first batches.
 
@@ -1106,6 +1111,10 @@ def build_flashinfer_mixed_sparse_indices(
     variant), the SWA column region widens by `max_image_tokens` and prefill
     tokens inside an image span get a bidirectionally widened window; decode
     rows are padded with -1 across the extra columns.
+
+    `replay_start` ([num_reqs], SWA bounded replay; zeros when omitted)
+    lower-bounds every prefill token's window: positions below it hold no
+    window KV.
     """
     assert decode_swa_indices.dtype == torch.int32
     assert decode_swa_indices.dim() == 2
@@ -1150,6 +1159,8 @@ def build_flashinfer_mixed_sparse_indices(
     if compressed_block_table is None:
         compressed_block_table = swa_block_table
     assert compressed_block_table.dtype == torch.int32
+    if replay_start is None:
+        replay_start = torch.zeros_like(seq_lens)
     has_decode_compressed_lens = decode_compressed_topk_lens is not None
     if decode_compressed_topk_lens is None:
         decode_compressed_topk_lens = token_to_req_indices
@@ -1202,6 +1213,7 @@ def build_flashinfer_mixed_sparse_indices(
         query_start_loc,
         seq_lens,
         token_to_req_indices,
+        replay_start,
         swa_block_table,
         swa_block_size,
         swa_span,
@@ -1289,6 +1301,7 @@ class BuildFlashinferMixedSparseIndicesKernel(
         query_start_loc_ptr,
         seq_lens_ptr,
         token_to_req_indices_ptr,
+        replay_start_ptr,
         swa_block_table_ptr,
         swa_block_table_stride,
         swa_block_size,
@@ -1463,6 +1476,8 @@ class BuildFlashinferMixedSparseIndicesKernel(
             right = 0
         left_add = tl.maximum(left - (WINDOW_SIZE - 1), 0)
         swa_start_pos = tl.maximum(pos - (WINDOW_SIZE - 1) - left_add, 0)
+        # SWA bounded replay: no window KV exists below the request's replay start.
+        swa_start_pos = tl.maximum(swa_start_pos, tl.load(replay_start_ptr + req_idx))
         swa_len = pos + right - swa_start_pos + 1
         topk_len = tl.minimum((pos + 1) // COMPRESS_RATIO, TOP_K)
 
@@ -1646,6 +1661,7 @@ class BuildFlashinferMixedSparseIndicesKernel(
             query_start_loc=int32_ptr,
             seq_lens=int32_ptr,
             token_to_req_indices=int32_ptr,
+            replay_start=int32_ptr,
             swa_block_table=TritonWarmupTensor(torch.int32, shape=(1, 1)),
             swa_block_size=swa_block_size,
             swa_block_span=1,
@@ -1685,6 +1701,7 @@ class BuildFlashinferMixedSparseIndicesKernel(
         query_start_loc: torch.Tensor,
         seq_lens: torch.Tensor,
         token_to_req_indices: torch.Tensor,
+        replay_start: torch.Tensor,
         swa_block_table: torch.Tensor,
         swa_block_size: int,
         swa_block_span: int,

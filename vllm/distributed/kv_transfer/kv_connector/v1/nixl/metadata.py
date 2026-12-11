@@ -186,7 +186,8 @@ def compute_nixl_compatibility_hash(
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
-    - Push mode: the Mamba checkpoint backoff, when enabled
+    - Push mode: the Mamba checkpoint backoff and the sliding-window rebuild,
+      when enabled
 
     The transfer mode is included because the push (WRITE) and pull (READ)
     connectors use incompatible transfer protocols; a push connector and a
@@ -229,15 +230,15 @@ def compute_nixl_compatibility_hash(
         "transfer_mode": transfer_mode,
     }
     # Push mode registers the decoder's blocks at the cut it mirrors before the
-    # prefiller computes, so both must agree on the Mamba checkpoint backoff
-    # (pull mode follows the prefiller's count). Off, the hash is unchanged.
+    # prefiller computes, so both must agree on the settings that move the cut:
+    # the Mamba checkpoint backoff and the sliding-window rebuild (SWA bounded
+    # replay backs off one token). Pull mode follows the prefiller's count.
+    # Off, the hash is unchanged.
     kv_transfer_config = vllm_config.kv_transfer_config
-    if (
-        transfer_mode == "push"
-        and kv_transfer_config is not None
-        and kv_transfer_config.get_from_extra_config("mamba_checkpoint_backoff", False)
-    ):
-        factors["mamba_checkpoint_backoff"] = True
+    if transfer_mode == "push" and kv_transfer_config is not None:
+        for key in ("mamba_checkpoint_backoff", "rebuild_sliding_window"):
+            if kv_transfer_config.get_from_extra_config(key, False):
+                factors[key] = True
 
     compat_hash = hash_factors(factors)
     logger.debug(

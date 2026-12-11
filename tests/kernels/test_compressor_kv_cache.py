@@ -3607,3 +3607,42 @@ def test_v41_indexer_forward_q(quant_tuple):
         "use_fp4": False,
         "weights_out_dtype": torch.float32,
     }
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
+def test_save_partial_states_skips_the_null_block():
+    """Compressor states are never written to block 0, the null block that
+    every cache group overlays (SWA bounded replay maps tokens there)."""
+    from vllm.models.deepseek_v4.common.ops.save_partial_states import (
+        _SAVE_PARTIAL_STATES_KERNEL,
+    )
+
+    device = "cuda"
+    width, block_size, ratio = 64, 4, 4
+    # A pad, a slot in the null block, and slots in blocks 1 and 2.
+    slot_mapping = torch.tensor([-1, 1, 5, 10], dtype=torch.int64, device=device)
+    num_tokens = slot_mapping.numel()
+    kv = torch.randn(num_tokens, width, device=device)
+    score = torch.randn(num_tokens, width, device=device)
+    ape = torch.randn(ratio, width, device=device)
+    positions = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=device)
+    state_cache = torch.zeros(3, block_size, 2 * width, device=device)
+
+    _SAVE_PARTIAL_STATES_KERNEL(
+        kv=kv,
+        score=score,
+        ape=ape,
+        positions=positions,
+        state_cache=state_cache,
+        slot_mapping=slot_mapping,
+        block_size=block_size,
+        state_width=width,
+        compress_ratio=ratio,
+    )
+
+    expected = torch.zeros_like(state_cache)
+    for token, slot in ((2, 5), (3, 10)):
+        row = expected[slot // block_size, slot % block_size]
+        row[:width] = kv[token]
+        row[width:] = score[token] + ape[positions[token] % ratio]
+    torch.testing.assert_close(state_cache, expected)
