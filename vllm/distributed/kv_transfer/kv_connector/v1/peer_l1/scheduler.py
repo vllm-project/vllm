@@ -55,6 +55,7 @@ from .registry import (
     MANIFEST_VERSION,
     CandidateReplicas,
     Manifest,
+    ReplicaResolver,
     Resolver,
 )
 from .session import (
@@ -583,7 +584,7 @@ class PeerScheduler:
         self._replica: PlacementReplica | CandidateReplicas | None = None
         self._local_replica: PlacementReplica | None = None
         self._local_count = 0
-        self._resolver: Resolver | None = None
+        self._resolver: ReplicaResolver | None = None
         self._remote_version = 0
         self._members: list[PeerMemory] = []
         self._cleanup: CleanupQueue | None = None
@@ -646,6 +647,8 @@ class PeerScheduler:
 
     def _prefill_copies(self, peer_keys: list[bytes]) -> np.ndarray | None:
         if self._replica is None:
+            if self.peer_config.index_endpoint:
+                return None
             return np.zeros(len(peer_keys), dtype=np.uint8)
         return self._replica.try_query_any(peer_keys)
 
@@ -670,10 +673,6 @@ class PeerScheduler:
         ]
         self._ranks = [member.rank for member in peers]
         self._local_count = len(peers)
-        self._local_replica = PlacementReplica.for_members(
-            peers, self.peer_config.credential
-        )
-        self._replica = self._local_replica
         self._members = peers
         self._channels = [
             NativeOwnerChannel(
@@ -697,8 +696,16 @@ class PeerScheduler:
                 )
             ),
         )
-        if self.peer_config.instance_id and self.peer_config.seeds:
-            self._resolver = Resolver(self.peer_config, local, RPC_TIMEOUT_MS)
+        if self.peer_config.index_endpoint:
+            from .index import IndexResolver
+
+            self._resolver = IndexResolver(self.peer_config, local, peers)
+        else:
+            self._local_replica = PlacementReplica.for_members(peers, credential)
+            self._replica = self._local_replica
+            if self.peer_config.instance_id and self.peer_config.seeds:
+                self._resolver = Resolver(self.peer_config, local, RPC_TIMEOUT_MS)
+        if self._resolver is not None:
             self._resolver.start()
 
     def _adopt_remotes(self) -> None:
@@ -707,16 +714,12 @@ class PeerScheduler:
         snapshot = self._resolver.snapshot()
         if snapshot is None or snapshot.version == self._remote_version:
             return
-        for waiting in self._waiting.values():
-            if waiting.queued is not None and waiting.queued.peer >= self._local_count:
-                self._cancel_queued(waiting)
-            waiting.generations = {
-                p: g for p, g in waiting.generations.items() if p < self._local_count
-            }
+        first = 0 if snapshot.feed is not None else self._local_count
+        self._invalidate_waits(set(range(first, len(self._channels))))
         self._channels = self._channels[: self._local_count]
         self._ranks = self._ranks[: self._local_count]
         self._members = self._members[: self._local_count]
-        assert self.owner.native is not None and self._local_replica is not None
+        assert self.owner.native is not None
         assert self._cleanup is not None
         for member in snapshot.members:
             identity = f"{member.instance_id}/{member.rank}/{member.epoch}"
@@ -739,11 +742,30 @@ class PeerScheduler:
         self._control_backoffs = {
             key: until for key, until in self._control_backoffs.items() if key in active
         }
-        self._replica = CandidateReplicas(
-            self._local_replica, self._local_count, snapshot.instances
-        )
+        if snapshot.feed is not None:
+            self._replica = snapshot.feed
+        else:
+            assert self._local_replica is not None
+            self._replica = CandidateReplicas(
+                self._local_replica, self._local_count, snapshot.instances
+            )
         self._remote_version = snapshot.version
         self._resolver.acknowledge(snapshot.version)
+
+    def _feed_invalidations(self) -> None:
+        if self.peer_config.index_endpoint and isinstance(
+            self._replica, PlacementReplica
+        ):
+            invalid = self._replica.take_invalidations()
+            if invalid:
+                self._invalidate_waits(set(invalid))
+
+    def _invalidate_waits(self, peers: set[int]) -> None:
+        for waiting in self._waiting.values():
+            if waiting.queued is not None and waiting.queued.peer in peers:
+                self._cancel_queued(waiting)
+            for peer in waiting.generations.keys() & peers:
+                del waiting.generations[peer]
 
     def _local(self, block_hash: BlockHash, group: int, local_tokens: int) -> bool:
         pool = self.owner.pool
@@ -756,6 +778,12 @@ class PeerScheduler:
         )
 
     def get_stats(self) -> PeerL1Stats:
+        if (
+            self.peer_config.index_endpoint
+            and isinstance(self._replica, PlacementReplica)
+            and (frames := self._replica.take_feed_frames())
+        ):
+            self._stats.inc("feed_frames_applied", frames)
         return self._stats.clone_and_reset()
 
     def _cancel_queued(self, waiting: _Waiting | None) -> None:
@@ -861,7 +889,7 @@ class PeerScheduler:
             )
         except OwnerTransportError as error:
             if error.epoch_changed:
-                if self._resolver is not None:
+                if isinstance(self._resolver, Resolver):
                     self._resolver.invalidate(channel.endpoint)
             else:
                 self._control_backoffs[channel.endpoint, channel.epoch] = (
@@ -964,8 +992,12 @@ class PeerScheduler:
             self._cancel_queued(waiting)
             waiting.generations.clear()
             return None
+        generation = replica.generation(queued.peer)
+        self._feed_invalidations()
+        if waiting.queued is None:
+            return None
         if (
-            replica.generation(queued.peer) <= waiting.generations[queued.peer]
+            generation <= waiting.generations[queued.peer]
             and monotonic() < waiting.deadline
         ):
             return None, False
@@ -1046,6 +1078,8 @@ class PeerScheduler:
             )
             if retry is not None:
                 return retry
+        elif waiting is not None:
+            self._feed_invalidations()
         if waiting is not None and monotonic() >= waiting.deadline:
             return self._deadline_fallback(request, waiting)
         return _PeerMatch(self, request, local_tokens, replica, waiting, limit)
@@ -1123,6 +1157,7 @@ class PeerScheduler:
             else:
                 jobs.append(read.job)
         self._reads.clear()
+        self._feed_invalidations()
         self._adopt_remotes()
         self.owner.apply_owner_actions()
         self.decode.finish_step(self.owner.native)
@@ -1145,7 +1180,7 @@ class PeerScheduler:
         self.owner.publish_completed(meta.completed_step)
 
     def _update_cooldowns(self, meta: PeerWorkerMetadata) -> None:
-        if self._resolver is not None:
+        if isinstance(self._resolver, Resolver):
             for endpoint in meta.failed_peers:
                 self._resolver.invalidate(endpoint)
         for endpoint, acquired_before in meta.successful_peers.items():
@@ -1211,6 +1246,7 @@ class PeerScheduler:
         self.owner.stop_wakeup()
         for request_id in self._reads.keys() | self._waiting.keys():
             self.finished(request_id)
+        self._replica = None
         if self._resolver is not None:
             self._resolver.close()
         if self._local_replica is not None:

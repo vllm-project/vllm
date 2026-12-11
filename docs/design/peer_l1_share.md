@@ -141,8 +141,8 @@ is one of:
 
 ### Placement subscription
 
-Each reader keeps one subscription per owner in a `PlacementReplica`. A
-`SUBSCRIBE` request can name an applied base `(epoch, sequence)`. The owner
+By default, each reader keeps one subscription per owner in a `PlacementReplica`.
+A `SUBSCRIBE` request can name an applied base `(epoch, sequence)`. The owner
 answers with frames: a header with epoch, sequence, event count, a snapshot
 flag, generation, pin window and capacity, followed by `(sequence, key,
 present)` events. The key in an event is the first 64 bits of the block key,
@@ -168,6 +168,27 @@ instances accept only `full` members. It builds one placement replica per
 remote instance and drops instances it could not refresh for 10 seconds. The
 scheduler adopts a new snapshot at a lookup or step when no read is waiting
 for allocation, so discovery never blocks request ingress.
+
+### Placement index
+
+With `index_endpoint`, one index process subscribes to every owner and sends
+all placement traffic through a single feed per reader. This replaces each
+reader's per-owner subscriptions and configured discovery seeds. Each instance's
+DP rank 0 registers its control endpoint. The index verifies membership with
+`MEMBERS` and `HELLO` and publishes an ordered owner list. Readers match local
+owners to the DP handshake and filter remote owners for compatibility.
+Registration and feed subscriptions use the shared TCP credential.
+
+Each feed session binds slot numbers to that owner list. Readers receive a
+snapshot for each available slot followed by ordered deltas. A gap in an
+owner stream invalidates its slot until a fresh snapshot arrives. A feed
+disconnect or missed heartbeat invalidates all slots. Readers cancel affected
+queued acquires and recompute on misses. Accepted grants, copies and releases
+still go directly between reader and owner.
+
+After an index restart, live instances register again. A restart or a change
+in membership starts a new session. Peer hits resume as readers apply its
+snapshots to their local placement replicas.
 
 ## Admission
 

@@ -5,8 +5,9 @@
 import ipaddress
 import math
 import queue
+import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby
 from time import monotonic
 from typing import NamedTuple
@@ -17,14 +18,25 @@ import numpy as np
 
 from vllm.logger import init_logger
 
-from .config import _MAX_CONTROL_PORT, _MAX_SEEDS, PeerL1Config
+from .config import _MAX_CONTROL_PORT, _MAX_SEEDS, PeerL1Config, tcp_address
 from .data import PeerMemory
-from .native import RPC_TIMEOUT_MS, PlacementReplica, fetch_descriptor
+from .native import (
+    _EVENT_BYTES,
+    RPC_TIMEOUT_MS,
+    DescriptorEpochChanged,
+    PlacementReplica,
+    ReplicaPeer,
+    fetch_descriptor,
+)
 
 logger = init_logger(__name__)
 
 MANIFEST_VERSION = 1
 _MAX_MEMBERS = 256
+# Reserve 25% above full snapshots in the relay backlog.
+_MAX_INDEX_PEER_KEYS = sys.maxsize // (
+    (_EVENT_BYTES + _EVENT_BYTES // 4) * _MAX_MEMBERS * _MAX_SEEDS
+)
 _INITIAL_RETRY_S = 0.05
 _MAX_RETRY_S = 5.0
 _REFRESH_S = 1.0
@@ -82,6 +94,7 @@ class RemoteSnapshot:
     version: int
     members: tuple[PeerMemory, ...]
     instances: tuple[InstanceReplica, ...]
+    feed: PlacementReplica | None = None
 
 
 class _Retry(NamedTuple):
@@ -94,32 +107,141 @@ class _VerifiedManifest(NamedTuple):
     verified_at: float
 
 
-class Resolver:
-    """A discovery thread builds placement replicas.
+def _read_manifest(seed: str, credential: bytes, timeout_ms: int) -> Manifest:
+    raw = fetch_descriptor(
+        seed,
+        0,
+        members=True,
+        credential=credential,
+        timeout_ms=timeout_ms,
+    )
+    manifest = msgspec.json.decode(raw, type=Manifest)
+    if (
+        manifest.schema_version != MANIFEST_VERSION
+        or not manifest.instance_id
+        or not 0 < len(manifest.members) <= _MAX_MEMBERS
+        or manifest.world_size != len(manifest.members)
+    ):
+        raise ValueError("Peer L1 MEMBERS snapshot is unsupported or incomplete.")
+    return manifest
 
-    The scheduler keeps its current replica alive until it adopts a replacement.
-    """
+
+def _verify_hello(member: PeerMemory, credential: bytes, timeout_ms: int) -> None:
+    raw = fetch_descriptor(
+        member.endpoint, member.epoch, credential=credential, timeout_ms=timeout_ms
+    )
+    if msgspec.json.decode(raw, type=PeerMemory) != member:
+        raise ValueError("Peer L1 owner descriptor differs from its membership entry.")
+
+
+def _replacement_member(
+    member: PeerMemory, manifest: Manifest, credential: bytes, timeout_ms: int
+) -> PeerMemory:
+    # A surviving seed can retain its DP handshake across a sibling restart.
+    current = _read_manifest(member.endpoint, credential, timeout_ms)
+    if (
+        current.instance_id != manifest.instance_id
+        or current.world_size != manifest.world_size
+        or {(m.rank, m.endpoint) for m in current.members}
+        != {(m.rank, m.endpoint) for m in manifest.members}
+    ):
+        raise ValueError("Peer L1 owner and seed disagree on membership.")
+    live = next(m for m in current.members if m.rank == member.rank)
+    if live.instance_id != member.instance_id or not 0 < live.epoch < 1 << 64:
+        raise ValueError("Invalid replacement owner incarnation.")
+    _verify_hello(live, credential, timeout_ms)
+    return live
+
+
+def fetch_manifest(
+    seed: str,
+    credential: bytes,
+    timeout_ms: int,
+    instances: dict[str, _VerifiedManifest],
+    stop: threading.Event,
+    *,
+    probe: int | None = None,
+) -> Manifest:
+    manifest = _read_manifest(seed, credential, timeout_ms)
+    if probe is not None and (
+        not any(m.rank == 0 and m.endpoint == seed for m in manifest.members)
+        or len({m.endpoint for m in manifest.members}) != len(manifest.members)
+    ):
+        raise ValueError("Peer L1 index registration requires a unique rank-zero seed.")
+    owners = set()
+    previous = instances.get(manifest.instance_id)
+    verified = (
+        {} if previous is None else {m.endpoint: m for m in previous.manifest.members}
+    )
+    members = list(manifest.members)
+    probe_rank = (
+        1 + probe % (manifest.world_size - 1)
+        if probe is not None and manifest.world_size > 1
+        else None
+    )
+    for i, member in enumerate(members):
+        if stop.is_set():
+            raise ConnectionError("Peer L1 resolver is closing.")
+        if (
+            member.instance_id != manifest.instance_id
+            or member.rank in owners
+            or member.epoch <= 0
+        ):
+            raise ValueError(
+                "Peer L1 MEMBERS snapshot contains a mismatched instance, "
+                "duplicate rank, or invalid epoch."
+            )
+        owners.add(member.rank)
+        cached = verified.get(member.endpoint)
+        if probe is not None:
+            tcp_address(member.endpoint)
+            if member.epoch >= 1 << 64:
+                raise ValueError("Invalid Peer L1 owner epoch.")
+        if cached == member and member.rank != probe_rank:
+            continue
+        try:
+            _verify_hello(member, credential, timeout_ms)
+        except DescriptorEpochChanged:
+            if probe is None or member.rank == 0:
+                raise
+            members[i] = member = _replacement_member(
+                member, manifest, credential, timeout_ms
+            )
+        except ConnectionError:
+            if probe is not None and cached == member:
+                continue
+            raise
+        if probe is not None and (
+            member.handles
+            or member.num_blocks <= 0
+            or ReplicaPeer.from_member(member).peer_key_limit > _MAX_INDEX_PEER_KEYS
+        ):
+            raise ValueError("Invalid Peer L1 index owner descriptor.")
+    if owners != set(range(manifest.world_size)):
+        raise ValueError(
+            "Peer L1 MEMBERS snapshot does not contain every rank in the instance."
+        )
+    return manifest if probe is None else replace(manifest, members=tuple(members))
+
+
+class ReplicaResolver:
+    """Keep superseded replicas alive until the scheduler adopts their replacement."""
+
+    poll_interval = _DISCOVERY_POLL_S
 
     def __init__(
         self,
         peer_config: PeerL1Config,
         local: PeerMemory,
-        timeout_ms: int = RPC_TIMEOUT_MS,
     ):
         self.peer_config = peer_config
         self.local = local
-        self.timeout_ms = timeout_ms
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._snapshot: RemoteSnapshot | None = None
         self._retired: list[RemoteSnapshot] = []
         self._claimed: set[int] = set()
-        self._next: dict[str, _Retry] = {}
-        self._invalidated: queue.SimpleQueue[str] = queue.SimpleQueue()
-        self._instances: dict[str, _VerifiedManifest] = {}
-        self._endpoint_instances: dict[str, str] = {}
-        self._rotations: dict[str, int] = {}
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="peer-resolver"
         )
@@ -137,62 +259,70 @@ class Resolver:
         with self._lock:
             self._claimed = {version}
 
+    def _replace(self, snapshot: RemoteSnapshot) -> None:
+        with self._lock:
+            if self._snapshot is not None:
+                self._retired.append(self._snapshot)
+            self._snapshot = snapshot
+
+    def _reap(self) -> None:
+        with self._lock:
+            retired = [s for s in self._retired if s.version not in self._claimed]
+            self._retired = [s for s in self._retired if s.version in self._claimed]
+            live = list(self._retired)
+            if self._snapshot is not None:
+                live.append(self._snapshot)
+        for replica in self._replicas(retired) - self._replicas(live):
+            replica.close()
+
+    @staticmethod
+    def _replicas(snapshots: list[RemoteSnapshot]) -> set[PlacementReplica]:
+        return {part.replica for s in snapshots for part in s.instances} | {
+            s.feed for s in snapshots if s.feed is not None
+        }
+
+    def refresh(self) -> None:
+        with self._refresh_lock:
+            self._refresh()
+            self._reap()
+
+    def _refresh(self) -> None:
+        raise NotImplementedError
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.refresh()
+            self._stop.wait(self.poll_interval)
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join()
+        with self._refresh_lock:
+            snapshots = self._retired.copy()
+            if self._snapshot is not None:
+                snapshots.append(self._snapshot)
+            for replica in self._replicas(snapshots):
+                replica.close()
+
+
+class Resolver(ReplicaResolver):
+    def __init__(
+        self,
+        peer_config: PeerL1Config,
+        local: PeerMemory,
+        timeout_ms: int = RPC_TIMEOUT_MS,
+    ):
+        super().__init__(peer_config, local)
+        self.timeout_ms = timeout_ms
+        self._next: dict[str, _Retry] = {}
+        self._invalidated: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._instances: dict[str, _VerifiedManifest] = {}
+        self._endpoint_instances: dict[str, str] = {}
+        self._rotations: dict[str, int] = {}
+
     def invalidate(self, endpoint: str) -> None:
         self._invalidated.put(endpoint)
-
-    def _fetch(self, seed: str) -> Manifest:
-        raw = fetch_descriptor(
-            seed,
-            0,
-            members=True,
-            credential=self.peer_config.credential,
-            timeout_ms=self.timeout_ms,
-        )
-        manifest = msgspec.json.decode(raw, type=Manifest)
-        if (
-            manifest.schema_version != MANIFEST_VERSION
-            or not manifest.instance_id
-            or not 0 < len(manifest.members) <= _MAX_MEMBERS
-            or manifest.world_size != len(manifest.members)
-        ):
-            raise ValueError("Peer L1 MEMBERS snapshot is unsupported or incomplete.")
-        owners = set()
-        previous = self._instances.get(manifest.instance_id)
-        verified = (
-            {}
-            if previous is None
-            else {m.endpoint: m for m in previous.manifest.members}
-        )
-        for member in manifest.members:
-            if self._stop.is_set():
-                raise ConnectionError("Peer L1 resolver is closing.")
-            if (
-                member.instance_id != manifest.instance_id
-                or member.rank in owners
-                or member.epoch <= 0
-            ):
-                raise ValueError(
-                    "Peer L1 MEMBERS snapshot contains a mismatched instance, "
-                    "duplicate rank, or invalid epoch."
-                )
-            owners.add(member.rank)
-            if verified.get(member.endpoint) == member:
-                continue
-            hello = fetch_descriptor(
-                member.endpoint,
-                member.epoch,
-                credential=self.peer_config.credential,
-                timeout_ms=self.timeout_ms,
-            )
-            if msgspec.json.decode(hello, type=PeerMemory) != member:
-                raise ValueError(
-                    "Peer L1 owner descriptor differs from its membership entry."
-                )
-        if owners != set(range(manifest.world_size)):
-            raise ValueError(
-                "Peer L1 MEMBERS snapshot does not contain every rank in the instance."
-            )
-        return manifest
 
     def _refresh_instances(self, now: float) -> None:
         while True:
@@ -224,7 +354,13 @@ class Resolver:
             rotation = self._rotations.get(key, 0)
             seed = endpoints[rotation % len(endpoints)]
             try:
-                manifest = self._fetch(seed)
+                manifest = fetch_manifest(
+                    seed,
+                    self.peer_config.credential,
+                    self.timeout_ms,
+                    self._instances,
+                    self._stop,
+                )
                 attempted.add(manifest.instance_id)
                 if manifest.instance_id != self.peer_config.instance_id:
                     self._instances[manifest.instance_id] = _VerifiedManifest(
@@ -300,47 +436,17 @@ class Resolver:
                 for replica in created:
                     replica.close()
                 raise
-            with self._lock:
-                if current is not None:
-                    self._retired.append(current)
-                self._snapshot = RemoteSnapshot(
+            self._replace(
+                RemoteSnapshot(
                     1 if current is None else current.version + 1,
                     members,
                     tuple(instances),
                 )
-        with self._lock:
-            retired = [s for s in self._retired if s.version not in self._claimed]
-            self._retired = [s for s in self._retired if s.version in self._claimed]
-            live = list(self._retired)
-            if self._snapshot is not None:
-                live.append(self._snapshot)
-        for replica in self._replicas(retired) - self._replicas(live):
-            replica.close()
+            )
 
-    @staticmethod
-    def _replicas(snapshots: list[RemoteSnapshot]) -> set[PlacementReplica]:
-        return {part.replica for snapshot in snapshots for part in snapshot.instances}
-
-    def refresh(self) -> None:
-        with self._refresh_lock:
-            self._refresh_instances(monotonic())
-            self._publish_snapshot()
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            self.refresh()
-            self._stop.wait(_DISCOVERY_POLL_S)
-
-    def close(self) -> None:
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join()
-        with self._refresh_lock:
-            snapshots = self._retired.copy()
-            if self._snapshot is not None:
-                snapshots.append(self._snapshot)
-            for replica in self._replicas(snapshots):
-                replica.close()
+    def _refresh(self) -> None:
+        self._refresh_instances(monotonic())
+        self._publish_snapshot()
 
 
 class CandidateReplicas:

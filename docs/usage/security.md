@@ -46,8 +46,8 @@ Key points from the PyTorch security guide:
 [`PeerL1Connector`](../features/peer_l1_share.md) serves KV cache block
 requests and cache placement updates to other DP ranks.
 
-Within one instance, each DP rank listens on two Linux abstract Unix sockets
-named `vllm-peer-l1/<engine hash>/<rank>` and the same name with `.sub`.
+By default, ranks sharing within one instance listen on two Linux abstract
+Unix sockets named `vllm-peer-l1/<engine hash>/<rank>` and the same name with `.sub`.
 Both ends check that the other process runs as the same Unix user before
 exchanging any data. DP rank 0 generates a random 32-byte credential and
 distributes it during DP startup.
@@ -55,11 +55,16 @@ The credential stays in process memory, is not part of the descriptions that
 ranks publish, and is not logged. Connections without the credential are
 closed without a reply. All ranks must run the same vLLM build.
 
-Across instances, DP rank `r` listens on TCP port `control_port + 2 * r` of
-`control_host`, and on the next port. Setting `control_host` requires
+Across instances or with a placement index, DP rank `r` listens on TCP port
+`control_port + 2 * r` of `control_host`, and on the next port. Setting `control_host` requires
 `shared_secret_env`, which names an environment variable holding a secret
 shared by all instances. Its SHA-256 digest replaces the random credential.
 The secret cannot be set directly in the configuration.
+
+The optional index listens on the `index_endpoint` TCP port for membership
+and on the next port for the placement feed. Both use the same shared secret
+as the engines. Restrict both ports to participating ranks on the trusted
+network.
 
 This is a static shared-secret check. The credential is sent in clear text and
 can be replayed. There is no encryption, no server authentication, and no

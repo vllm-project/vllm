@@ -19,7 +19,7 @@ from vllm.v1.metrics.loggers import StatLoggerBase
 
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.distributed
-def test_peer_worker_restores_prefix_on_another_dp_rank():
+def test_peer_worker_restores_prefix_on_another_dp_rank(peer_options):
     prompt = "Explain how a computer executes a program. " * 32
 
     async def run(peer):
@@ -66,7 +66,9 @@ def test_peer_worker_restores_prefix_on_another_dp_rank():
                 # The KV budget is explicit; do not require a nearly empty GPU.
                 gpu_memory_utilization=0.5,
                 kv_transfer_config=KVTransferConfig(
-                    kv_connector="PeerL1Connector", kv_role="kv_both"
+                    kv_connector="PeerL1Connector",
+                    kv_role="kv_both",
+                    kv_connector_extra_config=peer_options,
                 )
                 if peer
                 else None,
@@ -75,6 +77,21 @@ def test_peer_worker_restores_prefix_on_another_dp_rank():
         )
         try:
             outputs = []
+            if peer and peer_options:
+
+                async def wait_for_feed():
+                    i = 0
+                    while not counters[1, "feed_frames_applied"]:
+                        async for _ in engine.generate(
+                            "ready",
+                            SamplingParams(max_tokens=1),
+                            request_id=f"feed-ready-{i}",
+                            data_parallel_rank=1,
+                        ):
+                            pass
+                        i += 1
+
+                await asyncio.wait_for(wait_for_feed(), timeout=60)
             for rank in (0, 1):
                 async for output in engine.generate(
                     prompt,

@@ -35,6 +35,7 @@ TRANSPORT_LABELS: dict[str, tuple[str, ...]] = {
 }
 # Label vocabularies are closed; peer identities never enter the payload.
 COUNTERS: Definitions = {
+    "feed_frames_applied": ("Placement feed frames applied to selected owners.", {}),
     "reader_lookups": ("Peer prefix lookups, including retries.", {}),
     "reader_tokens": ("Selected peer prefix tokens.", TRANSPORT_LABELS),
     "reader_granted_blocks": (

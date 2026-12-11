@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ctypes
+import errno
 import time
 from contextlib import contextmanager
 from copy import deepcopy
@@ -12,6 +13,7 @@ from uuid import uuid4
 import msgspec
 import pytest
 import torch
+import zmq
 
 from tests.v1.core.test_prefix_caching import make_request
 from tests.v1.core.utils import new_kv_cache_group
@@ -113,12 +115,13 @@ def drain(cleanup):
 
 
 def bind_control_pair(bind):
-    # Only the final native owner binds the sockets. Its subscription listener
-    # needs the port immediately after the control listener.
     for _ in range(100):
-        port = 20000 + randbelow(40000)
+        port = 20000 + randbelow(12000)
         try:
             return bind(port)
+        except (OSError, zmq.ZMQError) as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
         except RuntimeError as error:
             if "Address already in use" not in str(error):
                 raise

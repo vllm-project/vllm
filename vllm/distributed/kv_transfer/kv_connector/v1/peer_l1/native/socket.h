@@ -16,6 +16,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace vllm::peer_l1 {
 struct SocketAddress {
@@ -175,8 +176,9 @@ inline ssize_t send_some(int fd, const void* data, size_t size) {
 template <class Buffer, class Transfer>
 bool transfer_part(int fd, Buffer* data, size_t size, size_t& offset,
                    size_t& budget, Transfer transfer) {
+  using Byte = std::conditional_t<std::is_const_v<Buffer>, const char, char>;
   while (offset < size && budget) {
-    auto n = transfer(fd, reinterpret_cast<char*>(data) + offset,
+    auto n = transfer(fd, reinterpret_cast<Byte*>(data) + offset,
                       std::min(size - offset, budget));
     if (n == 0 && errno == EINTR) continue;
     if (n == 0) return true;

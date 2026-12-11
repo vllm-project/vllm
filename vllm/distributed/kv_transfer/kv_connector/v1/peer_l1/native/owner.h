@@ -4,7 +4,7 @@
 
 #include "directory.h"
 #include "rpc_server.h"
-#include "socket.h"
+#include "subscriber.h"
 #include <sys/eventfd.h>
 #include <deque>
 #include <map>
@@ -152,15 +152,14 @@ class Owner {
     std::optional<uint64_t> last;
     std::vector<Event> snapshot_entries;
   };
-  struct Subscriber {
-    Request request{};
+  struct Subscriber : SubscriberSocket {
     Frame frame{};
     Payload payload;
-    size_t received = 0, sent = 0;
+    size_t sent = 0, body_sent = 0;
     bool initialized = false, has_base = false, sending = false;
     uint64_t sequence = 0, capacity = 0;
     uint64_t generation = std::numeric_limits<uint64_t>::max();
-    Clock::time_point progress = Clock::now();
+    bool pending() const { return sending; }
   };
   bool retains_locked(uint64_t base) const {
     return base <= event_sequence_ && event_sequence_ - base <= log_capacity_;
@@ -281,8 +280,6 @@ class Owner {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!client.initialized) {
-        if (!credentials_match(client.request.credential, credential_))
-          return false;
         client.initialized = true;
         ++stats_[owner_subscriptions];
         if (client.request.reader && client.request.epoch == epoch_ &&
@@ -335,92 +332,43 @@ class Owner {
     client.has_base = client.sending = true;
     client.frame = frame;
     client.payload = std::move(payload);
-    client.sent = 0;
+    client.sent = client.body_sent = 0;
     client.progress = Clock::now();
     return true;
   }
   bool send_frame(int fd, Subscriber& client) {
     size_t budget = kIoBudgetBytes;
-    auto total = sizeof(Frame) + client.frame.n * sizeof(Event);
-    while (client.sent < total && budget) {
-      bool header = client.sent < sizeof(Frame);
-      auto* bytes =
-          header ? reinterpret_cast<const char*>(&client.frame) + client.sent
-                 : reinterpret_cast<const char*>(client.payload->data()) +
-                       (client.sent - sizeof(Frame));
-      auto remaining = (header ? sizeof(Frame) : total) - client.sent;
-      auto n = send_some(fd, bytes, std::min(budget, remaining));
-      if (n == 0) break;
-      if (n < 0) return false;
-      client.sent += n;
-      budget -= n;
-      client.progress = Clock::now();
-    }
-    if (client.sent == total) {
+    if (!client.send(fd, &client.frame, sizeof(Frame), client.sent, budget))
+      return false;
+    if (client.sent < sizeof(Frame)) return true;
+    size_t bytes = client.frame.n * sizeof(Event);
+    if (bytes && !client.send(fd, client.payload->data(), bytes,
+                              client.body_sent, budget))
+      return false;
+    if (client.body_sent == bytes) {
       client.sending = false;
       client.payload.reset();
     }
     return true;
   }
   void serve_subscriptions() noexcept {
-    std::map<int, Subscriber> clients;
+    Subscribers<Subscriber> clients;
     Snapshot snapshot;
     std::optional<SnapshotScan> scan;
     unsigned retries = 0;
     try {
       while (!subscription_stop_.load()) {
         bool needs_snapshot = false;
-        std::vector<pollfd> ready{{subscription_fd_, POLLIN, 0}};
-        for (auto& [fd, client] : clients)
-          ready.push_back(
-              {fd,
-               static_cast<short>(client.received < sizeof(Request)
-                                      ? POLLIN
-                                      : (client.sending ? POLLOUT : 0)),
-               0});
+        std::vector<pollfd> ready;
+        clients.descriptors(subscription_fd_, ready);
         // Serve every socket between scan chunks without waiting for traffic.
         poll(ready.data(), ready.size(), scan ? 0 : kSubscriptionPollMs);
-        if (ready[0].revents & POLLIN) {
-          accept_batch(subscription_fd_, clients, [](int) { return true; });
-        }
-        for (size_t i = 1; i < ready.size(); ++i) {
-          auto fd = ready[i].fd;
-          auto& client = clients.at(fd);
-          bool keep = !(ready[i].revents & (POLLERR | POLLHUP | POLLNVAL));
-          try {
-            if (keep && client.received < sizeof(Request)) {
-              auto n = recv_some(
-                  fd,
-                  reinterpret_cast<char*>(&client.request) + client.received,
-                  sizeof(Request) - client.received);
-              if (n > 0) {
-                client.received += n;
-                client.progress = Clock::now();
-              } else if (n < 0) {
-                keep = false;
-              }
-              if (client.received == sizeof(Request))
-                keep = client.request.magic == Request{}.magic &&
-                       client.request.op == Operation::Subscribe &&
-                       !client.request.n && client.request.reader <= 1 &&
-                       (client.request.reader || !client.request.sequence);
-            }
-            if (keep && client.received == sizeof(Request)) {
-              if (!client.sending)
-                keep = prepare(client, snapshot, needs_snapshot);
-              if (keep && client.sending) keep = send_frame(fd, client);
-            }
-            if ((client.received < sizeof(Request) || client.sending) &&
-                Clock::now() - client.progress > kSubscriptionStall)
-              keep = false;
-          } catch (...) {
-            keep = false;
-          }
-          if (!keep) {
-            close(fd);
-            clients.erase(fd);
-          }
-        }
+        clients.service(
+            ready, ready.size(), credential_, [&](int fd, Subscriber& client) {
+              if (!client.sending && !prepare(client, snapshot, needs_snapshot))
+                return false;
+              return !client.sending || send_frame(fd, client);
+            });
         if (needs_snapshot) {
           // Return to the poll loop between chunks to serve existing
           // subscribers.
@@ -433,7 +381,6 @@ class Owner {
     } catch (...) {
       subscription_error_.capture();
     }
-    for (auto& [fd, client] : clients) close(fd);
   }
 
   static constexpr uint64_t kUnlimited = std::numeric_limits<uint64_t>::max();
