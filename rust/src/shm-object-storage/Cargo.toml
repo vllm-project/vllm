@@ -5,11 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+openssl-auth = ["dep:openssl"]
 test-util = []
 
 [dependencies]
 hmac.workspace = true
 memmap2.workspace = true
+openssl = { workspace = true, optional = true }
 rand.workspace = true
 rustix = { workspace = true, features = ["shm"] }
 sha2.workspace = true

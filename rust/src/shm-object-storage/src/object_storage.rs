@@ -10,20 +10,14 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
-use hmac::{Hmac, Mac as _};
-use sha2::{Digest as _, Sha256};
-
 use super::ring_buffer::{MD_SIZE, SingleWriterShmRingBuffer};
 use crate::error::{Error, Result};
-
-/// HMAC-SHA256 handle signature, keyed by the shm segment's auth secret.
-type HmacSha256 = Hmac<Sha256>;
 
 /// Number of payload bytes reserved for the reader reference-count flag.
 const FLAG_BYTES: usize = 4;
 
 /// Why a `put` could not store the object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PutFailure {
     /// The key already exists in the storage.
     #[error("key already exists in the storage")]
@@ -35,12 +29,21 @@ pub enum PutFailure {
     /// protected items prevent eviction.
     #[error("shm cache full")]
     BufferFull,
+    #[error("could not sign shm handle: {0}")]
+    Signing(String),
+}
+
+/// A handle authenticated for the lifetime of its chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignedHandle {
+    pub address: usize,
+    pub monotonic_id: u32,
+    pub signature: [u8; 32],
 }
 
 /// A shm handle and its writer-local metadata, evicted together.
 struct CachedEntry<Metadata> {
-    address: usize,
-    monotonic_id: u32,
+    handle: SignedHandle,
     metadata: Metadata,
 }
 
@@ -125,13 +128,13 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
     }
 
     /// Get the cached handle and metadata together, bumping its writer flag.
-    pub fn get_cached(&mut self, key: &str) -> Option<(usize, u32, Metadata)>
+    pub fn get_cached(&mut self, key: &str) -> Option<(SignedHandle, Metadata)>
     where
         Metadata: Clone,
     {
         let entry = self.key_index.get(key)?;
-        let hit = (entry.address, entry.monotonic_id, entry.metadata.clone());
-        self.increment_writer_flag(entry.monotonic_id);
+        let hit = (entry.handle, entry.metadata.clone());
+        self.increment_writer_flag(entry.handle.monotonic_id);
         Some(hit)
     }
 
@@ -141,22 +144,9 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         self.touched.len()
     }
 
-    /// Sign the handle of a cached object so readers can verify it.
+    /// Return the signature created before the first handout.
     pub fn get_signature(&self, key: &str) -> Option<[u8; 32]> {
-        let entry = self.key_index.get(key)?;
-        Some(self.make_signature(key, entry.address, entry.monotonic_id))
-    }
-
-    /// HMAC-SHA256 over `sha256(key) + address_le8 + monotonic_id_le4`,
-    /// keyed by the secret stored at the start of the shared memory.
-    pub fn make_signature(&self, key: &str, address: usize, monotonic_id: u32) -> [u8; 32] {
-        let mut payload = Sha256::digest(key.as_bytes()).to_vec();
-        payload.extend_from_slice(&(address as u64).to_le_bytes());
-        payload.extend_from_slice(&monotonic_id.to_le_bytes());
-        let mut mac = HmacSha256::new_from_slice(&self.ring_buffer.auth_secret())
-            .expect("HMAC accepts keys of any size");
-        mac.update(&payload);
-        mac.finalize().into_bytes().into()
+        self.key_index.get(key).map(|entry| entry.handle.signature)
     }
 
     /// Protect a cached item from eviction until a matching `untouch`.
@@ -165,7 +155,7 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
     /// Returns the item's monotonic id to pass to `untouch`, or `None` if
     /// `key` is not cached.
     pub fn touch(&mut self, key: &str) -> Option<u32> {
-        let id = self.key_index.get(key)?.monotonic_id;
+        let id = self.key_index.get(key)?.handle.monotonic_id;
         *self.touched.entry(id).or_insert(0) += 1;
         Some(id)
     }
@@ -202,7 +192,7 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
                 Ok(())
             },
         ) {
-            Ok(result) => result,
+            Ok(result) => result.map(|handle| (handle.address, handle.monotonic_id)),
         }
     }
 
@@ -219,7 +209,7 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         metadata: Metadata,
         handouts: NonZeroUsize,
         write: impl FnOnce(&mut [u8]) -> std::result::Result<(), E>,
-    ) -> std::result::Result<std::result::Result<(usize, u32), PutFailure>, E> {
+    ) -> std::result::Result<std::result::Result<SignedHandle, PutFailure>, E> {
         if self.key_index.contains_key(key) {
             return Ok(Err(PutFailure::DuplicateKey));
         }
@@ -246,19 +236,27 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         // Write data to buffer: `[reader_count = 0][payload]`.
         self.ring_buffer.write_payload(address, 0, &0_i32.to_le_bytes());
         self.ring_buffer.write_payload_with(address, FLAG_BYTES, payload_len, write)?;
+        // Sign before recording any handouts. Like a failed write, a failed
+        // signature leaves the chunk reclaimable without reader acknowledgments.
+        let signature =
+            match crate::auth::sign(&self.ring_buffer.auth_secret(), key, address, monotonic_id) {
+                Ok(signature) => signature,
+                Err(error) => {
+                    use thiserror_ext::AsReport as _;
+                    return Ok(Err(PutFailure::Signing(error.to_report_string())));
+                }
+            };
         self.writer_flag.insert(monotonic_id, handouts.get() as u64);
 
+        let handle = SignedHandle {
+            address,
+            monotonic_id,
+            signature,
+        };
         // Update key index
-        self.key_index.insert(
-            key.to_string(),
-            CachedEntry {
-                address,
-                monotonic_id,
-                metadata,
-            },
-        );
+        self.key_index.insert(key.to_string(), CachedEntry { handle, metadata });
         self.id_index.insert(monotonic_id, key.to_string());
-        Ok(Ok((address, monotonic_id)))
+        Ok(Ok(handle))
     }
 
     /// Set the in-use flag for the writer.
@@ -344,7 +342,8 @@ mod tests {
         assert_eq!(storage.writer_flag[&id], 1);
 
         // Hit path bumps the writer flag and returns the same address.
-        assert_eq!(storage.get_cached("hash-a"), Some((address, id, ())));
+        let (hit, ()) = storage.get_cached("hash-a").unwrap();
+        assert_eq!((hit.address, hit.monotonic_id), (address, id));
         assert_eq!(storage.writer_flag[&id], 2);
         assert_eq!(storage.get_cached("hash-b"), None);
 
@@ -365,11 +364,13 @@ mod tests {
         storage.put("hash-a", &body(10), ()).unwrap();
 
         let signature = storage.get_signature("hash-a").unwrap();
-        let expected = storage.make_signature("hash-a", 0, 0);
+        let secret = storage.ring_buffer.auth_secret();
+        let sign = |key, address, id| crate::auth::sign(&secret, key, address, id).unwrap();
+        let expected = sign("hash-a", 0, 0);
         assert_eq!(signature, expected);
         // Not over another key, and not over another handle.
-        assert_ne!(signature, storage.make_signature("hash-b", 0, 0));
-        assert_ne!(signature, storage.make_signature("hash-a", 0, 1));
+        assert_ne!(signature, sign("hash-b", 0, 0));
+        assert_ne!(signature, sign("hash-a", 0, 1));
         assert_eq!(storage.get_signature("hash-b"), None);
 
         // Another segment has a different secret, hence a different signature.
@@ -470,7 +471,9 @@ mod tests {
     fn eviction_respects_writer_flag_threshold() {
         let mut storage = create_storage(320, 256);
         storage.set_n_readers(2);
-        let (address_a, _) = storage
+        let SignedHandle {
+            address: address_a, ..
+        } = storage
             .put_with("hash-a", 108, (), NonZeroUsize::new(3).unwrap(), |buf| {
                 buf.fill(0xAB);
                 Ok::<_, std::convert::Infallible>(())

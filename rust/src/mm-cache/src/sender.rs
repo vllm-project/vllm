@@ -23,7 +23,7 @@ use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmKwargValue, MmKwargsItem,
 };
 use vllm_shm_object_storage::{
-    PutFailure, SingleWriterShmObjectStorage, SingleWriterShmRingBuffer,
+    PutFailure, SignedHandle, SingleWriterShmObjectStorage, SingleWriterShmRingBuffer,
 };
 
 /// Configuration for the writer-side multimodal processor shm cache.
@@ -128,13 +128,8 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         if self.n_readers() == 0 {
             return None;
         }
-        let mut inner = self.inner.lock();
-        let (address, monotonic_id, local) = inner.get_cached(hash)?;
-        let signature = inner.make_signature(hash, address, monotonic_id);
-        Some(Entry::from((
-            address_as_item(address, monotonic_id, signature),
-            local,
-        )))
+        let (handle, local) = self.inner.lock().get_cached(hash)?;
+        Some(Entry::from((address_as_item(handle), local)))
     }
 
     /// Store the payload in SHM and return the entry with its signed address.
@@ -164,9 +159,10 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         let item = match inner.put_with(hash, payload_len, local.clone(), occurrences, |buf| {
             serialize_mm_item_into(&item, buf)
         }) {
-            Ok(Ok((address, monotonic_id))) => {
-                let signature = inner.make_signature(hash, address, monotonic_id);
-                address_as_item(address, monotonic_id, signature)
+            Ok(Ok(handle)) => address_as_item(handle),
+            Ok(Err(PutFailure::Signing(error))) => {
+                warn!(%error, "failed to sign shm handle; sending inline");
+                item
             }
             Err(error) => {
                 warn!(
@@ -222,7 +218,12 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
 ///
 /// The signature is the HMAC-SHA256 handle signature as a list of 32 ints
 /// (0-255), which workers verify in get/touch before reading shared memory.
-fn address_as_item(address: usize, monotonic_id: u32, signature: [u8; 32]) -> MmKwargsItem {
+fn address_as_item(handle: SignedHandle) -> MmKwargsItem {
+    let SignedHandle {
+        address,
+        monotonic_id,
+        signature,
+    } = handle;
     fn elem(value: MmKwargValue) -> MmFieldElem {
         MmFieldElem {
             data: Some(value),
@@ -355,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn address_items_are_signed_over_the_key() {
+    fn address_items_carry_the_handle_signature() {
         let cache = create_cache(1 << 20, 1 << 16);
         cache.set_n_readers(1);
 
@@ -363,10 +364,7 @@ mod tests {
         let signature = signature_of(&item);
 
         let inner = cache.inner.lock();
-        assert_eq!(signature.as_slice(), inner.make_signature("hash-a", 0, 0));
-        // Not over another key, and not over another handle.
-        assert_ne!(signature.as_slice(), inner.make_signature("hash-b", 0, 0));
-        assert_ne!(signature.as_slice(), inner.make_signature("hash-a", 0, 1));
+        assert_eq!(signature.as_slice(), inner.get_signature("hash-a").unwrap());
     }
 
     #[test]
