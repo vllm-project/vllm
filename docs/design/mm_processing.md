@@ -82,10 +82,12 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | -------------------------- | --------------------------------------------- | ----------------------------------------------------- |
 | `clip`                     | `CLIPModel`                                   | `openai/clip-vit-base-patch32`, etc.                  |
 | `colqwen3`                 | `ColQwen3`                                    | `TomoroAI/tomoro-colqwen3-embed-4b`, etc.             |
+| `cosmos3-edge`             | `Cosmos3EdgeForConditionalGeneration`         | `nvidia/Cosmos3-Edge`                                 |
 | `deepseek-ocr`             | `DeepseekOCRForCausalLM`                      | `deepseek-ai/DeepSeek-OCR`                            |
 | `deepseek-v4`              | `DeepseekV4ForConditionalGeneration`          | `deepseek-ai/DeepSeek-V4-Flash-Vision-Exp`            |
 | `deepseek-v4.1`            | `DeepseekV41ForCausalLM`                      | `deepseek-ai/DeepSeek-V4.1-Flash`                     |
 | `diffusiongemma`           | `DiffusionGemmaForConditionalGeneration`      | `google/diffusiongemma-26B-A4B-it`                    |
+| `dots-ocr`                 | `DotsOCRForCausalLM`                          | `rednote-hilab/dots.ocr`                              |
 | `eagle2.5-vl`              | `Eagle2_5_VLForConditionalGeneration`         | `nvidia/Eagle2.5-8B`                                  |
 | `embeddinggemma-2`         | `EmbeddingGemma2Model`                        | `google/embeddinggemma-2`                             |
 | `gemma-3`                  | `Gemma3ForConditionalGeneration`              | `google/gemma-3-4b-it`, etc.                          |
@@ -99,6 +101,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `internvl`                 | `InternVLChatModel`                           | `OpenGVLab/InternVL3-1B`, etc.                        |
 | `kimi-k2.5`                | `KimiK25ForConditionalGeneration`             | `moonshotai/Kimi-K2.5`, etc.                          |
 | `kimi-k3`                  | `KimiK3ForConditionalGeneration`              | `moonshotai/Kimi-K3`                                  |
+| `lfm3-vl`                  | `Lfm3VlForConditionalGeneration`              | `LiquidAI/LFM3-VL-2B`                                 |
 | `llama-nemotron-nano-vl`   | `Llama_Nemotron_Nano_VL`                      | `nvidia/Llama-3.1-Nemotron-Nano-VL-8B-V1`             |
 | `llama-nemotron-vl-embed`  | `LlamaNemotronVLForEmbedding`                 | `nvidia/llama-nemotron-embed-vl-1b-v2`                |
 | `llama-nemotron-vl-rerank` | `LlamaNemotronVLForSequenceClassification`    | `nvidia/llama-nemotron-rerank-vl-1b-v2`               |
@@ -111,6 +114,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `nano-nemotron-omni`       | `NemotronH_Nano_Omni_Reasoning_V3`            | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4` |
 | `nemotron-omni`            | `NemotronH_Omni_Reasoning_V3`                 | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |
 | `nemotron-parse`           | `NemotronParseForConditionalGeneration`       | `nvidia/NVIDIA-Nemotron-Parse-2.0`, etc.              |
+| `opencua`                  | `OpenCUAForConditionalGeneration`             | `xlangai/OpenCUA-7B`                                  |
 | `qwen2-vl`                 | `Qwen2VLForConditionalGeneration`             | `Qwen/Qwen2-VL-2B-Instruct`, etc.                     |
 | `qwen2.5-omni`             | `Qwen2_5OmniThinkerForConditionalGeneration`  | `Qwen/Qwen2.5-Omni-3B`, etc.                          |
 | `qwen2.5-vl`               | `Qwen2_5_VLForConditionalGeneration`          | `Qwen/Qwen2.5-VL-3B-Instruct`, etc.                   |
