@@ -7,17 +7,25 @@ Cohere: https://docs.cohere.com/reference/embed
 """
 
 import builtins
-import struct
 import time
 from collections.abc import Sequence
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Annotated, Any, Literal, TypeAlias, cast
 
-import pybase64 as base64
-from pydantic import BaseModel, BeforeValidator, Field, model_validator
+import numpy as np
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
+    model_validator,
+)
 
 from vllm import PoolingParams
-from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
-from vllm.entrypoints.openai.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.outputs import PoolingRequestOutput
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.utils import random_uuid
 
 from ..base.protocol import (
@@ -26,9 +34,11 @@ from ..base.protocol import (
     CompletionRequestMixin,
     EmbeddingTokenizeParamsMixin,
     EmbedRequestMixin,
+    MultimodalRequestMixin,
     PoolingBasicRequestMixin,
     reject_removed_pooling_parameters,
 )
+from ..utils import encode_pooling_output_base64, encode_pooling_output_float
 
 
 class EmbeddingCompletionRequest(
@@ -89,8 +99,8 @@ class EmbeddingBatchChatRequest(
 ):
     """OpenAI embeddings request with batched top-level chat conversations.
 
-    Mirrors ``BatchChatCompletionRequest`` by keeping batched conversations in
-    ``messages`` instead of introducing a separate batch-specific field.
+    Mirrors `BatchChatCompletionRequest` by keeping batched conversations in
+    `messages` instead of introducing a separate batch-specific field.
     """
 
     messages: Sequence[
@@ -108,7 +118,7 @@ class EmbeddingBatchChatRequest(
 class EmbeddingChatInputRequest(
     EmbeddingChatRequest,
 ):
-    """OpenAI embeddings request with one chat conversation in ``input``."""
+    """OpenAI embeddings request with one chat conversation in `input`."""
 
     input: list[ChatCompletionMessageParam]
 
@@ -131,7 +141,7 @@ class EmbeddingChatInputRequest(
 
 
 class EmbeddingBatchChatInputRequest(EmbeddingBatchChatRequest):
-    """OpenAI embeddings request with batched chat conversations in ``input``."""
+    """OpenAI embeddings request with batched chat conversations in `input`."""
 
     input: Sequence[
         Annotated[list[ChatCompletionMessageParam], Field(min_length=1)]
@@ -155,12 +165,36 @@ class EmbeddingBatchChatInputRequest(EmbeddingBatchChatRequest):
         return normalized
 
 
+_CHAT_ONLY_FIELDS = frozenset(EmbeddingChatRequest.model_fields).difference(
+    EmbeddingCompletionRequest.model_fields
+)
+
+
+def _validate_embedding_request(data: Any, handler: ValidatorFunctionWrapHandler):
+    # Smart-mode union validation tries every member, and the chat members are
+    # slow to reject plain inputs, so try the completion request first when no
+    # chat member could accept the body.
+    if (
+        isinstance(data, dict)
+        and "input" in data
+        and _CHAT_ONLY_FIELDS.isdisjoint(data)
+        and not _is_chat_messages(data["input"])
+        and not _is_batched_chat_messages(data["input"])
+    ):
+        try:
+            return EmbeddingCompletionRequest.model_validate(data)
+        except ValidationError:
+            pass
+    return handler(data)
+
+
 EmbeddingRequest: TypeAlias = Annotated[
     EmbeddingCompletionRequest
     | EmbeddingChatRequest
     | EmbeddingBatchChatRequest
     | EmbeddingChatInputRequest
     | EmbeddingBatchChatInputRequest,
+    WrapValidator(_validate_embedding_request),
     BeforeValidator(reject_removed_pooling_parameters),
 ]
 
@@ -225,8 +259,28 @@ class CohereEmbedInput(BaseModel):
     content: list[CohereEmbedContent]
 
 
-class CohereEmbedRequest(BaseModel):
+class CohereEmbedRequest(MultimodalRequestMixin):
     model: str | None = None
+    user: str | None = None
+    request_id: str = Field(
+        default_factory=random_uuid,
+        description=(
+            "The request_id related to this request. If the caller does "
+            "not set it, a random_uuid will be generated. This id is used "
+            "through out the inference process and return in response."
+        ),
+    )
+    priority: int = Field(
+        default=0,
+        ge=-(2**63),
+        le=2**63 - 1,
+        description=(
+            "The priority of the request (lower means earlier handling; "
+            "default: 0). Any priority other than 0 will raise an error "
+            "if the served model does not use priority scheduling."
+        ),
+    )
+
     input_type: str | None = None
     texts: list[str] | None = None
     images: list[str] | None = None
@@ -235,7 +289,6 @@ class CohereEmbedRequest(BaseModel):
     embedding_types: list[CohereEmbeddingType] | None = None
     truncate: CohereTruncate = "END"
     max_tokens: int | None = None
-    priority: int = 0
 
     @model_validator(mode="after")
     def validate_input_fields(self):
@@ -298,59 +351,50 @@ def _pack_binary_embeddings(
 ) -> list[list[int]]:
     """Bit-pack float embeddings: positive -> 1, negative -> 0.
 
-    Each bit is shifted left by ``7 - idx%8``, and every 8 bits are packed
-    into one byte.
+    Bits are packed MSB-first, eight per byte.
     """
-    result: list[list[int]] = []
-    for embedding in float_embeddings:
-        dim = len(embedding)
-        if dim % 8 != 0:
-            raise ValueError(
-                "Embedding dimension must be a multiple of 8 for binary "
-                f"embedding types, but got {dim}."
-            )
-        packed_len = dim // 8
-        packed: list[int] = []
-        byte_val = 0
-        for idx, value in enumerate(embedding):
-            bit = 1 if value >= 0 else 0
-            byte_val += bit << (7 - idx % 8)
-            if (idx + 1) % 8 == 0:
-                if signed:
-                    byte_val -= _UNSIGNED_TO_SIGNED_DIFF
-                packed.append(byte_val)
-                byte_val = 0
-        assert len(packed) == packed_len
-        result.append(packed)
-    return result
+    if not float_embeddings:
+        return []
 
+    array = np.asarray(float_embeddings, dtype=np.float64)
+    if array.ndim != 2:
+        raise ValueError(
+            f"Expected a 2D batch of embeddings, but got {array.ndim}D input."
+        )
 
-def _encode_base64_embeddings(
-    float_embeddings: list[list[float]],
-) -> list[str]:
-    """Encode float embeddings as base64 (little-endian float32)."""
-    result: list[str] = []
-    for embedding in float_embeddings:
-        buf = struct.pack(f"<{len(embedding)}f", *embedding)
-        result.append(base64.b64encode(buf).decode("utf-8"))
-    return result
+    dim = array.shape[1]
+    if dim % 8 != 0:
+        raise ValueError(
+            "Embedding dimension must be a multiple of 8 for binary "
+            f"embedding types, but got {dim}."
+        )
+
+    packed = np.packbits(array >= 0, axis=-1)
+    if signed:
+        packed = packed.astype(np.int16) - _UNSIGNED_TO_SIGNED_DIFF
+    return packed.tolist()
 
 
 def build_typed_embeddings(
-    float_embeddings: list[list[float]],
+    outputs: Sequence[PoolingRequestOutput],
     embedding_types: Sequence[str],
 ) -> CohereEmbedByTypeEmbeddings:
-    """Convert float embeddings to all requested Cohere embedding types."""
+    """Encode a batch of pooling outputs in the requested Cohere formats."""
     result = CohereEmbedByTypeEmbeddings()
+    if "base64" in embedding_types:
+        result.base64 = [
+            encode_pooling_output_base64(out, "float32", "little") for out in outputs
+        ]
 
-    for emb_type in embedding_types:
-        if emb_type == "float":
-            result.float = float_embeddings
-        elif emb_type == "binary":
-            result.binary = _pack_binary_embeddings(float_embeddings, signed=True)
-        elif emb_type == "ubinary":
-            result.ubinary = _pack_binary_embeddings(float_embeddings, signed=False)
-        elif emb_type == "base64":
-            result.base64 = _encode_base64_embeddings(float_embeddings)
+    if {"float", "binary", "ubinary"}.intersection(embedding_types):
+        floats = [
+            cast(list[float], encode_pooling_output_float(out)) for out in outputs
+        ]
+        if "float" in embedding_types:
+            result.float = floats
+        if "binary" in embedding_types:
+            result.binary = _pack_binary_embeddings(floats, signed=True)
+        if "ubinary" in embedding_types:
+            result.ubinary = _pack_binary_embeddings(floats, signed=False)
 
     return result

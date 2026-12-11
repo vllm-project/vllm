@@ -4,6 +4,9 @@
 import hashlib
 import json
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    canonical_format_id,
+)
 from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadKey,
@@ -16,9 +19,7 @@ _CONFIG_FILENAME = "config.json"
 
 
 class FileMapper:
-    """
-    FileMapper maps KV blocks (given by their hash) to file names.
-    """
+    """FileMapper maps KV blocks (given by their hash) to file names."""
 
     def __init__(
         self,
@@ -36,9 +37,9 @@ class FileMapper:
         inference_engine: str = "vllm",
         parallel_agnostic: bool = False,
         replicated_layout: bool = False,
+        canonical_format: str | None = None,
     ):
-        """
-        Initialize the file mapper. Each worker constructs its own, but
+        """Initialize the file mapper. Each worker constructs its own, but
         `config.json` is shared across workers since rank lives outside the hash.
         When `parallel_agnostic=True`, tp/pp/pcp/dcp are forced to 1 and rank
         to 0 so multiple parallelism layouts collapse into the same folder.
@@ -65,6 +66,11 @@ class FileMapper:
         # unchanged (False is the historical default and must not appear).
         if replicated_layout:
             self.fields["replicated_layout"] = True
+        # The canonical byte format is not interchangeable with the direct
+        # layout (or with other canonical format versions/families), so its
+        # identity participates in the storage namespace.
+        if canonical_format is not None:
+            self.fields["canonical_format"] = canonical_format
         self.base_path: str = self._compute_base_path(root_dir, self.fields)
 
     @classmethod
@@ -85,6 +91,10 @@ class FileMapper:
             for group in config.groups
         ]
         parallel = config.parallel
+        canonical_format = None
+        if config.canonical_layout:
+            assert config.kv_cache_layout is not None
+            canonical_format = canonical_format_id(config.kv_cache_layout)
         return cls(
             root_dir=root_dir,
             model_name=config.model.name,
@@ -102,15 +112,29 @@ class FileMapper:
                 and (parallel.is_parallelism_agnostic or config.replicated_layout)
             ),
             replicated_layout=(parallel_agnostic and config.replicated_layout),
+            canonical_format=canonical_format,
         )
 
     def get_file_name(self, key: OffloadKey) -> str:
         """Map an OffloadKey to <base>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash>.bin."""
+        return self._get_file_name(key, self.rank)
+
+    def get_all_rank_file_names(self, key: OffloadKey) -> list[str]:
+        """File names of `key` for every rank of this engine."""
+        f = self.fields
+        # DCP splits KV across the TP ranks, so it adds no ranks of its own.
+        num_ranks = f["tp_size"] * f["pp_size"] * f["pcp_size"]
+        # Ranks are laid out replica-major (e.g. DP with external_launcher), so
+        # this engine's ranks start at the first multiple of num_ranks.
+        first = self.rank - self.rank % num_ranks
+        return [self._get_file_name(key, r) for r in range(first, first + num_ranks)]
+
+    def _get_file_name(self, key: OffloadKey, rank: int) -> str:
         hash_hex = get_offload_block_hash(key).hex()
         group_idx = get_offload_group_idx(key)
         subfolder1, subfolder2 = hash_hex[:3], hash_hex[3:5]
         return (
-            f"{self.base_path}_r{self.rank}"
+            f"{self.base_path}_r{rank}"
             f"/{subfolder1}/{subfolder2}_g{group_idx}/{hash_hex}.bin"
         )
 
@@ -122,8 +146,7 @@ class FileMapper:
 
     @staticmethod
     def _compute_base_path(root_dir: str, fields: dict) -> str:
-        """
-        Layout: <root_dir>/<safe_model_name>_<sha256-prefix>/.
+        """Layout: <root_dir>/<safe_model_name>_<sha256-prefix>/.
         safe_model_name replaces '/' with '_' so HuggingFace IDs don't nest.
         """
         canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"))

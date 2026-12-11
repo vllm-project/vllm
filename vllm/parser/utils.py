@@ -2,15 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
 from openai.types.responses import ResponseFunctionToolCall
 
-from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import (
     ResponseInputOutputItem,
     ResponsesRequest,
 )
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
+
+if TYPE_CHECKING:
+    from vllm.parser.engine.parser_engine_config import ArgValueExtender
 
 
 def count_tool_calls(tool_calls: object) -> int:
@@ -63,3 +67,150 @@ def count_history_tool_calls(
         return 0
 
     return count_response_history_tool_calls(request_input)
+
+
+_JSON_WS = " \t\r\n"
+
+
+def scan_json_object_end(raw: str, start: int) -> int | None:
+    """Return the end index (exclusive) of the JSON object starting at
+    `raw[start]` (which must be `{`), or `None` when it is still
+    unterminated. String- and escape-aware so braces inside strings do not
+    mislead the depth count."""
+    depth = 0
+    in_string = False
+    escape = False
+    for i in range(start, len(raw)):
+        ch = raw[i]
+        if escape:
+            escape = False
+            continue
+        if in_string:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
+def extract_json_member_object(raw: str, key: str) -> str | None:
+    """Extract the raw text span of the top-level object-valued member `key`
+    from a (possibly incomplete) `{...}` JSON wrapper.
+
+    Returns the verbatim substring (prefix-stable as the input grows, which
+    the engine's argument-delta diffing relies on), possibly an unterminated
+    object prefix; `None` when the value has not started. Raises
+    `ValueError` when the member is present but its value is not a JSON
+    object. A verbatim substring (not re-serialized JSON) is required because
+    the engine diffs successive converter outputs and expects each to extend
+    the previous one; the scanner is string/escape-aware so a matching literal
+    inside another value cannot mislead it, and it recovers a partial span when
+    the wrapper is truncated (where `json.loads` would fail)."""
+    depth = 0
+    in_string = False
+    escape = False
+    string_start = -1
+    last_string: str | None = None
+    for i, ch in enumerate(raw):
+        if escape:
+            escape = False
+            continue
+        if in_string:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+                if depth == 1:
+                    last_string = raw[string_start + 1 : i]
+            continue
+        if ch == '"':
+            in_string = True
+            string_start = i
+        elif ch == ":" and depth == 1 and last_string == key:
+            value_start = i + 1
+            while value_start < len(raw) and raw[value_start] in _JSON_WS:
+                value_start += 1
+            if value_start >= len(raw):
+                return None
+            if raw[value_start] != "{":
+                raise ValueError(f"member {key!r} must be a JSON object")
+            value_end = scan_json_object_end(raw, value_start)
+            if value_end is None:
+                return raw[value_start:]
+            return raw[value_start:value_end]
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+    return None
+
+
+def json_member_value_extender(raw_args: str, key: str) -> "ArgValueExtender | None":
+    """Extend the open trailing value of the `key` object until it closes.
+
+    For an `arg_converter` that returns the verbatim span of `key` from
+    `extract_json_member_object`: while the last member value is open every
+    delta appends to the converted JSON as is, so a string streams it and other
+    values are held by the engine without re-running the converter. Returns
+    None before the value starts, so the converter decides whether a string
+    value may stream.
+    """
+    span = extract_json_member_object(raw_args, key)
+    if span is None:
+        return None
+    depth = 0
+    in_string = escape = in_value = False
+    for ch in span:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        elif depth == 1 and ch in ":,":
+            in_value = ch == ":"
+    if depth < 1 or not in_value or span[-1] in ": \t\r\n":
+        return None
+    is_string = in_string and depth == 1
+
+    def extend(delta: str) -> str | None:
+        nonlocal depth, in_string, escape
+        for ch in delta:
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                    if is_string:
+                        return None
+            elif ch == '"':
+                in_string = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth <= 1:
+                    return None
+            elif depth == 1 and ch in ", \t\r\n":
+                return None
+        return delta
+
+    return extend

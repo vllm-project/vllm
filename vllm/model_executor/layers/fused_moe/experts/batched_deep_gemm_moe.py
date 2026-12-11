@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from typing import TYPE_CHECKING
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -12,6 +14,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+)
+from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+    DeepGemmExperts,
 )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
@@ -33,6 +38,9 @@ from vllm.utils.deep_gemm import (
     is_deep_gemm_supported,
 )
 from vllm.utils.math_utils import cdiv, round_up
+
+if TYPE_CHECKING:
+    pass
 
 logger = init_logger(__name__)
 
@@ -59,7 +67,7 @@ def _silu_mul_fp8_quant_deep_gemm(
     # Pointers ------------------------------------------------------------
     input_ptr,  # 16-bit activations (E, T, 2*H)
     y_q_ptr,  # fp8 quantized activations (E, T, H)
-    y_s_ptr,  # 16-bit scales (E, T, G)
+    y_s_ptr,  # fp32 or packed UE8M0 scales
     counts_ptr,  # int32 num tokens per expert (E)
     # Sizes ---------------------------------------------------------------
     H: tl.constexpr,  # hidden dimension (per output)
@@ -83,6 +91,8 @@ def _silu_mul_fp8_quant_deep_gemm(
     fp8_min: tl.constexpr,
     fp8_max: tl.constexpr,
     ceil_ue8m0: tl.constexpr,
+    packed_ue8m0: tl.constexpr,
+    clamp_limit: tl.constexpr,
     # Meta ---------------------------------------------------------------
     BLOCK: tl.constexpr,
     NUM_STAGES: tl.constexpr,
@@ -108,12 +118,16 @@ def _silu_mul_fp8_quant_deep_gemm(
     base_up_offset = base_input_offset + H * stride_i_h + cols * stride_i_h
     base_yq_offset = e * stride_yq_e + g * GROUP_SIZE * stride_yq_h + cols * stride_yq_h
     base_ys_offset = e * stride_ys_e + g * stride_ys_g
-
     for t in tl.range(0, n_tokens, num_stages=NUM_STAGES):
         gate = tl.load(
             input_ptr + base_gate_offset + t * stride_i_t, mask=mask, other=0.0
         ).to(tl.float32)
         up = tl.load(input_ptr + base_up_offset + t * stride_i_t, mask=mask, other=0.0)
+
+        if clamp_limit is not None:
+            limit = tl.full((), clamp_limit, input_ptr.dtype.element_ty).to(tl.float32)
+            gate = tl.minimum(gate, limit)
+            up = tl.clamp(up, -limit, limit)
 
         gate = gate * (1.0 / (1.0 + tl.exp(-gate)))
         y = gate * up
@@ -128,7 +142,16 @@ def _silu_mul_fp8_quant_deep_gemm(
         y_q = tl.clamp(y / y_s, fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
 
         tl.store(y_q_ptr + base_yq_offset + t * stride_yq_t, y_q, mask=mask)
-        tl.store(y_s_ptr + base_ys_offset + t * stride_ys_t, y_s)
+        if packed_ue8m0:
+            # Each int32 stores four consecutive group-scale exponent bytes.
+            y_s_u8_ptr = y_s_ptr.to(tl.pointer_type(tl.uint8))
+            packed_offset = (
+                e * stride_ys_e + (g // 4) * stride_ys_g + t * stride_ys_t
+            ) * 4 + g % 4
+            scale_bits = y_s.to(tl.int32, bitcast=True)
+            tl.store(y_s_u8_ptr + packed_offset, (scale_bits >> 23).to(tl.uint8))
+        else:
+            tl.store(y_s_ptr + base_ys_offset + t * stride_ys_t, y_s)
 
 
 def persistent_masked_m_silu_mul_quant(
@@ -137,6 +160,7 @@ def persistent_masked_m_silu_mul_quant(
     num_parallel_tokens=16,
     group_size: int = 128,
     quant_scale_fmt: DeepGemmQuantScaleFMT = DeepGemmQuantScaleFMT.FLOAT32,
+    clamp_limit: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize silu(y[..., :H]) * y[..., H:] to FP8 with group per-token scales
     y has shape (E, T, 2*H). The first half of the last dimension is
@@ -204,24 +228,24 @@ def persistent_masked_m_silu_mul_quant(
         dtype=ys_dtype,
         device=y.device,
     )
+    y_s.zero_()
 
     ceil_ue8m0 = quant_scale_fmt in [
         DeepGemmQuantScaleFMT.FLOAT32_CEIL_UE8M0,
         DeepGemmQuantScaleFMT.UE8M0,
     ]
 
-    device_capability = current_platform.get_device_capability()
-    assert device_capability is not None
-    cuda_arch = device_capability.to_int()
-
-    if current_platform.is_cuda() and cuda_arch >= 80:
+    # The C++ kernel requires sm_80+; ROCm and XPU take the Triton path below.
+    if current_platform.is_cuda() and current_platform.has_device_capability(80):
         torch.ops._C.persistent_masked_m_silu_mul_quant(
-            y, tokens_per_expert, y_q, y_s, ceil_ue8m0
+            y, tokens_per_expert, y_q, y_s, ceil_ue8m0, clamp_limit
         )
     else:
-        # Triton fallback for ROCm -- the C++ kernel is guarded by
+        # Triton fallback for ROCm and XPU -- the C++ kernel is guarded by
         # #ifndef USE_ROCM in activation_kernels.cu.
         # https://github.com/ROCm/aiter/issues/2420
+        is_packed_ue8m0 = quant_scale_fmt == DeepGemmQuantScaleFMT.UE8M0
+
         stride_cnt_e = tokens_per_expert.stride()[0]
 
         # Static grid over experts and H-groups.
@@ -233,10 +257,12 @@ def persistent_masked_m_silu_mul_quant(
 
         fp8_min, fp8_max = get_fp8_min_max()
         eps: float = 1e-10
-        assert y_s.dtype == torch.float32, (
-            "_silu_mul_fp8_quant_deep_gemm Triton fallback does not "
-            f"support {y_s.dtype} scales. Only torch.float32 supported."
-        )
+        if not is_packed_ue8m0:
+            assert y_s.dtype == torch.float32, (
+                "_silu_mul_fp8_quant_deep_gemm Triton fallback does not "
+                f"support {y_s.dtype} scales. Only torch.float32 supported."
+            )
+        ys_strides = y_s.stride()
         _silu_mul_fp8_quant_deep_gemm[grid](
             y,
             y_q,
@@ -258,6 +284,8 @@ def persistent_masked_m_silu_mul_quant(
             fp8_min,
             fp8_max,
             ceil_ue8m0,
+            is_packed_ue8m0,
+            clamp_limit,
             BLOCK=group_size,
             NUM_STAGES=4,
             num_warps=1,
@@ -267,6 +295,8 @@ def persistent_masked_m_silu_mul_quant(
 
 
 class BatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
+    prepare_fp8_weights = staticmethod(DeepGemmExperts.prepare_fp8_weights)
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -274,8 +304,7 @@ class BatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
         max_num_tokens: int,
         num_dispatchers: int,
     ):
-        """
-        max_num_tokens: Maximum number of tokens from a DP Rank
+        """max_num_tokens: Maximum number of tokens from a DP Rank
         num_dispatchers: The number of DP dispatchers.
         quant_config: Quantization configuration
         """
@@ -317,8 +346,7 @@ class BatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
         return True
 
     def supports_packed_ue8m0_act_scales(self) -> bool:
-        """
-        DeepGemm supports packed ue8m0 activation scales on Blackwell-family
+        """DeepGemm supports packed ue8m0 activation scales on Blackwell-family
         GPUs (SM100 datacenter and SM120 consumer).
         """
         return is_deep_gemm_e8m0_used() and (
@@ -435,6 +463,7 @@ class BatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
             workspace1,
             expert_num_tokens,
             quant_scale_fmt=quant_scale_fmt,
+            clamp_limit=self.activation_config.clamp_limit,
         )
 
         fp8_m_grouped_gemm_nt_masked(

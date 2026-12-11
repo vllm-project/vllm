@@ -43,7 +43,7 @@
 # SOFTWARE.
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -51,9 +51,10 @@ import torch
 from torch import nn
 from transformers import BatchFeature
 from transformers.activations import GELUActivation
+from transformers.image_transforms import to_pil_image
 
 from vllm.config import VllmConfig
-from vllm.config.multimodal import BaseDummyOptions
+from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.models.interfaces import (
@@ -135,12 +136,11 @@ class KimiVLMultiModalProjector(nn.Module):
 
 
 class KimiVLImagePixelInputs(TensorSchema):
-    """
-    Dimensions:
-        - nc: Number of channels
-        - np: Number of patches
-        - ps: Patch size
-        - ni: Number of images
+    """Dimensions:
+    - nc: Number of channels
+    - np: Number of patches
+    - ps: Patch size
+    - ni: Number of images
     """
 
     type: Literal["pixel_values"] = "pixel_values"
@@ -220,23 +220,33 @@ class KimiVLDummyInputsBuilder(BaseDummyInputsBuilder[KimiVLProcessingInfo]):
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions],
+        mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
-        num_images = mm_counts.get("image", 0)
-
-        image_overrides = mm_options.get("image")
-
         return {
             "image": self._get_dummy_images(
                 width=MaxImageTokenMeta.width,
                 height=MaxImageTokenMeta.height,
-                num_images=num_images,
-                overrides=image_overrides,
+                num_images=mm_counts.get("image", 0),
+                overrides=mm_options.get("image"),
             )
         }
 
 
 class KimiVLMultiModalProcessor(BaseMultiModalProcessor[KimiVLProcessingInfo]):
+    def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
+        return self.dummy_inputs.get_dummy_text(mm_counts)
+
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        # The checkpoint's remote-code image processor only accepts PIL images.
+        images: Any = hf_data.get("images")
+        if images:
+            hf_data = {**hf_data, "images": [to_pil_image(image) for image in images]}
+        return super()._call_hf_processor(hf_data, hf_kwargs)
+
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,
@@ -251,7 +261,7 @@ class KimiVLMultiModalProcessor(BaseMultiModalProcessor[KimiVLProcessingInfo]):
             pixel_values=MultiModalFieldConfig.flat_from_sizes(
                 "image", image_grid_sizes
             ),
-            image_grid_hws=MultiModalFieldConfig.batched("image"),
+            image_grid_hws=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
         )
 
     def _get_prompt_updates(
@@ -270,6 +280,7 @@ class KimiVLMultiModalProcessor(BaseMultiModalProcessor[KimiVLProcessingInfo]):
             if isinstance(images, ImageEmbeddingItems):
                 num_image_tokens = images.get_feature_size(item_idx)
             else:
+                assert isinstance(images, ImageProcessorItems)
                 image_size = images.get_image_size(item_idx)
                 num_image_tokens = self.info.get_num_image_tokens(
                     image_width=image_size.width,
@@ -319,7 +330,7 @@ class KimiVLForConditionalGeneration(
 
         assert isinstance(config.vision_config, MoonViTConfig)
         self.use_data_parallel = (
-            model_config.multimodal_config.mm_encoder_tp_mode == "data"
+            model_config.get_multimodal_config().mm_encoder_tp_mode == "data"
         )
         self.hidden_size = config.text_config.hidden_size
 
@@ -345,8 +356,6 @@ class KimiVLForConditionalGeneration(
             self.language_model.make_empty_intermediate_tensors
         )
 
-        self.media_placeholder: int = self.config.media_placeholder_token_id
-
         self.model_config = model_config
 
     # -- SupportsEncoderCudaGraph protocol methods --
@@ -368,20 +377,6 @@ class KimiVLForConditionalGeneration(
             ],
             out_hidden_size=self.hidden_size,
         )
-
-    def get_encoder_cudagraph_budget_range(
-        self,
-        vllm_config,
-    ) -> tuple[int, int]:
-        # Min: estimated smallest possible encoder input.
-        # 224x224 image with patch_size=14 -> 16x16 patches, then merge
-        # kernel (2,2) -> 8x8 = 64 output tokens.
-        min_budget = 64
-        max_budget = min(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            self.model_config.max_model_len,
-        )
-        return (min_budget, max_budget)
 
     def _get_grid_hws(
         self,
@@ -447,6 +442,7 @@ class KimiVLForConditionalGeneration(
         device: torch.device,
         dtype: torch.dtype,
         path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
     ):
         from vllm.v1.worker.encoder_cudagraph_defs import (
             EncoderCudaGraphCaptureInputs,
@@ -470,7 +466,7 @@ class KimiVLForConditionalGeneration(
         )
         grid_hws_list = [(ho * kh, wo * kw) for _ in range(max_batch_size)]
 
-        patch_size = self.config.vision_config.patch_size
+        patch_size: int | tuple[int, int] = self.config.vision_config.patch_size
         if isinstance(patch_size, int):
             patch_size = (patch_size, patch_size)
 
@@ -488,7 +484,7 @@ class KimiVLForConditionalGeneration(
         buffers = self.vision_tower.prepare_encoder_metadata(
             grid_hws_list,
             max_batch_size=max_batch_size,
-            max_seqlen_override=token_budget,
+            max_seqlen_override=token_budget * kh * kw,
             device=device,
         )
         values = buffers | {"pixel_values": dummy_pixel_values}

@@ -48,6 +48,8 @@ DEVICE_PLATFORM="${DEVICE_PLATFORM:-cuda}"
 if [[ -z "${DEVICE_AFFINITY_ENV:-}" ]]; then
     if [[ "${DEVICE_PLATFORM,,}" == "xpu" ]]; then
         DEVICE_AFFINITY_ENV="ZE_AFFINITY_MASK"
+        # Per-instance ZE_AFFINITY_MASK is incompatible with ze_ipc (see nixl_connector_usage.md).
+        export UCX_TLS="${UCX_TLS:-^ze_ipc}"
     else
         DEVICE_AFFINITY_ENV="CUDA_VISIBLE_DEVICES"
     fi
@@ -183,6 +185,7 @@ run_epd_1e_1pd() {
         --port "$PREFILL_DECODE_PORT" \
         --max-model-len "$MAX_MODEL_LEN" \
         --enforce-eager \
+        --enable-mm-embeds \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --enable-request-id-headers \
         --max-num-seqs "$MAX_NUM_SEQS" \
@@ -389,6 +392,7 @@ run_epd_1e_1p_1d() {
         --port "$PREFILL_PORT" \
         --max-model-len "$MAX_MODEL_LEN" \
         --enforce-eager \
+        --enable-mm-embeds \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --enable-request-id-headers \
         --max-num-seqs "$MAX_NUM_SEQS" \
@@ -415,6 +419,7 @@ run_epd_1e_1p_1d() {
         --port "$DECODE_PORT" \
         --max-model-len "$MAX_MODEL_LEN" \
         --enforce-eager \
+        --enable-mm-embeds \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --enable-request-id-headers \
         --max-num-seqs "$MAX_NUM_SEQS" \
