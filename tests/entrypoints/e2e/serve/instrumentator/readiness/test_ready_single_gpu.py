@@ -6,7 +6,9 @@
 """
 
 import pytest
+import requests
 
+from tests.utils import RemoteOpenAIServer
 from vllm.platforms import current_platform
 
 from .utils import PROBE_TIMEOUT_S, ready_probe_server
@@ -40,3 +42,46 @@ def test_cuda_error_while_idle(fault: str):
         srv.rpc(fault, "0")
         assert srv.status("/health") == 200
         assert srv.status() == 503
+
+
+def test_failed_weight_update_is_not_ready_without_a_pause():
+    """A failed transfer must fail readiness even if a caller omitted pause."""
+    with RemoteOpenAIServer(
+        "vllm/tiny-random-LlamaForCausalLM",
+        [
+            "--enforce-eager",
+            "--max-model-len",
+            "128",
+            "--gpu-memory-utilization",
+            "0.1",
+            "--weight-transfer-config",
+            '{"backend":"nccl"}',
+        ],
+        env_dict={"VLLM_SERVER_DEV_MODE": "1"},
+    ) as server:
+        assert (
+            requests.get(server.url_for("health_generate"), timeout=30).status_code
+            == 200
+        )
+        requests.post(
+            server.url_for("start_weight_update"), json={}, timeout=30
+        ).raise_for_status()
+        failed = requests.post(
+            server.url_for("update_weights"),
+            json={
+                "update_info": {
+                    "names": ["model.norm.weight"],
+                    "dtype_names": ["float32"],
+                    "shapes": [[1]],
+                }
+            },
+            timeout=30,
+        )
+        assert failed.status_code == 500
+        info = requests.get(server.url_for("weight_info"), timeout=30)
+        info.raise_for_status()
+        assert info.json()["state"] == "poisoned"
+        readiness = requests.get(server.url_for("health_generate"), timeout=30)
+        assert readiness.status_code == 503
+        assert readiness.json()["reason"] == "probe_failed"
+        assert requests.get(server.url_for("health"), timeout=30).status_code == 200
