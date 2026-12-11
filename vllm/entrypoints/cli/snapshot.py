@@ -169,6 +169,14 @@ class SnapshotSubcommand(CLISubcommand):
             default=False,
             help="Restore an artifact created with --portable.",
         )
+        restore_parser.add_argument(
+            "--device-map",
+            metavar="auto|OLD_UUID=NEW_UUID[,OLD=NEW,...]",
+            default=None,
+            help="Restore onto another GPU of the same model (requires CRIU "
+            "4.3+): pass 'auto' or comma-separated OLD_UUID=NEW_UUID pairs "
+            "covering all visible GPUs.",
+        )
         restore_parser.set_defaults(snapshot_dispatch=run_restore)
 
         return parser
