@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import (
     CompilationMode,
     CUDAGraphMode,
@@ -124,12 +125,17 @@ def _vllm_config(**over) -> SimpleNamespace:
     return c
 
 
+_AITER = ("is_fused_moe_enabled", "is_fp4bmm_enabled", "is_mla_enabled")
+
+
+def _set_aiter(monkeypatch, enabled: bool, *checks: str):
+    for check in checks:
+        monkeypatch.setattr(rocm_aiter_ops, check, lambda: enabled)
+
+
 @pytest.fixture(autouse=True)
 def fp4_bmm(monkeypatch):
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FP4BMM", "1")
-    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MLA", "1")
+    _set_aiter(monkeypatch, True, *_AITER)
 
 
 @pytest.fixture
@@ -335,29 +341,24 @@ def test_any_interleave_is_accepted(on_mi355x, dcp, interleave):
 
 _NO_AITER_MLA = [
     # ROCm then offers only TRITON_MLA
-    ({}, {"VLLM_ROCM_USE_AITER_MLA": "0"}),
-    ({"attention_config.backend": AttentionBackendEnum.TRITON_MLA}, {}),
-    ({"attention_config.backend": AttentionBackendEnum.ROCM_AITER_TRITON_MLA}, {}),
+    ({}, ("is_mla_enabled",)),
+    ({"attention_config.backend": AttentionBackendEnum.TRITON_MLA}, ()),
+    ({"attention_config.backend": AttentionBackendEnum.ROCM_AITER_TRITON_MLA}, ()),
 ]
 
 
 @pytest.mark.parametrize(
-    "over, env, why",
+    "over, off, why",
     [
-        ({"cache_config.cache_dtype": "auto"}, {}, "an fp8 (E4M3) KV cache"),
-        ({"cache_config.cache_dtype": "fp8_e5m2"}, {}, "an fp8 (E4M3) KV cache"),
-        (
-            {},
-            {"VLLM_ROCM_USE_AITER_FP4BMM": "0"},
-            "VLLM_ROCM_USE_AITER_FP4BMM=1",
-        ),
+        ({"cache_config.cache_dtype": "auto"}, (), "an fp8 (E4M3) KV cache"),
+        ({"cache_config.cache_dtype": "fp8_e5m2"}, (), "an fp8 (E4M3) KV cache"),
+        ({}, ("is_fp4bmm_enabled",), "VLLM_ROCM_USE_AITER_FP4BMM=1"),
         *((o, e, "the ROCM_AITER_MLA attention backend") for o, e in _NO_AITER_MLA),
     ],
 )
-def test_mla_without_m1_runs_vllm_ops(on_mi355x, monkeypatch, over, env, why):
+def test_mla_without_m1_runs_vllm_ops(on_mi355x, monkeypatch, over, off, why):
     """What only M1 needs is no refusal: the MLA layers run vLLM's ops, K2."""
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
+    _set_aiter(monkeypatch, False, *off)
     cfg = _vllm_config(**over)
     assert runtime.unsupported(cfg) == []
     reasons = runtime.m1_reasons(cfg)
@@ -397,11 +398,10 @@ def test_refusals(on_mi355x, over, reason):
     assert len(reasons) == 1 and reason in reasons[0], reasons
 
 
-@pytest.mark.parametrize("env", ["VLLM_ROCM_USE_AITER", "VLLM_ROCM_USE_AITER_MOE"])
 @pytest.mark.parametrize("dcp", [1, 8])
-def test_aiter_off_is_refused(on_mi355x, monkeypatch, env, dcp):
+def test_aiter_off_is_refused(on_mi355x, monkeypatch, dcp):
     """K2's MoE needs AITER's: refused at config time, before the weight load."""
-    monkeypatch.setenv(env, "0")
+    _set_aiter(monkeypatch, False, "is_fused_moe_enabled")
     reasons = runtime.unsupported(
         _vllm_config(**{"parallel_config.decode_context_parallel_size": dcp})
     )
@@ -452,12 +452,11 @@ def test_unserved_steps_are_refused(on_mi355x, dcp, seqs, k, reason):
     assert len(reasons) == 1 and reason in reasons[0], reasons
 
 
-@pytest.mark.parametrize("over, env", _NO_AITER_MLA)
-def test_dcp1_without_aiter_mla_is_refused(on_mi355x, monkeypatch, over, env):
+@pytest.mark.parametrize("over, off", _NO_AITER_MLA)
+def test_dcp1_without_aiter_mla_is_refused(on_mi355x, monkeypatch, over, off):
     """M1 reads AITER MLA's decode metadata: DCP1 without it is refused at
     startup, not an AttributeError at the first verify step."""
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
+    _set_aiter(monkeypatch, False, *off)
     cfg = _vllm_config(**over, **{"parallel_config.decode_context_parallel_size": 1})
     reasons = runtime.unsupported(cfg)
     assert len(reasons) == 1, reasons

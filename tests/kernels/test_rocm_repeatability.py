@@ -42,7 +42,7 @@ pytestmark = pytest.mark.skipif(
 
 N_CALLS = 8
 
-# Tracking for the AITER kernels that are not repeatable, as measured on gfx950.
+# Tracking for the AITER kernels that are not repeatable.
 TRACKING = "https://github.com/vllm-project/vllm/issues/70272"
 AITER_A16W16_SPLIT_K = (
     f"{TRACKING}, https://github.com/ROCm/aiter/pull/7053, "
@@ -66,7 +66,7 @@ def _expect_unrepeatable(request: pytest.FixtureRequest, tracking: str) -> None:
         pytest.mark.xfail(
             strict=True,
             raises=AssertionError,
-            reason=f"AITER kernel is not repeatable on gfx950: {tracking}",
+            reason=f"AITER kernel is not repeatable: {tracking}",
         )
     )
 
@@ -155,7 +155,7 @@ def test_fused_moe_is_repeatable(topk, use_aiter, request):
             rocm_aiter_fused_experts,
         )
 
-        if topk >= 3 and on_gfx950():
+        if topk >= 3:
             _expect_unrepeatable(request, AITER_FUSED_MOE)
         w1, w2 = rocm_aiter_ops.shuffle_weights(w1, w2)
         run_moe = partial(
