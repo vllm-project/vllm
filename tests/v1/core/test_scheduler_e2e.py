@@ -57,7 +57,11 @@ def test_layered_prefill_queued_decode_and_prefill_match_greedy_reference(
     """Queued PP preserves greedy tokens and logprobs while prefills overlap."""
     if torch.accelerator.device_count() < tp * pp:
         pytest.skip(f"Requires {tp * pp} GPUs")
+    import vllm.envs as envs
+
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
     steps = 2 * pp
     params = SamplingParams(
         temperature=0,

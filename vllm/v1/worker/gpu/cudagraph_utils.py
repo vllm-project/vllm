@@ -37,7 +37,12 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
-from vllm.model_executor.layered_prefill import layer_group_context
+from vllm.model_executor.layered_prefill import (
+    LayerSlice,
+    layer_group_context,
+    needs_intermediate_inputs,
+    returns_intermediate_outputs,
+)
 from vllm.model_executor.models.interfaces import requires_raw_input_tokens
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
@@ -89,7 +94,7 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
-    layer_group_idx: int | None = None
+    layer_group_idx: LayerSlice = None
 
 
 def make_cudagraph_stats(
@@ -776,8 +781,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                 "intermediate_tensors": None,
                 **model_state.prepare_dummy_inputs(num_reqs, num_tokens),
             }
-            if not self.is_first_pp_rank or (desc.layer_group_idx or 0) > 0:
-                # Resume a PP transfer or a local layer group.
+            if needs_intermediate_inputs(desc.layer_group_idx, self.is_first_pp_rank):
+                # Resume a PP transfer or a local layer slice.
                 if not requires_raw_input_tokens(model):
                     model_inputs["input_ids"] = None
                 model_inputs["inputs_embeds"] = None
@@ -892,10 +897,10 @@ class ModelCudaGraphManager(CudaGraphManager):
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         """Replay a captured FULL cudagraph and return hidden states."""
         super().run_fullgraph(desc)
-        if not self.is_last_pp_rank or (
-            desc.layer_group_idx is not None
-            and desc.layer_group_idx
-            < self.vllm_config.scheduler_config.num_layer_groups - 1
+        if returns_intermediate_outputs(
+            desc.layer_group_idx,
+            self.vllm_config.scheduler_config.num_layer_groups,
+            self.is_last_pp_rank,
         ):
             assert self.intermediate_tensors is not None
             rows = self.intermediate_tensor_rows[desc]

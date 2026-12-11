@@ -826,15 +826,24 @@ def test_layer_groups_replay_distinct_graphs(
             assert isinstance(output, IntermediateTensors)
             return output["hidden_states"]
 
-    for group in (None, 0, 1):
+    for group in (None, 0, 1, ("lower", 1), ("upper", 0)):
         run(group)
 
-    assert forwards == [(0, 4), (0, 2), (2, 4)]
+    assert forwards == [(0, 4), (0, 2), (2, 4), (0, 2), (2, 4)]
     forwards.clear()
-    for value, group in enumerate((1, None, 0, 1, 0, None)):
+    for value, group in enumerate((1, None, ("lower", 1), 0, ("upper", 0), 1, 0, None)):
         inputs.fill_(value)
         result = run(group)
-        expected = value + {None: 10, 0: 3, 1: 7}[group]
+        expected = (
+            value
+            + {
+                None: 10,
+                0: 3,
+                1: 7,
+                ("lower", 1): 3,
+                ("upper", 0): 7,
+            }[group]
+        )
         torch.testing.assert_close(result, torch.full_like(inputs, expected))
     assert not forwards  # Replays must not re-enter the Python layer loop.
 

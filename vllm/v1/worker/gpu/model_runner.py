@@ -53,7 +53,11 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
-from vllm.model_executor.layered_prefill import get_layered_decoder
+from vllm.model_executor.layered_prefill import (
+    LayerSlice,
+    get_layered_decoder,
+    returns_intermediate_outputs,
+)
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.mamba.checkpoint import (
     align_mamba_prefill_checkpoints,
@@ -266,12 +270,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.is_first_pp_rank = get_pp_group().is_first_rank
         self.is_last_pp_rank = get_pp_group().is_last_rank
 
-        # A layered tick issues two forwards (the local layer group and the
-        # full-depth decode) and merges both into one sampler batch, so the
-        # forward budget is three per concurrent batch.
+        # A layered tick issues up to three forwards (lower, joint, upper) and
+        # may rebuild completion inputs, so size pools for four per batch.
         max_concurrent_forwards = vllm_config.max_concurrent_batches
         if self.scheduler_config.num_layer_groups > 1:
-            max_concurrent_forwards *= 3
+            max_concurrent_forwards *= 4
         set_default_max_concurrency(max_concurrent_forwards)
 
         # PP broadcast/recv helper. Runs the collective on a side stream.
@@ -1900,6 +1903,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
+    def apply_step_state(
+        self, scheduler_output: SchedulerOutput, advance_pp: bool = True
+    ) -> None:
+        self.kv_connector.handle_preemptions(scheduler_output)
+        self.draft_tokens_handler.begin_step(scheduler_output)
+        if advance_pp:
+            self.update_pp_decode_requests()
+        self.finish_requests(scheduler_output)
+        self.free_states(scheduler_output)
+        self.add_requests(scheduler_output)
+        self.update_requests(scheduler_output)
+        if self.encoder_cache is not None:
+            # add_requests initializes RoPE positions from CPU metadata first.
+            for req_id, updates in scheduler_output.encoder_input_updates.items():
+                self.encoder_cache.update_encoder_inputs(req_id, updates)
+        self.block_tables.apply_staged_writes()
+        if self.aux_output_connector is not None:
+            # Register this step before the GPU forward.
+            self.aux_output_connector.begin_step(
+                scheduler_output.aux_output_connector_metadata
+            )
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -1914,28 +1939,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
         advance_pp: bool = True,
+        layer_slice: LayerSlice = None,
+        update_state: bool = True,
+        preprocess_state: bool = True,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
-        # Drain transfers that still read pages this step may reuse.
-        self.kv_connector.handle_preemptions(scheduler_output)
-        if not dummy_run:
-            self.draft_tokens_handler.begin_step(scheduler_output)
-            # Update the request states.
-            if advance_pp:
-                self.update_pp_decode_requests()
-            self.finish_requests(scheduler_output)
-            self.free_states(scheduler_output)
-            self.add_requests(scheduler_output)
-            self.update_requests(scheduler_output)
-            if self.encoder_cache is not None:
-                # add_requests initializes RoPE positions from CPU metadata first.
-                for req_id, updates in scheduler_output.encoder_input_updates.items():
-                    self.encoder_cache.update_encoder_inputs(req_id, updates)
-            self.block_tables.apply_staged_writes()
-            if self.aux_output_connector is not None:
-                # Register this step before the GPU forward.
-                self.aux_output_connector.begin_step(
-                    scheduler_output.aux_output_connector_metadata
-                )
+        if dummy_run:
+            # Drain transfers that still read pages this step may reuse.
+            self.kv_connector.handle_preemptions(scheduler_output)
+        else:
+            if update_state:
+                self.apply_step_state(scheduler_output, advance_pp=advance_pp)
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -1975,8 +1988,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
-        layer_group_idx = scheduler_output.layer_group_idx
-        if layer_group_idx is not None:
+        layer_group_idx = (
+            layer_slice if layer_slice is not None else scheduler_output.layer_group_idx
+        )
+        if isinstance(layer_group_idx, int):
             # Group continuations must use the mixed/prefill capture family.
             uniform_tok_count = max_query_len = None
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
@@ -1998,6 +2013,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if layer_group_idx is not None:
             batch_desc = replace(batch_desc, layer_group_idx=layer_group_idx)
+            if (
+                batch_desc.cg_mode == CUDAGraphMode.FULL
+                and self.cudagraph_manager is not None
+                and batch_desc not in self.cudagraph_manager.graphs
+            ):
+                batch_desc = replace(
+                    batch_desc, cg_mode=CUDAGraphMode.NONE, num_reqs=None
+                )
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -2019,12 +2042,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
             # boundary reset is visible to the attention metadata.
-            self.model_state.preprocess_state(
-                input_batch,
-                block_tables,
-                self.kv_cache_config,
-                self.req_states.num_computed_tokens.gpu,
-            )
+            if preprocess_state:
+                self.model_state.preprocess_state(
+                    input_batch,
+                    block_tables,
+                    self.kv_cache_config,
+                    self.req_states.num_computed_tokens.gpu,
+                )
 
             if self.lora_config:
                 # Activate LoRA adapters.
@@ -2287,9 +2311,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.kv_connector.finish_forward()
 
-        if self.is_last_pp_rank and (
-            layer_group_idx is None
-            or layer_group_idx == self.scheduler_config.num_layer_groups - 1
+        if not returns_intermediate_outputs(
+            layer_group_idx,
+            self.scheduler_config.num_layer_groups,
+            self.is_last_pp_rank,
         ):
             if self.use_aux_hidden_state_outputs:
                 if self.pp_handler is not None:

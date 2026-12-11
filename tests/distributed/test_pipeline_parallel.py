@@ -32,11 +32,11 @@ logger = init_logger("test_pipeline_parallel")
 
 def _layered_captured_groups(worker):
     manager = worker.model_runner.cudagraph_manager
-    groups = {"FULL": {desc.layer_group_idx for desc in manager.graphs}}
+    groups = {"FULL": sorted({repr(desc.layer_group_idx) for desc in manager.graphs})}
     if manager.breakable_cg_runner is not None:
-        groups["PIECEWISE"] = {
-            desc.layer_group_idx for desc in manager.breakable_cg_runner.entries
-        }
+        groups["PIECEWISE"] = sorted(
+            {repr(desc.layer_group_idx) for desc in manager.breakable_cg_runner.entries}
+        )
     return groups
 
 
@@ -108,8 +108,10 @@ def _compare_layered_prefill(
         ) as runner:
             if groups > 1 and not enforce_eager:
                 for captures in runner.collective_rpc(_layered_captured_groups):
-                    assert captures["PIECEWISE"] == {None, 0, 1}
-                    assert captures["FULL"] == {None}
+                    assert set(captures["PIECEWISE"]) == {repr(x) for x in (None, 0, 1)}
+                    assert set(captures["FULL"]) == {
+                        repr(x) for x in (None, ("lower", 1), ("upper", 0))
+                    }
             results.append(runner.generate_greedy_logprobs(prompts, 8, 5))
             # Reuse completed prefixes after the pipeline has drained.
             repeated = runner.generate_greedy_logprobs(prompts, 8, 5)

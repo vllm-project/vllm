@@ -2,9 +2,10 @@
 
 Layered prefill splits the decoder layers on each pipeline rank into groups and
 advances a prefill batch through one group per engine iteration, instead of
-splitting prompts into token chunks. Every iteration also runs a full-depth
-decode step for the running requests, so a long prompt delays each decode step
-by one group instead of the whole model.
+splitting prompts into token chunks. Every iteration also runs decode through all
+layers, sharing the active prefill group's forward (`lower -> joint -> upper`) so
+its weights are read once and a long prompt delays decode by one group instead of
+the whole model.
 
 Compared with chunked prefill, each prompt token passes through every layer
 once with a large batch. For MoE models this avoids reloading expert weights
@@ -31,8 +32,9 @@ batches finish on downstream ranks.
 
 - Model Runner V2. Synchronous scheduling runs `LayeredPrefillScheduler` and
   asynchronous scheduling runs `AsyncLayeredPrefillScheduler`; both are
-  supported. `torch.compile` is disabled; CUDA graphs use breakable prefill
-  graphs for each layer group and full graphs for decode.
+  supported. `torch.compile` is disabled; CUDA graphs use breakable mixed
+  graphs for each layer group and full graphs for full-depth, lower, and upper
+  decode slices.
 - Text-only and multimodal generation models whose decoder iterates
   `layers[start_layer:end_layer]` with the standard pipeline-parallel interface.
   This covers most models that support pipeline parallelism. Hybrid models are

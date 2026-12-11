@@ -106,9 +106,13 @@ def test_layered_capture_keys_cover_prefill_groups_and_full_depth_decode(
     assert decode.layer_group_idx is None
     assert decode in manager._capture_descs[CUDAGraphMode.FULL]
     if mode.separate_routine():
-        # With its own decode graphs, FULL holds that capture and nothing else:
-        # decode is never captured once per layer group.
-        assert manager._capture_descs[CUDAGraphMode.FULL] == [decode]
+        # Decode graphs cover full-depth and every lower/upper split around
+        # each active prefill group, keeping full-depth first for profiling.
+        assert manager._capture_descs[CUDAGraphMode.FULL] == [
+            decode,
+            replace(decode, layer_group_idx=("lower", 1)),
+            replace(decode, layer_group_idx=("upper", 0)),
+        ]
 
 
 def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
