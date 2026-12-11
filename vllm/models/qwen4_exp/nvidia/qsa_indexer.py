@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp weight-free QSA indexer."""
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -236,6 +237,7 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         main_kv_cache: torch.Tensor | None = None,
+        on_main_q_ready: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Update indexer caches and select compressed blocks from pre-projected Q/K.
 
@@ -248,7 +250,8 @@ class QSAIndexer(nn.Module):
         `attn`'s K/V into `main_kv_cache` at `slot_mapping` and prepares
         its Q and gate from `qkv`, returned as the second element (None
         otherwise). `qkv`, `slot_mapping` and `main_kv_cache` are only
-        read in that mode.
+        read in that mode. `on_main_q_ready` can start transferring those
+        queries and gates before Top-K selection.
         """
         metadata = self._metadata()
         if metadata is None:
@@ -398,6 +401,9 @@ class QSAIndexer(nn.Module):
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, main_outputs
+
+        if on_main_q_ready is not None and main_outputs is not None:
+            on_main_q_ready(*main_outputs)
 
         if out is None:
             out = torch.empty(

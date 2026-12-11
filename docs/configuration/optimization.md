@@ -570,3 +570,12 @@ If you observe that GPU utilization is lower than expected, CPU contention may b
 vLLM supports multiple attention backends optimized for different hardware and use cases. The backend is automatically selected based on your GPU architecture, model type, and configuration, but you can also manually specify one for optimal performance.
 
 For detailed information on available backends, their feature support, and how to configure them, see the [Attention Backend Feature Support](../design/attention_backends.md) documentation.
+
+### Qwen4Exp QSA prefill
+
+Set `--attention-config.qsa-prefill-token-sharding true` to shard QSA attention
+rows inside the TP ranks that share each KV head. The option applies to
+single-node TP4 with two KV heads and BF16 Triton attention. A step needs at
+least 4,096 prefill rows and a maximum sequence length of at least 65,536.
+Mixed batches shard their prefill rows while the decode rows use the existing
+attention path. HiSparse uses its own attention path.
