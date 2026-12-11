@@ -146,6 +146,7 @@ def _preprocess_image(
     max_num: int,
     use_thumbnail: bool,
     prior_aspect_ratio: tuple[int, int] | None,
+    do_normalize: bool = True,
 ) -> tuple[torch.Tensor, tuple[int, int]]:
     target_ratios = get_h2ovl_target_ratios(
         min_num,
@@ -153,7 +154,7 @@ def _preprocess_image(
         prior_aspect_ratio=prior_aspect_ratio,
     )
 
-    transform = build_transform(input_size=input_size)
+    transform = build_transform(input_size=input_size, do_normalize=do_normalize)
     images, target_aspect_ratio = dynamic_preprocess_h2ovl(
         image,
         image_size=input_size,
@@ -174,6 +175,7 @@ def image_to_pixel_values_h2ovl(
     max_num: int,
     use_thumbnail: bool,
     use_msac: bool,
+    do_normalize: bool = True,
 ) -> torch.Tensor:
     # when MSAC is turned on, we need to process the image twice
     if use_msac:
@@ -185,6 +187,7 @@ def image_to_pixel_values_h2ovl(
             max_num=max_num,
             use_thumbnail=True,
             prior_aspect_ratio=None,
+            do_normalize=do_normalize,
         )
         # second pass
         pixel_values2, _ = _preprocess_image(
@@ -194,6 +197,7 @@ def image_to_pixel_values_h2ovl(
             max_num=max_num,
             use_thumbnail=True,
             prior_aspect_ratio=aspect_ratio1,
+            do_normalize=do_normalize,
         )
         # combine pixel values
         pixel_values = torch.cat(
@@ -208,6 +212,7 @@ def image_to_pixel_values_h2ovl(
             max_num=max_num,
             use_thumbnail=use_thumbnail,
             prior_aspect_ratio=None,
+            do_normalize=do_normalize,
         )
 
     return pixel_values
@@ -222,6 +227,8 @@ class H2OVLImageProcessor(InternVLChatImageProcessor):
         dynamic_image_size: bool,
         use_thumbnail: bool,
         use_msac: bool,
+        do_rescale: bool = True,
+        do_normalize: bool = True,
     ) -> None:
         super().__init__(
             image_size=image_size,
@@ -229,6 +236,8 @@ class H2OVLImageProcessor(InternVLChatImageProcessor):
             max_dynamic_patch=max_dynamic_patch,
             dynamic_image_size=dynamic_image_size,
             use_thumbnail=use_thumbnail,
+            do_rescale=do_rescale,
+            do_normalize=do_normalize,
         )
 
         self.use_msac = use_msac
@@ -281,6 +290,7 @@ class H2OVLImageProcessor(InternVLChatImageProcessor):
                 max_num=max_num,
                 use_thumbnail=self.use_thumbnail,
                 use_msac=use_msac,
+                do_normalize=self.do_normalize,
             )
             for image in images
         ]

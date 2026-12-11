@@ -26,6 +26,7 @@ from vllm.distributed.aux_output_connector.object_store import (
     DEFAULT_AUX_SALT_DIR,
     EMPTY_AUX_SALT_DIR,
     AuxObjectWriter,
+    AuxSampleReleaser,
     MooncakeAuxObjectStore,
     aux_object_cache_salt,
     aux_prefix,
@@ -244,6 +245,162 @@ def test_encoded_salt_prefix_removes_the_salts_that_start_with_it():
     store.put_batch(keys, [b"r"] * len(keys))
     store.remove_prefix(f"p/{quote('g1/', safe='')}")
     assert [k for k in keys if k not in store.objects] == keys[:2]
+
+
+_A, _B = ("p/g/a", 0, 16), ("p/g/b", 16, 32)
+_S0, _S1, _S2 = ("p/g/s0", 32, 48), ("p/g/s1", 32, 48), ("p/g/s2", 32, 48)
+_TAIL = ("p/g/tail-t", 48, 50)
+_KEYS = [
+    "p/g/a",
+    "p/g/b",
+    "p/g/s0",
+    "p/g/s1",
+    "p/g/s2",
+    "p/g/tail-t",
+    "p/g%2Fx/k",
+    "p/g0/y",
+    "p/h/z",
+]
+
+
+@pytest.mark.parametrize(
+    "shared,steps,removed",
+    [
+        (
+            32,
+            [
+                ("add", 0, [_A, _B, _S0]),
+                ("add", 1, [_A, _B, _S1]),
+                ("release", 0, None),
+            ],
+            ["p/g/s0"],
+        ),
+        (
+            40,
+            [("add", 0, [_A, _B, _S0, _TAIL]), ("release", 0, None)],
+            ["p/g/tail-t"],
+        ),
+        (
+            32,
+            [
+                ("add", 0, [_A, _B, _S0]),
+                ("add", 1, [_A]),
+                ("add", 2, [_A, _B, _S2]),
+                ("release", 0, None),
+                ("release", 2, None),
+            ],
+            ["p/g/s0", "p/g/s2"],
+        ),
+        (
+            32,
+            [
+                ("add", 0, [_S0]),
+                ("add", 0, [_S0, _TAIL]),
+                ("add", 1, [_S0]),
+                ("release", 0, None),
+                ("release", 0, None),
+                ("release", 0, None),
+            ],
+            ["p/g/tail-t"],
+        ),
+        (
+            32,
+            [
+                ("add", 0, [_A, _S0]),
+                ("add", 1, [_A, _S0]),
+                ("release", 0, None),
+                ("release", 1, None),
+            ],
+            ["p/g/s0"],
+        ),
+        (
+            32,
+            [
+                ("add", 0, [_S0]),
+                ("add", 0, [_S0]),
+                ("add", 1, [_S1]),
+                ("release", 0, None),
+                ("add", 0, [_S2]),
+                ("release", 0, None),
+                ("kept", None, "p/g/s2"),
+                ("add", 1, [_S2]),
+                ("release", 1, None),
+            ],
+            ["p/g/s0", "p/g/s1", "p/g/s2"],
+        ),
+        (
+            32,
+            [
+                ("add", 0, None),
+                ("add", 0, [_A, _S0, ("p/g/gone", 48, 64)]),
+                ("release", 0, None),
+            ],
+            ["p/g/s0"],
+        ),
+        (
+            32,
+            [
+                ("add", 1, [_A, _B, _S1]),
+                ("release", 2, None),
+                ("release", 1, None),
+                ("release", 0, None),
+            ],
+            [key for key in _KEYS if key.startswith("p/g/")],
+        ),
+    ],
+    ids=[
+        "own-objects-removed-prompt-kept",
+        "block-across-the-shared-prefix-kept",
+        "prompt-kept-for-a-partial-listing",
+        "listed-by-another-sample-kept-repeated-release-counts-once",
+        "removed-once-every-lister-is-released",
+        "turns-count-once-late-add-ignored",
+        "no-listing-and-missing-key",
+        "last-release-removes-only-its-salt",
+    ],
+)
+@pytest.mark.parametrize("kind", ["mooncake", "dict"])
+def test_sample_releaser_removes_objects_no_sample_lists(shared, steps, removed, kind):
+    if kind == "dict":
+        store = client = DictObjectStore()
+    else:
+        client, store = fake_store()
+    store.put_batch(_KEYS, [b"rows"] * len(_KEYS))
+    releaser = AuxSampleReleaser(
+        store, "p", "g", num_samples=3, num_shared_tokens=shared
+    )
+    for op, sample, objects in steps:
+        if op == "add":
+            releaser.add(sample, objects)
+        elif op == "release":
+            releaser.release(sample)
+        else:
+            assert objects in client.objects
+    assert sorted(client.objects) == sorted(set(_KEYS) - set(removed))
+
+
+@pytest.mark.parametrize(
+    "num_samples,method,num_removed",
+    [(1, "remove_prefix", 2), (2, "remove", 1)],
+    ids=["last-release", "earlier-release"],
+)
+def test_sample_releaser_encodes_the_salt_and_retries_a_failed_removal(
+    num_samples, method, num_removed
+):
+    client, store = fake_store()
+    keys = ["p/g%2F1/a", "p/g%2F1/tail-t", "p/g%2F10/a", "p/g/a"]
+    store.put_batch(keys, [b"rows"] * len(keys))
+    releaser = AuxSampleReleaser(
+        store, "p", "g/1", num_samples=num_samples, num_shared_tokens=0
+    )
+    releaser.add(0, [(keys[0], 0, 16)])
+    remove = getattr(store, method)
+    setattr(store, method, Mock(side_effect=RuntimeError("down")))
+    with pytest.raises(RuntimeError):
+        releaser.release(0)
+    setattr(store, method, remove)
+    releaser.release(0)
+    assert sorted(client.objects) == keys[num_removed:]
 
 
 def test_object_cache_salt_separates_scopes():

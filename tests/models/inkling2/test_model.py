@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """End-to-end smoke test of a tiny random-weight Inkling2 model (TP=1)."""
 
-import copy
 import json
 import logging
 from typing import Any
@@ -13,6 +12,7 @@ import torch
 
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
+from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.models.inkling2.configs import (
     Inkling2DSparkConfig,
     Inkling2LoopMMConfig,
@@ -21,15 +21,18 @@ from vllm.models.inkling2.configs import (
 )
 from vllm.platforms import current_platform
 
+_is_rocm = current_platform.is_rocm()
 _HOPPER_OR_BLACKWELL = (
     current_platform.is_device_capability_family(100)
     or current_platform.is_device_capability(90)
     or current_platform.is_device_capability_family(120)
 )
 requires_hopper_or_blackwell = pytest.mark.skipif(
-    not _HOPPER_OR_BLACKWELL, reason="Inkling2 requires Hopper or Blackwell"
+    not (_HOPPER_OR_BLACKWELL or (_is_rocm and is_supported_rocm_arch())),
+    reason="Inkling2 requires Hopper, Blackwell, gfx942 or gfx950",
 )
 
+NUM_LAYERS = 2
 TINY_CONFIG: dict[str, Any] = {
     "architectures": ["Inkling2ForConditionalGeneration"],
     "model_type": "inkling2",
@@ -37,7 +40,7 @@ TINY_CONFIG: dict[str, Any] = {
     "text_config": {
         "torch_dtype": "bfloat16",
         "hidden_size": 512,
-        "num_hidden_layers": 2,
+        "num_hidden_layers": NUM_LAYERS,
         "local_layer_ids": [0],
         "sliding_window_size": 128,
         "vocab_size": 1024,
@@ -69,6 +72,29 @@ TINY_CONFIG: dict[str, Any] = {
         "target_layer_ids": [1, 2],
     },
 }
+# Experts default to NVFP4; ROCm runs MXFP8 experts only.
+MXFP8_QUANT_CONFIG = {
+    "quant_method": "inkling2",
+    "model": {
+        "parameter_groups": [
+            {
+                "compute_dtype": "mxfp8",
+                "tensors": [
+                    f"model.llm.layers.{layer}.mlp.experts.{name}"
+                    for layer in range(NUM_LAYERS)
+                    for name in ("w13_weight", "w2_weight")
+                ],
+            }
+        ]
+    },
+}
+
+
+def _write_model(path, config: dict[str, Any]) -> str:
+    (path / "config.json").write_text(json.dumps(config))
+    if _is_rocm:
+        (path / "hf_quant_config.json").write_text(json.dumps(MXFP8_QUANT_CONFIG))
+    return str(path)
 
 
 # A looped variant: layer 0 is the prelude, layers 1-2 (one local, one full)
@@ -138,6 +164,7 @@ def _prompt_logprobs(llm: LLM, prompt: list[int]) -> list[float]:
     ]
 
 
+@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @pytest.mark.parametrize("text_overrides", [{}, {"loop_num_passes": 1}])
 @requires_hopper_or_blackwell
 def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
@@ -168,6 +195,7 @@ def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
         assert prefill[token].rank == 1
 
 
+@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @requires_hopper_or_blackwell
 def test_tiny_looped_model_shared_cache(tmp_path):
     """With one KV cache shared by the loop passes, a single prefill (each
@@ -329,8 +357,9 @@ def test_tiny_model_generates(
     paged KV and conv-state caches and CUDA graphs, optionally speculating
     with the DSpark draft (target feature capture, draft KV and graphs).
     Probabilistic drafting caches the draft's bf16 logits for rejection."""
-    config = copy.deepcopy(TINY_LOOP_CONFIG if looped else TINY_CONFIG)
-    (tmp_path / "config.json").write_text(json.dumps(config))
+    if looped and _is_rocm:
+        pytest.skip("ROCm runs no looped checkpoints")
+    model = _write_model(tmp_path, TINY_LOOP_CONFIG if looped else TINY_CONFIG)
     llm = LLM(
         speculative_config=(
             None
@@ -341,7 +370,7 @@ def test_tiny_model_generates(
                 "draft_sample_method": draft_sample_method,
             }
         ),
-        model=str(tmp_path),
+        model=model,
         load_format="dummy",
         skip_tokenizer_init=True,
         tokenizer_mode="hf",
@@ -430,6 +459,7 @@ def _routing_calls(model: torch.nn.Module) -> list[torch.Tensor]:
     return model.routing_calls
 
 
+@pytest.mark.skipif(_is_rocm, reason="routed-experts capture is not supported on ROCm")
 @pytest.mark.parametrize("looped", [False, True])
 @requires_hopper_or_blackwell
 def test_tiny_model_routed_experts(tmp_path, enable_pickle, looped):
@@ -506,6 +536,7 @@ def _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling):
     return llm, store
 
 
+@pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @pytest.mark.parametrize("async_scheduling", [True, False], ids=["async", "sync"])
 def test_tiny_loop_model_routed_experts_objects(
     tmp_path, enable_pickle, monkeypatch, async_scheduling
@@ -592,9 +623,9 @@ def test_piecewise_graphs_match_eager(tmp_path):
     replayed for any batch of the same token count, so attention must plan
     from the live batch: a chunked prompt prefilling alongside decodes runs
     and matches eager."""
-    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
-    graph = _chunked_mixed_run(str(tmp_path), enforce_eager=False)
-    eager = _chunked_mixed_run(str(tmp_path), enforce_eager=True)
+    model = _write_model(tmp_path, TINY_CONFIG)
+    graph = _chunked_mixed_run(model, enforce_eager=False)
+    eager = _chunked_mixed_run(model, enforce_eager=True)
     for g, e in zip(graph, eager):
         torch.testing.assert_close(torch.tensor(g), torch.tensor(e), rtol=0, atol=1e-2)
 
@@ -653,6 +684,7 @@ def test_released_checkpoint_quant_config(tmp_path, quant_algo):
     ]
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="the low-M head is CUDA's")
 @pytest.mark.parametrize("tokens", [1, 8, 17])
 @requires_hopper_or_blackwell
 def test_sm12x_logits_preserve_softcap_and_vocabulary(tmp_path, dist_init, tokens):

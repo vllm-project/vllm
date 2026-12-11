@@ -247,4 +247,36 @@ mod tests {
         .unwrap();
         assert_eq!(uuid(explicit_default), "clip");
     }
+
+    #[test]
+    fn url_fps_scopes_the_uuid_and_requires_rate_based_sampling() {
+        let make_part = |fps| MediaContentPart::VideoUrl {
+            url: "https://example.com/clip.mp4".to_owned().into(),
+            uuid: Some("clip".to_owned()),
+            fps,
+            max_long_side_pixel: None,
+        };
+        let options = VideoIoKwargs::default();
+        let policy = (FrameSampling::EvenRounded, Some(2.0));
+        let mut identities = std::collections::HashSet::new();
+        for (fps, is_default) in [
+            (None, true),
+            (Some(2.0), true),
+            (Some(1.0), false),
+            (Some(3.0), false),
+        ] {
+            let mut part = make_part(fps);
+            options.prepare_part(&mut part, policy.0, policy).unwrap();
+            let MediaContentPart::VideoUrl { uuid, .. } = part else {
+                unreachable!()
+            };
+            let uuid = uuid.unwrap();
+            assert_eq!(uuid == "clip", is_default);
+            if !is_default {
+                assert!(identities.insert(uuid));
+            }
+        }
+        let policy = (FrameSampling::UpTo { max_frames: 32 }, None);
+        assert!(options.prepare_part(&mut make_part(Some(1.0)), policy.0, policy).is_err());
+    }
 }
