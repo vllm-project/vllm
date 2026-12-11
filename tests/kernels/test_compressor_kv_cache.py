@@ -3607,3 +3607,33 @@ def test_v41_indexer_forward_q(quant_tuple):
         "use_fp4": False,
         "weights_out_dtype": torch.float32,
     }
+
+
+def _on_gfx1250() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1250
+
+    return on_gfx1250()
+
+
+@pytest.mark.skipif(not _on_gfx1250(), reason="AITER kv-score GEMM is gfx1250-only")
+@pytest.mark.parametrize("n", [1024, 512])
+@pytest.mark.parametrize("num_tokens", [6, 48, 4096])
+@torch.inference_mode()
+def test_compressor_kv_score_aiter_gemm_matches_torch_mm(monkeypatch, n, num_tokens):
+    """The fused wkv/wgate projection on AITER keeps the FP32 output of torch.mm."""
+    from vllm.models.deepseek_v4 import compressor
+
+    monkeypatch.setattr(compressor, "_use_aiter_kv_score_gemm", lambda: True)
+    torch.manual_seed(num_tokens)
+    x = torch.randn(num_tokens, 5120, dtype=torch.bfloat16, device="cuda") * 0.1
+    weight = torch.randn(n, 5120, dtype=torch.bfloat16, device="cuda") * 0.1
+
+    out = compressor.DeepseekV4CompressorKVScoreLinear.forward(
+        SimpleNamespace(weight=weight), x
+    )
+
+    assert out.dtype == torch.float32
+    expected = torch.mm(x, weight.T, out_dtype=torch.float32)
+    torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)
