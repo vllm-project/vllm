@@ -16,6 +16,7 @@ import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.kernels.linear import (
+    _LINEAR_BACKEND_KERNEL_MAP,
     _get_linear_backend,
     fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
@@ -500,8 +501,12 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
             ):
                 kernel = type(self.fp8_linear).__name__
                 backend = _get_linear_backend(quantization="fp8_w8a8")
-                if backend != "auto":
-                    # A pinned backend, not the GPU, ruled out W8A8 kernels.
+                pinned_kernels = _LINEAR_BACKEND_KERNEL_MAP.get(backend, set())
+                if (
+                    current_platform.supports_fp8()
+                    and type(self.fp8_linear) in pinned_kernels
+                ):
+                    # The pinned backend, not the GPU, ruled out W8A8 kernels.
                     reason = (
                         f"--linear-backend={backend} selected it. Leave "
                         "--linear-backend on auto, or request weight-only "
