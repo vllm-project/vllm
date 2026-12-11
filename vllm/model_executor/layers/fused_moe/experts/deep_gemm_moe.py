@@ -147,6 +147,11 @@ def _valid_deep_gemm(
 class DeepGemmExperts(mk.FusedMoEExpertsModular):
     """DeepGemm-based fused MoE expert implementation."""
 
+    _FUSED_GATED_ACTIVATIONS = (
+        MoEActivation.SILU,
+        MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+    )
+
     @staticmethod
     def prepare_fp8_weights(
         layer: "RoutedExperts",
@@ -244,6 +249,21 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             return None
         return alignment
 
+    def _uses_direct_output(
+        self,
+        metadata: mk.ExpertTokensMetadata | None,
+        activation: MoEActivation,
+        grouped_input: bool,
+    ) -> bool:
+        return (
+            grouped_input
+            and metadata is not None
+            and metadata.expert_input_ends is not None
+            and activation in self._FUSED_GATED_ACTIVATIONS
+            and current_platform.is_device_capability_family(90)
+            and DeepGemmQuantScaleFMT.from_oracle() != DeepGemmQuantScaleFMT.UE8M0
+        )
+
     def workspace_shapes(
         self,
         M: int,
@@ -260,7 +280,8 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         # is the quant block (1 for MXFP8) and would under-size the workspace.
         block_m = get_mk_alignment_for_contiguous_layout()[0]
         align_used = self._grouped_input_alignment(expert_tokens_meta)
-        if align_used is not None:
+        grouped_input = align_used is not None
+        if grouped_input:
             M_sum = M
         else:
             M_sum, align_used = compute_aligned_M_and_alignment(
@@ -278,6 +299,15 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             self.workspace_dtype(self.moe_config.in_dtype),
         )
         workspace2 = (M_sum, max(N, K))
+        if self._uses_direct_output(expert_tokens_meta, activation, grouped_input):
+            # Grow workspace2 only for direct output, where the FP8 input of
+            # the second GEMM must sit outside workspace13 to avoid aliasing.
+            fp8_cols = _fp8_workspace_shape(
+                M_sum,
+                activation_out_dim,
+                self.workspace_dtype(self.moe_config.in_dtype),
+            )[1]
+            workspace2 = (M_sum, max(N + fp8_cols, K))
         output = (M, K)
         return (workspace1, workspace2, output)
 
@@ -300,10 +330,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         # silu and swigluoai are both expressible by the fused gated kernel via
         # (alpha, beta): silu uses alpha=1, beta=0; swigluoai uses config values.
         # The fused kernel reads packed w13, hence SWIGLUOAI_UNINTERLEAVE.
-        fused_gated = activation in (
-            MoEActivation.SILU,
-            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
-        )
+        fused_gated = activation in self._FUSED_GATED_ACTIVATIONS
         fused_relu2 = activation == MoEActivation.RELU2_NO_MUL
 
         if expert_ids is not None and (
@@ -411,10 +438,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             current_platform.is_device_capability_family(100)
             and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
         )
-        gated = activation in (
-            MoEActivation.SILU,
-            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
-        )
+        gated = activation in self._FUSED_GATED_ACTIVATIONS
         if activation == MoEActivation.RELU2_NO_MUL:
             use_psum_layout = sm100_ue8m0
         else:
@@ -425,9 +449,26 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             )
         align_used = self._grouped_input_alignment(expert_tokens_meta)
         grouped_input = align_used is not None
+        # With the producer's expert ends, grouped rows need no per-row pass: the
+        # top-k weights multiply the fp32 input scales of the second GEMM, which
+        # writes the live rows of `output` (padding unwritten). Its input sits in
+        # the tail of workspace2, so `output` may be workspace13.
+        in_place = self._uses_direct_output(
+            expert_tokens_meta, activation, grouped_input
+        )
         inv_perm = None
         expert_ids = None
-        if grouped_input:
+        if in_place:
+            assert expert_tokens_meta is not None
+            M_sum = a1q.size(0)
+            grouped_layout = expert_tokens_meta.expert_input_ends
+            assert grouped_layout is not None
+            assert grouped_layout.dtype == torch.int32
+            assert grouped_layout.is_contiguous()
+            assert grouped_layout.numel() == local_num_experts
+            assert topk_ids.size(1) == 1
+            assert topk_weights.shape == (M_sum, 1)
+        elif grouped_input:
             assert align_used is not None
             assert topk_ids.size(1) == 1
             assert expert_tokens_meta is not None
@@ -493,8 +534,12 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             )
 
             activation_out_dim = self.adjust_N_for_activation(N, activation)
+            quant_buffer = workspace13
+            if in_place:
+                quant_buffer = workspace2.flatten()[M_sum * N :]
             quant_out = _resize_cache(
-                workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, activation_out_dim)
+                quant_buffer.view(dtype=torch.float8_e4m3fn),
+                (M_sum, activation_out_dim),
             )
             a2q, a2q_scale = self._act_mul_quant(
                 input=mm1_out.view(-1, N),
@@ -506,8 +551,10 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 expert_ends=grouped_layout if use_psum_layout else None,
                 expert_alignment=align_used if use_psum_layout else 0,
             )
+            if in_place and not apply_router_weight_on_input:
+                a2q_scale.mul_(topk_weights)
 
-            mm2_out = _resize_cache(workspace2, (M_sum, K))
+            mm2_out = output if in_place else _resize_cache(workspace2, (M_sum, K))
             m_grouped_fp8_gemm_nt_contiguous(
                 (a2q, a2q_scale),
                 (w2, self.w2_scale),
@@ -535,6 +582,8 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         if apply_router_weight_on_input:
             topk_weights = torch.ones_like(topk_weights)
 
+        if in_place:
+            return
         if grouped_input:
             assert expert_ids is not None
             ep_gather(

@@ -273,6 +273,9 @@ class DeepEPV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 expert_num_tokens=counts,
                 expert_num_tokens_cpu=None,
                 expert_input_alignment=handle.expert_alignment,
+                # Already DeepGEMM's prefix-sum layout: the end row of each
+                # local expert's live rows.
+                expert_input_ends=handle.psum_num_recv_tokens_per_expert.int(),
             )
         else:
             psum_recv_per_rank = handle.psum_num_recv_tokens_per_scaleup_rank
