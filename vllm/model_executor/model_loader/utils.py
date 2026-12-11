@@ -54,9 +54,10 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     ):
         return speculative_config.draft_load_config
     load_config = vllm_config.load_config
-    if load_config is not None and load_config.load_format == "model_share":
-        return replace(load_config, load_format="auto")
-    if load_config is not None and load_config.load_format != "ipc_cache":
+    if load_config is None or load_config.load_format not in (
+        "ipc_cache",
+        "model_share",
+    ):
         return load_config
     kwargs = (
         # Route the draft to the daemon's draft group.
@@ -66,7 +67,8 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
                 "is_draft": True,
             }
         }
-        if is_draft_model_cacheable(speculative_config)
+        if load_config.load_format == "ipc_cache"
+        and is_draft_model_cacheable(speculative_config)
         # No daemon draft group for this method; load from disk instead of
         # hitting the target daemon with a mismatching fingerprint.
         else {"load_format": "auto", "model_loader_extra_config": {}}
@@ -494,7 +496,7 @@ def _register_processed_tensors(
         module = modules.get(module_name)
         if module is None:
             raise RuntimeError(f"Cached tensor {name} has no matching module")
-        old = module._parameters.pop(leaf, None)
+        module._parameters.pop(leaf, None)
         module._buffers.pop(leaf, None)
         if is_param:
             obj: torch.Tensor = (
@@ -502,10 +504,6 @@ def _register_processed_tensors(
                 if isinstance(tensor, nn.Parameter)
                 else nn.Parameter(tensor, requires_grad=False)
             )
-            if old is not None:
-                for attr, value in vars(old).items():
-                    if not attr.startswith("_") and not hasattr(obj, attr):
-                        setattr(obj, attr, value)
             module.register_parameter(leaf, obj)
         else:
             obj = tensor

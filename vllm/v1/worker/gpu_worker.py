@@ -83,7 +83,10 @@ from vllm.model_executor.model_loader.weight_checksum import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
-from vllm.preload.model_share import ModelShareEngine
+from vllm.preload.model_share import (
+    ModelShareEngine,
+    set_current_model_share_engine,
+)
 from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
@@ -623,15 +626,20 @@ class Worker(WorkerBase):
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         model_share_config = self.vllm_config.model_share_config
+        model_share_engine: ModelShareEngine | None = None
         if (
             not load_dummy_weights
             and model_share_config is not None
-            and model_share_config.export
+            and (
+                model_share_config.export
+                or self.vllm_config.load_config.load_format == "model_share"
+            )
         ):
-            self.model_share_engine = ModelShareEngine.from_config(self.vllm_config)
+            model_share_engine = ModelShareEngine.from_config(self.vllm_config)
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
+            set_current_model_share_engine(model_share_engine),
             self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
             self._external_weight_charges.track(),
         ):
@@ -665,9 +673,13 @@ class Worker(WorkerBase):
                 self.model_runner.get_model(),
             )
 
-        if self.model_share_engine is not None:
-            self.model_share_engine.share(self.model_runner.get_model())
-            self.model_share_engine.start()
+        if (
+            model_share_engine is not None
+            and model_share_config is not None
+            and model_share_config.export
+        ):
+            model_share_engine.share(self.model_runner.get_model())
+            self.model_share_engine = model_share_engine
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain

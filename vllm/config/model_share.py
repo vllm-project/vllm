@@ -39,7 +39,12 @@ class ModelShareConfig:
     @model_validator(mode="after")
     def _validate(self) -> "ModelShareConfig":
         for peer in self.peers:
-            host, port = split_host_port(peer)
+            try:
+                host, port = split_host_port(peer)
+            except (IndexError, ValueError) as exc:
+                raise ValueError(
+                    f"Expected host:port peer address, got {peer!r}"
+                ) from exc
             if not host or not 1 <= port <= 65535:
                 raise ValueError(f"Invalid peer address: {peer!r}")
         if self.token is not None and self.token_file is not None:
@@ -54,7 +59,7 @@ class ModelShareConfig:
     def peer_address(self, rank: int, device_count: int = 1) -> tuple[str, int]:
         if not self.peers:
             raise ValueError("model_share requires static `peers`")
-        ranks_per_node = self.ranks_per_node or device_count
+        ranks_per_node = self.ranks_per_node or max(1, device_count)
         node_index = 0 if len(self.peers) == 1 else rank // ranks_per_node
         if node_index >= len(self.peers):
             raise ValueError(f"No static peer address for rank {rank}")

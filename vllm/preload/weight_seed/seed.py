@@ -4,6 +4,8 @@
 
 import contextlib
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
@@ -54,13 +56,8 @@ class WeightShardSeed(Seedable):
         self.transport: SeedTransport | None = None
         self._movers: dict[SeedBackend, WeightMover] = {}
         self._active_copies = 0
-        self._lease_lock = threading.Lock()
+        self._lease_cond = threading.Condition()
         self._release_pending = False
-
-    @property
-    def active_copies(self) -> int:
-        with self._lease_lock:
-            return self._active_copies
 
     def _mover(self, backend: SeedBackend) -> WeightMover:
         mover = self._movers.get(backend)
@@ -73,48 +70,64 @@ class WeightShardSeed(Seedable):
             self._movers[backend] = mover
         return mover
 
-    def release(self) -> None:
-        """Stop serving new copies and release all mover registrations."""
-        with self._lease_lock:
-            self._release_pending = True
-            movers = list(self._movers.values())
-            self._movers.clear()
-        for mover in movers:
-            try:
-                mover.release()
-            except Exception as e:
-                logger.warning("Failed to release %s mover: %s", mover.name, e)
-
-    def start_release(self) -> None:
-        with self._lease_lock:
+    def release(
+        self,
+        drain: Callable[[], None] | None = None,
+        *,
+        timeout_s: float = WEIGHT_COPY_LEASE_TIMEOUT_S,
+        raise_on_timeout: bool = True,
+    ) -> None:
+        """Stop serving new copies, wait for active leases, and release movers."""
+        with self._lease_cond:
             self._release_pending = True
             if self._active_copies:
                 logger.info(
-                    "Weight cache %s daemon rank %d waiting for %d "
+                    "Weight share %s rank %d waiting for %d "
                     "weight-cache copy acknowledgement(s)",
                     self.role,
                     self.global_rank,
                     self._active_copies,
                 )
-
-    def finish_release(self) -> None:
-        with self._lease_lock:
+            deadline = time.monotonic() + timeout_s
+            while self._active_copies:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if drain is None:
+                    self._lease_cond.wait(timeout=remaining)
+                else:
+                    self._lease_cond.release()
+                    try:
+                        drain()
+                    finally:
+                        self._lease_cond.acquire()
             if self._active_copies:
-                raise TimeoutError(
+                msg = (
                     f"Timed out waiting for {self._active_copies} "
                     "weight-cache copy acknowledgement(s); cached "
                     "weights and NIC registrations were retained"
                 )
+                if raise_on_timeout:
+                    raise TimeoutError(msg)
+                logger.warning(msg)
+                return
             # A failed release stays pending: some regions may have been
             # unregistered, so publishing the old bookkeeping is unsafe.
             for mover in self._movers.values():
-                mover.release()
+                try:
+                    mover.release()
+                except Exception as e:
+                    if raise_on_timeout:
+                        raise
+                    logger.warning("Failed to release %s mover: %s", mover.name, e)
+            self._movers.clear()
 
     def _acknowledge(self) -> dict[str, bool]:
-        with self._lease_lock:
+        with self._lease_cond:
             if not self._active_copies:
                 raise ValueError("Unexpected weight-cache acknowledgement")
             self._active_copies -= 1
+            self._lease_cond.notify_all()
         return {"acknowledged": True}
 
     def validate_remote(self, request: dict[str, Any]) -> None:
@@ -133,12 +146,13 @@ class WeightShardSeed(Seedable):
         if request.get("acknowledge"):
             return self._acknowledge()
         backend = parse_seed_backend(request.get("seed_backend", PEER_IPC_BACKEND))
-        with self._lease_lock:
+        with self._lease_cond:
             if self._release_pending:
                 raise ValueError("Weights are being released")
             mover = self._mover(backend)
             state = self.state
-            assert state is not None
+            if state is None:
+                raise ValueError("Weights are not ready")
             seed = mover.prepare_seed(state.storages)
             self._active_copies += 1
             return {
@@ -152,7 +166,7 @@ class WeightShardSeed(Seedable):
                 "seed": seed,
             }
 
-    def request_params(self, ctx: Any) -> dict[str, Any]:
+    def request_params(self, ctx: Any = None) -> dict[str, Any]:
         """Ask the source for the shard, over the fitting mover."""
         source = self.transport.source if self.transport is not None else None
         backend = PEER_IPC_BACKEND if isinstance(source, str) else MOONCAKE_BACKEND

@@ -2,15 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Load an engine's weights from a live peer (`--load-format model_share`)."""
 
-from dataclasses import replace
-
 import torch
 
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, VllmConfig, replace
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-from vllm.preload.model_share import ModelShareEngine
+from vllm.preload.model_share import (
+    ModelShareEngine,
+    get_current_model_share_engine,
+)
 
 logger = init_logger(__name__)
 
@@ -30,10 +31,12 @@ class ModelShareLoader(BaseModelLoader):
         model_config: ModelConfig,
         prefix: str = "",
     ) -> torch.nn.Module:
-        share_engine = ModelShareEngine.from_config(vllm_config, model_config)
+        engine = get_current_model_share_engine()
+        if engine is None or engine.model_config is not model_config:
+            engine = ModelShareEngine.from_config(vllm_config, model_config)
         assert vllm_config.model_share_config is not None
         try:
-            return share_engine.load_model(prefix)
+            return engine.load_model(prefix=prefix)
         except (OSError, RuntimeError, ValueError) as e:
             if not vllm_config.model_share_config.fallback:
                 raise

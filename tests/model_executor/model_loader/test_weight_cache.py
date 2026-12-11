@@ -2373,48 +2373,40 @@ def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path):
     _wait_for_previous_engines()
     _set_visible_devices(monkeypatch, "1")
 
-    kernel_config = {"linear_backend_per_quant": {"fp8": "cutlass"}}
-    case = replace(
-        QWEN_CASE,
-        llm_kwargs={**QWEN_CASE.llm_kwargs, "kernel_config": kernel_config},
-    )
-    baseline = generate(vllm_runner, case, None, fallback=True)
-    assert all(text for _, texts in baseline for text in texts)
-
-    token = "e2e-model-share-token"
     token_file = tmp_path / "seed.token"
+    token_file.write_text("e2e-model-share-token\n", encoding="utf-8")
     port = get_open_port()
-    token_file.write_text(f"{token}\n", encoding="utf-8")
     serve_args = (
         "--max-model-len 1024 --gpu-memory-utilization 0.3 --enforce-eager "
         "--enable-chunked-prefill --max-num-seqs 1 "
-        f"--model-share-config.export true --model-share-config.port {port} "
+        f"--model-share-config.port {port} "
         f"--model-share-config.token_file {token_file}"
-    ).split() + ["--kernel-config", json.dumps(kernel_config)]
+    ).split()
     sampling_params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
 
-    base_sharing_config = {"token_file": str(token_file), "export": False}
-
     def _run(peer_port: int, fallback: bool) -> list:
-        sharing_config = {
-            **base_sharing_config,
+        model_share_config = {
             "peers": f"127.0.0.1:{peer_port}",
+            "token_file": str(token_file),
+            "export": False,
             "fallback": fallback,
         }
-        llm_kwargs = {
-            **case.llm_kwargs,
-            "max_num_seqs": 1,
-            "model_share_config": sharing_config,
-        }
-        with vllm_runner(case.model, **llm_kwargs) as llm:
-            return llm.generate(case.prompts, sampling_params)
+        with vllm_runner(
+            QWEN_CASE.model,
+            **QWEN_CASE.llm_kwargs,
+            max_num_seqs=1,
+            model_share_config=model_share_config,
+        ) as llm:
+            return llm.generate(QWEN_CASE.prompts, sampling_params)
 
     env = {**_visibility_env("0"), "MC_FORCE_TCP": "1"}
     with RemoteOpenAIServer(
         QWEN_CASE.model, serve_args, env_dict=env, max_wait_seconds=240
     ):
-        assert _run(port, fallback=False) == baseline
-    assert _run(get_open_port(), fallback=True) == baseline
+        peer_outputs = _run(port, fallback=False)
+    fallback_outputs = _run(get_open_port(), fallback=True)
+    assert all(text for _, texts in fallback_outputs for text in texts)
+    assert peer_outputs == fallback_outputs
 
 
 def _oversized_compile_cache(tmp_path: Path) -> Path:
