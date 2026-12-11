@@ -776,12 +776,20 @@ class BlockPool:
         Blocks still referenced (`ref_cnt > 0`) or not in the free queue are
         left unchanged.
         """
-        moved: list[KVCacheBlock] = []
-        for block in blocks:
-            if block.ref_cnt == 0 and block.prev_free_block is not None:
-                self.free_block_queue.remove(block)
-                moved.append(block)
-        self.free_block_queue.insert_before_cached(moved)
+        self.free_block_queue.insert_before_cached(self._remove_free_blocks(blocks))
+
+    def refresh_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Move free blocks to the evict-last end of the free queue, as if just
+        freed. Blocks not in the free queue are left unchanged."""
+        self.free_block_queue.append_n(self._remove_free_blocks(blocks))
+
+    def _remove_free_blocks(self, blocks: Iterable[KVCacheBlock]) -> list[KVCacheBlock]:
+        removed = [
+            b for b in blocks if b.ref_cnt == 0 and b.prev_free_block is not None
+        ]
+        for block in removed:
+            self.free_block_queue.remove(block)
+        return removed
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
