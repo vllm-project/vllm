@@ -5637,14 +5637,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/model_executor/kernels/linear/mixed_precision/exllama.py": [
-      {
-        "rule": "lost-keyword-for-regular-parameter",
-        "startColumn": 8,
-        "endColumn": 77,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/kernels/linear/mixed_precision/humming.py": [
       {
         "rule": "lost-keyword-for-regular-parameter",
