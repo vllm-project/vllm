@@ -678,11 +678,22 @@ def test_stochastic_acceptance_near_one(
     inputs["seed"].fill_(1514131)
     inputs["pos"].add_(17)
 
-    # tl_rand32(1514131, 17, includes_zero=False).
-    u = 0.9999996423721313
     target_probs = target_logits.cpu().double().softmax(dim=0)
-    draft_prob = draft_logits.cpu().double().softmax(dim=0)[draft_token]
-    expected_accept = bool(target_probs[draft_token] > u * draft_prob)
+    if not target_overrides and not draft_overrides:
+        u_min = torch.tensor([0.9999996], dtype=torch.float32, device=DEVICE)
+        log_q = draft_logits.log_softmax(dim=0)[draft_token]
+        assert log_q + u_min.log() == log_q, "log(u_min) must round away in FP32"
+        # Both modes use the same draw. Synthetic rejection means u >= u_min.
+        _, synthetic_num_sampled = _rejection_sample(
+            **inputs, num_speculative_steps=1, synthetic_conditional_rates=u_min
+        )
+        assert synthetic_num_sampled.item() == 1, "Verifier draw fell below u_min"
+        expected_accept = True
+    else:
+        # tl_rand32(1514131, 17, includes_zero=False).
+        u = 0.9999996423721313
+        draft_prob = draft_logits.cpu().double().softmax(dim=0)[draft_token]
+        expected_accept = bool(target_probs[draft_token] > u * draft_prob)
 
     sampled, num_sampled = _rejection_sample(**inputs, num_speculative_steps=1)
 
