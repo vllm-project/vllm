@@ -215,6 +215,8 @@ vllm bench sweep startup \
 
 Control the variables to plot via `--var-x` and `--var-y`, optionally applying `--filter-by` and `--bin-by` to the values. The plot is organized according to `--fig-by`, `--row-by`, `--col-by`, and `--curve-by`.
 
+For example, `--bin-by "request_throughput%0.1"` uses the lower edge of each interval as its label. A throughput of 0.99 maps to 0.9, and both 1.00 and 1.01 map to 1.0.
+
 Example commands for visualizing [Workload Explorer](#workload-explorer) results:
 
 ```bash
