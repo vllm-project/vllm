@@ -14,6 +14,8 @@ one error that lists everything missing, instead of failing in the first step.
 import functools
 import importlib
 
+from vllm.platforms import current_platform
+
 # Each module SDSA imports from, and the names it takes from it.
 _REQUIRED: dict[str, tuple[str, ...]] = {
     "flashinfer.sdsa": (
@@ -30,6 +32,11 @@ _REQUIRED: dict[str, tuple[str, ...]] = {
     "flashinfer.utils": ("get_trtllm_gen_multi_ctas_kv_counter_bytes",),
     "vllm.vllm_flash_attn.cute.interface": ("_flash_attn_fwd",),
     "vllm.vllm_flash_attn.cute.utils": ("ssa_to_scalar",),
+}
+_HOPPER_REQUIRED = {
+    "flashinfer.sdsa": _REQUIRED["flashinfer.sdsa"],
+    "flashinfer.token_sparse": ("group_union_masks",),
+    "flashinfer.topk_varlen.kernels.gvr2_topk_host": ("run_varlen", "workspace_bytes"),
 }
 
 
@@ -50,8 +57,11 @@ def _missing(required: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
 
 @functools.cache
 def missing_requirements() -> tuple[str, ...]:
-    """The modules and names in _REQUIRED that cannot be imported."""
-    return _missing(_REQUIRED)
+    """The SDSA modules and names that cannot be imported."""
+    required = (
+        _HOPPER_REQUIRED if current_platform.is_device_capability(90) else _REQUIRED
+    )
+    return _missing(required)
 
 
 @functools.cache
@@ -68,11 +78,29 @@ def has_nvfp4_kv_conversion() -> bool:
     )
 
 
+@functools.cache
+def has_sm90_kernels() -> bool:
+    """FlashInfer runs SDSA on compute capability 9.0: the indexer's Triton
+    kernels and core_attention_nvfp4's Hopper kernels."""
+    try:
+        from flashinfer import cake_sdsa_nvfp4
+        from flashinfer.sdsa import core_attention_nvfp4, indexer_triton  # noqa: F401
+    except Exception:  # ImportError, or a module failing to load
+        return False
+    return "sm90" in cake_sdsa_nvfp4.ROUTING and hasattr(
+        indexer_triton, "sdsa_select_kernel"
+    )
+
+
+@functools.cache
+def has_sm90_fp8_kv() -> bool:
+    """FlashInfer's Hopper core also reads FP8 K/V (core_attention_fp8)."""
+    return not _missing({"flashinfer.sdsa": ("core_attention_fp8",)})
+
+
 def check_requirements() -> None:
     """Raise one error listing every SDSA kernel that is not installed."""
     if missing := missing_requirements():
         raise RuntimeError(
-            "SDSA attention needs FlashInfer with its SDSA kernels and vLLM's "
-            "FlashAttention 4 (vllm.vllm_flash_attn.cute); missing: "
-            + ", ".join(missing)
+            "SDSA attention is missing required kernels: " + ", ".join(missing)
         )

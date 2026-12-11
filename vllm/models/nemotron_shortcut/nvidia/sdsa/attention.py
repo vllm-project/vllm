@@ -55,6 +55,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     _rows,
     _top_k,
     indexer_pages,
+    reads_positions,
     reserve,
     union_columns,
     union_group,
@@ -683,7 +684,7 @@ class SdsaAttention(nn.Module):
                 valid_counts=self.valid_counts,
                 topk_workspace=topk_workspace,
                 core_table=core.block_table,
-                keep_positions=self.core.kv_cache_dtype == "nvfp4",
+                keep_positions=reads_positions(self.core.kv_cache_dtype),
                 logical_topk=(
                     self.topk_indices[num_decode_rows:]
                     if prefill_topk is not None
