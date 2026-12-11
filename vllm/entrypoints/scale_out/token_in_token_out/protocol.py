@@ -46,7 +46,7 @@ from vllm.logprobs import Logprob
 from vllm.multimodal.tensor_transport import ObjectStorageMMReference
 from vllm.outputs import WeightVersionSpan
 from vllm.renderers import TokenizeParams
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import ARRAYS_REQUIRE_LOGPROBS_ERROR, SamplingParams
 from vllm.utils import random_uuid
 
 logger = init_logger(__name__)
@@ -446,6 +446,16 @@ class GenerateRequest(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def _drop_flat_logprobs(cls, data: Any) -> Any:
+        """Only an explicit `logprobs_format` selects arrays over HTTP."""
+        sp = data.get("sampling_params") if isinstance(data, dict) else None
+        if isinstance(sp, dict) and "flat_logprobs" in sp:
+            sp = {k: v for k, v in sp.items() if k != "flat_logprobs"}
+            data = {**data, "sampling_params": sp}
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def _validate_cache_salt(cls, data: Any) -> Any:
         if isinstance(data, dict):
             validate_cache_salt(data.get("cache_salt"))
@@ -477,6 +487,21 @@ class GenerateRequest(BaseModel):
             ", ".join(unknown),
             self.output_mode,
         )
+        return self
+
+    @model_validator(mode="after")
+    def _check_arrays_logprobs(self) -> "GenerateRequest":
+        if self.sampling_params.logprobs_format != "arrays":
+            return self
+        if self.output_mode != "tokens":
+            raise ValueError("logprobs_format='arrays' requires output_mode='tokens'")
+        if self.sampling_params.num_logprobs is None:
+            raise ValueError(ARRAYS_REQUIRE_LOGPROBS_ERROR)
+        if self.sampling_params.prompt_logprobs is not None:
+            raise ValueError(
+                "logprobs_format='arrays' is not supported with "
+                "sampling_params.prompt_logprobs"
+            )
         return self
 
     @model_validator(mode="after")
@@ -548,6 +573,18 @@ class GenerateLogProbsContent(GenerateLogProb):
     top_logprobs: list[GenerateLogProb] = []
 
 
+class GenerateLogprobsArrays(BaseModel):
+    """`LogprobsArrays` as base64 `.npy`: the sampled tokens' logprobs `[N]`,
+    and the top-k (rank order) or `logprob_token_ids` (request order) `[N, k]`."""
+
+    sampled: str
+    """float32 raw logprobs of the sampled tokens."""
+    token_ids: str
+    """int32 alternative token ids."""
+    logprobs: str
+    """float32 raw alternative logprobs."""
+
+
 class GenerateLogProbs(BaseModel):
     """Output logprobs for one choice.
 
@@ -555,6 +592,11 @@ class GenerateLogProbs(BaseModel):
     """
 
     content: list[GenerateLogProbsContent] | None = None
+    arrays: GenerateLogprobsArrays | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    """Set, with `content` null, only for `logprobs_format="arrays"` requests;
+    omitted from the output otherwise."""
 
 
 class GenerateChoiceBase(BaseModel):

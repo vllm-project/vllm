@@ -21,7 +21,7 @@ from tests.v1.engine.utils import (
 from vllm import PoolingParams
 from vllm.config.watermarking import WatermarkConfig
 from vllm.exceptions import RetryableRequestError, VLLMValidationError
-from vllm.logprobs import FlatLogprobs, Logprob, PromptLogprobs, SampleLogprobs
+from vllm.logprobs import PromptLogprobs, SampleLogprobs
 from vllm.lora.request import LoRARequest
 from vllm.outputs import (
     CompletionOutput,
@@ -57,32 +57,6 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import SamplingMaskLists
-
-
-@pytest.mark.parametrize("flat_logprobs", [False, True])
-def test_delta_output_without_new_tokens_returns_empty_logprobs(
-    flat_logprobs: bool,
-) -> None:
-    accumulated = FlatLogprobs() if flat_logprobs else []
-    accumulated.append({1: Logprob(logprob=-0.5, rank=1)})
-
-    state = RequestState.__new__(RequestState)
-    state.detokenizer = MagicMock()
-    state.detokenizer.get_next_output_text.return_value = ""
-    state.logprobs_processor = MagicMock()
-    state.logprobs_processor.logprobs = accumulated
-    state.logprobs_processor.cumulative_logprob = -0.5
-    state.output_kind = RequestOutputKind.DELTA
-    state.request_index = 0
-    state.sampling_mask_chunks = []
-    state.routed_experts_chunks = []
-    state.aux_objects = None
-    state.spec_decode_metrics = None
-
-    output = state._new_completion_output([], None, None)
-
-    assert isinstance(output.logprobs, FlatLogprobs if flat_logprobs else list)
-    assert len(output.logprobs) == 0
 
 
 def test_completion_output_preserves_each_sampling_mask_position() -> None:

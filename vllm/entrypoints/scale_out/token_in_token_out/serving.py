@@ -57,7 +57,7 @@ from vllm.exceptions import (
 )
 from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, mm_input
 from vllm.logger import init_logger
-from vllm.logprobs import FlatLogprobs, Logprob
+from vllm.logprobs import FlatLogprobs, Logprob, LogprobsArrays
 from vllm.multimodal.azure_transport import AzureBlobMMReader
 from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
@@ -101,6 +101,7 @@ from .protocol import (
     GenerateDerenderStreamResponse,
     GenerateLogProb,
     GenerateLogProbs,
+    GenerateLogprobsArrays,
     GenerateLogProbsContent,
     GenerateRequest,
     GenerateResponse,
@@ -192,6 +193,18 @@ def _top_logprob(
     token, token_bytes = _logprob_token(token_id, logprob, tokenizer)
     return ChatCompletionLogProb(
         token=token, logprob=_clamp_logprob(logprob.logprob), bytes=token_bytes
+    )
+
+
+def _arrays_logprobs(arrays: Any) -> GenerateLogProbs:
+    if not isinstance(arrays, LogprobsArrays):
+        raise GenerationError("Sample logprobs do not fit logprobs_format='arrays'")
+    return GenerateLogProbs(
+        arrays=GenerateLogprobsArrays(
+            sampled=numpy2base64(arrays.sampled),
+            token_ids=numpy2base64(arrays.token_ids),
+            logprobs=numpy2base64(arrays.logprobs),
+        )
     )
 
 
@@ -487,7 +500,7 @@ class ServingTokens(GenerateBaseServing):
         ):
             # Keep sample logprobs as rows without decoded tokens, to render
             # them without a Python object per entry (see logprobs_render).
-            sampling_params.flat_logprobs = True
+            sampling_params._flat_logprobs = True
             sampling_params._detokenize_logprobs = False
 
         self._log_inputs(
@@ -741,9 +754,11 @@ class ServingTokens(GenerateBaseServing):
             out_logprobs = output.logprobs
 
             # This is top_logprobs in completions API
-            if num_logprobs is not None:
+            logprobs: GenerateLogProbs | ChatCompletionLogProbs | None
+            if sampling_params.logprobs_format == "arrays":
+                logprobs = _arrays_logprobs(out_logprobs)
+            elif num_logprobs is not None:
                 assert out_logprobs is not None, "Did not output logprobs"
-                logprobs: GenerateLogProbs | ChatCompletionLogProbs | None
                 if text_mode:
                     logprobs = self._create_text_logprobs(
                         token_ids=token_ids,
@@ -1030,10 +1045,12 @@ class ServingTokens(GenerateBaseServing):
                         finish_reason_sent[i] = finish_reason is not None
                         hide_metadata = processor.hide_metadata
 
-                    if num_logprobs is not None and not hide_metadata:
-                        out_logprobs = output.logprobs
+                    out_logprobs = output.logprobs
+                    logprobs: GenerateLogProbs | ChatCompletionLogProbs | None
+                    if sampling_params.logprobs_format == "arrays":
+                        logprobs = _arrays_logprobs(out_logprobs)
+                    elif num_logprobs is not None and not hide_metadata:
                         assert out_logprobs is not None, "Did not output logprobs"
-                        logprobs: GenerateLogProbs | ChatCompletionLogProbs | None
                         if text_mode:
                             logprobs = self._create_text_logprobs(
                                 token_ids=delta_token_ids,

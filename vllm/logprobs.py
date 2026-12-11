@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 from collections.abc import Callable, Iterable, Iterator, MutableSequence, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, overload
 
 import numpy as np
@@ -537,6 +537,46 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
         return (
             f"FlatLogprobs(num_positions={len(self)}, num_entries={self.num_entries})"
         )
+
+
+@dataclass(slots=True)
+class LogprobsArrays:
+    """Sample logprobs for `logprobs_format="arrays"`: the sampled tokens'
+    float32 `sampled[N]` and the alternatives' int32 `token_ids[N, k]` and
+    float32 `logprobs[N, k]`, as raw engine values."""
+
+    sampled: np.ndarray
+    token_ids: np.ndarray
+    logprobs: np.ndarray
+    # Owned buffers with spare rows; the public fields are their prefix views.
+    _bufs: tuple[np.ndarray, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __len__(self) -> int:
+        return len(self.sampled)
+
+    def extend(self, other: "LogprobsArrays") -> None:
+        """Appends the positions of `other`, as `RequestOutput.add` does, with
+        amortized O(1) copying per row; rows already exposed never change."""
+        n, m = len(self), len(self) + len(other)
+        arrays = (self.sampled, self.token_ids, self.logprobs)
+        bufs = self._bufs
+        # Reallocate when full or when a public field was reassigned by the caller.
+        if (
+            bufs is None
+            or m > len(bufs[0])
+            or any(a.base is not buf for a, buf in zip(arrays, bufs))
+        ):
+            bufs = tuple(
+                np.empty((max(m, 2 * n), *a.shape[1:]), a.dtype) for a in arrays
+            )
+            for buf, a in zip(bufs, arrays):
+                buf[:n] = a
+            self._bufs = bufs
+        for buf, a in zip(bufs, (other.sampled, other.token_ids, other.logprobs)):
+            buf[n:m] = a
+        self.sampled, self.token_ids, self.logprobs = (buf[:m] for buf in bufs)
 
 
 # {token_id -> logprob} per each sequence group. None if the corresponding

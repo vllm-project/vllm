@@ -66,7 +66,8 @@ class CompletionOutput:
         cumulative_logprob: The cumulative log probability of the generated
             output text.
         logprobs: The log probabilities of the top probability words at each
-            position if the logprobs are requested.
+            position if the logprobs are requested; `LogprobsArrays` with
+            `logprobs_format="arrays"`.
         sampling_mask: The post-processing token support set for each generated
             token, if requested.
         finish_reason: The reason why the sequence is finished.
@@ -91,6 +92,7 @@ class CompletionOutput:
     text: str
     token_ids: GenericSequence[int]
     cumulative_logprob: float | None
+    # Also LogprobsArrays, left out so that "objects" consumers keep their types.
     logprobs: SampleLogprobs | None
     routed_experts: np.ndarray | None = None  # [seq_len,layer_num,topk]
     finish_reason: str | None = None
