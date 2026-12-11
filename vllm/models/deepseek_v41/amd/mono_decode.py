@@ -44,6 +44,7 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.amd import index_select
 from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims
 from vllm.platforms import current_platform
 
@@ -82,11 +83,16 @@ def _routed_inter_942() -> int:
     return Dims(get_tensor_model_parallel_world_size()).inter_real
 
 
+# Step widths whose K2 of one layer and K1 of the next run as one launch
+# (``DSV41MonoLayer.merges``): up to 8 requests of 5 drafts, and 1 or 2 of 6.
+def _merge_widths(draft: bool) -> tuple[int, ...]:
+    five = 5 if draft else 6  # rows a request of 5 drafts
+    six = five + 1  # and of 6 drafts
+    return tuple(sorted({*(five * n for n in range(1, 9)), six, 2 * six}))
+
+
 MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
-    (4, False): (7, 14),
-    (8, False): (7,),
-    (4, True): (6, 12),
-    (8, True): (6,),
+    (tp, draft): _merge_widths(draft) for tp in (4, 8) for draft in (False, True)
 }
 
 _runner = None
@@ -389,8 +395,8 @@ def _unsupported_moe(layer: "DeepseekV4DecoderLayer", vllm_config) -> str | None
             return why
         return None
     backend = getattr(experts.quant_method, "mxfp4_backend", None)
-    if backend != Mxfp4MoeBackend.AITER_MXFP4_BF16:
-        return f"needs the AITER_MXFP4_BF16 MoE backend, not {backend}"
+    if backend != Mxfp4MoeBackend.AITER_MXFP4_MXFP8:
+        return f"needs the AITER_MXFP4_MXFP8 MoE backend, not {backend}"
     return None
 
 
@@ -438,27 +444,11 @@ def _select(
     positions: torch.Tensor,
     normed: torch.Tensor,
     qr: torch.Tensor,
+    qx: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
-    """An index source's compressor and top-k selection, from K1's normed input
-    and bf16 qr: `_forward_csa2_full` / `_forward_csa2_reindex` and the
-    indexer op, serial."""
-    attn = layer.attn
-    comp, indexer = attn.compressor, attn.indexer
-    assert indexer is not None
-    if comp is not None:
-        kv_score = torch.mm(
-            normed, comp.fused_wkv_wgate.weight.T, out_dtype=torch.float32
-        )
-        latent = comp(kv_score, positions, attn.rotary_emb)
-        indexer._produce_k(latent, positions, attn.indexer_rotary_emb)
-    weights, _ = indexer.weights_proj(normed)
-    q, q_scale, weights = indexer.forward_q(
-        qr, None, weights, positions, attn.indexer_rotary_emb
-    )
-    assert weights is not None
-    indexer.indexer_op(
-        normed, (q, q_scale) if q_scale is not None else q, None, weights
-    )
+    """An index layer's compressor and top-k selection, from K1's normed input,
+    bf16 qr and its MXFP8 form `qx` (`index_select.select`)."""
+    index_select.select(layer, positions, normed, qr, qx)
 
 
 class MonoDecodeLayer:
@@ -938,7 +928,12 @@ class MonoDecodeLayer:
         fold = True
         if first:
             if self.draft:
-                residual, x = x, x[:, 0].contiguous()
+                # the draft's embedding launch hands the rows over (`dspark.py`)
+                first_row = getattr(x, "first_row", None)
+                residual, x = (
+                    x,
+                    x[:, 0].contiguous() if first_row is None else first_row,
+                )
             else:
                 residual = x.unsqueeze(1).expand(-1, layer.hc_mult, -1).contiguous()
             pre_mix = runner.first_pre_mix(x.shape[0])
@@ -952,7 +947,9 @@ class MonoDecodeLayer:
             fold = False
         kw: dict[str, Any] = {}
         if attn.indexer is not None:
-            kw["select"] = lambda normed, qr: _select(layer, positions, normed, qr)
+            kw["select"] = lambda normed, qr, qx=None: _select(
+                layer, positions, normed, qr, qx
+            )
         if attn.compress_ratio:
             assert comp is not None
             kw.update(

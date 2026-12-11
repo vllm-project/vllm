@@ -35,12 +35,12 @@ fn default_max_tokens() -> u32 {
 ///
 /// Mirrors Python's `RepetitionDetectionParams`:
 /// <https://github.com/vllm-project/vllm/blob/f22d6e026798a74e6542a52ef776c054f2de572a/vllm/sampling_params.py#L109-L144>
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RepetitionDetectionParams {
     /// Maximum N-gram size to check. 0 disables detection.
     pub max_pattern_size: u32,
     /// Minimum N-gram size to check. Defaults to 1 when zero.
-    #[serde(default)]
     pub min_pattern_size: u32,
     /// Minimum number of repetitions to trigger detection (must be >= 2).
     pub min_count: u32,
@@ -170,6 +170,20 @@ pub struct EngineCoreSamplingParams {
 }
 
 impl EngineCoreSamplingParams {
+    /// Entries per sample logprobs row this request asks for: the sampled token
+    /// plus Python's `SamplingParams.num_logprobs` candidates (`logprobs`, else
+    /// one per `logprob_token_ids` entry). `None` keeps the whole row: `-1`
+    /// asks for the full vocabulary, and a request without sample logprobs gets
+    /// no rows.
+    pub(crate) fn sample_logprobs_width(&self) -> Option<usize> {
+        let num_logprobs = match (self.logprobs, &self.logprob_token_ids) {
+            (Some(num_logprobs), _) => usize::try_from(num_logprobs).ok()?,
+            (None, Some(token_ids)) if !token_ids.is_empty() => token_ids.len(),
+            (None, _) => return None,
+        };
+        Some(num_logprobs + 1)
+    }
+
     /// Constructs a default sampling params for testing purposes only.
     pub fn for_test() -> Self {
         Self {
@@ -210,8 +224,26 @@ impl EngineCoreSamplingParams {
 mod tests {
     use rmpv::Value;
 
+    use super::RepetitionDetectionParams;
     use crate::protocol::decode_msgpack;
     use crate::protocol::request::EngineCoreRequest;
+
+    /// Like Python, omitted fields default to 0, and `null` is still rejected.
+    #[test]
+    fn repetition_detection_params_default_omitted_fields() {
+        let parse = |json| serde_json::from_str::<RepetitionDetectionParams>(json);
+        let params = |max_pattern_size, min_count| RepetitionDetectionParams {
+            max_pattern_size,
+            min_pattern_size: 0,
+            min_count,
+        };
+
+        assert_eq!(parse("{}").unwrap(), params(0, 0));
+        assert_eq!(parse(r#"{"max_pattern_size": 4}"#).unwrap(), params(4, 0));
+        assert_eq!(parse(r#"{"min_count": 3}"#).unwrap(), params(0, 3));
+        assert!(parse(r#"{"max_pattern_size": null}"#).is_err());
+        assert!(parse(r#"{"min_count": "3"}"#).is_err());
+    }
 
     /// A real `sampling_params` is a sparse `omit_defaults` map; absent fields
     /// must fall back to defaults. `python_compat` can't catch this since Rust
