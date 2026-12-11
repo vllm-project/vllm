@@ -298,6 +298,26 @@ def test_members_snapshot_hello_authentication_and_tcp_subscription(tcp_members)
         resolver.close()
 
 
+def test_first_tcp_acquire_succeeds_after_owner_restart(tcp_members):
+    peer_key = make_peer_key(b"same-endpoint")
+
+    def acquire(owner, member, block_id):
+        owner.publish([peer_key], [block_id])
+        channel = NativeOwnerChannel(
+            member.endpoint, member.epoch, 9, tcp_members.cleanup, lease_s=1.0
+        )
+        grant = channel.acquire_exact([peer_key])
+        assert grant is not None and grant.block_ids == (block_id,)
+
+    old, member = tcp_members.create()
+    acquire(old, member, 1)
+    old.close()
+    new, replacement = tcp_members.create(
+        epoch=member.epoch + 1, endpoint=member.endpoint
+    )
+    acquire(new, replacement, 2)
+
+
 def assert_undiscovered(member, local, credential):
     resolver = Resolver(
         PeerL1Config(
@@ -358,16 +378,6 @@ def test_resolver_replaces_epoch_without_releasing_the_new_owner_grant(
         )
         new.publish([peer_key], [2])
         now[0] = 2.0
-        resolver.refresh()
-        # The first MEMBERS call consumes the old cached TCP connection's
-        # failure. A refresh inside backoff must retain the last snapshot.
-        snapshot = resolver.snapshot()
-        assert snapshot is not None and snapshot.members == (member,)
-        now[0] = 2.01
-        resolver.refresh()
-        snapshot = resolver.snapshot()
-        assert snapshot is not None and snapshot.members == (member,)
-        now[0] = 2.1
         resolver.refresh()
         snapshot = resolver.snapshot()
         assert snapshot is not None and snapshot.members == (replacement,)

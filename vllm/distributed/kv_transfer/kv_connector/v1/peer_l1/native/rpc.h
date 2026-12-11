@@ -47,13 +47,18 @@ inline int64_t rpc(const char* endpoint, Request request,
   }
   auto* cached =
       addr.storage.ss_family == AF_UNIX ? nullptr : &connection(endpoint);
+  auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+  if (cached && cached->fd >= 0) {
+    // An idle request/reply socket has nothing to read.
+    pollfd descriptor{cached->fd, POLLIN, 0};
+    if (poll(&descriptor, 1, 0) != 0) cached->reset();
+  }
   int fd = cached ? cached->fd : -1;
   bool fresh = fd < 0;
   if (fresh)
     fd = socket(addr.storage.ss_family,
                 SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) return kRpcFailed;
-  auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
   int64_t result = kRpcFailed;
   bool connected = !fresh;
   if (fresh && no_delay(fd, addr.storage.ss_family)) {
