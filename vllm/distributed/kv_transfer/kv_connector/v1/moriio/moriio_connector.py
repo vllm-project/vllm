@@ -835,11 +835,8 @@ class MoRIIOConnectorScheduler:
                     "prompt-block clamp is only validated for full-attention "
                     "KV groups there."
                 )
-            if (
-                self.kv_transfer_config.kv_role == "kv_producer"
-                and not getattr(
-                    vllm_config.speculative_config, "prefill_context_kv_only", False
-                )
+            if self.kv_transfer_config.kv_role == "kv_producer" and not getattr(
+                vllm_config.speculative_config, "prefill_context_kv_only", False
             ):
                 logger.warning(
                     "MoRIIO WRITE with speculative decoding on a sliding-window "
@@ -1619,6 +1616,7 @@ class MoRIIOConnectorScheduler:
             group: Transfer-group index.
             num_prompt_tokens: Prompt tokens transferred
                 (`_write_prompt_tokens`).
+
         """
         block_size = self._group_block_sizes[group]
         end = cdiv(num_prompt_tokens, block_size)

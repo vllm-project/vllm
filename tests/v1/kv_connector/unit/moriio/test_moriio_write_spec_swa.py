@@ -230,9 +230,7 @@ def test_write_spec_swa_still_rejected_with_mamba(kv_role):
         config.kv_cache_groups[FA],
         config.kv_cache_groups[SWA],
         KVCacheGroup.from_layers(
-            {
-                "mamba": MambaManager.layer_config(mamba, num_speculative_blocks=2)
-            }
+            {"mamba": MambaManager.layer_config(mamba, num_speculative_blocks=2)}
         ),
     ]
     config.kv_cache_groups = groups
