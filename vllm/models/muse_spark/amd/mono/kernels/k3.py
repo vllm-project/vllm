@@ -570,6 +570,15 @@ def build(key: Build):
     # or the plain one: every expert on its owner).
     INSTREAM = S == 16
     PLAN = bool(key.ring1) or INSTREAM  # the placement plan runs (emap, enc)
+    # 8 rows: no ffn_in round. Stage A's K-part CTAs poll their slice's orr pairs and the
+    # tokens' 64 ssa4p producers themselves and build x (AB's arithmetic, bitwise); AB keeps
+    # only the owners; the mid stream of the CTA's stage-G columns stays in LDS.
+    NB = S == 8
+
+    @fx.struct
+    class MidLds:  # NB: the mid stream of this CTA's stage-G cells [t][32 columns]
+        s: fx.Array[fx.Float32, S * 32, 16]
+
     # gate_up: the two 16-row halves of a task in separate MFMA passes
     GUSPLIT = S == 16
     W13_BYTES = EL * 2 * INTER * (DM // 2)
@@ -759,6 +768,99 @@ def build(key: Build):
 
     # ------------------------------------------------------------ stage A (sharded)
     @traced
+    def stage_a_x(peer, tag, health, tid, bid, lane, wave, k0, nx, nb):
+        """NB: this CTA's x slice (S tokens x XQ columns from k0, 8-column units
+        tid + THREADS i) from the orr pairs and the tokens' ssa4p producers, with
+        stage_ab's arithmetic. (r1, r2) -> rs; the mid stream of the CTA's stage-G
+        columns (32 bid .., inside this K part) -> mid."""
+        stream_pre, alpha_a, beta_a, w_pffn, rsl, mid = nb
+        par = tag_par(tag)
+        NU = (nx + THREADS - 1) // THREADS
+        assert nx == NU * THREADS and THREADS % (XQ // 8) == 0
+        kp = k0 + (tid % (XQ // 8)) * 8  # a thread's units share their 8 columns
+        tps = [(tid + THREADS * i) // (XQ // 8) for i in range(NU)]
+        # data-independent inputs first
+        pal = [ld_vec(alpha_a, kp + 4 * h, 4) for h in range(2)]
+        pbe = [ld_vec(beta_a, kp + 4 * h, 4) for h in range(2)]
+        pwf = ld_vec(w_pffn, kp // 2, 4)
+        pst = [
+            [ld_vec(stream_pre, tp * HID + kp + 4 * h, 4) for h in range(2)]
+            for tp in tps
+        ]
+        pbase = peer + fx.Int64(play["ssa4p"][0])
+        obase = peer + fx.Int64(play["orr"][0])
+        # one wave waits for every producer's first sum pair (a token of each token
+        # group) before the bulk poll, so the other waves do not spin on the bulk
+        if wave == 0:
+            mb_poll(
+                tag,
+                health,
+                [
+                    (pbase, ((par * S + NTG * gg) * NBLK + lane) * 4, 1)
+                    for gg in range(S // NTG)
+                ],
+                REGION_IDS["ssa4p"],
+                cm=CM_SYS,
+            )
+        gpu.barrier()
+        specs = []
+        TW = (S + WAVES - 1) // WAVES  # tokens a wave for (r1, r2)
+        for j in range_constexpr(TW):
+            i0 = ((par * S + wave + WAVES * j) * NBLK + lane) * 4
+            specs += [(pbase, i0, 2), (pbase, i0 + 2, 2)]
+        for tp in tps:
+            oi = (par * S + tp) * (HID // 2) + kp // 2
+            specs += [(obase, oi, 2), (obase, oi + 2, 2)]
+        got = mb_poll(tag, health, specs, REGION_IDS["orr"], cm=CM_SYS)
+        for j in range_constexpr(TW):
+            r1_, r2_ = nsums(
+                [
+                    got[2 * j][0].bitcast(fx.Float32),
+                    got[2 * j][1].bitcast(fx.Float32),
+                    got[2 * j + 1][0].bitcast(fx.Float32),
+                    got[2 * j + 1][1].bitcast(fx.Float32),
+                ]
+            )
+            if lane == 0:
+                tr = wave + WAVES * j
+                fx.ptr_store(r1_, rsl + tr)
+                fx.ptr_store(r2_, rsl + (S + tr))
+        gpu.barrier()
+        gc = kp - bid * 32  # this thread's columns among the CTA's stage-G columns
+        ing = (gc >= 0) & (gc < 32)
+        xv = []
+        for i, tp in enumerate(tps):
+            r1 = fx.ptr_load(rsl + tp)
+            r2 = fx.ptr_load(rsl + (S + tp))
+            xw = []
+            sm = []
+            for j in range_constexpr(4):
+                h, q = j // 2, 2 * (j % 2)
+                ow = got[2 * TW + 2 * i + h][j % 2]
+                s2 = []
+                for u, ov in ((0, bf_lo(ow)), (1, bf_hi(ow))):
+                    a_ = pal[h][q + u].bitcast(fx.Float32) * pst[i][h][q + u].bitcast(
+                        fx.Float32
+                    )
+                    s2.append(
+                        a_ + pbe[h][q + u].bitcast(fx.Float32) * bf16_round(ov * r1)
+                    )
+                sm += s2
+                xw.append(
+                    bf16_pair(
+                        (s2[0] * r2) * bf_lo(pwf[j]), (s2[1] * r2) * bf_hi(pwf[j])
+                    )
+                )
+            xv.append(fx.Vector.from_elements(xw, fx.Int32))
+            if ing:
+                for h in range_constexpr(2):
+                    fx.ptr_store(
+                        fx.Vector.from_elements(sm[4 * h : 4 * h + 4], fx.Float32),
+                        mid + (tp * 32 + gc + 4 * h),
+                    )
+        return xv
+
+    @traced
     def stage_a(
         x,
         w_r,
@@ -777,6 +879,7 @@ def build(key: Build):
         xl,
         red,
         tok,
+        nb=None,
     ):
         """CTA b = (group rb = b % NG, K part kq = b / NG): router experts EG rb .. and
         pre-proj rows RT rb .. of this rank's shard over K part kq. A group's CTAs are NG
@@ -802,27 +905,30 @@ def build(key: Build):
                 wp.append(
                     wtile(w_pre, "pre", rb * RT + nt * 16, HID, k0 + c * KCH, lane)
                 )
-        if tid < BLOCKS // KQ:  # the CTAs owning this K part's columns (32 a CTA)
-            mb_poll(
-                tag,
-                health,
-                [(scratch + fx.Int64(lay["xf"][0]), kq * (BLOCKS // KQ) + tid, 1)],
-                REGION_IDS["xf"],
-            )
-        gpu.barrier()
-        xv = []
-        for i in range_constexpr((nx + THREADS - 1) // THREADS):
-            e = fx.min(tid + THREADS * i, nx - 1)
-            t = e // (XQ // 8)
-            kk = (e % (XQ // 8)) * 8
-            xv.append(
-                ld_vec(
-                    scratch + fx.Int64(lay["xin"][0]),
-                    (t * HID + k0 + kk) // 2,
-                    4,
-                    CM_DEV,
+        if const_expr(NB):
+            xv = stage_a_x(peer, tag, health, tid, bid, lane, wave, k0, nx, nb)
+        else:
+            if tid < BLOCKS // KQ:  # the CTAs owning this K part's columns (32 a CTA)
+                mb_poll(
+                    tag,
+                    health,
+                    [(scratch + fx.Int64(lay["xf"][0]), kq * (BLOCKS // KQ) + tid, 1)],
+                    REGION_IDS["xf"],
                 )
-            )
+            gpu.barrier()
+            xv = []
+            for i in range_constexpr((nx + THREADS - 1) // THREADS):
+                e = fx.min(tid + THREADS * i, nx - 1)
+                t = e // (XQ // 8)
+                kk = (e % (XQ // 8)) * 8
+                xv.append(
+                    ld_vec(
+                        scratch + fx.Int64(lay["xin"][0]),
+                        (t * HID + k0 + kk) // 2,
+                        4,
+                        CM_DEV,
+                    )
+                )
         for i in range_constexpr((nx + THREADS - 1) // THREADS):
             e = tid + THREADS * i
             if e < nx:
@@ -2029,7 +2135,7 @@ def build(key: Build):
 
     @traced
     def stage_g_f1(
-        peer, scratch, w_pff, alpha, beta, w_in, tag, health, tid, bid, lane
+        peer, scratch, w_pff, alpha, beta, w_in, tag, health, tid, bid, lane, nb=None
     ):
         tid = fresh(tid)  # no cross-stage CSE of tid-derived offsets (S=16 spills)
         par = tag_par(tag)
@@ -2038,7 +2144,16 @@ def build(key: Build):
         live = tid < 16 * S
         c = bid * 32 + 2 * pp
         # data-independent loads first
-        st = ld_vec(scratch + fx.Int64(lay["smid"][0]), tt * HID + c, 2, CM_DEV)
+        if const_expr(NB):  # the mid stream from stage A (LDS)
+            mv = fx.Vector(
+                fx.ptr_load(
+                    nb + (tt * 32 + 2 * pp),
+                    result_type=fx.Vector.make_type(2, fx.Float32),
+                )
+            )
+            st = [mv[0].bitcast(fx.Int32), mv[1].bitcast(fx.Int32)]
+        else:
+            st = ld_vec(scratch + fx.Int64(lay["smid"][0]), tt * HID + c, 2, CM_DEV)
         wpf = ld_i32(w_pff, c // 2)
         al = ld_vec(alpha, c, 2)
         be = ld_vec(beta, c, 2)
@@ -2311,7 +2426,8 @@ def build(key: Build):
         all-reduce output), post_attn_norm (weightless, 1e-8), gated residual on the fp32
         stream, pre_feedforward_layernorm -> ffn_in (local, + flag) and the mid stream.
         The block owner pushes orr and the cell's 4 norm partial sums to every rank; every
-        CTA polls its token's orr pair and the token's 64 producers' sums in one poll."""
+        CTA polls its token's orr pair and the token's 64 producers' sums in one poll.
+        At 8 rows only the owner part runs (stage A builds x and the mid stream)."""
         tid = fresh(tid)  # no cross-stage CSE of tid-derived offsets (S=16 spills)
         par = tag_par(tag)
         gcb, pp, tt, live, c = nmap(bid, tid)
@@ -2368,6 +2484,8 @@ def build(key: Build):
                     (par * S + tt) * (HID // 2) + c // 2,
                     wr,
                 )
+        if const_expr(NB):  # stage A builds x and the mid stream
+            return
         o0 = fx.Float32(0.0)
         o1 = fx.Float32(0.0)
         qv = [fx.Float32(0.0) for _ in range(4)]
@@ -2827,6 +2945,7 @@ def build(key: Build):
         alloc.allocate(Reserved)
         rl = alloc.allocate(RouteLds).peek()
         sl = alloc.allocate(StageLds)
+        mid = alloc.allocate(MidLds).peek().s.ptr if NB else None
         sa, sc_, sd, se, sf = (
             sl.a_.peek(),
             sl.c_.peek(),
@@ -2942,6 +3061,7 @@ def build(key: Build):
             sa.x.ptr,
             sa.red.ptr,
             tok,
+            (stream_pre, alpha_a, beta_a, w_pffn, rl.rs.ptr, mid) if NB else None,
         )
         if const_expr(ER):
             q, hv, wv, t0, t1, last = front_er(
@@ -3079,7 +3199,18 @@ def build(key: Build):
         qo = q8_loads(w_qkvg, bid, lane, wave, 0, QPF)
         rsl = rl.rs.ptr
         gz = stage_g_f1(
-            own_peer, scratch, w_pff, alpha, beta, w_in, tag, health, tid, bid, lane
+            own_peer,
+            scratch,
+            w_pff,
+            alpha,
+            beta,
+            w_in,
+            tag,
+            health,
+            tid,
+            bid,
+            lane,
+            mid,
         )
         tok_rstd2(
             scratch,
