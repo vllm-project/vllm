@@ -16,6 +16,7 @@ mod unsupported;
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -1562,9 +1563,8 @@ pub struct FrontendArgs {
     pub logging: LoggingArgs,
 
     /// Shared frontend arguments as one JSON object, from the Python
-    /// supervisor. The object is an internal contract, so clap takes it as a
-    /// string and [`Self::read_args_json`] reads it: a value in it the frontend
-    /// does not accept is a startup error, not a usage error.
+    /// supervisor. Pass `-` to read the object from standard input. The object
+    /// is an internal contract, so a rejected value is a startup error.
     #[arg(long = "args-json", value_name = "JSON")]
     // It may hold the API key.
     #[educe(Debug(ignore))]
@@ -1588,7 +1588,13 @@ impl FrontendArgs {
 
     /// Read `--args-json`.
     fn read_args_json(&self) -> Result<SharedRuntimeArgs, ArgsJsonError> {
-        parse_runtime_args_json(&self.args_json)
+        if self.args_json != "-" {
+            return parse_runtime_args_json(&self.args_json);
+        }
+        let args_json = io::read_to_string(io::stdin().lock()).map_err(|error| {
+            ArgsJsonError::Malformed(format!("cannot read standard input: {error}"))
+        })?;
+        parse_runtime_args_json(&args_json)
     }
 
     /// Convert the CLI arguments into the OpenAI server's runtime config.

@@ -416,8 +416,7 @@ def test_external_process_monitoring(api_server_args):
 
 
 def test_rust_frontend_launch_log_redacts_credentials(monkeypatch):
-    """The Rust frontend command carries every non-default arg as JSON.
-    Credentials must not reach the log line."""
+    """The Rust frontend launch log redacts credentials in its JSON config."""
     import subprocess as subprocess_mod
 
     from vllm.entrypoints.common.cli_args import make_arg_parser
@@ -528,7 +527,6 @@ def test_rust_frontend_uses_pulled_object_storage_model(
 ):
     """The Rust frontend can't read object storage, so it gets the local
     directory the config and tokenizer were pulled into."""
-    import json
     import subprocess as subprocess_mod
 
     from vllm.entrypoints.common.cli_args import make_arg_parser
@@ -554,10 +552,10 @@ def test_rust_frontend_uses_pulled_object_storage_model(
         def wait(self, timeout=None):
             return 0
 
-    popen_calls = []
+    configs = []
 
-    def fake_popen(cmd, **kwargs):
-        popen_calls.append(cmd)
+    def fake_popen(cmd, *, stdin, **kwargs):
+        configs.append(json.load(stdin))
         return _FakeProc()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -579,8 +577,7 @@ def test_rust_frontend_uses_pulled_object_storage_model(
     finally:
         sock.close()
 
-    [cmd] = popen_calls
-    args_json = json.loads(cmd[cmd.index("--args-json") + 1])
+    [args_json] = configs
     assert args_json["model_tag"] == str(tmp_path)
     assert args_json["served_model_name"] == expected_served_model_name
 
@@ -605,7 +602,6 @@ def test_rust_frontend_receives_decisions_read_strategy(
 ):
     """The launcher forwards the read strategy Python's table picks, so the
     Rust frontend keeps no copy of the table."""
-    import json
     import subprocess as subprocess_mod
 
     from vllm.entrypoints.common.cli_args import make_arg_parser
@@ -631,10 +627,10 @@ def test_rust_frontend_receives_decisions_read_strategy(
         def wait(self, timeout=None):
             return 0
 
-    popen_calls = []
+    configs = []
 
-    def fake_popen(cmd, **kwargs):
-        popen_calls.append(cmd)
+    def fake_popen(cmd, *, stdin, **kwargs):
+        configs.append(json.load(stdin))
         return _FakeProc()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -656,8 +652,7 @@ def test_rust_frontend_receives_decisions_read_strategy(
     finally:
         sock.close()
 
-    [cmd] = popen_calls
-    args_json = json.loads(cmd[cmd.index("--args-json") + 1])
+    [args_json] = configs
     assert args_json.get("decisions_read_strategy") == expected
 
 
@@ -777,8 +772,8 @@ def test_rust_frontend_receives_resolved_logging_config(
 
     popen_calls = []
 
-    def fake_popen(cmd, **kwargs):
-        popen_calls.append((cmd, kwargs))
+    def fake_popen(cmd, *, stdin, **kwargs):
+        popen_calls.append((cmd, json.load(stdin)))
         return _FakeProc()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -801,10 +796,9 @@ def test_rust_frontend_receives_resolved_logging_config(
         patch.stopall()
         sock.close()
 
-    [(cmd, _)] = popen_calls
+    [(cmd, args_json)] = popen_calls
     logging_config = json.loads(cmd[cmd.index("--logging-config") + 1])
     assert logging_config == {"log_level": level, "formatter": formatter}
-    args_json = json.loads(cmd[cmd.index("--args-json") + 1])
     assert "logging_config" not in args_json
     assert warning.called == warns
 
@@ -888,8 +882,7 @@ def test_rust_frontend_receives_resolved_logging_config(
 def test_rust_frontend_receives_resolved_env_settings(
     monkeypatch, cli_args, env, expected
 ):
-    """Settings Python reads from environment variables reach --args-json as
-    `vllm.envs` resolves them."""
+    """Resolved environment settings, including credentials, reach Rust on stdin."""
     import subprocess as subprocess_mod
 
     from vllm.entrypoints.common.cli_args import make_arg_parser
@@ -916,8 +909,8 @@ def test_rust_frontend_receives_resolved_env_settings(
 
     popen_calls = []
 
-    def fake_popen(cmd, **kwargs):
-        popen_calls.append(cmd)
+    def fake_popen(cmd, *, stdin, **kwargs):
+        popen_calls.append((cmd, json.load(stdin)))
         return _FakeProc()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -938,8 +931,11 @@ def test_rust_frontend_receives_resolved_env_settings(
     finally:
         sock.close()
 
-    [cmd] = popen_calls
-    args_json = json.loads(cmd[cmd.index("--args-json") + 1])
+    [(cmd, args_json)] = popen_calls
+    assert cmd[-2:] == ["--args-json", "-"]
+    command = " ".join(cmd)
+    assert "env-key" not in command
+    assert "cli-key" not in command
     forwarded = {
         key: args_json[key] for key in _RUST_FRONTEND_ENV_ARGS if key in args_json
     }

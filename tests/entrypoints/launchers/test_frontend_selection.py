@@ -381,12 +381,16 @@ def test_select_frontend_writes_back_the_decision(stub, dry_run, resolved):
 
 @pytest.fixture
 def fake_rust(monkeypatch, tmp_path):
-    """Point the dry run at a script standing in for `vllm-rs`, which records
-    its arguments in `argv` and then runs `body`."""
+    """Record the dry run's arguments and config before running `body`."""
 
     def install(body: str):
         script = tmp_path / "vllm-rs"
-        script.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {tmp_path}/argv\n{body}\n')
+        script.write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$@" > "{tmp_path}/argv"\n'
+            f'if [ "$4" = "-" ]; then cat > "{tmp_path}/stdin"; fi\n'
+            f"{body}\n"
+        )
         script.chmod(0o755)
         monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "auto")
         monkeypatch.setenv("VLLM_RUST_FRONTEND_PATH", str(script))
@@ -395,16 +399,27 @@ def fake_rust(monkeypatch, tmp_path):
     return install
 
 
-def test_rust_dry_run_reads_the_verdict(fake_rust):
+@pytest.mark.parametrize(
+    ("key_args", "expected_key"),
+    [([], "env-key"), (["--api-key", "cli-key"], ["cli-key"])],
+)
+def test_rust_dry_run_reads_the_verdict(fake_rust, monkeypatch, key_args, expected_key):
+    monkeypatch.setenv("VLLM_API_KEY", "env-key")
     argv = fake_rust("""echo '{"supported":false,"reason":"no middleware"}'""")
-    args = serve_args("my/model", "--middleware", "my.middleware")
+    args = serve_args("my/model", "--middleware", "my.middleware", *key_args)
     assert rust_dry_run(args, TEXT) == "no middleware"
-    command, flag, args_flag, args_json = argv.read_text().splitlines()
-    assert (command, flag, args_flag) == ("frontend", "--dry-run", "--args-json")
+    assert argv.read_text().splitlines() == [
+        "frontend",
+        "--dry-run",
+        "--args-json",
+        "-",
+    ]
     # The arguments `RustFrontendProcessManager` passes once `cmd` has applied
     # the positional model.
     args.model = args.model_tag
-    assert json.loads(args_json) == rust_frontend_args(args, None)
+    config = json.loads(argv.with_name("stdin").read_text())
+    assert config == rust_frontend_args(args, None)
+    assert config["api_key"] == expected_key
 
     fake_rust("""echo '{"supported":true}'""")
     assert rust_dry_run(args, TEXT) is None

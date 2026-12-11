@@ -3768,7 +3768,7 @@ fn args_json_tells_malformed_from_rejected() {
 
     expect![[r#"--max-logprobs: invalid type: string "5", expected i32"#]]
         .assert_eq(&read_args_json(r#"{"model_tag":"m","max_logprobs":"5"}"#).unwrap_err());
-    expect!["the Python launcher passed `--args-json` the Rust frontend cannot read, which is a vLLM bug: expected a JSON object, got `[]`"]
+    expect!["the Python launcher passed `--args-json` the Rust frontend cannot read, which is a vLLM bug: expected a JSON object"]
     .assert_eq(&read_args_json("[]").unwrap_err());
 }
 

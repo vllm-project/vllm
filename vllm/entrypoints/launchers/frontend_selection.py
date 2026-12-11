@@ -189,14 +189,13 @@ def rust_dry_run(args: argparse.Namespace, facts: ModelFacts) -> str | None:
     args_json = json.dumps(args_dict, sort_keys=True)
     try:
         result = subprocess.run(
-            [binary, "frontend", "--dry-run", "--args-json", args_json],
+            [binary, "frontend", "--dry-run", "--args-json", "-"],
+            input=args_json,
             capture_output=True,
             text=True,
             timeout=DRY_RUN_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired as e:
-        # Not `e` itself, whose message holds the command and so the arguments,
-        # credentials included.
         raise DryRunError(f"timed out after {DRY_RUN_TIMEOUT_S} s") from e
     except OSError as e:
         raise DryRunError(e) from e

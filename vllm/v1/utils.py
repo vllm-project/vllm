@@ -428,6 +428,7 @@ class RustFrontendProcessManager:
     ):
         import os
         import subprocess
+        from tempfile import TemporaryFile
 
         listen_fd = sock.fileno()
         input_fd = input_listener.socket.fileno()
@@ -481,18 +482,25 @@ class RustFrontendProcessManager:
                 )
 
         args_dict = rust_frontend_args(args, model_config)
-        args_json = json.dumps(args_dict, sort_keys=True)
-        cmd.extend(["--args-json", args_json])
+        cmd.extend(["--args-json", "-"])
 
         # The subprocess needs the real values, but the log must not carry
         # credentials such as api_key or hf_token.
         from vllm.entrypoints.common.startup import redact_sensitive_args
 
         redacted_json = json.dumps(redact_sensitive_args(args_dict), sort_keys=True)
-        logger.info("Launching Rust frontend: %s", " ".join(cmd[:-1] + [redacted_json]))
+        logger.info(
+            "Launching Rust frontend: %s with args %s", " ".join(cmd), redacted_json
+        )
         self._listeners = [input_listener, output_listener]
         try:
-            self._proc = subprocess.Popen(cmd, pass_fds=inherited_fds)
+            # A private temporary file feeds stdin without a pipe writer.
+            with TemporaryFile(mode="w+", encoding="utf-8") as args_file:
+                json.dump(args_dict, args_file, sort_keys=True)
+                args_file.seek(0)
+                self._proc = subprocess.Popen(
+                    cmd, pass_fds=inherited_fds, stdin=args_file
+                )
         except BaseException:
             for listener in self._listeners:
                 listener.cleanup()

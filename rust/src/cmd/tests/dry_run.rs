@@ -4,8 +4,9 @@
 //! `vllm-rs frontend --dry-run` as the Python launcher runs it: no inherited
 //! sockets, no engine, the verdict on stdout.
 
+use std::io::Write as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 use expect_test::{Expect, expect};
 use serde_json::{Value, json};
@@ -21,18 +22,32 @@ fn model_without_tokenizer() -> tempfile::TempDir {
     dir
 }
 
+fn run_with_args_json(args_json: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vllm-rs"))
+        .args(["frontend", "--dry-run", "--args-json", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // A local model needs no network; make sure a regression cannot reach
+        // the Hub instead.
+        .env("HF_HUB_OFFLINE", "1")
+        .spawn()
+        .expect("run vllm-rs");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(args_json.as_bytes())
+        .expect("write args JSON");
+    child.wait_with_output().expect("read vllm-rs output")
+}
+
 /// Run the dry run on `args`, with `model` as the model, and return its exit
 /// code and stdout, with the model path replaced by `<model>`.
 fn dry_run(model: &Path, mut args: Value) -> (Option<i32>, String) {
     let model = model.to_str().expect("utf-8 path");
     args["model_tag"] = model.into();
-    let output = Command::new(env!("CARGO_BIN_EXE_vllm-rs"))
-        .args(["frontend", "--dry-run", "--args-json", &args.to_string()])
-        // A local model needs no network; make sure a regression cannot reach
-        // the Hub instead.
-        .env("HF_HUB_OFFLINE", "1")
-        .output()
-        .expect("run vllm-rs");
+    let output = run_with_args_json(&args.to_string());
     let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
     (output.status.code(), stdout.replace(model, "<model>"))
 }
@@ -48,7 +63,7 @@ fn dry_run_supports_loadable_model() {
     let model = model_without_tokenizer();
     check(
         model.path(),
-        json!({"skip_tokenizer_init": true}),
+        json!({"skip_tokenizer_init": true, "api_key": ["test-key", "other-test-key"]}),
         expect![[r#"
             {"supported":true}
         "#]],
@@ -95,12 +110,12 @@ fn dry_run_reports_unloadable_model_files() {
 #[test]
 fn dry_run_fails_on_malformed_args_json() {
     // A payload that is not a JSON object is a launcher bug, not a verdict.
-    let output = Command::new(env!("CARGO_BIN_EXE_vllm-rs"))
-        .args(["frontend", "--dry-run", "--args-json", "[]"])
-        .output()
-        .expect("run vllm-rs");
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    for args_json in ["", r#"[{"api_key":"test-key"}]"#] {
+        let output = run_with_args_json(args_json);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("test-key"));
+    }
 }
 
 #[test]
