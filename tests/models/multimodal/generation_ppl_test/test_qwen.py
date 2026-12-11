@@ -8,26 +8,42 @@ from tests.utils import large_gpu_mark
 
 from .ppl_utils import vqa_ppl_test
 
+# <|vision_start|> and <|vision_end|> are image layout tokens.
 MODELS = [
     (
-        GenerateModelInfo("Qwen/Qwen2-VL-2B-Instruct", hf_ppl=9.810060501098633),
-        28,
-        {},
-    ),
-    (
-        GenerateModelInfo("Qwen/Qwen2.5-VL-3B-Instruct", hf_ppl=22.17719078063965),
-        28,
-        {},
-    ),
-    (
         GenerateModelInfo(
-            "Qwen/Qwen2.5-Omni-3B", image_token_id=151655, hf_ppl=10.976678848266602
+            "Qwen/Qwen2-VL-2B-Instruct",
+            ignore_token_ids=[151652, 151653],
+            hf_ppl=7.6421356201171875,
         ),
         28,
         {},
     ),
     (
-        GenerateModelInfo("Qwen/Qwen3-VL-4B-Instruct", hf_ppl=11.916606903076172),
+        GenerateModelInfo(
+            "Qwen/Qwen2.5-VL-3B-Instruct",
+            ignore_token_ids=[151652, 151653],
+            hf_ppl=18.106698989868164,
+        ),
+        28,
+        {},
+    ),
+    (
+        GenerateModelInfo(
+            "Qwen/Qwen2.5-Omni-3B",
+            image_token_id=151655,
+            ignore_token_ids=[151652, 151653],
+            hf_ppl=8.953783988952637,
+        ),
+        28,
+        {},
+    ),
+    (
+        GenerateModelInfo(
+            "Qwen/Qwen3-VL-4B-Instruct",
+            ignore_token_ids=[151652, 151653],
+            hf_ppl=9.847906112670898,
+        ),
         32,
         {},
     ),
@@ -35,7 +51,8 @@ MODELS = [
         GenerateModelInfo(
             "Qwen/Qwen3-Omni-30B-A3B-Instruct",
             image_token_id=151655,
-            hf_ppl=7.431634902954102,
+            ignore_token_ids=[151652, 151653],
+            hf_ppl=5.7009782791137695,
         ),
         32,
         {},
@@ -43,7 +60,11 @@ MODELS = [
         marks=[large_gpu_mark(min_gb=120)],
     ),
     (
-        GenerateModelInfo("Qwen/Qwen3.5-4B", hf_ppl=6.478141784667969),
+        GenerateModelInfo(
+            "Qwen/Qwen3.5-4B",
+            ignore_token_ids=[248053, 248054],
+            hf_ppl=5.381141185760498,
+        ),
         32,
         {"enable_prefix_caching": False},
     ),
