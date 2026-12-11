@@ -191,7 +191,12 @@ class MatMulPrimitiveHandler : public DNNLMatMulPrimitiveHandler {
     friend bool operator==(const MSizeCacheKey& l, const MSizeCacheKey& r);
   };
 
-  using MSizeCache = DNNLPrimitiveCache<MSizeCacheKey, dnnl::matmul>;
+  struct MatmulPlan {
+    dnnl::matmul primitive;
+    int64_t k_block = 0;
+  };
+
+  using MSizeCache = DNNLPrimitiveCache<MSizeCacheKey, MatmulPlan>;
   using ClassMatmulCache =
       DNNLPrimitiveCache<ClassMatmulCacheKey, std::shared_ptr<MSizeCache>>;
 
@@ -214,7 +219,7 @@ class MatMulPrimitiveHandler : public DNNLMatMulPrimitiveHandler {
 
   void init_runtime_memory_cache(const Args& args);
 
-  dnnl::matmul get_matmul_cache(const MSizeCacheKey& key);
+  MatmulPlan get_matmul_cache(const MSizeCacheKey& key);
 
  private:
   std::shared_ptr<MSizeCache> m_size_cache_;
