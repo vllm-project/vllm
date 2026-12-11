@@ -148,7 +148,9 @@ def active_cpu_offload_connector(dist_init):
     worker = connector.worker_handler
     assert worker is not None
     try:
-        active = ActiveKVConnector(config, {"k": gpu})
+        active = ActiveKVConnector(
+            config, cache_config, {"k": gpu}, torch.cuda.Stream()
+        )
         assert worker.cpu_kv_caches is not None
         yield active, connector, gpu, worker.cpu_kv_caches["k"]
     finally:
@@ -877,8 +879,12 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
     expected = raw.clone()
     try:
         worker.register_kv_caches(caches)
+        # The worker's copy streams are not ordered after the default stream,
+        # so let each write to `raw` land before the copy that follows it.
+        torch.accelerator.synchronize()
         _launch_and_wait(worker._backend, blocks, is_store=True)
         raw.zero_()
+        torch.accelerator.synchronize()
         _launch_and_wait(worker._backend, blocks, is_store=False)
         assert torch.equal(raw, expected)
     finally:

@@ -21,8 +21,8 @@ use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_server::{
     AccessLogConfig, ApiServerOptions, ChatTemplateContentFormatOption, CoordinatorMode,
-    CorsConfig, EngineCoreConfig, HttpListenerMode, LlmSource, ParserSelection, RendererSelection,
-    Server, ServerConfig,
+    CorsConfig, EngineCoreConfig, HttpListenerMode, LlmSource, ModelRegistry, ParserSelection,
+    RendererSelection, Server, ServerConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -82,6 +82,7 @@ async fn main() -> Result<()> {
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
+        media_access: Default::default(),
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
         api_server_options: ApiServerOptions::default(),
@@ -123,8 +124,10 @@ async fn main() -> Result<()> {
     let shutdown = CancellationToken::new();
     let server_config = config.clone();
     let server_shutdown = shutdown.clone();
+    let mut registry = ModelRegistry::new();
+    registry.register(vllm_chat::register_builtin_models);
     let server_task = tokio::spawn(async move {
-        Server::new(server_config, LlmSource::EngineCore(engine_core))
+        Server::new(server_config, LlmSource::EngineCore(engine_core), registry)
             .serve(server_shutdown)
             .await
     });
