@@ -9,8 +9,8 @@
 //  - tokens are keyed by their global KV slot id (block_table-converted
 //    indexer output) instead of in-request positions, so no per-request
 //    host-location table is needed: host pool row i is global slot i.
-//  - each request state owns a fixed hot buffer of `hot_size` LRU-managed hot
-//    rows.
+//  - each request state owns a fixed hot buffer of `hot_size` hot rows,
+//    evicted by LRU or, when slot priorities are provided, RPLRU.
 //
 // The kernels only move bytes; they are dtype agnostic.
 
@@ -233,7 +233,7 @@ constexpr int32_t kEntryHit = 1 << 30;
 constexpr int32_t kEntryMiss = 1 << 29;
 constexpr int32_t kEntryInvalid = 1 << 28;
 constexpr int32_t kEntrySlotMask = 0xFFFF;
-constexpr int kResidencyCounters = 5;
+constexpr int kResidencyCounters = 6;
 // Per-request table entries per referenced top-k position, within the
 // device's shared-memory budget.
 constexpr int kHashLoadInverse = 4;
@@ -340,9 +340,10 @@ __device__ __forceinline__ void write_entry_index(
 //   s_hash_vals[hash_size]   first position, then slot | kEntry* tag
 //   s_chunk_off[nbc + 1]     prefix sums for hit, then miss, compaction
 //   s_evict_off[nbc + 1]     prefix sums for evictable compaction
-//   s_counters[5]            distinct hits, union size, per-entry misses,
+//   s_counters[6]            distinct hits, union size, per-entry misses,
 //                            host positions (phase 1) then misses,
-//                            per-entry hits
+//                            per-entry hits, RPLRU evictables at or below
+//                            the load priority
 //   s_done[nbc]              hot slots holding a union row (phase 2), then
 //                            positions phase 3 resolved, one word per chunk
 //   s_lru_out[hot_size]      int16, compacted slots: [hits fwd | evict bwd]
@@ -364,6 +365,9 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
     int32_t* __restrict__ device_global_indices,      // [max_rows,
                                                       // hot_buffer_stride]
     int16_t* __restrict__ lru_slots,                  // [max_rows, hot_size]
+    int32_t* __restrict__ slot_priorities,  // [max_rows, hot_size] or nullptr
+    int32_t* __restrict__ request_steps,    // [max_rows] or nullptr
+    const int32_t rplru_initial_age,
     unsigned long long* __restrict__ stats,  // [2] hits,misses or nullptr
     const int32_t* __restrict__ request_state_indices,  // [num_requests] or
                                                         // nullptr
@@ -455,6 +459,15 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
                      static_cast<int64_t>(state_row) * hot_buffer_stride;
   int16_t* row_lru = lru_slots + static_cast<int64_t>(state_row) * hot_size;
 
+  // RPLRU keeps lru_slots ordered by priority (step - age) instead of
+  // recency: a hit sets priority to the current step (age 0), a load sets
+  // it to step - rplru_initial_age, and untouched slots keep theirs, so
+  // the phase-2 walk still visits eviction victims oldest first.
+  const bool use_rplru = slot_priorities != nullptr;
+  int32_t* row_priorities =
+      use_rplru ? slot_priorities + static_cast<int64_t>(state_row) * hot_size
+                : nullptr;
+
   extern __shared__ char smem_raw[];
   int32_t* s_hash_keys = reinterpret_cast<int32_t*>(smem_raw);
   int32_t* s_hash_vals = s_hash_keys + hash_size;
@@ -472,7 +485,14 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
   if (tid < kResidencyCounters) {
     s_counters[tid] = 0;
   }
+  if (use_rplru && tid == 0) {
+    // Broadcast through s_counters[5]; phase 2 reuses it as its RPLRU
+    // evictable count after the step is read.
+    s_counters[5] = ++request_steps[state_row];
+  }
   __syncthreads();
+  const int32_t step = use_rplru ? s_counters[5] : 0;
+  const int32_t load_priority = step - rplru_initial_age;
 
   // Phase 1: translate every row's request-relative positions in one pass,
   // resolve device rows directly, and count the host-backed positions.
@@ -634,10 +654,14 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
       }
     }
   }
+  if (tid == 0) {
+    s_counters[5] = 0;
+  }
   __syncthreads();
 
-  // Walk hot slots in LRU order, classify hit / evictable, and compact them
-  // (hits forward, evictables backward) into s_lru_out.
+  // Walk hot slots in eviction order (LRU, or RPLRU priority), classify
+  // hit / evictable, and compact them (hits forward, evictables backward)
+  // into s_lru_out.
   const int iters_buffer = (num_buffer_chunks + NUM_WARPS - 1) / NUM_WARPS;
   int total_hit_count = 0;
   int total_evict_count = 0;
@@ -657,6 +681,15 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
     const bool is_hit = slot >= 0 && slot < hot_size &&
                         (s_done[slot / kWarpSize] >> (slot % kWarpSize)) & 1u;
     const bool is_evictable = has_valid_pos && !is_hit;
+    if (use_rplru && is_hit) {
+      row_priorities[slot] = step;
+    }
+    // Evictables at or below the load priority stay ahead of this step's
+    // loads in the writeback order; count them for phase 5. An out-of-range
+    // slot counts as oldest, matching its phase-3 tripwire handling.
+    const bool at_load_priority =
+        use_rplru && is_evictable &&
+        (slot < 0 || slot >= hot_size || row_priorities[slot] <= load_priority);
 
     int local_hit_off = 0;
     int local_evict_off = 0;
@@ -668,6 +701,13 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
       if (lane_id == 0) {
         s_chunk_off[chunk_idx + 1] = __popc(hit_mask);
         s_evict_off[chunk_idx + 1] = __popc(evict_mask);
+      }
+      if (use_rplru) {
+        const unsigned int load_priority_mask =
+            HISPARSE_BALLOT(at_load_priority);
+        if (lane_id == 0) {
+          atomicAdd(&s_counters[5], __popc(load_priority_mask));
+        }
       }
     }
     __syncthreads();
@@ -779,6 +819,9 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
                   hot_block_size, evict_slot));
         }
         row_dgi[evict_slot] = g;
+        if (use_rplru) {
+          row_priorities[evict_slot] = load_priority;
+        }
       }
       entry = s_hash_vals[h];
     }
@@ -847,15 +890,22 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
     }
   }
 
-  // Phase 5: write back the LRU order: stale evictables at the front,
-  // freshly loaded misses next, then hits at MRU.
+  // Phase 5: write back the eviction order: stale evictables at the front,
+  // freshly loaded misses next, then hits at MRU. Under RPLRU the misses
+  // (priority step - rplru_initial_age) slot in ahead of the remaining
+  // evictables younger than that priority, keeping the order sorted by
+  // priority; rplru_initial_age == 0 reduces to the LRU order.
   const int total_evictable = hot_size - total_hits;
   const int remaining_evictable = total_evictable - total_misses;
+  const int stale_evictable =
+      use_rplru ? max(0, s_counters[5] - total_misses) : remaining_evictable;
   for (int i = tid; i < hot_size; i += blockDim.x) {
-    if (i < remaining_evictable) {
+    if (i < stale_evictable) {
       row_lru[i] = s_lru_out[hot_size - 1 - total_misses - i];
+    } else if (i < stale_evictable + total_misses) {
+      row_lru[i] = s_lru_out[hot_size - 1 - (i - stale_evictable)];
     } else if (i < remaining_evictable + total_misses) {
-      row_lru[i] = s_lru_out[hot_size - 1 - (i - remaining_evictable)];
+      row_lru[i] = s_lru_out[hot_size - 1 - total_misses - (i - total_misses)];
     } else {
       row_lru[i] = s_lru_out[i - remaining_evictable - total_misses];
     }
@@ -1061,7 +1111,10 @@ void hisparse_resolve_residency(
     std::optional<torch::stable::Tensor> const& swap_counts,
     std::optional<torch::stable::Tensor> const& device_block_table,
     int64_t device_block_size,
-    std::optional<torch::stable::Tensor> const& num_valid_rows) {
+    std::optional<torch::stable::Tensor> const& num_valid_rows,
+    std::optional<torch::stable::Tensor> const& slot_priorities,
+    std::optional<torch::stable::Tensor> const& request_steps,
+    int64_t rplru_initial_age) {
   STD_TORCH_CHECK(host_cache.device().is_cpu(),
                   "host_cache must be CPU memory");
   STD_TORCH_CHECK(hot_cache.is_cuda(), "hot_cache must be on CUDA");
@@ -1100,6 +1153,33 @@ void hisparse_resolve_residency(
           lru_slots.size(0) == device_global_indices.size(0) &&
           lru_slots.is_contiguous(),
       "lru_slots must be contiguous with one row per request state");
+  int32_t* slot_priorities_ptr = nullptr;
+  int32_t* request_steps_ptr = nullptr;
+  STD_TORCH_CHECK(slot_priorities.has_value() == request_steps.has_value(),
+                  "slot_priorities and request_steps must be provided "
+                  "together");
+  STD_TORCH_CHECK(rplru_initial_age >= 0 && rplru_initial_age <= INT32_MAX,
+                  "rplru_initial_age must be a nonnegative int32");
+  if (slot_priorities.has_value()) {
+    auto const& priorities = slot_priorities.value();
+    auto const& steps = request_steps.value();
+    STD_TORCH_CHECK(
+        priorities.is_cuda() &&
+            priorities.scalar_type() == torch::headeronly::ScalarType::Int &&
+            priorities.dim() == 2 && priorities.is_contiguous() &&
+            priorities.size(0) == lru_slots.size(0) &&
+            priorities.size(1) == lru_slots.size(1),
+        "slot_priorities must be contiguous int32 matching lru_slots");
+    STD_TORCH_CHECK(
+        steps.is_cuda() &&
+            steps.scalar_type() == torch::headeronly::ScalarType::Int &&
+            steps.dim() == 1 && steps.is_contiguous() &&
+            steps.numel() == lru_slots.size(0),
+        "request_steps must be contiguous int32 with one entry per "
+        "request state");
+    slot_priorities_ptr = priorities.mutable_data_ptr<int32_t>();
+    request_steps_ptr = steps.mutable_data_ptr<int32_t>();
+  }
   STD_TORCH_CHECK(hot_cache.dim() == 3,
                   "hot_cache must be [num_blocks, block_size, row_width]");
   const int64_t row_bytes = hot_cache.size(-1) * hot_cache.element_size();
@@ -1346,14 +1426,16 @@ void hisparse_resolve_residency(
       swap_host_physical_rows_ptr, swap_device_physical_rows_ptr,
       swap_counts_ptr, hot_indices.mutable_data_ptr<int32_t>(),
       attention_indices_ptr, device_global_indices.mutable_data_ptr<int32_t>(),
-      lru_slots.mutable_data_ptr<int16_t>(), stats_ptr, request_state_ptr,
-      request_state_count, host_rows, hot_block_table.stride(0), hot_block_size,
-      top_k, hot_size, hash_size, static_cast<int32_t>(max_union_rows),
-      hot_buffer_stride, attention_block_stride, host_bt_stride, host_num_reqs,
-      host_num_blocks, static_cast<int32_t>(host_block_size), device_bt_stride,
-      device_num_reqs, device_num_blocks,
-      static_cast<int32_t>(device_block_size), global_indices.stride(0),
-      attention_row_stride, valid_count_stride, num_valid_rows_ptr);
+      lru_slots.mutable_data_ptr<int16_t>(), slot_priorities_ptr,
+      request_steps_ptr, static_cast<int32_t>(rplru_initial_age), stats_ptr,
+      request_state_ptr, request_state_count, host_rows,
+      hot_block_table.stride(0), hot_block_size, top_k, hot_size, hash_size,
+      static_cast<int32_t>(max_union_rows), hot_buffer_stride,
+      attention_block_stride, host_bt_stride, host_num_reqs, host_num_blocks,
+      static_cast<int32_t>(host_block_size), device_bt_stride, device_num_reqs,
+      device_num_blocks, static_cast<int32_t>(device_block_size),
+      global_indices.stride(0), attention_row_stride, valid_count_stride,
+      num_valid_rows_ptr);
   const cudaError_t launch_error = cudaGetLastError();
   STD_TORCH_CHECK(launch_error == cudaSuccess,
                   "HiSparse residency kernel launch failed: ",
