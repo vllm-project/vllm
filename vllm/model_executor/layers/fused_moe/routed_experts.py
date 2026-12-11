@@ -1205,6 +1205,7 @@ class RoutedExperts(PluggableLayer):
         num_experts: int,
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
+        include_fused: bool = False,
     ) -> list[tuple[str, str, int, str]]:
         """Build the expert mapping.
 
@@ -1220,6 +1221,7 @@ class RoutedExperts(PluggableLayer):
             num_experts,
             num_redundant_experts,
             routed_experts_prefix,
+            include_fused=include_fused,
         )
 
         # All MoE layers of a model share the same FSE and quantization setup.

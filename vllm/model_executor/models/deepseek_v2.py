@@ -45,6 +45,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import (
@@ -1583,7 +1584,16 @@ class DeepseekV2Model(nn.Module):
             num_experts=self.config.n_routed_experts
             + (self.config.n_shared_experts if self.fused_shared_expert_layers else 0),
             num_redundant_experts=self.num_redundant_experts,
+            include_fused=True,
         )
+        # Checkpoint names that stack every expert into a single tensor
+        # (e.g. Transformers' fused `experts.gate_up_proj`); unlike the
+        # per-expert entries, they carry no expert index.
+        fused_weight_names = {
+            weight_name
+            for _, weight_name, _, _ in expert_params_mapping
+            if weight_name.count(".") == 1
+        }
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
@@ -1723,6 +1733,37 @@ class DeepseekV2Model(nn.Module):
                         weight_loader = typing.cast(
                             Callable[..., bool], param.weight_loader
                         )
+                        if weight_name in fused_weight_names:
+                            # The checkpoint stacks every expert into a
+                            # single tensor; split it and dispatch per
+                            # expert, mirroring RoutedExperts.load_weights.
+                            # For w13, expert_id is the gate/up chunk index.
+                            shard_tensor = weight_to_load
+                            if expert_shard_id in ("w1", "w3"):
+                                shard_tensor = shard_tensor.chunk(2, dim=1)[expert_id]
+                            expert_slices = shard_tensor.unbind(0)
+                            physical_to_logical = (
+                                EplbState.build_initial_global_physical_to_logical_map(
+                                    len(expert_slices),
+                                    self.num_redundant_experts,
+                                )
+                            )
+                            fused_success = False
+                            for physical_id, logical_id in enumerate(
+                                physical_to_logical
+                            ):
+                                loaded = weight_loader(
+                                    param,
+                                    expert_slices[logical_id],
+                                    name_mapped,
+                                    shard_id=expert_shard_id,
+                                    expert_id=physical_id,
+                                    return_success=True,
+                                )
+                                fused_success = fused_success or loaded
+                            if fused_success:
+                                loaded_params.add(name_mapped)
+                            continue
                         success = weight_loader(
                             param,
                             weight_to_load,
