@@ -20,7 +20,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s -m 'not slow_test' tests/v1/spec_decode
+  - pytest -v -s -m 'not slow_test' tests/v1/spec_decode --ignore=tests/v1/spec_decode/test_acceptance_length.py
   source_file_dependencies:
   - vllm/config/
   - vllm/distributed/
@@ -31,6 +31,7 @@ steps:
   - vllm/models/hy_v4/nvidia/dfly.py
   - vllm/models/hy_v4/nvidia/dfly_speculator.py
   - vllm/models/hy_v4/common/
+  - vllm/models/hy_v4_flash/
   - vllm/models/qwen4_exp/
   - vllm/platforms/
   - vllm/sampling_params.py
@@ -42,7 +43,7 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    pytest --continue-on-collection-errors -v -s -m not slow_test tests/v1/spec_decode || true'
+    pytest --continue-on-collection-errors -v -s -m not slow_test tests/v1/spec_decode --ignore=tests/v1/spec_decode/test_acceptance_length.py || true'
 - label: ':nvidia: (H200 MIG 35GB) Spec Decode Eagle 1: DeepSeek + Qwen'
   key: spec-decode-eagle-1-deepseek-qwen
   device: intel_gpu
@@ -265,7 +266,7 @@ steps:
   - pytest -v -s tests/v1/e2e/spec_decode/mtp/
   source_file_dependencies:
   - vllm/model_executor/layers/hierarchical_lm_head.py
-  - vllm/model_executor/models/nemotron_h_mtp.py
+  - vllm/models/nemotron_h/
   - vllm/model_executor/models/gemma4_mtp.py
   - vllm/v1/spec_decode/
   - vllm/v1/worker/gpu/spec_decode/
@@ -493,10 +494,10 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'pytest --continue-on-collection-errors -v -s tests/v1/e2e/spec_decode/acceptance_rates/dflash/ -k dflash2 or dspine --deselect="tests/v1/e2e/spec_decode/acceptance_rates/dflash/test_dflash.py::test_dflash_correctness[qwen3.8-dflash2-nvfp4]" --deselect="tests/v1/e2e/spec_decode/acceptance_rates/dflash/test_dflash.py::test_dflash_correctness[qwen3.8-dflash2-anchor]" || true'
-- label: ':nvidia: (H100) [Nightly] Spec Decode AL XPress'
+- label: ':nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL XPress'
   key: spec-decode-xpress-nightly
   device: intel_gpu
-  timeout_in_minutes: 60
+  timeout_in_minutes: 90
   optional: true
   working_dir: "."
   no_plugin: true

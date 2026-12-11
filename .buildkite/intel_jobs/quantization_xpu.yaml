@@ -23,12 +23,14 @@ steps:
   - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py -k 'not test_compressed_tensors_w4a8_fp8'
   source_file_dependencies:
   - csrc/
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/quantization
   - vllm/model_executor/models/qwen3_dflash.py
   - vllm/model_executor/models/utils.py
   - vllm/transformers_utils/model_arch_config_convertor.py
   - vllm/models/deepseek_v41/quant_config.py
   - vllm/utils/humming.py
+  - vllm/v1/attention/ops/int4_per_token_head.py
   - tests/quantization
   - tests/single_rank_group.py
   - requirements/test/quantization_deps_cuda.txt
@@ -82,24 +84,29 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s tests/quantization/test_blackwell_moe.py tests/quantization/test_keep_param_objects.py tests/model_executor/model_loader/test_reload_moe_kernels.py tests/benchmarks/test_forward_cli.py::test_bench_forward_muse_synthetic_routing
+  - pytest -v -s tests/quantization/test_blackwell_moe.py tests/quantization/test_auto_round.py::test_mxfp4_moe_rejects_incompatible_activation_in_llm tests/quantization/test_auto_round.py::test_mxfp4_moe_retains_bf16_activation_after_model_loading tests/quantization/test_keep_param_objects.py 'tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[False-mxfp4-True]' 'tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[True-mxfp4-True]' tests/quantization/test_online.py::test_quark_mxfp4_humming_activation_override_is_layer_local tests/model_executor/model_loader/test_reload_moe_kernels.py tests/benchmarks/test_forward_cli.py::test_bench_forward_muse_synthetic_routing
   source_file_dependencies:
   - tests/quantization/test_blackwell_moe.py
+  - tests/quantization/test_auto_round.py
   - tests/quantization/test_keep_param_objects.py
+  - tests/quantization/test_online.py
   - tests/model_executor/model_loader/test_reload_moe_kernels.py
   - tests/benchmarks/test_forward_cli.py
   - vllm/benchmarks/forward/
+  - vllm/config/quantization.py
   - vllm/models/muse_spark/
   - vllm/model_executor/models/deepseek_v2.py
   - vllm/model_executor/models/gpt_oss.py
   - vllm/model_executor/models/llama4.py
   - vllm/model_executor/layers/fused_moe
   - vllm/model_executor/layers/quantization/compressed_tensors
+  - vllm/model_executor/layers/quantization/inc
   - vllm/model_executor/layers/quantization/modelopt.py
   - vllm/model_executor/layers/quantization/mxfp4.py
   - vllm/model_executor/layers/quantization/fp8.py
   - vllm/model_executor/layers/quantization/humming.py
   - vllm/model_executor/layers/quantization/online/
+  - vllm/model_executor/layers/quantization/quark/
   - vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
   - vllm/model_executor/utils.py
   - vllm/model_executor/model_loader/reload/
@@ -108,7 +115,7 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/quantization/test_blackwell_moe.py tests/quantization/test_keep_param_objects.py tests/model_executor/model_loader/test_reload_moe_kernels.py tests/benchmarks/test_forward_cli.py::test_bench_forward_muse_synthetic_routing || true'
+    'pytest --continue-on-collection-errors -v -s tests/quantization/test_blackwell_moe.py tests/quantization/test_auto_round.py::test_mxfp4_moe_rejects_incompatible_activation_in_llm tests/quantization/test_auto_round.py::test_mxfp4_moe_retains_bf16_activation_after_model_loading tests/quantization/test_keep_param_objects.py "tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[False-mxfp4-True]" "tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[True-mxfp4-True]" tests/quantization/test_online.py::test_quark_mxfp4_humming_activation_override_is_layer_local tests/model_executor/model_loader/test_reload_moe_kernels.py tests/benchmarks/test_forward_cli.py::test_bench_forward_muse_synthetic_routing || true'
 - label: ':nvidia: (H200 MIG 35GB) Quantized Models'
   key: quantized-models-test
   device: intel_gpu

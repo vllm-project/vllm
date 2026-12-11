@@ -19,14 +19,14 @@ steps:
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s tests/entrypoints/rl/weight_transfer
-  - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest -v -s tests/entrypoints/rl --ignore=tests/entrypoints/rl/weight_transfer
+  - pytest -v -s tests/entrypoints/unit_tests/rl/weight_transfer
+  - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest -v -s tests/entrypoints/unit_tests/rl --ignore=tests/entrypoints/unit_tests/rl/weight_transfer
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
-  - tests/entrypoints/rl
+  - tests/entrypoints/unit_tests/rl
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/entrypoints/rl/weight_transfer || true &&
-    VLLM_WORKER_MULTIPROC_METHOD=spawn pytest --continue-on-collection-errors -v -s tests/entrypoints/rl --ignore=tests/entrypoints/rl/weight_transfer || true'
+    'pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/rl/weight_transfer || true &&
+    VLLM_WORKER_MULTIPROC_METHOD=spawn pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/rl --ignore=tests/entrypoints/unit_tests/rl/weight_transfer || true'
