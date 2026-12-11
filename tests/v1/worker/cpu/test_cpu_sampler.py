@@ -270,6 +270,21 @@ def test_cpu_thinking_budget_clears_reused_slot() -> None:
     assert torch.count_nonzero(logits) == 0
 
 
+def test_cpu_thinking_budget_total_mode_carries_across_blocks() -> None:
+    tokens = [1, START, *range(10, 20), END, 20, START, 30, 31, 32, 33, 34, 35]
+    req_states = _make_req_states(tokens)
+    req_idx = req_states.req_id_to_index["req"]
+    state = CPUThinkingBudgetState(req_states, ReasoningConfig())
+    state.add_request(
+        req_idx,
+        SamplingParams(thinking_token_budget=16, thinking_budget_mode="total"),
+    )
+
+    logits = torch.zeros((1, VOCAB_SIZE))
+    state.apply(logits, _thinking_context(req_idx, [35]))
+    assert logits[0, END] == pytest.approx(1.0e9)
+
+
 def test_cpu_greedy_sampling_applies_thinking_budget(monkeypatch, tmp_path) -> None:
     req_states = _make_req_states([1, START, 10, 11, 12])
     req_idx = req_states.req_id_to_index["req"]
