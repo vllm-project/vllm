@@ -550,6 +550,9 @@ async def test_reads_in_flight_are_bounded(tokenizer, embedding):
     (answer,) = await read(strategy, [q])
     assert len(answer.probs) == 20
     assert peak == 4
+    # Admission counts the engine slots the reads hold at once.
+    assert strategy.num_requests([q]) == 4
+    assert strategy.num_requests([question("noul", "Urgent?", None)]) == 3
 
 
 @pytest.mark.asyncio

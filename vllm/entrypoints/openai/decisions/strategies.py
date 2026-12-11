@@ -2349,8 +2349,10 @@ class KananaVDecideStrategy(ReadStrategy):
         return False
 
     def num_requests(self, questions: list[Question], joint: bool = False) -> int:
+        # The reads run at most MAX_INFLIGHT_READS at a time, so a request
+        # holds no more engine slots than that.
         candidates = {t for q in questions for t in self._candidates(q)}
-        return len(questions) + len(candidates)
+        return min(len(questions) + len(candidates), self.MAX_INFLIGHT_READS)
 
     @staticmethod
     def _text(value: Any, what: str) -> str:
