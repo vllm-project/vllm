@@ -195,6 +195,29 @@ def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
         assert prefill[token].rank == 1
 
 
+@pytest.mark.skipif(_is_rocm, reason="Sparse conv history is NVIDIA-only")
+@pytest.mark.parametrize(
+    ("ubatch_size", "enable_dbo", "sparse"),
+    [(1, False, True), (2, False, False), (1, True, False)],
+)
+@requires_hopper_or_blackwell
+def test_short_conv_cache_policy_for_microbatches(
+    tmp_path, ubatch_size, enable_dbo, sparse
+):
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.models.inkling.nvidia.sconv_swa_attn import _supports_sparse_history
+
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        )
+    )
+    config.parallel_config.ubatch_size = ubatch_size
+    config.parallel_config.enable_dbo = enable_dbo
+    assert _supports_sparse_history(config) is sparse
+
+
 @pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @requires_hopper_or_blackwell
 def test_tiny_looped_model_shared_cache(tmp_path):
