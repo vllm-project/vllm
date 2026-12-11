@@ -70,7 +70,7 @@ def run_rebalance_experts(
     pending_meta = getattr(model_state, "_pending_window_meta", None)
     if pending_meta is not None:
         from .policy.abstract import CovarianceEplbStats
-        from .policy.covariance import compute_load_gram_from_window_cpu
+        from .policy.covariance import compute_load_gram_from_window
 
         num_replicas, num_groups, num_nodes, num_gpus = pending_meta
         model_state._pending_window_meta = None
@@ -91,7 +91,7 @@ def run_rebalance_experts(
             else:
                 win_cpu = model_state._window_snapshot.cpu()
 
-        load_sum, load_gram, act_steps = compute_load_gram_from_window_cpu(
+        load_sum, load_gram, act_steps = compute_load_gram_from_window(
             expert_load_window_cpu=win_cpu,
             physical_to_logical_cpu=physical_to_logical_map_cpu,
             num_logical_experts=model_state.model.num_logical_experts,
@@ -114,34 +114,21 @@ def run_rebalance_experts(
 
     # Stage D2H via pre-allocated pinned memory so transfers do not stall the
     # main CUDA stream.
-    copied_pinned: list[tuple[str, torch.Tensor]] = []
     with device_stream(stream):
-        pin_pairs = (
-            (
-                "global_expert_load_window",
-                getattr(model_state, "_pin_load_window", None),
-            ),
-            ("expert_load_gram", getattr(model_state, "_pin_load_gram", None)),
-            ("active_steps", getattr(model_state, "_pin_active_steps", None)),
-        )
-        for attr, pin_buf in pin_pairs:
-            gpu_t = getattr(eplb_stats, attr, None)
-            if gpu_t is None or not gpu_t.is_cuda:
-                continue
-            if (
-                pin_buf is not None
-                and pin_buf.shape == gpu_t.shape
-                and pin_buf.dtype == gpu_t.dtype
-            ):
-                pin_buf.copy_(gpu_t, non_blocking=True)
-                copied_pinned.append((attr, pin_buf))
-            else:
-                setattr(eplb_stats, attr, gpu_t.cpu())
-        if copied_pinned:
+        load_win = eplb_stats.global_expert_load_window
+        pin_load = getattr(model_state, "_pin_load_window", None)
+        if (
+            pin_load is not None
+            and load_win.is_cuda
+            and pin_load.shape == load_win.shape
+            and pin_load.dtype == load_win.dtype
+        ):
+            pin_load.copy_(load_win, non_blocking=True)
             if stream is not None:
                 stream.synchronize()
-            for attr, pin_buf in copied_pinned:
-                setattr(eplb_stats, attr, pin_buf.clone())
+            eplb_stats.global_expert_load_window = pin_load.clone()
+        else:
+            eplb_stats.global_expert_load_window = load_win.cpu()
     # Compute new expert mappings for the model
     policy = eplb_state.policy_process or eplb_state.policy
     new_physical_to_logical_map = policy.rebalance_experts(
