@@ -55,7 +55,7 @@ steps:
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
       pytest -v -s -m "not cpu_test" tests/v1/core'
 
-- label: ":intel: (BMG) V1 KV + EC Connectors"
+- label: ":intel: (BMG) V1 KV + EC Connectors Shard %N/%t"
   key: xpu-v1-kv-connectors
   timeout_in_minutes: 90
   optional: true
@@ -150,7 +150,7 @@ steps:
       --deselect="tests/v1/metrics/test_ray_metrics.py::test_engine_log_metrics_ray[16-half-distilbert/distilgpt2]" &&
       pytest -v -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine'
 
-- label: ":intel: (BMG) V1 Sample + Logits"
+- label: ":intel: (BMG) V1 Sample + Logits Shard %N/%t"
   key: v1-sample-logits-intel
   timeout_in_minutes: 90
   device: intel_gpu

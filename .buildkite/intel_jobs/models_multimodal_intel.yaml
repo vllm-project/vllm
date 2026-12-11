@@ -131,7 +131,7 @@ steps:
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_vit_cudagraph_video[minicpmv_26]"
       --deselect="tests/models/multimodal/generation/test_vit_cudagraph.py::test_eonly_vit_cudagraph_outputs[qwen3_5]"
 
-- label: ":intel: (BMG) Multi-Modal Processor" # 44min
+- label: ":intel: (BMG) Multi-Modal Processor Shard %N/%t" # 44min
   key: multi-modal-processor
   timeout_in_minutes: 60
   device: intel_gpu_k8s

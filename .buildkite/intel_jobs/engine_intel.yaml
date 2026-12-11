@@ -44,7 +44,7 @@ steps:
       tests/test_vllm_port.py
       tests/jit_monitor/test_hooks.py'
 
-- label: ":intel: (BMG) Engine (1 GPU)"
+- label: ":intel: (BMG) Engine (1 GPU) Shard %N/%t"
   key: engine-1-gpu
   timeout_in_minutes: 60
   device: intel_gpu_k8s
