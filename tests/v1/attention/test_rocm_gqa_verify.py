@@ -285,7 +285,7 @@ LENGTH_CASES = [
 
 
 @requires_gfx950
-@pytest.mark.parametrize("window", [0, 2048], ids=["full", "swa"])
+@pytest.mark.parametrize("window", [0, 64, 2048], ids=["full", "swa64", "swa"])
 @pytest.mark.parametrize("heads,kv_heads", [(32, 4), (16, 2)])
 @pytest.mark.parametrize("lens", LENGTH_CASES)
 @pytest.mark.parametrize("ql", QUERY_LENS)
