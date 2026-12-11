@@ -6,6 +6,7 @@ import pytest
 from transformers import HrmTextConfig, LlamaConfig
 
 from vllm.config.scheduler import SchedulerConfig
+from vllm.config.utils import replace
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
 
@@ -67,6 +68,14 @@ def test_generate_config_reserves_draft_slot(llama_model):
         config.scheduler_config.max_unchunked_prompt_len(config.speculative_config)
         == 1023
     )
+    # Draft model configs built via replace() have runner_type="draft" and
+    # share the target's unchunked prefill budget (e.g. standalone AR drafter).
+    draft_config = replace(
+        config.speculative_config.apply_draft_overrides(config),
+        model_config=config.speculative_config.draft_model_config,
+        quant_config=None,
+    )
+    assert draft_config.model_config.runner_type == "draft"
 
 
 @pytest.mark.cpu_test
