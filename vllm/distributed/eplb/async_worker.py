@@ -67,26 +67,81 @@ def run_rebalance_experts(
     physical_to_logical_map_cpu: torch.Tensor,
     stream: torch.Stream,
 ) -> torch.Tensor:
+    pending_meta = getattr(model_state, "_pending_window_meta", None)
+    if pending_meta is not None:
+        from .policy.abstract import CovarianceEplbStats
+        from .policy.covariance import compute_load_gram_from_window_cpu
+
+        num_replicas, num_groups, num_nodes, num_gpus = pending_meta
+        model_state._pending_window_meta = None
+        assert model_state._window_snapshot is not None
+
+        with device_stream(stream):
+            pin_win = getattr(model_state, "_pin_window_snapshot", None)
+            if (
+                pin_win is not None
+                and model_state._window_snapshot.is_cuda
+                and pin_win.shape == model_state._window_snapshot.shape
+                and pin_win.dtype == model_state._window_snapshot.dtype
+            ):
+                pin_win.copy_(model_state._window_snapshot, non_blocking=True)
+                if stream is not None:
+                    stream.synchronize()
+                win_cpu = pin_win.clone()
+            else:
+                win_cpu = model_state._window_snapshot.cpu()
+
+        load_sum, load_gram, act_steps = compute_load_gram_from_window_cpu(
+            expert_load_window_cpu=win_cpu,
+            physical_to_logical_cpu=physical_to_logical_map_cpu,
+            num_logical_experts=model_state.model.num_logical_experts,
+            num_gpus=num_gpus,
+            cpu_group=get_eplb_group().cpu_group,
+            tile_m=model_state.moe_tile_m,
+        )
+        model_state.eplb_stats = CovarianceEplbStats(
+            global_expert_load_window=load_sum,
+            expert_load_gram=load_gram,
+            active_steps=act_steps,
+            num_replicas=num_replicas,
+            num_groups=num_groups,
+            num_nodes=num_nodes,
+            num_gpus=num_gpus,
+        )
+
     assert model_state.eplb_stats is not None
     eplb_stats = model_state.eplb_stats
 
     # Stage D2H via pre-allocated pinned memory so transfers do not stall the
     # main CUDA stream.
+    copied_pinned: list[tuple[str, torch.Tensor]] = []
     with device_stream(stream):
-        load_win = eplb_stats.global_expert_load_window
-        pin_load = getattr(model_state, "_pin_load_window", None)
-        if (
-            pin_load is not None
-            and load_win.is_cuda
-            and pin_load.shape == load_win.shape
-            and pin_load.dtype == load_win.dtype
-        ):
-            pin_load.copy_(load_win, non_blocking=True)
+        pin_pairs = (
+            (
+                "global_expert_load_window",
+                getattr(model_state, "_pin_load_window", None),
+            ),
+            ("expert_load_gram", getattr(model_state, "_pin_load_gram", None)),
+            ("active_steps", getattr(model_state, "_pin_active_steps", None)),
+        )
+        for attr, pin_buf in pin_pairs:
+            gpu_t = getattr(eplb_stats, attr, None)
+            if gpu_t is None or not gpu_t.is_cuda:
+                continue
+            if (
+                pin_buf is not None
+                and pin_buf.shape == gpu_t.shape
+                and pin_buf.dtype == gpu_t.dtype
+            ):
+                pin_buf.copy_(gpu_t, non_blocking=True)
+                copied_pinned.append((attr, pin_buf))
+            else:
+                setattr(eplb_stats, attr, gpu_t.cpu())
+        if copied_pinned:
             if stream is not None:
                 stream.synchronize()
-            eplb_stats.global_expert_load_window = pin_load.clone()
-        else:
-            eplb_stats.global_expert_load_window = load_win.cpu()
+            for attr, pin_buf in copied_pinned:
+                setattr(eplb_stats, attr, pin_buf.clone())
     # Compute new expert mappings for the model
     policy = eplb_state.policy_process or eplb_state.policy
     new_physical_to_logical_map = policy.rebalance_experts(
@@ -141,6 +196,8 @@ def _transfer_cycle(
 
     assert state.is_async
     for model_state in state.model_states.values():
+        if not is_profile and not model_state.rebalanced:
+            continue
         layer_idx = 0
         # Set the async worker's CUDA stream on the communicator
         communicator = model_state.communicator
