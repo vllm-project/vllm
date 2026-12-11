@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
-use vllm_chat::multimodal::{MediaAccess, MmLimitPerPrompt};
+use vllm_chat::multimodal::{MediaAccess, MmHasherAlgorithm, MmLimitPerPrompt};
 use vllm_chat::{
     ChatRequestProcessor, ChatTemplateContentFormatOption, LoadModelBackendsOptions, ModelRegistry,
     ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
@@ -70,6 +70,7 @@ pub struct RenderConfig {
     pub dtype: Option<ModelDtype>,
     /// Maximum multimodal items per prompt for each modality.
     pub limit_mm_per_prompt: MmLimitPerPrompt,
+    pub mm_hasher_algorithm: MmHasherAlgorithm,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
@@ -225,6 +226,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
             chat_template_content_format: config.chat_template_content_format,
             default_chat_template_kwargs: config.default_chat_template_kwargs.clone(),
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
+            mm_hasher_algorithm: config.mm_hasher_algorithm,
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
             media_access: config.media_access.clone(),
         },
@@ -375,6 +377,7 @@ mod tests {
             language_model_only: false,
             dtype: None,
             limit_mm_per_prompt: Default::default(),
+            mm_hasher_algorithm: Default::default(),
             mm_processor_kwargs: Default::default(),
             media_access: Default::default(),
             tls: None,

@@ -44,6 +44,8 @@ use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
 mod audio;
 mod cache;
 mod expand;
+mod hasher;
+pub use hasher::MmHasherAlgorithm;
 mod image;
 mod input;
 mod item;
@@ -134,6 +136,7 @@ pub struct MediaAccess {
 /// Resolved multimodal support for one loaded model.
 #[derive(Clone)]
 pub struct MultimodalModelInfo {
+    mm_hasher_algorithm: MmHasherAlgorithm,
     context: MultimodalModelContext,
     /// Rendered placeholder marker IDs for all resolved modalities.
     placeholder_token_ids: Vec<u32>,
@@ -551,6 +554,11 @@ struct PreparedItem {
 }
 
 impl MultimodalModelInfo {
+    pub(crate) fn with_hasher_algorithm(mut self, algorithm: MmHasherAlgorithm) -> Self {
+        self.mm_hasher_algorithm = algorithm;
+        self
+    }
+
     /// Load and resolve multimodal support from model files.
     ///
     /// Returns `Ok(None)` for a text-only model: no registered model spec and
@@ -757,6 +765,7 @@ impl MultimodalModelInfo {
             .collect();
 
         Ok(Some(Self {
+            mm_hasher_algorithm: MmHasherAlgorithm::default(),
             context,
             placeholder_token_ids,
             image,
@@ -1437,8 +1446,11 @@ impl MultimodalModelInfo {
             _ => TransparencyPolicy::CompositeOverWhite,
         };
         let video_sampling_policy = self.video_sampling_policy();
-        let mut tracker = AsyncMultiModalTracker::new(Arc::clone(&self.media_connector))
-            .with_image_transparency(transparency);
+        let mut tracker = AsyncMultiModalTracker::new(
+            Arc::clone(&self.media_connector),
+            self.mm_hasher_algorithm,
+        )
+        .with_image_transparency(transparency);
         if let Some((sampling, default_fps)) = video_sampling_policy {
             tracker = tracker
                 .with_video_frame_sampling(sampling)
@@ -1964,6 +1976,7 @@ mod tests {
             (qwen3_vl_info(), TransparencyPolicy::CompositeOverWhite),
             (kimi_k3_info(), TransparencyPolicy::KeepAlpha),
         ] {
+            let info = info.with_hasher_algorithm(MmHasherAlgorithm::Sha256);
             let media = MediaContentPart::ImageData {
                 data: png.clone(),
                 mime_type: Some("image/png".to_string()),
@@ -1974,6 +1987,8 @@ mod tests {
             let (input, key) = fetched.images.into_iter().next().unwrap();
             let frame = info.decode_image_input(input, &key).await.unwrap();
             assert_eq!(frame.transparency(), expected);
+            assert_eq!(key.strip_prefix("content:"), Some(frame.hash.as_str()));
+            assert!(frame.hash.starts_with("sha256:"));
         }
     }
 

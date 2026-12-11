@@ -142,7 +142,11 @@ pub(super) fn is_address_item(item: &MmKwargsItem) -> bool {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use llm_multimodal::{FrameSampling, MediaContentPart, TransparencyPolicy, hasher};
+    use super::super::MmHasherAlgorithm;
+    use llm_multimodal::{
+        FrameSampling, ImageDetail, ImageFetchConfig, MediaContentPart, TransparencyPolicy,
+        VideoFetchConfig,
+    };
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::dtype::ModelDtype;
     use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmKwargValue, MmKwargsItem};
@@ -506,16 +510,48 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn content_hits_skip_decode_across_modalities() {
+        for algorithm in [
+            MmHasherAlgorithm::Blake3,
+            MmHasherAlgorithm::Sha256,
+            MmHasherAlgorithm::Sha512,
+        ] {
+            check_content_hits(algorithm).await;
+        }
+    }
+
+    async fn check_content_hits(algorithm: MmHasherAlgorithm) {
         let (shm, shm_keep) = (test_shm_cache(), test_shm_cache());
-        let (qwen, kimi, muse) = (qwen3_vl_info(), kimi_k3_info(), muse_spark_info());
+        let qwen = qwen3_vl_info().with_hasher_algorithm(algorithm);
+        let kimi = kimi_k3_info().with_hasher_algorithm(algorithm);
+        let muse = muse_spark_info().with_hasher_algorithm(algorithm);
         let img_data = format!("data:image/png;base64,{INVALID_B64}");
         let vid_data = format!("data:video/mp4;base64,{INVALID_B64}");
         let raw = INVALID_BYTES;
-        let white =
-            hasher::hash_image_with_transparency(raw, None, TransparencyPolicy::CompositeOverWhite);
-        let keep = hasher::hash_image_with_transparency(raw, None, TransparencyPolicy::KeepAlpha);
-        let aud = hasher::hash_audio(raw);
-        let vid = hasher::hash_video_with_sampling(raw, 1.0, None, FrameSampling::EvenRounded);
+        let image = |transparency| {
+            algorithm
+                .image(
+                    raw,
+                    &ImageFetchConfig {
+                        detail: ImageDetail::Auto,
+                        max_long_side_pixel: None,
+                        transparency,
+                    },
+                )
+                .unwrap()
+        };
+        let white = image(TransparencyPolicy::CompositeOverWhite);
+        let keep = image(TransparencyPolicy::KeepAlpha);
+        let aud = algorithm.audio(raw).unwrap();
+        let vid = algorithm
+            .video(
+                raw,
+                &VideoFetchConfig {
+                    sample_fps: 1.0,
+                    sampling: FrameSampling::EvenRounded,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
         let cases = [
             (

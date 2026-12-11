@@ -34,7 +34,7 @@ use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
 use vllm_chat::ModelRegistry;
 use vllm_chat::ToolStrictLevel;
-use vllm_chat::multimodal::MmLimitPerPrompt;
+use vllm_chat::multimodal::{MmHasherAlgorithm, MmLimitPerPrompt};
 use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -269,6 +269,9 @@ pub struct RenderArgs {
     /// applies to rendering.
     #[arg(long, value_parser = parse_json::<MmLimitPerPrompt>, value_name = "JSON", default_value = "{}")]
     limit_mm_per_prompt: MmLimitPerPrompt,
+    /// Hash algorithm for the Rust frontend media cache: blake3, sha256, or sha512.
+    #[arg(long, default_value = "blake3")]
+    mm_hasher_algorithm: MmHasherAlgorithm,
     /// Multimodal processor options as JSON, merged into each modality's
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
@@ -321,6 +324,7 @@ impl RenderArgs {
             language_model_only: self.language_model_only,
             dtype: self.dtype.model_dtype(),
             limit_mm_per_prompt: self.limit_mm_per_prompt,
+            mm_hasher_algorithm: self.mm_hasher_algorithm,
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
             tls,
@@ -570,6 +574,10 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = parse_json::<MmLimitPerPrompt>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]
     pub limit_mm_per_prompt: MmLimitPerPrompt,
+    /// Hash algorithm for the Rust frontend media cache: blake3, sha256, or sha512.
+    #[arg(long, default_value = "blake3")]
+    #[serde(default, skip_serializing_if = "MmHasherAlgorithm::is_default")]
+    pub mm_hasher_algorithm: MmHasherAlgorithm,
 
     /// Type of cache to use for the multi-modal preprocessor/mapper. Only
     /// `shm` (shared memory FIFO cache) is implemented in the Rust frontend.
@@ -1210,6 +1218,7 @@ impl SharedRuntimeArgs {
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
+            mm_hasher_algorithm: self.mm_hasher_algorithm,
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
             chat_template_content_format: self.chat_template_content_format,
@@ -1809,6 +1818,13 @@ impl ServeArgs {
             managed_engine
                 .python_args
                 .extend(["--mm-processor-kwargs".to_string(), mm_processor_kwargs]);
+        }
+        let mm_hasher_algorithm = self.runtime.mm_hasher_algorithm;
+        if !mm_hasher_algorithm.is_default() {
+            managed_engine.python_args.extend([
+                "--mm-hasher-algorithm".to_string(),
+                mm_hasher_algorithm.as_ref().to_owned(),
+            ]);
         }
         // Without a segment, the engine keeps the launcher's
         // `--mm-processor-cache-gb 0`.
