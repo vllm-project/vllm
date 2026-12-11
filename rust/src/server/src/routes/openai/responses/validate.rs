@@ -101,13 +101,6 @@ fn reject_unsupported_fields(request: &ResponsesRequest) -> Result<(), ApiError>
         );
     }
 
-    if request.enable_response_messages {
-        bail_invalid_request!(
-            param = "enable_response_messages",
-            "enable_response_messages is not supported by this frontend."
-        );
-    }
-
     Ok(())
 }
 

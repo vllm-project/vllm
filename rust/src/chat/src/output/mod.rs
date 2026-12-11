@@ -48,11 +48,19 @@ pub(crate) enum AssistantEvent {
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,
     },
+    RawTextDelta {
+        delta: String,
+    },
     /// The start of a new tool call, with its declared name and generated ID.
-    ToolCallStart { id: String, name: String },
+    ToolCallStart {
+        id: String,
+        name: String,
+    },
     /// A delta for the arguments of the currently open tool call. Must follow a
     /// `ToolCallStart`.
-    ToolCallArgumentsDelta { delta: String },
+    ToolCallArgumentsDelta {
+        delta: String,
+    },
     Done {
         usage: ChatTokenUsage,
         timestamps: RequestTimestamps,

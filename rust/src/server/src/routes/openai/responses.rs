@@ -14,6 +14,7 @@
 pub mod types;
 
 mod convert;
+mod messages;
 mod streaming;
 mod tools;
 mod validate;
@@ -34,6 +35,7 @@ use vllm_llm::RequestTimestamps;
 
 pub(crate) use self::convert::prepare_responses_request;
 use self::convert::{build_response, build_usage};
+use self::messages::ResponseMessages;
 use self::streaming::{OutputItemStreamer, ResponseStreamEvent, SequencedEvent};
 use self::types::{
     IncompleteDetails, ResponseError, ResponseItemStatus, ResponseOutputItem, ResponsesRequest,
@@ -56,6 +58,7 @@ pub async fn create_responses(
     headers: HeaderMap,
     Json(body): Json<ResponsesRequest>,
 ) -> Result<Response, ApiError> {
+    let enable_response_messages = body.enable_response_messages;
     let stream_requested = body.stream.unwrap_or(false);
     let request_context = resolve_request_context(&headers, "resp_", body.request_id.as_deref())?;
     let lora_resolution = state
@@ -77,7 +80,7 @@ pub async fn create_responses(
     let created_at = unix_timestamp();
     let api_server_options = state.api_server_options;
 
-    let chat_stream = state
+    let mut chat_stream = state
         .chat
         .chat(prepared.chat_request)
         .instrument(request_span.clone())
@@ -91,18 +94,22 @@ pub async fn create_responses(
         created_at,
     );
 
+    let messages = enable_response_messages
+        .then(|| ResponseMessages::new(chat_stream.take_prompt_text().unwrap_or_default()));
     let items = OutputItemStreamer::new(prepared.include_reasoning, prepared.tool_names);
     if stream_requested {
-        let event_stream = responses_event_stream(chat_stream, response, items, api_server_options);
+        let event_stream =
+            responses_event_stream(chat_stream, response, items, messages, api_server_options);
         let sse_stream = responses_sse_stream(event_stream).instrument_stream(request_span);
         Ok(sse_response(
             sse_stream,
             api_server_options.sse_keep_alive_interval,
         ))
     } else {
-        let response = collect_responses(chat_stream, response, items, &api_server_options)
-            .instrument(request_span)
-            .await?;
+        let response =
+            collect_responses(chat_stream, response, items, messages, &api_server_options)
+                .instrument(request_span)
+                .await?;
         Ok(Json(response).into_response())
     }
 }
@@ -135,8 +142,9 @@ fn response_not_found(response_id: &str) -> ApiError {
 /// instead of a `failed` response.
 async fn collect_responses(
     mut stream: ChatEventStream,
-    response: ResponsesResponse,
+    mut response: ResponsesResponse,
     mut items: OutputItemStreamer,
+    mut messages: Option<ResponseMessages>,
     ApiServerOptions {
         enable_log_requests,
         log_outputs,
@@ -153,6 +161,9 @@ async fn collect_responses(
         };
         let event = event
             .map_err(|error| chat_request_error("failed to collect responses result", error))?;
+        if let Some(messages) = &mut messages {
+            messages.on_event(&event);
+        }
         if log_outputs.logs_complete() {
             match &event {
                 ChatEvent::LogprobsDelta { token_ids: ids, .. } => token_ids.extend_from_slice(ids),
@@ -193,6 +204,9 @@ async fn collect_responses(
         );
     }
 
+    if let Some(messages) = messages {
+        messages.finish(&mut response);
+    }
     Ok(completed_response(
         response,
         items.into_output_items(),
@@ -316,6 +330,7 @@ async fn responses_event_stream(
     mut stream: impl ChatEventStreamTrait + Unpin,
     response: ResponsesResponse,
     mut items: OutputItemStreamer,
+    mut messages: Option<ResponseMessages>,
     ApiServerOptions {
         log_outputs,
         enable_per_request_metrics,
@@ -332,13 +347,16 @@ async fn responses_event_stream(
         response: Arc::clone(&initial),
     })
     .await;
-    let response = Arc::unwrap_or_clone(initial);
+    let mut response = Arc::unwrap_or_clone(initial);
 
     let mut delta_log = log_outputs.logs_deltas().then(|| StreamDeltaLog::new(log_outputs));
     let mut terminal = None;
     while let Some(next) = stream.next().await {
         match next {
             Ok(event) => {
+                if let Some(messages) = &mut messages {
+                    messages.on_event(&event);
+                }
                 match &event {
                     ChatEvent::BlockDelta { kind, delta, .. } => {
                         if let Some(delta_log) = delta_log.as_mut()
@@ -428,6 +446,9 @@ async fn responses_event_stream(
             )
         }
         Some(terminal) => {
+            if let Some(messages) = messages {
+                messages.finish(&mut response);
+            }
             completed_response(response, output, terminal, enable_per_request_metrics)
         }
     };

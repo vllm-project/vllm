@@ -160,6 +160,7 @@ impl TokenizeChatRequest {
             session_id: None,
             lora_request: None,
             return_prompt_text: false,
+            return_raw_text: false,
         })
     }
 }

@@ -767,6 +767,9 @@ pub struct ChatRequest {
     /// and [`CollectedAssistantMessage::prompt_text`](crate::CollectedAssistantMessage::prompt_text).
     #[serde(default)]
     pub return_prompt_text: bool,
+    /// Whether to emit [`ChatEvent::RawTextDelta`](crate::ChatEvent::RawTextDelta).
+    #[serde(default)]
+    pub return_raw_text: bool,
 }
 
 impl ChatRequest {
@@ -789,6 +792,7 @@ impl ChatRequest {
             session_id: None,
             lora_request: None,
             return_prompt_text: false,
+            return_raw_text: false,
         }
     }
 
