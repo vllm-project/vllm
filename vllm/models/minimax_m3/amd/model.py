@@ -395,6 +395,7 @@ class MiniMaxM3MLP(nn.Module):
                 beta=self.swiglu_beta,
                 limit=self.swiglu_limit,
             )
+        del gate_up
         x, _ = self.down_proj(x)
         return x
 

@@ -1623,8 +1623,8 @@ class PixtralHFMLP(nn.Module):
         self.act_and_mul = get_act_and_mul_fn(config.hidden_act)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x)
-        x = maybe_fused_act_quant(self.act_and_mul, gate_up, self.down_proj)
+        x, _ = self.gate_up_proj(x)
+        x = maybe_fused_act_quant(self.act_and_mul, x, self.down_proj)
         x, _ = self.down_proj(x)
         return x
 

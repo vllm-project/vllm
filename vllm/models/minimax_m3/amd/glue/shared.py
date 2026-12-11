@@ -184,6 +184,7 @@ def shared_decode(
     a_q, a_s = swiglu_oai_quantize_mxfp8(
         gate_up, alpha, beta, limit, block_m=SWIGLU_BLOCK_M
     )
+    del gate_up
     dn = mlp.down_proj
     if (
         not sw.dn_triton
@@ -207,4 +208,5 @@ def shared_full(
     a_q, a_s = swiglu_oai_quantize_mxfp8(
         gate_up, alpha, beta, limit, block_m=SWIGLU_BLOCK_M
     )
+    del gate_up
     return _gemm(a_q, sw.dn_full, a_s, sw.dn_full_s)

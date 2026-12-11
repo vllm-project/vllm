@@ -342,8 +342,8 @@ class Glm5NextPatchMerger(nn.Module):
     def forward(self, x: torch.Tensor):
         x, _ = self.proj(x)
         x = self.extra_activation_func(self.post_projection_norm(x))
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        x, _ = self.gate_up_proj(x)
+        x = self.act_fn(x)
         x, _ = self.down_proj(x)
         return x
 

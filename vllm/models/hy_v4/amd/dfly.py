@@ -148,8 +148,9 @@ class HYV4DFlyHiddenCorrection(nn.Module):
         combined = torch.cat(
             (self.hidden_norm(hidden), self.embed_norm(previous_embed)), -1
         )
-        gate_up, _ = self.gate_up_proj(combined)
-        delta, _ = self.down_proj(self.act(gate_up))
+        combined, _ = self.gate_up_proj(combined)
+        combined = self.act(combined)
+        delta, _ = self.down_proj(combined)
         return hidden + delta
 
 

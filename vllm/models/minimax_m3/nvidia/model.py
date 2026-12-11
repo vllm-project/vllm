@@ -481,8 +481,8 @@ class MiniMaxM3MLP(nn.Module):
 
             x = fused_gemm1(x, self.gate_up_proj, self.act_fn)
         else:
-            gate_up, _ = self.gate_up_proj(x)
-            x = self.act_fn(gate_up)
+            x, _ = self.gate_up_proj(x)
+            x = self.act_fn(x)
         if self.use_sequence_parallel:
             return _row_parallel_reduce_scatter(x, self.down_proj, self.gemm_rs)
         x, _ = self.down_proj(x)

@@ -155,8 +155,8 @@ class KimiMLP(nn.Module):
             not isinstance(x, torch.Tensor)
             or x.shape[-1] == self.gate_up_proj.input_size
         ):
-            gate_up, _ = self.gate_up_proj(x)
-            x = self.act_fn(gate_up)
+            x, _ = self.gate_up_proj(x)
+            x = self.act_fn(x)
         x, _ = self.down_proj(x)
         return x
 

@@ -225,8 +225,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         mlp = self.shared_expert
         assert mlp is not None and mlp.expert_gate is not None
-        gate_up, _ = mlp.gate_up_proj(x)
-        out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
+        out, _ = mlp.gate_up_proj(x)
+        out = maybe_fused_act_quant(mlp.act_fn, out, mlp.down_proj)
         out, _ = mlp.down_proj(out)
         gate, _ = mlp.expert_gate(x)
         return out, gate

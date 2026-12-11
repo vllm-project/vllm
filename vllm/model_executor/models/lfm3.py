@@ -106,8 +106,8 @@ class Lfm3MLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.w13(x)
-        x = maybe_fused_act_quant(self.act_fn, gate_up, self.w2)
+        x, _ = self.w13(x)
+        x = maybe_fused_act_quant(self.act_fn, x, self.w2)
         x, _ = self.w2(x)
         return x
 
