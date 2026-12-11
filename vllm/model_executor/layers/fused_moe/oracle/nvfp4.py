@@ -335,6 +335,15 @@ def select_nvfp4_moe_backend(
     )
 
 
+def _is_rank_local(layer: RoutedExperts, num_rows: int) -> bool:
+    """Whether a per-expert tensor with `num_rows` rows holds this rank's
+    experts only."""
+    return (
+        num_rows != layer.global_num_experts
+        and layer.expert_map_manager.expert_map is not None
+    )
+
+
 def describe_expert_ids(
     layer: RoutedExperts, rows: torch.Tensor, limit: int = 16
 ) -> str:
@@ -345,7 +354,7 @@ def describe_expert_ids(
     """
     ids = rows.nonzero(as_tuple=True)[0]
     expert_map = layer.expert_map_manager.expert_map
-    if rows.numel() != layer.global_num_experts and expert_map is not None:
+    if _is_rank_local(layer, rows.numel()):
         on_rank = (expert_map >= 0).nonzero(as_tuple=True)[0]
         ids = on_rank[expert_map[on_rank].argsort()][ids.to(on_rank.device)]
     ids_list = ids.tolist()
@@ -361,7 +370,7 @@ def _fill_uncalibrated_rows(
 
     NaN, zero and +inf mark an expert that calibration never routed tokens to:
     a ModelOpt checkpoint leaves its `input_scale` out (NaN), a compressed-tensors
-    one stores `input_global_scale = 0`, which inverts to inf. A w13 row takes the
+    one can store `input_global_scale = 0`, which inverts to inf. A w13 row takes the
     largest calibrated entry of its own row (gate and up quantize the same input),
     a row without one the largest calibrated entry of the tensor. Returns `scale`
     itself when every entry is calibrated, else a filled copy.
@@ -377,6 +386,13 @@ def _fill_uncalibrated_rows(
             f"{describe_expert_ids(layer, (rows < 0).any(dim=1))}."
         )
     if not bool(valid.any()):
+        if _is_rank_local(layer, rows.shape[0]):
+            raise ValueError(
+                f"NVFP4 MoE layer '{layer.layer_name}' has no calibrated {name} "
+                "activation scale among this rank's experts: every entry is NaN, "
+                "zero or inf for expert ids "
+                f"{describe_expert_ids(layer, ~valid.any(dim=1))}."
+            )
         raise ValueError(
             f"NVFP4 MoE layer '{layer.layer_name}' has no calibrated {name} "
             "activation scale: every entry is NaN, zero or inf."
@@ -423,10 +439,6 @@ def _fill_uncalibrated_activation_scales(
     if filled:
         scale = a13_scale if a13_scale is not None else a2_scale
         assert scale is not None
-        rank_local = (
-            scale.shape[0] != layer.global_num_experts
-            and layer.expert_map_manager.expert_map is not None
-        )
         logger.warning(
             "NVFP4 MoE layer '%s' has uncalibrated activation scales (NaN, zero "
             "or inf), likely experts that calibration never routed tokens to: %s. "
@@ -435,7 +447,9 @@ def _fill_uncalibrated_activation_scales(
             "refuse such checkpoints.",
             layer.layer_name,
             "; ".join(filled),
-            " among this rank's experts" if rank_local else "",
+            " among this rank's experts"
+            if _is_rank_local(layer, scale.shape[0])
+            else "",
         )
     return a13_scale, a2_scale
 
@@ -466,13 +480,15 @@ def convert_to_nvfp4_moe_kernel_format(
     torch.Tensor,
 ]:
     use_a16 = _use_a16(nvfp4_backend, use_a16)
-    if not use_a16 and nvfp4_backend not in (
-        NvFp4MoeBackend.MARLIN,
-        NvFp4MoeBackend.HUMMING,
-    ):
-        a13_scale, a2_scale = _fill_uncalibrated_activation_scales(
-            layer, a13_scale, a2_scale
-        )
+
+    # Only the branches whose kernels read the activation scales fill them.
+    def fill_activation_scales(
+        a13: torch.Tensor | None, a2: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if use_a16:
+            return a13, a2
+        return _fill_uncalibrated_activation_scales(layer, a13, a2)
+
     if nvfp4_backend == NvFp4MoeBackend.B12X:
         if a13_scale is None or a2_scale is None:
             if not use_a16:
@@ -480,6 +496,8 @@ def convert_to_nvfp4_moe_kernel_format(
             num_experts = w13.shape[0]
             a13_scale = torch.ones(num_experts, dtype=torch.float32, device=w13.device)
             a2_scale = torch.ones(num_experts, dtype=torch.float32, device=w2.device)
+        else:
+            a13_scale, a2_scale = fill_activation_scales(a13_scale, a2_scale)
         (
             w13,
             w13_scale,
@@ -502,6 +520,7 @@ def convert_to_nvfp4_moe_kernel_format(
             reorder_w13=use_a16 or csf_scales,
         )
     elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+        a13_scale, a2_scale = fill_activation_scales(a13_scale, a2_scale)
         (
             w13,
             w13_scale,
@@ -526,6 +545,9 @@ def convert_to_nvfp4_moe_kernel_format(
         nvfp4_backend in FLASHINFER_NVFP4_MOE_BACKENDS
         or nvfp4_backend == NvFp4MoeBackend.VLLM_CUTLASS
     ):
+        # FLASHINFER_B12X experts quantize their activations themselves.
+        if nvfp4_backend != NvFp4MoeBackend.FLASHINFER_B12X:
+            a13_scale, a2_scale = fill_activation_scales(a13_scale, a2_scale)
         (
             w13,
             w13_scale,
@@ -614,6 +636,8 @@ def convert_to_nvfp4_moe_kernel_format(
                 "Activation global scales should not be None, got"
                 f" a13_scale={a13_scale}, a2_scale={a2_scale}"
             )
+        a13_scale, a2_scale = fill_activation_scales(a13_scale, a2_scale)
+        assert a13_scale is not None and a2_scale is not None
 
         if torch.unique(a13_scale).numel() != 1 or torch.unique(a2_scale).numel() != 1:
             logger.warning_once(

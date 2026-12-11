@@ -1064,7 +1064,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
 
         # NaN marks a scale the checkpoint does not provide: a missing
         # weight_scale_2 is refused, a missing input_scale is filled by
-        # convert_to_nvfp4_moe_kernel_format.
+        # convert_to_nvfp4_moe_kernel_format on the backends that read it.
         w13_weight_scale_2 = PerTensorScaleParameter(
             data=torch.full(
                 (num_experts, w13_num_shards), float("nan"), dtype=torch.float32
