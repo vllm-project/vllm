@@ -33,6 +33,7 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -62,6 +63,12 @@ UNION_KEY_LIMIT = 2**19
 
 DecodeCore = Literal["token", "fa4"]
 PrefillCore = DecodeCore | Literal["union"]
+
+
+def reads_positions(kv_cache_dtype: str) -> bool:
+    return kv_cache_dtype == "nvfp4" or (
+        kv_cache_dtype.startswith("fp8") and current_platform.is_device_capability(90)
+    )
 
 
 @config(frozen=True, kw_only=True)
@@ -96,9 +103,11 @@ class SdsaConfig:
     def decode(
         self, *, heads: int, drafts: int, kv_cache_dtype: str = "auto"
     ) -> DecodeCore:
-        if kv_cache_dtype == "nvfp4":
+        if reads_positions(kv_cache_dtype):
             if self.decode_core not in ("auto", "token"):
-                raise ValueError("NVFP4 SDSA requires the token decode core")
+                raise ValueError(
+                    f"{kv_cache_dtype.upper()} SDSA requires the token decode core"
+                )
             return "token"
         if self.decode_core != "auto":
             return self.decode_core
@@ -123,9 +132,11 @@ class SdsaConfig:
         >>> config.prefill(heads=32, context=UNION_KEY_LIMIT + 1, rows=UNION_KEY_LIMIT)
         'token'
         """
-        if kv_cache_dtype == "nvfp4":
+        if reads_positions(kv_cache_dtype):
             if self.prefill_core not in ("auto", "token"):
-                raise ValueError("NVFP4 SDSA requires the token prefill core")
+                raise ValueError(
+                    f"{kv_cache_dtype.upper()} SDSA requires the token prefill core"
+                )
             return "token"
         if self.prefill_core != "auto":
             return self.prefill_core
@@ -369,13 +380,15 @@ def _write_index_qk_kernel(
     key_stride,
     slots,
     keys,
-    keys_stride,
+    keys_page_stride,
+    keys_row_stride,
     query,
     query_stride,
     query_slots,
     packed_query,
     num_keys,
     DIM: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
 ):
     item = tl.program_id(0)
     columns = tl.arange(0, DIM)
@@ -383,7 +396,9 @@ def _write_index_qk_kernel(
         slot = tl.load(slots + item).to(tl.int64)
         if slot >= 0:
             row = tl.load(key + item.to(tl.int64) * key_stride + columns)
-            tl.store(keys + slot * keys_stride + columns, row)
+            page = slot // PAGE_SIZE * keys_page_stride
+            offset = slot % PAGE_SIZE * keys_row_stride
+            tl.store(keys + page + offset + columns, row)
     else:
         item -= num_keys
         slot = tl.load(query_slots + item).to(tl.int64)
@@ -399,8 +414,7 @@ def write_index_qk(
     query_slots: torch.Tensor,
     packed_query: torch.Tensor,
 ) -> None:
-    """BF16 indexer: copy key i to cache row slots[i] of `keys` (none for -1)
-    and query token j to row query_slots[j] of `packed_query`, in one launch."""
+    """Write BF16 keys into paged cache slots and queries into packed rows."""
     items = len(key) + len(query)
     if items:
         _write_index_qk_kernel[(items,)](
@@ -409,12 +423,14 @@ def write_index_qk(
             slots,
             keys,
             keys.stride(0),
+            keys.stride(1),
             query,
             query.stride(0),
             query_slots,
             packed_query,
             len(key),
             DIM=key.shape[1],
+            PAGE_SIZE=PAGE,
         )
 
 

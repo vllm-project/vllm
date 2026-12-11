@@ -29,6 +29,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
+    MarlinExperts,
+    fused_marlin_moe,
+)
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
@@ -67,7 +71,10 @@ from vllm.models.nemotron_shortcut.nvidia.moe.flashinfer import (
     NemotronShortcutCuteDslNvFp4Experts,
     NemotronShortcutFlashInferExperts,
 )
-from vllm.models.nemotron_shortcut.nvidia.moe.kernels import routed_experts
+from vllm.models.nemotron_shortcut.nvidia.moe.kernels import (
+    routed_experts,
+    weighted_clamped_relu2,
+)
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -379,6 +386,73 @@ class NemotronShortcutMxfp8TritonExperts(NemotronShortcutTritonExperts):
         return (weight_key, activation_key) == (kMxfp8Static, kMxfp8Dynamic)
 
 
+class NemotronShortcutMarlinExperts(MarlinExperts):
+    """W4A16 experts on Marlin, the NVFP4 path outside SM10x.
+
+    The routing weight scales the clamped ReLU² output before the down
+    projection, as in training.
+    """
+
+    def __init__(self, moe_config: FusedMoEConfig, *args, **kwargs) -> None:
+        super().__init__(moe_config, *args, **kwargs)
+        self.clamp = activation_clamp(moe_config)
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return activation == MoEActivation.RELU2_NO_MUL
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        assert not apply_router_weight_on_input
+        assert self._lora_context is None and self.post_gemm2_hook is None
+        assert self.w1_scale is not None and self.w2_scale is not None
+
+        def activation_func(activation, output, input, **kwargs) -> None:
+            # GEMM1 writes one row per (token, route), in `topk_weights` order.
+            weighted_clamped_relu2(input, topk_weights.reshape(-1), self.clamp, output)
+
+        fused_marlin_moe(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            bias1=None,
+            bias2=None,
+            w1_scale=self.w1_scale,
+            w2_scale=self.w2_scale,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            quant_type_id=self.quant_type_id,
+            global_num_experts=global_num_experts,
+            activation=activation,
+            activation_func=activation_func,
+            moe_sum=self.moe_sum,
+            expert_map=expert_map,
+            global_scale1=self.g1_alphas,
+            global_scale2=self.g2_alphas,
+            output=output,
+            # Swapped as in MarlinExperts.workspace_shapes.
+            intermediate_cache13=workspace2,
+            intermediate_cache2=workspace13,
+            mul_topk_weights_in_gemm2=False,
+        )
+
+
 def _make_kernel(moe: FusedMoEConfig, experts: mk.FusedMoEExperts) -> mk.FusedMoEKernel:
     prepare_finalize = maybe_make_prepare_finalize(moe, None, allow_new_interface=True)
     assert prepare_finalize is not None
@@ -530,7 +604,8 @@ class NemotronShortcutModelOptMxfp8MoEMethod(FusedMoEMethodBase):
 
 
 class NemotronShortcutModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
-    """ModelOpt NVFP4 experts on FlashInfer's CuTe-DSL fused MoE.
+    """ModelOpt NVFP4 experts: FlashInfer's CuTe-DSL fused MoE (W4A4) on SM10x,
+    Marlin (W4A16) elsewhere.
 
     The routing weight is applied before the down projection, as in training.
     RoutedExperts.weight_loader picks the ModelOpt loading rules by the quant
@@ -538,11 +613,18 @@ class NemotronShortcutModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
     """
 
     def __init__(self, quant_config: ModelOptNvFp4Config, moe: FusedMoEConfig):
-        if not (
-            current_platform.is_cuda()
-            and current_platform.is_device_capability_family(100)
-        ):
-            raise NotImplementedError("Nemotron Shortcut NVFP4 experts require SM10x")
+        sm10x = current_platform.is_cuda() and (
+            current_platform.is_device_capability_family(100)
+        )
+        backend, nvfp4_backend, experts_cls = (
+            (
+                "flashinfer_cutedsl",
+                NvFp4MoeBackend.FLASHINFER_CUTEDSL,
+                NemotronShortcutCuteDslNvFp4Experts,
+            )
+            if sm10x
+            else ("marlin", NvFp4MoeBackend.MARLIN, NemotronShortcutMarlinExperts)
+        )
         if moe.in_dtype != torch.bfloat16:
             raise NotImplementedError(
                 "Nemotron Shortcut NVFP4 experts require BF16 activations"
@@ -557,16 +639,17 @@ class NemotronShortcutModelOptNvFp4MoEMethod(ModelOptNvFp4FusedMoE):
             raise NotImplementedError(
                 "Nemotron Shortcut NVFP4 experts do not support activation overrides"
             )
-        if moe.moe_backend not in ("auto", "flashinfer_cutedsl"):
+        if moe.moe_backend not in ("auto", backend):
             raise NotImplementedError(
-                "Nemotron Shortcut NVFP4 experts require moe_backend=flashinfer_cutedsl"
+                f"Nemotron Shortcut NVFP4 experts require moe_backend={backend} "
+                "on this GPU"
             )
-        super().__init__(quant_config, replace(moe, moe_backend="flashinfer_cutedsl"))
-        if self.nvfp4_backend != NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+        super().__init__(quant_config, replace(moe, moe_backend=backend))
+        if self.nvfp4_backend != nvfp4_backend:
             raise NotImplementedError(
                 f"Nemotron Shortcut NVFP4 experts got the {self.nvfp4_backend} backend"
             )
-        self.experts_cls = NemotronShortcutCuteDslNvFp4Experts
+        self.experts_cls = experts_cls
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         # Check every exported value before the shared-scale reduction can
@@ -681,11 +764,11 @@ class NemotronShortcutRoutedExperts(RoutedExperts):
             raise NotImplementedError(
                 "Nemotron Shortcut quantized experts require ModelOpt MXFP8 or NVFP4"
             )
-        if (nvfp4 or mxfp8) and not (
+        if mxfp8 and not (
             current_platform.is_cuda() and current_platform.has_device_capability(100)
         ):
             raise NotImplementedError(
-                "Nemotron Shortcut quantized experts require SM100 or newer"
+                "Nemotron Shortcut MXFP8 experts require SM100 or newer"
             )
         parallel = moe_config.moe_parallel_config
         if parallel.use_ep and (

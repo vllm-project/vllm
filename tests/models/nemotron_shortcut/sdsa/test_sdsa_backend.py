@@ -27,16 +27,17 @@ from vllm.models.nemotron_shortcut.nvidia import sdsa
 from vllm.models.nemotron_shortcut.nvidia.sdsa import attention, backend, prefill
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import PAGE, SdsaConfig
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import nvfp4_split_data_scale
+from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim, nvfp4_split_data_scale
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 from vllm.v1.worker.utils import AttentionGroup
 from vllm.v1.worker.workspace import current_workspace_manager
 
+SM90 = current_platform.is_device_capability(90)
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100)
+    not (SM90 or current_platform.is_device_capability_family(100))
     or bool(sdsa.flashinfer_ops.missing_requirements()),
-    reason="SDSA needs SM10x and its FlashInfer and FlashAttention 4 kernels",
+    reason="SDSA needs its FlashInfer kernels on SM90 or SM10x",
 )
 HEAD = backend.SDSA_CORE_HEAD_SIZE  # the core's head size, 256
 E4M3 = torch.float8_e4m3fn
@@ -103,13 +104,23 @@ class SdsaFixture:
     values at every position, and 7 spare pages per request, as next to Mamba."""
 
     def __init__(
-        self, config, sdsa_config=NVFP4_KEYS, slack=0, lock=True, prefix="test.sdsa"
+        self,
+        config,
+        sdsa_config=NVFP4_KEYS,
+        slack=0,
+        lock=True,
+        prefix="test.sdsa",
+        packed_core=False,
     ) -> None:
         self.config, self.sdsa, self.slack = config, sdsa_config, slack
         heads = config.model_config.get_num_attention_heads(config.parallel_config)
         tokens = config.scheduler_config.max_num_batched_tokens
         self.length = length = config.model_config.max_model_len
         pages = 3 * (length // PAGE + 8)
+        kv_cache_dtype = config.cache_config.cache_dtype
+        if SM90 and (heads > 32 or not prefill.reads_positions(kv_cache_dtype)):
+            pytest.skip("SM90 SDSA needs FP8 or NVFP4 K/V and at most 32 query heads")
+        self.nvfp4_kv = kv_cache_dtype == "nvfp4"
         torch.manual_seed(0)
         with torch.device("cuda"), set_current_vllm_config(config):
             self.layer = sdsa.SdsaAttention(
@@ -128,12 +139,9 @@ class SdsaFixture:
             # core that reads the indexer's table attends to other positions'
             # K/V.
             self.core_table = (self.table + pages // 2) % pages
-            self.core_slot = (
-                self.core_table[:, position // PAGE].long() * PAGE + position % PAGE
-            )
-            self.core_position_of_slot = torch.zeros(pages * PAGE, dtype=torch.long)
-            self.core_position_of_slot[self.core_slot] = position
             values = torch.randn(3, length, 2 * HEAD)  # the core's keys and values
+            if self.nvfp4_kv:
+                values = grid_keys(3, length, 2 * HEAD) * 0.25
             self.history = torch.cat((grid_keys(3, length, 128), values), -1).bfloat16()
             # Buffers that a CUDA graph reads: they keep their addresses.
             self.inputs = torch.zeros(tokens, heads + 3, HEAD, dtype=torch.bfloat16)
@@ -141,15 +149,47 @@ class SdsaFixture:
             self.core_slots = torch.zeros(tokens, dtype=torch.long)
             self.lengths = torch.zeros(2, 4, dtype=torch.int32)  # query starts, lengths
             key_bytes = sum(sdsa.INDEXER_FORMATS[sdsa_config.indexer_dtype][1:])
-            k_cache = torch.zeros(pages, PAGE, key_bytes, dtype=torch.uint8)
-            self.layer.indexer_cache.kv_cache = k_cache
             core = self.layer.core
             if core.impl.fp8_kv:  # type: ignore[attr-defined]
-                for name, scale in (("_q", Q_SCALE), ("_k", K_SCALE), ("_v", V_SCALE)):
+                k_scale, v_scale = (0.5, 0.25) if self.nvfp4_kv else (K_SCALE, V_SCALE)
+                for name, scale in (("_q", Q_SCALE), ("_k", k_scale), ("_v", v_scale)):
                     getattr(core, f"{name}_scale").fill_(scale)
                     setattr(core, f"{name}_scale_float", scale)
             kv_dtype = core.kv_cache_torch_dtype
-            self.kv_cache = torch.zeros(pages, 1, PAGE, 2 * HEAD, dtype=kv_dtype)
+            width = 2 * (nvfp4_kv_cache_full_dim(HEAD) if self.nvfp4_kv else HEAD)
+            if packed_core:
+                cache_config = core.get_kv_cache_config(config)
+                assert cache_config is not None
+                spec = backend.SdsaAttentionBackend.customize_spec(cache_config.spec)
+                group = AttentionGroup(
+                    core.get_attn_backend(),
+                    [core.layer_name],
+                    spec,
+                    0,
+                    kernel_block_size=PAGE,
+                )
+                page_bytes = PAGE * width
+                storage = torch.zeros(pages, 3 * page_bytes, dtype=torch.uint8)
+                core_page = storage[:, page_bytes : 2 * page_bytes]
+                core_cache = core_page.view(kv_dtype).view(pages, 1, PAGE, width)
+                self.kv_cache = group.map_kv_cache_to_kernel_blocks(core_cache)
+                assert self.kv_cache.is_contiguous() and group.kernel_block_stride == 3
+                self.core_table = self.core_table * group.kernel_block_stride
+                indexer_page = storage[
+                    :, 2 * page_bytes : 2 * page_bytes + PAGE * key_bytes
+                ]
+                k_cache = indexer_page.view(pages, PAGE, key_bytes)
+            else:
+                self.kv_cache = torch.zeros(pages, 1, PAGE, width, dtype=kv_dtype)
+                k_cache = torch.zeros(pages, PAGE, key_bytes, dtype=torch.uint8)
+            self.layer.indexer_cache.kv_cache = k_cache
+            self.core_slot = (
+                self.core_table[:, position // PAGE].long() * PAGE + position % PAGE
+            )
+            self.core_position_of_slot = torch.zeros(
+                len(self.kv_cache) * PAGE, dtype=torch.long
+            )
+            self.core_position_of_slot[self.core_slot] = position
             core.bind_kv_cache(self.kv_cache)
         self.names = (self.layer.indexer_cache.prefix, core.layer_name)
         self.builders = []
@@ -181,7 +221,11 @@ class SdsaFixture:
         index_key, kv = self.history[: len(cached)][cached].split((128, 2 * HEAD), -1)
         core, k_cache = self.layer.core, self.layer.indexer_cache.kv_cache
         writer_args = (core.kv_cache_dtype, core._k_scale, core._v_scale)
-        cache_k, cache_v = self.kv_cache.transpose(1, 2).split(HEAD, -1)
+        if self.nvfp4_kv:
+            packed = self.kv_cache.view(len(self.kv_cache), 2, PAGE, -1)
+            cache_k, cache_v = packed.transpose(1, 2).chunk(2, dim=2)
+        else:
+            cache_k, cache_v = self.kv_cache.transpose(1, 2).split(HEAD, -1)
         key, value = kv[:, None].split(HEAD, -1)
         ops.reshape_and_cache_flash(
             key, value, cache_k, cache_v, core_slots, *writer_args
@@ -191,12 +235,12 @@ class SdsaFixture:
         if scales is None:  # BF16 keys, as they are
             keys[page, offset] = index_key
             return
-        one = torch.ones(1, device="cuda")  # NVFP4 keys, through vLLM's quantizer
-        values, block_scales = ops.scaled_fp4_quant(
-            index_key.contiguous(), one, is_sf_swizzled_layout=False
-        )
-        keys[page, offset] = values
-        scales[page, offset] = block_scales.view(E4M3)
+        # The fixture's E2M1 grid keys have block scale 1 exactly.
+        grid = torch.tensor(E2M1[:8], device="cuda")
+        codes = (index_key.abs()[..., None] == grid).int().argmax(-1)
+        codes = (codes | (index_key < 0).int() << 3).to(torch.uint8)
+        keys[page, offset] = codes[:, ::2] | codes[:, 1::2] << 4
+        scales.view(torch.uint8)[page, offset] = 0x38  # E4M3 1.0
 
     def step(self, spec: BatchSpec) -> list[torch.Tensor]:
         """Write the keys cached before the step, build the step's metadata, and
@@ -279,8 +323,11 @@ class SdsaFixture:
         tolerance = dict(rtol=0.02, atol=0.01)
         # The layer rounds Q, K, V and P to E4M3.
         if core.impl.fp8_kv:  # type: ignore[attr-defined]
-            kv_scale = torch.tensor([K_SCALE] * HEAD + [V_SCALE] * HEAD, device="cuda")
-            keys_values = (keys_values / kv_scale).to(E4M3).float() * kv_scale
+            if not self.nvfp4_kv:
+                kv_scale = torch.tensor(
+                    [K_SCALE] * HEAD + [V_SCALE] * HEAD, device="cuda"
+                )
+                keys_values = (keys_values / kv_scale).to(E4M3).float() * kv_scale
             query = (query / Q_SCALE).to(E4M3).float() * Q_SCALE
             tolerance = dict(rtol=0.06, atol=0.08)
         owner = torch.arange(len(keys), device="cuda") // self.length
@@ -308,8 +355,6 @@ class SdsaFixture:
         of core cache slots, filtered by its mask row (union core), or its own
         slots (token and FA4 cores). The buffers are then poisoned."""
         layer, indexer = self.layer, self.metadata[self.names[0]]
-        # An NVFP4 core's unions hold key positions, not slots.
-        assert layer.core.kv_cache_dtype != "nvfp4"
         selected = torch.full((rows, self.sdsa.top_k), -1, device="cuda")
         decodes = indexer.num_decodes * indexer.decode_rows
         selected[:decodes] = layer.topk_indices[:decodes]
@@ -323,14 +368,28 @@ class SdsaFixture:
             if plan.core == "union":
                 bits = plan.mask[query][:, columns // 32] >> columns % 32
                 chosen &= (bits & 1) > 0
-            slots = plan.unions[batch].long().clamp(min=0)
-            # The unions are core cache slots.
-            positions = self.core_position_of_slot[slots].masked_fill(~chosen, 2**40)
+            positions = plan.unions[batch].long()
+            if not prefill.reads_positions(layer.core.kv_cache_dtype):
+                positions = self.core_position_of_slot[positions.clamp(min=0)]
+            positions = positions.masked_fill(~chosen, 2**40)
             positions = positions.sort(1).values[:, : self.sdsa.top_k]
             selected[decodes + query] = positions.masked_fill(positions == 2**40, -1)
         for buffer in (layer.topk_indices, layer.valid_counts, self.builders[0].mask):
             buffer.fill_(-0x5A5A5A5B)
         return selected
+
+
+@pytest.mark.skipif(not SM90, reason="Hopper SDSA with a block-outer cache")
+@pytest.mark.parametrize("indexer_dtype", ["nvfp4", "bf16"])
+@pytest.mark.parametrize("kv_dtype", ["nvfp4", "fp8"])
+@torch.inference_mode()
+def test_sm90_quantized_kv_matches_reference(
+    indexer_dtype, kv_dtype, workspace_init
+) -> None:
+    spec = BatchSpec([2048, 2049, 2179], [1, 1, 129])
+    config = SdsaConfig(indexer_dtype=indexer_dtype, decode_fused=True)
+    worker = worker_config(16, 4096, spec.compute_num_tokens(), kv_dtype)
+    SdsaFixture(worker, config, packed_core=True).run([spec])
 
 
 @pytest.mark.parametrize("top_k", [2048, 512])
@@ -640,18 +699,26 @@ def _block_outer_nvfp4_pages(num_pages: int) -> tuple[torch.Tensor, torch.Tensor
     return pages, table.flatten()[:num_pages].int()
 
 
-@pytest.mark.skipif(
-    not sdsa.flashinfer_ops.has_nvfp4_kv_conversion(),
-    reason="needs FlashInfer's NVFP4 K/V conversion by key position (#9527)",
+@pytest.mark.parametrize(
+    "verify_conversion",
+    [
+        pytest.param(False, id="writer"),
+        pytest.param(
+            True,
+            id="conversion",
+            marks=pytest.mark.skipif(
+                SM90 or not sdsa.flashinfer_ops.has_nvfp4_kv_conversion(),
+                reason="FlashInfer NVFP4-to-FP8 conversion requires Blackwell",
+            ),
+        ),
+    ],
 )
 @torch.inference_mode()
-def test_nvfp4_writer_and_conversion_roundtrip() -> None:
+def test_nvfp4_writer_and_conversion_roundtrip(verify_conversion: bool) -> None:
     """VLLM's NVFP4 cache writer and FlashInfer's conversion by key position
     give back the BF16 inputs: a K/V scale layout both get wrong fails. The
     kernel pages of packed block rows (4 per block, other layers' pages between
     blocks) hold the same bytes as a cache allocated in kernel pages."""
-    from flashinfer.sdsa.token_sparse import gather_nvfp4_kv_cache_by_position
-
     torch.manual_seed(123)
     tokens = 448
     x = torch.randn(tokens, 1, HEAD, device="cuda")
@@ -677,6 +744,11 @@ def test_nvfp4_writer_and_conversion_roundtrip() -> None:
     slots = block_table.long().repeat_interleave(PAGE) * PAGE + slots % PAGE
     write(cache, slots)
     assert torch.equal(cache[block_table], compact)
+    if not verify_conversion:
+        return
+
+    from flashinfer.sdsa.token_sparse import gather_nvfp4_kv_cache_by_position
+
     k, v = cache.chunk(2, dim=1)
     kd, ks = nvfp4_split_data_scale(k)
     vd, vs = nvfp4_split_data_scale(v)

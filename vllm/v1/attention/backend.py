@@ -70,6 +70,11 @@ class AttentionBackend(ABC):
     # Can forward() run with key/value omitted after a fused op wrote the cache?
     supports_kv_cache_update_bypass: bool = False
 
+    @classmethod
+    def requires_compact_kernel_pages(cls) -> bool:
+        """Whether kernels address KV pages with a fixed page stride."""
+        return False
+
     @staticmethod
     def get_supported_kernel_block_sizes(
         kv_cache_spec: "KVCacheSpec | None" = None,
