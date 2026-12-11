@@ -4,6 +4,7 @@
 //! A frontend over `GrpcLlm` (`--remote-generation-url`) generating on this
 //! gRPC server, with the mock engine behind the worker.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use axum::body::{Body, to_bytes};
@@ -12,9 +13,17 @@ use expect_test::expect;
 use serde_json::json;
 use tower::Service as _;
 use vllm_chat::ChatMessage;
+use vllm_engine_core_client::protocol::logprobs::{
+    Logprobs, MaybeWireLogprobs, PositionLogprobs, TokenLogprob,
+};
+use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
+use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::stats::PrefillStats;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
-use vllm_llm::{GenerateOutputStreamExt as _, Llm as _};
+use vllm_llm::{
+    CollectedGenerateOutput, FinishReason, GenerateOutputStreamExt as _, GenerateRequest, Llm as _,
+    PromptCacheUsage,
+};
 use vllm_remote_llm::GrpcLlm;
 use vllm_text::{TextRequest, TextRequestProcessor};
 
@@ -61,6 +70,117 @@ where
     (llm, server_task, engine_task)
 }
 
+/// A local `EngineCoreLlm` backed by a mock engine that runs `script`.
+async fn local_llm<F>(script: F) -> (EngineCoreLlm, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
+        handshake_address.clone(),
+        b"engine-local-llm",
+        default_ready_response(),
+        script,
+    ));
+    let client = EngineCoreClient::connect(
+        EngineCoreClientConfig::new_single(handshake_address)
+            .with_model_name("test-model")
+            .with_local_input_output_addresses(
+                Some(ipc.input_endpoint()),
+                Some(ipc.output_endpoint()),
+            ),
+    )
+    .await
+    .expect("connect client");
+    (EngineCoreLlm::new(client), engine_task)
+}
+
+/// Replaces per-run engine request fields that legitimately differ between
+/// `GrpcLlm` and a local `EngineCoreLlm`.
+fn normalize_engine_request(request: EngineCoreRequest) -> EngineCoreRequest {
+    EngineCoreRequest {
+        request_id: "<placeholder>".to_string(),
+        arrival_time: 0.0,
+        // The worker does not get the frontend's ID, so it makes its own.
+        external_req_id: None,
+        ..request
+    }
+}
+
+/// Builds the HTTP router over `llm`, shared by `remote_llm_app` and
+/// `local_app` so both expose identical frontend options and rendering.
+fn frontend_app(llm: impl vllm_llm::Llm) -> axum::Router {
+    let chat = ChatLlm::from_shared_backend(llm, Arc::new(FrontendBackend::default()));
+    let state = AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
+        ApiServerOptions {
+            enable_prompt_tokens_details: true,
+            ..Default::default()
+        },
+    );
+    build_router(Arc::new(state))
+}
+
+/// Runs `request` through both `GrpcLlm` and a local `EngineCoreLlm` against
+/// identical mock-engine scripts and checks that the decoded
+/// `EngineCoreRequest` and `CollectedGenerateOutput` match.
+async fn assert_llm_parity<F>(
+    request: GenerateRequest,
+    make_script: impl Fn() -> F,
+) -> CollectedGenerateOutput
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket, String) -> TestFuture<'a>
+        + Send
+        + 'static,
+{
+    let (remote_tx, remote_request) = tokio::sync::oneshot::channel();
+    let (remote, server_task, engine_task) = remote_llm(
+        FakeTextBackend::default(),
+        true,
+        serve_request(make_script(), |req| remote_tx.send(req).unwrap()),
+    )
+    .await;
+    let remote_output = tokio::time::timeout(Duration::from_secs(10), async {
+        remote.generate(request.clone()).await?.collect_output().await
+    })
+    .await
+    .expect("remote generate finishes")
+    .expect("remote generate");
+    finish_engine(engine_task).await;
+    server_task.abort();
+
+    let (local_tx, local_request) = tokio::sync::oneshot::channel();
+    let (local, engine_task) = local_llm(serve_request(make_script(), |req| {
+        local_tx.send(req).unwrap();
+    }))
+    .await;
+    let expected_request_id = request.request_id.clone();
+    let local_output = tokio::time::timeout(Duration::from_secs(10), async {
+        local.generate(request).await?.collect_output().await
+    })
+    .await
+    .expect("local generate finishes")
+    .expect("local generate");
+    finish_engine(engine_task).await;
+
+    assert_eq!(
+        normalize_engine_request(remote_request.await.expect("remote engine request")),
+        normalize_engine_request(local_request.await.expect("local engine request")),
+        "GrpcLlm sends a different engine request"
+    );
+    assert_eq!(remote_output.request_id, expected_request_id);
+    assert_eq!(
+        remote_output,
+        CollectedGenerateOutput {
+            // `EngineCoreLlm` appends a random suffix to `request_id` by default.
+            request_id: expected_request_id,
+            ..local_output
+        },
+        "GrpcLlm returns a different collected output"
+    );
+    remote_output
+}
+
 /// The worker's gRPC server, with `worker` as its text backend and `script`
 /// as its engine, and an HTTP frontend that generates on it through `GrpcLlm`.
 async fn remote_llm_app<F>(
@@ -71,20 +191,7 @@ where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
     let (llm, server_task, engine_task) = remote_llm(worker, true, script).await;
-    let chat = ChatLlm::from_shared_backend(llm, Arc::new(FrontendBackend::default()));
-    let state = AppState::new(vec!["test-model".to_string()], chat);
-    (
-        build_router(Arc::new(with_test_options(state))),
-        server_task,
-        engine_task,
-    )
-}
-
-fn with_test_options(state: AppState) -> AppState {
-    state.with_api_server_options(ApiServerOptions {
-        enable_prompt_tokens_details: true,
-        ..Default::default()
-    })
+    (frontend_app(llm), server_task, engine_task)
 }
 
 /// The same frontend as `remote_llm_app`, generating on a local mock engine
@@ -93,18 +200,8 @@ async fn local_app<F>(script: F) -> (axum::Router, MockEngineTask)
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (state, _health, engine_task) = setup_app_state_with_engine_script(
-        b"engine-local-llm",
-        default_ready_response(),
-        Arc::new(FrontendBackend::default()),
-        script,
-    )
-    .await;
-    let state = Arc::into_inner(state).expect("the state has no other owner");
-    (
-        build_router(Arc::new(with_test_options(state))),
-        engine_task,
-    )
+    let (llm, engine_task) = local_llm(script).await;
+    (frontend_app(llm), engine_task)
 }
 
 /// An engine script for one request, given its ID, as a function pointer so
@@ -113,10 +210,14 @@ type Script = for<'a> fn(&'a mut DealerSocket, &'a mut PushSocket, String) -> Te
 
 /// Runs `script` on the next engine request, after passing the request to
 /// `on_request`.
-fn serve_request(
-    script: Script,
+fn serve_request<F>(
+    script: F,
     on_request: impl FnOnce(EngineCoreRequest) + Send + 'static,
 ) -> impl for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket, String) -> TestFuture<'a>
+        + Send
+        + 'static,
 {
     move |dealer, push| {
         boxed_test_future(async move {
@@ -394,17 +495,11 @@ async fn post_matching_local(
     let mut local = post_json(app, uri, &body).await;
     finish_engine(engine_task).await;
 
-    let [remote_request, local_request] =
-        [remote_request.await, local_request.await].map(|request| EngineCoreRequest {
-            request_id: "<placeholder>".to_string(),
-            arrival_time: 0.0,
-            // The worker does not get the frontend's ID, so it makes its own.
-            external_req_id: None,
-            ..request.expect("the engine receives the request")
-        });
+    let [remote_request, local_request] = [remote_request.await, local_request.await]
+        .map(|request| normalize_engine_request(request.expect("the engine receives the request")));
     assert_eq!(
         remote_request, local_request,
-        "GrpcLlm sends a different engine request"
+        "GrpcLlm sends a different engine request for {uri} {body}"
     );
 
     let [remote, local] = [&mut remote, &mut local].map(|(status, body)| {
@@ -414,7 +509,7 @@ async fn post_matching_local(
     assert_eq!(
         without_error_messages(&remote),
         without_error_messages(&local),
-        "GrpcLlm differs from a local engine"
+        "GrpcLlm differs from a local engine for {uri} {body}"
     );
     remote
 }
@@ -689,544 +784,250 @@ fn chat_messages() -> serde_json::Value {
     json!([{"role": "user", "content": "hello"}])
 }
 
-/// Chat over `GrpcLlm`: the worker's stop string finish, `stop_reason` and
-/// both prefix-cache counts reach the response as with a local engine.
+/// Sampling/decoding/caching/metadata fields and every terminal `FinishReason`
+/// variant round-trip through `GrpcLlm` identically to a local `EngineCoreLlm`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn remote_llm_chat_matches_local() {
-    let response = post_matching_local(
-        "/v1/chat/completions",
-        json!({"model": "test-model", "messages": chat_messages(), "max_tokens": 8, "stop": ["ll"]}),
-        hello_until_aborted,
-    )
-    .await;
-    expect![[r#"
-        {
-          "status": 200,
-          "body": {
-            "id": "<placeholder>",
-            "object": "chat.completion",
-            "created": "<placeholder>",
-            "model": "test-model",
-            "choices": [
-              {
-                "index": 0,
-                "message": {
-                  "role": "assistant",
-                  "content": "he",
-                  "refusal": null,
-                  "audio": null,
-                  "function_call": null,
-                  "reasoning": null
-                },
-                "logprobs": null,
-                "finish_reason": "stop",
-                "stop_reason": "ll",
-                "token_ids": null,
-                "routed_experts": null,
-                "weight_versions": null
-              }
-            ],
-            "service_tier": null,
-            "usage": {
-              "prompt_tokens": 5,
-              "total_tokens": 9,
-              "completion_tokens": 4,
-              "prompt_tokens_details": {
-                "cached_tokens": 2,
-                "created_cache_tokens": 3
-              },
-              "completion_tokens_details": null
-            },
-            "metrics": null,
-            "system_fingerprint": null,
-            "prompt_logprobs": null,
-            "prompt_token_ids": null,
-            "prompt_text": null,
-            "kv_transfer_params": null,
-            "ec_transfer_params": null
-          }
-        }"#]]
-    .assert_eq(&pretty(&response));
+async fn remote_llm_request_and_finish_reason_parity_matches_local() {
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    let mut text_request = TextRequest::for_test();
+    text_request.prompt = Prompt::Text("hello".to_string());
+    text_request.priority = 7;
+    text_request.cache_salt = Some("salt-42".to_string());
+    text_request.session_id = Some("sess-1".to_string());
+    text_request.reasoning_ended = Some(false);
+    text_request.reasoning_parser_kwargs = ReasoningParserKwargs {
+        chat_template_kwargs: HashMap::from([("enable_thinking".to_string(), json!(true))]),
+    };
+    text_request.sampling_params.temperature = Some(0.6);
+    text_request.sampling_params.top_p = Some(0.85);
+    text_request.sampling_params.top_k = Some(40);
+    text_request.sampling_params.min_p = Some(0.05);
+    text_request.sampling_params.seed = Some(12345);
+    text_request.sampling_params.presence_penalty = Some(0.25);
+    text_request.sampling_params.frequency_penalty = Some(0.5);
+    text_request.sampling_params.repetition_penalty = Some(1.1);
+    text_request.sampling_params.repetition_detection = Some(RepetitionDetectionParams {
+        max_pattern_size: 8,
+        min_pattern_size: 2,
+        min_count: 3,
+    });
+    text_request.sampling_params.allowed_token_ids = Some(vec![b'h' as u32, b'i' as u32]);
+    text_request.sampling_params.logit_bias = Some(HashMap::from([(b'h' as u32, 1.5)]));
+    text_request.sampling_params.bad_words_token_ids = Some(vec![vec![b'x' as u32, b'y' as u32]]);
+    text_request.sampling_params.max_tokens = Some(16);
+    text_request.sampling_params.min_tokens = Some(2);
+    text_request.sampling_params.stop_token_ids = Some(vec![b'!' as u32]);
+    text_request.sampling_params.ignore_eos = true;
+    text_request.sampling_params.thinking_token_budget = Some(32);
+    text_request.sampling_params.watermarking = Some(false);
+    text_request.sampling_params.skip_reading_prefix_cache = Some(true);
+    let base = processor.prepare(text_request).expect("prepare request").generate_request;
+
+    let cases = [
+        (EngineCoreFinishReason::Length, None, FinishReason::Length),
+        (EngineCoreFinishReason::Stop, None, FinishReason::Stop(None)),
+        (
+            EngineCoreFinishReason::Stop,
+            Some(StopReason::TokenId(b'!' as u32)),
+            FinishReason::Stop(Some(StopReason::TokenId(b'!' as u32))),
+        ),
+        (
+            EngineCoreFinishReason::Repetition,
+            None,
+            FinishReason::Repetition(None),
+        ),
+        (EngineCoreFinishReason::Abort, None, FinishReason::Abort),
+    ];
+
+    for (engine_finish, stop_reason, expected_finish) in cases {
+        let output = assert_llm_parity(base.clone(), move || {
+            let stop_reason = stop_reason.clone();
+            move |_dealer, push, request_id| {
+                boxed_test_future(async move {
+                    let mut terminal =
+                        request_output(&request_id, vec![u32::from(b'!')], Some(engine_finish));
+                    terminal.stop_reason = stop_reason;
+                    send_outputs(
+                        push,
+                        RequestBatchOutputs {
+                            outputs: vec![first_output_with_cached_tokens(&request_id), terminal],
+                            ..Default::default()
+                        }
+                        .into(),
+                    )
+                    .await;
+                })
+            }
+        })
+        .await;
+        assert_eq!(output.finish_reason, expected_finish);
+        assert_eq!(
+            output.usage.prompt_cache_usage,
+            PromptCacheUsage {
+                cached_token_count: 2,
+                cache_creation_token_count: 3,
+            }
+        );
+    }
 }
 
-/// The same as `remote_llm_chat_matches_local`, streamed, with the usage in
-/// its own final chunk.
+/// Prompt and sample logprobs (including candidate token entries, ranks, and
+/// `logprob_token_ids` selection) round-trip identically over `GrpcLlm` and a
+/// local `EngineCoreLlm`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn remote_llm_chat_stream_matches_local() {
-    let response = post_matching_local(
-        "/v1/chat/completions",
-        json!({
+async fn remote_llm_logprobs_parity_matches_local() {
+    fn logprobs(positions: &[&[(u8, f32, u32)]]) -> Logprobs {
+        Logprobs {
+            positions: positions
+                .iter()
+                .map(|entries| PositionLogprobs {
+                    entries: entries
+                        .iter()
+                        .map(|&(token, logprob, rank)| TokenLogprob {
+                            token_id: u32::from(token),
+                            logprob,
+                            rank,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    // 3-token prompt "abc": positions 1 and 2 are scored; position 0 is unscored.
+    let prompt_lp = logprobs(&[
+        &[(b'b', -0.25, 2), (b'z', -0.1, 1)],
+        &[(b'c', -0.5, 1), (b'y', -1.25, 1)],
+    ]);
+    let sample_lp = [
+        logprobs(&[&[(b'h', -0.2, 1), (b'q', -1.5, 1)]]),
+        logprobs(&[&[(b'i', -0.4, 3), (b'r', -0.1, 1)]]),
+    ];
+
+    for (top_n, token_ids) in [(Some(1), None), (None, Some(vec![u32::from(b'q')]))] {
+        let mut text_request = TextRequest::for_test();
+        text_request.prompt = Prompt::Text("abc".to_string());
+        text_request.sampling_params.max_tokens = Some(4);
+        text_request.sampling_params.logprobs = top_n;
+        text_request.sampling_params.logprob_token_ids = token_ids;
+        text_request.sampling_params.prompt_logprobs = Some(1);
+        let request = processor.prepare(text_request).expect("prepare request").generate_request;
+
+        let prompt_lp_case = prompt_lp.clone();
+        let sample_lp_case = sample_lp.clone();
+        let output = assert_llm_parity(request, move || {
+            let prompt_lp = prompt_lp_case.clone();
+            let sample_lp = sample_lp_case.clone();
+            move |_dealer, push, request_id| {
+                boxed_test_future(async move {
+                    let mut first = first_output_with_cached_tokens(&request_id);
+                    first.new_prompt_logprobs_tensors = Some(MaybeWireLogprobs::Direct(prompt_lp));
+                    first.new_logprobs = Some(MaybeWireLogprobs::Direct(sample_lp[0].clone()));
+
+                    let mut second = request_output(
+                        &request_id,
+                        vec![u32::from(b'i')],
+                        Some(EngineCoreFinishReason::Length),
+                    );
+                    second.new_logprobs = Some(MaybeWireLogprobs::Direct(sample_lp[1].clone()));
+
+                    send_outputs(
+                        push,
+                        RequestBatchOutputs {
+                            outputs: vec![first, second],
+                            ..Default::default()
+                        }
+                        .into(),
+                    )
+                    .await;
+                })
+            }
+        })
+        .await;
+        assert_eq!(output.prompt_logprobs.as_ref(), Some(&prompt_lp));
+        assert_eq!(
+            output.logprobs.as_ref().map(|lp| lp.positions.len()),
+            Some(2)
+        );
+    }
+}
+
+/// Every HTTP generation route (streaming and non-streaming) produces the same
+/// engine request and HTTP response over `GrpcLlm` as over a local engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_http_routes_match_local() {
+    for stream in [false, true] {
+        let mut chat = json!({
             "model": "test-model",
             "messages": chat_messages(),
             "max_tokens": 8,
             "stop": ["ll"],
-            "stream": true,
-            "stream_options": {"include_usage": true},
-        }),
-        hello_until_aborted,
-    )
-    .await;
-    expect![[r#"
-        {
-          "status": 200,
-          "body": [
-            {
-              "id": "<placeholder>",
-              "object": "chat.completion.chunk",
-              "created": "<placeholder>",
-              "model": "test-model",
-              "choices": [
-                {
-                  "index": 0,
-                  "delta": {
-                    "role": "assistant"
-                  },
-                  "finish_reason": null
-                }
-              ],
-              "prompt_token_ids": null,
-              "prompt_text": null
-            },
-            {
-              "id": "<placeholder>",
-              "object": "chat.completion.chunk",
-              "created": "<placeholder>",
-              "model": "test-model",
-              "choices": [
-                {
-                  "index": 0,
-                  "delta": {
-                    "content": "h"
-                  },
-                  "finish_reason": null
-                }
-              ]
-            },
-            {
-              "id": "<placeholder>",
-              "object": "chat.completion.chunk",
-              "created": "<placeholder>",
-              "model": "test-model",
-              "choices": [
-                {
-                  "index": 0,
-                  "delta": {
-                    "content": "e"
-                  },
-                  "finish_reason": null
-                }
-              ]
-            },
-            {
-              "id": "<placeholder>",
-              "object": "chat.completion.chunk",
-              "created": "<placeholder>",
-              "model": "test-model",
-              "choices": [
-                {
-                  "index": 0,
-                  "delta": {},
-                  "finish_reason": "stop",
-                  "stop_reason": "ll"
-                }
-              ]
-            },
-            {
-              "id": "<placeholder>",
-              "object": "chat.completion.chunk",
-              "created": "<placeholder>",
-              "model": "test-model",
-              "choices": [],
-              "usage": {
-                "prompt_tokens": 5,
-                "total_tokens": 9,
-                "completion_tokens": 4,
-                "prompt_tokens_details": {
-                  "cached_tokens": 2,
-                  "created_cache_tokens": 3
-                },
-                "completion_tokens_details": null
-              }
+            "stream": stream,
+        });
+        if stream {
+            chat["stream_options"] = json!({"include_usage": true});
+        }
+        let cases: [(&str, serde_json::Value, Script, &str); 4] = [
+            (
+                "/v1/completions",
+                json!({
+                    "model": "test-model",
+                    "prompt": "hello",
+                    "max_tokens": 8,
+                    "stop": ["ll"],
+                    "stream": stream,
+                }),
+                hello_until_aborted,
+                "he",
+            ),
+            ("/v1/chat/completions", chat, hello_until_aborted, "he"),
+            (
+                "/v1/responses",
+                json!({
+                    "model": "test-model",
+                    "input": "hello",
+                    "max_output_tokens": 3,
+                    "stream": stream,
+                }),
+                hel_until_length,
+                "hel",
+            ),
+            (
+                "/v1/messages",
+                json!({
+                    "model": "test-model",
+                    "messages": chat_messages(),
+                    "max_tokens": 8,
+                    "stop_sequences": ["ll"],
+                    "stream": stream,
+                }),
+                hello_until_aborted,
+                "he",
+            ),
+        ];
+
+        for (uri, body, script, expected_text) in cases {
+            let response = post_matching_local(uri, body, script).await;
+            assert_eq!(response["status"], 200, "{uri} (stream={stream}) failed");
+            // A stream carries each token as its own delta.
+            let serialized = response["body"].to_string();
+            let pieces: Vec<String> = if stream {
+                expected_text.chars().map(String::from).collect()
+            } else {
+                vec![expected_text.to_string()]
+            };
+            for piece in pieces {
+                assert!(
+                    serialized.contains(&format!("\"{piece}\"")),
+                    "{uri} (stream={stream}) misses `{piece}`: {serialized}"
+                );
             }
-          ]
-        }"#]]
-    .assert_eq(&pretty(&response));
-}
-
-/// A length finish is `status: incomplete` in Responses.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn remote_llm_responses_matches_local() {
-    let response = post_matching_local(
-        "/v1/responses",
-        json!({"model": "test-model", "input": "hello", "max_output_tokens": 3}),
-        hel_until_length,
-    )
-    .await;
-    expect![[r#"
-        {
-          "status": 200,
-          "body": {
-            "id": "<placeholder>",
-            "object": "response",
-            "created_at": "<placeholder>",
-            "status": "incomplete",
-            "error": null,
-            "background": false,
-            "incomplete_details": {
-              "reason": "max_output_tokens"
-            },
-            "instructions": null,
-            "max_output_tokens": 3,
-            "model": "test-model",
-            "output": [
-              {
-                "type": "message",
-                "id": "<placeholder>",
-                "role": "assistant",
-                "status": "incomplete",
-                "content": [
-                  {
-                    "type": "output_text",
-                    "text": "hel",
-                    "annotations": []
-                  }
-                ]
-              }
-            ],
-            "parallel_tool_calls": true,
-            "previous_response_id": null,
-            "prompt": null,
-            "reasoning": null,
-            "service_tier": "auto",
-            "temperature": 1.0,
-            "text": null,
-            "tool_choice": "none",
-            "tools": [],
-            "top_p": 1.0,
-            "top_logprobs": null,
-            "truncation": "disabled",
-            "usage": {
-              "input_tokens": 5,
-              "input_tokens_details": {
-                "cached_tokens": 2,
-                "cache_write_tokens": 3,
-                "input_tokens_per_turn": [],
-                "cached_tokens_per_turn": []
-              },
-              "output_tokens": 3,
-              "output_tokens_details": {
-                "reasoning_tokens": 0,
-                "tool_output_tokens": 0,
-                "output_tokens_per_turn": [],
-                "tool_output_tokens_per_turn": []
-              },
-              "total_tokens": 8
-            },
-            "presence_penalty": 0.0,
-            "frequency_penalty": 0.0,
-            "kv_transfer_params": null,
-            "ec_transfer_params": null,
-            "max_tool_calls": null,
-            "metadata": null,
-            "prompt_cache_key": null,
-            "prompt_cache_options": null,
-            "prompt_cache_retention": null,
-            "safety_identifier": null,
-            "user": null
-          }
-        }"#]]
-    .assert_eq(&pretty(&response));
-}
-
-/// The same as `remote_llm_responses_matches_local`, streamed: the events end
-/// with `response.incomplete`, which carries the usage.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn remote_llm_responses_stream_matches_local() {
-    let mut response = post_matching_local(
-        "/v1/responses",
-        json!({"model": "test-model", "input": "hello", "max_output_tokens": 3, "stream": true}),
-        hel_until_length,
-    )
-    .await;
-    // `remote_llm_responses_matches_local` shows the whole response object.
-    for event in response["body"].as_array_mut().expect("events") {
-        if let Some(object) = event.get_mut("response") {
-            *object = json!({"status": object["status"], "usage": object["usage"]});
         }
     }
-    expect![[r#"
-        {
-          "status": 200,
-          "body": [
-            {
-              "type": "response.created",
-              "sequence_number": 0,
-              "response": {
-                "status": "in_progress",
-                "usage": null
-              }
-            },
-            {
-              "type": "response.in_progress",
-              "sequence_number": 1,
-              "response": {
-                "status": "in_progress",
-                "usage": null
-              }
-            },
-            {
-              "type": "response.output_item.added",
-              "sequence_number": 2,
-              "output_index": 0,
-              "item": {
-                "type": "message",
-                "id": "<placeholder>",
-                "role": "assistant",
-                "status": "in_progress",
-                "content": []
-              }
-            },
-            {
-              "type": "response.content_part.added",
-              "sequence_number": 3,
-              "item_id": "<placeholder>",
-              "output_index": 0,
-              "content_index": 0,
-              "part": {
-                "type": "output_text",
-                "text": "",
-                "annotations": [],
-                "logprobs": []
-              }
-            },
-            {
-              "type": "response.output_text.delta",
-              "sequence_number": 4,
-              "item_id": "<placeholder>",
-              "output_index": 0,
-              "content_index": 0,
-              "delta": "h",
-              "logprobs": []
-            },
-            {
-              "type": "response.output_text.delta",
-              "sequence_number": 5,
-              "item_id": "<placeholder>",
-              "output_index": 0,
-              "content_index": 0,
-              "delta": "e",
-              "logprobs": []
-            },
-            {
-              "type": "response.output_text.delta",
-              "sequence_number": 6,
-              "item_id": "<placeholder>",
-              "output_index": 0,
-              "content_index": 0,
-              "delta": "l",
-              "logprobs": []
-            },
-            {
-              "type": "response.output_text.done",
-              "sequence_number": 7,
-              "item_id": "<placeholder>",
-              "output_index": 0,
-              "content_index": 0,
-              "text": "hel",
-              "logprobs": []
-            },
-            {
-              "type": "response.content_part.done",
-              "sequence_number": 8,
-              "item_id": "<placeholder>",
-              "output_index": 0,
-              "content_index": 0,
-              "part": {
-                "type": "output_text",
-                "text": "hel",
-                "annotations": []
-              }
-            },
-            {
-              "type": "response.output_item.done",
-              "sequence_number": 9,
-              "output_index": 0,
-              "item": {
-                "type": "message",
-                "id": "<placeholder>",
-                "role": "assistant",
-                "status": "incomplete",
-                "content": [
-                  {
-                    "type": "output_text",
-                    "text": "hel",
-                    "annotations": []
-                  }
-                ]
-              }
-            },
-            {
-              "type": "response.incomplete",
-              "sequence_number": 10,
-              "response": {
-                "status": "incomplete",
-                "usage": {
-                  "input_tokens": 5,
-                  "input_tokens_details": {
-                    "cached_tokens": 2,
-                    "cache_write_tokens": 3,
-                    "input_tokens_per_turn": [],
-                    "cached_tokens_per_turn": []
-                  },
-                  "output_tokens": 3,
-                  "output_tokens_details": {
-                    "reasoning_tokens": 0,
-                    "tool_output_tokens": 0,
-                    "output_tokens_per_turn": [],
-                    "tool_output_tokens_per_turn": []
-                  },
-                  "total_tokens": 8
-                }
-              }
-            }
-          ]
-        }"#]]
-    .assert_eq(&pretty(&response));
-}
-
-/// The prompt frame's cache counts reach Messages' usage, and the worker's
-/// stop string finish becomes `stop_reason: stop_sequence`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn remote_llm_messages_matches_local() {
-    let response = post_matching_local(
-        "/v1/messages",
-        json!({
-            "model": "test-model",
-            "messages": chat_messages(),
-            "max_tokens": 8,
-            "stop_sequences": ["ll"],
-        }),
-        hello_until_aborted,
-    )
-    .await;
-    expect![[r#"
-        {
-          "status": 200,
-          "body": {
-            "type": "message",
-            "id": "<placeholder>",
-            "role": "assistant",
-            "content": [
-              {
-                "type": "text",
-                "text": "he"
-              }
-            ],
-            "model": "test-model",
-            "stop_reason": "stop_sequence",
-            "stop_sequence": "ll",
-            "usage": {
-              "input_tokens": 0,
-              "output_tokens": 4,
-              "cache_read_input_tokens": 2,
-              "cache_creation_input_tokens": 3
-            }
-          }
-        }"#]]
-    .assert_eq(&pretty(&response));
-}
-
-/// The same as `remote_llm_messages_matches_local`, streamed: `message_start`
-/// reports the prompt frame's cache counts before any token arrives.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn remote_llm_messages_stream_matches_local() {
-    let response = post_matching_local(
-        "/v1/messages",
-        json!({
-            "model": "test-model",
-            "messages": chat_messages(),
-            "max_tokens": 8,
-            "stop_sequences": ["ll"],
-            "stream": true,
-        }),
-        hello_until_aborted,
-    )
-    .await;
-    expect![[r#"
-        {
-          "status": 200,
-          "body": [
-            {
-              "type": "message_start",
-              "message": {
-                "type": "message",
-                "id": "<placeholder>",
-                "role": "assistant",
-                "content": [],
-                "model": "test-model",
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": {
-                  "input_tokens": 0,
-                  "output_tokens": 0,
-                  "cache_read_input_tokens": 2,
-                  "cache_creation_input_tokens": 3
-                }
-              }
-            },
-            {
-              "type": "content_block_start",
-              "index": 0,
-              "content_block": {
-                "type": "text",
-                "text": ""
-              }
-            },
-            {
-              "type": "content_block_delta",
-              "index": 0,
-              "delta": {
-                "type": "text_delta",
-                "text": "h"
-              }
-            },
-            {
-              "type": "content_block_delta",
-              "index": 0,
-              "delta": {
-                "type": "text_delta",
-                "text": "e"
-              }
-            },
-            {
-              "type": "content_block_stop",
-              "index": 0
-            },
-            {
-              "type": "message_delta",
-              "delta": {
-                "stop_reason": "stop_sequence",
-                "stop_sequence": "ll"
-              },
-              "usage": {
-                "input_tokens": 0,
-                "output_tokens": 4,
-                "cache_read_input_tokens": 2,
-                "cache_creation_input_tokens": 3
-              }
-            },
-            {
-              "type": "message_stop"
-            }
-          ]
-        }"#]]
-    .assert_eq(&pretty(&response));
 }
 
 /// Dropping a streaming response cancels the RPC, and the worker aborts the
@@ -1324,7 +1125,7 @@ fn h_then_engine_error<'a>(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_engine_error_reaches_the_client() {
-    let mut responses = Vec::new();
+    let mut summary = Vec::new();
     for stream in [false, true] {
         let body = json!({
             "model": "test-model",
@@ -1332,67 +1133,43 @@ async fn remote_llm_engine_error_reaches_the_client() {
             "max_tokens": 8,
             "stream": stream,
         });
-        responses
-            .push(post_matching_local("/v1/chat/completions", body, h_then_engine_error).await);
+        let response = post_matching_local("/v1/chat/completions", body, h_then_engine_error).await;
+        if stream {
+            let events = response["body"].as_array().expect("sse events");
+            summary.push(json!({
+                "status": response["status"],
+                "event_count": events.len(),
+                "error": events.last().expect("terminal error event")["error"],
+            }));
+        } else {
+            summary.push(json!({
+                "status": response["status"],
+                "error": response["body"]["error"],
+            }));
+        }
     }
 
     expect![[r#"
         [
           {
             "status": 500,
-            "body": {
-              "error": {
-                "message": "failed to collect chat completion response: remote error: code: 'Internal error', message: \"engine failed during generation\"",
-                "type": "InternalServerError",
-                "param": null,
-                "code": 500
-              }
+            "error": {
+              "message": "failed to collect chat completion response: remote error: code: 'Internal error', message: \"engine failed during generation\"",
+              "type": "InternalServerError",
+              "param": null,
+              "code": 500
             }
           },
           {
             "status": 200,
-            "body": [
-              {
-                "id": "<placeholder>",
-                "object": "chat.completion.chunk",
-                "created": "<placeholder>",
-                "model": "test-model",
-                "choices": [
-                  {
-                    "index": 0,
-                    "delta": {
-                      "role": "assistant"
-                    },
-                    "finish_reason": null
-                  }
-                ],
-                "prompt_token_ids": null,
-                "prompt_text": null
-              },
-              {
-                "id": "<placeholder>",
-                "object": "chat.completion.chunk",
-                "created": "<placeholder>",
-                "model": "test-model",
-                "choices": [
-                  {
-                    "index": 0,
-                    "delta": {
-                      "content": "h"
-                    },
-                    "finish_reason": null
-                  }
-                ]
-              },
-              {
-                "error": {
-                  "message": "chat stream failed: remote error: code: 'Internal error', message: \"engine failed during generation\"",
-                  "type": "InternalServerError",
-                  "param": null,
-                  "code": 500
-                }
-              }
-            ]
+            "event_count": 3,
+            "error": {
+              "message": "chat stream failed: remote error: code: 'Internal error', message: \"engine failed during generation\"",
+              "type": "InternalServerError",
+              "param": null,
+              "code": 500
+            }
           }
-        ]"#]].assert_eq(&pretty(&json!(responses)));
+        ]"#]]
+    .assert_eq(&pretty(&json!(summary)));
 }
