@@ -5,8 +5,6 @@
 from collections.abc import Sequence
 from typing import Protocol, TypeAlias
 
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-
 ComputedBlocks: TypeAlias = NativeBlockView | Sequence[Sequence[int]]
 
 class KVCacheRequest(Protocol):
@@ -96,7 +94,6 @@ class KVCacheManagerCore:
         needs_kv_cache_zeroing: bool,
         track_metrics: bool,
         retention_interval: int | None,
-        empty_kv_cache_blocks: KVCacheBlocks,
         manager_configs: Sequence[ManagerConfig],
     ) -> None: ...
     def match_prefix(
@@ -140,7 +137,7 @@ class KVCacheManagerCore:
         reserved_blocks: int = 0,
         watermark_blocks: int = 0,
         skip_zeroing_group_ids: Sequence[int] | None = None,
-    ) -> KVCacheBlocks | tuple[list[int], ...] | NativeBlockView | None: ...
+    ) -> tuple[list[int], ...] | NativeBlockView | None: ...
     def cache_blocks(
         self,
         request_id: str,

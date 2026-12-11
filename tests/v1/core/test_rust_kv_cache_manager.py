@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Parity and contract tests for `RustKVCacheManager` (`vllm._rust_kv_cache`)."""
 
+import gc
 import importlib.util
 import sysconfig
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -1746,6 +1748,25 @@ def test_rust_manager_rejects_reclaim_callbacks():
     mgr.reclaim_blocks = None
     with pytest.raises(NotImplementedError):
         mgr.reclaim_blocks = lambda req_id, deficit, avail: True
+
+
+def test_rust_manager_releases_its_native_core():
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    bs = 16
+    mgr = RustKVCacheManager(
+        kv_cache_config=_make_hybrid_kv_cache_config(bs, 4, ["full"]),
+        max_model_len=128,
+        scheduler_block_size=bs,
+        hash_block_size=bs,
+        enable_caching=True,
+    )
+    # The lazy block list holds the native core.
+    blocks = weakref.ref(mgr.block_pool.blocks)
+    del mgr
+    gc.collect()
+    assert blocks() is None
 
 
 def test_rust_failed_free_does_not_recycle_req_id():

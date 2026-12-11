@@ -955,7 +955,6 @@ class RustKVCacheManager:
             kv_cache_config.needs_kv_cache_zeroing,
             metrics_collector is not None,
             kv_cache_config.prefix_cache_retention_interval,
-            self.empty_kv_cache_blocks,
             group_configs,
         )
         self.block_pool = _BlockPoolFacade(
@@ -1309,15 +1308,13 @@ class RustKVCacheManager:
         )
         if self._has_post_hooks:
             self._flush_post_hooks()
-        if result is self.empty_kv_cache_blocks:
-            return self.empty_kv_cache_blocks
         if result is None:
             return None
+        if not result:
+            return self.empty_kv_cache_blocks
         if isinstance(result, tuple):
             return KVCacheBlockIds._from_nonempty_lists(result, self.block_pool.blocks)
-        if isinstance(result, _NativeBlockView):
-            return _NativeKVCacheBlocks(result, self.block_pool.blocks)
-        return result
+        return _NativeKVCacheBlocks(result, self.block_pool.blocks)
 
     def free(self, request: Request) -> None:
         self._core.free(*self._free_args(request))

@@ -425,20 +425,15 @@ impl PyManagerConfig {
 #[pyclass(module = "vllm._rust_kv_cache")]
 pub(crate) struct KVCacheManagerCore {
     max_model_len: usize,
-    empty_kv_cache_blocks: Py<PyAny>,
     coordinator: KVCacheCoordinator,
     outputs: StepOutputs,
 }
 
 impl KVCacheManagerCore {
-    fn wrap_alloc_result(
-        &self,
-        py: Python<'_>,
-        new_groups: Option<Vec<BlockTable>>,
-    ) -> Result<Py<PyAny>> {
+    fn wrap_alloc_result(py: Python<'_>, new_groups: Option<Vec<BlockTable>>) -> Result<Py<PyAny>> {
         const SMALL_ALLOC_LIST_LIMIT: usize = 32;
         let Some(groups) = new_groups else {
-            return Ok(self.empty_kv_cache_blocks.clone_ref(py));
+            return Ok(PyTuple::empty(py).into_any().unbind());
         };
         let total_blocks: usize = groups.iter().map(BlockTable::total_len).sum();
         if total_blocks <= SMALL_ALLOC_LIST_LIMIT {
@@ -467,7 +462,6 @@ impl KVCacheManagerCore {
         needs_kv_cache_zeroing: bool,
         track_metrics: bool,
         retention_interval: Option<usize>,
-        empty_kv_cache_blocks: Py<PyAny>,
         manager_configs: Vec<PyManagerConfig>,
     ) -> Result<Self> {
         let coordinator = KVCacheCoordinator::new(
@@ -484,7 +478,6 @@ impl KVCacheManagerCore {
         )?;
         Ok(Self {
             max_model_len,
-            empty_kv_cache_blocks,
             coordinator,
             outputs: StepOutputs::default(),
         })
@@ -558,6 +551,8 @@ impl KVCacheManagerCore {
         ))
     }
 
+    /// Returns `None` when the request does not fit and an empty tuple when it
+    /// needs no new blocks.
     #[pyo3(signature = (
         request,
         num_new_tokens,
@@ -703,7 +698,7 @@ impl KVCacheManagerCore {
         )?;
 
         if delay_cache_blocks {
-            return self.wrap_alloc_result(py, new_groups);
+            return Self::wrap_alloc_result(py, new_groups);
         }
 
         if coordinator.has_mamba_prefix_cached() && num_tokens_main_model > unclamped_total + 1 {
@@ -748,7 +743,7 @@ impl KVCacheManagerCore {
                 req.num_computed_tokens,
             )?;
         }
-        self.wrap_alloc_result(py, new_groups)
+        Self::wrap_alloc_result(py, new_groups)
     }
 
     #[pyo3(signature = (
