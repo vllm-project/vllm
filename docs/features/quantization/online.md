@@ -85,6 +85,12 @@ for the refused schemes and the NVFP4 delivery rule.
 
 For fine-grained control, use a `quantization_config` dictionary.
 
+!!! info
+    For an unquantized checkpoint, a `quantization_config` that quantizes weights
+    (in `linear`, `moe` or `targets`) selects online quantization without
+    `--quantization online`. One that quantizes no weights (only activations or
+    `ignore`) is rejected.
+
 ### Schema
 
 ```yaml
@@ -413,6 +419,9 @@ vllm serve Qwen/Qwen3.5-35B-A3B \
     - A layer that matches no `targets` pattern is left unchanged from its checkpoint dtype.
     - A layer name may not match both `targets` and `ignore`, raising an error.
     - A layer may not match more than one `targets` pattern, raising an error.
+    - A `targets` pattern that matches no layer has no effect, and a warning
+      lists it after the model is built. The check is skipped with pipeline
+      parallelism or speculative decoding.
     - The lm_head (`ParallelLMHead`) is neither a linear nor an MoE layer. It is
       quantized only when the text of a `targets` pattern contains its module name
       (`lm_head`), so `"re:.*"` and `"*"` do not select it, for example
