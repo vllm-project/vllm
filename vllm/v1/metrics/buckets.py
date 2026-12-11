@@ -16,6 +16,7 @@ BucketFamilyKey = Literal[
     "request_latency",
     "time_to_first_token",
     "inter_token_latency",
+    "request_time_per_output_token",
     "iteration_tokens",
     "request_params_n",
     "request_num_preemptions",
@@ -216,8 +217,9 @@ def histogram_buckets(
             `request_tokens` family; required for that family and ignored
             otherwise.
         overrides: Mapping from family key to replacement bucket bounds.
-            A present key replaces the family's defaults verbatim. Values
-            must already be validated; the single validation point is
+            A present key replaces the family's defaults verbatim. Without
+            its own override, `request_time_per_output_token` uses the
+            `inter_token_latency` buckets. Values must already be validated by
             `ObservabilityConfig.custom_histogram_buckets`.
 
     Returns:
@@ -231,6 +233,8 @@ def histogram_buckets(
     """
     if overrides is not None and (custom := overrides.get(family)) is not None:
         return list(custom)
+    if family == "request_time_per_output_token":
+        return histogram_buckets("inter_token_latency", overrides=overrides)
     if family == "request_tokens":
         if max_model_len is None:
             raise ValueError(
