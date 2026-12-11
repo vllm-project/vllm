@@ -401,7 +401,9 @@ def parse_chat_message_content_parts(
 
     if wrap_dicts:
         # Parsing wraps images and texts as interleaved dictionaries
-        return [ConversationMessage(role=role, content=content)]
+        return [
+            ConversationMessage(role=role, content=cast(list[dict[str, str]], content))
+        ]
     texts = cast(list[str], content)
     mm_placeholder_storage = mm_parser.mm_placeholder_storage()
     if mm_placeholder_storage:

@@ -317,8 +317,8 @@ def _normalize_tool_call(tc: dict[str, Any] | Any) -> dict[str, Any]:
     delivers `{id, type, function: {name, arguments: <json|str>}}`.
     """
     # Pydantic objects
-    if hasattr(tc, "model_dump"):
-        tc = tc.model_dump()
+    if (model_dump := getattr(tc, "model_dump", None)) is not None:
+        tc = model_dump()
     if not isinstance(tc, dict):
         raise TypeError(f"Unexpected tool_call value: {tc!r}")
 

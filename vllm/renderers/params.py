@@ -720,10 +720,9 @@ class TokenizeParams:
                 tokenizer,
                 prompt["prompt_token_ids"],
             )
-        if "prompt_embeds" in prompt:
-            prompt["prompt_embeds"] = self._validate_tokens(  # type: ignore[typeddict-unknown-key]
-                tokenizer,
-                prompt["prompt_embeds"],  # type: ignore[typeddict-item]
+        if "prompt_embeds" in prompt_dict:
+            prompt_dict["prompt_embeds"] = self._validate_tokens(
+                tokenizer, prompt_dict["prompt_embeds"]
             )
         for key in _PARALLEL_TO_PROMPT_TOKENS:
             parallel = prompt_dict.get(key)
