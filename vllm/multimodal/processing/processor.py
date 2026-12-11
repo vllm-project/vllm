@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict, deque
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -1984,17 +1984,26 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         def first_segment(start_idx: int) -> int:
             return max(bisect_left(seg_starts, start_idx) - 1, 0)
 
-        run_prefix_lens = dict[int, dict[int, int]]()
+        run_prefix_lens = dict[int, tuple[dict[int, int], list[int]]]()
 
         def encode(text: str, prev_ids: list[int]) -> list[int]:
-            """Encode `text` to follow the token `prev_ids`, if any, so that
-            sentencepiece does not add a leading space."""
-            prev_text = "".join(added_tokens.get(t) or decode_one(t) for t in prev_ids)
-            ids = tokenizer.encode(prev_text + text, add_special_tokens=False)
-            if prev_ids and ids and decode_one(ids[0]) == prev_text:
-                ids = ids[1:]
-            elif prev_ids:
-                ids = tokenizer.encode(text, add_special_tokens=False)
+            """Encode `text` to decode as is after the token `prev_ids`, if any.
+
+            Sentencepiece adds a leading space at the start of a text, so the
+            text is encoded after a context that is then removed: the previous
+            token, or a newline in case the text merges with it."""
+            prev_text = "".join(map(decode_one, prev_ids))
+            prev_context = "".join(
+                added_tokens.get(t) or decode_one(t) for t in prev_ids
+            )
+            for context in (prev_context, "\n", "") if prev_ids else ("",):
+                ids = tokenizer.encode(context + text, add_special_tokens=False)
+                k = 0
+                while k < len(ids) and len(tokenizer.decode(ids[:k])) < len(context):
+                    k += 1
+                ids = ids[k:]
+                if tokenizer.decode([*prev_ids, *ids]) == prev_text + text:
+                    break
             if any(t in added_tokens for t in ids):
                 raise mismatch_error
             return ids
@@ -2019,16 +2028,15 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
             Decodes from the closest known token boundary before it."""
             seg_start, seg_end, seg_ids = segments[seg_idx]
-            known = run_prefix_lens.setdefault(
-                seg_idx, {0: 0, len(seg_ids): seg_end - seg_start}
+            known, anchors = run_prefix_lens.setdefault(
+                seg_idx, ({0: 0, len(seg_ids): seg_end - seg_start}, [0])
             )
             if num_tokens in known:
                 return known[num_tokens]
-            anchor, (context, context_text) = max(
-                (n, c)
-                for n in known
-                if n < num_tokens and (c := context_at(seg_idx, n))
-            )
+            i = bisect_left(anchors, num_tokens)
+            while (context := context_at(seg_idx, anchor := anchors[i - 1])) is None:
+                i -= 1
+            context, context_text = context
             text = tokenizer.decode(context + seg_ids[anchor:num_tokens])
             piece = text[len(context_text) :]
             if not text.startswith(context_text) or not prompt_text.startswith(
@@ -2036,6 +2044,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             ):
                 return None
             known[num_tokens] = known[anchor] + len(piece)
+            insort(anchors, num_tokens)
             return known[num_tokens]
 
         def split_run(
@@ -2069,16 +2078,6 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             if first >= last:
                 yield start_idx, end_idx, []
                 return
-            if last_end < end_idx:
-                # Encoders that add a leading space would split the cut word
-                tail = seg_ids[last - 1]
-                fragment = prompt_text[last_end:end_idx]
-                fragment_ids = encode(fragment, [tail])
-                if tokenizer.decode([tail, *fragment_ids]) != (
-                    decode_one(tail) + fragment
-                ):
-                    yield start_idx, end_idx, []
-                    return
             if start_idx < first_start:
                 yield start_idx, first_start, []
             yield first_start, last_end, seg_ids[first:last]

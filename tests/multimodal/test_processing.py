@@ -1412,22 +1412,34 @@ def test_text_fallback_keeps_whole_tokens_after_split_characters(
     assert new_token_ids[: len(kept)] == kept
 
 
-def test_text_fallback_does_not_add_space_after_regular_update_content():
-    """Text cut out after update content that ends with a regular token must
-    not gain the leading space that sentencepiece adds when encoding it alone.
+@pytest.mark.parametrize(
+    ("spelled", "text", "target", "content", "expected"),
+    [
+        ([], "seafoods", "od", "X", "seafoXs"),
+        ([], "seafoods", "od", "b", "seafobs"),
+        (["▁</", "s", ">"], " seafoods", "o", "X", "</s>  seafXods"),
+    ],
+)
+def test_text_fallback_does_not_add_space_to_cut_text(
+    spelled, text, target, content, expected
+):
+    """Text cut out of a token must not gain the leading space that
+    sentencepiece adds when encoding it alone, even if it merges with the token
+    before it, and a text spelling of `</s>` in the same run stays plain text.
     """
     tokenizer = get_tokenizer("llava-hf/llava-1.5-7b-hf")
     processor = _TextFallbackProcessor(tokenizer)
-    content = tokenizer.convert_tokens_to_ids(["X"])
+    kept = tokenizer.convert_tokens_to_ids(spelled)
+    content = tokenizer.convert_tokens_to_ids([content])
 
     new_token_ids, placeholders = processor._apply_prompt_updates(
-        tokenizer.encode("seafoods", add_special_tokens=False),
+        [*kept, *tokenizer.encode(text, add_special_tokens=False)],
         {
             "image": [
                 [
                     PromptReplacement(
                         "image",
-                        tokenizer.encode("od", add_special_tokens=False),
+                        tokenizer.encode(target, add_special_tokens=False),
                         content,
                     ).resolve(0)
                 ]
@@ -1435,7 +1447,8 @@ def test_text_fallback_does_not_add_space_after_regular_update_content():
         },
     )
 
-    assert tokenizer.decode(new_token_ids) == "seafoXs"
+    assert new_token_ids[: len(kept)] == kept
+    assert tokenizer.decode(new_token_ids) == expected
     assert [p.tokens for p in placeholders["image"]] == [content]
 
 
