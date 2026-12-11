@@ -1058,7 +1058,11 @@ class TestNixlAgentConfigSelection:
 
         config_fn.assert_called_once_with(backends=[], capture_telemetry=True)
         agent_cls.return_value.create_backend.assert_called_once_with(
-            "UCX", {"engine_config": "TLS=^rc_gda", "num_threads": "8"}
+            "UCX",
+            {
+                "engine_config": "TLS=^rc_gda,REG_NONBLOCK_MEM_TYPES=",
+                "num_threads": "8",
+            },
         )
 
     def test_default_backends_is_ucx_only(self):
@@ -1076,5 +1080,9 @@ class TestNixlAgentConfigSelection:
         # Default num_threads=4.
         config_fn.assert_called_once_with(backends=[], capture_telemetry=True)
         agent_cls.return_value.create_backend.assert_called_once_with(
-            "UCX", {"engine_config": "TLS=^rc_gda", "num_threads": "4"}
+            "UCX",
+            {
+                "engine_config": "TLS=^rc_gda,REG_NONBLOCK_MEM_TYPES=",
+                "num_threads": "4",
+            },
         )
