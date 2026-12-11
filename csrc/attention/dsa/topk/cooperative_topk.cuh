@@ -614,9 +614,9 @@ __device__ void cooperative_topk_body(CooperativeTopKParams<TopK, InT> params) {
     // single-pass staging capacity.
     auto* smem = reinterpret_cast<Smem4<InT>*>(sr);
     if (tx < 2 * kStreamingStagesCS4) {
-      mbarrier_init(&smem->barrier[tx / kStreamingStagesCS4]
-                                  [tx % kStreamingStagesCS4],
-                    1);  // init 2×2=4 barriers (2 passes × 2 stages)
+      mbarrier_init(
+          &smem->barrier[tx / kStreamingStagesCS4][tx % kStreamingStagesCS4],
+          1);  // init 2×2=4 barriers (2 passes × 2 stages)
     }
     __syncthreads();
     uint32_t hp[kStreamingStagesCS4] = {0,
