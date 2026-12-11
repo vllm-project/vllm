@@ -128,7 +128,7 @@ class ErgoGlobalAttnKernel:
         assert num_ctas >= 1 and 1 <= q_tokens <= MAX_QT
         self.num_ctas = num_ctas
         self.q_tokens = q_tokens
-        self.multi = multi  # else one request: req is 0, no _split
+        self.multi = multi
         self.ld_red = ld_red
         self.q_rows = q_tokens * HEADS
         self.softmax_warps = (self.q_rows + 31) // 32
@@ -188,22 +188,17 @@ class ErgoGlobalAttnKernel:
         warp = cute.arch.warp_idx()
         lane = cute.arch.lane_idx()
 
-        req, first_cta, num_ctas = Int32(0), Int32(0), Int32(self.num_ctas)
-        seq_len = seq_lens[0]
         if const_expr(self.multi):
             req, first_cta, num_ctas, seq_len = self._split(seq_lens, cta_idx)
+        else:
+            req, first_cta, num_ctas = Int32(0), Int32(0), Int32(self.num_ctas)
+            seq_len = seq_lens[0]
         total_tiles = (seq_len + TILE - 1) // TILE
         cta = cta_idx - first_cta
         # Every active CTA has at least one tile; the rest exit (an exiting CTA
         # counts as a PDL trigger).
         if cta >= cutlass.min(num_ctas, total_tiles):
             nvvm.exit()
-        first = (cta == Int32(0)) & (thread_idx == Int32(0))
-        if const_expr(self.multi):  # noqa: SIM102 (constexpr, then runtime)
-            if first:  # for the merge: this request's CTAs
-                meta = self._meta(workspace)
-                meta[0, req] = first_cta
-                meta[1, req] = num_ctas
 
         alloc = cutlass.memory.SmemAllocator()
         # FP8 ring [tile, K | V, stage] and BF16 K / V [tile, stage], all SW128.
@@ -337,6 +332,13 @@ class ErgoGlobalAttnKernel:
         else:
             cute.arch.setmaxregister_increase(REG_SOFTMAX)
             cute.arch.griddepcontrol_wait()
+            # The merge's table entry, after the wait: the previous launch's
+            # merge may still be reading the table.
+            if const_expr(self.multi):  # noqa: SIM102
+                if (cta == Int32(0)) & (thread_idx == Int32(0)):
+                    meta = self._meta(workspace)
+                    meta[0, req] = first_cta
+                    meta[1, req] = num_ctas
             cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
             tcgen05.fence_after_thread_sync()
             softmax_mbars = (q_full_mbar, s_full_mbar, p_lo_full_mbar, p_hi_full_mbar)
@@ -443,13 +445,14 @@ class ErgoGlobalAttnKernel:
         # 0.4-0.9 us faster per layer than triggering after the wait or at the end.
         cute.arch.griddepcontrol_launch_dependents()
         cute.arch.griddepcontrol_wait()
-        first_cta = Int32(0)
-        n = cutlass.min(Int32(self.num_ctas), (seq_lens[0] + TILE - 1) // TILE)
         if const_expr(self.multi):
             meta = self._meta(workspace)
             first_cta = meta[0, req]
             # An empty request has no CTA to write its entry.
             n = cutlass.select_(seq_lens[req] > Int32(0), meta[1, req], Int32(0))
+        else:
+            first_cta = Int32(0)
+            n = cutlass.min(Int32(self.num_ctas), (seq_lens[0] + TILE - 1) // TILE)
         parts = cute.make_tensor(
             cute.recast_ptr(workspace.iterator, dtype=Float32),
             cute.make_layout((SLOT_F, self.q_rows, self.num_ctas)),
@@ -1041,7 +1044,7 @@ def ergo_global_attn(
     launch; q and the final q_tokens KV rows are gated by griddepcontrol_wait."""
     num_ctas = num_ctas or _sm_count(q.device.index)
     reqs = seq_lens.shape[0]
-    assert reqs <= MAX_REQS and q.shape[0] % reqs == 0
+    assert 1 <= reqs <= min(MAX_REQS, num_ctas) and q.shape[0] % reqs == 0
     kernel = _compile(q.shape[0] // reqs, reqs > 1, num_ctas, q.device.index)
     kernel(
         q,
