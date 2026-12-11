@@ -44,6 +44,7 @@ from vllm.renderers.chat_utils import (
     load_chat_template,
     parse_chat_messages,
     parse_chat_messages_async,
+    validate_chat_template,
 )
 from vllm.renderers.chat_utils.content_parser import (
     PROMPT_EMBEDS_PLACEHOLDER_ID_PREFIX,
@@ -63,6 +64,7 @@ from vllm.utils.func_utils import supports_kw
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .inputs.preprocess import parse_dec_only_prompt
+from .types import LiteralChatTemplate
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Set
@@ -330,6 +332,13 @@ def resolve_chat_template(
 ) -> str | None:
     # 1st priority: The given chat template
     if chat_template is not None:
+        validate_chat_template(chat_template, check_path=False)
+        if isinstance(chat_template, LiteralChatTemplate):
+            templates = getattr(tokenizer, "chat_template", None)
+            if isinstance(templates, dict):
+                # HF also looks up names inside apply_chat_template.
+                while chat_template in templates:
+                    chat_template = "{{ '' }}" + chat_template
         # Resolve template names (e.g. "tool_use") to actual Jinja content
         # so that downstream kwargs detection can parse template variables.
         return tokenizer.get_chat_template(chat_template, tools=tools)
@@ -684,7 +693,7 @@ def _consolidate_system_messages(
 
 _CONTENT_FORMATS_MAXSIZE = 32
 _CONTENT_FORMATS = dict[
-    tuple[str | None, bool, str, str | None, str | None, bool],
+    tuple[str | None, bool, bool, str, str | None, str | None, bool],
     "ChatTemplateContentFormat",
 ]()
 """
@@ -707,6 +716,7 @@ def _resolve_chat_template_content_format(
 ) -> ChatTemplateContentFormat:
     cache_key = (
         chat_template,
+        isinstance(chat_template, LiteralChatTemplate),
         tools is None,
         tokenizer.name_or_path,
         model_config.revision,
