@@ -119,6 +119,44 @@ def test_token_rope_rejects_stale_rows():
         token_rope(rotary_emb, _positions(5, gen), rotary_emb.cos_sin_cache)
 
 
+@torch.inference_mode()
+def test_token_rope_index_is_valid_while_capturing():
+    """Eager indexers index the cos/sin rows by `rope_pos` while a breakable
+    cudagraph is captured, when the segment that builds it has not run: stale
+    graph-pool memory there is an out-of-bounds read."""
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.models.hy_v4.common.mrope import set_token_rope, token_rope
+
+    num_tokens = 8
+    gen = torch.Generator().manual_seed(0)
+    rotary_emb = _rotary_emb(interleaved=True)
+    x = torch.empty(num_tokens, ROPE_DIM, device=DEVICE, dtype=torch.bfloat16)
+    cache = rotary_emb._match_cos_sin_cache_dtype(x)
+    positions, next_positions = _positions(num_tokens, gen), _positions(num_tokens, gen)
+    set_token_rope(rotary_emb, next_positions, x)
+    expected = [row.clone() for row in token_rope(rotary_emb, next_positions, cache)]
+
+    pool = torch.cuda.graph_pool_handle()
+    seen = []
+    with torch.cuda.stream(torch.cuda.Stream()):
+        # An earlier graph of the pool leaves data in the blocks the rows reuse.
+        earlier = BreakableCUDAGraphCapture(pool=pool)
+        with earlier:
+            stale = torch.empty(1 << 13, dtype=torch.int64, device=DEVICE)
+        stale.fill_(-1)
+        del stale
+        with BreakableCUDAGraphCapture(pool=pool) as capture:
+            set_token_rope(rotary_emb, positions, x)
+            rows = token_rope(rotary_emb, positions, cache)
+            capture.add_eager(lambda: seen.append(rows[0].clone()))
+    assert seen[0].tolist() == list(range(num_tokens))
+
+    positions.copy_(next_positions)
+    capture.replay()
+    for actual, want in zip(rows, expected, strict=True):
+        torch.testing.assert_close(actual, want, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("num_heads", [1, 5, 16, 24, 64])
 @pytest.mark.parametrize("num_tokens", [0, 1, 129])
 @torch.inference_mode()

@@ -97,12 +97,13 @@ def build_aligned_boundary_store_jobs(
                 continue
 
             key = req_status.register_boundary_key(group_idx, boundary)
-            store_output = sink.prepare_store([key], req_status.req_context)
-            if store_output is None:
-                continue
-            if store_output.keys_to_retry:
-                # Boundary-state sources are offered only once.
+            store_output = sink.prepare_store([key], req_status.make_req_context())
+            if store_output is None or store_output.keys_to_retry:
+                # A boundary source is offered once, including a handoff the
+                # manager cannot place and a finished decode checkpoint.
                 sink.record_allocation_failure()
+                if store_output is None:
+                    continue
             if not store_output.keys_to_store:
                 continue
 
