@@ -264,11 +264,8 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                 for i in range(start, end):
                     beam = all_beams[i]
                     if beam_entries[i] is None:
-                        assert beam.orig_prompt["type"] != "enc_dec"
-                        prompt_len = len(beam.orig_prompt["prompt_token_ids"])
-                        if len(beam.tokens) > prompt_len:
-                            instance.completed.append(beam)
-                            continue
+                        instance.completed.append(beam)
+                        continue
                     remaining_beams.append(beam)
                 instance.beams = remaining_beams
 

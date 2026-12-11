@@ -209,6 +209,51 @@ class _OfflineServing(BeamSearchOfflineMixin):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batched", [False, True])
+async def test_offline_beam_search_grammar_terminated_at_start(batched):
+    prompt: TokensInput = {"type": "token", "prompt_token_ids": [2]}
+    template = await anext(
+        _EngineClient().generate(prompt, SamplingParams(watermarking=False))
+    )
+
+    class Offline(_OfflineServing):
+        _beam_search_step = BeamSearchOfflineMixin._beam_search_step
+
+        def _init_beam_search_structured_output(self, structured_outputs, tokenizer):
+            return MagicMock(), ("regex", ".*"), torch.zeros((1, 1))
+
+        def _build_beam_sampling_params(
+            self, beams, base_params, backend, structured_output_key, bitmask
+        ):
+            return [
+                None if beam.tokens[0] == 2 else (base_params, [11]) for beam in beams
+            ]
+
+        def _render_and_run_requests(self, prompts, params, output_type, **kwargs):
+            results = []
+            for prompt in prompts:
+                result = copy.deepcopy(template)
+                result.prompt_token_ids = prompt["prompt_token_ids"]
+                result.outputs[0].logprobs = [{11: Logprob(-0.5)}]
+                results.append(result)
+            return results
+
+    prompts = [cast(TokensPrompt, prompt)]
+    if batched:
+        prompts.append(cast(TokensPrompt, {"type": "token", "prompt_token_ids": [3]}))
+    params = BeamSearchParams(
+        beam_width=1,
+        max_tokens=1,
+        structured_outputs=StructuredOutputsParams(regex=".*"),
+        watermarking=False,
+    )
+    outputs = Offline().beam_search(prompts, params)
+    assert [beam.tokens for beam in outputs[0].sequences] == [[2]]
+    if batched:
+        assert [beam.tokens for beam in outputs[1].sequences] == [[3, 11]]
+
+
+@pytest.mark.asyncio
 async def test_offline_beam_search_does_not_duplicate_grammar_beam():
     prompt: TokensInput = {"type": "token", "prompt_token_ids": [2]}
     template = await anext(
