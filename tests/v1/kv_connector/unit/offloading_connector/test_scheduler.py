@@ -2370,7 +2370,9 @@ def test_skip_reading_after_deferred_commit_releases_commit():
     req_status.partial_tail_boundary = 10
     _as_mock(manager.commit_hits).reset_mock()
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-    _as_mock(manager.commit_hits).assert_called_once_with((), req_status.req_context)
+    _as_mock(manager.commit_hits).assert_called_once_with(
+        (), req_status.make_req_context()
+    )
     assert req_status.load_sources == {}
     assert req_status.partial_tail_boundary is None
 
@@ -2392,7 +2394,9 @@ def test_empty_commit_keys_after_deferred_commit_releases_commit():
     scheduler._keys_to_commit = lambda rs, num_cached: []  # type: ignore[method-assign]
     _as_mock(manager.commit_hits).reset_mock()
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
-    _as_mock(manager.commit_hits).assert_called_once_with((), req_status.req_context)
+    _as_mock(manager.commit_hits).assert_called_once_with(
+        (), req_status.make_req_context()
+    )
     assert req_status.load_sources == {}
     assert req_status.partial_tail_boundary is None
 

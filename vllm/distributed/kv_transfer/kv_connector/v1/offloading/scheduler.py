@@ -1055,7 +1055,7 @@ class OffloadingConnectorScheduler:
     def _release_plan(self, req_status: RequestOffloadState) -> None:
         """Release any prior committed load plan for this request."""
         if req_status.load_sources:
-            self.manager.commit_hits((), req_status.req_context)
+            self.manager.commit_hits((), req_status.make_req_context())
             req_status.load_sources = {}
         req_status.partial_tail_boundary = None
 
