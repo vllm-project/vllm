@@ -1204,7 +1204,8 @@ def test_flashinfer_xqa_jit_warmup_loads_every_spec_decode_module(
     default_vllm_config,
 ):
     """After the builder's JIT warmup, a mixed-width spec decode loads no XQA
-    module, since a load inside a TP+PP forward can deadlock the ranks."""
+    module, since a load inside a TP+PP forward can deadlock the ranks. The
+    preload is required, so it runs even with JIT warmup off (enforce_eager)."""
     import unittest.mock
 
     from flashinfer.xqa import _get_xqa_module_cached
@@ -1218,6 +1219,7 @@ def test_flashinfer_xqa_jit_warmup_loads_every_spec_decode_module(
     config.speculative_config = SpeculativeConfig(
         method="ngram", num_speculative_tokens=3
     )
+    config.kernel_config.enable_jit_warmup = False
     registry = JitWarmupRegistry(config)
     with (
         registry.activate(),
@@ -1239,7 +1241,7 @@ def test_flashinfer_xqa_jit_warmup_loads_every_spec_decode_module(
             torch.device(f"{DEVICE_TYPE}:0"),
         )
     assert builder.use_xqa and len(registry) == 1
-    registry.warmup()
+    registry.warmup_required()
     misses = _get_xqa_module_cached.cache_info().misses
 
     def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):

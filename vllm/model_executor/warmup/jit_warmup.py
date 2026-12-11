@@ -652,6 +652,9 @@ class VllmJitKernel(Generic[CompileKeyT], ABC):
         def CompileKey(self) -> type[CompileKeyT]: ...
 
     bind_launch_inputs = True
+    # Warm up even when JIT warmup is disabled: a lazy compile or module load
+    # inside a multi-rank forward can deadlock the ranks.
+    required_warmup = False
 
     def __init__(self) -> None:
         dispatch = type(self).dispatch
@@ -1048,6 +1051,13 @@ class JitWarmupRegistry:
 
     def warmup(self) -> None:
         """Expand registrations and compile each wrapper/key pair once."""
+        self._warmup(self._registrations)
+
+    def warmup_required(self) -> None:
+        """Warm up only the kernels with `required_warmup` set."""
+        self._warmup(k for k in self._registrations if k.required_warmup)
+
+    def _warmup(self, kernels: Iterable[VllmJitKernel[Any]]) -> None:
         from tqdm import tqdm
 
         from vllm.distributed import is_global_first_rank
@@ -1057,9 +1067,9 @@ class JitWarmupRegistry:
         )
 
         kernel_items: list[tuple[VllmJitKernel[Any], dict[Any, None]]] = []
-        for kernel, registrations in self._registrations.items():
+        for kernel in kernels:
             compile_keys: dict[Any, None] = {}
-            for args, kwargs in registrations:
+            for args, kwargs in self._registrations[kernel]:
                 if (
                     not args
                     and not kwargs
