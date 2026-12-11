@@ -4610,6 +4610,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 publisher: "zmq".to_string(),
                 endpoint: "tcp://10.0.0.2:41233".to_string(),
                 replay_endpoint: None,
+                snapshot_endpoint: None,
                 buffer_steps: 10_000,
                 hwm: 100_000,
                 max_queue_size: 100_000,
