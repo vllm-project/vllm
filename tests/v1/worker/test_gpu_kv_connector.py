@@ -212,15 +212,26 @@ def test_load_start_phase(
     assert start_load_kv.call_args.kwargs == {}
 
 
-def test_no_forward_starts_deferred_load_once(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("phased", [False, True])
+def test_no_forward_starts_deferred_load_once(
+    monkeypatch: pytest.MonkeyPatch, phased: bool
+):
     events: list[str] = []
-    connector = _make_connector(monkeypatch, events)
+    connector = _make_connector(monkeypatch, events, phased=phased)
 
     output = _scheduler_output(False)
     connector.handle_preemptions(output)
     connector.no_forward(output)
 
     assert events == ["handle", "bind", "start", "wait", "results", "clear"]
+    start_load_kv = connector.kv_connector.start_load_kv
+    assert isinstance(start_load_kv, Mock)
+    kwargs = start_load_kv.call_args.kwargs
+    if phased:
+        # An empty step still submits its loads, from the after-forward call.
+        assert kwargs["phase"] is LoadPhase.AFTER_FORWARD
+    else:
+        assert "phase" not in kwargs
 
 
 def test_deferred_finalize_collects_results_before_saving(
