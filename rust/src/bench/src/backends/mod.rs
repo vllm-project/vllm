@@ -53,10 +53,10 @@ pub struct StreamError {
 
 impl StreamError {
     /// The error text if `chunk` is an error chunk.
-    pub fn message(&self, chunk: &str) -> Option<String> {
+    pub fn message(&self, chunk: impl AsRef<str>) -> Option<String> {
         match &self.error {
             Some(e) if !e.is_null() => Some(e.to_string()),
-            _ if self.object.as_deref() == Some("error") => Some(chunk.to_string()),
+            _ if self.object.as_deref() == Some("error") => Some(chunk.as_ref().to_string()),
             _ => None,
         }
     }
