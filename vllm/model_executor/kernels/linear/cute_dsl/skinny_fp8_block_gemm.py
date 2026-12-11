@@ -16,7 +16,6 @@ from cutlass import const_expr
 import vllm.envs as envs
 from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     ShapeDynamicSkinnyGemm,
-    shape_dynamic_skinny_gemm,
 )
 from vllm.model_executor.warmup.jit_warmup import kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
@@ -342,10 +341,6 @@ def get_skinny_fp8_block_gemm_plan(n: int, k: int) -> SkinnyFp8BlockGemmPlan | N
         current_platform.get_device_capability()
     )
     # The skinny GEMM sums in a different order than the TRT-LLM / CUTLASS GEMM.
-    if (
-        plans is None
-        or envs.VLLM_BATCH_INVARIANT
-        or not shape_dynamic_skinny_gemm.is_available()
-    ):
+    if plans is None or envs.VLLM_BATCH_INVARIANT:
         return None
     return plans.get((n, k))
