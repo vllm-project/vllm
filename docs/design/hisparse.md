@@ -310,6 +310,15 @@ hot row? ──────── yes ──► existing hot physical row + upda
 choose GPU LRU victim ──► copy pinned host row ──► hot physical row
 ```
 
+Victim selection defaults to LRU. Setting `eviction_policy="rplru"` in
+`HiSparseConfig` switches to reuse-prioritized LRU: each resident row ages
+by one per decode step, a hit resets its age, a newly loaded row starts at
+`rplru_initial_age`, and eviction takes the largest ages first. One-off
+loads therefore evict each other before displacing rows that keep being
+reused. The resolver keeps the slot order sorted by `step - age`, so the
+same compaction walk serves both policies and `rplru_initial_age=0`
+reproduces LRU order.
+
 Device operations are selected by `Platform.get_hisparse_backend_cls()`. The base
 platform returns `None`; CUDA selects `CUDAHiSparseBackend` in `platforms/cuda.py`.
 Hardware plugins can provide a `HiSparseBackend` for host registration, cache

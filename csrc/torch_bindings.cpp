@@ -1147,7 +1147,10 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                 Tensor(f!)? swap_counts=None,"
       "                 Tensor? device_block_table=None,"
       "                 int device_block_size=0,"
-      "                 Tensor? num_valid_rows=None) -> ()");
+      "                 Tensor? num_valid_rows=None,"
+      "                 Tensor(g!)? slot_priorities=None,"
+      "                 Tensor(h!)? request_steps=None,"
+      "                 int rplru_initial_age=0) -> ()");
 
   ops.def(
       "hisparse_invalidate_written_slots(Tensor device_global_indices_ptrs,"
