@@ -527,7 +527,11 @@ def validate_grpc_port_arg(args: argparse.Namespace) -> None:
             "--port for the Python gRPC server, or VLLM_USE_RUST_FRONTEND=1 "
             "with --grpc-port for the Rust frontend."
         )
-    if not envs.VLLM_USE_RUST_FRONTEND or getattr(args, "subparser", None) != "serve":
+    # `auto` passes: `--grpc-port` makes it choose the Rust frontend.
+    if (
+        envs.VLLM_USE_RUST_FRONTEND is False
+        or getattr(args, "subparser", None) != "serve"
+    ):
         raise ValueError("--grpc-port requires VLLM_USE_RUST_FRONTEND=1 vllm serve")
     if args.headless or (
         args.api_server_count is not None and args.api_server_count <= 0
