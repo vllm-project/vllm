@@ -165,7 +165,7 @@ pub struct EngineCoreOutput {
     #[serde(default)]
     pub remaining_prefill_tokens: Option<u64>,
     /// The scheduler dropped this streaming input before merging its prompt.
-    #[serde(default, deserialize_with = "deserialize_streaming_update_dropped")]
+    #[serde(default)]
     pub streaming_update_dropped: bool,
 }
 
@@ -179,39 +179,6 @@ pub struct AuxObject {
     pub key: String,
     pub start: u64,
     pub end: u64,
-}
-
-// Older Omni engines send their optional multimodal output map in this slot.
-fn deserialize_streaming_update_dropped<'de, D>(
-    deserializer: D,
-) -> std::result::Result<bool, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::{IgnoredAny, MapAccess, Visitor};
-
-    struct DropFlag;
-    impl<'de> Visitor<'de> for DropFlag {
-        type Value = bool;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a drop flag or legacy Omni multimodal output")
-        }
-
-        fn visit_bool<E>(self, value: bool) -> std::result::Result<bool, E> {
-            Ok(value)
-        }
-
-        fn visit_unit<E>(self) -> std::result::Result<bool, E> {
-            Ok(false)
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(false)
-        }
-    }
-    deserializer.deserialize_any(DropFlag)
 }
 
 /// A request-level error that does not mark the engine as unhealthy.
@@ -662,8 +629,6 @@ mod tests {
             .clone();
         // Omni appends multimodal_output, is_segment_finished, and
         // new_prompt_len_snapshot. Unknown payloads may contain nested values.
-        // Legacy Omni placed its extension immediately after aux_objects.
-        assert_eq!(fields.pop(), Some(false.into()));
         fields.extend([
             OpaqueValue::Map(vec![(
                 "audio".into(),
