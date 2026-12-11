@@ -163,6 +163,7 @@ __inline__ __device__ T blockReduceSumV2(T* val) {
     val[i] = is_mask ? shared[i][lane] : (T)(0.0f);
   }
   warpReduceSumV2<T, NUM>(val);
+  __syncthreads();
   return (T)0.0f;
 }
 
@@ -247,7 +248,9 @@ __global__ void __launch_bounds__(1024)
   float4 clear_vec = get_neg_zero();
 
   LamportComm<NRanks> comm(params.workspace, params.rank);
-  int clear_access = comm.clear_size / kElemsPerAccess<DType>;
+  constexpr int64_t kBytesPerAccess = sizeof(float4);
+  int clear_access = static_cast<int>((comm.clear_size + kBytesPerAccess - 1) /
+                                      kBytesPerAccess);
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
 #endif
@@ -311,7 +314,8 @@ __global__ void __launch_bounds__(1024)
   for (int idx = access_id; idx < clear_access; idx += access_stride) {
     reinterpret_cast<float4*>(comm.clear_buf)[idx] = clear_vec;
   }
-  comm.update(params.size_q * NRanks);
+  comm.update(static_cast<int64_t>(tot_tokens) * NRanks *
+              static_cast<int64_t>(sizeof(float)));
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -599,15 +603,16 @@ __global__ void __launch_bounds__(1024)
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
 
-  int clear_access = static_cast<int>(comm.clear_size / kElemsPerAccess<DType>);
+  constexpr int64_t kBytesPerAccess = sizeof(float4);
+  int clear_access = static_cast<int>((comm.clear_size + kBytesPerAccess - 1) /
+                                      kBytesPerAccess);
   int clear_stride = group_stride * blockDim.x;
   for (int idx = group_id * blockDim.x + threadIdx.x; idx < clear_access;
        idx += clear_stride) {
     reinterpret_cast<float4*>(comm.clear_buf)[idx] = clear_vec;
   }
 
-  comm.update(static_cast<int64_t>(2) * tot_groups * kElemsPerAccess<DType> *
-              NRanks);
+  comm.update(static_cast<int64_t>(2) * tot_groups * kBytesPerAccess * NRanks);
 }
 
 int get_sm_count() {
