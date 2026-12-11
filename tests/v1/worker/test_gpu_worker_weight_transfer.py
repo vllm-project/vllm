@@ -13,8 +13,10 @@ import pytest
 import torch
 import torch.nn as nn
 
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import LoRAConfig, ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.distributed.weight_transfer.lora_sink import LoRAWeightSink
 from vllm.lora.layers import BaseLayerWithLoRA
+from vllm.lora.request import LoRARequest, _TensorLoRARequest
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu_worker import Worker
@@ -33,6 +35,7 @@ class _RecordingEngine:
         self.supports_draft_weight_update = False
         self.update_calls: list[dict] = []
         self.seen_configs: list[VllmConfig] = []
+        self.target: nn.Module | None = None
 
     def _record_config(self) -> None:
         self.seen_configs.append(get_current_vllm_config())
@@ -53,6 +56,9 @@ class _RecordingEngine:
             raise ValueError("boom")
         self.finished = True
 
+    def set_weight_update_target(self, model: nn.Module, model_config) -> None:
+        self.target = model
+
     def reset_weight_update_target(self) -> None:
         self.reset_count += 1
 
@@ -64,6 +70,15 @@ class _RecordingModelRunner:
     def __init__(self) -> None:
         self.seen_config: VllmConfig | None = None
         self.target_hook_calls = 0
+        self.loras: list[LoRARequest] = []
+        self.lora_manager = self
+
+    def check_pin_capacity(self, lora_int_id: int) -> None:
+        pass
+
+    def add_lora(self, lora_request: LoRARequest) -> bool:
+        self.loras.append(lora_request)
+        return True
 
     def reload_weights(self, *args) -> None:
         self.seen_config = get_current_vllm_config()
@@ -85,6 +100,8 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker._weight_update_active = False
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
+    worker._weight_update_lora_sink = None
+    worker._lora_weight_sink = LoRAWeightSink()
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.model_runner = _RecordingModelRunner()
@@ -249,6 +266,43 @@ def test_draft_update_keeps_failed_base_load_incomplete(monkeypatch):
     Worker.finish_weight_update(worker)
 
     assert Worker.has_incomplete_weight_update(worker)
+
+
+def test_lora_update_loads_adapter_and_leaves_base_incomplete():
+    engine = _RecordingEngine(raise_on_update=True)
+    worker = _make_worker(engine)
+    model_runner = _RecordingModelRunner()
+    worker.model_runner = model_runner
+    Worker.start_weight_update(worker)
+    with pytest.raises(ValueError, match="boom"):
+        Worker.update_weights(worker, {"names": ["w"]})
+
+    worker.lora_config = LoRAConfig()
+    worker.model_config = worker.vllm_config.model_config
+    engine.supports_draft_weight_update = True
+    spec = {"lora_name": "a", "lora_int_id": 3, "lora_path": "memory://a@x"}
+    Worker.start_weight_update(worker, {**spec, "peft_config": {"r": 8}})
+    assert engine.target is not None
+    engine.target.load_weights([("stale.lora_A.weight", torch.ones(1))])
+    # A new start supersedes the unfinished session and drops its tensors.
+    Worker.start_weight_update(worker, {**spec, "peft_config": {"r": 8}})
+    staging = torch.ones(2)
+    engine.target.load_weights([("q_proj.lora_A.weight", staging)])
+    staging.zero_()  # engines reuse their receive buffers
+    assert Worker.finish_weight_update(worker) == {**spec, "is_3d_lora_weight": False}
+
+    (request,) = model_runner.loras
+    assert isinstance(request, _TensorLoRARequest) and request.load_inplace
+    assert (request.lora_name, request.lora_int_id, request.lora_path) == (
+        "a",
+        3,
+        "memory://a@x",
+    )
+    assert request._lora_tensors is not None
+    assert list(request._lora_tensors) == ["q_proj.lora_A.weight"]
+    assert torch.equal(request._lora_tensors["q_proj.lora_A.weight"], torch.ones(2))
+    assert Worker.has_incomplete_weight_update(worker)
+    assert model_runner.target_hook_calls == 0
 
 
 def test_failed_draft_finish_keeps_weights_incomplete(monkeypatch):
