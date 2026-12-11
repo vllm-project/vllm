@@ -9,6 +9,7 @@
 # not sure why, they are created from a different context.
 # the only successful approach is to call cuda driver API in C.
 import atexit
+import ctypes
 import gc
 import mmap
 from collections.abc import Collection, Generator
@@ -75,7 +76,7 @@ class CuMemAllocator:
     have empty memory (zeroed on ROCm).
 
     The `_create_and_map`, `_unmap_and_release`, `_create_cpu_backup`,
-    `_release_cpu_backup`, `_get_pluggable_allocator`, and
+    `_release_cpu_backup`, `_copy`, `_get_pluggable_allocator`, and
     `_use_memory_pool_with_allocator` methods are subclass hooks for
     out-of-tree device allocators. Their names and signatures form the
     subclassing contract; renaming them or changing their signatures is
@@ -137,24 +138,31 @@ class CuMemAllocator:
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
-        backup = torch.frombuffer(
+        # On Grace, registered mmap pages get migrated, some into GPU memory.
+        if PIN_MEMORY:
+            ptr, error = libcudart.cudaHostAlloc(size_in_bytes)
+            if not error:
+                buffer = (ctypes.c_uint8 * size_in_bytes).from_address(ptr)
+                return torch.frombuffer(buffer, dtype=torch.uint8)
+            libcudart.cudaGetLastError()
+            logger.warning_once(
+                "cudaHostAlloc failed (error %d); sleep mode CPU backups "
+                "fall back to pageable memory.",
+                error,
+            )
+        return torch.frombuffer(
             mmap.mmap(-1, size_in_bytes, flags=mmap.MAP_PRIVATE), dtype=torch.uint8
         )
-        if PIN_MEMORY:
-            error = libcudart.cudaHostRegister(backup.data_ptr(), size_in_bytes)
-            if error:
-                libcudart.cudaGetLastError()
-                logger.warning_once(
-                    "cudaHostRegister failed (error %d); sleep mode CPU backups "
-                    "fall back to pageable memory.",
-                    error,
-                )
-        return backup
 
     @staticmethod
     def _release_cpu_backup(backup: torch.Tensor) -> None:
-        if backup.is_pinned() and libcudart.cudaHostUnregister(backup.data_ptr()):
+        if backup.is_pinned() and libcudart.cudaFreeHost(backup.data_ptr()):
             libcudart.cudaGetLastError()
+
+    @staticmethod
+    def _copy(src_ptr: int, dst_ptr: int, nbytes: int) -> None:
+        """Copy `nbytes` bytes from `src_ptr` to `dst_ptr`."""
+        libcudart.cudaMemcpy(dst_ptr, src_ptr, nbytes)
 
     def _get_pluggable_allocator(self) -> torch.cuda.memory.CUDAPluggableAllocator:
         init_module(self.python_malloc_callback, self.python_free_callback)
@@ -322,7 +330,7 @@ class CuMemAllocator:
             if data.cpu_backup_tensor is None:
                 data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
             cpu_ptr = data.cpu_backup_tensor.data_ptr()
-            libcudart.cudaMemcpy(cpu_ptr, ptr, data.handle[1])
+            self._copy(ptr, cpu_ptr, data.handle[1])
         elif data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
@@ -384,7 +392,7 @@ class CuMemAllocator:
                 data.is_asleep = False
                 if data.cpu_backup_tensor is not None:
                     cpu_ptr = data.cpu_backup_tensor.data_ptr()
-                    libcudart.cudaMemcpy(ptr, cpu_ptr, handle[1])
+                    self._copy(cpu_ptr, ptr, handle[1])
                 elif current_platform.is_rocm():
                     # amdgpu <6.14 may return stale VRAM (#44972); drop with its support
                     libcudart.cudaMemset(ptr, 0, handle[1])

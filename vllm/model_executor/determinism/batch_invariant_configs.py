@@ -16,6 +16,7 @@ class _MatmulMConfig(NamedTuple):
     block_n: int
     num_warps: int
     num_stages: int
+    group_m: int = 8
 
 
 class _MatmulShapeConfig(NamedTuple):
@@ -372,6 +373,159 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
                 (512, _MatmulMConfig(16, 32, 4, 5)),
                 (1024, _MatmulMConfig(64, 32, 4, 5)),
                 (2048, _MatmulMConfig(64, 32, 4, 5)),
+            ),
+        ),
+        (16384, 5376): _MatmulShapeConfig(  # Gemma-4-31B qkv_proj (sliding)
+            block_k=64,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 128, 8, 5)),
+                (32, _MatmulMConfig(32, 128, 4, 5)),
+                (64, _MatmulMConfig(64, 128, 4, 5)),
+                (128, _MatmulMConfig(128, 128, 4, 5)),
+                (512, _MatmulMConfig(128, 256, 8, 4)),
+                (8192, _MatmulMConfig(128, 256, 8, 3)),
+            ),
+        ),
+        (20480, 5376): _MatmulShapeConfig(  # Gemma-4-31B qkv_proj (full)
+            block_k=64,
+            m_buckets=(
+                (4, _MatmulMConfig(16, 256, 4, 4)),
+                (32, _MatmulMConfig(32, 256, 8, 4)),
+                (64, _MatmulMConfig(64, 256, 4, 4)),
+                (128, _MatmulMConfig(128, 256, 8, 4)),
+                (256, _MatmulMConfig(64, 256, 4, 5, group_m=4)),
+                (512, _MatmulMConfig(128, 256, 8, 3)),
+                (8192, _MatmulMConfig(128, 256, 8, 3, group_m=16)),
+            ),
+        ),
+        (5376, 8192): _MatmulShapeConfig(  # Gemma-4-31B o_proj (sliding)
+            block_k=64,
+            m_buckets=(
+                (2, _MatmulMConfig(16, 64, 8, 5)),
+                (16, _MatmulMConfig(16, 64, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 8, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (128, _MatmulMConfig(128, 64, 4, 5)),
+                (384, _MatmulMConfig(64, 256, 4, 4)),
+                (512, _MatmulMConfig(128, 256, 8, 3)),
+                (8192, _MatmulMConfig(128, 256, 8, 4)),
+            ),
+        ),
+        (5376, 16384): _MatmulShapeConfig(  # Gemma-4-31B o_proj (full)
+            block_k=128,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 64, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 8, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (128, _MatmulMConfig(64, 128, 4, 4, group_m=4)),
+                (256, _MatmulMConfig(128, 128, 4, 3, group_m=1)),
+                (512, _MatmulMConfig(64, 128, 4, 4)),
+                (8192, _MatmulMConfig(128, 128, 4, 3)),
+            ),
+        ),
+        (43008, 5376): _MatmulShapeConfig(  # Gemma-4-31B gate_up_proj
+            block_k=64,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 128, 8, 5)),
+                (32, _MatmulMConfig(32, 128, 4, 5)),
+                (64, _MatmulMConfig(64, 128, 4, 5)),
+                (128, _MatmulMConfig(64, 256, 4, 5)),
+                (8192, _MatmulMConfig(128, 256, 8, 4, group_m=4)),
+            ),
+        ),
+        (5376, 21504): _MatmulShapeConfig(  # Gemma-4-31B down_proj
+            block_k=128,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 64, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 8, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (128, _MatmulMConfig(64, 128, 4, 4)),
+                (256, _MatmulMConfig(128, 128, 4, 3, group_m=4)),
+                (512, _MatmulMConfig(64, 128, 4, 4, group_m=16)),
+                (8192, _MatmulMConfig(128, 128, 4, 3, group_m=4)),
+            ),
+        ),
+        (262144, 5376): _MatmulShapeConfig(  # Gemma-4-31B lm_head
+            block_k=64,
+            m_buckets=(
+                (4, _MatmulMConfig(16, 128, 8, 5)),
+                (32, _MatmulMConfig(32, 128, 4, 5)),
+                (64, _MatmulMConfig(64, 128, 4, 5)),
+                (96, _MatmulMConfig(64, 256, 4, 5, group_m=4)),
+                (8192, _MatmulMConfig(128, 256, 8, 4)),
+            ),
+        ),
+        (8192, 3840): _MatmulShapeConfig(  # Gemma-4-12B qkv_proj (sliding)
+            block_k=64,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 64, 8, 5)),
+                (32, _MatmulMConfig(32, 64, 8, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (128, _MatmulMConfig(64, 128, 4, 5)),
+                (256, _MatmulMConfig(128, 128, 8, 5, group_m=1)),
+                (8192, _MatmulMConfig(128, 256, 8, 3)),
+            ),
+        ),
+        (9216, 3840): _MatmulShapeConfig(  # Gemma-4-12B qkv_proj (full)
+            block_k=64,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 128, 8, 5)),
+                (32, _MatmulMConfig(32, 128, 4, 5)),
+                (64, _MatmulMConfig(64, 128, 4, 5)),
+                (128, _MatmulMConfig(128, 128, 4, 5)),
+                (256, _MatmulMConfig(128, 256, 8, 4, group_m=1)),
+                (512, _MatmulMConfig(128, 128, 4, 5)),
+                (8192, _MatmulMConfig(128, 256, 8, 3)),
+            ),
+        ),
+        (3840, 4096): _MatmulShapeConfig(  # Gemma-4-12B o_proj (sliding)
+            block_k=128,
+            m_buckets=(
+                (8, _MatmulMConfig(16, 64, 4, 5, group_m=4)),
+                (16, _MatmulMConfig(16, 32, 4, 5)),
+                (32, _MatmulMConfig(16, 64, 4, 5, group_m=4)),
+                (128, _MatmulMConfig(64, 64, 4, 5)),
+                (256, _MatmulMConfig(64, 128, 4, 4)),
+                (8192, _MatmulMConfig(128, 128, 4, 3)),
+            ),
+        ),
+        (3840, 8192): _MatmulShapeConfig(  # Gemma-4-12B o_proj (full)
+            block_k=128,
+            m_buckets=(
+                (32, _MatmulMConfig(16, 64, 4, 5)),
+                (128, _MatmulMConfig(64, 64, 4, 5, group_m=4)),
+                (256, _MatmulMConfig(64, 128, 4, 4, group_m=4)),
+                (8192, _MatmulMConfig(128, 128, 4, 3)),
+            ),
+        ),
+        (30720, 3840): _MatmulShapeConfig(  # Gemma-4-12B gate_up_proj
+            block_k=64,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 128, 8, 5)),
+                (32, _MatmulMConfig(32, 128, 4, 5)),
+                (64, _MatmulMConfig(64, 128, 4, 5)),
+                (128, _MatmulMConfig(64, 256, 4, 5, group_m=4)),
+                (8192, _MatmulMConfig(128, 256, 8, 4)),
+            ),
+        ),
+        (3840, 15360): _MatmulShapeConfig(  # Gemma-4-12B down_proj
+            block_k=128,
+            m_buckets=(
+                (4, _MatmulMConfig(16, 64, 4, 5)),
+                (16, _MatmulMConfig(16, 32, 4, 5)),
+                (32, _MatmulMConfig(16, 64, 4, 5)),
+                (128, _MatmulMConfig(64, 64, 4, 5)),
+                (256, _MatmulMConfig(64, 128, 4, 4)),
+                (8192, _MatmulMConfig(128, 128, 4, 3)),
+            ),
+        ),
+        (262144, 3840): _MatmulShapeConfig(  # Gemma-4-12B lm_head
+            block_k=64,
+            m_buckets=(
+                (8, _MatmulMConfig(16, 128, 8, 5)),
+                (32, _MatmulMConfig(32, 128, 4, 5)),
+                (96, _MatmulMConfig(64, 256, 4, 5)),
+                (8192, _MatmulMConfig(128, 256, 8, 4)),
             ),
         ),
     },
@@ -1330,6 +1484,10 @@ _BATCH_INVARIANT_MOE_CONFIGS: dict[
     ),
     # Qwen3-30B-A3B (bf16), TP=1
     ("blackwell", None, None, 128, 768, 2048): _MoEConfig(64, 128, 64, 4, 3),
+    # Qwen3-30B-A3B-FP8, TP=1
+    ("blackwell", "fp8_w8a8", (128, 128), 128, 768, 2048): _MoEConfig(
+        64, 128, 128, 4, 4
+    ),
 }
 
 # Shapes without a tuned entry keep this fixed config.
@@ -1405,7 +1563,7 @@ def _get_matmul_config(
         "BLOCK_SIZE_M": m_config.block_m,
         "BLOCK_SIZE_N": m_config.block_n,
         "BLOCK_SIZE_K": shape_config.block_k,
-        "GROUP_SIZE_M": 8,
+        "GROUP_SIZE_M": m_config.group_m,
         "num_warps": m_config.num_warps,
         "num_stages": m_config.num_stages,
     }

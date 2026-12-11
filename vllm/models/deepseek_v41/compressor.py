@@ -285,6 +285,10 @@ class DeepseekCompressor(nn.Module):
     indexer K kernels, which the attention layer can schedule concurrently.
     """
 
+    # ROCm DeepSeek-V4.1 amd_kernels route `compressor` (amd/akr_attn), set at
+    # load
+    akr: Any = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -305,7 +309,6 @@ class DeepseekCompressor(nn.Module):
         self.compress_ratio = compress_ratio
         self.hidden_size = hidden_size
         self.head_dim = head_dim
-        self.rotate = rotate
         self.prefix = prefix
         self.k_cache_prefix = k_cache_prefix
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
@@ -369,6 +372,13 @@ class DeepseekCompressor(nn.Module):
         attn_metadata = get_forward_context().attn_metadata
         if not isinstance(attn_metadata, dict):
             return None
+        if self.akr is not None:
+            from vllm.models.deepseek_v41.amd import akr_attn
+
+            # amd_kernels route `compressor` (attention.compressor_insert): one
+            # launch saves the state and inserts the main and indexer keys
+            if akr_attn.compress_insert(self, kv_score, positions, attn_metadata):
+                return None
 
         prev_rows = prev_row_indices = ring_write_slots = None
         if self.state_cache is None:
