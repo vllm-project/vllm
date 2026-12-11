@@ -500,7 +500,7 @@ class HiSparseConnectorWorker:
             # metadata; each microbatch prepares its own during the forward.
             if num_tokens == 0:
                 return
-            device = self.cache_handles[0].view.cache.device
+            device = self._block_row_offsets.device
             step = _microbatched_step_metadata(num_tokens, num_reqs, device)
             attn_metadata = {name: step for name, _ in self._group_leaders}
         for layer_name, handle in self._group_leaders:
