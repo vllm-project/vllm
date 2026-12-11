@@ -227,14 +227,18 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             head_size_v=0,  # all 4 streams packed into head_size
             dtype=self._dtype,
         )
+        # One launch writes the current tokens' conv inputs and reads the
+        # earlier ones (see `ops/sconv.py`): no hits on blocks other requests
+        # fill in the same step.
         if self.sparse_history and _supports_sparse_history(vllm_config):
             return ShortConvStateManager.layer_config(
                 spec,
                 sliding_window=self.sliding_window,
+                same_step_hits=False,
                 num_speculative_tokens=vllm_config.num_speculative_tokens,
                 max_in_flight_steps=vllm_config.max_concurrent_batches,
                 num_lookahead_tokens=vllm_config.num_lookahead_tokens,
             )
         return SlidingWindowManager.layer_config(
-            spec, sliding_window=self.sliding_window
+            spec, sliding_window=self.sliding_window, same_step_hits=False
         )
