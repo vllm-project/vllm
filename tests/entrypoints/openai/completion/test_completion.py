@@ -854,6 +854,14 @@ async def test_echo_logprob_completion(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "server",
+    # The Rust frontend keeps the prompt in `text` under echo, so pin the
+    # Python renderer for this `return_token_ids` contract.
+    [(MODEL_NAME, {"VLLM_USE_RUST_FRONTEND": "0"})],
+    indirect=True,
+    ids=["python"],
+)
+@pytest.mark.parametrize(
     "model_name",
     [MODEL_NAME],
 )

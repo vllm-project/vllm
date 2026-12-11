@@ -224,15 +224,10 @@ async def test_comparison_with_prompt_logprobs_and_logprobs(server):
                 token_id = int(token_str.removeprefix("token_id:"))
                 logprobs_token_ids.append(token_id)
 
-        # When echo=True, the logprobs include both prompt and response tokens
-        # The token_ids field should match the suffix of response portion
-        # The prompt_token_ids should match the prompt portion
-        assert len(completion.choices[0].token_ids) < len(logprobs_token_ids)
-        response_token_ids_length = len(completion.choices[0].token_ids)
-        assert (
-            logprobs_token_ids[-response_token_ids_length:]
-            == completion.choices[0].token_ids
-        )
+        # With return_token_ids the prompt is reported as prompt_token_ids and
+        # left out of text, so the logprobs cover the generated tokens only and
+        # line up with token_ids one to one.
+        assert logprobs_token_ids == completion.choices[0].token_ids
 
         # Verify tokenizer consistency
         tokenizer = get_tokenizer(tokenizer_name=MODEL_NAME)
