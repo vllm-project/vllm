@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="382" viewBox="0 0 920 382" font-family="Roboto, 'Helvetica Neue', Arial, sans-serif">
+<defs>
+<pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+<rect width="6" height="6" fill="#eef0f2"/>
+<line x1="0" y1="0" x2="0" y2="6" stroke="#a4acb6" stroke-width="1.5"/>
+</pattern>
+<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+<path d="M 0 0 L 10 5 L 0 10 z" fill="#59636e"/>
+</marker>
+</defs>
+<text x="20" y="22" font-size="14" text-anchor="start" font-weight="bold" fill="#1f2328">Layer-outermost layout (e.g. LBHNC)</text>
+<text x="280.0" y="46" font-size="13" text-anchor="middle" font-weight="normal" fill="#59636e">slab 0</text>
+<text x="460.0" y="46" font-size="13" text-anchor="middle" font-weight="normal" fill="#59636e">slab 1</text>
+<text x="640.0" y="46" font-size="13" text-anchor="middle" font-weight="normal" fill="#59636e">slab 2</text>
+<text x="820.0" y="46" font-size="13" text-anchor="middle" font-weight="normal" fill="#59636e">slab 3</text>
+<text x="20" y="76" font-size="13" text-anchor="start" font-weight="normal" fill="#1f2328">region 0</text>
+<text x="20" y="93" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">attn.0, mamba.0</text>
+<rect x="190" y="56" width="180" height="46" rx="0" fill="url(#hatch)" stroke="#8c959f" stroke-width="1.0"/>
+<rect x="370.0" y="56" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="392.5" y="83.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">4</text>
+<rect x="415.0" y="56" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="437.5" y="83.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">5</text>
+<rect x="460.0" y="56" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="482.5" y="83.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">6</text>
+<rect x="505.0" y="56" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="527.5" y="83.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">7</text>
+<rect x="550.0" y="56" width="167.0" height="46" rx="0" fill="#d8c9f0" stroke="#8c959f" stroke-width="1.0"/>
+<text x="633.5" y="83.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">state 2</text>
+<rect x="717" y="56" width="13" height="46" rx="0" fill="url(#hatch)" stroke="#8c959f" stroke-width="1.0"/>
+<rect x="730.0" y="56" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="752.5" y="83.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">12</text>
+<rect x="775.0" y="56" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="797.5" y="83.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">13</text>
+<rect x="820.0" y="56" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="842.5" y="83.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">14</text>
+<rect x="865.0" y="56" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="887.5" y="83.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">15</text>
+<rect x="190" y="56" width="180" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<rect x="370" y="56" width="180" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<rect x="550" y="56" width="180" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<rect x="730" y="56" width="180" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="924" y="83" font-size="13" text-anchor="start" font-weight="normal" fill="#59636e">…</text>
+<text x="20" y="130" font-size="13" text-anchor="start" font-weight="normal" fill="#1f2328">region 1</text>
+<text x="20" y="147" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">attn.1, mamba.1</text>
+<rect x="190" y="110" width="180" height="46" rx="0" fill="url(#hatch)" stroke="#8c959f" stroke-width="1.0"/>
+<rect x="370.0" y="110" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="392.5" y="137.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">4</text>
+<rect x="415.0" y="110" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="437.5" y="137.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">5</text>
+<rect x="460.0" y="110" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="482.5" y="137.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">6</text>
+<rect x="505.0" y="110" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="527.5" y="137.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">7</text>
+<rect x="550.0" y="110" width="167.0" height="46" rx="0" fill="#d8c9f0" stroke="#8c959f" stroke-width="1.0"/>
+<text x="633.5" y="137.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">state 2</text>
+<rect x="717" y="110" width="13" height="46" rx="0" fill="url(#hatch)" stroke="#8c959f" stroke-width="1.0"/>
+<rect x="730.0" y="110" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="752.5" y="137.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">12</text>
+<rect x="775.0" y="110" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="797.5" y="137.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">13</text>
+<rect x="820.0" y="110" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="842.5" y="137.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">14</text>
+<rect x="865.0" y="110" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="887.5" y="137.5" font-size="13" text-anchor="middle" font-weight="normal" fill="#1f2328">15</text>
+<rect x="190" y="110" width="180" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<rect x="370" y="110" width="180" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<rect x="550" y="110" width="180" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<rect x="730" y="110" width="180" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="924" y="137" font-size="13" text-anchor="start" font-weight="normal" fill="#59636e">…</text>
+<text x="20" y="192" font-size="12.5" text-anchor="start" font-weight="normal" fill="#59636e">Slab s is the same slice of every region. Full-attention block b is in slab b // 4; Mamba block b is slab b.</text>
+<text x="20" y="234" font-size="14" text-anchor="start" font-weight="bold" fill="#1f2328">Block-outermost layout (e.g. BLHNC)</text>
+<text x="235" y="258" font-size="12" text-anchor="middle" font-weight="normal" fill="#59636e">block 4</text>
+<rect x="190.0" y="266" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="212.5" y="293.5" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">attn.0</text>
+<rect x="235.0" y="266" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="257.5" y="293.5" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">attn.1</text>
+<rect x="190" y="266" width="90" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="325" y="258" font-size="12" text-anchor="middle" font-weight="normal" fill="#59636e">block 5</text>
+<rect x="280.0" y="266" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="302.5" y="293.5" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">attn.0</text>
+<rect x="325.0" y="266" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="347.5" y="293.5" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">attn.1</text>
+<rect x="280" y="266" width="90" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="415" y="258" font-size="12" text-anchor="middle" font-weight="normal" fill="#59636e">block 6</text>
+<rect x="370.0" y="266" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="392.5" y="293.5" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">attn.0</text>
+<rect x="415.0" y="266" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="437.5" y="293.5" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">attn.1</text>
+<rect x="370" y="266" width="90" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="505" y="258" font-size="12" text-anchor="middle" font-weight="normal" fill="#59636e">block 7</text>
+<rect x="460.0" y="266" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="482.5" y="293.5" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">attn.0</text>
+<rect x="505.0" y="266" width="45.0" height="46" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="527.5" y="293.5" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">attn.1</text>
+<rect x="460" y="266" width="90" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="730" y="258" font-size="12" text-anchor="middle" font-weight="normal" fill="#59636e">block 2</text>
+<rect x="550.0" y="266" width="167.0" height="46" rx="0" fill="#d8c9f0" stroke="#8c959f" stroke-width="1.0"/>
+<text x="633.5" y="293.5" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">mamba.0</text>
+<rect x="717.0" y="266" width="167.0" height="46" rx="0" fill="#d8c9f0" stroke="#8c959f" stroke-width="1.0"/>
+<text x="800.5" y="293.5" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">mamba.1</text>
+<rect x="884" y="266" width="26" height="46" rx="0" fill="url(#hatch)" stroke="#8c959f" stroke-width="1.0"/>
+<rect x="190" y="266" width="360" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<rect x="550" y="266" width="360" height="46" rx="0" fill="none" stroke="#1f2328" stroke-width="1.2"/>
+<text x="370" y="332" font-size="13" text-anchor="middle" font-weight="normal" fill="#59636e">slab 1</text>
+<text x="730" y="332" font-size="13" text-anchor="middle" font-weight="normal" fill="#59636e">slab 2</text>
+<rect x="20" y="355" width="14" height="14" rx="0" fill="#b9d7f2" stroke="#8c959f" stroke-width="1.0"/>
+<text x="40" y="366" font-size="12.5" text-anchor="start" font-weight="normal" fill="#59636e">full attention</text>
+<rect x="166.8" y="355" width="14" height="14" rx="0" fill="#d8c9f0" stroke="#8c959f" stroke-width="1.0"/>
+<text x="186.8" y="366" font-size="12.5" text-anchor="start" font-weight="normal" fill="#59636e">Mamba</text>
+<rect x="248.8" y="355" width="14" height="14" rx="0" fill="url(#hatch)" stroke="#8c959f" stroke-width="1.0"/>
+<text x="268.8" y="366" font-size="12.5" text-anchor="start" font-weight="normal" fill="#59636e">padding, or never allocated</text>
+</svg>
