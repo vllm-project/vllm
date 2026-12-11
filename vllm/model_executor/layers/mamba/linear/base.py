@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
+from dataclasses import replace
+
 import torch
 from transformers import PreTrainedConfig
 
@@ -18,6 +21,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 )
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import ComponentSpec, MambaSpec
 
 
 class LinearAttention(PluggableLayer, MambaBase):
@@ -64,3 +68,15 @@ class LinearAttention(PluggableLayer, MambaBase):
         return MambaStateShapeCalculator.linear_attention_state_shape(
             num_heads=self.num_heads, tp_size=self.tp_size, head_dim=self.head_dim
         )
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        spec = super().get_kv_cache_spec(vllm_config)
+        if spec.tp_replicated:
+            return spec
+        temporal = spec.shapes[0]
+        temporal_spec = ComponentSpec(
+            block_size=spec.block_size,
+            num_heads=temporal[0],
+            state_content_bytes=math.prod(temporal[1:]) * spec.dtypes[0].itemsize,
+        )
+        return replace(spec, component_specs=(("temporal", temporal_spec),))
