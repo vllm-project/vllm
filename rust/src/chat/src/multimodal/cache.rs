@@ -4,18 +4,17 @@
 //! Prepare multimodal items using the SHM processor cache.
 
 use std::collections::{HashMap, hash_map::Entry};
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use itertools::izip;
 use llm_multimodal::{Modality, PromptReplacement};
 #[cfg(test)]
 use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
-use vllm_mm_cache::UnsentHandles;
 
+#[cfg(test)]
+use super::MmProcessorCache;
 use super::{
-    MmCacheItem, MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia,
-    ResolvedPlaceholder,
+    MmCacheItem, MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, ResolvedPlaceholder,
 };
 use crate::error::Result;
 
@@ -26,8 +25,8 @@ impl MultimodalModelInfo {
     pub(super) fn mm_cache_for<'a>(
         &self,
         modality: Modality,
-        cache: Option<&'a MmProcessorCache>,
-    ) -> Option<&'a MmProcessorCache> {
+        cache: Option<&'a MmCachePins>,
+    ) -> Option<&'a MmCachePins> {
         let cache = cache?;
         if modality == Modality::Image
             && self.image.as_ref().is_some_and(|image| {
@@ -45,7 +44,7 @@ impl MultimodalModelInfo {
         modality: Modality,
         placeholder: &ResolvedPlaceholder,
         sources: Vec<(Source, String)>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
         compute: impl AsyncFnOnce(
             Vec<(Source, String)>,
         ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>,
@@ -64,10 +63,8 @@ impl MultimodalModelInfo {
         let mut pending = Vec::new();
         let mut positions: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut content_misses = HashMap::<String, usize>::new();
-        let mut unsent = UnsentHandles::new(Some(cache));
         for (index, (media, key)) in sources.into_iter().enumerate() {
             if let Some(MmCacheItem { data, replacement }) = cache.get_cached(&key) {
-                unsent.push(&key, &data);
                 slots[index] = Some((replacement, PreparedItem { data, mm_hash: key }));
                 continue;
             }
@@ -93,14 +90,12 @@ impl MultimodalModelInfo {
             for ((first, duplicates), replacement, mut item) in
                 izip!(positions, replacements, items)
             {
-                let occurrences = NonZeroUsize::MIN.saturating_add(duplicates.len());
                 let MmCacheItem { data, replacement } = cache.put_or_inline(
                     &item.mm_hash,
                     MmCacheItem {
                         data: item.data,
                         replacement: Arc::new(replacement),
                     },
-                    occurrences,
                 );
                 item.data = data;
                 for index in duplicates {
@@ -109,7 +104,6 @@ impl MultimodalModelInfo {
                 slots[first] = Some((replacement, item));
             }
         }
-        unsent.disarm();
         let (replacements, items) =
             slots.into_iter().map(|slot| slot.expect("one result per media item")).unzip();
         Ok(PreparedMedia {
@@ -188,14 +182,13 @@ pub(super) mod tests {
 
     #[test]
     fn duplicate_put_preserves_cached_replacement_and_address() {
-        let cache = test_shm_cache();
+        let pins = test_shm_cache().pins();
         let MmCacheItem {
             data: sent,
             replacement,
-        } = cache.put_or_inline(
+        } = pins.put_or_inline(
             "uuid:uuid-1",
             entry(test_item(11), Arc::new(test_replacement())),
-            NonZeroUsize::MIN,
         );
         assert!(is_address_item(&sent));
 
@@ -205,10 +198,9 @@ pub(super) mod tests {
         let MmCacheItem {
             data: inline,
             replacement: inline_replacement,
-        } = cache.put_or_inline(
+        } = pins.put_or_inline(
             "uuid:uuid-1",
             entry(test_item(22), Arc::clone(&other_replacement)),
-            NonZeroUsize::MIN,
         );
         assert_eq!(inline, test_item(22));
         assert!(Arc::ptr_eq(&inline_replacement, &other_replacement));
@@ -216,7 +208,7 @@ pub(super) mod tests {
         let Some(MmCacheItem {
             data: hit,
             replacement: cached_replacement,
-        }) = cache.get_cached("uuid:uuid-1")
+        }) = pins.get_cached("uuid:uuid-1")
         else {
             panic!("uuid-1 should be cached");
         };
@@ -226,12 +218,11 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn cold_content_duplicates_share_one_result_in_request_order() {
-        let cache = test_shm_cache();
-        let hot = cache
+        let pins = test_shm_cache().pins();
+        let hot = pins
             .put_or_inline(
                 "content:hot",
                 entry(test_item(0), Arc::new(test_replacement())),
-                NonZeroUsize::MIN,
             )
             .data;
         let info = qwen3_vl_info();
@@ -247,7 +238,7 @@ pub(super) mod tests {
                 Modality::Image,
                 placeholder,
                 sources,
-                Some(&cache),
+                Some(&pins),
                 async |misses| {
                     assert_eq!(
                         misses.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
@@ -293,7 +284,7 @@ pub(super) mod tests {
             .unwrap(),
         );
         shm.set_n_readers(1);
-        let prepare = async |cache: Option<&MmProcessorCache>| {
+        let prepare = async |cache: Option<&MmCachePins>| {
             let media = MediaContentPart::ImageUrl {
                 max_long_side_pixel: None,
                 url: format!("data:image/png;base64,{TEST_PNG_BASE64}").into(),
@@ -313,7 +304,7 @@ pub(super) mod tests {
                 .unwrap();
             (tokens, features)
         };
-        assert_eq!(prepare(Some(&shm)).await, prepare(None).await);
+        assert_eq!(prepare(Some(&shm.pins())).await, prepare(None).await);
     }
 
     /// Both prepares fetch the image. The second one reuses the
@@ -337,7 +328,7 @@ pub(super) mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     None,
-                    Some(&shm),
+                    Some(&shm.pins()),
                 )
                 .await
                 .unwrap()
@@ -391,7 +382,7 @@ pub(super) mod tests {
 
     fn seed(
         info: &MultimodalModelInfo,
-        cache: &MmProcessorCache,
+        cache: &Arc<MmProcessorCache>,
         key: &str,
         m: Modality,
     ) -> (MmKwargsItem, u32) {
@@ -403,7 +394,7 @@ pub(super) mod tests {
         };
         let ph = info.placeholder_token(m).unwrap();
         let repl = Arc::new(PromptReplacement::repeated(m, ph, tok as i32, 2));
-        let sent = cache.put_or_inline(key, entry(test_item(1), repl), NonZeroUsize::MIN).data;
+        let sent = cache.pins().put_or_inline(key, entry(test_item(1), repl)).data;
         assert!(is_address_item(&sent));
         (sent, tok)
     }
@@ -412,10 +403,11 @@ pub(super) mod tests {
         info: &MultimodalModelInfo,
         parts: Vec<MediaContentPart>,
         tokens: &[u32],
-        cache: Option<&MmProcessorCache>,
+        cache: Option<&Arc<MmProcessorCache>>,
     ) -> Result<MmFeatures> {
         let mut tokens = tokens.to_vec();
-        info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, cache)
+        let pins = cache.map(|cache| cache.pins());
+        info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, pins.as_ref())
             .await
     }
 
@@ -603,141 +595,5 @@ pub(super) mod tests {
         assert!(
             matches!(&parts[1], MediaContentPart::AudioUrl { url, uuid } if url.as_str() == "data:audio/wav;base64," && uuid.is_none())
         );
-    }
-
-    fn tight_shm_cache(data_buffer_size: usize) -> MmProcessorCache {
-        let cache = MmProcessorCache::create(vllm_mm_cache::MmCacheConfig {
-            shm_name: vllm_mm_cache::MmCacheConfig::unique_shm_name(),
-            data_buffer_size,
-            max_object_size: data_buffer_size,
-        })
-        .expect("tight shm cache");
-        cache.set_n_readers(1);
-        cache
-    }
-
-    #[tokio::test]
-    async fn prepare_media_failure_releases_earlier_hit_handles() {
-        let shm = tight_shm_cache(96);
-        let stored = shm
-            .put_or_inline(
-                "content:hot",
-                entry(test_item(1), Arc::new(test_replacement())),
-                NonZeroUsize::MIN,
-            )
-            .data;
-        // Release the seed handout so only the failing request's hit could pin it.
-        UnsentHandles::new(Some(&shm)).push("content:hot", &stored);
-
-        let info = qwen3_vl_info();
-        let placeholder = &info.image.as_ref().unwrap().placeholder;
-        let err = info
-            .prepare_media(
-                Modality::Image,
-                placeholder,
-                vec![(0, "content:hot".into()), (1, "content:miss".into())],
-                Some(&shm),
-                async |_| Err(crate::error::Error::Multimodal("boom".into())),
-            )
-            .await
-            .err()
-            .expect("compute failure should propagate");
-        assert!(err.to_report_string().contains("boom"));
-
-        let stored = shm
-            .put_or_inline(
-                "content:new",
-                entry(test_item(2), Arc::new(test_replacement())),
-                NonZeroUsize::MIN,
-            )
-            .data;
-        assert!(is_address_item(&stored));
-        assert!(!shm.is_cached("content:hot") && shm.is_cached("content:new"));
-    }
-
-    #[tokio::test]
-    async fn failed_prepare_and_append_release_cached_image_handles() {
-        use vllm_engine_core_client::protocol::multimodal::{
-            MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmModality, PlaceholderRange,
-        };
-
-        // 2 MiB fits one ~1.5 MiB Float32 Qwen3-VL image at a time, so each stage
-        // proves the previous failure released its handle by evicting it.
-        let shm = tight_shm_cache(2 << 20);
-        let info = qwen3_vl_info();
-        let png_url = format!("data:image/png;base64,{TEST_PNG_BASE64}");
-        let img = |uuid: &str| img_url(png_url.clone(), Some(uuid));
-
-        // 1. Prompt expansion failure (missing image pad token).
-        assert!(prepare_with(&info, vec![img("expand")], &[1, 2], Some(&shm)).await.is_err());
-        assert!(shm.is_cached("uuid:expand"));
-
-        // 2. Cross-modality failure: raw fetch succeeds for both image & video,
-        // `prepare_images` evicts `expand` and caches `cross`, then `prepare_videos`
-        // fails to decode invalid video bytes -> `cross` is released.
-        let bad_video = vid_url(
-            format!("data:video/mp4;base64,{INVALID_B64}"),
-            None,
-            Some(1.0),
-        );
-        assert!(
-            prepare_with(
-                &info,
-                vec![img("cross"), bad_video],
-                &[1, QWEN3_IMAGE_PAD_ID, 2],
-                Some(&shm)
-            )
-            .await
-            .is_err()
-        );
-        assert!(!shm.is_cached("uuid:expand") && shm.is_cached("uuid:cross"));
-
-        // 3. `append_multimodal` failing in `validate_batching` (`keep_on_cpu` mismatch).
-        let mut features = vec![MmFeatureSpec {
-            identifier: "pre-0".into(),
-            modality: MmModality::Image,
-            mm_position: PlaceholderRange {
-                offset: 0,
-                length: 1,
-                is_embed: None,
-            },
-            data: Some(MmKwargsItem::from([(
-                "address".into(),
-                MmFieldElem {
-                    data: Some(MmKwargValue::Int(0)),
-                    field: MmField::Batched(MmBatchedField { keep_on_cpu: true }),
-                },
-            )])),
-            mm_hash: None,
-            is_metadata_only: false,
-        }];
-        let mut tokens = vec![QWEN3_IMAGE_PAD_ID, 1, QWEN3_IMAGE_PAD_ID];
-        let err = info
-            .append_multimodal(
-                &mut features,
-                vec![img("append")],
-                &mut tokens,
-                ModelDtype::Float32,
-                None,
-                Some(&shm),
-            )
-            .await
-            .unwrap_err();
-        assert!(err.to_report_string().contains("incompatible batching"));
-        assert!(!shm.is_cached("uuid:cross") && shm.is_cached("uuid:append"));
-
-        // 4. Subsequent valid request evicts `append` and caches in SHM.
-        let [feat] = prepare_with(
-            &info,
-            vec![img("ok")],
-            &[1, QWEN3_IMAGE_PAD_ID, 2],
-            Some(&shm),
-        )
-        .await
-        .unwrap()
-        .try_into()
-        .unwrap();
-        assert!(is_address_item(feat.data.as_ref().unwrap()));
-        assert!(!shm.is_cached("uuid:append") && shm.is_cached("uuid:ok"));
     }
 }

@@ -62,10 +62,12 @@ pub use self::registry::MultimodalRegistry;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 use self::tracker::{AsyncMultiModalTracker, RawMediaInput, TrackedRawMedia};
-use vllm_mm_cache::UnsentHandles;
 
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
+
+/// One request's pins on the [`MmProcessorCache`] items its media uses.
+pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
 
 /// One prepared media item as the SHM processor cache takes and returns it.
 ///
@@ -987,7 +989,7 @@ pub(crate) async fn finalize_rendered_prompt(
     info: Option<&MultimodalModelInfo>,
     model_dtype: ModelDtype,
     max_model_len: Option<usize>,
-    mm_cache: Option<&MmProcessorCache>,
+    mm_cache: Option<&MmCachePins>,
 ) -> Result<(Prompt, Option<MmFeatures>)> {
     let media_parts = extract_media_parts(request, rendered.media_order.as_deref())?;
     if media_parts.is_empty() {
@@ -1241,7 +1243,7 @@ impl MultimodalModelInfo {
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<()> {
         let start = features
             .iter()
@@ -1279,9 +1281,7 @@ impl MultimodalModelInfo {
             },
         })?;
 
-        let unsent = UnsentHandles::from_features(mm_cache, Some(&appended));
         preprocessed::validate_batching(features.iter().chain(&appended))?;
-        unsent.disarm();
 
         features.extend(appended.into_iter().map(|mut feature| {
             feature.mm_position.offset += start;
@@ -1311,7 +1311,7 @@ impl MultimodalModelInfo {
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<MmFeatures> {
         if media_parts.is_empty() {
             return Ok(Vec::new());
@@ -1340,32 +1340,25 @@ impl MultimodalModelInfo {
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<MmFeatures> {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
         let fetched = self.fetch_raw_media(media_parts, mm_cache).await?;
 
-        let mut unsent = UnsentHandles::new(mm_cache);
         let mut prepared = Vec::new();
-        let mut push = |media: PreparedMedia| {
-            for item in &media.items {
-                unsent.push(&item.mm_hash, &item.data);
-            }
-            prepared.push(media);
-        };
         if !fetched.images.is_empty() {
-            push(
+            prepared.push(
                 self.prepare_images(fetched.images, model_dtype, vision_context, mm_cache)
                     .await?,
             );
         }
         if !fetched.videos.is_empty() {
-            push(self.prepare_videos(fetched.videos, model_dtype, mm_cache).await?);
+            prepared.push(self.prepare_videos(fetched.videos, model_dtype, mm_cache).await?);
         }
         if !fetched.audios.is_empty() {
-            push(self.prepare_audios(fetched.audios, mm_cache).await?);
+            prepared.push(self.prepare_audios(fetched.audios, mm_cache).await?);
         }
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
@@ -1407,7 +1400,6 @@ impl MultimodalModelInfo {
                 media_parts_len
             );
         }
-        unsent.disarm();
         Ok(features)
     }
 
@@ -1438,7 +1430,7 @@ impl MultimodalModelInfo {
     async fn fetch_raw_media(
         &self,
         mut media_parts: Vec<MediaContentPart>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<TrackedRawMedia> {
         // Python's image loader composites transparent pixels over white
         // (`rgba_background_color`), except for a processor that handles the
@@ -2138,7 +2130,7 @@ mod tests {
         /// placeholder length and patch count.
         async fn prepare(
             info: &MultimodalModelInfo,
-            cache: &MmProcessorCache,
+            cache: &Arc<MmProcessorCache>,
             max_model_len: Option<usize>,
         ) -> (usize, usize) {
             let mut tokens = vec![11; 100];
@@ -2149,7 +2141,7 @@ mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     max_model_len,
-                    Some(cache),
+                    Some(&cache.pins()),
                 )
                 .await
                 .unwrap();

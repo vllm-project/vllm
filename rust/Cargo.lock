@@ -5404,6 +5404,7 @@ dependencies = [
  "uuid",
  "vllm-engine-core-client",
  "vllm-metrics",
+ "vllm-mm-cache",
  "zeromq",
 ]
 

@@ -693,6 +693,7 @@ async fn decision_reads_run_on_the_requested_data_parallel_rank() {
                 ..default_ready_response()
             },
             chatml_backend(true),
+            None,
             with_probed_decisions,
             generative_scoring_script(vec![vec![-0.1, -2.5]; 2], Arc::clone(&requests)),
         )

@@ -22,6 +22,7 @@ tracing.workspace = true
 uuid.workspace = true
 vllm-engine-core-client.workspace = true
 vllm-metrics.workspace = true
+vllm-mm-cache.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true

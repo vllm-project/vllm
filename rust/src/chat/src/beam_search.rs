@@ -38,7 +38,7 @@ impl ChatLlm {
             output_processors,
             prompt_text,
         } = (self.processor)
-            .prepare_with_mm_cache(
+            .prepare(
                 request,
                 params.beam_width,
                 self.text.request_processor(),

@@ -78,7 +78,6 @@ use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_llm::Llm;
 use vllm_metrics::{METRICS, RenderRequestType};
-use vllm_mm_cache::UnsentHandles;
 use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
 
 /// Chat request preparation shared by inference and render-only frontends.
@@ -162,7 +161,7 @@ impl ChatRequestProcessor {
         &self,
         request: &ChatRequest,
         rendered: RenderedPrompt,
-        mm_cache: Option<&multimodal::MmProcessorCache>,
+        mm_cache: Option<&multimodal::MmCachePins>,
     ) -> Result<(Prompt, Option<MmFeatures>)> {
         let media_is_empty = match &rendered.media_order {
             Some(media_order) => media_order.is_empty(),
@@ -190,6 +189,7 @@ impl ChatRequestProcessor {
         &self,
         media: multimodal::MultimodalInput,
         token_ids: &mut Vec<u32>,
+        mm_cache: Option<&multimodal::MmCachePins>,
     ) -> Result<Option<MmFeatures>> {
         if media.is_empty() {
             return Ok(None);
@@ -208,7 +208,7 @@ impl ChatRequestProcessor {
                 token_ids,
                 model_dtype,
                 self.max_model_len,
-                self.mm_processor_cache.as_deref(),
+                mm_cache,
             )
             .await?;
         }
@@ -221,7 +221,7 @@ impl ChatRequestProcessor {
     async fn prepare_text_request(
         &self,
         mut request: ChatRequest,
-        mm_cache: Option<&multimodal::MmProcessorCache>,
+        mm_cache: Option<&multimodal::MmCachePins>,
     ) -> Result<(TextRequest, Option<String>)> {
         // Stamp before rendering so render and tokenize count toward TTFT/e2e.
         let arrival_time = vllm_llm::current_unix_timestamp_secs();
@@ -294,32 +294,6 @@ impl ChatRequestProcessor {
         Ok(text_request)
     }
 
-    /// Prepare one chat request without submitting it to an engine.
-    ///
-    /// The returned text request is already tokenized: the output processors
-    /// are initialized from the final prompt token IDs and their grammar, if
-    /// any, is applied to the request before it is handed to `text_processor`
-    /// again for lowering. The prompt is rendered once; each of the `n`
-    /// samples gets its own output processor, since parsing is stateful.
-    ///
-    /// Media goes through the shm multimodal processor cache, if any, so the
-    /// prepared request must be submitted to the engine whose workers consume
-    /// its shm handles.
-    pub async fn prepare(
-        &self,
-        request: ChatRequest,
-        n: NonZeroU32,
-        text_processor: &TextRequestProcessor,
-    ) -> Result<PreparedChatRequest> {
-        self.prepare_with_mm_cache(
-            request,
-            n,
-            text_processor,
-            self.mm_processor_cache.as_deref(),
-        )
-        .await
-    }
-
     /// Like [`Self::prepare`], for a request returned to the client rather
     /// than submitted to the engine.
     ///
@@ -331,15 +305,26 @@ impl ChatRequestProcessor {
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
     ) -> Result<PreparedChatRequest> {
-        self.prepare_with_mm_cache(request, n, text_processor, None).await
+        self.prepare(request, n, text_processor, None).await
     }
 
-    async fn prepare_with_mm_cache(
+    /// Prepare one chat request without submitting it to an engine.
+    ///
+    /// The returned text request is already tokenized: the output processors
+    /// are initialized from the final prompt token IDs and their grammar, if
+    /// any, is applied to the request before it is handed to `text_processor`
+    /// again for lowering. The prompt is rendered once; each of the `n`
+    /// samples gets its own output processor, since parsing is stateful.
+    ///
+    /// Media goes through the request's pins on the shm multimodal processor
+    /// cache, if any, so the prepared request must be submitted before they
+    /// drop to the engine whose workers consume its shm handles.
+    pub async fn prepare(
         &self,
         mut request: ChatRequest,
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
-        mm_cache: Option<&multimodal::MmProcessorCache>,
+        mm_cache: Option<&multimodal::MmCachePins>,
     ) -> Result<PreparedChatRequest> {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
@@ -356,7 +341,6 @@ impl ChatRequestProcessor {
             })
             .collect::<Result<Vec<_>>>()?;
         let (mut text_request, prompt_text) = self.prepare_text_request(request, mm_cache).await?;
-        let unsent = UnsentHandles::from_features(mm_cache, text_request.mm_features.as_deref());
 
         // Initialize the output processors from the final prompt token IDs and
         // apply the output grammar to the request, if any. The processors of
@@ -382,7 +366,6 @@ impl ChatRequestProcessor {
                 }
             }
         }
-        unsent.disarm();
 
         Ok(PreparedChatRequest {
             text_request,
@@ -476,6 +459,12 @@ impl ChatLlm {
         self.processor.mm_processor_cache.as_deref()
     }
 
+    /// New pins on the shm multimodal processor cache, when enabled, for the
+    /// media of one request submitted to the engine.
+    pub fn mm_cache_pins(&self) -> Option<multimodal::MmCachePins> {
+        self.processor.mm_processor_cache.as_ref().map(|cache| cache.pins())
+    }
+
     /// Override the effective model dtype used for multimodal tensor encoding.
     pub fn with_model_dtype(mut self, model_dtype: ModelDtype) -> Self {
         self.processor.model_dtype = Some(model_dtype);
@@ -524,10 +513,13 @@ impl ChatLlm {
     /// both, raw content expands only the tokens after the last feature range.
     /// Inline features without an encoder input are marked metadata-only and
     /// need an engine that allows missing multimodal embeddings.
+    ///
+    /// Raw content goes through `mm_cache`, as in [`ChatRequestProcessor::prepare`].
     pub async fn prepare_media(
         &self,
         media: impl Into<multimodal::MultimodalInput>,
         token_ids: &mut Vec<u32>,
+        mm_cache: Option<&multimodal::MmCachePins>,
     ) -> Result<Option<MmFeatures>> {
         let mut media = media.into();
         // A language-model-only server has no multimodal processor, but an
@@ -544,7 +536,7 @@ impl ChatLlm {
             return Ok(Some(media.preprocessed));
         }
         self.check_encoder_inputs(&mut media.preprocessed)?;
-        self.processor.prepare_media(media, token_ids).await
+        self.processor.prepare_media(media, token_ids, mm_cache).await
     }
 
     /// Mark inline features without an encoder input as metadata-only, and
@@ -591,16 +583,15 @@ impl ChatLlm {
         // Like Python's `render_chat`, record successful renders: templating,
         // multimodal preprocessing, tokenization, and the prompt length check.
         let render_start = Instant::now();
+        let mm_cache = self.mm_cache_pins();
         let PreparedChatRequest {
             text_request,
             output_processors,
             prompt_text,
-        } = self.processor.prepare(request, n, self.text.request_processor()).await?;
+        } = (self.processor)
+            .prepare(request, n, self.text.request_processor(), mm_cache.as_ref())
+            .await?;
         let request_id = text_request.request_id.clone();
-        let unsent = UnsentHandles::from_features(
-            self.processor.mm_processor_cache.as_deref(),
-            text_request.mm_features.as_deref(),
-        );
         let prepared = self.text.request_processor().prepare(text_request)?;
         METRICS.renderer.observe_request_render_duration(
             self.served_model_name(),
@@ -608,7 +599,7 @@ impl ChatLlm {
             render_start.elapsed(),
         );
         let sampling = prepared.effective_sampling();
-        let decoded_streams = unsent.submit(self.text.generate_prepared_n(prepared, n)).await?;
+        let decoded_streams = self.text.generate_prepared_n(prepared, n).await?;
 
         output_processors
             .into_iter()

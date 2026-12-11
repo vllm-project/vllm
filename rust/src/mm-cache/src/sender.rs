@@ -9,8 +9,7 @@
 //! processes.
 
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use base64::Engine as _;
@@ -19,7 +18,7 @@ use parking_lot::Mutex;
 use tracing::{debug, warn};
 
 use super::serde::{serialize_mm_item_into, serialized_mm_item_len};
-use crate::Result;
+use crate::{Error, Result};
 use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmKwargValue, MmKwargsItem,
 };
@@ -69,6 +68,10 @@ impl<Local: Clone> MmCacheEntry for (MmKwargsItem, Local) {
 ///   of the data to avoid unnecessary IPC.
 ///
 /// - If the item is not in the cache, store the data in shared memory.
+///
+/// Requests get and put items through their [`MmCachePins`], and each engine
+/// request is counted with [`MmHandouts::hand_out`] as it is sent, since the
+/// workers read every handle once per engine request carrying it.
 ///
 /// Send + Sync, internally locked.
 pub struct MmProcessorShmCache<Entry: MmCacheEntry> {
@@ -125,29 +128,116 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         self.inner.lock().is_cached(hash)
     }
 
-    /// Bump the writer flag and return the entry with a signed address in place of its payload.
+    /// Start pinning the items one request gets or puts.
+    pub fn pins(self: &Arc<Self>) -> MmCachePins<Entry> {
+        MmCachePins {
+            cache: Arc::clone(self),
+            ids: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Clear the cache (used by /reset_mm_cache).
+    pub fn clear(&self) {
+        self.inner.lock().clear();
+    }
+
+    /// Number of cached multimodal items.
+    pub fn cached_len(&self) -> usize {
+        self.inner.lock().cached_len()
+    }
+
+    fn n_readers(&self) -> u32 {
+        self.n_readers.load(Ordering::Acquire)
+    }
+
+    /// Count every reader's read of the handle in the address item `item`, as
+    /// the engine's workers do for each scheduled request carrying it.
+    #[cfg(feature = "test-util")]
+    pub fn record_reads(&self, item: &MmKwargsItem) {
+        let Some(MmKwargValue::Int(address)) = item.get("address").and_then(|e| e.data.as_ref())
+        else {
+            panic!("not an address item: {item:?}");
+        };
+        self.inner.lock().record_reads(*address as usize);
+    }
+}
+
+/// Counts the shm handles in each engine request as it is sent, for the client
+/// that sends them without knowing the cache's entry type.
+pub trait MmHandouts: Send + Sync {
+    /// Count one read by every reader of each shm handle in `features`, as
+    /// the workers read it once for the engine request carrying `features`.
+    ///
+    /// A handle that does not name a cached item, such as one forged by a
+    /// client, fails the whole request and counts nothing: its read never
+    /// happens.
+    fn hand_out(&self, features: &[MmFeatureSpec]) -> Result<()>;
+}
+
+impl<Entry: MmCacheEntry> MmHandouts for MmProcessorShmCache<Entry>
+where
+    Entry::Local: Send,
+{
+    fn hand_out(&self, features: &[MmFeatureSpec]) -> Result<()> {
+        let mut inner = self.inner.lock();
+        let mut ids = Vec::new();
+        for (index, feature) in features.iter().enumerate() {
+            let Some(item) = feature.data.as_ref().filter(|item| item.contains_key("address"))
+            else {
+                continue;
+            };
+            match handle_of(item) {
+                Some((address, id, signature)) if inner.is_handle(address, id, &signature) => {
+                    ids.push(id);
+                }
+                _ => return Err(Error::InvalidHandle { index }),
+            }
+        }
+        for id in ids {
+            inner.hand_out(id);
+        }
+        Ok(())
+    }
+}
+
+/// The items one request gets from or puts into the cache, kept cached until
+/// the pins drop: after every engine request carrying their handles has been
+/// handed out, or the request failed before sending one.
+pub struct MmCachePins<Entry: MmCacheEntry> {
+    cache: Arc<MmProcessorShmCache<Entry>>,
+    /// Monotonic ids of the pinned items, one per pin.
+    ids: Mutex<Vec<u32>>,
+}
+
+impl<Entry: MmCacheEntry> MmCachePins<Entry> {
+    /// See [`MmProcessorShmCache::is_cached`].
+    pub fn is_cached(&self, hash: &str) -> bool {
+        self.cache.is_cached(hash)
+    }
+
+    /// Pin the item and return the entry with a signed address in place of its payload.
     pub fn get_cached(&self, hash: &str) -> Option<Entry> {
-        if self.n_readers() == 0 {
+        if self.cache.n_readers() == 0 {
             return None;
         }
         let (address, monotonic_id, signature, local) = {
-            let mut inner = self.inner.lock();
+            let mut inner = self.cache.inner.lock();
             let (address, monotonic_id, local) = inner.get_cached(hash)?;
             let signature = inner.make_signature(hash, address, monotonic_id);
             (address, monotonic_id, signature, local)
         };
+        self.ids.lock().push(monotonic_id);
         Some(Entry::from((
             address_as_item(address, monotonic_id, signature),
             local,
         )))
     }
 
-    /// Store the payload in SHM and return the entry with its signed address.
-    /// If it cannot be cached, return the original entry for inline sending.
-    ///
-    /// Each of the `occurrences` issues one handle signed over `hash`.
-    pub fn put_or_inline(&self, hash: &str, entry: Entry, occurrences: NonZeroUsize) -> Entry {
-        if self.n_readers() == 0 {
+    /// Store the payload in SHM, pin it, and return the entry with its signed
+    /// address. If it cannot be cached, return the original entry for inline
+    /// sending.
+    pub fn put_or_inline(&self, hash: &str, entry: Entry) -> Entry {
+        if self.cache.n_readers() == 0 {
             return entry;
         }
         let (item, local) = entry.into();
@@ -167,9 +257,9 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
 
         let stored_local = local.clone();
         let put_result = {
-            let mut inner = self.inner.lock();
+            let mut inner = self.cache.inner.lock();
             inner
-                .put_with(hash, payload_len, stored_local, occurrences, |buf| {
+                .put_with(hash, payload_len, stored_local, |buf| {
                     serialize_mm_item_into(&item, buf)
                 })
                 .map(|res| {
@@ -181,6 +271,7 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         };
         let item = match put_result {
             Ok(Ok((address, monotonic_id, signature))) => {
+                self.ids.lock().push(monotonic_id);
                 address_as_item(address, monotonic_id, signature)
             }
             Err(error) => {
@@ -195,7 +286,7 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
             // warn on the oversize case.
             Ok(Err(PutFailure::DuplicateKey)) => item,
             Ok(Err(PutFailure::Oversize)) => {
-                if !self.warned_oversize.swap(true, Ordering::Relaxed) {
+                if !self.cache.warned_oversize.swap(true, Ordering::Relaxed) {
                     warn!(
                         hash,
                         "mm_input too large to cache; \
@@ -216,143 +307,43 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         };
         Entry::from((item, local))
     }
+}
 
-    fn release_unsent(&self, handles: &[ShmHandle]) {
-        if handles.is_empty() {
+impl<Entry: MmCacheEntry> Drop for MmCachePins<Entry> {
+    fn drop(&mut self) {
+        let ids = self.ids.get_mut();
+        if ids.is_empty() {
             return;
         }
-        let mut inner = self.inner.lock();
-        for handle in handles {
-            inner.release_unsent(
-                &handle.key,
-                handle.address,
-                handle.monotonic_id,
-                &handle.signature,
-            );
+        let mut inner = self.cache.inner.lock();
+        for id in ids.drain(..) {
+            inner.untouch(id);
         }
     }
-
-    /// Clear the cache (used by /reset_mm_cache).
-    pub fn clear(&self) {
-        self.inner.lock().clear();
-    }
-
-    /// Number of cached multimodal items.
-    pub fn cached_len(&self) -> usize {
-        self.inner.lock().cached_len()
-    }
-
-    fn n_readers(&self) -> u32 {
-        self.n_readers.load(Ordering::Acquire)
-    }
 }
 
-struct ShmHandle {
-    key: String,
-    address: usize,
-    monotonic_id: u32,
-    signature: [u8; 32],
-}
-
-fn parse_handle(key: &str, item: &MmKwargsItem) -> Option<ShmHandle> {
-    let int = |name| match item.get(name)?.data.as_ref()? {
-        MmKwargValue::Int(v) => Some(*v),
+/// The `(address, monotonic_id, signature)` handle of an address item built
+/// by [`address_as_item`].
+fn handle_of(item: &MmKwargsItem) -> Option<(usize, u32, Vec<u8>)> {
+    let int = |key: &str| match item.get(key)?.data.as_ref()? {
+        MmKwargValue::Int(value) => Some(*value),
         _ => None,
     };
-    let address = usize::try_from(int("address")?).ok()?;
-    let monotonic_id = u32::try_from(int("monotonic_id")?).ok()?;
-    let MmKwargValue::List(sig) = item.get("signature")?.data.as_ref()? else {
+    let Some(MmKwargValue::List(signature)) = item.get("signature")?.data.as_ref() else {
         return None;
     };
-    if sig.len() != 32 {
-        return None;
-    }
-    let mut signature = [0u8; 32];
-    for (dst, val) in signature.iter_mut().zip(sig) {
-        let MmKwargValue::Int(byte) = val else {
-            return None;
-        };
-        *dst = u8::try_from(*byte).ok()?;
-    }
-    Some(ShmHandle {
-        key: key.to_string(),
-        address,
-        monotonic_id,
+    let signature = signature
+        .iter()
+        .map(|byte| match byte {
+            MmKwargValue::Int(byte) => u8::try_from(*byte).ok(),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    Some((
+        usize::try_from(int("address")?).ok()?,
+        u32::try_from(int("monotonic_id")?).ok()?,
         signature,
-    })
-}
-
-/// RAII guard releasing SHM writer handouts if a request fails before reaching
-/// the engine workers.
-pub struct UnsentHandles<'a, Entry: MmCacheEntry> {
-    cache: Option<&'a MmProcessorShmCache<Entry>>,
-    handles: Vec<ShmHandle>,
-}
-
-impl<'a, Entry: MmCacheEntry> UnsentHandles<'a, Entry> {
-    /// Start an empty guard backed by `cache` (a no-op when `None`).
-    pub fn new(cache: Option<&'a MmProcessorShmCache<Entry>>) -> Self {
-        Self {
-            cache,
-            handles: Vec::new(),
-        }
-    }
-
-    /// Guard all SHM handles present in `features` (no-op when `cache` is `None`).
-    pub fn from_features(
-        cache: Option<&'a MmProcessorShmCache<Entry>>,
-        features: Option<&[MmFeatureSpec]>,
-    ) -> Self {
-        let mut guard = Self::new(cache);
-        if cache.is_some() {
-            for feature in features.into_iter().flatten() {
-                if let (Some(key), Some(data)) = (feature.mm_hash.as_deref(), feature.data.as_ref())
-                {
-                    guard.push(key, data);
-                }
-            }
-        }
-        guard
-    }
-
-    /// Record an SHM handle from `item` if it is a cached address item.
-    pub fn push(&mut self, key: &str, item: &MmKwargsItem) {
-        if self.cache.is_some()
-            && let Some(handle) = parse_handle(key, item)
-        {
-            self.handles.push(handle);
-        }
-    }
-
-    /// Disarm the guard so its handles stay active for the caller or workers.
-    pub fn disarm(mut self) {
-        self.handles.clear();
-    }
-
-    /// Hand off handles to an async engine submission: releases on `Err`, keeps
-    /// them on `Ok` and if cancelled mid-await (so detached sends never race
-    /// with eviction).
-    pub async fn submit<T, E>(
-        mut self,
-        fut: impl Future<Output = std::result::Result<T, E>>,
-    ) -> std::result::Result<T, E> {
-        let handles = std::mem::take(&mut self.handles);
-        let result = fut.await;
-        if result.is_err()
-            && let Some(cache) = self.cache
-        {
-            cache.release_unsent(&handles);
-        }
-        result
-    }
-}
-
-impl<Entry: MmCacheEntry> Drop for UnsentHandles<'_, Entry> {
-    fn drop(&mut self) {
-        if let Some(cache) = self.cache {
-            cache.release_unsent(&self.handles);
-        }
-    }
+    ))
 }
 
 /// Build the tiny "address item" sent to the engine in place of the real
@@ -389,6 +380,7 @@ fn address_as_item(address: usize, monotonic_id: u32, signature: [u8; 32]) -> Mm
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vllm_engine_core_client::protocol::multimodal::{MmModality, PlaceholderRange};
     use vllm_engine_core_client::protocol::tensor::WireTensor;
 
     #[test]
@@ -402,13 +394,15 @@ mod tests {
     fn create_cache<Entry: MmCacheEntry>(
         data_buffer_size: usize,
         max_object_size: usize,
-    ) -> MmProcessorShmCache<Entry> {
-        MmProcessorShmCache::create(MmCacheConfig {
-            shm_name: MmCacheConfig::unique_shm_name(),
-            data_buffer_size,
-            max_object_size,
-        })
-        .unwrap()
+    ) -> Arc<MmProcessorShmCache<Entry>> {
+        Arc::new(
+            MmProcessorShmCache::create(MmCacheConfig {
+                shm_name: MmCacheConfig::unique_shm_name(),
+                data_buffer_size,
+                max_object_size,
+            })
+            .unwrap(),
+        )
     }
 
     fn item_with_tensor(elems: usize) -> MmKwargsItem {
@@ -423,26 +417,35 @@ mod tests {
         )])
     }
 
+    fn feature(item: &MmKwargsItem) -> MmFeatureSpec {
+        MmFeatureSpec {
+            data: Some(item.clone()),
+            modality: MmModality::Image,
+            identifier: String::new(),
+            mm_position: PlaceholderRange {
+                offset: 0,
+                length: 1,
+                is_embed: None,
+            },
+            mm_hash: None,
+            is_metadata_only: false,
+        }
+    }
+
+    /// Put `item` for one request that sends it once.
     fn put(
-        cache: &MmProcessorShmCache<(MmKwargsItem, ())>,
+        cache: &Arc<MmProcessorShmCache<(MmKwargsItem, ())>>,
         hash: &str,
         item: MmKwargsItem,
     ) -> MmKwargsItem {
-        cache.put_or_inline(hash, (item, ()), NonZeroUsize::MIN).0
+        let item = cache.pins().put_or_inline(hash, (item, ())).0;
+        cache.hand_out(&[feature(&item)]).unwrap();
+        item
     }
 
     /// The 32 signature bytes of an address item.
     fn signature_of(item: &MmKwargsItem) -> Vec<u8> {
-        let Some(MmKwargValue::List(signature)) = item["signature"].data.as_ref() else {
-            panic!("signature must be a list");
-        };
-        signature
-            .iter()
-            .map(|value| match value {
-                MmKwargValue::Int(byte) => u8::try_from(*byte).expect("signature byte"),
-                _ => panic!("signature bytes must be ints"),
-            })
-            .collect()
+        handle_of(item).expect("address item").2
     }
 
     #[test]
@@ -451,7 +454,7 @@ mod tests {
         let item = item_with_tensor(8);
 
         assert!(!cache.is_cached("hash-a"));
-        assert!(cache.get_cached("hash-a").is_none());
+        assert!(cache.pins().get_cached("hash-a").is_none());
 
         // The item comes back unchanged for inline sending.
         let returned = put(&cache, "hash-a", item.clone());
@@ -464,12 +467,10 @@ mod tests {
     fn put_returns_address_item_and_hit_returns_same_address() {
         let cache = create_cache(1 << 20, 1 << 16);
         cache.set_n_readers(2);
+        let pins = cache.pins();
 
-        let (address_item, metadata) = cache.put_or_inline(
-            "hash-a",
-            (item_with_tensor(8), "metadata"),
-            NonZeroUsize::MIN,
-        );
+        let (address_item, metadata) =
+            pins.put_or_inline("hash-a", (item_with_tensor(8), "metadata"));
         assert_eq!(metadata, "metadata");
         assert_eq!(address_item.len(), 3);
         assert_eq!(address_item["address"].data, Some(MmKwargValue::Int(0)));
@@ -485,11 +486,11 @@ mod tests {
         assert!(cache.is_cached("hash-a"));
         assert_eq!(cache.cached_len(), 1);
 
-        // Hit path bumps the writer flag and re-uses the address and signature.
-        let (hit_item, metadata) = cache.get_cached("hash-a").unwrap();
+        // Hit path re-uses the address and signature.
+        let (hit_item, metadata) = pins.get_cached("hash-a").unwrap();
         assert_eq!(metadata, "metadata");
         assert_eq!(hit_item, address_item);
-        assert!(cache.get_cached("hash-b").is_none());
+        assert!(pins.get_cached("hash-b").is_none());
     }
 
     #[test]
@@ -546,97 +547,48 @@ mod tests {
     }
 
     #[test]
-    fn unsent_handles_guard_releases_on_drop_and_err_retains_on_ok_cancel_and_forged() {
-        use std::future::{pending, ready};
-        use std::pin::pin;
-        use std::task::{Context, Poll, Waker};
+    fn pins_keep_an_item_until_they_drop() {
+        let cache = create_cache(160, 1 << 16);
+        cache.set_n_readers(1);
 
-        let cache = create_cache::<(MmKwargsItem, ())>(160, 1 << 16);
-        cache.set_n_readers(2);
-
-        // Inline items are ignored; put (2 occurrences) + hit = 3 handouts.
-        let (put_item, ()) = cache.put_or_inline(
-            "hash-a",
-            (item_with_tensor(8), ()),
-            NonZeroUsize::new(2).unwrap(),
+        // A request that never sends its item keeps it only while pinned.
+        let pins = cache.pins();
+        assert!(
+            pins.put_or_inline("hash-a", (item_with_tensor(8), ()))
+                .0
+                .contains_key("address")
         );
-        let (mut hit_item, ()) = cache.get_cached("hash-a").expect("hit");
-        // Address items carrying extra `keep_on_cpu` fields (`item.len() > 3`)
-        // must still parse and release cleanly.
-        hit_item.insert(
-            "image_grid_thw".to_string(),
-            MmFieldElem {
-                data: Some(MmKwargValue::Int(1)),
-                field: MmField::Batched(MmBatchedField { keep_on_cpu: true }),
-            },
-        );
-        let mut forged = put_item.clone();
-        if let Some(MmKwargValue::List(sig)) = forged.get_mut("signature").unwrap().data.as_mut() {
-            sig[0] = MmKwargValue::Int(match sig[0] {
-                MmKwargValue::Int(b) => b ^ 0xff,
-                _ => unreachable!(),
-            });
-        }
-        {
-            let mut g = UnsentHandles::new(Some(&cache));
-            g.push("hash-a", &item_with_tensor(8));
-            g.push("hash-a", &forged);
-        }
-        // Forged sig + inline item released nothing; disarm also retains.
-        {
-            let mut g = UnsentHandles::new(Some(&cache));
-            g.push("hash-a", &put_item);
-            g.disarm();
-        }
-        assert!(!put(&cache, "hash-b", item_with_tensor(8)).contains_key("address"));
+        let original = item_with_tensor(8);
+        assert_eq!(put(&cache, "hash-b", original.clone()), original);
 
-        // Dropping all 3 valid handles keeps hash-a cached and unblocks FIFO eviction.
-        {
-            let mut g = UnsentHandles::new(Some(&cache));
-            g.push("hash-a", &put_item);
-            g.push("hash-a", &put_item);
-            g.push("hash-a", &hit_item);
-        }
-        assert!(cache.is_cached("hash-a"));
-        assert!(put(&cache, "hash-b", item_with_tensor(8)).contains_key("address"));
+        drop(pins);
+        assert!(put(&cache, "hash-b", original).contains_key("address"));
         assert!(!cache.is_cached("hash-a"));
+    }
 
-        // submit(): Err releases, Ok commits, cancel mid-await retains.
-        let mut cx = Context::from_waker(Waker::noop());
-        let seed = || {
-            let c = create_cache::<(MmKwargsItem, ())>(160, 1 << 16);
-            c.set_n_readers(1);
-            let item = put(&c, "a", item_with_tensor(8));
-            (c, item)
-        };
-        let (c, item) = seed();
-        let mut g = UnsentHandles::new(Some(&c));
-        g.push("a", &item);
-        assert_eq!(
-            pin!(g.submit(ready(Err::<(), ()>(())))).poll(&mut cx),
-            Poll::Ready(Err(()))
+    #[test]
+    fn hand_out_rejects_a_forged_handle_without_counting_others() {
+        // Only one small item fits in the buffer.
+        let cache = create_cache(160, 1 << 16);
+        cache.set_n_readers(1);
+        let pins = cache.pins();
+        let item = pins.put_or_inline("hash-a", (item_with_tensor(8), ())).0;
+
+        let mut forged = item.clone();
+        forged.get_mut("monotonic_id").unwrap().data = Some(MmKwargValue::Int(1));
+        let inline = item_with_tensor(8);
+        let error = cache
+            .hand_out(&[feature(&item), feature(&inline), feature(&forged)])
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidHandle { index: 2 }),
+            "{error:?}"
         );
-        assert!(put(&c, "b", item_with_tensor(8)).contains_key("address"));
 
-        let (c, item) = seed();
-        let mut g = UnsentHandles::new(Some(&c));
-        g.push("a", &item);
-        assert_eq!(
-            pin!(g.submit(ready(Ok::<(), ()>(())))).poll(&mut cx),
-            Poll::Ready(Ok(()))
-        );
-        assert!(!put(&c, "b", item_with_tensor(8)).contains_key("address"));
-
-        let (c, item) = seed();
-        {
-            let mut g = UnsentHandles::new(Some(&c));
-            g.push("a", &item);
-            assert!(
-                pin!(g.submit(pending::<std::result::Result<(), ()>>()))
-                    .poll(&mut cx)
-                    .is_pending()
-            );
-        }
-        assert!(!put(&c, "b", item_with_tensor(8)).contains_key("address"));
+        // The valid handle was not counted either, so once unpinned it is
+        // reclaimed for the next item.
+        drop(pins);
+        assert!(put(&cache, "hash-b", inline).contains_key("address"));
+        assert!(!cache.is_cached("hash-a"));
     }
 }
