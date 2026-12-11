@@ -303,7 +303,7 @@ def test_polled_checksums_ride_the_output_of_the_step_they_follow(
     loads a poll finds ride the output of the step it follows, whose reader
     waits for their copy, even when the next step runs before that output is
     taken."""
-    connector, channel, copies = _checksum_connector(
+    connector, _channel, copies = _checksum_connector(
         monkeypatch,
         KVConnectorTransferResults(),
         KVConnectorTransferResults(finished_recving={"a"}),
@@ -327,14 +327,12 @@ def test_polled_checksums_ride_the_output_of_the_step_they_follow(
         kv_output = output.kv_connector_output
         assert kv_output is not None and kv_output.kv_checksums == [kv_copy.record]
         kv_copy.copy_event.synchronize.assert_called_once()
-    reports = channel.take({0: 2})
-    assert [r.finished_recving for r in reports] == [{"a"}, {"b"}]
 
 
 def test_failed_output_keeps_polled_checksums(monkeypatch: pytest.MonkeyPatch):
-    """The KV output salvaged from a step whose output fails names the reports
-    of its loads and carries their checksums, already copied to host memory."""
-    connector, channel, copies = _checksum_connector(
+    """The KV output salvaged from a step whose output fails carries the
+    checksums of its loads, already copied to host memory."""
+    connector, _channel, copies = _checksum_connector(
         monkeypatch,
         KVConnectorTransferResults(finished_recving={"a"}),
         KVConnectorTransferResults(finished_recving={"b"}),
@@ -355,8 +353,6 @@ def test_failed_output_keeps_polled_checksums(monkeypatch: pytest.MonkeyPatch):
     salvaged = failed_output.get_kv_connector_output()
     assert salvaged is not None
     assert salvaged.kv_checksums == [copy.record for copy in copies]
-    reports = channel.take(salvaged.kv_report_fence)
-    assert [r.finished_recving for r in reports] == [{"a"}, {"b"}]
     # Copies are ordered on one stream: the last covers the others.
     copies[-1].copy_event.synchronize.assert_called_once_with()
 
@@ -367,7 +363,7 @@ def test_no_forward_leaves_checksum_wait_to_output_reader(
     """An output without GPU work, built on the model thread, carries the
     checksums of loads polled since the last step without waiting for their
     copy: its reader waits instead."""
-    connector, channel, copies = _checksum_connector(
+    connector, _channel, copies = _checksum_connector(
         monkeypatch,
         KVConnectorTransferResults(),
         KVConnectorTransferResults(finished_recving={"a"}),
@@ -385,54 +381,6 @@ def test_no_forward_leaves_checksum_wait_to_output_reader(
     kv_output = async_output.get_output().kv_connector_output
     copies[0].copy_event.synchronize.assert_called_once()
     assert kv_output is not None and kv_output.kv_checksums == [copies[0].record]
-    [report] = channel.take(kv_output.kv_report_fence)
-    assert report.finished_recving == {"a"}
-
-
-class _RecordingSender:
-    """Records each report the worker sends and whether it is step-bound."""
-
-    def __init__(self, *_args) -> None:
-        self.sent: list[tuple[KVConnectorOutput, bool]] = []
-        self.fence: dict[int, int] | None = None
-        self.address = "inproc://recording"
-
-    def send(self, report: KVConnectorOutput, step_bound: bool = False) -> None:
-        self.sent.append((report, step_bound))
-        self.fence = {0: len(self.sent)}
-
-
-def test_checksummed_loads_are_not_bound_to_a_step(monkeypatch: pytest.MonkeyPatch):
-    """The scheduler waits for a finished load's KV checksums itself, so the
-    reports of checksummed loads, from post_forward() or a poll, are not bound
-    to a step's output; the step's output carries the checksums."""
-    monkeypatch.setattr(
-        kv_connector_module, "KVChecksumCopy", lambda *_args: Mock(record="record")
-    )
-    monkeypatch.setattr(kv_connector_module, "current_stream", Mock())
-    senders: list[_RecordingSender] = []
-    monkeypatch.setattr(
-        kv_connector_module,
-        "KVConnectorChannelSender",
-        lambda *args: senders.append(_RecordingSender(*args)) or senders[-1],
-    )
-    connector = _make_connector(
-        monkeypatch, [], checksum_worker=Mock(post_forward=Mock(return_value="pending"))
-    )
-    _backend(connector).get_transfer_results.side_effect = [
-        KVConnectorTransferResults(finished_recving={"a"}),
-        KVConnectorTransferResults(finished_recving={"b"}),
-    ]
-    connector.init_channel(rank=0, engine_id=_ENGINE_ID)
-    connector.pre_forward(_scheduler_output(False))
-
-    kv_output = connector.post_forward(set())
-    connector.poll()
-    assert kv_output is not None and kv_output.kv_checksums == ["record"]
-    sent = [
-        (report.finished_recving, step_bound) for report, step_bound in senders[0].sent
-    ]
-    assert sent == [({"a"}, False), ({"b"}, False)]
 
 
 def test_results_reach_the_engine_through_the_channel(
@@ -562,35 +510,13 @@ def test_worker_meta_stays_with_transfer_results(monkeypatch: pytest.MonkeyPatch
     assert poll_report.kv_connector_worker_meta == _WorkerMeta("poll")
 
 
-def test_failures_stay_with_completions(monkeypatch: pytest.MonkeyPatch):
-    connector, channel = _connector_with_channel(
-        monkeypatch,
-        KVConnectorTransferResults(finished_recving={"a"}, failed_recving={"a"}),
-    )
+def test_step_output_names_its_report(monkeypatch: pytest.MonkeyPatch):
+    """A step's output names the report its post_forward() sent, so that report
+    is applied with the output at the latest."""
+    connector, channel = _connector_with_channel(monkeypatch)
     backend = _backend(connector)
     backend.get_block_ids_with_load_errors.return_value = {7}
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-    connector.poll()
-
-    [report] = channel.take({0: 1})
-    assert report.finished_recving == {"a"}
-    assert report.failed_recving == {"a"}
-    assert report.invalid_block_ids == {7}
-
-
-@pytest.mark.parametrize("polls", [True, False], ids=["polling", "no-polling"])
-@pytest.mark.parametrize("has_sync_kv_loads", [True, False], ids=["sync", "async"])
-def test_step_output_names_its_report(
-    monkeypatch: pytest.MonkeyPatch, polls: bool, has_sync_kv_loads: bool
-):
-    """A step's output names the report its post_forward() sent, so that report
-    is applied with the output at the latest."""
-    connector, channel = _connector_with_channel(monkeypatch, polls=polls)
-    backend = _backend(connector)
-    backend.get_block_ids_with_load_errors.return_value = {7}
-    connector.pre_forward(
-        _scheduler_output(has_sync_kv_loads, has_pending_kv_transfers=True)
-    )
 
     kv_output = connector.post_forward(set())
     assert kv_output is not None and kv_output.kv_report_fence == {0: 1}

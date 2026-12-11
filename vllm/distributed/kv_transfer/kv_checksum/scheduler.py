@@ -159,10 +159,6 @@ class _Pending:
             self.missing_reason = "the producer's checksums are invalid"
             logger.debug("Invalid KV checksums for request %s: %s", req_id, e)
 
-    def reported(self, num_workers: int) -> bool:
-        """Whether every worker reported the request."""
-        return len(self.reports) >= num_workers
-
     def check_complete(self, num_workers: int) -> None:
         """Check that every worker reported the request.
 
@@ -170,7 +166,7 @@ class _Pending:
             _Unverified: If not.
 
         """
-        if not self.reported(num_workers):
+        if len(self.reports) < num_workers:
             raise _Unverified(
                 "not every worker reported its checksums",
                 f"{len(self.reports)} of {num_workers} workers reported",
@@ -360,6 +356,8 @@ class KVChecksumScheduler:
                     for _, block_ids in pending.blocks.groups.values()
                 )
             }
+        if not (self._held or kv_connector_output.finished_recving):
+            return
         finished: set[str] = set()
         held, self._held = self._held, set()
         for req_id in held | (kv_connector_output.finished_recving or set()):
@@ -367,7 +365,7 @@ class KVChecksumScheduler:
             if pending is None:
                 # Not checksummed, known to have failed, or its request finished.
                 finished.add(req_id)
-            elif not pending.reported(self._num_workers):
+            elif len(pending.reports) < self._num_workers:
                 # The workers' checksums follow their GPU work.
                 self._held.add(req_id)
             else:

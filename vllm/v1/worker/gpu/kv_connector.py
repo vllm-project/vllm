@@ -169,9 +169,7 @@ class ActiveKVConnector(KVConnector):
         self._last_bound_step = 0
         self._last_taker_step = 0
         # Copies of the KV checksums of loads found by polls, each with the step
-        # after whose post_forward() it was queued: that step's output carries
-        # it, or a later one if it was already taken; post_forward() takes them
-        # only for an output without a taker.
+        # after whose post_forward() it was queued.
         self._polled_checksums = deque[tuple[int, KVChecksumCopy]]()
         self._checksums_lock = threading.Lock()
         self._has_sync_loads = False
@@ -282,28 +280,25 @@ class ActiveKVConnector(KVConnector):
         output.kv_connector_worker_meta = (
             self.kv_connector.build_connector_worker_meta()
         )
-        kv_checksums = self._checksum(transfer_results, finished_req_ids)
-        copies: list[KVChecksumCopy] = []
-        if self._last_taker_step <= self._num_steps:
-            # Without a taker, this output carries the checksums of polled loads
-            # that no output has taken.
-            with self._checksums_lock:
-                copies = [kv_copy for _, kv_copy in self._polled_checksums]
-                self._polled_checksums.clear()
+        self._num_steps += 1
         if self._channel is not None:
-            self._num_steps += 1
-            report, output = output, KVConnectorOutput()
-            if not report.is_empty():
+            if not output.is_empty():
                 # Results of this step's sync loads are applied with its output.
-                self._channel.send(report, step_bound=has_sync_loads)
+                self._channel.send(output, step_bound=has_sync_loads)
                 if has_sync_loads:
                     self._last_bound_step = self._num_steps
+                output = KVConnectorOutput()
             output.kv_report_fence = self._channel.fence
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
         output.kv_cache_events = self.kv_connector.get_kv_connector_kv_cache_events()
         if self._mrope_position_deltas:
             output.mrope_position_deltas = self._mrope_position_deltas
             self._mrope_position_deltas = {}
+        copies: list[KVChecksumCopy] = []
+        if self._last_taker_step < self._num_steps:
+            # Without a taker, this output carries the polled loads' checksums.
+            copies = self._take_polled_checksums(self._num_steps)
+        kv_checksums = self._checksum(transfer_results, finished_req_ids)
         if kv_checksums is not None:
             copies.append(kv_checksums)
         if copies:
@@ -421,13 +416,7 @@ class ActiveKVConnector(KVConnector):
         )
         if polled:
             self.poll()
-        # Checksums of polled loads that no earlier output took ride this one,
-        # but not those queued after the next step's post_forward(), which
-        # follow that step's GPU work.
-        with self._checksums_lock:
-            taken = []
-            while self._polled_checksums and self._polled_checksums[0][0] <= step:
-                taken.append(self._polled_checksums.popleft()[1])
+        taken = self._take_polled_checksums(step)
         if not polled and not taken:
             return
         kv_output = output.kv_connector_output
@@ -441,6 +430,16 @@ class ActiveKVConnector(KVConnector):
             ]
             # Copies are ordered on one stream: the last covers the others.
             taken[-1].copy_event.synchronize()
+
+    def _take_polled_checksums(self, step: int) -> list[KVChecksumCopy]:
+        """Take the copies of polled loads' KV checksums that no earlier output
+        took, for `step`'s output: not those queued after a later step's
+        post_forward(), which follow that step's GPU work."""
+        with self._checksums_lock:
+            taken = []
+            while self._polled_checksums and self._polled_checksums[0][0] <= step:
+                taken.append(self._polled_checksums.popleft()[1])
+        return taken
 
     def _build_transfer_output(
         self, results: "KVConnectorTransferResults"
