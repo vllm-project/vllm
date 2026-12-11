@@ -556,7 +556,7 @@ class MuseSparkMoE(nn.Module):
             placeholder,
             usp.gather_bytes(a1, shard).view(torch.float4_e2m1fn_x2),
             usp.gather_bytes(a1_scale, shard).view(torch.float8_e8m0fnu),
-            self.experts.routed_experts._expert_map,
+            local_index=self.experts.routed_experts._expert_map,
         )
         return placeholder
 

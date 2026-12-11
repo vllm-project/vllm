@@ -205,6 +205,7 @@ def attach_prequant(
     x: torch.Tensor,
     a1: torch.Tensor,
     scale: torch.Tensor,
+    *,
     local_index: torch.Tensor | None = None,
 ) -> None:
     """Attach one pre-quantized MXFP4 row per row of `x` (FP4 `a1`, E8M0 `scale`)
