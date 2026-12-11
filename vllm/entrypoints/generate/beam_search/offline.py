@@ -278,8 +278,7 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
 
             active_beams = [all_beams[i] for i in active_indices]
             active_params: Sequence[SamplingParams | PoolingParams] = [
-                beam_entries[i][0]  # type: ignore[index]
-                for i in active_indices
+                entry[0] for entry in beam_entries if entry is not None
             ]
         else:
             active_indices = list(range(len(all_beams)))
