@@ -541,6 +541,70 @@ def test_prefill_seed_honors_padded_tail_block_stride():
     assert torch.all(backing[compact_offset : compact_offset + HEAD_DIM] == sentinel)
 
 
+def _guarded_tail(num_blocks, ring, num_guard_blocks, sentinel):
+    """A `num_blocks`-row tail cache followed by sentinel-filled guard rows, so
+    an out-of-range store lands in memory the test can inspect."""
+    backing = torch.full(
+        (num_blocks + num_guard_blocks, 2, ring, HEAD_DIM),
+        sentinel,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    return backing, backing[:num_blocks]
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="AMD kpool ops")
+def test_prefill_seed_skips_out_of_range_tail_block():
+    """A tail slot past the tail cache must not be stored."""
+    kpool, num_blocks, sentinel = 4, 3, -123.0
+    backing, tail = _guarded_tail(num_blocks, kpool, 4, sentinel)
+    blocks = [1, num_blocks, num_blocks + 2]
+    key = torch.randn(len(blocks), HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    score = torch.randn_like(key)
+    tail_slot = torch.tensor(
+        [b * kpool + 1 for b in blocks], dtype=torch.int64, device="cuda"
+    )
+
+    kpool_seed_tail_cache(tail, key, score, tail_slot, kpool, HEAD_DIM)
+    torch.accelerator.synchronize()
+
+    assert torch.equal(tail[1, 0, 1], key[0])
+    assert torch.equal(tail[1, 1, 1], score[0])
+    assert torch.all(backing[num_blocks:] == sentinel)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="AMD kpool ops")
+@pytest.mark.parametrize("completes", [False, True])
+def test_decode_update_skips_out_of_range_tail_block(completes):
+    """A decode tail slot past the tail cache must not be stashed, whether or
+    not its token also completes a pool."""
+    kpool, num_blocks, sentinel = 4, 3, -123.0
+    backing, tail = _guarded_tail(num_blocks, kpool, 4, sentinel)
+    kv = torch.zeros(4, PAGE_SIZE, HEAD_DIM + 4, dtype=torch.uint8, device="cuda")
+    blocks = [1, num_blocks + 1]
+    pos_value = kpool - 1 if completes else 1
+    pos = torch.full((2, 1), pos_value, dtype=torch.int32, device="cuda")
+    tail_slot = torch.tensor(
+        [[b * kpool + pos_value] for b in blocks], dtype=torch.int32, device="cuda"
+    )
+    slot_map = torch.full(
+        (2, 1), 0 if completes else -1, dtype=torch.int32, device="cuda"
+    )
+    slot_map[1, 0] = 1 if completes else -1
+    key = torch.randn(2, 1, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    score = torch.randn_like(key)
+    ape = torch.zeros(kpool, HEAD_DIM, dtype=torch.float32, device="cuda")
+
+    kpool_decode_update_and_maybe_write_cache_batched(
+        kv, tail, tail_slot, key, score, ape, slot_map, pos, kpool, HEAD_DIM
+    )
+    torch.accelerator.synchronize()
+
+    assert torch.equal(tail[1, 0, pos_value], key[0, 0])
+    assert torch.equal(tail[1, 1, pos_value], score[0, 0])
+    assert torch.all(backing[num_blocks:] == sentinel)
+
+
 @pytest.mark.parametrize(
     "case_id",
     [
@@ -733,3 +797,29 @@ def test_expand_pools_and_append_tail_in_place(rows, row_start):
     torch.testing.assert_close(buf[row_start:end], ref, rtol=0, atol=0)
     # Rows outside the slice are untouched.
     assert (buf[:row_start] == 7).all() and (buf[end:] == 7).all()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="AMD kpool ops")
+def test_expand_pools_and_append_tail_compiles_once_for_offset_positions():
+    """A prefill chunk's `positions[token_start:]` view is 16-byte aligned only
+    for an even token_start; both must share one compiled kernel."""
+    from vllm.models.glm5next.amd.ops.kpool_compress import (
+        _expand_pools_and_append_tail_kernel,
+        expand_pools_and_append_tail,
+    )
+
+    pool_size, n_groups, rows = 4, 512, 8
+    kernel_cache = _expand_pools_and_append_tail_kernel.device_caches[
+        torch.accelerator.current_device_index()
+    ][0]
+    kernel_cache.clear()
+    positions = torch.arange(4096, 4096 + rows + 3, dtype=torch.int64, device="cuda")
+    pool_ids = torch.zeros(rows, n_groups, dtype=torch.int32, device="cuda")
+    for token_start in (0, 1, 2, 3):
+        expand_pools_and_append_tail(
+            pool_ids,
+            positions[token_start : token_start + rows],
+            pool_size,
+            seq_len_offset=1,
+        )
+        assert len(kernel_cache) == 1, f"recompiled at token_start={token_start}"

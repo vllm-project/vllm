@@ -75,21 +75,19 @@ def get_sliding_window_size_in_chunks(
 def use_replicated_offload_layout(
     vllm_config: "VllmConfig", kv_tp_replicas: int
 ) -> bool:
-    """Whether the TP ranks can share one CPU copy of KV that is identical
-    across `kv_tp_replicas` consecutive ranks."""
+    """Whether the TP ranks on a host can share one CPU copy of KV that is
+    identical across `kv_tp_replicas` consecutive ranks."""
     parallel_config = vllm_config.parallel_config
     return (
         vllm_config.model_config.use_mla
-        and parallel_config.tensor_parallel_size > 1
         and kv_tp_replicas == parallel_config.tensor_parallel_size
-        # Safe MVP boundary: TP-only, no other parallel axes.
+        # The offloaded KV must be replicated across the entire TP group.
         and parallel_config.pipeline_parallel_size == 1
         and parallel_config.prefill_context_parallel_size == 1
         and parallel_config.decode_context_parallel_size == 1
         and parallel_config.world_size == parallel_config.tensor_parallel_size
-        # Shared /dev/shm mmap layout is single-node mp only.
         and parallel_config.distributed_executor_backend == "mp"
-        and parallel_config.nnodes_within_dp == 1
+        and parallel_config.local_world_size > 1
     )
 
 
@@ -190,6 +188,12 @@ def build_offloading_config(
         # so its size is the total, not a per-tensor share.
         total_gpu_kv_bytes = kv_cache_config.kv_cache_tensors[0].size
         worker_kv_bytes_per_block = total_gpu_kv_bytes // kv_cache_config.num_blocks
+        # The scheduler and every worker size CPU chunks by the pipeline stage
+        # with the largest blocks, so their chunk counts and row layouts match.
+        worker_kv_bytes_per_block = max(
+            (stage.bytes_per_block for stage in kv_cache_config.pipeline_stages),
+            default=worker_kv_bytes_per_block,
+        )
     elif kv_cache_config.num_blocks > 0:
         worker_kv_bytes_per_block = sum(
             group.page_size_bytes for _, group in selected_groups
@@ -252,7 +256,17 @@ def build_offloading_config(
             and parallel_config.world_size == tp_size
         )
 
+    canonical_kv_replicas = 1
     if canonical_layout:
+        total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
+        if is_parallelism_agnostic and all(
+            not isinstance(spec, MLAAttentionSpec)
+            for _, group in selected_groups
+            for spec in group.kv_cache_specs.values()
+        ):
+            canonical_kv_replicas = max(
+                1, parallel_config.tensor_parallel_size // total_kv_heads
+            )
         replicated_layout = (
             is_parallelism_agnostic
             and all(
@@ -279,7 +293,7 @@ def build_offloading_config(
     if (
         kv_cache_config.hisparse_host_num_blocks is not None
         and hisparse_config is not None
-        and hisparse_config.host_pool_gib is not None
+        and hisparse_config.auto_total_host_mem_gib is not None
     ):
         # Hold as many tokens as the HiSparse host pool, whose budget it shares.
         (source_group,) = (
@@ -322,6 +336,7 @@ def build_offloading_config(
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
         default_num_blocks=default_num_blocks,
     )

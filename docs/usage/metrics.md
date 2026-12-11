@@ -48,7 +48,7 @@ The following metrics are exposed:
 ## HiSparse KV Connector Metrics
 
 These metrics are exposed when HiSparse is enabled, through
-`hisparse_config.host_pool_gib` or an explicit `HiSparseConnector`. The host-pool gauges are reported by the scheduler once per engine
+`hisparse_config.auto_total_host_mem_gib` or an explicit `HiSparseConnector`. The host-pool gauges are reported by the scheduler once per engine
 step, for the host pool shared by all tensor-parallel ranks; evictable cached
 blocks count as free. With `--kv-cache-metrics`, the
 `vllm:hisparse_host_block_*_seconds` histograms sample host-pool block
@@ -134,3 +134,10 @@ enabled.
 Note: when metrics are deprecated in version `X.Y`, they are hidden in version `X.Y+1`
 but can be re-enabled using the `--show-hidden-metrics-for-version=X.Y` escape hatch,
 and are then removed in version `X.Y+2`.
+
+Currently deprecated:
+
+- `vllm:kv_offload_tiering_lookup_sync_delay_seconds` (tiered KV offloading),
+  deprecated in v0.36.0. For the mean blocking lookup time per key, divide
+  `vllm:kv_offload_tiering_lookup_sync_time_seconds` by
+  `vllm:kv_offload_tiering_lookup_keys_queried`, both labeled by tier.

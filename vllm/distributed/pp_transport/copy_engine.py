@@ -21,9 +21,9 @@ in NCCL's zero-SM copy-engine path, this relies on NVLink delivering the peer
 copy before the flag write that follows it, so all PP GPUs must be NVLink peers.
 
 With TP or PCP > 1, each (PCP, TP) position's PP chain is its own transport,
-sending to the same position in the next stage: a stage's TP ranks hold the
-same outputs and each sends all of them, and each PCP rank sends its own
-tokens.
+sending to the same position in the next stage: each TP rank sends its own rows
+of sequence-parallel tensors and all rows of the others, and each PCP rank
+sends its own tokens.
 
 The platform's flag ops and peer copy come from `_CudaCopyEngines`, or on ROCm
 (gfx950) from `rocm_sdma.SdmaCopyEngines`, which uses HIP's stream memory ops
@@ -35,10 +35,14 @@ shares them through FABRIC handles, which need an IMEX channel; mapping a peer's
 FABRIC memory only succeeds within its NVLink domain. Stream memory ops cannot
 write another node's memory, so there a flag is written to local staging and
 peer-copied, after the data on the same stream.
+
+A transport on CUDA copy engines also carries the last stage's broadcasts to
+the other stages (`CopyEngineBroadcast`).
 """
 
 import contextlib
 import ctypes
+import math
 from collections import deque
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -46,7 +50,14 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
-from vllm.distributed.pp_transport import PPTransport, check_intermediate_tensors
+from vllm.distributed.pp_transport import (
+    AsyncIntermediateTensors,
+    BroadcastSpec,
+    IntermediateTensorSpec,
+    PPBroadcast,
+    PPTransport,
+    check_intermediate_tensors,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -183,7 +194,7 @@ class _CudaCopyEngines:
         peer_recv_buf: int,
         peer_full: int,
         words: int,
-        peer_pci: tuple[int, int, int],
+        peer_pci: tuple[int, int, int] | None,
         cross_node: bool,
     ) -> None:
         """`words`: this rank's shared-buffer bytes for the staging of `full`
@@ -312,22 +323,94 @@ def _fabric_open(handle: Any, nbytes: int) -> tuple[int, Callable[[], None]]:
     return ptr, lambda: _fabric_unmap(ptr, size)
 
 
-class CopyEngineTransport(PPTransport):
-    def __init__(
-        self,
-        vllm_config: "VllmConfig",
-        pp_group: "GroupCoordinator",
-        persistent: dict[str, torch.Tensor] | None,
-    ) -> None:
-        """Collective over the PP, TP and PCP groups. Raises `CopyEngineUnavailable`
-        on every rank alike, with nothing left allocated, if copy engines are
-        not usable on some rank."""
+class _ChainSetup:
+    """Collective setup of buffers shared over a PP chain.
+
+    Anything that can differ between ranks runs inside `step`, and the ranks
+    share its outcome before going on, so they all agree. That includes the
+    other chains over TP (a stage's TP ranks must all use copy engines or none,
+    since NCCL's receive all-gathers over TP) and PCP, so every rank makes the
+    same choice."""
+
+    def __init__(self, pp_group: "GroupCoordinator") -> None:
         from vllm.distributed.parallel_state import (
             get_pcp_group,
             get_tp_group,
             in_the_same_node_as,
         )
 
+        self.pp_group = pp_group
+        self.other_chains = [
+            g for g in (get_tp_group(), get_pcp_group()) if g.world_size > 1
+        ]
+        self.one_node = all(in_the_same_node_as(pp_group.cpu_group, source_rank=0))
+        self.share, self.open_peer = _ipc_share, _ipc_open
+        if not self.one_node:
+            self.share, self.open_peer = _fabric_share, _fabric_open
+        # Releases this rank's buffers and peer mappings, in setup order.
+        self.releases: list[Callable[[], None]] = []
+
+    def step(self, fn: Callable[[], Any]) -> list[Any]:
+        """Every PP rank's result of `fn`. Raises `CopyEngineUnavailable` on
+        every rank alike, after releasing everything, if `fn` raised on any
+        rank of any chain."""
+        out = error = None
+        try:
+            out = fn()
+        except Exception as e:
+            error = repr(e)
+        gathered: list[Any] = [None] * self.pp_group.world_size
+        torch.distributed.all_gather_object(
+            gathered, (out, error), group=self.pp_group.cpu_group
+        )
+        errors = [e for _, e in gathered if e]
+        # In turn over TP then PCP, so each rank sees every chain's errors.
+        for group in self.other_chains:
+            group_errors: list[Any] = [None] * group.world_size
+            torch.distributed.all_gather_object(
+                group_errors, errors[0] if errors else None, group=group.cpu_group
+            )
+            errors = errors or [e for e in group_errors if e]
+        if errors:
+            # Best effort: every rank must still raise the same error.
+            for release in reversed(self.releases):
+                with contextlib.suppress(Exception):
+                    release()
+            raise CopyEngineUnavailable(f"PP copy engines are not usable: {errors[0]}")
+        return [o for o, _ in gathered]
+
+    def allocate(self, nbytes: int) -> tuple[int, Any]:
+        """A zeroed buffer on this GPU to share: its pointer and handle."""
+        ptr, handle, release = self.share(nbytes)
+        self.releases.append(release)
+        return ptr, handle
+
+    def allocate_local(self, nbytes: int) -> int:
+        """A buffer on this GPU outside the torch allocator, so memory profiling
+        counts it."""
+        ptr, _, release = _ipc_share(nbytes)
+        self.releases.append(release)
+        return ptr
+
+    def open(self, handle: Any, nbytes: int) -> int:
+        """Map a peer's shared buffer."""
+        ptr, release = self.open_peer(handle, nbytes)
+        self.releases.append(release)
+        return ptr
+
+
+class CopyEngineTransport(PPTransport):
+    def __init__(
+        self,
+        vllm_config: "VllmConfig",
+        pp_group: "GroupCoordinator",
+        persistent: IntermediateTensors | None,
+        recv_specs: dict[str, IntermediateTensorSpec],
+        broadcast_specs: dict[str, dict[str, BroadcastSpec]],
+    ) -> None:
+        """Collective over the PP, TP and PCP groups. Raises `CopyEngineUnavailable`
+        on every rank alike, with nothing left allocated, if copy engines are
+        not usable on some rank."""
         # The same on every rank, so this raises before any collective.
         engines: type[_CudaCopyEngines] | type[SdmaCopyEngines]
         if current_platform.is_cuda():
@@ -340,78 +423,32 @@ class CopyEngineTransport(PPTransport):
             raise CopyEngineUnavailable("PP copy engines need CUDA or ROCm")
         self.engines = engines
 
-        # Anything that can differ between ranks runs inside `step`, and the
-        # ranks share its outcome before going on, so they all agree. That
-        # includes the other chains over TP (a stage's TP ranks must all use
-        # copy engines or none, since NCCL's receive all-gathers over TP) and
-        # PCP, so every rank makes the same choice.
-        rank, world = pp_group.rank_in_group, pp_group.world_size
-        other_chains = [
-            g for g in (get_tp_group(), get_pcp_group()) if g.world_size > 1
-        ]
-        one_node = all(in_the_same_node_as(pp_group.cpu_group, source_rank=0))
-        share, open_peer = _ipc_share, _ipc_open
-        if not one_node:
-            share, open_peer = _fabric_share, _fabric_open
-        # Releases this rank's buffers and peer mappings, in setup order.
-        releases: list[Callable[[], None]] = []
-
-        def step(fn) -> list[Any]:
-            out = error = None
-            try:
-                out = fn()
-            except Exception as e:
-                error = repr(e)
-            gathered: list[Any] = [None] * world
-            torch.distributed.all_gather_object(
-                gathered, (out, error), group=pp_group.cpu_group
-            )
-            errors = [e for _, e in gathered if e]
-            # In turn over TP then PCP, so each rank sees every chain's errors.
-            for group in other_chains:
-                group_errors: list[Any] = [None] * group.world_size
-                torch.distributed.all_gather_object(
-                    group_errors, errors[0] if errors else None, group=group.cpu_group
-                )
-                errors = errors or [e for e in group_errors if e]
-            if errors:
-                # Best effort: every rank must still raise the same error.
-                for release in reversed(releases):
-                    with contextlib.suppress(Exception):
-                        release()
-                raise CopyEngineUnavailable(
-                    f"PP copy engines are not usable: {errors[0]}"
-                )
-            return [o for o, _ in gathered]
+        setup = _ChainSetup(pp_group)
+        rank = pp_group.rank_in_group
 
         def allocate_recv() -> tuple[Any, ...]:
-            if not one_node and engines is not _CudaCopyEngines:
+            if not setup.one_node and engines is not _CudaCopyEngines:
                 raise RuntimeError("PP SDMA copies need one node")
-            layout = _layout(persistent) if persistent is not None else {}
+            layout = _layout(persistent.tensors) if persistent is not None else {}
             device = torch.accelerator.current_device_index()
             engines.check_device(device)
             # Zeroed before the handle is shared.
-            ptr, handle, release = share(_DATA_OFFSET + _nbytes(layout))
-            releases.append(release)
+            ptr, handle = setup.allocate(_DATA_OFFSET + _nbytes(layout))
             phys = current_platform.visible_device_id_to_physical_device_id(device)
             props = torch.cuda.get_device_properties(device)
             pci = (props.pci_domain_id, props.pci_bus_id, props.pci_device_id)
-            return ptr, handle, layout, phys, pci
+            return ptr, handle, layout, phys, pci, recv_specs
 
-        ranks = step(allocate_recv)
-        ptr, _, layout, _, _ = ranks[rank]
+        ranks = setup.step(allocate_recv)
+        ptr, _, layout, _, _, _ = ranks[rank]
 
         def open_rank(r: int) -> int:
-            peer_ptr, release = open_peer(
-                ranks[r][1], _DATA_OFFSET + _nbytes(ranks[r][2])
-            )
-            releases.append(release)
-            return peer_ptr
+            return setup.open(ranks[r][1], _DATA_OFFSET + _nbytes(ranks[r][2]))
 
         def connect() -> tuple[Any, ...]:
             # Across nodes, only GPUs in one NVLink domain map each other's
             # FABRIC memory, so mapping it checks the same.
-            if one_node and not current_platform.is_fully_connected(
+            if setup.one_node and not current_platform.is_fully_connected(
                 [r[3] for r in ranks]
             ):
                 raise RuntimeError("PP GPUs are not all directly connected")
@@ -421,23 +458,28 @@ class CopyEngineTransport(PPTransport):
                 prev_ptr = open_rank(rank - 1)
             if not pp_group.is_last_rank:
                 next_ptr = open_rank(rank + 1)
-                # Outside the torch allocator, so memory profiling counts it.
-                send_ptr, _, release = _ipc_share(_nbytes(ranks[rank + 1][2]))
-                releases.append(release)
+                send_ptr = setup.allocate_local(_nbytes(ranks[rank + 1][2]))
                 copier = engines(
                     send_ptr,
                     next_ptr + _DATA_OFFSET,
                     next_ptr,
                     ptr + _ENGINE_OFFSET,
                     ranks[rank + 1][4],
-                    not one_node,
+                    not setup.one_node,
                 )
             return prev_ptr, send_ptr, copier
 
-        prev_ptr, send_ptr, self.copier = step(connect)[rank]
+        prev_ptr, send_ptr, self.copier = setup.step(connect)[rank]
+        # With SDMA engines (ROCm) the broadcasts stay on NCCL.
+        self.broadcasts: dict[str, PPBroadcast] = {}
+        if engines is _CudaCopyEngines:
+            self.broadcasts = {
+                name: CopyEngineBroadcast(setup, specs)
+                for name, specs in broadcast_specs.items()
+            }
 
         # Local staging for the empty flag written to another node.
-        self.stage_empty = None if one_node else ptr + 16
+        self.stage_empty = None if setup.one_node else ptr + 16
         if not pp_group.is_first_rank:
             assert persistent is not None and prev_ptr is not None
             self.src = rank - 1
@@ -450,9 +492,7 @@ class CopyEngineTransport(PPTransport):
             assert send_ptr is not None and self.copier is not None
             self.dst = rank + 1
             self.send_layout = ranks[rank + 1][2]
-            self.send_specs = {
-                k: (r.dtype, r.row_shape) for k, r in self.send_layout.items()
-            }
+            self.send_specs = ranks[rank + 1][5]
             self.send_buf = _device_bytes(send_ptr, _nbytes(self.send_layout))
             self.empty = ptr + 8
             self.stream = torch.cuda.Stream()
@@ -467,8 +507,6 @@ class CopyEngineTransport(PPTransport):
         for the previous stage and the copy are queued on the current stream
         when `.tensors` is first read, so GPU work queued before then (input
         preparation) overlaps the transfer, as with NCCL."""
-        from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors
-
         meta = pp_group.recv_object(src=self.src)
         src = _views(self.recv_buf, self.recv_layout, meta["rows"])
         out = {k: self.persistent[k][: v.shape[0]] for k, v in src.items()}
@@ -514,3 +552,94 @@ class CopyEngineTransport(PPTransport):
         self.pending.append((meta_work, self.peer_done))
         while len(self.pending) > 1 and self.pending[1][1].query():
             self.pending.popleft()[0].wait()
+
+
+class CopyEngineBroadcast(PPBroadcast):
+    """`PPBroadcast` on CUDA copy engines.
+
+    Each receiver shares a buffer with its `full` flag and a receive region;
+    the last rank shares one with an `empty` flag per receiver. Step N:
+
+    - last rank: pack the tensors into its send buffer; per receiver, wait
+      `empty >= N - 1`, peer-copy into its region and write its `full = N`.
+    - receiver: wait `full >= N`, copy the region out and write `empty = N`.
+
+    Receivers enqueue the wait at step N, well before the last rank samples
+    that step; as a stream memory op it occupies no SM, unlike an NCCL receive
+    kernel.
+    """
+
+    def __init__(self, setup: _ChainSetup, specs: dict[str, BroadcastSpec]) -> None:
+        """Part of a `CopyEngineTransport`'s collective setup."""
+        rank, last = setup.pp_group.rank_in_group, setup.pp_group.world_size - 1
+        is_last = rank == last
+        self.layout = _layout(
+            {k: torch.empty(n, dtype=d, device="meta") for k, (d, n) in specs.items()}
+        )
+        recv_nbytes = _DATA_OFFSET + _nbytes(self.layout)
+        last_nbytes = _DATA_OFFSET + 8 * last
+
+        ranks = setup.step(
+            lambda: setup.allocate(last_nbytes if is_last else recv_nbytes)
+        )
+        ptr = ranks[rank][0]
+
+        def connect() -> tuple[Any, ...]:
+            if not is_last:
+                return setup.open(ranks[last][1], last_nbytes), None, []
+            send_ptr = setup.allocate_local(_nbytes(self.layout))
+            copiers = []
+            for r in range(last):
+                peer = setup.open(ranks[r][1], recv_nbytes)
+                copiers.append(
+                    _CudaCopyEngines(
+                        send_ptr,
+                        peer + _DATA_OFFSET,
+                        peer,
+                        ptr + _ENGINE_OFFSET,
+                        None,
+                        not setup.one_node,
+                    )
+                )
+            return None, send_ptr, copiers
+
+        last_ptr, send_ptr, self.copiers = setup.step(connect)[rank]
+        self.seq = 0
+        if is_last:
+            self.send_buf = _device_bytes(send_ptr, _nbytes(self.layout))
+            self.empty = [ptr + _DATA_OFFSET + 8 * r for r in range(last)]
+        else:
+            self.recv_buf = _device_bytes(ptr + _DATA_OFFSET, _nbytes(self.layout))
+            self.full = ptr
+            self.peer_empty = last_ptr + _DATA_OFFSET + 8 * rank
+            # Local staging for the empty flag written to another node.
+            self.stage_empty = None if setup.one_node else ptr + 16
+
+    def send(self, tensors: dict[str, torch.Tensor]) -> None:
+        stream = torch.cuda.current_stream()
+        self.seq += 1
+        numel = {k: t.numel() for k, t in tensors.items()}
+        assert all(n <= self.layout[k].max_rows for k, n in numel.items()), numel
+        # Packing is stream-ordered after the previous step's peer copies.
+        for key, dst in _views(self.send_buf, self.layout, numel).items():
+            dst.copy_(tensors[key].reshape(-1))
+        for empty, copier in zip(self.empty, self.copiers):
+            _CudaCopyEngines.wait_flag(stream, empty, self.seq - 1)
+            copier.copy(stream, self.layout, numel, self.seq)
+
+    def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
+        stream = torch.cuda.current_stream()
+        self.seq += 1
+        _CudaCopyEngines.wait_flag(stream, self.full, self.seq)
+        numel = {k: math.prod(shape) for k, shape in shapes.items()}
+        out = {
+            k: view.clone().view(shapes[k])
+            for k, view in _views(self.recv_buf, self.layout, numel).items()
+        }
+        if self.stage_empty is None:
+            _CudaCopyEngines.write_flag(stream, self.peer_empty, self.seq)
+        else:
+            _CudaCopyEngines.write_remote_flag(
+                stream, self.peer_empty, self.seq, self.stage_empty
+            )
+        return out

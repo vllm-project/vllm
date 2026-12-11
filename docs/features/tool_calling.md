@@ -156,7 +156,7 @@ Most OpenAI-compatible clients and agent frameworks never set `strict` on their 
 vllm serve ... --tool-strict-level function
 ```
 
-When the option is unset, the tool parser's default level applies: `function` for `glm47`, `auto` for the other parsers. Passing `--tool-strict-level auto` overrides a parser default.
+When the option is unset, the tool parser's default level applies: `function` for `ergo` and `glm47`, `auto` for the other parsers. Passing `--tool-strict-level auto` overrides a parser default.
 
 The floor never relaxes a constraint the request would already receive: tools the client marked `strict: true` keep their schemas at every level. With `tool_choice="auto"`, the grammar does not force a tool call; a plain text response stays valid. `VLLM_ENFORCE_STRICT_TOOL_CALLING=false` disables structural tags entirely and takes precedence over this option.
 
@@ -194,8 +194,9 @@ vllm serve <model> \
     --reasoning-parser hf
 ```
 
-Either parser can be selected on its own. Startup fails if the tokenizer has no `response_template`, or if it lacks the `thinking` or `tool_calls`
-field the selected parser needs. The `hf` parser cannot be combined with other reasoning or tool call parsers.
+Either parser can be selected on its own. Startup fails if the tokenizer has no `response_template`, or if it lacks the field the selected parser
+needs: `reasoning_content` (or its legacy alias `thinking`) for reasoning, `tool_calls` for tool calls. The `hf` parser cannot be combined with
+other reasoning or tool call parsers.
 
 When streaming, each tool call is emitted whole once its region parses. A call cut off before its closer, for example by a closer that is also a
 stop token, is parsed from the text generated so far; a call that does not parse is dropped.
@@ -371,15 +372,6 @@ Known issues:
 
 Recommended flags: `--tool-call-parser internlm --chat-template examples/tool_chat_template_internlm2_tool.jinja`
 
-### Jamba Models (`jamba`)
-
-AI21's Jamba-1.5 models are supported.
-
-* `ai21labs/AI21-Jamba-1.5-Mini`
-* `ai21labs/AI21-Jamba-1.5-Large`
-
-Flags: `--tool-call-parser jamba`
-
 ### xLAM Models (`xlam`)
 
 The xLAM tool parser is designed to support models that generate tool calls in various JSON formats. It detects function calls in several different output styles:
@@ -427,6 +419,31 @@ Supported models:
 
 Flags: `--tool-call-parser deepseek_v31 --chat-template {see_above}`
 
+### DeepSeek-V3.2 Models (`deepseek_v32`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V3.2`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v32 --reasoning-parser deepseek_v3`
+
+### DeepSeek-V4 Models (`deepseek_v4`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V4-Flash`
+* `deepseek-ai/DeepSeek-V4-Pro`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v4 --reasoning-parser deepseek_v4`
+
+### DeepSeek-V4.1 Models (`deepseek_v41`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V4.1-Flash`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41`
+
 ### OpenAI OSS Models (`openai`)
 
 Supported models:
@@ -443,6 +460,14 @@ Supported models:
 * `moonshotai/Kimi-K2-Instruct`
 
 Flags: `--tool-call-parser kimi_k2`
+
+### Kimi-K3 Models (`kimi_k3`)
+
+Supported models:
+
+* `moonshotai/Kimi-K3`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser kimi_k3 --reasoning-parser kimi_k3`
 
 ### Kolibri 1 Models (`hf`)
 
@@ -497,14 +522,19 @@ Supported models:
 
 Flags: `--tool-call-parser glm45`
 
-### GLM-4.7 Models (`glm47`)
+### GLM-4.7 and GLM-5 Models (`glm47`)
 
 Supported models:
 
 * `zai-org/GLM-4.7`
 * `zai-org/GLM-4.7-Flash`
+* `zai-org/GLM-5`
+* `zai-org/GLM-5.1`
+* `zai-org/GLM-5.2`
+* `zai-org/GLM-5.3`
+* `zai-org/GLM-5.3-Flash`
 
-Flags: `--tool-call-parser glm47`
+Flags: `--enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47`
 
 ### FunctionGemma Models (`functiongemma`)
 
@@ -538,6 +568,17 @@ Supported models:
 * `Qwen/Qwen3-Coder-30B-A3B-Instruct`
 
 Flags: `--tool-call-parser qwen3_xml`
+
+### Qwen4 Models (`qwen4`)
+
+Supported models:
+
+* `Qwen/Qwen4-35B-A3B`
+* `Qwen/Qwen4-35B-A3B-FP8`
+
+Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`.
+
+Flags: `--enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`
 
 ### MiMo-V2.6 Models (`mimo`)
 
@@ -642,6 +683,18 @@ Ripple emits Hermes-style JSON tool calls inside `<tool_call>` tags after an
 optional `<think>` block. Pair it with `--reasoning-parser ripple`.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser ripple --reasoning-parser ripple`
+
+### Ergo Models (`ergo`)
+
+Supported models:
+
+* `Amazon-FMR/Ergo`
+* `Amazon-FMR/Ergo-mxfp8`
+* `Amazon-FMR/Ergo-bf16`
+
+The `ergo` parser defaults to `--tool-strict-level function` (see [Server-Side Strictness Floor](#server-side-strictness-floor)).
+
+Flags: `--enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo`
 
 ### Models with Pythonic Tool Calls (`pythonic`)
 
