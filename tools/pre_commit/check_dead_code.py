@@ -123,6 +123,11 @@ base-classes = [
 used-names = ["*"]
 
 [[overrides]]
+# Transformers calls these OpenCUAProcessor overrides through Qwen2VLProcessor.
+paths = ["vllm/model_executor/models/opencua.py"]
+used-names = ["get_attributes", "check_argument_for_proper_class"]
+
+[[overrides]]
 base-classes = ["pydantic.BaseModel"]
 used-names = ["model_post_init"]
 
