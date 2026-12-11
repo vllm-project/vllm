@@ -395,10 +395,6 @@ class SingleTypeKVCacheManager(ABC):
             return min(
                 uncapped, max(0, self.max_admission_blocks_per_request - held)
             )
-        if apply_admission_cap and self.max_admission_blocks_per_request is not None:
-            num_required_blocks = min(
-                num_required_blocks, self.max_admission_blocks_per_request
-            )
         num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
         num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
 
