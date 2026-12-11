@@ -2884,6 +2884,7 @@ def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_
             master_port=29500,
             world_size=3,
             rank=0,
+            transfer_timeout_s=37.0,
             packed=packed,
             packed_buffer_size_bytes=1024,
             packed_num_buffers=3,
@@ -2896,6 +2897,7 @@ def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_
     assert isinstance(engine, NCCLTrainerWeightTransferEngine)
     assert engine.is_sender is True
     assert engine.packed is packed
+    assert engine.transfer_timeout_s == 37.0
     assert engine.model_update_group is group
     assert client.order == ["init"]
     # The worker-side group creation is a collective: no live traffic alongside.
@@ -2905,6 +2907,7 @@ def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_
         "master_port": 29500,
         "rank_offset": 1,
         "world_size": 3,
+        "transfer_timeout_s": 37.0,
         "packed": packed,
         "packed_buffer_size_bytes": 1024,
         "packed_num_buffers": 3,

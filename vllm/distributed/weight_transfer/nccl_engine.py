@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import torch
 
@@ -24,6 +24,10 @@ from vllm.distributed.weight_transfer.base import (
     WeightSource,
     WeightTransferEngine,
     WeightTransferUpdateInfo,
+)
+from vllm.distributed.weight_transfer.deadline import (
+    TransferDeadline,
+    validate_transfer_timeout,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
     Manifest,
@@ -85,6 +89,8 @@ class NCCLTrainerInitInfo(TrainerInitInfo):
     world_size: int
     """Transfer group size: rank 0 and each distinct `ParamMeta.owners[0]`, plus
     the inference workers (`1 + num_workers` for a single sender)."""
+    transfer_timeout_s: float = field(default=300.0, kw_only=True)
+    """Maximum wall time per init/send operation; timeout exits the process."""
     packed: bool = True
     packed_buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES
     packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS
@@ -101,6 +107,9 @@ class NCCLTrainerInitInfo(TrainerInitInfo):
     `load_weights`. The inference server
     must reload directly (the default with weight updates) and run without
     EPLB; the workers refuse otherwise at init."""
+
+    def __post_init__(self) -> None:
+        validate_transfer_timeout(self.transfer_timeout_s)
 
 
 @dataclass
@@ -157,6 +166,7 @@ class NCCLWeightTransferEngine(
         self.model_update_group: PyNcclCommunicator | None = None
         # Set from the trainer-supplied init info at the handshake; defaults are
         # only for the (unreachable) receive-before-init case.
+        self.transfer_timeout_s = 300.0
         self.rank_offset = 1
         self.packed = False
         self.packed_buffer_size_bytes = DEFAULT_PACKED_BUFFER_SIZE_BYTES
@@ -172,6 +182,15 @@ class NCCLWeightTransferEngine(
         self._plan: LoadPlan | None = None
 
     def init_transfer_engine(self, init_info: NCCLWeightTransferInitInfo) -> None:
+        self.transfer_timeout_s = init_info.transfer_timeout_s
+        with TransferDeadline(self.transfer_timeout_s, "receiver init"):
+            self._init_transfer_engine(init_info)
+
+    def update_weights(self, update_info: dict[str, Any]) -> None:
+        with TransferDeadline(self.transfer_timeout_s, "receiver update"):
+            super().update_weights(update_info)
+
+    def _init_transfer_engine(self, init_info: NCCLWeightTransferInitInfo) -> None:
         """Initialize NCCL process group with the trainer and record the
         trainer-supplied wire params so the worker decodes exactly as the
         trainer encodes.
@@ -325,10 +344,10 @@ class NCCLWeightTransferEngine(
             )
         else:
             # Use simple one-by-one broadcasting
-            for name, dtype_name, shape in zip(
+            for name, tensor_dtype_name, shape in zip(
                 update_info.names, update_info.dtype_names, update_info.shapes
             ):
-                dtype = getattr(torch, dtype_name)
+                dtype = getattr(torch, tensor_dtype_name)
                 weight = torch.empty(shape, dtype=dtype, device=self.device)
                 self.model_update_group.broadcast(
                     weight, src=src, stream=torch.accelerator.current_stream()
@@ -370,6 +389,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
         packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
     ) -> None:
         super().__init__(client=client, source=source, is_sender=is_sender, rank=rank)
+        self.transfer_timeout_s = 300.0
         self.packed = packed
         self.packed_buffer_size_bytes = packed_buffer_size_bytes
         self.packed_num_buffers = packed_num_buffers
@@ -390,7 +410,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
     ) -> dict:
         """`metadata`: what the workers plan from; passed only with
         `use_load_plan`, so overrides without it keep working otherwise."""
-        return build_worker_init_payload(
+        payload = build_worker_init_payload(
             init_info,
             packed=init_info.packed,
             packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
@@ -398,6 +418,8 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
             use_load_plan=init_info.use_load_plan,
             metadata=None if metadata is None else metadata_payload(metadata),
         )
+        payload["transfer_timeout_s"] = init_info.transfer_timeout_s
+        return payload
 
     def _open_trainer_endpoint(self, init_info: NCCLTrainerInitInfo) -> None:
         self.model_update_group = open_trainer_endpoint(init_info, self._group_rank)
@@ -416,6 +438,17 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
 
     @classmethod
     def trainer_init(
+        cls,
+        init_info: NCCLTrainerInitInfo,
+        *,
+        client: VLLMWeightSyncClient,
+        source: WeightSource | None = None,
+    ) -> Self:
+        with TransferDeadline(init_info.transfer_timeout_s, "trainer init"):
+            return cls._trainer_init(init_info, client=client, source=source)
+
+    @classmethod
+    def _trainer_init(
         cls,
         init_info: NCCLTrainerInitInfo,
         *,
@@ -473,6 +506,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
             packed_num_buffers=init_info.packed_num_buffers,
         )
         engine._apply_pause_config(init_info)
+        engine.transfer_timeout_s = init_info.transfer_timeout_s
         plan_meta = source.metadata if init_info.use_load_plan else None
         if plan_meta is not None:
             engine._plan_manifest = build_manifest(plan_meta)
@@ -506,6 +540,10 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
         return engine
 
     def send_weights(self) -> None:
+        with TransferDeadline(self.transfer_timeout_s, "trainer send"):
+            self._send_weights()
+
+    def _send_weights(self) -> None:
         assert self.source is not None  # guaranteed by trainer_init / __init__
         source = self.source
 
