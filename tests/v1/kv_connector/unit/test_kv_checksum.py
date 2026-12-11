@@ -16,6 +16,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_checksum import checksum
+from vllm.distributed.kv_transfer.kv_checksum import worker as checksum_worker
 from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     MAX_KV_HEADS_PER_LAYER,
     KVChecksumBlocks,
@@ -114,7 +115,18 @@ def _group(
 
 
 def _worker(
-    config, caches, *, tp_rank=0, tp_size=1, uniform_kv_heads=2, draft_layers=()
+    config,
+    caches,
+    *,
+    tp_rank=0,
+    tp_size=1,
+    uniform_kv_heads=2,
+    draft_layers=(),
+    pcp_rank=0,
+    pcp_size=1,
+    dcp_rank=0,
+    dcp_size=1,
+    cp_interleave=1,
 ):
     return KVChecksumWorker(
         config,
@@ -124,6 +136,11 @@ def _worker(
         pp_rank=0,
         uniform_kv_heads=uniform_kv_heads,
         draft_layer_names=frozenset(draft_layers),
+        pcp_rank=pcp_rank,
+        pcp_size=pcp_size,
+        dcp_rank=dcp_rank,
+        dcp_size=dcp_size,
+        cp_interleave=cp_interleave,
     )
 
 
@@ -234,16 +251,17 @@ def _recv(worker: KVChecksumWorker, blocks=BLOCKS):
     "platform_supported,dcp_size,pcp_size,error",
     [
         (False, 1, 1, "need Triton"),
-        (True, 2, 1, "context parallelism"),
-        (True, 1, 2, "context parallelism"),
+        (True, 2, 1, None),
+        (True, 1, 2, None),
+        (True, 2, 2, None),
         (True, 1, 1, None),
     ],
 )
 def test_unsupported_setups_fail_validation(
     monkeypatch, platform_supported, dcp_size, pcp_size, error
 ):
-    """Enabling KV checksums where they cannot run fails startup rather than
-    silently leaving loads unverified."""
+    """Enabling KV checksums where the platform lacks Triton fails startup,
+    while context-parallel setups pass validation."""
     monkeypatch.setattr(
         checksum, "kv_checksum_platform_supported", lambda: platform_supported
     )
@@ -259,6 +277,39 @@ def test_unsupported_setups_fail_validation(
     else:
         with pytest.raises(ValueError, match=error):
             VllmConfig._validate_kv_checksum(config)  # type: ignore[arg-type]
+
+
+@pytest.mark.cpu_test
+def test_cp_replica_key_covers_dcp_and_pcp_topologies():
+    """_cp_replica_key maps TP replication, PCP replication, and DCP token
+    sharding to the right (replicas, replica_index) pairs."""
+    # Pure DCP within TP (TP=8, DCP=4, MLA tp_replicas=8): 2 full replicas.
+    assert [
+        checksum_worker._cp_replica_key(8, tp, pcp_size=1, pcp_rank=0, dcp_size=4)
+        for tp in range(8)
+    ] == [(2, 0)] * 4 + [(2, 1)] * 4
+    # Replicated PCP (PCP=2, TP=2, DCP=1, MLA tp_replicas=2): 4 full replicas,
+    # with only (pcp=0, tp=0) at replica index 0.
+    assert [
+        checksum_worker._cp_replica_key(2, tp, pcp_size=2, pcp_rank=pcp, dcp_size=1)
+        for pcp in range(2)
+        for tp in range(2)
+    ] == [(4, 0), (4, 1), (4, 2), (4, 3)]
+    # Sharded PCP+DCP (PCP=2, TP=1, DCP=2, MLA tp_replicas=1): 1 replica across PCP.
+    assert [
+        checksum_worker._cp_replica_key(1, 0, pcp_size=2, pcp_rank=pcp, dcp_size=2)
+        for pcp in range(2)
+    ] == [(1, 0), (1, 0)]
+    # Partial DCP spanning PCP + half of TP (PCP=2, TP=4, DCP=4, MLA tp_replicas=4):
+    # ranks (tp in {0,1} x pcp in {0,1}) form replica 0; (tp in {2,3}) form replica 1.
+    assert [
+        checksum_worker._cp_replica_key(4, tp, pcp_size=2, pcp_rank=pcp, dcp_size=4)
+        for pcp in range(2)
+        for tp in range(4)
+    ] == [(2, 0), (2, 0), (2, 1), (2, 1), (2, 0), (2, 0), (2, 1), (2, 1)]
+    # Non-divisible DCP/PCP fails cleanly as _UnsupportedGroupError.
+    with pytest.raises(checksum_worker._UnsupportedGroupError):
+        checksum_worker._cp_replica_key(2, 0, pcp_size=2, pcp_rank=0, dcp_size=3)
 
 
 @pytest.mark.cpu_test
@@ -858,3 +909,161 @@ def test_outputs_serialize_and_aggregate_across_workers():
     assert sorted(r.tp_rank for r in records) == [0, 1]
     total = sum(r.checksums["req"][0].values[:, 0] for r in records)
     np.testing.assert_array_equal(total, _reference({0: logical}))
+
+
+def _cp_token_indices(
+    local_block_size: int, cp_rank: int, cp_size: int, cp_interleave: int
+) -> list[int]:
+    """Global token offsets within one virtual block owned by `cp_rank`."""
+    return [
+        (i // cp_interleave) * (cp_size * cp_interleave)
+        + cp_rank * cp_interleave
+        + (i % cp_interleave)
+        for i in range(local_block_size)
+    ]
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("interleave", [1, 4])
+@pytest.mark.parametrize("dcp_size", [2, 4])
+def test_dcp_shards_sum_to_unsharded_checksum(dcp_size, interleave):
+    """Each DCP rank checksums only its round-robin tokens at their global
+    positions, including partial last virtual blocks, summing to the unsharded
+    definition."""
+    spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=2 * HEAD_SIZE,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+        max_tp_shards=1,
+        dcp_sharded=True,
+    )
+    virtual_bs = BLOCK_SIZE * dcp_size
+    logical = _logical_kv(heads=1, tokens=virtual_bs, seed=31)
+    # 2 full virtual blocks + partial 3rd virtual block.
+    blocks = KVChecksumBlocks(
+        num_tokens=2 * virtual_bs + 13, groups={0: (0, [3, 1, 4])}
+    )
+    workers = [
+        _worker(
+            _config(_group(spec)),
+            {
+                _name(0): _cache(
+                    logical[
+                        :, :, _cp_token_indices(BLOCK_SIZE, r, dcp_size, interleave), :
+                    ]
+                )
+            },
+            tp_rank=r,
+            tp_size=dcp_size,
+            dcp_rank=r,
+            dcp_size=dcp_size,
+            cp_interleave=interleave,
+        )
+        for r in range(dcp_size)
+    ]
+    with np.errstate(over="ignore"):
+        total = sum(_send(worker, blocks)[0].values[:, 0] for worker in workers)
+    np.testing.assert_array_equal(total, _reference({0: logical}, blocks))
+
+
+@_NEEDS_TRITON
+def test_replicated_pcp_sends_from_rank_zero_and_checks_all_replicas():
+    """Under replicated PCP (pcp_size=2, dcp_size=1), only pcp_rank=0 computes
+    producer checksums, while consumer recv checks every PCP x TP replica."""
+    spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=2 * HEAD_SIZE,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+        max_tp_shards=1,
+    )
+    logical = _logical_kv(heads=1, seed=37)
+    workers = [
+        _worker(
+            _config(_group(spec)),
+            {_name(0): _cache(logical)},
+            tp_rank=tp,
+            tp_size=2,
+            pcp_rank=pcp,
+            pcp_size=2,
+        )
+        for pcp in range(2)
+        for tp in range(2)
+    ]
+    sent = [_send(w) for w in workers]
+    assert set(sent[0]) == {0}
+    assert all(s == {} for s in sent[1:])
+    expected = _reference({0: logical})
+    np.testing.assert_array_equal(sent[0][0].values[:, 0], expected)
+
+    received = [_recv(w)[0] for w in workers]
+    checks = _sum_replicas(received, len(expected))
+    assert len(checks) == 4
+    for check in checks:
+        np.testing.assert_array_equal(check, expected)
+
+
+@_NEEDS_TRITON
+def test_dcp_non_sharded_group_stays_unsharded_alongside_sharded_group():
+    """When a model mixes a dcp_sharded=True group and a dcp_sharded=False
+    group, only the sharded group scales its block size and token offsets."""
+    sharded_spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=2 * HEAD_SIZE,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+        max_tp_shards=1,
+        dcp_sharded=True,
+    )
+    replicated_spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=2 * HEAD_SIZE,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+        max_tp_shards=1,
+        dcp_sharded=False,
+    )
+    dcp_size = 2
+    sharded_kv = _logical_kv(heads=1, tokens=BLOCK_SIZE * dcp_size, seed=41)
+    replicated_kv = _logical_kv(heads=1, tokens=BLOCK_SIZE, seed=43)
+    blocks = KVChecksumBlocks(
+        num_tokens=40,
+        groups={0: (0, [3, 1]), 1: (0, [3, 1, 4])},
+    )
+    workers = [
+        _worker(
+            _config(
+                _group(sharded_spec, _name(0)),
+                _group(replicated_spec, _name(1)),
+            ),
+            {
+                _name(0): _cache(
+                    sharded_kv[:, :, _cp_token_indices(BLOCK_SIZE, r, dcp_size, 1), :]
+                ),
+                _name(1): _cache(replicated_kv),
+            },
+            tp_rank=r,
+            tp_size=dcp_size,
+            dcp_rank=r,
+            dcp_size=dcp_size,
+        )
+        for r in range(dcp_size)
+    ]
+    sent = [_send(w, blocks) for w in workers]
+    with np.errstate(over="ignore"):
+        sharded_sum = sum(s[0].values[:, 0] for s in sent)
+    np.testing.assert_array_equal(
+        sharded_sum,
+        _reference({0: sharded_kv}, KVChecksumBlocks(40, {0: (0, [3, 1])})),
+    )
+    # Non-sharded group has 2 replicas across TP=2, so only rank 0 sends it.
+    assert 1 in sent[0] and 1 not in sent[1]
+    np.testing.assert_array_equal(
+        sent[0][1].values[:, 0],
+        _reference({1: replicated_kv}, KVChecksumBlocks(40, {0: (0, [3, 1, 4])})),
+    )

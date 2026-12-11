@@ -126,9 +126,9 @@ vllm serve <MODEL> \
 Notes and current limits:
 
 - **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector` and `MooncakeConnector` carry checksums on their transfer side channels.
-- **Topology support:** Checksums match across different tensor-parallel (TP) sizes, pipeline-parallel (PP) sizes, block sizes, and KV cache layouts.
+- **Topology support:** Checksums match across different tensor-parallel (TP) sizes, pipeline-parallel (PP) sizes, prefill and decode context-parallel (PCP/DCP) sizes, block sizes, and KV cache layouts.
 - **Platform requirements:** `enable_kv_checksum` requires Triton on CUDA, ROCm, or XPU.
-- **Unsupported setups:** Startup rejects `enable_kv_checksum` when `prefill_context_parallel_size > 1` or `decode_context_parallel_size > 1`. Hybrid models skip Mamba state groups and still verify attention groups, while pure-Mamba models fail verification.
+- **Unsupported setups:** Hybrid models skip Mamba state groups and still verify attention groups, while pure-Mamba models fail verification.
 
 ## Development
 

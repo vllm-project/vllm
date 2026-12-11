@@ -37,9 +37,16 @@ parts from all TP ranks and PP stages therefore sum to `c`, and a producer
 and a consumer can compare one value per (group, block position) regardless
 of their TP sizes, PP sizes or KV cache layouts.
 
-Replicated KV (MLA, or GQA with more TP ranks than KV heads) is tracked per
-replica: a partial checksum is keyed by `(replicas, replica_index)` of the
-layers it covers, so each consumer replica can be checked on its own.
+Replicated KV (MLA, GQA with more TP ranks than KV heads, or replicated PCP)
+is tracked per replica: a partial checksum is keyed by
+`(replicas, replica_index)` of the layers it covers, so each consumer replica
+can be checked on its own.
+
+Under decode or prefill context parallelism (`dcp_size > 1`), a sharded block
+spans `block_size * dcp_size` logical tokens distributed round-robin in chunks
+of `cp_kv_cache_interleave_size`. Each context-parallel rank weighs its local
+tokens by their global positions in the request, so all ranks in a CP group
+sum to the exact unsharded block checksum.
 """
 
 from dataclasses import dataclass, field
@@ -112,6 +119,8 @@ class KVChecksumRecord:
     # Producer checksums of loads received in connectors' own messages, per
     # request; reported by the first worker only, as every worker receives them.
     received: dict[str, bytes] = field(default_factory=dict)
+    # Prefill context parallel rank of this worker (0 when PCP is off).
+    pcp_rank: int = 0
 
 
 def num_valid_tokens(position: int, block_size: int, num_tokens: int) -> int:
