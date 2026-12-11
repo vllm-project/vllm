@@ -64,7 +64,7 @@ def specialized_decode_config(vllm_config) -> DecodeConfig | None:
 
     q = 1 + (spec.num_speculative_tokens if spec is not None else 0)
     compilation = vllm_config.compilation_config
-    # The uniform decode graphs the runner captures, clipped as it clips them.
+    # The uniform decode graphs the runner captures, from its own helper.
     shapes = decode_cudagraph_capture_shapes(
         compilation.decode_cudagraph_capture_request_sizes or (),
         vllm_config.get_decode_cudagraph_query_lens(q),
