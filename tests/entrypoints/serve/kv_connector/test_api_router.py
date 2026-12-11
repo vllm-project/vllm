@@ -102,6 +102,18 @@ def test_no_engine_client_is_404():
     assert resp.status_code == HTTPStatus.NOT_FOUND.value
 
 
+def test_missing_engine_client_is_404():
+    # An app that never initialized engine state must not 500 either.
+    app = FastAPI()
+    attach_router(app)
+    app.state.args = Namespace(log_error_stack=False)
+    app.exception_handler(HTTPException)(http_exception_handler)
+    app.exception_handler(Exception)(exception_handler)
+    with TestClient(app, raise_server_exceptions=False) as tc:
+        resp = tc.post(URL, content=b"payload")
+    assert resp.status_code == HTTPStatus.NOT_FOUND.value
+
+
 def test_body_above_max_size_is_413(monkeypatch):
     monkeypatch.setattr(api_router.envs, "VLLM_HTTP_MAX_REQUEST_BODY_SIZE", 4)
     client = _FakeEngineClient(b"ok")

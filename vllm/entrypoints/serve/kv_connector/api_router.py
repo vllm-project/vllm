@@ -21,7 +21,7 @@ OCTET_STREAM = "application/octet-stream"
 
 
 def engine_client(request: Request) -> EngineClient | None:
-    return request.app.state.engine_client
+    return getattr(request.app.state, "engine_client", None)
 
 
 def _too_large(max_bytes: int) -> HTTPException:
