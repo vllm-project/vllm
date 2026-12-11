@@ -53,8 +53,23 @@ class XgrammarBackend(StructuredOutputBackend):
 
             # not self.tokenizer.vocab_size as self.tokenizer.vocab
             # collapses all decoded errors into a single token.
+            encoded_vocab: list[str] | list[bytes] = self.tokenizer.vocab
+            if self.tokenizer.is_tekken:
+                from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
+                from mistral_common.tokens.tokenizers.tekken import Tekkenizer
+
+                # Tekken tokens are byte sequences, and some hold only part of
+                # a UTF-8 character (pieces of emoji, rare CJK characters...).
+                # As strings they all decode to U+FFFD, so xgrammar could never
+                # match those characters. Give xgrammar the real bytes.
+                tekken = self.tokenizer.tokenizer
+                assert isinstance(tekken, Tekkenizer)
+                encoded_vocab = [
+                    tekken.id_to_byte_piece(i, SpecialTokenPolicy.KEEP)
+                    for i in range(len(encoded_vocab))
+                ]
             tokenizer_info = xgr.TokenizerInfo(
-                encoded_vocab=self.tokenizer.vocab,
+                encoded_vocab=encoded_vocab,
                 # NOTE: https://github.com/mlc-ai/xgrammar/blob/5e141f6ff1ca02bc31f9e512e68b61f2a8ae88e5/tests/python/test_tokenizer_info.py#L43
                 vocab_type=xgr.VocabType.RAW
                 if self.tokenizer.is_tekken
