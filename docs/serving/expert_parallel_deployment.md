@@ -403,6 +403,28 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 \
 
 For multi-node deployment, add these EPLB flags to each node's command. We recommend setting `--eplb-config '{"num_redundant_experts":32}'` to 32 in large scale use cases so the most popular experts are always available.
 
+### Expert Replicas
+
+`--expert-replica-config` gives each EP rank static copies of other ranks' experts in every MoE layer, placed at load time. Unlike EPLB, the owners' placement stays linear and no weights move while serving; the model decides per step which copies compute (at decode sizes it moves whole experts off the busiest rank). It is off by default and cannot be combined with EPLB, a non-linear expert placement, data parallelism, micro-batching, sleep mode, weight transfer or weight reloads. Models opt in (currently Muse Spark on ROCm gfx950, EP over 2, 4 or 8 ranks); other models refuse it at startup. The copies are allocated before the KV cache is sized, so they come out of the KV cache. Two placements:
+
+- `"hot"` (default): `num_replicas` copies per rank of other ranks' hot experts, chosen from an expert load profile (EPLB's `num_redundant_experts` is a global count; `num_replicas` is per rank). Each copy is one expert of every MoE layer. On large token-sharded prefill steps the routes of each replicated expert are also split between owner and copy. Every rank reads the profile, so multi-node deployments need it at the same path on each node. Not supported with `--monokernel`.
+- `"ring1"`: every rank copies all experts of the next rank (rank r holds rank r + 1's, the last rank rank 0's), without a profile. Each decode step hands ranks' highest-indexed used experts to the rank below when that brings every rank within two experts' cost of the mean; otherwise the step stays on the owners. The copies are as large as the rank's own experts, so it gives up the most KV cache, and it does not split prefill routes. It can be combined with `--monokernel`: monokernel steps keep the owners, and the steps it does not take use the copies.
+
+Build a profile from the server's own routing, then serve with it:
+
+```bash
+# serve with --enable-return-routed-experts, send representative requests, save the JSON responses one per line
+python tools/expert_load_profile.py --num-experts 256 -o profile.npy responses.jsonl
+vllm serve ... --enable-expert-parallel \
+    --expert-replica-config '{"num_replicas": 4, "load_profile": "profile.npy"}'
+```
+
+Or, without a profile:
+
+```bash
+vllm serve ... --enable-expert-parallel --expert-replica-config '{"placement": "ring1"}'
+```
+
 ## Advanced Configuration
 
 ### Performance Optimization

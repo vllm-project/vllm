@@ -153,6 +153,20 @@ def test_registry_supports_hc_sp(model_arch, supported):
 
 
 @pytest.mark.parametrize(
+    "model_arch,supported",
+    [
+        ("MuseSparkForConditionalGeneration", current_platform.is_rocm()),
+        ("LlamaForCausalLM", False),
+    ],
+)
+def test_registry_supports_expert_replicas(model_arch, supported):
+    """Expert replicas are opt-in for each model implementation."""
+    model_info = ModelRegistry._try_inspect_model_cls(model_arch)
+    assert model_info is not None
+    assert model_info.supports_expert_replicas is supported
+
+
+@pytest.mark.parametrize(
     "model_arch,may_use",
     [
         # Its checkpoint has no MTP embedding, so under PP it needs the target's.
