@@ -1176,18 +1176,17 @@ async def test_derender_chat_oversized_top_logprobs_rejected(client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["chat", "completion"])
+@pytest.mark.parametrize("num_entries", [3, 4])
 @pytest.mark.parametrize(
-    ("server", "num_entries", "expected_status"),
+    ("server", "max_width"),
     [
-        pytest.param(["--max-logprobs", "2"], 3, 200, id="at-limit"),
-        pytest.param(["--max-logprobs", "2"], 4, 400, id="over-limit"),
-        pytest.param(["--max-logprobs", "-1"], 4, 200, id="uncapped"),
+        pytest.param(["--max-logprobs", "2"], 3, id="capped"),
+        pytest.param(["--max-logprobs", "-1"], None, id="uncapped"),
     ],
     indirect=["server"],
+    scope="module",
 )
-async def test_derender_prompt_logprobs_width(
-    client, kind, num_entries, expected_status
-):
+async def test_derender_prompt_logprobs_width(client, kind, num_entries, max_width):
     """The per-position limit allows the actual prompt token in addition to top-k."""
     logprobs = {str(token_id): {"logprob": -1.0} for token_id in range(num_entries)}
     generate_response = _make_generate_response([42], prompt_logprobs=[None, logprobs])
@@ -1200,11 +1199,13 @@ async def test_derender_prompt_logprobs_width(
         payload = {"generate_responses": [generate_response]}
 
     response = await client.post(path, json={"model": MODEL_NAME, **payload})
-    assert response.status_code == expected_status, response.text
+    over_limit = max_width is not None and num_entries > max_width
+    assert response.status_code == (400 if over_limit else 200), response.text
     result = response.json()
-    if expected_status == 400:
+    if over_limit:
         message = result["error"]["message"]
         assert "prompt_logprobs[1]" in message
+        assert f"in response '{generate_response['request_id']}'" in message
         assert "max_logprobs" in message
     else:
         output = result if kind == "chat" else result["choices"][0]
