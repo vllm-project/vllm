@@ -555,7 +555,7 @@ Run `vllm-bench --help` for the authoritative list. Grouped reference below.
 
 | Flag | Default | Description |
 | ------ | --------- | ------------- |
-| `--request-rate` | `inf` | Requests per second (`inf` = all at once) |
+| `--request-rate` | `inf` | Positive requests per second or `inf` to send all at once |
 | `--burstiness` | `1.0` | Burstiness factor (1.0 = Poisson, >1 = bursty) |
 | `--max-concurrency` | `num-prompts` | Maximum concurrent requests (semaphore) |
 | `--ramp-up-strategy` | — | Ramp-up mode (`linear` or `exponential`) |
@@ -647,7 +647,7 @@ Computed only when `--max-concurrency` is set and `--request-rate` is `inf`.
 | Flag | Default | Description |
 | ------ | --------- | ------------- |
 | `--sweep-max-concurrency` | — | Comma-separated concurrency values to sweep (e.g. `1,10,50,100,500`) |
-| `--sweep-request-rate` | — | Comma-separated rate values to sweep, supports `inf` (e.g. `1,10,100,inf`) |
+| `--sweep-request-rate` | — | Comma-separated positive rates or `inf` (e.g. `1,10,100,inf`) |
 | `--sweep-num-prompts-factor` | — | Set `num_prompts = concurrency × factor` per concurrency sweep point |
 | `--reset-prefix-cache` | `false` | Reset the server's prefix cache before each sweep iteration (requires `VLLM_SERVER_DEV_MODE=1`) |
 
