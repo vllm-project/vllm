@@ -245,8 +245,11 @@ def test_sm90_sm100_window_v_load_launch(
     """The SM90 / SM100 head-256 window launch (2 stages, 168 registers) only
     applies to BLOCK_M 16 with default warps; other shapes keep the defaults."""
     monkeypatch.setattr(attention, "is_batch_invariant", False)
+    monkeypatch.setattr(attention, "is_gfx1100", False)
+    monkeypatch.setattr(attention, "is_gfx1201", False)
     platform = type(current_platform)
     monkeypatch.setattr(platform, "is_cuda", lambda self: True)
+    monkeypatch.setattr(platform, "is_xpu", lambda self: False)
     monkeypatch.setattr(
         platform,
         "get_device_capability",
