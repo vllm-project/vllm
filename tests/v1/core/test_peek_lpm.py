@@ -289,6 +289,27 @@ def test_pending_tree_walk_matches_get_num_cached_tokens():
     assert [hit_of[i] for i in order] == sorted(expected, reverse=True)
 
 
+def test_hit_limit_caps_the_ranked_hit():
+    # A request whose prefix-cache reads are limited (prompt logprobs) is
+    # ranked by the hit admission gives it, both on the walk (shared prefix)
+    # and when each request is probed (none shared).
+    a, b = list(range(500, 596)), list(range(600, 696))
+    for limited_prompt, full_prompt in (
+        (a + [2] * 4, a + [3] * 4),  # walk: both hit 96 without the limit
+        (a + [2] * 4, b[:64] + [3] * 4),  # probe: 96 vs 64 without it
+    ):
+        scheduler = _peek_scheduler()
+        _cache(scheduler, _prompt_requests([a, b]))
+        limited, full = _prompt_requests([limited_prompt, full_prompt])
+        limited.prefix_cache_hit_limit = 40
+        for r in (limited, full):
+            scheduler.add_request(r)
+        scheduler.pending_tree.sync([limited, full])
+        assert scheduler._peek_cached_tokens([limited, full])[0] == 32
+        scheduler._reorder_waiting_peek_lpm()
+        assert _order(scheduler) == [full.request_id, limited.request_id]
+
+
 def test_pending_tree_follows_the_waiting_queue():
     # Requests leave the tree, and their interned block hashes are freed,
     # once they leave the waiting queue, down to the last one.

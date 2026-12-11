@@ -3390,11 +3390,17 @@ class Scheduler(SchedulerInterface):
                 gpu.append(0)
                 out.append(0)
                 continue
-            # The last token is always recomputed, as in get_num_cached_tokens.
-            cap = (r.num_tokens - 1) // bs
+            # The last token is always recomputed, and a request's hit limit
+            # (prompt logprobs) holds, as admission (get_computed_blocks) has
+            # it. A limited request reads no external KV.
+            limit = r.prefix_cache_hit_limit
+            cap = r.num_tokens - 1
+            if limit is not None:
+                cap = min(cap, limit)
+            cap //= bs
             hit_blocks = min(cached_blocks[tree_id], cap)
             gpu.append(hit_blocks * bs)
-            if r.skip_reading_external_kv or hit_blocks == cap:
+            if limit is not None or hit_blocks == cap:
                 out.append(hit_blocks * bs)
                 continue
             start = hit_blocks - hit_blocks % cb
@@ -3427,23 +3433,37 @@ class Scheduler(SchedulerInterface):
         return max(hit, min(blocks, cap) * bs)
 
     def _peek_gpu_cached_tokens(self, reqs: list[Request]) -> list[int]:
+        """Each request's GPU prefix-cache hit, as admission would find it:
+        `get_num_cached_tokens`, within the request's hit limit."""
         tree = self.pending_tree
         kv_cache_manager = self.kv_cache_manager
+        block_size = kv_cache_manager.block_pool.hash_block_size
         # Outside the walk's scope, or with no shared prefix to check once
         # (the walk would then cost a Python callback per request), probe
         # each request instead.
         if not self.pending_tree_hits or tree is None or not tree.tree.has_sharing():
-            return [kv_cache_manager.get_num_cached_tokens(r) for r in reqs]
-        block_size = kv_cache_manager.block_pool.hash_block_size
+            hits = [kv_cache_manager.get_num_cached_tokens(r) for r in reqs]
+            # get_num_cached_tokens ignores a positive hit limit (prompt
+            # logprobs); admission does not.
+            for j, r in enumerate(reqs):
+                limit = r.prefix_cache_hit_limit
+                if limit:
+                    hits[j] = min(hits[j], limit // block_size * block_size)
+            return hits
         cached_blocks = tree.cached_blocks(kv_cache_manager.block_pool)
         lookup_enabled = kv_cache_manager.prefix_cache_lookup_enabled
-        # The last token is always recomputed, as in get_num_cached_tokens.
-        return [
-            min(cached_blocks[tree_id], (r.num_tokens - 1) // block_size) * block_size
-            if lookup_enabled(r)
-            else 0
-            for r, tree_id in zip(reqs, tree.tree_ids(reqs))
-        ]
+        hits = []
+        for r, tree_id in zip(reqs, tree.tree_ids(reqs)):
+            if not lookup_enabled(r):
+                hits.append(0)
+                continue
+            # The last token is always recomputed, and the hit limit holds.
+            cap = r.num_tokens - 1
+            limit = r.prefix_cache_hit_limit
+            if limit is not None:
+                cap = min(cap, limit)
+            hits.append(min(cached_blocks[tree_id], cap // block_size) * block_size)
+        return hits
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""
