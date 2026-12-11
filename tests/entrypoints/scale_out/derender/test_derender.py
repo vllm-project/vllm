@@ -3,12 +3,14 @@
 
 """Tests for the /derender endpoints (postprocessing counterpart to /render)."""
 
+import json
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
 import pytest_asyncio
 
+from tests.entrypoints.scale_out.derender.utils import stream_chat_derender
 from tests.utils import RemoteLaunchRenderServer
 from vllm.entrypoints.generate.base.protocol import FunctionCall
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -1525,6 +1527,63 @@ async def test_e2e_parsed_logprobs_follow_include_reasoning(
     else:
         assert choice["message"]["reasoning"] is None
         assert choice["logprobs"] is None
+
+
+@pytest.mark.asyncio
+async def test_qwen4_tool_argument_crlf():
+    model = "Qwen/Qwen4-35B-A3B"
+    revision = "849378c8db0d4537b7c6731738147378729d8920"
+    args = [
+        "--trust-remote-code",
+        "--revision",
+        revision,
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "qwen4",
+        "--reasoning-parser",
+        "qwen4",
+    ]
+    tokenizer = get_tokenizer(model, trust_remote_code=True, revision=revision)
+    # Encode pieces separately so the tokenizer cannot merge CR and LF across chunks.
+    parts = [
+        "</think><tool_call>\r\n<function=get_weather>\r\n<parameter=city>",
+        "\r",
+        "\nParis\r",
+        "\nTexas\r",
+        "\n</parameter>\r\n</function>\r\n</tool_call>",
+    ]
+    chunks = [_encode(tokenizer, part) for part in parts]
+    ids = [token for chunk in chunks for token in chunk]
+    chat = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Weather?"}],
+        "tools": _E2E_TOOLS,
+        "tool_choice": "auto",
+    }
+    with RemoteLaunchRenderServer(model, args) as server:
+        async with httpx.AsyncClient(base_url=server.url_for("")) as client:
+            prompt_ids = (await _e2e_render_chat(client, **chat))["token_ids"]
+            response = await client.post(
+                "/v1/chat/completions/derender",
+                json={
+                    "model": model,
+                    "generate_response": _e2e_generate_response(ids),
+                    "prompt_tokens": len(prompt_ids),
+                    "chat_request": chat,
+                },
+            )
+            assert response.status_code == 200, response.text
+            tool = response.json()["choices"][0]["message"]["tool_calls"][0]["function"]
+            streamed = await stream_chat_derender(
+                client,
+                ids,
+                [len(chunk) for chunk in chunks],
+                chat,
+                len(prompt_ids),
+                prompt_ids,
+            )
+    for arguments in (tool["arguments"], streamed["tool_calls"][0]["arguments"]):
+        assert json.loads(arguments) == {"city": "Paris\r\nTexas"}
 
 
 @pytest.mark.asyncio

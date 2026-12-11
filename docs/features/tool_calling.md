@@ -539,6 +539,8 @@ Supported models:
 * `Qwen/Qwen4-35B-A3B-FP8`
 
 Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`.
+The Python parser accepts LF or CRLF around each `<parameter>` value and preserves
+line breaks inside string arguments.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`
 

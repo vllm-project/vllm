@@ -832,6 +832,30 @@ LOOP_TAIL = "</function>\n</tool_call>"
 class TestArgValueExtender:
     """The open parameter value streams without re-running the converter."""
 
+    def test_lf_wrapper_preserves_carriage_return_in_value(
+        self, mock_tokenizer, mock_request
+    ):
+        from vllm.parser.qwen3 import Qwen3Parser
+
+        parts = [
+            TOOL_CALL_START,
+            "<function=f><parameter=k>\nvalue\r",
+            "\n</parameter></function>",
+            TOOL_CALL_END,
+        ]
+
+        def make_parser():
+            return Qwen3Parser(
+                mock_tokenizer, chat_template_kwargs={"enable_thinking": False}
+            )
+
+        call = (
+            make_parser().extract_tool_calls("".join(parts), mock_request).tool_calls[0]
+        )
+        assert json.loads(call.function.arguments) == {"k": "value\r"}
+        deltas = simulate_tool_streaming(make_parser(), mock_request, parts)
+        assert json.loads(collect_tool_arguments(deltas)) == {"k": "value\r"}
+
     @pytest.fixture
     def write_tool(self):
         from vllm.entrypoints.openai.chat_completion.protocol import (
