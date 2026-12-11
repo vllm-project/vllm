@@ -116,6 +116,7 @@ Some models are supported only via the [Transformers modeling backend](../suppor
 | `CLIPModel` | CLIP | T / I | `openai/clip-vit-base-patch32`, `openai/clip-vit-large-patch14`, etc. | | |
 | `LlamaNemotronVLModel` | Llama Nemotron Embedding + SigLIP | T + I | `nvidia/llama-nemotron-embed-vl-1b-v2` | | |
 | `LlavaNextForConditionalGeneration`<sup>C</sup> | LLaVA-NeXT-based | T / I | `royokong/e5-v` | | ✅︎ |
+| `MistralContrastiveModel` | Mistral Multimodal Embed | T / I | `mistralai/Mistral-Multimodal-Embed-1B` | | |
 | `Phi3VForCausalLM`<sup>C</sup> | Phi-3-Vision-based | T + I | `TIGER-Lab/VLM2Vec-Full` | | ✅︎ |
 | `Qwen3VLForConditionalGeneration`<sup>C</sup> (see note) | Qwen3-VL | T + I + V | `Qwen/Qwen3-VL-Embedding-2B`, etc. | ✅︎ | ✅︎ |
 | `SiglipModel` | SigLIP, SigLIP2 | T / I | `google/siglip-base-patch16-224`, `google/siglip2-base-patch16-224` | | |
@@ -131,6 +132,9 @@ of the whole prompt are extracted from the normalized hidden state corresponding
 
 !!! note
     `Qwen3-VL-Embedding` officially uses `qwen_vl_utils` for image preprocessing, while vLLM uses `transformers`' `video_processing_qwen3_vl`, which leads to slightly different results compared to the official Hugging Face repository examples. Example code for offline inference using `qwen_vl_utils` can be found in the [vision_embedding_offline.py](../../../examples/pooling/embed/vision_embedding_offline.py) example.
+
+!!! note
+    `Mistral-Multimodal-Embed` returns one embedding per request: pass either a text or an image with an empty prompt. Video inputs are not supported. The image preprocessing (`transform`, `size`) follows `preprocessor_config.json` and can be changed with `--mm-processor-kwargs` or per request; a per-request `size` cannot exceed the one set at startup. The text embedding is taken at the last token, so token prompts must end with the EOS token, and a literal `</s>` inside the text is not handled like the reference, which stops at the first EOS. As elsewhere in vLLM, transparent images are composited onto white and EXIF orientation is applied, while the reference drops the alpha channel and ignores EXIF.
 
 !!! note
     Although vLLM supports automatically converting models of any architecture into embedding models via --convert embed, to get the best results, you should use pooling models that are specifically trained as such.
