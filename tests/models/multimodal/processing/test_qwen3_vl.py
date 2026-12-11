@@ -220,6 +220,101 @@ def test_scoped_video_size_keeps_encoder_graph_frame_count() -> None:
 
 
 @pytest.mark.parametrize("model_id", [MODEL_ID])
+def test_processor_configured_scoped_video_pixel_aliases(model_id: str) -> None:
+    """Scoped min/max pixel aliases set at startup match the request form.
+
+    The context merges the configured kwargs again on each HF call, which put
+    the aliases back after they were folded into `size`.
+    """
+    pixel_budget = 512 * 32 * 32
+    videos_kwargs = {"min_pixels": pixel_budget, "max_pixels": pixel_budget}
+
+    def process(
+        mm_processor_kwargs: dict[str, Any] | None,
+        hf_mm_kwargs: dict[str, Any],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx = build_model_context(
+            model_id,
+            mm_processor_kwargs=mm_processor_kwargs,
+            limit_mm_per_prompt={"image": 1, "video": 1},
+        )
+        processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+        mm_data = _build_video_mm_data(num_frames=8)
+        mm_data["image"] = [np.zeros((128, 128, 3), dtype=np.uint8)]
+        mm_items = processor.info.parse_mm_data(mm_data)
+        outputs = processor._apply_hf_processor_main(mm_items, hf_mm_kwargs)
+        return outputs["image_grid_thw"], outputs["video_grid_thw"]
+
+    stock_image, stock_video = process(None, {})
+    request_image, request_video = process(None, {"videos_kwargs": videos_kwargs})
+    config_image, config_video = process({"videos_kwargs": videos_kwargs}, {})
+
+    assert torch.equal(config_image, request_image)
+    assert torch.equal(config_image, stock_image)
+    assert torch.equal(config_video, request_video)
+    assert not torch.equal(config_video, stock_video)
+
+    # A request-level value still overrides the configured one.
+    smaller_budget = 128 * 32 * 32
+    smaller_kwargs = {"min_pixels": smaller_budget, "max_pixels": smaller_budget}
+    _, override_video = process(
+        {"videos_kwargs": videos_kwargs}, {"videos_kwargs": smaller_kwargs}
+    )
+    _, smaller_video = process(None, {"videos_kwargs": smaller_kwargs})
+    assert torch.equal(override_video, smaller_video)
+    assert not torch.equal(override_video, config_video)
+
+
+@pytest.mark.parametrize("model_id", [MODEL_ID])
+def test_processor_configured_per_video_lists_with_image(model_id: str) -> None:
+    """Per-video lists set at startup apply per video and skip the image call."""
+    ctx = build_model_context(
+        model_id,
+        mm_processor_kwargs={"videos_kwargs": {"fps": [1.0, 2.0]}},
+        limit_mm_per_prompt={"image": 1, "video": 2},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    video = _build_video_mm_data(num_frames=32, original_fps=8.0)["video"][0]
+    processed = processor(
+        "<|vision_start|><|image_pad|><|vision_end|>"
+        + "<|vision_start|><|video_pad|><|vision_end|>" * 2,
+        mm_items=processor.info.parse_mm_data(
+            {"image": [np.zeros((64, 64, 3), dtype=np.uint8)], "video": [video] * 2}
+        ),
+        hf_processor_mm_kwargs={},
+    )
+    video_grid_thw = processed["mm_kwargs"].get_data()["video_grid_thw"]
+    assert video_grid_thw[0, 0] < video_grid_thw[1, 0]
+    assert len(processed["mm_placeholders"]["image"]) == 1
+
+
+@pytest.mark.parametrize("model_id", [MODEL_ID])
+@pytest.mark.parametrize("alias", ["min_pixels", "max_pixels"])
+def test_apply_and_profiling_with_configured_scoped_video_pixel_alias(
+    model_id: str, alias: str
+) -> None:
+    ctx = build_model_context(
+        model_id,
+        mm_processor_kwargs={"videos_kwargs": {alias: 512 * 32 * 32}},
+        limit_mm_per_prompt={"image": 1, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+
+    mm_data = _build_video_mm_data(num_frames=8)
+    mm_data["image"] = [np.zeros((64, 64, 3), dtype=np.uint8)]
+    processed = processor(
+        "<|vision_start|><|image_pad|><|vision_end|>"
+        "<|vision_start|><|video_pad|><|vision_end|>",
+        mm_items=processor.info.parse_mm_data(mm_data),
+        hf_processor_mm_kwargs={},
+    )
+    assert set(processed["mm_placeholders"]) == {"image", "video"}
+
+    profiled = processor.get_dummy_mm_inputs({"image": 1, "video": 1})
+    assert set(profiled["mm_placeholders"]) == {"image", "video"}
+
+
+@pytest.mark.parametrize("model_id", [MODEL_ID])
 @pytest.mark.parametrize(
     "num_frames",
     [8, 16],
