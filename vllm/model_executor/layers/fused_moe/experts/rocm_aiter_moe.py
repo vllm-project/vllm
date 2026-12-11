@@ -834,23 +834,6 @@ class AiterMxfp4Experts(AiterExperts):
         return True
 
     @staticmethod
-    def is_supported_config(
-        cls, moe_config, weight_key, activation_key, activation_format
-    ):
-        if (
-            moe_config.activation == MoEActivation.RELU2_NO_MUL
-            and activation_key == kMxfp4Dynamic
-        ):
-            return False, (
-                "kernel does not support fp4-activation relu2 (no AITER "
-                "GEMM kernel backs this combination; use AITER_MXFP4_BF16 "
-                "instead)"
-            )
-        return super().is_supported_config(
-            cls, moe_config, weight_key, activation_key, activation_format
-        )
-
-    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
@@ -887,11 +870,26 @@ class AiterMxfp4Experts(AiterExperts):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
+        is_relu2 = moe_config.activation == MoEActivation.RELU2_NO_MUL
+        if is_relu2 and activation_key == kMxfp4Dynamic:
+            return False, (
+                "kernel does not support fp4-activation relu2 (no AITER "
+                "GEMM kernel backs this combination; use AITER_MXFP4_BF16 "
+                "instead)"
+            )
         supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
         if not supported:
             return supported, reason
+        if is_relu2:
+            if cls.executed_activation_key(weight_key, activation_key) == kMxfp8Dynamic:
+                return False, (
+                    "kernel does not support mxfp8-activation relu2 (no AITER "
+                    "GEMM kernel backs this combination; use AITER_MXFP4_BF16 "
+                    "instead)"
+                )
+            return True, None
         executed_key = cls.executed_activation_key(weight_key, activation_key)
         # This class also implements the distinct MXFP4-activation backend.
         if executed_key != kMxfp4Dynamic:
