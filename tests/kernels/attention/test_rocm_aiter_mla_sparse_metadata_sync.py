@@ -358,7 +358,7 @@ def test_persistent_metadata_selection_via_constructor(
     touches the persistent work metadata."""
     fields = dict(sinks=None, use_aiter_sparse_mla=False, kv_cache_dtype="fp8")
     fields.update(impl_kwargs)
-    impl = SimpleNamespace(**fields)
+    impl = SimpleNamespace(uses_hisparse_kv=False, **fields)
     builder = _construct_builder(monkeypatch, impl, impl.kv_cache_dtype)
     assert builder._use_persistent_metadata is expected
 
@@ -367,7 +367,10 @@ def test_fp8_ds_mla_build_skips_persistent_planner_and_sync(monkeypatch):
     """Constructor-selected fp8_ds_mla (Triton) reader: build() must not run
     the persistent planner, its GPU->CPU seq-len copy, or the stream sync."""
     impl = SimpleNamespace(
-        sinks=None, use_aiter_sparse_mla=False, kv_cache_dtype="fp8_ds_mla"
+        sinks=None,
+        use_aiter_sparse_mla=False,
+        kv_cache_dtype="fp8_ds_mla",
+        uses_hisparse_kv=False,
     )
     builder = _construct_builder(monkeypatch, impl, "fp8_ds_mla")
     assert not builder._use_persistent_metadata

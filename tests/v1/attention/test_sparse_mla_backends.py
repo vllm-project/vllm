@@ -113,6 +113,7 @@ from vllm.v1.attention.backends.mla.flashmla_sparse import (
     FlashMLASparseMetadataBuilder,
     _localize_prefill_chunks,
     triton_convert_req_index_to_global_index,
+    use_fp8_mixed_batch,
 )
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
@@ -568,11 +569,11 @@ def test_prefill_route(seq_len, overrides, expected):
     builder = object.__new__(SparseMLACommonMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(
-            sparse_mla_force_mqa=overrides.get("force_mqa", False),
-            hisparse_config=object() if overrides.get("hisparse") else None,
+            sparse_mla_force_mqa=overrides.get("force_mqa", False)
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
+    builder.uses_hisparse_kv = overrides.get("hisparse", False)
     builder.topk_tokens = 2048
     builder.use_pcp = overrides.get("pcp", False)
     builder.dcp_world_size = overrides.get("dcp", 1)
@@ -693,6 +694,8 @@ def test_hisparse_skips_sliding_window_sparse_layers(
             sliding_window=512,
         )
     assert layer.hisparse_cache is None
+    assert isinstance(layer.impl, FlashMLASparseImpl)
+    assert not layer.impl.uses_hisparse_kv
 
 
 def test_unified_mla_prepares_batch_without_slot_mapping(monkeypatch):
@@ -1246,7 +1249,11 @@ def test_sparse_backend_decode_correctness(
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
             prefill_backend=prefill_backend,
-            impl=SimpleNamespace(masked_mha_available=True),
+            impl=SimpleNamespace(
+                uses_hisparse_kv=False,
+                masked_mha_available=True,
+                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, False, False),
+            ),
             get_attn_backend=lambda: backend_cls,
         )
     )
@@ -2404,7 +2411,11 @@ def test_sparse_backend_prefill_correctness(
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
             prefill_backend=prefill_backend,
-            impl=SimpleNamespace(masked_mha_available=True),
+            impl=SimpleNamespace(
+                uses_hisparse_kv=False,
+                masked_mha_available=True,
+                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, False, False),
+            ),
             get_attn_backend=lambda: backend_cls,
         )
     )
@@ -4340,7 +4351,11 @@ def test_hisparse_mixed_batch_bf16_row_split(
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
             prefill_backend=prefill_backend,
-            impl=SimpleNamespace(masked_mha_available=True),
+            impl=SimpleNamespace(
+                uses_hisparse_kv=True,
+                masked_mha_available=True,
+                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, False, False),
+            ),
             get_attn_backend=lambda: FlashMLASparseBackend,
         )
     )
@@ -4797,13 +4812,13 @@ def test_hisparse_keeps_speculative_rows_as_decodes():
     """
     builder = object.__new__(FlashAttnMLASparseMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=object()),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3,
             max_num_new_slots_for_drafting=0,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
+    builder.uses_hisparse_kv = True
 
     builder._init_reorder_batch_threshold(256, supports_spec_as_decode=True)
 
@@ -5195,13 +5210,13 @@ def test_hisparse_device_prefill_reads_residency_by_state_row(
 def test_hisparse_flashmla_reorders_full_speculative_window_as_decode():
     builder = object.__new__(FlashMLASparseMetadataBuilder)
     builder.vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=object()),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3,
             max_num_new_slots_for_drafting=0,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
+    builder.uses_hisparse_kv = True
 
     builder._init_reorder_batch_threshold(
         256,
@@ -5783,6 +5798,7 @@ def _build_sparse_dcp_vllm_config(
     dcp_world_size: int,
     comm_backend: str = "ag_rs",
     cache_dtype: str = "fp8_ds_mla",
+    fp8_use_mixed_batch: bool | None = None,
 ):
     """Minimal sparse-MLA VllmConfig for the FlashMLASparse DCP builder tests.
     TP is simulated by mocking `get_num_attention_heads` to return the
@@ -5841,7 +5857,14 @@ def _build_sparse_dcp_vllm_config(
     # static_forward_context; the guard tests never run prefill.
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            prefill_backend=None, get_attn_backend=lambda: FlashMLASparseBackend
+            prefill_backend=None,
+            impl=SimpleNamespace(
+                uses_hisparse_kv=False,
+                fp8_use_mixed_batch=use_fp8_mixed_batch(local_heads, False, False)
+                if fp8_use_mixed_batch is None
+                else fp8_use_mixed_batch,
+            ),
+            get_attn_backend=lambda: FlashMLASparseBackend,
         )
     )
     return vllm_config
@@ -5880,6 +5903,26 @@ def test_fp8_dcp_gathered_head_limit(
     else:
         builder = builder_cls(kv_cache_spec, ["placeholder"], vllm_config, device)
         assert builder.fp8_use_mixed_batch
+
+
+@pytest.mark.skipif(
+    current_platform.is_cuda() and torch.cuda.get_device_capability() < (9, 0),
+    reason="FlashMLASparseBackend requires CUDA 9.0 or higher",
+)
+@pytest.mark.parametrize("fp8_use_mixed_batch", [True, False])
+def test_builder_takes_fp8_route_from_impl(monkeypatch, fp8_use_mixed_batch):
+    """The impl reserves its workspace for one fp8 route; the builder must
+    pick the same one, including when a model overrides the impl's choice."""
+    vllm_config = _build_sparse_dcp_vllm_config(
+        monkeypatch, 16, 1, fp8_use_mixed_batch=fp8_use_mixed_batch
+    )
+    builder = FlashMLASparseBackend.get_builder_cls()(
+        create_standard_kv_cache_spec(vllm_config),
+        ["placeholder"],
+        vllm_config,
+        torch.device(DEVICE_TYPE),
+    )
+    assert builder.fp8_use_mixed_batch is fp8_use_mixed_batch
 
 
 @pytest.mark.skipif(
@@ -6193,12 +6236,15 @@ class _SparseMLACommonBuilder(SparseMLACommonMetadataBuilder[SparseMLACommonMeta
     metadata_cls = SparseMLACommonMetadata
 
 
+@pytest.mark.parametrize("uses_hisparse_kv", [True, False])
 def test_hisparse_prefill_staging_plan_without_dense_prefill_backend(
-    default_vllm_config, dist_init, workspace_init, monkeypatch
+    default_vllm_config, dist_init, workspace_init, monkeypatch, uses_hisparse_kv
 ):
     """NoPE models on fp8_ds_mla have no dense-MHA prefill backend, but the
     HiSparse MQA prefill path still stages through the host staging plan, so
-    the builder must emit it even when the layer's prefill backend is None."""
+    the builder must emit it even when the layer's prefill backend is None.
+    A layer whose KV HiSparse does not host-back (e.g. sliding window) gets
+    no HiSparse prefill metadata."""
     device = torch.device(DEVICE_TYPE)
     dtype = torch.bfloat16
     topk_tokens = 128
@@ -6247,7 +6293,11 @@ def test_hisparse_prefill_staging_plan_without_dense_prefill_backend(
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
             prefill_backend=None,
-            impl=SimpleNamespace(masked_mha_available=False),
+            impl=SimpleNamespace(
+                masked_mha_available=False,
+                fp8_use_mixed_batch=False,
+                uses_hisparse_kv=uses_hisparse_kv,
+            ),
             get_attn_backend=lambda: FlashMLASparseBackend,
         )
     )
@@ -6267,6 +6317,9 @@ def test_hisparse_prefill_staging_plan_without_dense_prefill_backend(
     )
 
     assert metadata.num_prefills == 1
+    if not uses_hisparse_kv:
+        assert metadata.prefill is None
+        return
     assert metadata.prefill is not None
     assert metadata.prefill.prefill_backend is None
     assert metadata.prefill.route is SparseMLAPrefillRoute.SPARSE_MQA

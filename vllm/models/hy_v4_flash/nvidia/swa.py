@@ -7,14 +7,30 @@ from typing import Any
 from torch import nn
 
 from vllm.forward_context import get_forward_context
-from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseBackend
+from vllm.models.hy_v4.nvidia.flashmla_sparse import (
+    HYV4FlashMLASparseBackend,
+    HYV4FlashMLASparseImpl,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
 from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadataBuilder
 
 
+class FlashSparseImpl(HYV4FlashMLASparseImpl):
+    def _compute_fp8_mixed_batch(self, num_heads: int) -> bool:
+        # Only host-backed KV needs the separate prefill/decode route.
+        return not self.uses_hisparse_kv or super()._compute_fp8_mixed_batch(num_heads)
+
+
 class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
+    """Builder for HY4 Flash's sparse MLA layers.
+
+    With a host-backed fp8 cache the full-attention layers take the separate
+    prefill/decode route, which gathers evicted pages; the mixed-batch kernel
+    reads the cache directly and cannot.
+    """
+
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     require_uniform_decodes = False
 
@@ -24,16 +40,31 @@ class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
         return max_decode_query_len(vllm_config)
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
+        # HiSparse keeps the reorder threshold at one token; a spec config
+        # raises it and can produce decodes of different lengths. The fp8
+        # host gather needs one query length per decode.
+        if (
+            layer.impl.uses_hisparse_kv
+            and vllm_config.num_speculative_tokens > 0
+            and layer.impl.kv_cache_dtype == "fp8_ds_mla"
+            and not layer.impl.fp8_use_mixed_batch
+        ):
+            raise NotImplementedError(
+                "HiSparse with fp8_ds_mla does not support speculative "
+                "decoding; run without speculative decoding or use bf16 KV."
+            )
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         assert layer.topk_buffer_width is not None
         self.topk_tokens = layer.topk_buffer_width
         self.topk_tokens_tensor.fill_(self.topk_tokens)
-        # The direct paged kernel never gathers evicted SWA history.
-        self.fp8_use_mixed_batch = True
 
 
 class FlashSparseBackend(HYV4FlashMLASparseBackend):
+    @staticmethod
+    def get_impl_cls():
+        return FlashSparseImpl
+
     @staticmethod
     def get_builder_cls():
         return FlashSparseMetadataBuilder
