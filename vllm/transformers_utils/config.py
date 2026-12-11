@@ -358,19 +358,24 @@ def _patch_hf_transformers_nested_rope_validation() -> None:
 
     @wraps(_original_validate_rope)
     def patched_validate_rope(self, *args, **kwargs):
-        rope_parameters = getattr(self, "rope_parameters", None)
-        if isinstance(rope_parameters, dict):
-            layer_types = set(rope_parameters) & set(
-                hf_configuration_utils.ALLOWED_LAYER_TYPES
-            )
-            if layer_types and (shared_keys := set(rope_parameters) - layer_types):
-                for key in shared_keys:
-                    del rope_parameters[key]
-                logger.warning(
-                    "Dropping %s from rope_parameters; entries shared across "
-                    "layer types are not supported",
-                    sorted(shared_keys),
+        model_type = getattr(self, "model_type", None)
+        if (
+            isinstance(model_type, str)
+            and model_type in _PATCH_HF_NESTED_ROPE_VALIDATION
+        ):
+            rope_parameters = getattr(self, "rope_parameters", None)
+            if isinstance(rope_parameters, dict):
+                layer_types = set(rope_parameters) & set(
+                    hf_configuration_utils.ALLOWED_LAYER_TYPES
                 )
+                if layer_types and (shared_keys := set(rope_parameters) - layer_types):
+                    for key in shared_keys:
+                        del rope_parameters[key]
+                    logger.warning(
+                        "Dropping %s from rope_parameters; entries shared across "
+                        "layer types are not supported",
+                        sorted(shared_keys),
+                    )
         return _original_validate_rope(self, *args, **kwargs)
 
     patched_validate_rope.__vllm_nested_rope_patched__ = True  # type: ignore[attr-defined]
