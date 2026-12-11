@@ -4,7 +4,7 @@
 //! A frontend over `GrpcLlm` (`--remote-generation-url`) generating on this
 //! gRPC server, with the mock engine behind the worker.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
 use axum::body::{Body, to_bytes};
@@ -121,10 +121,12 @@ fn frontend_app(llm: impl vllm_llm::Llm) -> axum::Router {
     build_router(Arc::new(state))
 }
 
-/// Runs `request` through both `GrpcLlm` and a local `EngineCoreLlm` against
-/// identical mock-engine scripts and checks that the decoded
-/// `EngineCoreRequest` and `CollectedGenerateOutput` match.
+/// Runs `request` through both `GrpcLlm`, with `worker` as the worker's text
+/// backend, and a local `EngineCoreLlm` against identical mock-engine scripts
+/// and checks that the decoded `EngineCoreRequest` and
+/// `CollectedGenerateOutput` match.
 async fn assert_llm_parity<F>(
+    worker: FakeTextBackend,
     request: GenerateRequest,
     make_script: impl Fn() -> F,
 ) -> CollectedGenerateOutput
@@ -135,7 +137,7 @@ where
 {
     let (remote_tx, remote_request) = tokio::sync::oneshot::channel();
     let (remote, server_task, engine_task) = remote_llm(
-        FakeTextBackend::default(),
+        worker,
         true,
         serve_request(make_script(), |req| remote_tx.send(req).unwrap()),
     )
@@ -789,7 +791,17 @@ fn chat_messages() -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_request_and_finish_reason_parity_matches_local() {
-    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    // Both sides lower EOS handling with the same hints, so a dropped
+    // `ignore_eos` shows up as a different `eos_token_id` or `stop_token_ids`.
+    let backend = FakeTextBackend {
+        sampling_hints: SamplingHints {
+            primary_eos_token_id: Some(u32::from(b'#')),
+            extra_eos_token_ids: BTreeSet::from([u32::from(b'$')]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let processor = TextRequestProcessor::new(Arc::new(backend.clone()), 1024);
     let mut text_request = TextRequest::for_test();
     text_request.prompt = Prompt::Text("hello".to_string());
     text_request.priority = 7;
@@ -818,11 +830,14 @@ async fn remote_llm_request_and_finish_reason_parity_matches_local() {
     text_request.sampling_params.max_tokens = Some(16);
     text_request.sampling_params.min_tokens = Some(2);
     text_request.sampling_params.stop_token_ids = Some(vec![b'!' as u32]);
-    text_request.sampling_params.ignore_eos = true;
     text_request.sampling_params.thinking_token_budget = Some(32);
     text_request.sampling_params.watermarking = Some(false);
     text_request.sampling_params.skip_reading_prefix_cache = Some(true);
-    let base = processor.prepare(text_request).expect("prepare request").generate_request;
+    let bases = [true, false].map(|ignore_eos| {
+        let mut text_request = text_request.clone();
+        text_request.sampling_params.ignore_eos = ignore_eos;
+        processor.prepare(text_request).expect("prepare request").generate_request
+    });
 
     let cases = [
         (EngineCoreFinishReason::Length, None, FinishReason::Length),
@@ -840,35 +855,40 @@ async fn remote_llm_request_and_finish_reason_parity_matches_local() {
         (EngineCoreFinishReason::Abort, None, FinishReason::Abort),
     ];
 
-    for (engine_finish, stop_reason, expected_finish) in cases {
-        let output = assert_llm_parity(base.clone(), move || {
-            let stop_reason = stop_reason.clone();
-            move |_dealer, push, request_id| {
-                boxed_test_future(async move {
-                    let mut terminal =
-                        request_output(&request_id, vec![u32::from(b'!')], Some(engine_finish));
-                    terminal.stop_reason = stop_reason;
-                    send_outputs(
-                        push,
-                        RequestBatchOutputs {
-                            outputs: vec![first_output_with_cached_tokens(&request_id), terminal],
-                            ..Default::default()
-                        }
-                        .into(),
-                    )
-                    .await;
-                })
-            }
-        })
-        .await;
-        assert_eq!(output.finish_reason, expected_finish);
-        assert_eq!(
-            output.usage.prompt_cache_usage,
-            PromptCacheUsage {
-                cached_token_count: 2,
-                cache_creation_token_count: 3,
-            }
-        );
+    for base in &bases {
+        for (engine_finish, stop_reason, expected_finish) in cases.clone() {
+            let output = assert_llm_parity(backend.clone(), base.clone(), move || {
+                let stop_reason = stop_reason.clone();
+                move |_dealer, push, request_id| {
+                    boxed_test_future(async move {
+                        let mut terminal =
+                            request_output(&request_id, vec![u32::from(b'!')], Some(engine_finish));
+                        terminal.stop_reason = stop_reason;
+                        send_outputs(
+                            push,
+                            RequestBatchOutputs {
+                                outputs: vec![
+                                    first_output_with_cached_tokens(&request_id),
+                                    terminal,
+                                ],
+                                ..Default::default()
+                            }
+                            .into(),
+                        )
+                        .await;
+                    })
+                }
+            })
+            .await;
+            assert_eq!(output.finish_reason, expected_finish);
+            assert_eq!(
+                output.usage.prompt_cache_usage,
+                PromptCacheUsage {
+                    cached_token_count: 2,
+                    cache_creation_token_count: 3,
+                }
+            );
+        }
     }
 }
 
@@ -918,7 +938,7 @@ async fn remote_llm_logprobs_parity_matches_local() {
 
         let prompt_lp_case = prompt_lp.clone();
         let sample_lp_case = sample_lp.clone();
-        let output = assert_llm_parity(request, move || {
+        let output = assert_llm_parity(FakeTextBackend::default(), request, move || {
             let prompt_lp = prompt_lp_case.clone();
             let sample_lp = sample_lp_case.clone();
             move |_dealer, push, request_id| {
@@ -961,6 +981,13 @@ async fn remote_llm_logprobs_parity_matches_local() {
 #[serial]
 async fn remote_llm_http_routes_match_local() {
     for stream in [false, true] {
+        let mut completions = json!({
+            "model": "test-model",
+            "prompt": "hello",
+            "max_tokens": 8,
+            "stop": ["ll"],
+            "stream": stream,
+        });
         let mut chat = json!({
             "model": "test-model",
             "messages": chat_messages(),
@@ -969,21 +996,11 @@ async fn remote_llm_http_routes_match_local() {
             "stream": stream,
         });
         if stream {
+            completions["stream_options"] = json!({"include_usage": true});
             chat["stream_options"] = json!({"include_usage": true});
         }
         let cases: [(&str, serde_json::Value, Script, &str); 4] = [
-            (
-                "/v1/completions",
-                json!({
-                    "model": "test-model",
-                    "prompt": "hello",
-                    "max_tokens": 8,
-                    "stop": ["ll"],
-                    "stream": stream,
-                }),
-                hello_until_aborted,
-                "he",
-            ),
+            ("/v1/completions", completions, hello_until_aborted, "he"),
             ("/v1/chat/completions", chat, hello_until_aborted, "he"),
             (
                 "/v1/responses",
