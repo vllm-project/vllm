@@ -43,8 +43,9 @@ class Step5FlashInferSparse:
             config.kernel_config.sparse_indexer_topk_backend if config else "auto"
         )
         # FlashInfer's fp8_paged_mqa_logits only supports SM100/SM103/SM107;
-        # Hopper (SM90) and workstation Blackwell (SM120) use the Triton kernel.
-        if torch.cuda.get_device_capability(device) in ((9, 0), (12, 0)):
+        # Hopper (SM90) and SM12x Blackwell (e.g. SM120/SM121) use the Triton kernel.
+        capability = torch.cuda.get_device_capability(device)
+        if capability == (9, 0) or capability[0] == 12:
             from ..common.ops.sparse_indexer_scores import paged_mqa_logits_sm90
 
             self._logits = paged_mqa_logits_sm90

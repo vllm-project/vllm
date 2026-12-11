@@ -22,6 +22,7 @@ from vllm.platforms.interface import DeviceCapability
         (DeviceCapability(10, 0), True),
         (DeviceCapability(10, 3), True),
         (DeviceCapability(12, 0), True),
+        (DeviceCapability(12, 1), True),
     ],
 )
 def test_dsa_supports_compute_capability(capability, expected):
@@ -43,6 +44,9 @@ def test_prims_ts_still_rejects_sm120():
         assert not Step5DSAAttentionBackend.supports_compute_capability(
             DeviceCapability(12, 0)
         )
+        assert not Step5DSAAttentionBackend.supports_compute_capability(
+            DeviceCapability(12, 1)
+        )
         assert Step5DSAAttentionBackend.supports_compute_capability(
             DeviceCapability(10, 0)
         )
@@ -53,6 +57,7 @@ def test_prims_ts_still_rejects_sm120():
     [
         ((9, 0), True),
         ((12, 0), True),
+        ((12, 1), True),
         ((10, 0), False),
         ((10, 3), False),
     ],
