@@ -21,8 +21,8 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tracing::trace;
 
-use crate::tls_reload::ReloadableTls;
-use crate::{HttpListenerMode, tls};
+use crate::HttpListenerMode;
+use crate::tls::{self, ReloadableTls};
 
 /// Runtime listener type used by the OpenAI-compatible HTTP or gRPC server,
 /// which is either a TCP listener or a Unix-domain listener.

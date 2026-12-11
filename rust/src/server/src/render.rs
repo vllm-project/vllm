@@ -22,7 +22,7 @@ use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 use crate::lora::{LoraModelResolution, check_lora_module};
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
-use crate::tls_reload::ServerTls;
+use crate::tls::ServerTls;
 use crate::{
     HttpListenerMode, LoraModulePath, ReasoningEffort, TlsConfig,
     listener::{Listener, MaybeTlsListener},

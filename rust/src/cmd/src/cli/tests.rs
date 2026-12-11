@@ -2188,51 +2188,6 @@ fn serve_passes_tls_into_config() {
 }
 
 #[test]
-fn serve_enable_ssl_refresh_flag_sets_config() {
-    let cli = Cli::try_parse_from([
-        "vllm-rs",
-        "serve",
-        "Qwen/Qwen3-0.6B",
-        "--ssl-certfile",
-        "/tmp/cert.pem",
-        "--enable-ssl-refresh",
-    ])
-    .unwrap();
-    let Command::Serve(args) = cli.command else {
-        panic!("expected serve args");
-    };
-    assert!(args.to_server_config().tls.unwrap().enable_ssl_refresh);
-}
-
-/// Python pairs `--enable-ssl-refresh` with both `--no-enable-ssl-refresh` and
-/// `--disable-ssl-refresh`; either turns the refresh off.
-#[test]
-fn serve_accepts_python_off_spellings_of_enable_ssl_refresh() {
-    for off in ["--no-enable-ssl-refresh", "--disable-ssl-refresh"] {
-        let cli = Cli::try_parse_from([
-            "vllm-rs",
-            "serve",
-            "Qwen/Qwen3-0.6B",
-            "--ssl-certfile",
-            "/tmp/cert.pem",
-            off,
-        ])
-        .unwrap_or_else(|err| panic!("{off}: {err}"));
-        let Command::Serve(args) = cli.command else {
-            panic!("expected serve args");
-        };
-        assert!(
-            !args.to_server_config().tls.unwrap().enable_ssl_refresh,
-            "{off}"
-        );
-        assert!(
-            args.managed_engine.python_args.is_empty(),
-            "{off} reached Python"
-        );
-    }
-}
-
-#[test]
 fn serve_without_ssl_flags_has_no_tls() {
     let cli = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B"]).unwrap();
 

@@ -80,8 +80,8 @@ use super::{
 use crate::listener::{Listener, MaybeTlsListener};
 use crate::state::AppState;
 use crate::tls;
-use crate::tls_reload::ReloadableTls;
-use crate::tls_tests::{TestCerts, server_tls};
+use crate::tls::ReloadableTls;
+use crate::tls::tests::{TestCerts, server_tls};
 
 mod remote_llm;
 

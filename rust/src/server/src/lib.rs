@@ -20,9 +20,6 @@ mod serve_tests;
 mod server_info;
 mod state;
 mod tls;
-mod tls_reload;
-#[cfg(test)]
-mod tls_tests;
 mod utils;
 
 use std::future::Future;
@@ -74,7 +71,7 @@ use crate::routes::build_router;
 use crate::routes::decisions::NextTokenReads;
 use crate::server_info::ServerInfoSnapshot;
 use crate::state::AppState;
-use crate::tls_reload::ServerTls;
+use crate::tls::ServerTls;
 
 /// How often the server PINGs an idle gRPC connection to reap a dead peer;
 /// tonic enables no keepalive by default. 2h matches the gRPC-core default.
