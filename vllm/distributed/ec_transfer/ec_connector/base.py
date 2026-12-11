@@ -421,6 +421,10 @@ class ECConnectorBase(ABC):
         """
         return False
 
+    def request_shutdown(self) -> None:
+        """Called once when engine shutdown starts; stop idle keep-alive."""
+        return
+
     @classmethod
     def build_ec_connector_stats(
         cls, data: dict[str, Any] | None = None
