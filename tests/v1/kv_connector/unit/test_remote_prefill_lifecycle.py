@@ -1171,8 +1171,9 @@ def test_parked_reservation_counts_prefix_blocks_about_to_be_shared():
     assert warmup.is_finished()
 
     # The remote side holds one block past the prefix. `req_a` then still has
-    # 8 blocks to prefill, more than its window can recycle, so its
-    # sliding-window reservation is `cap - exclusive` and depends on `ref_cnt`.
+    # 16 blocks to prefill, more than the sliding-window cap with one or two
+    # in-flight batches (7 or 11 blocks), so its reservation is
+    # `cap - exclusive` and depends on `ref_cnt`.
     remote_tokens = prefix + block_size
 
     def matched(request, num_computed_tokens, *_args, **_kwargs):
@@ -1184,7 +1185,7 @@ def test_parked_reservation_counts_prefix_blocks_about_to_be_shared():
     req_a = create_request(
         request_id=2,
         block_size=block_size,
-        num_tokens=remote_tokens + block_size * 8,
+        num_tokens=remote_tokens + block_size * 16,
         common_prefix_len=prefix,
         do_remote_prefill=True,
         max_tokens=1,
