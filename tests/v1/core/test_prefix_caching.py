@@ -70,6 +70,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseTransferCommand
 from vllm.v1.kv_cache_interface import (
+    HISPARSE_LEADER_CLASS,
     AttentionSpec,
     HiSparsePageSpec,
     KVCacheConfig,
@@ -223,8 +224,15 @@ def make_hisparse_kv_cache_config(
     host_num_blocks: int,
     *,
     transfer_device_cache: bool = False,
-    num_device_groups: int = 1,
+    num_resident_groups: int = 1,
+    residency_classes: tuple[str, ...] | None = None,
 ) -> KVCacheConfig:
+    """HiSparse groups; with ``residency_classes`` one resident/hot pair per
+    class instead of ``num_resident_groups`` unclassified pairs."""
+    if residency_classes is not None:
+        num_resident_groups = len(residency_classes)
+    else:
+        residency_classes = ("leader",) * num_resident_groups
     source_spec = AttentionSpec(
         block_size=HISPARSE_BLOCK_SIZE,
         num_kv_heads=1,
@@ -251,6 +259,7 @@ def make_hisparse_kv_cache_config(
             HiSparsePageSpec(
                 block_size=HISPARSE_BLOCK_SIZE,
                 page_size=HISPARSE_BLOCK_SIZE * 4,
+                residency_class=residency_classes[0],
             ),
             HiSparseDeviceManager.config(),
             enable_kv_transfer=transfer_device_cache,
@@ -262,17 +271,21 @@ def make_hisparse_kv_cache_config(
             HiSparsePageSpec(
                 block_size=HISPARSE_BLOCK_SIZE,
                 page_size=HISPARSE_BLOCK_SIZE * 4,
+                residency_class=residency_classes[0],
             ),
             HiSparseHotManager.config(blocks_per_request=2),
             enable_kv_transfer=False,
         )
     )
-    for group_idx in range(1, num_device_groups):
+    for group_idx in range(1, num_resident_groups):
+        residency_class = residency_classes[group_idx]
         groups.extend(
             replace(
                 group,
                 kv_cache_specs={
-                    f"{name}_{group_idx}": spec
+                    f"{name}_{group_idx}": replace(
+                        spec, residency_class=residency_class
+                    )
                     for name, spec in group.kv_cache_specs.items()
                 },
             )
@@ -491,6 +504,339 @@ def test_hisparse_residency_update_sends_only_changed_pages():
 
     assert update[request.request_id].pages == [0]
     assert update[request.request_id].block_ids == ([0],)
+
+
+def _drain_hisparse_pool_to(manager: KVCacheManager, free_blocks: int) -> list:
+    """Hold pool blocks so that only ``free_blocks`` remain free."""
+    pool = manager.block_pool
+    return pool.get_new_blocks(pool.get_num_free_blocks() - free_blocks)
+
+
+def _demote_to_follower_release(manager: KVCacheManager, request: Request):
+    """Take a clean 6-page request from level 1 to level 2 with its follower
+    hot region allocated; return the coordinator state."""
+    tokens = request.num_tokens
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    _publish_hisparse_pages(manager)
+    coordinator = get_hisparse_coordinator(manager)
+    state = coordinator.request_states[request.request_id]
+    assert state.level == 1
+    assert coordinator.read_from_host_watermark == 20
+    assert coordinator.leader_watermark == 10
+    _drain_hisparse_pool_to(manager, 15)
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    assert state.level == 2
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    assert all(
+        hot.has_hot_buffer(request.request_id)
+        for hot in coordinator.hot_managers_by_class["follower"]
+    )
+    return coordinator, state
+
+
+def test_hisparse_role_tiered_releases_follower_pages_before_leader_pages():
+    """Under moderate pressure only follower pages return to the pool; the
+    leader class keeps every page pinned until the pool runs lower still."""
+    manager = make_hisparse_kv_cache_manager(
+        200, 64, residency_classes=("leader", "follower")
+    )
+    request = make_request(
+        "request", list(range(6 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    coordinator, state = _demote_to_follower_release(manager, request)
+    rid = request.request_id
+    leader, follower = (
+        coordinator.device_managers_by_class[c][0] for c in ("leader", "follower")
+    )
+    leader_hot, follower_hot = (
+        coordinator.hot_managers_by_class[c][0] for c in ("leader", "follower")
+    )
+
+    assert leader_hot.hot_buffer_requests == set()
+    assert not leader_hot.has_hot_buffer(rid)
+    # The two tail pages stay pinned; pages 0-3 are released for followers only.
+    assert state.class_pages("follower").released_pages == {0, 1, 2, 3}
+    assert state.class_pages("leader").released_pages == set()
+    assert state.class_pages("leader").pinned_host_synced_pages == {0, 1, 2, 3, 4, 5}
+    assert [b.ref_cnt for b in follower.get_residency_row(rid)[:4]] == [0, 0, 0, 0]
+    assert [b.ref_cnt for b in leader.get_residency_row(rid)] == [1] * 6
+    # Released pages stay readable until the pool reuses them, so the worker
+    # still sees the follower block ids.
+    update = coordinator.take_residency_updates([rid])
+    assert all(update[rid].block_ids[0]) and all(update[rid].block_ids[1])
+
+    # Lower pressure still: the leader class follows.
+    _drain_hisparse_pool_to(manager, 9)
+    assert _allocate_scheduled(manager, request, num_new_tokens=request.num_tokens)
+    assert state.level == 3
+    assert leader_hot.hot_buffer_requests == {rid}
+    assert _allocate_scheduled(manager, request, num_new_tokens=request.num_tokens)
+    assert leader_hot.has_hot_buffer(rid)
+    assert state.class_pages("leader").released_pages == {0, 1, 2, 3}
+    assert [b.ref_cnt for b in leader.get_residency_row(rid)[:4]] == [0, 0, 0, 0]
+
+
+def test_hisparse_role_tiered_allocation_releases_the_leaders_it_counts():
+    """The hot-first allocation hook must free what it counts as reclaimable.
+
+    With a follower class the residency update keeps leader pages pinned, so
+    the hook itself releases the leader pages the allocation needs, tail
+    first; the active tail stays.
+    """
+    manager = make_hisparse_kv_cache_manager(
+        8 + 10 * 2,
+        32,
+        max_model_len=256,
+        max_in_flight_tokens=8 * HISPARSE_BLOCK_SIZE,
+        residency_classes=("leader", "follower"),
+        enable_caching=True,
+    )
+    request = make_request(
+        "transition", list(range(8 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    assert (
+        _allocate_scheduled(
+            manager, request, 6 * HISPARSE_BLOCK_SIZE, full_sequence_must_fit=True
+        )
+        is not None
+    )
+    request.num_computed_tokens = 6 * HISPARSE_BLOCK_SIZE
+    coordinator = get_hisparse_coordinator(manager)
+    _publish_hisparse_pages(manager)
+    # The follower pages outside the tail have a second owner, so only the
+    # leader pages can fund the allocation.
+    follower = coordinator.device_managers_by_class["follower"][0]
+    manager.block_pool.touch(
+        follower.get_residency_pages(request.request_id, (0, 1, 2, 3))
+    )
+    for hot in coordinator.hot_managers:
+        hot.request_hot_buffer(request.request_id)
+    free = manager.block_pool.get_num_free_blocks()
+    gross_budget = 2 + 4 * 2
+    assert 2 * 2 <= free < gross_budget
+    assert coordinator.get_num_releasable_blocks(request.request_id) == 4
+
+    blocks = manager.allocate_slots(request, 2 * HISPARSE_BLOCK_SIZE)
+
+    assert blocks is not None
+    state = coordinator.request_states[request.request_id]
+    leaders = state.class_pages("leader")
+    # Tail first, and only as many as the allocation needs: page 3 alone
+    # covers the deficit here (the pool may already have reused it).
+    assert {3} <= leaders.released_pages | leaders.evicted_pages
+    assert leaders.pinned_host_synced_pages == {0, 1, 2, 4, 5}
+    assert state.class_pages("follower").pinned_host_synced_pages == {4, 5}
+    assert manager.block_pool.get_num_free_blocks() == free + 1 - gross_budget
+
+
+def test_hisparse_role_tiered_releases_leader_pages_only_as_needed():
+    """At level 3 the leader class keeps its pages while the pool holds the
+    leader reserve; a shortfall releases just enough of the newest pages to
+    reach it, and nothing more while the pool stays above it."""
+    manager = make_hisparse_kv_cache_manager(
+        200, 64, max_model_len=2048, residency_classes=("leader", "follower")
+    )
+    request = make_request(
+        "request", list(range(30 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    rid = request.request_id
+    tokens = request.num_tokens
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    _publish_hisparse_pages(manager)
+    # Moderate pressure releases the follower class only.
+    _drain_hisparse_pool_to(manager, 15)
+    coordinator = get_hisparse_coordinator(manager)
+    state = coordinator.request_states[rid]
+    leader = coordinator.device_managers_by_class["leader"][0]
+    leader_hot = coordinator.hot_managers_by_class["leader"][0]
+    reserve = coordinator.leader_reserve
+    for _ in range(4):
+        # Level 2 asks for the follower hot region; once it exists, every
+        # clean follower page is released and newly published pages follow.
+        assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+        _publish_hisparse_pages(manager)
+    assert state.level == 2 and leader_hot.hot_buffer_requests == set()
+    assert state.class_pages("follower").released_pages == set(range(28))
+    assert state.class_pages("leader").pinned_host_synced_pages == set(range(30))
+
+    _drain_hisparse_pool_to(manager, 9)
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    assert state.level == 3 and leader_hot.hot_buffer_requests == {rid}
+    # The leader hot region is allocated in this step; the leaders released
+    # right after it are exactly what the pool lacked.
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    assert leader_hot.has_hot_buffer(rid)
+    pages = state.class_pages("leader")
+    released = len(pages.released_pages)
+    free = manager.block_pool.get_num_free_blocks()
+    assert 0 < released < 28
+    assert free - released < reserve <= free
+    # Newest first; the two tail pages and the head stay pinned.
+    assert pages.released_pages == set(range(28 - released, 28))
+    assert pages.pinned_host_synced_pages == set(range(28 - released)) | {28, 29}
+    assert [b.ref_cnt for b in leader.get_residency_row(rid)[: 28 - released]] == [
+        1
+    ] * (28 - released)
+
+    # No pressure: the next step releases nothing more.
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    assert state.class_pages("leader").released_pages == pages.released_pages
+    # New pressure releases exactly the shortfall, again newest first.
+    _drain_hisparse_pool_to(manager, reserve - 3)
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    assert state.class_pages("leader").released_pages == set(
+        range(28 - released - 3, 28)
+    )
+    assert manager.block_pool.get_num_free_blocks() >= reserve
+
+
+def test_hisparse_role_tiered_loses_only_the_reused_class():
+    """A block the pool reuses under a level-2 request drops that page for its
+    class only; the leader class keeps reading its own copy."""
+    manager = make_hisparse_kv_cache_manager(
+        200, 64, residency_classes=("leader", "follower")
+    )
+    request = make_request(
+        "request", list(range(6 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    coordinator, state = _demote_to_follower_release(manager, request)
+    rid = request.request_id
+    coordinator.take_residency_updates([rid])
+    pool = manager.block_pool
+    pool.get_new_blocks(pool.get_num_free_blocks())
+
+    scheduled = ((rid, request.num_tokens - 1, 1),)
+    assert coordinator.all_pages_on_device_by_class(scheduled) == {
+        "leader": True,
+        "follower": False,
+    }
+    assert coordinator.all_context_pages_on_device(scheduled) is False
+    update = coordinator.take_residency_updates([rid])
+    leader_ids, follower_ids = update[rid].block_ids
+    assert update[rid].pages == [0, 1, 2, 3]
+    assert all(leader_ids), "the leader class keeps reading its own copy"
+    assert follower_ids == [0, 0, 0, 0]
+    assert state.level == 2
+
+
+def test_hisparse_role_tiered_new_clean_page_follows_the_level():
+    """A page whose host copy completes after the demotion is released for the
+    classes the request has already demoted past, and pinned for the others."""
+    manager = make_hisparse_kv_cache_manager(
+        200, 64, residency_classes=("leader", "follower")
+    )
+    request = make_request(
+        "request", list(range(6 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    tokens = request.num_tokens
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    coordinator = get_hisparse_coordinator(manager)
+    state = coordinator.request_states[request.request_id]
+    _drain_hisparse_pool_to(manager, 15)
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    assert state.level == 2
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+
+    _publish_hisparse_pages(manager)
+
+    assert state.class_pages("follower").pinned_host_synced_pages == {4, 5}
+    assert state.class_pages("follower").released_pages == {0, 1, 2, 3}
+    assert state.class_pages("leader").pinned_host_synced_pages == {0, 1, 2, 3, 4, 5}
+
+
+def test_hisparse_unclassified_layout_skips_the_follower_level():
+    """Without follower groups the policy demotes straight to level 3."""
+    manager = make_hisparse_kv_cache_manager(200, 64)
+    request = make_request(
+        "request", list(range(6 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    tokens = request.num_tokens
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    _publish_hisparse_pages(manager)
+    coordinator = get_hisparse_coordinator(manager)
+    state = coordinator.request_states[request.request_id]
+    assert coordinator.follower_resident_managers == ()
+    _drain_hisparse_pool_to(manager, 15)
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    assert state.level == 3
+    assert all(
+        hot.hot_buffer_requests == {request.request_id}
+        for hot in coordinator.hot_managers
+    )
+    assert _allocate_scheduled(manager, request, num_new_tokens=tokens)
+    assert state.class_pages("leader").released_pages == {0, 1, 2, 3}
+
+
+def test_hisparse_role_tiered_partial_class_loss_keeps_the_other_groups_readable():
+    """Losing a page in one group of a class leaves the class's other groups
+    reading their unpinned copies; freeing the request later must not unpin
+    those copies twice."""
+    manager = make_hisparse_kv_cache_manager(
+        200, 64, residency_classes=("leader", "follower", "follower")
+    )
+    request = make_request(
+        "request", list(range(6 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    coordinator, state = _demote_to_follower_release(manager, request)
+    rid = request.request_id
+    first, second = coordinator.device_managers_by_class["follower"]
+    coordinator.take_residency_updates([rid])
+    pool = manager.block_pool
+    unpinned = [b for m in (first, second) for b in m.get_residency_row(rid)[:4]]
+    assert len(unpinned) == 8 and all(b.ref_cnt == 0 for b in unpinned)
+    # Unpinned blocks join the tail of the free queue in unpin order, so the
+    # first one handed out is page 3 of the first follower group.
+    pool.get_new_blocks(pool.get_num_free_blocks() - 8 + 1)
+    assert first.get_device_page(rid, 3) is None
+    assert second.get_device_page(rid, 3) is not None
+    assert 3 in state.class_pages("follower").released_pages
+    update = coordinator.take_residency_updates([rid])
+    assert update[rid].pages == [3]
+    leader_ids, first_ids, second_ids = update[rid].block_ids
+    assert leader_ids and first_ids == [0] and second_ids
+
+    held = [b for b in pool.blocks if b.ref_cnt > 0 and not b.is_null]
+    live_rows = [m.get_residency_row(rid) for m in coordinator.device_managers]
+    live_rows += [m.req_to_blocks.get(rid, []) for m in coordinator.hot_managers]
+    request_block_ids = {b.block_id for row in live_rows for b in row if not b.is_null}
+    request_block_ids |= set(manager.get_block_ids(rid)[1])
+    manager.free(request)
+    pool.free_blocks([b for b in held if b.block_id not in request_block_ids])
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
+def test_hisparse_role_tiered_free_returns_every_block_once():
+    """After a full demotion and pool reuse, freeing the request hands every
+    block back exactly once: no double free and no leak."""
+    manager = make_hisparse_kv_cache_manager(
+        200, 64, residency_classes=("leader", "follower")
+    )
+    request = make_request(
+        "request", list(range(6 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    coordinator, state = _demote_to_follower_release(manager, request)
+    _drain_hisparse_pool_to(manager, 9)
+    assert _allocate_scheduled(manager, request, num_new_tokens=request.num_tokens)
+    assert _allocate_scheduled(manager, request, num_new_tokens=request.num_tokens)
+    assert state.level == 3
+    pool = manager.block_pool
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    assert _allocate_scheduled(manager, request, num_new_tokens=request.num_tokens)
+    rid = request.request_id
+    held = [b for b in pool.blocks if b.ref_cnt > 0 and not b.is_null]
+    # The blocks the request still owns: live resident pages, hot regions and
+    # indexer pages. Lost pages belong to the drain now.
+    live_rows = [m.get_residency_row(rid) for m in coordinator.device_managers]
+    live_rows += [m.req_to_blocks.get(rid, []) for m in coordinator.hot_managers]
+    request_block_ids = {b.block_id for row in live_rows for b in row if not b.is_null}
+    request_block_ids |= set(manager.get_block_ids(rid)[1])
+
+    manager.free(request)
+    assert coordinator.request_states.get(rid) is None
+    # Everything except the drain is back in the pool: freed exactly once.
+    drain = [b for b in held if b.block_id not in request_block_ids]
+    pool.free_blocks(drain)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
 def test_hisparse_teardown_with_live_request_frees_pools():
@@ -774,13 +1120,17 @@ def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
     assert coordinator.build_row_mirrors([(request.request_id, num_tokens - 1, 1)])
     # A pending restore must not expose uninitialized GPU copies to prefix hits.
     assert all(
-        device_blocks[-1] not in copies for copies in coordinator.gpu_copies.values()
+        device_blocks[-1] not in copies
+        for by_class in coordinator.gpu_copies.values()
+        for copies in by_class.values()
     )
 
     coordinator.update_transfers({restore.transfer_id: 2}, {restore.transfer_id: 1})
     assert device_blocks[-1].ref_cnt == 2
     assert all(
-        device_blocks[-1] not in copies for copies in coordinator.gpu_copies.values()
+        device_blocks[-1] not in copies
+        for by_class in coordinator.gpu_copies.values()
+        for copies in by_class.values()
     )
     coordinator.update_transfers({}, {restore.transfer_id: 1})
     assert device_blocks[-1].ref_cnt == 1
@@ -792,7 +1142,8 @@ def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
     else:
         block_hash = host[-1].block_hash
         assert block_hash is not None
-        assert coordinator.gpu_copies[block_hash] == (device_blocks[-1],)
+        # Copies are indexed per residency class; this layout has leaders only.
+        assert coordinator.gpu_copies[block_hash] == {"leader": (device_blocks[-1],)}
 
 
 def test_hisparse_aborted_tail_restore_retains_both_endpoints():
@@ -859,7 +1210,8 @@ def test_hisparse_import_promotes_host_pages_when_pool_has_room(has_room):
     # Promoted pages are host-synced GPU copies of host pages, so the residency
     # policy treats them like any other host-synced page: readable, but releasable.
     state = coordinator.request_states[request.request_id]
-    assert state.pinned_host_synced_pages | state.released_pages == set(promoted)
+    leader = state.class_pages(HISPARSE_LEADER_CLASS)
+    assert leader.pinned_host_synced_pages | leader.released_pages == set(promoted)
 
     manager.free(request)
     assert all(block.ref_cnt == 0 for block in gpu_blocks if not block.is_null)
@@ -972,14 +1324,14 @@ def test_hisparse_hot_transition_releases_pages_before_next_prefill_chunk():
     Every page is written back, the two newest stay pinned as the active tail,
     and page 0 has a second owner, so only pages 1-3 return to the free queue.
     """
-    num_device_groups = 3
+    num_resident_groups = 3
     shared_pages = (0,)
     manager = make_hisparse_kv_cache_manager(
-        8 + 10 * num_device_groups,
+        8 + 10 * num_resident_groups,
         32,
         max_model_len=256,
         max_in_flight_tokens=8 * HISPARSE_BLOCK_SIZE,
-        num_device_groups=num_device_groups,
+        num_resident_groups=num_resident_groups,
         enable_caching=True,
     )
     request = make_request(
@@ -1002,9 +1354,9 @@ def test_hisparse_hot_transition_releases_pages_before_next_prefill_chunk():
         hot.request_hot_buffer(request.request_id)
     free = manager.block_pool.get_num_free_blocks()
     # Two new indexer blocks, plus two device and two hot blocks per group.
-    gross_budget = 2 + 4 * num_device_groups
-    assert 2 * num_device_groups <= free < gross_budget
-    releasable = (4 - len(shared_pages)) * num_device_groups
+    gross_budget = 2 + 4 * num_resident_groups
+    assert 2 * num_resident_groups <= free < gross_budget
+    releasable = (4 - len(shared_pages)) * num_resident_groups
     assert coordinator.get_num_releasable_blocks(request.request_id) == releasable
 
     blocks = manager.allocate_slots(request, 2 * HISPARSE_BLOCK_SIZE)
@@ -1013,9 +1365,10 @@ def test_hisparse_hot_transition_releases_pages_before_next_prefill_chunk():
     assert manager.block_pool.get_num_free_blocks() == (
         free + releasable - gross_budget
     )
-    assert not coordinator.request_states[
-        request.request_id
-    ].pinned_host_synced_pages & set(range(4))
+    leader_pages = coordinator.request_states[request.request_id].class_pages(
+        HISPARSE_LEADER_CLASS
+    )
+    assert not leader_pages.pinned_host_synced_pages & set(range(4))
     assert all(
         hot.has_hot_buffer(request.request_id) for hot in coordinator.hot_managers
     )
@@ -1023,9 +1376,9 @@ def test_hisparse_hot_transition_releases_pages_before_next_prefill_chunk():
         len(blocks.blocks[hot.kv_cache_group_id]) == 2
         for hot in coordinator.hot_managers
     )
-    assert {4, 5} <= coordinator.request_states[
-        request.request_id
-    ].pinned_host_synced_pages
+    assert {4, 5} <= coordinator.request_states[request.request_id].class_pages(
+        HISPARSE_LEADER_CLASS
+    ).pinned_host_synced_pages
 
 
 @pytest.mark.parametrize("shared_pages,admitted", [((), True), ((0,), False)])
@@ -1040,7 +1393,7 @@ def test_hisparse_release_must_fund_full_sequence(shared_pages, admitted):
         64,
         max_model_len=512,
         max_in_flight_tokens=8 * HISPARSE_BLOCK_SIZE,
-        num_device_groups=3,
+        num_resident_groups=3,
     )
     request = make_request(
         "full", list(range(16 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
@@ -1091,9 +1444,9 @@ def test_hisparse_full_pool_keeps_pages_pinned_until_preemption():
     assert _allocate_scheduled(manager, second, num_new_tokens=16) is not None
 
 
-@pytest.mark.parametrize("num_device_groups", [1, 3])
+@pytest.mark.parametrize("num_resident_groups", [1, 3])
 def test_hisparse_writes_back_prefix_without_allocating_hot_blocks(
-    num_device_groups,
+    num_resident_groups,
 ):
     """A host prefix becomes visible only when every page is host-synced.
 
@@ -1103,7 +1456,7 @@ def test_hisparse_writes_back_prefix_without_allocating_hot_blocks(
         32,
         16,
         enable_caching=True,
-        num_device_groups=num_device_groups,
+        num_resident_groups=num_resident_groups,
     )
     tokens = list(range(2 * HISPARSE_BLOCK_SIZE))
     request = make_request("device", tokens, HISPARSE_BLOCK_SIZE, sha256)
@@ -1149,14 +1502,14 @@ def test_hisparse_writes_back_prefix_without_allocating_hot_blocks(
     assert blocks[3] == []
 
 
-@pytest.mark.parametrize("num_device_groups", [1, 3])
-def test_hisparse_prefix_write_backs_respect_per_step_budget(num_device_groups):
+@pytest.mark.parametrize("num_resident_groups", [1, 3])
+def test_hisparse_prefix_write_backs_respect_per_step_budget(num_resident_groups):
     """Prefix publication must not bypass the configured transfer batch limit."""
     manager = make_hisparse_kv_cache_manager(
         32,
         16,
         enable_caching=True,
-        num_device_groups=num_device_groups,
+        num_resident_groups=num_resident_groups,
     )
     coordinator = get_hisparse_coordinator(manager)
     coordinator.max_transfers_per_step = 1
@@ -1266,7 +1619,7 @@ def _make_hisparse_scheduler(
     matched_tokens: int,
     *,
     num_gpu_blocks: int = 32,
-    num_device_groups: int = 1,
+    num_resident_groups: int = 1,
     **kwargs,
 ) -> tuple[Scheduler, KVCacheManager]:
     """A scheduler over a HiSparse manager whose async mock connector matches
@@ -1286,7 +1639,7 @@ def _make_hisparse_scheduler(
     manager = make_hisparse_kv_cache_manager(
         num_gpu_blocks,
         host_num_blocks,
-        num_device_groups=num_device_groups,
+        num_resident_groups=num_resident_groups,
         vllm_config=scheduler.vllm_config,
     )
     scheduler.kv_cache_manager = manager
@@ -1318,7 +1671,7 @@ def test_hisparse_async_import_preserves_hot_transition_reservation(tmp_path):
     """
     block = HISPARSE_BLOCK_SIZE
     scheduler, manager = _make_hisparse_scheduler(
-        tmp_path, 64, 2 * block, num_gpu_blocks=38, num_device_groups=3
+        tmp_path, 64, 2 * block, num_gpu_blocks=38, num_resident_groups=3
     )
     first = make_request("first", list(range(8 * block)), block, sha256)
     assert _allocate_scheduled(manager, first, 6 * block) is not None
@@ -1362,7 +1715,7 @@ def _hot_transition_scheduler(tmp_path, max_num_batched_tokens):
     )
     return Scheduler(
         vllm_config=config,
-        kv_cache_config=make_hisparse_kv_cache_config(38, 64, num_device_groups=3),
+        kv_cache_config=make_hisparse_kv_cache_config(38, 64, num_resident_groups=3),
         block_size=HISPARSE_BLOCK_SIZE,
         collect_stats=True,
         structured_output_manager=template.structured_output_manager,
@@ -1590,7 +1943,9 @@ def test_hisparse_host_exhaustion_defers_allocation(enable_caching):
         hot.request_hot_buffer(request.request_id)
         hot.allocate_new_blocks(request.request_id, 64, 64)
     coordinator.update_residency(request.request_id)
-    assert coordinator.request_states[request.request_id].released_pages == {0, 1}
+    assert coordinator.request_states[request.request_id].class_pages(
+        "leader"
+    ).released_pages == {0, 1}
     for device_manager in coordinator.device_managers:
         assert [
             b.ref_cnt for b in device_manager.req_to_blocks[request.request_id]
@@ -1619,7 +1974,7 @@ def test_host_receive_completion_without_transfer_metadata(failed, cancelled):
     composite = object.__new__(MultiConnector)
     composite._connectors = (connector,)
     if cancelled:
-        # A publication awaiting the receive may cache the host prefix, but its
+        # A pending_publication awaiting the receive may cache the host prefix, but its
         # allocated GPU tail has never been filled.
         manager.cache_blocks(request, request.num_computed_tokens)
         request.status = RequestStatus.FINISHED_ABORTED
@@ -1729,7 +2084,7 @@ def _publish_hisparse_pages(manager: KVCacheManager) -> None:
 
 def test_hisparse_mamba_prefix_hit_leaves_a_writable_tail():
     """Publishing a later host page must not expose an unwritable partial hit."""
-    config = make_hisparse_kv_cache_config(64, 32, num_device_groups=2)
+    config = make_hisparse_kv_cache_config(64, 32, num_resident_groups=2)
     config.kv_cache_groups.append(
         new_kv_cache_group(
             ["mamba"],
@@ -1953,7 +2308,7 @@ def test_hisparse_host_backed_request_accepts_local_prefix_hit():
 def test_hisparse_host_synced_pages_release_in_write_completion_order():
     """The pool reuses unpinned pages in the order their host writes completed."""
     manager = make_hisparse_kv_cache_manager(
-        64, 32, enable_caching=True, num_device_groups=2
+        64, 32, enable_caching=True, num_resident_groups=2
     )
     coordinator = get_hisparse_coordinator(manager)
     coordinator.max_transfers_per_step = 1
@@ -1996,7 +2351,7 @@ def test_hisparse_host_synced_pages_release_in_write_completion_order():
 def test_hisparse_freed_request_write_backs_are_reused_newest_first():
     """Acked transfers of a freed request free their blocks as if one at a time."""
     manager = make_hisparse_kv_cache_manager(
-        64, 32, enable_caching=True, num_device_groups=2
+        64, 32, enable_caching=True, num_resident_groups=2
     )
     coordinator = get_hisparse_coordinator(manager)
     num_tokens = 4 * HISPARSE_BLOCK_SIZE

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.attention import HiSparseConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -35,7 +36,10 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
-from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
+from vllm.v1.hisparse.layout import (
+    get_hisparse_role_tiered_concurrency,
+    get_hisparse_steady_state_concurrency,
+)
 from vllm.v1.hisparse.types import (
     HiSparseResidencyUpdate,
     HiSparseRowMirror,
@@ -47,7 +51,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import HiSparseResidencyClass, KVCacheConfig
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -59,7 +63,7 @@ class HiSparseConnectorMetadata(KVConnectorMetadata):
     host_cow_copies: tuple[KVCacheBlockCopy, ...]
     host_block_ids: tuple[int, ...]
     row_mirrors: dict[str, tuple[HiSparseRowMirror, ...]]
-    all_context_pages_on_device: bool
+    all_pages_on_device_by_class: dict[HiSparseResidencyClass, bool]
     residency_updates: dict[str, HiSparseResidencyUpdate]
 
 
@@ -195,7 +199,7 @@ class HiSparseConnectorScheduler:
             host_cow_copies,
             tuple(host_block_ids),
             row_mirrors,
-            self.coordinator.all_context_pages_on_device(scheduled_requests),
+            self.coordinator.all_pages_on_device_by_class(scheduled_requests),
             self.coordinator.take_residency_updates(
                 scheduler_output.num_scheduled_tokens
             ),
@@ -241,6 +245,12 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler: HiSparseConnectorScheduler | None = None
         self.connector_worker: HiSparseConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
+            hisparse_config = vllm_config.attention_config.hisparse_config
+            self.leader_watermark_ratio = (
+                hisparse_config.leader_watermark_ratio
+                if hisparse_config is not None
+                else HiSparseConfig().leader_watermark_ratio
+            )
             speculative_config = vllm_config.speculative_config
             self.connector_scheduler = HiSparseConnectorScheduler(
                 async_speculative=bool(
@@ -266,6 +276,17 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
                 f"{max_model_len:,}",
                 steady_concurrency,
             )
+            tiered_concurrency = get_hisparse_role_tiered_concurrency(
+                vllm_config, kv_cache_config
+            )
+            if tiered_concurrency is not None:
+                logger.info_once(
+                    "HiSparse role-tiered maximum concurrency for %s tokens "
+                    "per request: %.2fx (leader pages resident, follower pages "
+                    "released).",
+                    f"{max_model_len:,}",
+                    tiered_concurrency,
+                )
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = HiSparseConnectorWorker(
                 vllm_config, kv_cache_config
@@ -280,6 +301,7 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
                 kv_cache_manager,
                 import_step_tokens=self.connector_scheduler.import_step_tokens,
                 num_reprefillable_tokens=self._vllm_config.num_reprefillable_tokens,
+                leader_watermark_ratio=self.leader_watermark_ratio,
             )
         )
 

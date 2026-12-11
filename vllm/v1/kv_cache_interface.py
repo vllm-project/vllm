@@ -10,7 +10,7 @@ from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
 from functools import cached_property
 from math import prod
-from typing import TYPE_CHECKING, NamedTuple, Self
+from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 
 import torch
 
@@ -560,11 +560,47 @@ def create_kv_cache_views(
     return views
 
 
+HiSparseResidencyClass = Literal["leader", "follower"]
+HISPARSE_LEADER_CLASS: HiSparseResidencyClass = "leader"
+HISPARSE_FOLLOWER_CLASS: HiSparseResidencyClass = "follower"
+HISPARSE_RESIDENCY_CLASSES: tuple[HiSparseResidencyClass, ...] = (
+    HISPARSE_LEADER_CLASS,
+    HISPARSE_FOLLOWER_CLASS,
+)
+"""Residency classes of HiSparse's GPU groups. Layers that produce the top-k
+of an index group are ``leader``; layers reusing it are ``follower``. The
+legacy layout puts both in one group, so every layer is ``leader``."""
+
+
+def hisparse_residency_class(group: KVCacheGroup) -> HiSparseResidencyClass:
+    """The residency class of a HiSparse page group; every layer of the group
+    shares it, since the layout only packs layers of one class into a block."""
+    (spec, *others) = group.distinct_specs
+    assert isinstance(spec, HiSparsePageSpec), type(spec)
+    assert all(spec == other for other in others)
+    return spec.residency_class
+
+
+def _check_hisparse_residency_class(residency_class: str) -> None:
+    if residency_class not in HISPARSE_RESIDENCY_CLASSES:
+        raise ValueError(
+            f"HiSparse residency_class must be one of {HISPARSE_RESIDENCY_CLASSES}, "
+            f"got {residency_class!r}."
+        )
+
+
 @dataclass(frozen=True, kw_only=True)
 class HiSparsePageSpec(KVCacheSpec):
     """Raw pages HiSparse lays out itself (hot and device caches)."""
 
     page_size: int
+    residency_class: HiSparseResidencyClass = "leader"
+    """Index-sharing role of the layers in this group; see
+    ``HiSparseResidencyClass``."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        _check_hisparse_residency_class(self.residency_class)
 
     @property
     def page_size_bytes(self) -> int:

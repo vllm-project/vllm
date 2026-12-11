@@ -68,7 +68,7 @@ class SparseMLAIndexGroup:
     def gather_fp8_prefill(
         self,
         layer_index: int,
-        source_cache: torch.Tensor,
+        host_cache: torch.Tensor,
         dst: torch.Tensor,
         block_table: torch.Tensor,
         workspace_starts: torch.Tensor,
@@ -77,7 +77,7 @@ class SparseMLAIndexGroup:
         request_start: int,
     ) -> torch.Event | None:
         ops.cp_gather_and_upconvert_fp8_kv_cache(
-            source_cache,
+            host_cache,
             dst,
             block_table,
             workspace_starts,
@@ -238,15 +238,32 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
             # Prefill-sized batches do not fit the decode residency workspace.
             # Prefills that read from host are staged before reaching this path.
             assert cache.all_context_pages_on_device
-            leader = self.cache(0)
+            # Every layer of a residency class shares one block table, so the
+            # class representative's table converts for all of them.
+            representative = cache.runtime.residency_class.representative
+            assert representative is not None and representative.handle is not None
+            leader = representative.handle
             assert leader.view is not None and leader.block_table is not None
-            return self._convert_once(
-                layer_index,
-                logical_topk_indices,
+            if leader is self.cache(0):
+                return self._convert_once(
+                    layer_index,
+                    logical_topk_indices,
+                    req_id_per_token,
+                    leader.block_table,
+                    leader.view.block_size,
+                    block_stride_rows=leader.view.attention_block_stride,
+                    return_valid_counts=return_valid_counts,
+                    idx_mapping=leader.runtime.request_state_indices,
+                )
+            # Another class has its own tables and its own shared output
+            # buffer, so it converts itself instead of reusing the group's.
+            return triton_convert_req_index_to_global_index(
                 req_id_per_token,
                 leader.block_table,
-                leader.view.block_size,
-                block_stride_rows=leader.view.attention_block_stride,
+                logical_topk_indices,
+                BLOCK_SIZE=leader.view.block_size,
+                BLOCK_STRIDE_ROWS=leader.view.attention_block_stride,
+                NUM_TOPK_TOKENS=logical_topk_indices.shape[1],
                 return_valid_counts=return_valid_counts,
                 idx_mapping=leader.runtime.request_state_indices,
             )
@@ -288,7 +305,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
     def gather_fp8_prefill(
         self,
         layer_index: int,
-        source_cache: torch.Tensor,
+        host_cache: torch.Tensor,
         dst: torch.Tensor,
         block_table: torch.Tensor,
         workspace_starts: torch.Tensor,
@@ -299,7 +316,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         cache = self.cache(layer_index)
         plan = self._prefill_gather_plan(layer_index, attn_metadata)
         assert cache.view is not None and plan.gpu_row_ids is not None
-        row_width = source_cache.shape[-1]
+        row_width = host_cache.shape[-1]
         prefill_stream = self.prefill_stream
         assert prefill_stream is not None
         block_table = plan.block_table[request_start : request_start + batch_size]
@@ -311,7 +328,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
                 block_table,
                 workspace_starts,
                 batch_size,
-                host_cache=source_cache.view(-1, row_width),
+                host_cache=host_cache.view(-1, row_width),
                 host_row_ids=plan.row_ids,
                 device_row_ids=plan.gpu_row_ids,
             )

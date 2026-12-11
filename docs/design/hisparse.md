@@ -207,6 +207,71 @@ rows after the target forward, so their host mirror runs at the start of the
 next step, after the drafter, and the step's page transfers are submitted
 behind it.
 
+### Role-tiered residency classes
+
+`hisparse_config.role_tiered_offload` splits the resident and hot groups by
+index-sharing role. Layers that produce an index group's top-k (leaders) and
+the layers reusing it (followers) then draw separate GPU blocks, so the pool
+can take the followers' pages back while the leaders' pages stay resident. The
+legacy layout keeps one block per page for the whole index group, so leaders
+and followers are always evicted together. The block keeps the size the
+indexer page gives it in either layout; only the block boundaries move, and a
+page costs as many blocks as there are resident groups.
+
+Each role is a *residency class*, tracked per request by the scheduler. The
+scheduler demotes a request in three levels. Level 1 pins every page. Level 2
+releases the follower class once its hot region exists. Level 3 lets the
+leader class go as well, but only as the pool needs it: leader pages stay
+pinned until the pool would stay short of a reserve (one admission chunk)
+even after every follower page the request still holds has gone, and then
+exactly enough of the newest pages are released. Pages leave the GPU only
+when the pool reuses them (see [Write-back transaction](#write-back-transaction)), and
+it reuses the oldest released block first, so follower pages always go before
+leader pages. The follower class is released as soon as the request outgrows
+the window admission reserved for it or the pool runs low; the leader class
+follows when the pool runs lower still, at `leader_watermark_ratio` times the
+follower watermark. A model without index sharing has nothing to protect and
+keeps the legacy groups, releasing every clean page at the transition as
+before.
+
+On the worker, a residency class is the state shared by the layers of one
+index group in one resident group: one slot map, one LRU and one resolver
+output, because they resolve the same top-k against the same block tables.
+Leaders of several index groups share a block: they share the resident group
+and its hot block table but keep separate classes, because a hot slot filled
+for one layer holds nothing for a layer with another top-k.
+
+On decode batches the leader resolves its class and the follower class of its
+index group. With `follower_overlap` (the default) the leader first copies the
+step's top-k into storage the group owns, on the copy stream; the follower
+class resolves and gathers there while the leader's resolver, attention and
+MoE run on the compute stream, and each follower layer waits for its class
+before its attention. The copy stream therefore depends on the top-k alone,
+not on the leader's compute, and the follower's resolver and host copies hide
+under the leader's compute instead of extending the step. The staged copy
+matters: the indexer's top-k output is a compute-stream temporary that later
+kernels may recycle while the copy stream still reads it, and a captured graph
+owns its temporaries, where `record_stream` cannot keep them alive. With the
+overlap disabled, or for a backend whose resolver sets
+`HiSparseBackend.resolver_on_compute_stream`, every resolver runs on the
+compute stream in sequence and only the gathers overlap. Mixed
+prefill/decode batches resolve the follower class at its first layer instead.
+
+Once a leader page has been evicted, the leader's resolver is the one pass
+left on the critical path. With `leader_staging` the leader-only classes of
+the layout (one leader per index group) stop caching their misses: the
+resolver recognizes a staging class by `HISPARSE_STAGING_LRU` in its LRU,
+gives every miss the hot slot equal to its top-k position, publishes the
+refill plan like the full path and skips the union, tag table and LRU
+entirely, in about a tenth of the time. The misses are copied again every
+step; a leader class is one layer per index group, so that costs a fraction
+of the bookkeeping it saves. All-resident leaders still take the
+`PublishResident` fast path first. The follower classes keep their hot LRU:
+three layers share each of their misses, and re-copying them every step would
+grow with the number of concurrent requests; `follower_staging` opts them in
+regardless. A backend opts in through
+`HiSparseBackend.leader_classes_stage_misses`.
+
 ## P/D import target
 
 For supported P/D configurations, NIXL and Mooncake import offloaded main KV
@@ -329,6 +394,12 @@ earlier asynchronous device-to-host copy on the recording stream has completed;
 an ordinary event orders the same copy correctly. Peers waiting on rank 0's IPC
 events could therefore read partially mirrored rows, so `ROCmHiSparseBackend`
 leaves `supports_shared_host_pool` off until HIP orders copies behind them.
+
+The leader's resolver runs on the compute stream. A backend whose resolver op
+cannot run beside compute-stream kernels on another stream sets
+`HiSparseBackend.resolver_on_compute_stream`, and every resolver of a
+role-tiered layout then runs on the compute stream in sequence, with only the
+gathers on the copy stream.
 
 ## Main classes
 

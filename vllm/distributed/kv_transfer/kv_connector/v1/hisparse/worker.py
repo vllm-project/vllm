@@ -30,7 +30,9 @@ from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparseHostPool,
+    HiSparseRuntime,
     HiSparseSlotInvalidator,
+    ResidencyClass,
     drop_hisparse_host_pool,
     get_hisparse_host_leader_rank,
     release_pinned_state,
@@ -189,6 +191,28 @@ def _create_hisparse_host_events(
             backend.import_event(device, ipc_handles[1]),
         )
     return events
+
+
+def _residency_classes(runtimes: Sequence[HiSparseRuntime]) -> list[ResidencyClass]:
+    """The distinct residency classes of these runtimes' groups. A group's
+    layers may live in several classes (leaders and followers, or layers
+    packed into different blocks); each class is visited once."""
+    classes: dict[int, ResidencyClass] = {}
+    for runtime in runtimes:
+        for cls in runtime.index_group.residency_classes():
+            classes.setdefault(id(cls), cls)
+    return list(classes.values())
+
+
+def _drain_swap_stats(classes: Sequence[ResidencyClass]) -> tuple[int, int, int]:
+    """Hits, misses and missed bytes across residency classes."""
+    hits = misses = miss_bytes = 0
+    for cls in classes:
+        cls_hits, cls_misses = cls.swap_stats_host.tolist()
+        hits += cls_hits
+        misses += cls_misses
+        miss_bytes += cls_misses * cls.stats_row_bytes
+    return hits, misses, miss_bytes
 
 
 class HiSparseConnectorWorker:
@@ -440,10 +464,16 @@ class HiSparseConnectorWorker:
         self._set_row_mirrors(mirrors)
         self._clear_forward_mirror_state()
         self._in_step = True
+        all_pages_on_device = metadata.all_pages_on_device_by_class
         for handle in self.cache_handles:
-            handle.all_context_pages_on_device = metadata.all_context_pages_on_device
+            handle.all_context_pages_on_device = all_pages_on_device.get(
+                handle.runtime.residency_class_name, False
+            )
         for handle in self.kv_sharing_handles:
-            handle.all_context_pages_on_device = metadata.all_context_pages_on_device
+            # Readers share their target's block tables, hence its class.
+            handle.all_context_pages_on_device = all_pages_on_device.get(
+                handle.runtime.residency_class_name, False
+            )
         self._copy_host_blocks(metadata.host_cow_copies, previous_host_write_event)
         transfers = (
             metadata.command.page_transfers if metadata.command is not None else []
@@ -570,11 +600,11 @@ class HiSparseConnectorWorker:
         stats = None
         if self._metrics_pending and self._metrics_event.query():
             stats = HiSparseKVConnectorStats()
-            for runtime in self.leader_runtimes:
-                group = runtime.index_group
-                hits, misses = group.swap_stats_host.tolist()
-                if hits or misses:
-                    stats.record_snapshot(hits, misses, misses * group.stats_row_bytes)
+            hits, misses, miss_bytes = _drain_swap_stats(
+                _residency_classes(self.leader_runtimes)
+            )
+            if hits or misses:
+                stats.record_snapshot(hits, misses, miss_bytes)
             self._metrics_pending = False
             if stats.is_empty():
                 stats = None
@@ -586,12 +616,15 @@ class HiSparseConnectorWorker:
             and not self.backend.is_current_stream_capturing()
         ):
             compute_stream = torch.accelerator.current_stream()
-            for runtime in self.leader_runtimes:
-                group = runtime.index_group
-                compute_stream.wait_stream(group.copy_stream)
-                group.swap_stats_host.copy_(group.swap_stats, non_blocking=True)
-                group.swap_stats.zero_()
-                group.copy_stream.wait_stream(compute_stream)
+            for cls in _residency_classes(self.leader_runtimes):
+                # Leader classes resolve on the compute stream; a follower
+                # class lives in one index group, whose copy stream wrote its
+                # stats. One wait on the first member's copy stream orders both.
+                copy_stream = cls.members[0].index_group.copy_stream
+                compute_stream.wait_stream(copy_stream)
+                cls.swap_stats_host.copy_(cls.swap_stats, non_blocking=True)
+                cls.swap_stats.zero_()
+                copy_stream.wait_stream(compute_stream)
             self._metrics_event.record()
             self._metrics_pending = True
         return stats

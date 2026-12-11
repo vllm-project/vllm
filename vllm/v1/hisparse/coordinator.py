@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
@@ -27,12 +28,22 @@ from vllm.v1.hisparse.types import (
     HiSparseTransferCommand,
 )
 from vllm.v1.kv_cache_interface import (
+    HISPARSE_FOLLOWER_CLASS,
+    HISPARSE_LEADER_CLASS,
+    HiSparseResidencyClass,
     KVCacheConfig,
+    hisparse_residency_class,
 )
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+logger = init_logger(__name__)
+
+# The pool reuses unpinned blocks oldest first, so pages are always released
+# in this order: follower pages become evictable before leader pages.
+_RELEASE_ORDER = (HISPARSE_FOLLOWER_CLASS, HISPARSE_LEADER_CLASS)
 
 
 @dataclass(slots=True)
@@ -47,15 +58,34 @@ class _PendingPublication:
 
 
 @dataclass(slots=True)
+class _ClassPages:
+    """Pin state of one request's pages for one residency class."""
+
+    pinned_host_synced_pages: set[int] = field(default_factory=set)
+    released_pages: set[int] = field(default_factory=set)
+    # Pages whose blocks every group of the class has lost to the pool.
+    evicted_pages: set[int] = field(default_factory=set)
+    # The worker holds this class's residency for every page below
+    # synced_pages, except the stale pages changed since it was sent.
+    synced_pages: int = 0
+    stale_pages: set[int] = field(default_factory=set)
+
+
+@dataclass(slots=True)
 class _HiSparseRequestState:
     """Residency bookkeeping for one request.
 
     A device page moves through three states: not yet host-synced (only the GPU
-    copy exists), host-synced (`host_synced_pages`: its host copy is complete) and
-    released (`released_pages`: host-synced, and its allocation reference was
-    released so the pool may evict it). `pinned_host_synced_pages` tracks host-synced
-    pages still holding their reference, which only happens before the request
-    can read from host.
+    copy exists), host-synced (``host_synced_pages``: its host copy is complete)
+    and released (``released_pages``: host-synced, and its allocation reference
+    was released so the pool may evict it). Host-synced pages still holding
+    their reference are in ``pinned_host_synced_pages``. The host copy is shared
+    by every residency class, while pinning is tracked per class in
+    ``classes`` so follower pages can be released before leader pages.
+
+    ``level`` is how far the request has been demoted under memory pressure;
+    it only grows. 1 keeps every host-synced page pinned, 2 releases the
+    follower class, 3 releases both classes.
     """
 
     host_synced_pages: set[int] = field(default_factory=set)
@@ -63,14 +93,19 @@ class _HiSparseRequestState:
     in_flight_transfers: dict[int, int] = field(default_factory=dict)
     pending_publication: _PendingPublication | None = None
     gpu_copies_recorded_up_to: int = 0
-    pinned_host_synced_pages: set[int] = field(default_factory=set)
-    released_pages: set[int] = field(default_factory=set)
+    classes: dict[HiSparseResidencyClass, _ClassPages] = field(
+        default_factory=lambda: {HISPARSE_LEADER_CLASS: _ClassPages()}
+    )
     # Prefix pages whose GPU copies are revived after the admitting allocation.
     pages_to_revive: int = 0
-    # The worker holds this request's residency for every page below
-    # synced_pages, except the stale pages changed since it was sent.
-    synced_pages: int = 0
-    stale_pages: set[int] = field(default_factory=set)
+    level: int = 1
+    logged_level: int = 0
+
+    def class_pages(self, name: HiSparseResidencyClass) -> _ClassPages:
+        pages = self.classes.get(name)
+        if pages is None:
+            pages = self.classes[name] = _ClassPages()
+        return pages
 
 
 @dataclass(slots=True)
@@ -106,6 +141,7 @@ class HiSparseCoordinator:
         *,
         num_reprefillable_tokens: int,
         import_step_tokens: int = 0,
+        leader_watermark_ratio: float = 0.5,
     ) -> None:
         # Spec decode step tokens an import needs beyond its sequence.
         self.import_step_tokens = import_step_tokens
@@ -115,18 +151,33 @@ class HiSparseCoordinator:
         device_managers: list[HiSparseDeviceManager] = []
         hot_managers: list[HiSparseHotManager] = []
         device_group_ids: list[int] = []
+        # Resident and hot groups by the index-sharing role of their layers.
+        # The legacy layout has leaders only.
+        self.device_managers_by_class: dict[
+            HiSparseResidencyClass, list[HiSparseDeviceManager]
+        ] = {HISPARSE_LEADER_CLASS: [], HISPARSE_FOLLOWER_CLASS: []}
+        self.hot_managers_by_class: dict[
+            HiSparseResidencyClass, list[HiSparseHotManager]
+        ] = {HISPARSE_LEADER_CLASS: [], HISPARSE_FOLLOWER_CLASS: []}
+        self._manager_classes: dict[int, HiSparseResidencyClass] = {}
         for group_id, (group, manager) in enumerate(zip(groups, managers)):
-            if isinstance(manager, HiSparseDeviceManager):
-                device_managers.append(manager)
-                device_group_ids.append(group_id)
+            if isinstance(manager, (HiSparseDeviceManager, HiSparseHotManager)):
                 assert not group.host_resident
-            if isinstance(manager, HiSparseHotManager):
-                hot_managers.append(manager)
-                assert not group.host_resident
-            if isinstance(manager, (HiSparseHotManager, HiSparseDeviceManager)):
+                residency_class = hisparse_residency_class(group)
+                if isinstance(manager, HiSparseDeviceManager):
+                    device_managers.append(manager)
+                    device_group_ids.append(group_id)
+                    self.device_managers_by_class[residency_class].append(manager)
+                    self._manager_classes[id(manager)] = residency_class
+                else:
+                    hot_managers.append(manager)
+                    self.hot_managers_by_class[residency_class].append(manager)
                 manager.coordinator = self
         self.device_managers = tuple(device_managers)
         self.hot_managers = tuple(hot_managers)
+        self.follower_resident_managers = tuple(
+            self.device_managers_by_class[HISPARSE_FOLLOWER_CLASS]
+        )
         self.host_manager: HiSparseHostManager | None = None
         self.host_group_id: int | None = None
         self.max_transfers_per_step = 0
@@ -164,6 +215,43 @@ class HiSparseCoordinator:
             self.read_from_host_watermark = max(
                 hot_cost, kv_cache_config.num_blocks // 10
             )
+            # Leader pages are released only once the pool runs this low after
+            # the followers' pages have been released. A chunked prefill
+            # allocates a whole chunk before it can release anything, so the
+            # floor keeps one chunk allocatable while leaders stay on device.
+            chunk_pages = max(
+                manager.max_admission_blocks_per_request for manager in device_managers
+            )
+            chunk_need = (
+                chunk_pages * (len(device_managers) + 1)
+                if chunk_pages * device_managers[0].block_size < max_model_len
+                else 0
+            )
+            self.leader_watermark = max(
+                hot_cost,
+                int(self.read_from_host_watermark * leader_watermark_ratio),
+                min(chunk_need, self.read_from_host_watermark),
+            )
+            # Once leaders are released too, they are released on demand and
+            # only until the pool holds this many free blocks: a chunked
+            # prefill allocates a whole chunk before it can release anything,
+            # so the reserve keeps the next chunk allocatable while every
+            # leader page the pool has not needed yet stays resident.
+            self.leader_reserve = max(chunk_need, self.read_from_host_watermark)
+            self.has_followers = bool(
+                self.device_managers_by_class[HISPARSE_FOLLOWER_CLASS]
+            )
+            if self.leader_watermark == self.read_from_host_watermark:
+                # The hot regions alone cost as much as the pool's 10% margin:
+                # levels 2 and 3 then start in the same step, and followers
+                # still go first only because they are unpinned first.
+                logger.info(
+                    "HiSparse leader watermark equals the transition watermark "
+                    "(%d blocks): the hot regions cost %d blocks; follower-first "
+                    "demotion relies on unpin order alone in this pool.",
+                    self.leader_watermark,
+                    hot_cost,
+                )
 
         # Host copies handed to the worker, by destination block id, until it
         # reports having run them.
@@ -178,20 +266,31 @@ class HiSparseCoordinator:
         self._num_reserved_import_pages = 0
         # The import the admission gate last sized, kept for its allocation.
         self._sized_import: tuple[str, int] | None = None
-        # Requests whose device pages were all non-null when last scanned.
-        # Pages only become null at admission or import (before the first
-        # scan) and when the pool evicts a released page (_unmap_evicted_page).
-        self._on_device_requests: set[str] = set()
+        # Requests whose device pages of a class were all non-null when last
+        # scanned. Pages only become null at admission or import (before the
+        # first scan) and when the pool evicts a released page
+        # (_unmap_evicted_page).
+        self._on_device_requests: dict[HiSparseResidencyClass, set[str]] = {
+            HISPARSE_LEADER_CLASS: set(),
+            HISPARSE_FOLLOWER_CLASS: set(),
+        }
         self.transfers_to_send: list[HiSparsePageTransfer] = []
         self.pending_transfers: dict[int, _PendingTransfer] = {}
         self.request_states: dict[str, _HiSparseRequestState] = {}
         self.next_transfer_id = 0
-        # Published host block hash -> GPU copies of that page, readable until
-        # the pool evicts them. Lets a host prefix hit come back on device.
-        self.gpu_copies: dict[BlockHashWithGroupId, tuple[KVCacheBlock, ...]] = {}
+        # Published host block hash -> per class, GPU copies of that page that
+        # stay readable until the pool evicts them. Lets a host prefix hit come
+        # back on device.
+        self.gpu_copies: dict[
+            BlockHashWithGroupId,
+            dict[HiSparseResidencyClass, tuple[KVCacheBlock, ...]],
+        ] = {}
         self._gpu_copy_by_block: dict[int, BlockHashWithGroupId] = {}
-        # Released GPU block id -> (request, page) pairs still reading it.
-        self._gpu_copy_readers: dict[int, tuple[tuple[str, int], ...]] = {}
+        # Released GPU block id -> (request, page, manager) triples still
+        # reading it.
+        self._gpu_copy_readers: dict[
+            int, tuple[tuple[str, int, HiSparseDeviceManager], ...]
+        ] = {}
         self._eviction_watcher = self._on_block_evicted
 
     @property
@@ -207,13 +306,24 @@ class HiSparseCoordinator:
     def _get_request_state(self, request_id: str) -> _HiSparseRequestState:
         state = self.request_states.get(request_id)
         if state is None:
-            state = _HiSparseRequestState()
+            # Every class the layout has, so bookkeeping never has to test
+            # for a missing entry.
+            state = _HiSparseRequestState(
+                classes={
+                    residency_class: _ClassPages()
+                    for residency_class, managers in (
+                        self.device_managers_by_class.items()
+                    )
+                    if managers
+                }
+            )
             self.request_states[request_id] = state
         return state
 
     def record_host_prefix_hit(self, request_id: str, num_host_pages: int) -> None:
         """Account for a prefix hit on host pages the request now references."""
-        self._on_device_requests.discard(request_id)
+        for resident in self._on_device_requests.values():
+            resident.discard(request_id)
         if not self.device_managers or self.host_manager is None:
             return
         host_blocks = self.host_manager.req_to_blocks.get(request_id, ())
@@ -231,6 +341,9 @@ class HiSparseCoordinator:
         state.gpu_copies_recorded_up_to = max(
             state.gpu_copies_recorded_up_to, num_host_pages
         )
+        # The host prefix is read from host for every class, as with a full
+        # demotion; revived copies stay readable until the pool reuses them.
+        state.level = 3
 
     def take_host_cow_copies(self) -> tuple[KVCacheBlockCopy, ...]:
         """Drain host copy-on-write work, retaining both endpoints.
@@ -280,29 +393,39 @@ class HiSparseCoordinator:
         """Point null prefix pages at readable GPU copies of their contents.
 
         Runs after the hit length is fully reconciled, so copy hits and misses
-        can be scattered per page without affecting the prefix hit.
+        can be scattered per page and per class without affecting the prefix
+        hit.
         """
         if not self.gpu_copies:
             return
-        gpu_copies: dict[int, tuple[KVCacheBlock, ...]] = {}
-        for page_idx, host_block in enumerate(host_blocks):
+        copies: dict[int, dict[HiSparseResidencyClass, tuple[KVCacheBlock, ...]]] = {}
+        for host_idx, host_block in enumerate(host_blocks):
             if host_block.is_null or host_block.block_hash is None:
                 continue
-            blocks = self.gpu_copies.get(host_block.block_hash)
-            if blocks is not None:
-                gpu_copies[page_idx] = blocks
-        if not gpu_copies:
+            class_gpu_copies = self.gpu_copies.get(host_block.block_hash)
+            if class_gpu_copies is not None:
+                copies[host_idx] = class_gpu_copies
+        if not copies:
             return
-        page_indices = list(gpu_copies)
         revived: list[KVCacheBlock] = []
-        for manager, column in zip(self.device_managers, zip(*gpu_copies.values())):
-            for page_idx, block in manager.revive_device_pages(
-                request_id, page_indices, column
-            ):
-                revived.append(block)
-                state.pinned_host_synced_pages.add(page_idx)
-                if page_idx < state.synced_pages:
-                    state.stale_pages.add(page_idx)
+        for residency_class, managers in self.device_managers_by_class.items():
+            if not managers:
+                continue
+            present = [h for h in copies if residency_class in copies[h]]
+            if not present:
+                continue
+            pages = state.class_pages(residency_class)
+            for i, manager in enumerate(managers):
+                column = [copies[h][residency_class][i] for h in present]
+                for host_idx, block in manager.revive_device_pages(
+                    request_id, present, column
+                ):
+                    revived.append(block)
+                    if i == 0:
+                        pages.pinned_host_synced_pages.add(host_idx)
+                        pages.evicted_pages.discard(host_idx)
+                        if host_idx < pages.synced_pages:
+                            pages.stale_pages.add(host_idx)
         self.gpu_pool.touch(revived)
 
     def _revive_pending_gpu_copies(
@@ -315,6 +438,23 @@ class HiSparseCoordinator:
                 request_id, state, host_blocks[: state.pages_to_revive]
             )
             state.pages_to_revive = 0
+
+    def _class_copies(
+        self, request_id: str, pages: Sequence[int], slot: int
+    ) -> dict[HiSparseResidencyClass, tuple[KVCacheBlock, ...]]:
+        """The resident blocks of ``pages[slot]`` per class whose groups all
+        still hold the page."""
+        copies: dict[HiSparseResidencyClass, tuple[KVCacheBlock, ...]] = {}
+        for residency_class, managers in self.device_managers_by_class.items():
+            if not managers:
+                continue
+            blocks = tuple(
+                manager.get_residency_pages(request_id, pages)[slot]
+                for manager in managers
+            )
+            if not any(block.is_null for block in blocks):
+                copies[residency_class] = blocks
+        return copies
 
     def _record_gpu_copies(self, request_id: str, num_computed_tokens: int) -> None:
         """Index the GPU copies of just-published host pages for later hits."""
@@ -332,16 +472,14 @@ class HiSparseCoordinator:
             return
         num_pages = min(num_host_pages, self._num_device_pages(request_id))
         pages = [
-            page_idx
-            for page_idx in range(state.gpu_copies_recorded_up_to, num_pages)
-            if page_idx not in state.in_flight_transfers
+            host_idx
+            for host_idx in range(state.gpu_copies_recorded_up_to, num_pages)
+            if host_idx not in state.in_flight_transfers
         ]
-        columns = [
-            manager.get_residency_pages(request_id, pages)
-            for manager in self.device_managers
-        ]
-        for page_idx, blocks in zip(pages, zip(*columns)):
-            self._store_gpu_copy(host_blocks[page_idx], blocks)
+        for slot, host_idx in enumerate(pages):
+            self._store_gpu_copy(
+                host_blocks[host_idx], self._class_copies(request_id, pages, slot)
+            )
         state.gpu_copies_recorded_up_to = max(
             state.gpu_copies_recorded_up_to, num_host_pages
         )
@@ -351,44 +489,100 @@ class HiSparseCoordinator:
     ) -> None:
         if page_idx >= self._num_device_pages(request_id):
             return
-        blocks = tuple(
-            manager.get_residency_pages(request_id, (page_idx,))[0]
-            for manager in self.device_managers
-        )
-        self._store_gpu_copy(host_block, blocks)
+        self._store_gpu_copy(host_block, self._class_copies(request_id, (page_idx,), 0))
 
     def _store_gpu_copy(
-        self, host_block: KVCacheBlock, blocks: tuple[KVCacheBlock, ...]
+        self,
+        host_block: KVCacheBlock,
+        copies: dict[HiSparseResidencyClass, tuple[KVCacheBlock, ...]],
     ) -> None:
-        if (
-            host_block.is_null
-            or host_block.block_hash is None
-            or any(block.is_null for block in blocks)
-        ):
+        if host_block.is_null or host_block.block_hash is None or not copies:
             return
         self._drop_gpu_copy(host_block.block_hash)
-        self.gpu_copies[host_block.block_hash] = blocks
-        for block in blocks:
-            self._gpu_copy_by_block[block.block_id] = host_block.block_hash
+        self.gpu_copies[host_block.block_hash] = copies
+        for class_blocks in copies.values():
+            for block in class_blocks:
+                self._gpu_copy_by_block[block.block_id] = host_block.block_hash
 
     def _drop_gpu_copy(self, host_hash: BlockHashWithGroupId) -> None:
-        blocks = self.gpu_copies.pop(host_hash, None)
-        if blocks is None:
+        copies = self.gpu_copies.pop(host_hash, None)
+        if copies is None:
             return
-        for block in blocks:
-            self._gpu_copy_by_block.pop(block.block_id, None)
+        for blocks in copies.values():
+            for block in blocks:
+                self._gpu_copy_by_block.pop(block.block_id, None)
 
     # ------------------------------------------------------------------
     # Residency: pinning, releasing and evicting pages
     # ------------------------------------------------------------------
 
-    def _can_read_from_host(self, request_id: str) -> bool:
-        """Whether device pages may be dropped under the request."""
-        return bool(self.hot_managers) and all(
-            manager.has_hot_buffer(request_id) for manager in self.hot_managers
+    def _can_read_from_host(
+        self, request_id: str, residency_class: HiSparseResidencyClass
+    ) -> bool:
+        """Whether a class's device pages may be dropped under the request."""
+        managers = self.hot_managers_by_class[residency_class]
+        return bool(managers) and all(
+            manager.has_hot_buffer(request_id) for manager in managers
         )
 
-    def _fills_admission_window(self, request_id: str) -> bool:
+    def _require_hot(self, request_id: str, residency_class: HiSparseResidencyClass):
+        for manager in self.hot_managers_by_class[residency_class]:
+            manager.request_hot_buffer(request_id)
+
+    def _release_readable_classes(
+        self, request_id: str, state: _HiSparseRequestState
+    ) -> None:
+        """Release the clean pages of every class that already reads host.
+
+        With a follower class, leader pages are released only on demand (see
+        ``_release_leaders_on_demand``), whatever hot region they hold.
+        """
+        classes = _RELEASE_ORDER if not self.has_followers else _RELEASE_ORDER[:1]
+        for residency_class in classes:
+            if self._can_read_from_host(request_id, residency_class):
+                self._release_host_synced_pages(request_id, state, residency_class)
+
+    def _release_leaders_on_demand(self) -> None:
+        """Release leader pages of demoted requests until the pool holds the
+        leader reserve.
+
+        Released blocks join the free queue behind the follower blocks released
+        earlier, so the pool still takes followers first; a leader page leaves
+        the GPU only when the pool has used up every follower page it could.
+        Follower pages still on device and pinned count as free: the current
+        prefill chunk's and the copies in flight, they release their blocks
+        within a step or two, and a leader released ahead of them would sit
+        in the queue first. The request may then sit out a step until its
+        copies complete. Runs every step, so a request that cannot be
+        scheduled for lack of blocks still gets its leaders released.
+        """
+        assert self.gpu_pool is not None
+        if not self.has_followers:
+            return
+        follower_blocks = len(self.device_managers_by_class[HISPARSE_FOLLOWER_CLASS])
+        leader_blocks = len(self.device_managers_by_class[HISPARSE_LEADER_CLASS])
+        for request_id, state in self.request_states.items():
+            if state.level < 3:
+                continue
+            if not self._can_read_from_host(request_id, HISPARSE_LEADER_CLASS):
+                continue
+            pages = state.class_pages(HISPARSE_LEADER_CLASS)
+            soon_free = self._resident_pinned_pages(
+                request_id, state, HISPARSE_FOLLOWER_CLASS
+            )
+            free = self.gpu_pool.get_num_free_blocks() + soon_free * follower_blocks
+            # Tail first, like every other release.
+            for page_idx in sorted(pages.pinned_host_synced_pages, reverse=True):
+                if free >= self.leader_reserve:
+                    break
+                if self._release_page(
+                    request_id, state, page_idx, HISPARSE_LEADER_CLASS
+                ):
+                    free += leader_blocks
+
+    def _fills_admission_window(
+        self, request_id: str, residency_class: HiSparseResidencyClass
+    ) -> bool:
         """Whether the request holds the device pages admission reserved.
 
         Admission caps a request's device pages at the in-flight window,
@@ -398,7 +592,7 @@ class HiSparseCoordinator:
         return any(
             len(manager.req_to_blocks.get(request_id, ()))
             >= manager.max_admission_blocks_per_request
-            for manager in self.device_managers
+            for manager in self.device_managers_by_class[residency_class]
         )
 
     def _iter_releasable_pages(
@@ -406,8 +600,10 @@ class HiSparseCoordinator:
         request_id: str,
         state: _HiSparseRequestState,
         page_indices: Iterable[int],
-    ) -> Iterator[tuple[int, tuple[KVCacheBlock, ...]]]:
-        """Select complete, host-synced pages outside the active tail."""
+        residency_class: HiSparseResidencyClass,
+    ) -> Iterator[tuple[int, tuple[tuple[HiSparseDeviceManager, KVCacheBlock], ...]]]:
+        """Select complete, host-synced pages of a class outside the active tail."""
+        managers = self.device_managers_by_class[residency_class]
         num_releasable = self._num_device_pages(request_id) - ACTIVE_TAIL_PAGES
         pages = [
             page_idx
@@ -416,11 +612,10 @@ class HiSparseCoordinator:
             and page_idx not in state.in_flight_transfers
             and page_idx in state.host_synced_pages
         ]
-        if not pages:
+        if not pages or not managers:
             return
         columns = [
-            manager.get_residency_pages(request_id, pages)
-            for manager in self.device_managers
+            manager.get_residency_pages(request_id, pages) for manager in managers
         ]
         null_slots = {
             slot
@@ -430,52 +625,95 @@ class HiSparseCoordinator:
         }
         for slot, blocks in enumerate(zip(*columns)):
             if slot not in null_slots:
-                yield pages[slot], blocks
+                yield pages[slot], tuple(zip(managers, blocks))
 
     def _release_pages(
         self,
         request_id: str,
         state: _HiSparseRequestState,
         page_indices: Iterable[int],
-    ) -> None:
-        """Release the pages' device blocks to the pool, in the given order."""
+        residency_class: HiSparseResidencyClass,
+    ) -> int:
+        """Release the pages' device blocks of a class to the pool, in the
+        given order; returns how many pages were released."""
         readers = self._gpu_copy_readers
         released_pages: list[int] = []
         released: list[KVCacheBlock] = []
-        for page_idx, blocks in self._iter_releasable_pages(
-            request_id, state, page_indices
+        for page_idx, manager_blocks in self._iter_releasable_pages(
+            request_id, state, page_indices, residency_class
         ):
-            single = ((request_id, page_idx),)
-            for block in blocks:
+            for manager, block in manager_blocks:
+                single = ((request_id, page_idx, manager),)
                 current = readers.get(block.block_id)
                 readers[block.block_id] = (
                     single if current is None else current + single
                 )
+                released.append(block)
             released_pages.append(page_idx)
-            released.extend(blocks)
         if released:
-            state.pinned_host_synced_pages.difference_update(released_pages)
-            state.released_pages.update(released_pages)
+            pages = state.class_pages(residency_class)
+            pages.pinned_host_synced_pages.difference_update(released_pages)
+            pages.released_pages.update(released_pages)
             self.gpu_pool.unpin_blocks(released, self._eviction_watcher)
+        return len(released_pages)
+
+    def _release_page(
+        self,
+        request_id: str,
+        state: _HiSparseRequestState,
+        page_idx: int,
+        residency_class: HiSparseResidencyClass,
+    ) -> bool:
+        return self._release_pages(request_id, state, (page_idx,), residency_class) == 1
 
     def _release_host_synced_pages(
-        self, request_id: str, state: _HiSparseRequestState
+        self,
+        request_id: str,
+        state: _HiSparseRequestState,
+        residency_class: HiSparseResidencyClass,
     ) -> None:
         # Tail first, so a prefix loses its tail pages before its head.
-        if not state.pinned_host_synced_pages:
-            return
-        self._release_pages(
-            request_id, state, sorted(state.pinned_host_synced_pages, reverse=True)
+        pinned = state.class_pages(residency_class).pinned_host_synced_pages
+        if pinned:
+            self._release_pages(
+                request_id, state, sorted(pinned, reverse=True), residency_class
+            )
+
+    def _resident_pinned_pages(
+        self,
+        request_id: str,
+        state: _HiSparseRequestState,
+        residency_class: HiSparseResidencyClass,
+    ) -> int:
+        """Pages of a class still held on the GPU and not released yet. The
+        active tail is left out: it stays on device."""
+        managers = self.device_managers_by_class[residency_class]
+        if not managers:
+            return 0
+        pages = state.class_pages(residency_class)
+        num_pages = len(managers[0].req_to_blocks.get(request_id, ()))
+        return max(
+            num_pages
+            - ACTIVE_TAIL_PAGES
+            - len(pages.released_pages)
+            - len(pages.evicted_pages),
+            0,
         )
 
     def _on_block_evicted(self, block: KVCacheBlock) -> None:
         host_hash = self._gpu_copy_by_block.get(block.block_id)
         if host_hash is not None:
             self._drop_gpu_copy(host_hash)
-        for request_id, page_idx in self._gpu_copy_readers.pop(block.block_id, ()):
-            self._unmap_evicted_page(request_id, page_idx)
+        for request_id, page_idx, manager in self._gpu_copy_readers.pop(
+            block.block_id, ()
+        ):
+            self._unmap_evicted_page(request_id, page_idx, manager)
 
-    def _discard_gpu_copy_reader(self, block_id: int, reader: tuple[str, int]) -> None:
+    def _discard_gpu_copy_reader(
+        self,
+        block_id: int,
+        reader: tuple[str, int, HiSparseDeviceManager],
+    ) -> None:
         readers = self._gpu_copy_readers.get(block_id)
         if readers is None or reader not in readers:
             return
@@ -485,21 +723,33 @@ class HiSparseCoordinator:
         else:
             del self._gpu_copy_readers[block_id]
 
-    def _unmap_evicted_page(self, request_id: str, page_idx: int) -> None:
-        self._on_device_requests.discard(request_id)
+    def _unmap_evicted_page(
+        self,
+        request_id: str,
+        page_idx: int,
+        manager: HiSparseDeviceManager,
+    ) -> None:
+        """Stop reading a page of ``manager``'s class from the GPU."""
+        residency_class = self._manager_classes[id(manager)]
+        self._on_device_requests[residency_class].discard(request_id)
         state = self.request_states.get(request_id)
         if state is None:
             return
-        for manager in self.device_managers:
-            block = manager.drop_device_page(request_id, page_idx)
-            if block is None:
-                continue
-            self._discard_gpu_copy_reader(block.block_id, (request_id, page_idx))
-        state.released_pages.discard(page_idx)
-        if page_idx < state.synced_pages:
-            state.stale_pages.add(page_idx)
-        for hot_manager in self.hot_managers:
-            hot_manager.request_hot_buffer(request_id)
+        block = manager.drop_device_page(request_id, page_idx)
+        if block is not None:
+            self._discard_gpu_copy_reader(
+                block.block_id, (request_id, page_idx, manager)
+            )
+        pages = state.class_pages(residency_class)
+        if all(
+            other.get_device_page(request_id, page_idx) is None
+            for other in self.device_managers_by_class[residency_class]
+        ):
+            pages.released_pages.discard(page_idx)
+            pages.evicted_pages.add(page_idx)
+        if page_idx < pages.synced_pages:
+            pages.stale_pages.add(page_idx)
+        self._require_hot(request_id, residency_class)
 
     def get_num_releasable_blocks(self, request_id: str) -> int:
         """Host-synced device blocks a hot-first allocation can release immediately."""
@@ -508,10 +758,11 @@ class HiSparseCoordinator:
             return 0
         return sum(
             block.ref_cnt == 1
+            for residency_class, pages in state.classes.items()
             for _, blocks in self._iter_releasable_pages(
-                request_id, state, state.pinned_host_synced_pages
+                request_id, state, pages.pinned_host_synced_pages, residency_class
             )
-            for block in blocks
+            for _, block in blocks
         )
 
     def try_preallocate_hot(
@@ -536,31 +787,130 @@ class HiSparseCoordinator:
         for manager in self.hot_managers:
             manager.preallocate(request_id)
         self.update_residency(request_id)
+        # The residency update releases follower pages only; the leader pages
+        # it counted as reclaimable are released here, tail first, until the
+        # allocation that follows fits.
+        self._release_leaders_for_allocation(
+            request_id, shortfall + available - upfront
+        )
         return True
+
+    def _release_leaders_for_allocation(
+        self, request_id: str, target_free: int
+    ) -> None:
+        """Unpin a request's leader pages until the pool holds
+        ``target_free`` blocks, tail first."""
+        if not self.has_followers:
+            return
+        state = self.request_states.get(request_id)
+        if state is None or not self._can_read_from_host(
+            request_id, HISPARSE_LEADER_CLASS
+        ):
+            return
+        pages = state.class_pages(HISPARSE_LEADER_CLASS)
+        leader_blocks = len(self.device_managers_by_class[HISPARSE_LEADER_CLASS])
+        free = self.gpu_pool.get_num_free_blocks()
+        for page_idx in sorted(pages.pinned_host_synced_pages, reverse=True):
+            if free >= target_free:
+                break
+            if self._release_page(request_id, state, page_idx, HISPARSE_LEADER_CLASS):
+                free += leader_blocks
 
     def update_residency(self, request_id: str) -> None:
         """Per-step residency policy for a scheduled request.
 
-        A request that can read from host releases every host-synced sealed page to
-        the pool. One that cannot keeps its pages pinned until the shared pool
-        runs low, or until it holds the device pages admission reserved for
-        it, then asks for a hot buffer. Pages remain pinned until that buffer is
-        allocated on a subsequent scheduling pass.
+        A request demoted past a class releases that class's host-synced sealed
+        pages to the pool as soon as it can read them from host. Followers go
+        first once the shared pool runs low or the request outgrows the
+        window admission reserved for them; leaders follow when the pool runs
+        lower still. Pages remain pinned until the hot buffer a class needs is
+        allocated on a subsequent scheduling pass. A model without followers
+        skips the middle level.
         """
         if not self.device_managers:
             return
         state = self._get_request_state(request_id)
         self._revive_pending_gpu_copies(request_id, state)
-        if not self._can_read_from_host(request_id):
+        assert self.gpu_pool is not None
+        free_blocks = self.gpu_pool.get_num_free_blocks()
+        if state.level == 1:
+            # The pool still has room: keep every page pinned unless the
+            # request holds more pages than admission reserved for it. A hot
+            # region another path asked for still releases its class.
+            window_class = (
+                HISPARSE_FOLLOWER_CLASS if self.has_followers else HISPARSE_LEADER_CLASS
+            )
             if (
-                self.gpu_pool.get_num_free_blocks() >= self.read_from_host_watermark
-                and not self._fills_admission_window(request_id)
+                free_blocks >= self.read_from_host_watermark
+                and not self._fills_admission_window(request_id, window_class)
             ):
+                self._release_readable_classes(request_id, state)
+                self._log_residency(state, request_id, free_blocks)
                 return
-            for manager in self.hot_managers:
-                manager.request_hot_buffer(request_id)
+            state.level = 2 if self.has_followers else 3
+        if state.level == 2:
+            if not self._can_read_from_host(request_id, HISPARSE_FOLLOWER_CLASS):
+                self._require_hot(request_id, HISPARSE_FOLLOWER_CLASS)
+                return
+            self._release_host_synced_pages(request_id, state, HISPARSE_FOLLOWER_CLASS)
+            # Leaders may hold pages past the admission window: that is the
+            # memory this level trades for latency, bounded by the pool.
+            if free_blocks >= self.leader_watermark:
+                self._log_residency(state, request_id, free_blocks)
+                return
+            state.level = 3
+        if not self._can_read_from_host(request_id, HISPARSE_LEADER_CLASS):
+            self._require_hot(request_id, HISPARSE_LEADER_CLASS)
             return
-        self._release_host_synced_pages(request_id, state)
+        if not self.has_followers:
+            self._release_host_synced_pages(request_id, state, HISPARSE_LEADER_CLASS)
+        self._release_host_synced_pages(request_id, state, HISPARSE_FOLLOWER_CLASS)
+        self._log_residency(state, request_id, free_blocks)
+
+    def _log_eviction(self, request_id: str, state: _HiSparseRequestState) -> None:
+        """Report, once a request leaves, how many of its pages the pool took
+        back per residency class. One line per request; not on the hot path."""
+        total = len(state.host_synced_pages)
+        parts = []
+        for residency_class in (HISPARSE_LEADER_CLASS, HISPARSE_FOLLOWER_CLASS):
+            if not self.device_managers_by_class[residency_class]:
+                continue
+            evicted = len(state.class_pages(residency_class).evicted_pages)
+            share = 100 * evicted / total if total else 0.0
+            parts.append(f"{residency_class} {evicted}/{total} ({share:.0f}%)")
+        logger.info(
+            "HiSparse request %s: %d pages, evicted %s, level %d",
+            request_id,
+            total,
+            ", ".join(parts),
+            state.level,
+        )
+
+    def _log_residency(
+        self, state: _HiSparseRequestState, request_id: str, free_blocks: int
+    ) -> None:
+        """Report a request's level and per-class page pin state when its
+        level changes.
+
+        Pinned pages hold their block; released pages are clean and unpinned
+        but stay readable until the pool reuses them.
+        """
+        if state.level == state.logged_level:
+            return
+        state.logged_level = state.level
+        classes = " ".join(
+            f"{name} {len(pages.pinned_host_synced_pages)}"
+            f"p/{len(pages.released_pages)}r/{len(pages.evicted_pages)}x"
+            for name, pages in state.classes.items()
+        )
+        logger.info(
+            "HiSparse residency of %s: level %d, %d pages (%s), pool free %d",
+            request_id,
+            state.level,
+            len(state.host_synced_pages),
+            classes,
+            free_blocks,
+        )
 
     # ------------------------------------------------------------------
     # Host publication and page transfers
@@ -575,6 +925,7 @@ class HiSparseCoordinator:
         """
         if not self.device_managers:
             return
+        self._release_leaders_on_demand()
         for request_id, num_tokens in requests:
             self.plan_write_backs(
                 request_id, max(0, num_tokens - self.num_reprefillable_tokens)
@@ -662,7 +1013,8 @@ class HiSparseCoordinator:
 
     def record_pending_host_import(self, request_id: str, num_tokens: int) -> None:
         """Note a prefix an external load is populating in host pages."""
-        self._on_device_requests.discard(request_id)
+        for resident in self._on_device_requests.values():
+            resident.discard(request_id)
         self._pending_import_tokens[request_id] = num_tokens
         if self._sized_import is not None and self._sized_import[0] == request_id:
             self._import_pages[request_id] = self._sized_import[1]
@@ -729,6 +1081,9 @@ class HiSparseCoordinator:
             self._plan_page_transfers(
                 request_id, pages, budget=len(pages), is_restore=True
             )
+        # Imported pages are host-only for every class, as with a full
+        # demotion.
+        state.level = 3
         self._publish_if_host_synced(request_id)
 
     def _promote_imported_pages(self, request_id: str, num_pages: int) -> list[int]:
@@ -776,9 +1131,10 @@ class HiSparseCoordinator:
                 request_id, pages, blocks[slot::num_managers]
             )
             assert len(revived) == len(pages), f"Cannot promote pages of {request_id}"
-        state.stale_pages.update(
-            page_idx for page_idx in pages if page_idx < state.synced_pages
-        )
+        for class_pages in state.classes.values():
+            class_pages.stale_pages.update(
+                page_idx for page_idx in pages if page_idx < class_pages.synced_pages
+            )
         return pages
 
     def _plan_page_transfers(
@@ -897,36 +1253,53 @@ class HiSparseCoordinator:
                 token_position += num_rows
         return tuple(mirrors)
 
+    def all_pages_on_device_by_class(
+        self,
+        requests: Iterable[tuple[str, int, int]],
+    ) -> dict[HiSparseResidencyClass, bool]:
+        """Whether every scheduled request reads only device KV, per class. A
+        class whose leader layers are fully on device can take the device-only
+        attention path even while followers read from host."""
+        result = {residency_class: True for residency_class in self._on_device_requests}
+        if not self.device_managers:
+            return {residency_class: False for residency_class in result}
+        for request_id, num_computed_tokens, num_scheduled_tokens in requests:
+            for residency_class, managers in self.device_managers_by_class.items():
+                if not managers:
+                    continue
+                first = managers[0]
+                num_pages = cdiv(
+                    num_computed_tokens + num_scheduled_tokens, first.block_size
+                )
+                if len(first.req_to_blocks.get(request_id, ())) < num_pages:
+                    result[residency_class] = False
+                    continue
+                resident = self._on_device_requests[residency_class]
+                if request_id in resident:
+                    continue
+                if any(
+                    block.is_null
+                    for manager in managers
+                    for block in manager.get_residency_row(request_id)
+                ):
+                    result[residency_class] = False
+                    continue
+                resident.add(request_id)
+        return result
+
     def all_context_pages_on_device(
         self,
         requests: Iterable[tuple[str, int, int]],
     ) -> bool:
-        """Return whether every scheduled request can read only device KV."""
-        if not self.device_managers:
-            return False
-        first = self.device_managers[0]
-        for request_id, num_computed_tokens, num_scheduled_tokens in requests:
-            num_pages = cdiv(
-                num_computed_tokens + num_scheduled_tokens, first.block_size
-            )
-            if len(first.req_to_blocks.get(request_id, ())) < num_pages:
-                return False
-            if request_id in self._on_device_requests:
-                continue
-            if any(
-                block.is_null
-                for manager in self.device_managers
-                for block in manager.get_residency_row(request_id)
-            ):
-                return False
-            self._on_device_requests.add(request_id)
-        return True
+        """Return whether every scheduled request can read only resident KV
+        in every class."""
+        return all(self.all_pages_on_device_by_class(requests).values())
 
     def take_residency_updates(
         self, request_ids: Iterable[str]
     ) -> dict[str, HiSparseResidencyUpdate]:
         """Device block ids the worker lacks for the scheduled requests:
-        stale pages plus pages appended since the last update.
+        stale pages plus pages appended since the last update, per class.
 
         Requests that are not scheduled keep their changes until they are:
         only a scheduled request's residency is read.
@@ -938,31 +1311,33 @@ class HiSparseCoordinator:
         for request_id in request_ids:
             state = self._get_request_state(request_id)
             num_pages = len(first.req_to_blocks.get(request_id, ()))
-            start = state.synced_pages
-            if not state.stale_pages and start >= num_pages:
+            appended = range(
+                min(pages.synced_pages for pages in state.classes.values()), num_pages
+            )
+            stale = set().union(
+                *(pages.stale_pages for pages in state.classes.values())
+            )
+            if not stale and appended.start >= num_pages:
                 continue
-            stale_pages = sorted(state.stale_pages)
+            pages = sorted(stale | set(appended))
             block_ids: list[list[int]] = []
             for manager in self.device_managers:
                 null_block_id = manager.block_pool.null_block.block_id
-                group_block_ids = [
-                    null_block_id if block is None else block.block_id
-                    for block in (
-                        manager.get_device_page(request_id, page_idx)
-                        for page_idx in stale_pages
-                    )
-                ]
-                group_block_ids.extend(
-                    block.block_id
-                    for block in manager.get_residency_row(request_id, start)
+                block_ids.append(
+                    [
+                        null_block_id
+                        if (block := manager.get_device_page(request_id, p)) is None
+                        else block.block_id
+                        for p in pages
+                    ]
                 )
-                block_ids.append(group_block_ids)
             updates[request_id] = HiSparseResidencyUpdate(
-                pages=[*stale_pages, *range(start, num_pages)],
+                pages=pages,
                 block_ids=tuple(block_ids),
             )
-            state.stale_pages.clear()
-            state.synced_pages = num_pages
+            for class_pages in state.classes.values():
+                class_pages.stale_pages.clear()
+                class_pages.synced_pages = num_pages
         return updates
 
     def build_transfer_command(self) -> HiSparseTransferCommand | None:
@@ -979,7 +1354,10 @@ class HiSparseCoordinator:
             pending.host_block.ref_cnt == 1
             or (
                 pending.page[0] in self.request_states
-                and self._can_read_from_host(pending.page[0])
+                and any(
+                    self._can_read_from_host(pending.page[0], residency_class)
+                    for residency_class in self.hot_managers_by_class
+                )
             )
             for pending in self.pending_transfers.values()
         )
@@ -1044,7 +1422,8 @@ class HiSparseCoordinator:
                     pending.request_state.host_synced_pages.add(page_idx)
                 completed_request_ids[request_id] = None
                 if page_idx in pending.request_state.host_synced_pages:
-                    pending.request_state.pinned_host_synced_pages.add(page_idx)
+                    for class_pages in pending.request_state.classes.values():
+                        class_pages.pinned_host_synced_pages.add(page_idx)
                     if host_synced_runs and host_synced_runs[-1][0] == request_id:
                         host_synced_runs[-1][1].append(page_idx)
                     else:
@@ -1058,8 +1437,13 @@ class HiSparseCoordinator:
             assert self.host_manager is not None
             self.host_manager.block_pool.free_blocks([pending.host_block])
         for request_id, pages in host_synced_runs:
-            if self._can_read_from_host(request_id):
-                self._release_pages(request_id, self.request_states[request_id], pages)
+            state = self.request_states[request_id]
+            for residency_class in _RELEASE_ORDER:
+                if residency_class == HISPARSE_LEADER_CLASS and self.has_followers:
+                    # Released only as the pool needs them.
+                    continue
+                if self._can_read_from_host(request_id, residency_class):
+                    self._release_pages(request_id, state, pages, residency_class)
         for request_id in completed_request_ids:
             state = self.request_states[request_id]
             while state.num_host_synced_prefix_pages in state.host_synced_pages:
@@ -1093,13 +1477,15 @@ class HiSparseCoordinator:
 
     def free(self, request_id: str) -> None:
         """Detach the request; its host-synced pages stay readable GPU copies."""
-        self._on_device_requests.discard(request_id)
+        for requests in self._on_device_requests.values():
+            requests.discard(request_id)
         self._pending_import_tokens.pop(request_id, None)
         self._import_pages.pop(request_id, None)
         self._set_import_reservation(request_id, 0)
         state = self.request_states.pop(request_id, None)
         if state is None:
             return
+        self._log_eviction(request_id, state)
         publication = state.pending_publication
         if (
             publication is not None
@@ -1128,13 +1514,14 @@ class HiSparseCoordinator:
         dropped: list[list[int]] = [[] for _ in rows]
         # Tail pages first, each page's blocks across groups adjacent.
         for page_idx in reversed(range(max(map(len, rows), default=0))):
-            for row, row_dropped in zip(rows, dropped):
+            for manager, row, row_dropped in zip(self.device_managers, rows, dropped):
                 if page_idx >= len(row) or row[page_idx].is_null:
                     continue
                 block = row[page_idx]
-                if page_idx in state.released_pages:
+                pages = state.class_pages(self._manager_classes[id(manager)])
+                if page_idx in pages.released_pages:
                     self._discard_gpu_copy_reader(
-                        block.block_id, (request_id, page_idx)
+                        block.block_id, (request_id, page_idx, manager)
                     )
                 elif (
                     page_idx in state.host_synced_pages
@@ -1162,6 +1549,7 @@ def get_hisparse_coordinator(
     *,
     import_step_tokens: int | None = None,
     num_reprefillable_tokens: int | None = None,
+    leader_watermark_ratio: float = 0.5,
 ) -> HiSparseCoordinator:
     """Return the coordinator shared by a KV cache manager's HiSparse groups.
 
@@ -1185,6 +1573,7 @@ def get_hisparse_coordinator(
         kv_cache_manager.max_model_len,
         num_reprefillable_tokens=num_reprefillable_tokens or 0,
         import_step_tokens=import_step_tokens or 0,
+        leader_watermark_ratio=leader_watermark_ratio,
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")

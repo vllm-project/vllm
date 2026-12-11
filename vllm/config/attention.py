@@ -32,6 +32,44 @@ class HiSparseConfig:
     stay on the GPU until their page is written back. Prefill rows are always
     mirrored during the forward."""
 
+    role_tiered_offload: bool = False
+    """Split the GPU resident/hot groups by index-sharing role. Layers that
+    produce an index group's top-k (leaders) and layers reusing it (followers)
+    then draw separate blocks, so follower pages can be unpinned while leader
+    pages stay resident under memory pressure. Without it both roles share one
+    block and are always evicted together."""
+
+    leader_watermark_ratio: float = Field(default=0.5, ge=0.0, le=1.0)
+    """With role_tiered_offload, leader pages are released once the free-block
+    count falls below this fraction of the watermark that releases follower
+    pages. 1.0 releases both classes together; lower values keep leaders
+    resident under more pressure. The floor is the hot cost or one admission
+    chunk, whichever the pool can still allocate."""
+
+    leader_staging: bool = True
+    """With role_tiered_offload, leader-only residency classes stop caching
+    their misses: a miss takes the hot slot equal to its top-k position and is
+    copied again every step, so the leader's resolver never runs its full
+    path once a leader page has been evicted. Leaders are one layer per index
+    group, so the extra host copies are small; the followers keep their hot
+    LRU. Needs a backend that stages (``leader_classes_stage_misses``)."""
+
+    follower_staging: bool = False
+    """With leader_staging, stage the follower classes of a role-tiered layout
+    as well: their resolver also skips the union, slot map and LRU, at the
+    price of re-copying every follower miss each step (three layers per index
+    group). Their resolver is normally hidden under the leader's compute
+    anyway; this only pays where it is not, i.e. once leaders are evicted too."""
+
+    follower_overlap: bool = True
+    """With role_tiered_offload, a decode step resolves the follower classes of
+    an index group on the group's copy stream while the leader's resolver,
+    attention and MoE run on the compute stream. The follower resolver and its
+    host-row copies then overlap the leader's compute instead of extending the
+    step. Disabled, every resolver runs on the compute stream in sequence and
+    only the copies overlap; use that setting to measure what the overlap
+    saves."""
+
 
 @config
 class AttentionConfig:

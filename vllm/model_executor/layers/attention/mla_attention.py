@@ -1760,13 +1760,20 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             return SlidingWindowManager.layer_config(
                 MLAAttentionSpec(**common_kwargs), sliding_window=self.sliding_window
             )
+        # A layer that reuses an earlier top-k joins that producer's index
+        # group even when it still owns an indexer module (Ascend keeps the
+        # module under runtime IndexCache). The sparse-MLA impl registers
+        # layers by the same predicate.
+        produces_topk = self.indexer is not None and not getattr(
+            self.impl, "skip_topk", False
+        )
         spec = MLAAttentionSpec(
             **common_kwargs,
             cache_role=(
                 SparseCacheRole.SPARSE if self.topk_buffer_width is not None else None
             ),
             topk_buffer_width=self.topk_buffer_width,
-            is_index_group_leader=self.indexer is not None,
+            is_index_group_leader=produces_topk,
         )
         return FullAttentionManager.layer_config(spec)
 
