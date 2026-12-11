@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.kv_transfer.kv_checksum.worker import create_kv_checksum_worker
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
@@ -86,6 +87,9 @@ class KVConnector:
         attn_metadata: dict[str, Any] | None = None,
     ) -> None:
         pass
+
+    def get_step_error(self) -> torch.Tensor | None:
+        return None
 
     def finish_forward(self) -> None:
         pass
@@ -194,6 +198,16 @@ class ActiveKVConnector(KVConnector):
         self._model_thread = threading.get_ident()
         self._last_step_time = 0.0
         self._next_poll_time = 0.0
+
+    def get_step_error(self) -> torch.Tensor | None:
+        if self._disabled:
+            return None
+        status = self.kv_connector.get_step_error()
+        if status is None:
+            return None
+        # Every rank must see the fault before the output rank replies. Snapshot
+        # it so the next step can reset its flag before this D2H copy completes.
+        return get_tp_group().all_reduce(status.clone())
 
     def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
         if self._disabled:
