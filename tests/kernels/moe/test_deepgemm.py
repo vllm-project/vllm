@@ -184,6 +184,31 @@ def test_deepgemm_moe_permute_initializes_padding_scales(workspace_init):
     )
 
 
+@pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
+def test_deepgemm_moe_permute_expert_ends_out(workspace_init):
+    hidden_states = torch.randn(2, 128, device="cuda", dtype=torch.bfloat16)
+    activations, scales = per_token_group_quant_fp8(
+        hidden_states,
+        group_size=128,
+        use_ue8m0=True,
+    )
+    topk_ids = torch.tensor([[0], [1]], device="cuda", dtype=torch.int64)
+    expert_ends = torch.full((2,), -7, device="cuda", dtype=torch.int32)
+
+    _, _, _, _, align = deepgemm_moe_permute(
+        aq=activations,
+        aq_scale=scales,
+        topk_ids=topk_ids,
+        local_num_experts=2,
+        expert_map=None,
+        expert_tokens_meta=None,
+        expert_ends_out=expert_ends,
+    )
+
+    # One token per expert: each end is its aligned start plus one.
+    assert expert_ends.tolist() == [1, align + 1]
+
+
 def make_block_quant_fp8_weights(
     e: int,
     n: int,
