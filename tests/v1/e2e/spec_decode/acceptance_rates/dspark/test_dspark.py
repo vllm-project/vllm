@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass
+from functools import wraps
 
 import pytest
+import torch
 
 from tests.evals.gsm8k.gsm8k_eval import evaluate_gsm8k_offline
 from vllm.config import CompilationConfig
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.dspark import speculator as dspark_speculator
 
 from ...utils import compute_acceptance_len, compute_acceptance_rate
 
@@ -79,21 +82,35 @@ QWEN3_6_DSPARK_SPECULATORS = DSparkCorrectnessConfig(
 
 
 @pytest.mark.parametrize(
-    "config",
+    ("config", "legacy_sampler"),
     [
-        pytest.param(QWEN3_DSPARK_DEEPSPEC, id="qwen3-deepspec"),
-        pytest.param(GEMMA4_DSPARK_DEEPSPEC, id="gemma4-deepspec"),
-        pytest.param(QWEN3_6_DSPARK_SPECULATORS, id="qwen3.6-speculators"),
+        pytest.param(QWEN3_DSPARK_DEEPSPEC, False, id="qwen3-deepspec"),
+        pytest.param(GEMMA4_DSPARK_DEEPSPEC, False, id="gemma4-deepspec"),
+        pytest.param(QWEN3_6_DSPARK_SPECULATORS, False, id="qwen3.6-speculators"),
+        pytest.param(QWEN3_6_DSPARK_SPECULATORS, True, id="qwen3.6-legacy-sampler"),
     ],
 )
 def test_dspark_correctness_and_acceptance_rate(
     monkeypatch: pytest.MonkeyPatch,
     config: DSparkCorrectnessConfig,
+    legacy_sampler: bool,
     vllm_runner,
 ):
     """Guard GSM8K accuracy and acceptance metrics for DSpark models."""
     if config.disable_flashinfer_sampler:
         monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    sampled_widths: set[int] = set()
+    if legacy_sampler:
+        original_sampler = dspark_speculator.gumbel_sample
+
+        @wraps(original_sampler)
+        def sample_without_mapping(logits: torch.Tensor, *args, **kwargs):
+            assert "vocab_mapping" not in kwargs
+            sampled_widths.add(logits.shape[-1])
+            return original_sampler(logits, *args, **kwargs)
+
+        monkeypatch.setattr(dspark_speculator, "gumbel_sample", sample_without_mapping)
+        monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
     speculative_config = {
         "method": "dspark",
@@ -119,9 +136,13 @@ def test_dspark_correctness_and_acceptance_rate(
         runner_config["max_num_seqs"] = config.max_num_seqs
     if config.language_model_only:
         runner_config["language_model_only"] = True
+    if legacy_sampler:
+        # Exercise the replacement during generation, outside graph capture.
+        runner_config["enforce_eager"] = True
 
     with vllm_runner(config.model, **runner_config) as spec_runner:
         spec_llm = spec_runner.llm
+        sampled_widths.clear()
         results = evaluate_gsm8k_offline(
             spec_llm,
             num_questions=config.num_questions,
@@ -141,6 +162,10 @@ def test_dspark_correctness_and_acceptance_rate(
             f"acceptance_len={acceptance_len:.3f}"
         )
         print(f"{context}: {metrics_summary}")
+
+        if legacy_sampler:
+            target_vocab = spec_llm.llm_engine.vllm_config.model_config.get_vocab_size()
+            assert sampled_widths == {target_vocab}
 
         assert accuracy >= config.reference_accuracy * REGRESSION_TOLERANCE, (
             f"{context}: {metrics_summary}"
