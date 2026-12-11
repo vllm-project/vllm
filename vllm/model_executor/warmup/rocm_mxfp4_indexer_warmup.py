@@ -9,7 +9,7 @@ first requests, each a stall of the whole step on every rank.
 """
 
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 
@@ -57,7 +57,7 @@ def rocm_mxfp4_indexer_warmup(worker: "Worker") -> None:
             if builder is None:
                 continue
             kv_cache = module.k_cache.kv_cache
-            args = dict(
+            args: dict[str, Any] = dict(
                 num_heads=builder.num_heads,
                 head_dim=builder.head_dim,
                 block_table_width=builder.expanded_block_table_buffer.shape[1],
