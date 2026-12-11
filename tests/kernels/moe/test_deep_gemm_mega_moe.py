@@ -2099,8 +2099,6 @@ def test_deep_gemm_mega_moe_fp8_block_sm90_matches_reference(
     reason="The SM90 NVFP4 MegaMoE kernel requires SM90 and DeepGEMM",
 )
 def test_deep_gemm_mega_moe_nvfp4_sm90_matches_reference(dist_init):
-    """Random NVFP4 experts through the Inkling2 MegaMoE experts with SiTU
-    match the dequantized reference."""
     from vllm.models.inkling2.nvidia.ops.moe_sm90_mega import Inkling2MegaMoEExperts
 
     fmt, act = MEGA_MOE_NVFP4_SM90, ACTIVATIONS["situ"]

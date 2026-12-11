@@ -40,8 +40,6 @@ def mega_rank_group() -> GroupCoordinator:
 
 
 class Inkling2MegaMoEExperts(DeepGemmMegaMoEExperts):
-    """Single-rank MegaMoE experts over this TP rank's NVFP4 `w13` and `w2`."""
-
     # `Inkling2MoE` captures the routed experts of each layer visit itself.
     capture_fn = property(lambda self: None, lambda self, fn: None)
 
@@ -93,5 +91,4 @@ class Inkling2MegaMoEExperts(DeepGemmMegaMoEExperts):
         return cdiv(num_tokens, get_tensor_model_parallel_world_size())
 
     def get_block_m(self, num_tokens: int) -> int:
-        # `forward` picks BLOCK_M from `_mean_num_tokens` on SM90.
         return super().get_block_m(self._mean_num_tokens(num_tokens))

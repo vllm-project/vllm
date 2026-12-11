@@ -460,7 +460,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     @staticmethod
     def _group() -> GroupCoordinator:
-        """The ranks one launch dispatches to and shares the symmetric buffer with."""
         return get_ep_group()
 
     @property

@@ -101,8 +101,7 @@ def _dequant(checkpoint, name: str, e: int) -> torch.Tensor:
 
 
 def _reference(checkpoint, moe: Inkling2MoE, x: torch.Tensor):
-    """FP32 dequantized experts; gate/up and the SiTU are rounded to bf16 as
-    both kernels round them."""
+    """FP32 reference matching the kernels' bf16 gate/up and SiTU rounding."""
     config, _ = checkpoint
     gate = moe.gate
     ids, weights, _ = select_experts(
@@ -128,8 +127,6 @@ def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def _assert_matches_humming(checkpoint, humming, x, out) -> None:
-    """`out` is within 0.1 % of Humming, or no more than 1 % further from the
-    FP32 reference than Humming is."""
     control, ref = humming(x), _reference(checkpoint, humming, x)
     humming_vs_ref = _rel_l2(control, ref)
     vs_humming, vs_ref = _rel_l2(out, control), _rel_l2(out, ref)
@@ -139,8 +136,6 @@ def _assert_matches_humming(checkpoint, humming, x, out) -> None:
 
 
 def _assert_graph_replays(checkpoint, layer: Inkling2MoE, real: int) -> None:
-    """Captured launches replay bitwise like eager on new inputs, and CUDA
-    graph padding tokens (here NaN) come out as 0."""
     torch.manual_seed(0)
     x = _input(checkpoint, 8)
     x[real:] = float("nan")
@@ -178,9 +173,6 @@ def test_mega_moe_graph_replays_padded_batch(dist_init, checkpoint):
     reason="DeepGEMM has no SM90 NVFP4 MegaMoE",
 )
 def test_mega_moe_direct_reload_in_place(dist_init, monkeypatch):
-    """Direct reload keeps the MegaMoE module and every kernel tensor address,
-    so a graph captured before reload replays bitwise like a fresh load of the
-    new weights."""
     from vllm.model_executor.model_loader.reload.direct import (
         begin_direct_reload,
         finish_direct_reload,
@@ -189,8 +181,7 @@ def test_mega_moe_direct_reload_in_place(dist_init, monkeypatch):
 
     monkeypatch.setenv("VLLM_RELOAD_MODE", "auto")
     weights_a = _random_moe_weights("nvfp4")
-    # Roll gate and experts differently so routing changes relative to weights;
-    # view as uint8 because roll has no fp8 kernel.
+    # Different shifts change routing vs. weights; uint8 avoids missing fp8 roll.
     weights_b = {
         n: (
             w.view(torch.uint8)
@@ -254,8 +245,6 @@ def test_mega_moe_direct_reload_in_place(dist_init, monkeypatch):
 
 
 def _check_tensor_parallel(checkpoint) -> None:
-    """Each rank's own MegaMoE launch, all-reduced, matches Humming, with
-    every kernel compiled by the DeepGEMM warmup."""
     from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
 
     with tempfile.TemporaryDirectory() as jit_cache:

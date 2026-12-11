@@ -164,7 +164,6 @@ class Inkling2Experts(nn.Module):
             and vllm_config is not None
             and vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
         ):
-            # Collective: every rank builds the same layers.
             mega_rank_group()
             self.make_mega = functools.partial(
                 Inkling2MegaMoEExperts, vllm_config, config, prefix=f"{prefix}.mega"
@@ -254,8 +253,6 @@ class Inkling2Experts(nn.Module):
                     )
             else:
                 self.mega.update_weights(l1, l2)
-            # Repacked tensors share the checkpoint parameters' storage so
-            # reloads keep the addresses graphs captured.
             for name in ("w13", "w2"):
                 for suffix in ("weight", "weight_scale"):
                     attr = f"{name}_{suffix}"
@@ -349,7 +346,6 @@ class Inkling2Experts(nn.Module):
                 down = self.mega(x, gammas.view(ids.shape), ids)
                 if self.token_rows is None:
                     return down
-                # This rank's partial sum, one row per token.
                 topk, src2dst = 1, self.token_rows[: ids.shape[0]]
             else:
                 assert self.humming is not None, "process_weights_after_loading"
