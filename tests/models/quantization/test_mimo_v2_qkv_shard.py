@@ -24,6 +24,7 @@ from vllm.model_executor.models.mimo_v2 import (
     _shard_fp8_qkv_proj,
     _split_qkv,
 )
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_num_threads
 
@@ -370,6 +371,21 @@ def test_split_qkv_round_trips_the_padded_layout(geometry, tp_size):
         expected = [weight[part].T.contiguous().view(torch.uint8) for part in parts]
         for got, want in zip((q, k, v), expected, strict=True):
             assert torch.equal(got.contiguous().view(torch.uint8), want)
+        # The K/V gather is a registered op, so Inductor cannot fuse it: the
+        # dispatcher path and its fake must agree with the eager split.
+        device = current_platform.device_type
+        k_op, v_op = torch.ops.vllm.mimo_v2_gather_padded_kv(
+            w_rank.T.to(device), q_size, k_size, v_size, kv_chunk_rows
+        )
+        assert torch.equal(k_op.cpu().view(torch.uint8), expected[1])
+        assert torch.equal(v_op.cpu().view(torch.uint8), expected[2])
+        assert k_op.is_contiguous() and v_op.is_contiguous()
+        with torch._subclasses.FakeTensorMode():
+            fake_qkv = torch.empty(3, w_rank.shape[0], dtype=w_rank.dtype)
+            fk, fv = torch.ops.vllm.mimo_v2_gather_padded_kv(
+                fake_qkv, q_size, k_size, v_size, kv_chunk_rows
+            )
+        assert tuple(fk.shape) == (3, k_size) and tuple(fv.shape) == (3, v_size)
 
 
 def test_wrong_chunk_count_is_detected():
