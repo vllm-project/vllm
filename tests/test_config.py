@@ -5816,28 +5816,27 @@ def test_dual_key_gumbel_requires_probabilistic_drafting():
         config._check_supports_watermarking()
 
 
-@pytest.mark.parametrize("method", ["eagle", "eagle3", "mtp", "dspark", "dflash"])
-def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(method):
+@pytest.mark.parametrize(
+    ("method", "speculator_config_cls"),
+    [
+        ("eagle", None),
+        ("eagle3", None),
+        ("mtp", None),
+        ("dspark", None),
+        ("dflash", None),
+        ("dflash", DFlash2SpeculatorConfig),
+    ],
+)
+def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(
+    method, speculator_config_cls
+):
     config = _watermarked_vllm_config()
     config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
     config.speculative_config = fake_speculative_config(
+        speculator_config_cls,
         method=method,
         draft_sample_method="probabilistic",
         rejection_sample_method="standard",
-    )
-
-    config._check_supports_watermarking()
-
-
-def test_dual_key_gumbel_accepts_dflash2_drafts():
-    config = _watermarked_vllm_config()
-    config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
-    config.speculative_config = fake_speculative_config(
-        DFlash2SpeculatorConfig,
-        method="dflash",
-        draft_sample_method="probabilistic",
-        rejection_sample_method="standard",
-        draft_model_config=SimpleNamespace(architectures=["DFlash2DraftModel"]),
     )
 
     config._check_supports_watermarking()
