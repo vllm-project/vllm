@@ -868,3 +868,57 @@ def test_initial_placement_prefers_the_given_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     np.savez(tmp_path / "plan.npz", phys2log=np.zeros((1, 2)), layer_ids=[0])
     assert initial_placement.resolve("plan.npz", (str(shipped),)) == "plan.npz"
+
+
+def test_prepare_forward_skips_idle_and_updates_on_change(monkeypatch):
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
+    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
+    group = _EplbTestGroup()
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
+
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            window_size=4, step_interval=8, use_async=False, communicator="torch_gloo"
+        ),
+    )
+    state = EplbState(parallel_config, torch.device("cpu"))
+    model = _EplbTestModel(num_experts=4, num_redundant=0)
+    model_config = _EplbTestModelConfig("target")
+    state.add_model(model, model_config)
+    t0 = state.model_states[
+        hash_config_cached(model_config)
+    ].num_unpadded_tokens_tensors[0]
+
+    state._should_record_value = False
+    state.prepare_forward(model_config, num_unpadded_tokens=16)
+    assert t0.item() == 0
+
+    state._should_record_value = True
+    state.prepare_forward(model_config, num_unpadded_tokens=16)
+    assert t0.item() == 16
+    state.prepare_forward(model_config, num_unpadded_tokens=24)
+    assert t0.item() == 24
+
+
+def test_copy_rows_updates_selected_rows():
+    from vllm.distributed.eplb.rebalance_execute import copy_rows
+
+    src = [torch.arange(24, dtype=torch.float32).view(6, 4)]
+    dst = [torch.zeros((6, 4), dtype=torch.float32)]
+    copy_rows(dst, [1, 4], src, [3, 0])
+    assert torch.equal(dst[0][1], src[0][3])
+    assert torch.equal(dst[0][4], src[0][0])
+    assert (dst[0][0] == 0).all() and (dst[0][2] == 0).all()
