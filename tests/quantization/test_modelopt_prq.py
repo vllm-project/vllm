@@ -104,15 +104,17 @@ def test_prq2_dispatches_routed_and_dense_layers(b12x_stub):
 
 
 @pytest.mark.parametrize("algo", ["PRQ1", "PRQ2", "PRQ3"])
-@pytest.mark.parametrize("form", ["hf_quant_config", "config_json"])
+@pytest.mark.parametrize("form", ["hf_quant_config", "config_json", "config_json_flat"])
 def test_uniform_prq_config_quantizes_unexcluded_layers(b12x_stub, algo, form):
     """ModelOpt writes a uniform PRQ recipe at the top level (no
     quantized_layers): hf_quant_config.json `quantization`, or config.json
-    `quantization_config` with config_groups. Every linear and routed-experts
-    layer that exclude_modules does not name uses it; PRQ1 means dual32."""
+    `quantization_config`, with config_groups (older ModelOpt) or with only
+    the top-level fields (newer ModelOpt). Every linear and routed-experts
+    layer that exclude_modules / ignore does not name uses it; PRQ1 means
+    dual32."""
     excluded = ["lm_head", "model.layers.*.mixer.shared_experts*"]
-    cfg = (
-        {
+    if form == "hf_quant_config":
+        cfg = {
             "producer": {"name": "modelopt"},
             "quantization": {
                 "quant_algo": algo,
@@ -120,21 +122,22 @@ def test_uniform_prq_config_quantizes_unexcluded_layers(b12x_stub, algo, form):
                 "exclude_modules": excluded,
             },
         }
-        if form == "hf_quant_config"
-        else {
-            "config_groups": {
+    else:
+        cfg = {
+            "ignore": excluded,
+            "producer": {"name": "modelopt"},
+            "quant_algo": algo,
+            "group_size": 128,
+            "quant_method": "modelopt",
+        }
+        if form == "config_json":
+            cfg["config_groups"] = {
                 "group_0": {
                     "quant_algo": algo,
                     "group_size": 128,
                     "targets": ["Linear"],
                 }
-            },
-            "ignore": excluded,
-            "quant_algo": algo,
-            "group_size": 128,
-            "quant_method": "modelopt",
-        }
-    )
+            }
     hf_cfg = cfg | {"quant_method": "modelopt"}
     assert (
         ModelOptMixedPrecisionConfig.override_quantization_method(hf_cfg, None)
