@@ -2163,6 +2163,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 qo_indptr_cpu[prefill_start:] - qo_indptr_cpu[prefill_start]
             )
             assert qo_indptr_prefill_cpu.shape[0] == num_prefills + 1
+            # The mm-prefix plan takes the requests without slot padding.
+            qo_indptr_requests_cpu = qo_indptr_prefill_cpu
 
             if prefill_use_trtllm:
                 # TRTLLM prefill has no cross-rank combine for DCP-sharded KV;
@@ -2373,7 +2375,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     prefill_start:num_reqs
                 ]
                 if PIN_MEMORY:
-                    qo_indptr_prefill_cpu = qo_indptr_prefill_cpu.pin_memory()
+                    qo_indptr_requests_cpu = qo_indptr_requests_cpu.pin_memory()
                     mm_kv_indptr_cpu = mm_kv_indptr_cpu.pin_memory()
                     mm_last_page_len_cpu = mm_last_page_len_cpu.pin_memory()
                 attn_metadata.mm_wrapper = self._get_mm_prefill_wrapper()
@@ -2383,7 +2385,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 # seq_lens.
                 with gpu_sync_allowed():
                     attn_metadata.mm_wrapper.plan(
-                        qo_indptr=qo_indptr_prefill_cpu,
+                        qo_indptr=qo_indptr_requests_cpu,
                         paged_kv_indptr=mm_kv_indptr_cpu,
                         paged_kv_indices=paged_kv_indices,
                         paged_kv_last_page_len=mm_last_page_len_cpu,
