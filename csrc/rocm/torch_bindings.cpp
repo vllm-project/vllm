@@ -158,6 +158,52 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "                bool use_interleaved_v_cache=False) -> ()");
   rocm_ops.impl("paged_attention", torch::kCUDA, &paged_attention);
 
+#ifdef VLLM_ROCM_MUSE_SPARK
+  // Muse Spark TP all-reduces fused with the MoE finalize and the attention
+  // boundary (gfx950); see csrc/muse_spark/fused_allreduce_rocm.cuh.
+  rocm_ops.def(
+      "muse_fused_allreduce_finalize(Tensor routes, Tensor weight, "
+      "Tensor topk_weights, Tensor topk_ids, Tensor expert_map, "
+      "Tensor!? out, Tensor!? q, Tensor!? q_scale, float eps, float gain, "
+      "int[] inboxes, Tensor! state, int rank, int max_rows, int mode, "
+      "bool read_all, Tensor? prefetch_weight, int[] prefetch) -> ()");
+  rocm_ops.impl("muse_fused_allreduce_finalize", torch::kCUDA,
+                &muse_fused_allreduce_finalize);
+  rocm_ops.def(
+      "muse_fused_allreduce_boundary(Tensor partial, Tensor stream, "
+      "Tensor alpha, Tensor beta, Tensor post_weight, Tensor pre_weight, "
+      "Tensor! new_stream, Tensor!? out, Tensor! q, Tensor! q_scale, "
+      "float post_eps, float pre_eps, float post_gain, float pre_gain, "
+      "bool post_input_scale, bool pre_input_scale, int[] inboxes, "
+      "Tensor! state, int rank, int max_rows, int mode, "
+      "Tensor? prefetch_weight, int[] prefetch) -> ()");
+  rocm_ops.impl("muse_fused_allreduce_boundary", torch::kCUDA,
+                &muse_fused_allreduce_boundary);
+  rocm_ops.def(
+      "muse_fused_allreduce_fill(int ptr, int nbytes, int pattern, int device) "
+      "-> ()",
+      &muse_fused_allreduce_fill);
+
+  // Muse Spark qkv GEMM with the QK-norm / RoPE / KV insert epilogue (gfx950);
+  // see csrc/muse_spark/qkvg_gemm_rocm.cuh.
+  rocm_ops.def("muse_xcc_ids(Tensor! out) -> ()");
+  rocm_ops.impl("muse_xcc_ids", torch::kCUDA, &muse_xcc_ids);
+  rocm_ops.def(
+      "muse_qkvg_gemm(Tensor! out, Tensor x, Tensor x_scale, Tensor w, "
+      "Tensor w_scale, Tensor! workspace, Tensor positions, "
+      "Tensor? cos_sin_cache, Tensor slot_mapping, Tensor! kv_cache, "
+      "Tensor k_scale, Tensor v_scale, int num_heads, int num_kv_heads, "
+      "float eps, int[] config) -> ()");
+  rocm_ops.impl("muse_qkvg_gemm", torch::kCUDA, &muse_qkvg_gemm);
+
+  // Muse Spark skinny FP8 GEMM (gfx950); see
+  // csrc/muse_spark/skinny_fp8_gemm_rocm.cuh.
+  rocm_ops.def(
+      "muse_skinny_gemm(Tensor! out, Tensor x, Tensor x_scale, Tensor w, "
+      "Tensor w_scale, Tensor! workspace, int[] config) -> ()");
+  rocm_ops.impl("muse_skinny_gemm", torch::kCUDA, &muse_skinny_gemm);
+#endif  // VLLM_ROCM_MUSE_SPARK
+
 #ifdef VLLM_ROCM_GFX115X
   rocm_ops.def(
       "rdna35_gdn_chunked(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "

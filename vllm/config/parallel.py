@@ -265,6 +265,46 @@ class EPLBConfig:
 
 
 @config
+class ExpertReplicaConfig:
+    """Static copies of experts for small expert-parallel MoE calls.
+
+    With expert parallelism every rank waits for the busiest rank. Each rank
+    also holds copies of other ranks' experts per MoE layer, placed once at
+    load; the model decides per step which copies compute. Unlike EPLB's
+    redundant experts the owners' placement stays linear and no weights move
+    after loading. Models opt in with `SupportsExpertReplicas` and check their
+    parallel layout; other models, sleep mode and weight transfer are refused
+    at startup."""
+
+    placement: Literal["hot", "ring1"] = "hot"
+    """Which experts each rank copies:
+
+    - "hot": `num_replicas` hot experts of other ranks per layer, chosen from
+      `load_profile`.
+    - "ring1": every expert of the next rank (rank r copies rank r + 1's, the
+      last rank rank 0's), without a profile. The copies are as large as the
+      rank's own experts, so this trades the most KV cache for the widest
+      choice of moves. Unlike "hot", it can be combined with the monokernel."""
+
+    num_replicas: int = Field(default=0, ge=0)
+    """Copies of other ranks' experts each expert-parallel rank holds per MoE
+    layer with the "hot" placement (per rank, unlike EPLB's global
+    `num_redundant_experts`); with "hot", 0 (default) disables replicas. Each
+    copy is allocated after the weights, so it comes out of the KV cache."""
+
+    load_profile: str | None = None
+    """Path of a `.npy` float array `[num_hidden_layers, num_experts]` of
+    non-negative expert selection loads by model layer; required with
+    `num_replicas`. Only the order and relative size within a layer matter.
+    `tools/expert_load_profile.py` builds one from responses served with
+    `--enable-return-routed-experts`."""
+
+    @property
+    def enabled(self) -> bool:
+        return self.num_replicas > 0 or self.placement == "ring1"
+
+
+@config
 class ParallelConfig:
     """Configuration for the distributed execution."""
 
@@ -345,6 +385,10 @@ class ParallelConfig:
     """Enable expert parallelism load balancing for MoE layers."""
     eplb_config: EPLBConfig = Field(default_factory=EPLBConfig)
     """Expert parallelism configuration."""
+    expert_replica_config: ExpertReplicaConfig = Field(
+        default_factory=ExpertReplicaConfig
+    )
+    """Expert replica configuration (expert parallelism without EPLB)."""
     expert_placement_strategy: ExpertPlacementStrategy = "linear"
     """The expert placement strategy for MoE layers:
 
@@ -813,6 +857,33 @@ class ParallelConfig:
                 )
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
+
+        replicas = self.expert_replica_config
+        if replicas.placement == "ring1" and (
+            replicas.num_replicas or replicas.load_profile is not None
+        ):
+            raise ValueError(
+                "expert_replica_config placement 'ring1' copies every expert of "
+                "the next rank: num_replicas and load_profile must be unset."
+            )
+        if replicas.enabled:
+            if not self.enable_expert_parallel:
+                raise ValueError("expert_replica_config needs enable_expert_parallel.")
+            if self.enable_eplb:
+                raise ValueError("expert_replica_config cannot be combined with EPLB.")
+            if self.expert_placement_strategy != "linear":
+                raise ValueError(
+                    "expert_replica_config needs the linear expert placement, got "
+                    f"expert_placement_strategy={self.expert_placement_strategy!r}."
+                )
+            if replicas.placement == "hot" and not replicas.load_profile:
+                raise ValueError(
+                    "expert_replica_config.num_replicas needs a load_profile."
+                )
+        elif replicas.load_profile is not None:
+            raise ValueError(
+                "expert_replica_config.load_profile is set but num_replicas is 0."
+            )
 
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
