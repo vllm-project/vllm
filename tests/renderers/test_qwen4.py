@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import copy
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -274,3 +276,45 @@ def test_render_coerces_replayed_malformed_tool_arguments(arguments):
     _make_renderer(tokenizer).render_messages(messages, ChatParams())
     _, assistant = tokenizer.conversations[-1]
     assert assistant["tool_calls"][0]["function"]["arguments"] == {}
+
+
+@pytest.mark.parametrize("render", ["sync", "async"])
+@pytest.mark.parametrize("defined", [False, True])
+def test_render_tool_reference_expands_only_request_definition(render, defined):
+    """Native encoding receives schema-bearing text without mutating history."""
+    function = {
+        "name": "search",
+        "description": "Search 文档",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+        "defer_loading": True,
+    }
+    tools = [{"type": "function", "function": function}] if defined else []
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Use this tool:"},
+                {"type": "tool_reference", "name": "search"},
+            ],
+        }
+    ]
+    original = copy.deepcopy((messages, tools))
+    tokenizer = StubTokenizer()
+    renderer = _make_renderer(tokenizer)
+    params = ChatParams(chat_template_kwargs={"tools": tools})
+    if render == "sync":
+        renderer.render_messages(messages, params)
+    else:
+        asyncio.run(renderer.render_messages_async(messages, params))
+    parts = tokenizer.conversations[-1][0]["content"]
+    assert parts[0] == messages[0]["content"][0]
+    assert parts[1]["type"] == "text"
+    expected = {"tool_name": "search"}
+    if defined:
+        expected["definition"] = function
+    assert json.loads(parts[1]["text"]) == expected
+    assert (messages, tools) == original
