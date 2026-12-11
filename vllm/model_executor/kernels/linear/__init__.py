@@ -341,7 +341,6 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     },
     # Kernels that let FlashInfer pick the backend (backend="auto").
     "flashinfer": {
-        FlashInferFp8LinearKernel,
         FlashInferAutoNvFp4LinearKernel,
     },
     "flashinfer_cutlass": {
