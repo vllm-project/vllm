@@ -9,8 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+import meteorjson
 import numpy as np
-import orjson
 import pytest
 import pytest_asyncio
 from fastapi.responses import JSONResponse
@@ -43,6 +43,7 @@ from vllm.renderers import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import SamplingParams
+from vllm.tokenizers import get_tokenizer
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 GPT_OSS_MODEL_NAME = "openai/gpt-oss-20b"
@@ -51,7 +52,9 @@ DEEPSEEK_V41_MODEL_NAME = "deepseek-ai/DeepSeek-V4.1-Flash"
 
 @pytest.mark.parametrize("multiple", [False, True])
 @pytest.mark.skip_global_cleanup
-def test_render_response_serializes_multimodal_data_with_orjson(monkeypatch, multiple):
+def test_render_response_serializes_multimodal_data_with_meteorjson(
+    monkeypatch, multiple
+):
     request = GenerateRequest(
         token_ids=[1, 2, 3],
         token_offsets=[(0, 1), (1, 2), (2, 3)],
@@ -71,8 +74,8 @@ def test_render_response_serializes_multimodal_data_with_orjson(monkeypatch, mul
     )
 
     expected = json.loads(JSONResponse(content=content).body)
-    encode_json = MagicMock(wraps=orjson.dumps)
-    monkeypatch.setattr(orjson, "dumps", encode_json)
+    encode_json = MagicMock(wraps=meteorjson.dumps)
+    monkeypatch.setattr(meteorjson, "dumps", encode_json)
     response = create_json_response(result)
 
     encode_json.assert_called_once()
@@ -1062,9 +1065,12 @@ async def test_completion_render_truncated_token_offsets(client):
     assert len(offsets) == len(token_ids)
 
     # Equal length is not enough: truncating from the left keeps the *last*
-    # tokens, so the surviving offsets must cover the end of the prompt.
+    # tokens, so the surviving offsets must cover the end of the prompt. The
+    # BOS token is kept as well, and it spans no characters of the prompt.
     assert offsets[-1][1] == len(prompt)
-    assert offsets[0][0] > 0
+    assert token_ids[0] == get_tokenizer(MODEL_NAME).bos_token_id
+    assert offsets[0] == [0, 0]
+    assert offsets[1][0] > 0
 
 
 @pytest.mark.asyncio
@@ -1201,6 +1207,25 @@ async def test_messages_render_error_invalid_model(client):
     assert response.status_code == 404
     data = response.json()
     assert "error" in data
+
+
+@pytest.mark.asyncio
+async def test_tokenize_matches_chat_render_with_empty_tools(client):
+    """`tools: []` renders like omitted tools in /tokenize, as on the chat route."""
+    body = {
+        "model": MODEL_NAME,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tools": [],
+        "chat_template": (
+            "{% if tools is not none %}You can call tools.\n{% endif %}"
+            "{% for message in messages %}{{ message['content'] }}{% endfor %}"
+        ),
+    }
+    render = await client.post("/v1/chat/completions/render", json=body)
+    tokenize = await client.post("/tokenize", json=body)
+
+    assert render.status_code == tokenize.status_code == 200
+    assert tokenize.json()["tokens"] == render.json()["token_ids"]
 
 
 @pytest.fixture(scope="module")

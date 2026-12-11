@@ -42,14 +42,12 @@ repos:
   hooks:
   - id: shellcheck
     args: ["-s", "bash", "--format=gcc", "--rcfile=tools/pre_commit/.shellcheckrc"]
-- repo: https://github.com/pre-commit/mirrors-mypy
-  rev: fc0f09a29bb495f4a91f00266155d6282d52485d  # frozen: v1.20.2
+- repo: https://github.com/astral-sh/ty-pre-commit
+  rev: 4f95673fcf4d78d223a13c134eb6b1a4415ff877  # frozen: v1.1.0
   hooks:
-  - id: mypy
-    name: Run mypy for the oldest supported Python version
-    args: [--python-version, "3.11"]
-    files: ^(vllm|tests)/
-    additional_dependencies: [types-cachetools, types-setuptools, types-PyYAML, types-requests, types-torch, "pydantic==2.13.5"]
+  - id: ty
+    args: [--no-project, --python, "3.11"] # Don't build vLLM, check the oldest supported Python
+    additional_dependencies: [types-cachetools, types-setuptools, types-PyYAML, types-requests, "pydantic==2.13.5"]
 - repo: https://github.com/astral-sh/uv-pre-commit
   rev: 46787482b9fb2003c56e0f7592e312ef381829d9  # frozen: 0.13.6
   hooks:
