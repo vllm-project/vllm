@@ -947,6 +947,8 @@ def select_deepseek_v4_mxfp4_moe_backend(
                 Mxfp4MoeBackend.BATCHED_MARLIN if b == Mxfp4MoeBackend.MARLIN else b
                 for b in requested_backends
             ]
+        if not requested_backends:
+            raise ValueError(f"moe_backend={runner_backend!r} matches no MXFP4 backend")
         rejections: list[str] = []
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
         for requested_backend in requested_backends:
@@ -972,8 +974,8 @@ def select_deepseek_v4_mxfp4_moe_backend(
             Mxfp4MoeBackend.TRITON_UNFUSED,
         ]
         if envs.VLLM_BATCH_INVARIANT:
-            # Neither backend above is batch invariant; emulation is the only
-            # ROCm MXFP4 path that is, so keep it as the fallback.
+            # None of the backends above is batch invariant; emulation is the
+            # only ROCm MXFP4 path that is, so append it as the fallback.
             priority_backends.append(Mxfp4MoeBackend.EMULATION)
     else:
         priority_backends = _get_priority_backends()

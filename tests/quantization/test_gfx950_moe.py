@@ -223,15 +223,15 @@ def _make_deepseek_v4_moe_config(moe_backend: MoEBackend = "auto") -> FusedMoECo
 @pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")
 @pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="Requires supported AITER")
 def test_deepseek_v4_batch_invariant_falls_back_to_emulation(
-    mxfp4_oracle_config,
+    default_vllm_config,
     enable_rocm_aiter,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """DeepSeek-V4's ROCm list keeps a backend under VLLM_BATCH_INVARIANT=1.
 
-    Neither AITER nor Triton-unfused reports itself batch invariant, so without
-    emulation in the list the engine has nothing to fall back to and the model
-    cannot start at all.
+    None of AITER MXFP8, AITER BF16 and Triton-unfused reports itself batch
+    invariant, so without emulation in the list the engine has nothing to fall
+    back to and the model cannot start at all.
     """
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         select_deepseek_v4_mxfp4_moe_backend,
@@ -239,8 +239,8 @@ def test_deepseek_v4_batch_invariant_falls_back_to_emulation(
 
     config = _make_deepseek_v4_moe_config()
 
-    backend, experts_cls = select_deepseek_v4_mxfp4_moe_backend(config)
-    assert backend == Mxfp4MoeBackend.AITER_MXFP4_BF16
+    backend, _ = select_deepseek_v4_mxfp4_moe_backend(config)
+    assert backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
 
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     backend, experts_cls = select_deepseek_v4_mxfp4_moe_backend(config)
@@ -251,14 +251,14 @@ def test_deepseek_v4_batch_invariant_falls_back_to_emulation(
 @pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")
 @pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="Requires supported AITER")
 def test_pinned_backend_reports_every_variant_it_rejected(
-    mxfp4_oracle_config,
+    default_vllm_config,
     enable_rocm_aiter,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """`moe_backend='aiter'` names five variants; a failure names all five.
+    """`moe_backend='aiter'` names six variants; a failure names all six.
 
-    Reporting only the last one hands the user a gfx1250 device message for a
-    rejection that has nothing to do with the device.
+    Reporting only the last one hands the user an unrelated device message for
+    a backend gated to gfx1250.
     """
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         select_deepseek_v4_mxfp4_moe_backend,
@@ -271,5 +271,7 @@ def test_pinned_backend_reports_every_variant_it_rejected(
         select_deepseek_v4_mxfp4_moe_backend(config)
 
     message = str(excinfo.value)
-    assert "AITER_MXFP4_BF16" in message
+    # The first and the last variant: the old code reported only the last.
+    assert "AITER_MXFP4_MXFP8" in message
+    assert "AITER_TRITON_MXFP4_MXFP4" in message
     assert "batch invariance" in message
