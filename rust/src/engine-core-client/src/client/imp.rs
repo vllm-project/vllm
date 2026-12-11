@@ -24,7 +24,7 @@ use crate::client::state::{
     UtilityRegistry,
 };
 use crate::client::stream::{EngineCoreOutputStream, EngineCoreStreamOutput};
-use crate::client::{AbortCause, AbortRequest};
+use crate::client::{AbortCause, AbortRequest, SuffixCorpusAdmission};
 use crate::error::{client_closed, dispatcher_closed, unexpected_dispatcher_output};
 use crate::metrics::{EngineSleepState, IterationMetricHandles, SchedulerStatsRecorder};
 use crate::protocol::output::{EngineCoreOutput, EngineCoreOutputs};
@@ -42,6 +42,7 @@ pub(crate) struct ClientInner {
     model_name: String,
     /// Engines that utility calls go to, and this client's index on them.
     engine_ids: Vec<EngineId>,
+    suffix_corpus_admissions: BTreeMap<EngineId, SuffixCorpusAdmission>,
     client_index: u32,
     /// Per-tensor byte threshold loaded from env variable
     /// `VLLM_MSGPACK_ZERO_COPY_THRESHOLD` when this inner client is created.
@@ -94,11 +95,19 @@ impl ClientInner {
         // Every engine reports the same `max_loras`, validated before the
         // client is built.
         let max_loras = engines[0].ready_response.max_loras;
+        let suffix_corpus_admissions = engines
+            .iter()
+            .filter_map(|engine| {
+                let admission = SuffixCorpusAdmission::new(engine, &input_send, &handle)?;
+                Some((engine.engine_id.clone(), admission))
+            })
+            .collect();
         Self {
             input_send,
             handle,
             model_name,
             engine_ids: engines.iter().map(|engine| engine.engine_id.clone()).collect(),
+            suffix_corpus_admissions,
             client_index,
             msgpack_zero_copy_threshold: msgpack_zero_copy_threshold(),
             engine_stats_enabled,
@@ -118,6 +127,10 @@ impl ClientInner {
     /// labeling.
     pub fn model_name(&self) -> &str {
         &self.model_name
+    }
+
+    pub fn suffix_corpus_admission(&self, engine_id: &EngineId) -> Option<SuffixCorpusAdmission> {
+        self.suffix_corpus_admissions.get(engine_id).cloned()
     }
 
     /// Record a completed sleep or wake transition in
@@ -759,8 +772,14 @@ mod tests {
             );
             let (abort_tx, mut abort_rx) = mpsc::unbounded_channel();
             let (_output_tx, output_rx) = output_channel(NonZeroU32::MIN);
-            let stream =
-                EngineCoreOutputStream::new("req-1".to_string(), 0, None, abort_tx, output_rx);
+            let stream = EngineCoreOutputStream::new(
+                "req-1".to_string(),
+                0,
+                None,
+                abort_tx,
+                output_rx,
+                None,
+            );
             let request = EngineCoreRequest {
                 request_id: "req-1".to_string(),
                 prompt_token_ids: Some(vec![1].into()),

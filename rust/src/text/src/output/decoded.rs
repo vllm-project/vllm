@@ -15,7 +15,9 @@ use vllm_llm::{
     AuxOutputRows, FinishReason, GenerateOutput, PromptCacheUsage, RequestTimestamps, TokenUsage,
     WeightVersionSpan, WeightVersions,
 };
-use vllm_tokenizer::{DecodedText, DynTokenizer, IncrementalDecoder};
+use vllm_tokenizer::{
+    DecodedText, DynTokenizer, IncrementalDecoder, TokenAnchor, TokenAttribution, Tokenizer,
+};
 
 use super::logprobs::{
     DecodedLogprobs, DecodedPromptLogprobs, decode_logprobs, decode_prompt_logprobs,
@@ -217,13 +219,31 @@ impl IncrementalDecoder for TokenOnlyDecoder {
 
 /// Convert the output token stream from the `vllm_llm` layer into incrementally
 /// decoded text.
+pub fn decoded_text_event_stream(
+    request_id: String,
+    tokenizer: DynTokenizer,
+    raw_stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>> + Unpin,
+    decode_options: TextDecodeOptions,
+    intermediate: bool,
+) -> impl Stream<Item = crate::Result<DecodedTextEvent>> {
+    decoded_text_event_stream_with_admission(
+        request_id,
+        tokenizer,
+        raw_stream,
+        decode_options,
+        intermediate,
+        true,
+    )
+}
+
 #[try_stream]
-pub async fn decoded_text_event_stream(
+pub(crate) async fn decoded_text_event_stream_with_admission(
     request_id: String,
     tokenizer: DynTokenizer,
     mut raw_stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>> + Unpin,
     mut decode_options: TextDecodeOptions,
     intermediate: bool,
+    admit_suffix_corpus: bool,
     mut y: TryYielder<DecodedTextEvent, Error>,
 ) -> crate::Result<()> {
     let mut decoder: Option<Box<dyn IncrementalDecoder>> = None;
@@ -238,6 +258,7 @@ pub async fn decoded_text_event_stream(
     let mut sampling_mask_row_count: Option<usize> = None;
     let mut routed_experts = AuxOutputRows::default();
     let text_tokenizer = decode_options.detokenize.then_some(tokenizer.as_ref());
+    let mut suffix_corpus_admission = None;
 
     while let Some(next) = raw_stream.next().await {
         let mut output = next?;
@@ -245,6 +266,9 @@ pub async fn decoded_text_event_stream(
 
         // If it's the first output, init states and yield `Start` event.
         if decoder.is_none() {
+            if admit_suffix_corpus && text_tokenizer.is_some() {
+                suffix_corpus_admission = output.take_suffix_corpus_admission();
+            }
             let prompt_token_id_logprobs = output
                 .prompt_info
                 .as_mut()
@@ -390,6 +414,20 @@ pub async fn decoded_text_event_stream(
             let routed_experts = std::mem::take(&mut routed_experts).concat()?;
             // Flush any remaining buffered text.
             let (last_chunk, full_decoded) = decoder.flush(truncate_output_to)?;
+            // Text truncation can leave a token straddling a stop boundary.
+            let admission =
+                suffix_corpus_admission.zip(text_tokenizer).and_then(|(admission, tokenizer)| {
+                    if !matches!(
+                        reason,
+                        FinishReason::Length
+                            | FinishReason::Stop(None | Some(StopReason::TokenId(_)))
+                    ) {
+                        return None;
+                    }
+                    let tokens =
+                        approved_suffix_tokens(&full_decoded, tokenizer, admission.capacity())?;
+                    Some((admission, tokens))
+                });
             let text_len = full_decoded.text.len();
             let full_text = tracing::enabled!(Level::TRACE).then(|| full_decoded.text.clone());
             let decoded = if intermediate {
@@ -446,6 +484,9 @@ pub async fn decoded_text_event_stream(
                 })),
             })
             .await;
+            if let Some((admission, tokens)) = admission {
+                admission.admit(tokens);
+            }
             return Ok(());
         }
 
@@ -465,6 +506,36 @@ pub async fn decoded_text_event_stream(
     }
 
     Err(Error::StreamClosedBeforeTerminalOutput { request_id })
+}
+
+fn approved_suffix_tokens(
+    decoded: &DecodedText,
+    tokenizer: &dyn Tokenizer,
+    capacity: usize,
+) -> Option<Vec<u32>> {
+    let visible = |token: &&TokenAttribution| matches!(token.anchor, TokenAnchor::Visible { .. });
+    let mut tokens = decoded
+        .attributions
+        .iter()
+        .rev()
+        .skip_while(|token| !visible(token))
+        .take_while(|token| visible(token) && !tokenizer.is_special_id(token.token_id))
+        .take(capacity)
+        .map(|token| token.token_id)
+        .collect::<Vec<_>>();
+    // The corpus needs two context tokens followed by a continuation.
+    if tokens.len() < 3 {
+        return None;
+    }
+    tokens.reverse();
+    let text = tokenizer.decode(&tokens, false).ok()?;
+    if text.is_empty()
+        || !decoded.text.ends_with(&text)
+        || tokenizer.encode(&text, false).ok()? != tokens
+    {
+        return None;
+    }
+    Some(tokens)
 }
 
 /// If stop string matches, returns tuple

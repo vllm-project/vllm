@@ -159,6 +159,7 @@ class EngineCoreReadyResponse:
     weight_transfer_backend: str | None = None
     enable_sleep_mode: bool = False
     supports_draft_weight_updates: bool = False
+    suffix_corpus_capacity: int = 0
     # Full-attention block size in tokens after initialization, or unavailable.
     effective_attention_block_size: int | None = None
     coord_store_port: int = 0
@@ -432,6 +433,7 @@ class EngineCoreRequestType(enum.Enum):
     WAKEUP = b"\x05"
     # Enter fault recovery at a busy-loop step boundary.
     FT_PAUSE = b"\x06"
+    SUFFIX_CORPUS = b"\x07"
 
 
 class ReconfigureDistributedRequest(msgspec.Struct):

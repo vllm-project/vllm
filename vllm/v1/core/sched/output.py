@@ -369,6 +369,9 @@ class SchedulerOutput:
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
 
+    # Finalized responses approved for reuse by a generation frontend.
+    suffix_corpus_entries: list[list[int]] | None = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

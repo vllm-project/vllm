@@ -98,7 +98,7 @@ impl ChatEventStream {
     /// Collect the stream to completion and return the final assembled
     /// assistant message.
     pub async fn collect_message(mut self) -> Result<CollectedAssistantMessage> {
-        use futures::StreamExt as _;
+        use futures::{FutureExt as _, StreamExt as _};
 
         let mut message = AssistantMessage::default();
         let mut prompt_logprobs = None;
@@ -142,6 +142,8 @@ impl ChatEventStream {
                     weight_versions,
                     routed_experts,
                 } => {
+                    // Resume the decoder after accepting the final assistant message.
+                    let _ = self.next().now_or_never();
                     return Ok(CollectedAssistantMessage {
                         message: done,
                         prompt_token_ids,

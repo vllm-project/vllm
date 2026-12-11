@@ -5,7 +5,7 @@ use std::convert::Infallible;
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use axum::response::sse::Event;
-use futures::{Stream, StreamExt as _};
+use futures::{FutureExt as _, Stream, StreamExt as _};
 use serde::Serialize;
 use vllm_chat::{AssistantBlockKind, ChatEvent, ChatEventStream};
 use vllm_llm::TokenUsage;
@@ -206,6 +206,7 @@ async fn stream_events(
                 }
                 y.yield_ok(MessageStreamEvent::MessageDelta { delta, usage }).await;
                 y.yield_ok(MessageStreamEvent::MessageStop).await;
+                let _ = stream.next().now_or_never();
                 return Ok(());
             }
         }

@@ -4,11 +4,13 @@
 import time
 import weakref
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from copy import copy
 from typing import Any
 
 import torch.nn as nn
 from typing_extensions import TypeVar
+from zmq import ZMQError
 
 import vllm.envs as envs
 from vllm.config import ParallelConfig, VllmConfig
@@ -35,6 +37,7 @@ from vllm.tracing import init_tracer
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine import EngineCoreRequest, PauseMode
 from vllm.v1.engine.core_client import EngineCoreClient
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
@@ -43,6 +46,7 @@ from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.metrics.loggers import StatLoggerFactory, StatLoggerManager
 from vllm.v1.metrics.reader import Metric, get_metrics_snapshot
 from vllm.v1.metrics.stats import IterationStats
+from vllm.v1.spec_decode.suffix import get_suffix_corpus_capacity
 from vllm.v1.utils import record_function_or_nullcontext
 from vllm.v1.worker.worker_base import WorkerBase
 
@@ -119,6 +123,7 @@ class LLMEngine:
             collect_stats=self.collect_stats,
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
+            suffix_corpus_capacity=get_suffix_corpus_capacity(vllm_config),
         )
 
         # EngineCore (gets EngineCoreRequests and gives EngineCoreOutputs)
@@ -397,6 +402,11 @@ class LLMEngine:
                 if outputs.outputs:
                     self.do_log_stats_with_interval()
 
+        if processed_outputs.suffix_corpus_entries:
+            with suppress(EngineDeadError, ZMQError):
+                self.engine_core.add_suffix_corpus_entries(
+                    processed_outputs.suffix_corpus_entries
+                )
         return processed_outputs.request_outputs
 
     def start_profile(
