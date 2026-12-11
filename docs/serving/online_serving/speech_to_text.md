@@ -80,7 +80,8 @@ The Transcriptions API supports uploading audio files in various formats includi
   `verbatim` keeps disfluencies such as fillers and repetitions, `clean` removes
   them. Cohere ASR v2 checkpoints support it, with `verbatim` as the default.
 - `response_format`: Format of the response ("json", "text", "verbose_json", or
-  "diarized_json") (optional)
+  "diarized_json") (optional). Non-streaming `"text"` requests return the
+  transcript directly as `text/plain; charset=utf-8` without a JSON envelope.
 - `temperature`: Sampling temperature between 0 and 1 (optional)
 
 For the complete list of supported parameters including sampling parameters and vLLM extensions, see the [protocol definitions](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/speech_to_text/transcription/protocol.py).
