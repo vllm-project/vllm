@@ -7,6 +7,7 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -18,7 +19,7 @@ use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
-use openssl::ssl::{SslConnector, SslFiletype, SslMethod, SslVersion};
+use openssl::ssl::{SslConnector, SslContext, SslFiletype, SslMethod, SslVersion};
 use openssl::x509::extension::{BasicConstraints, KeyUsage, SubjectAlternativeName};
 use openssl::x509::{X509, X509NameBuilder};
 use tempfile::TempDir;
@@ -29,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{HttpListenerMode, TlsConfig};
 use crate::listener::{Listener, MaybeTlsListener};
-use crate::tls_reload::{self, ReloadableTls};
+use crate::tls_reload::{self, ReloadableTls, ServerTls};
 use crate::{ConnectionTimeouts, serve_connections, tls};
 
 // ============================================================================
@@ -707,6 +708,9 @@ async fn disabled_keep_alive_still_closes_silent_client() {
 // Certificate hot-reload (--enable-ssl-refresh)
 // ============================================================================
 
+/// Poll interval for the watcher tests, so a rotation is seen quickly.
+const TEST_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Serve a trivial HTTPS router whose certificate is read from `cell`, so a test
 /// can reload the cell and observe the change on a fresh connection.
 async fn spawn_reloadable_server(cell: ReloadableTls) -> (String, CancellationToken) {
@@ -745,11 +749,65 @@ async fn served_cert_der(certs: &TestCerts, addr: &str) -> Vec<u8> {
         .expect("cert der")
 }
 
+/// DER of the leaf (first) certificate of a PEM chain file.
+fn leaf_der(path: impl AsRef<std::path::Path>) -> Vec<u8> {
+    let pem = std::fs::read(path).expect("read cert");
+    X509::stack_from_pem(&pem).expect("parse cert")[0].to_der().expect("cert der")
+}
+
 /// Overwrite the server cert+key fixtures with a different, still CA-trusted
 /// certificate (the "chain" leaf, signed by an intermediate).
 fn rotate_cert_files(certs: &TestCerts) {
     std::fs::copy(certs.path("server_chain.pem"), certs.path("server.pem")).expect("rotate cert");
     std::fs::copy(certs.path("server_chain.key"), certs.path("server.key")).expect("rotate key");
+}
+
+/// Build `tls`'s contexts with refresh on and a fast-polling watcher.
+fn watched_tls(tls: TlsConfig, grpc: bool) -> ServerTls {
+    let tls = TlsConfig {
+        enable_ssl_refresh: true,
+        ..tls
+    };
+    ServerTls::build_with_poll_interval(&tls, grpc, TEST_POLL_INTERVAL).expect("build TLS")
+}
+
+/// Wait (bounded) for the watcher to swap `cell` away from `before`.
+async fn swapped(cell: &ReloadableTls, before: &Arc<SslContext>) -> bool {
+    for _ in 0..100 {
+        tokio::time::sleep(TEST_POLL_INTERVAL).await;
+        if !Arc::ptr_eq(&cell.current(), before) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Copy the `cert`/`key` fixtures into `dir` as `tls.crt`/`tls.key`, the
+/// file names of a Kubernetes TLS Secret.
+fn write_secret_dir(certs: &TestCerts, dir: &std::path::Path, cert: &str, key: &str) {
+    std::fs::create_dir(dir).expect("mkdir");
+    std::fs::copy(certs.path(cert), dir.join("tls.crt")).expect("copy cert");
+    std::fs::copy(certs.path(key), dir.join("tls.key")).expect("copy key");
+}
+
+/// Atomically re-point the symlink `link` at `target`, as Kubernetes does.
+fn swap_symlink(link: &std::path::Path, target: &str) {
+    let staged = link.with_file_name("staged-link");
+    std::os::unix::fs::symlink(target, &staged).expect("stage link");
+    std::fs::rename(&staged, link).expect("atomic swap");
+}
+
+/// TLS config serving `tls.crt`/`tls.key` under `dir`.
+fn secret_tls(dir: &std::path::Path) -> TlsConfig {
+    let file = |name: &str| Some(dir.join(name).to_str().expect("utf-8").to_string());
+    TlsConfig {
+        cert_file: file("tls.crt"),
+        key_file: file("tls.key"),
+        ca_certs: None,
+        cert_reqs: 0,
+        ciphers: None,
+        enable_ssl_refresh: true,
+    }
 }
 
 #[tokio::test]
@@ -761,7 +819,7 @@ async fn reload_serves_the_new_certificate() {
     let before = served_cert_der(&certs, &addr).await;
 
     rotate_cert_files(&certs);
-    tls_reload::reload(&tls, &cell, None);
+    tls_reload::reload(&tls, &cell, None).expect("reload");
 
     assert_ne!(
         served_cert_der(&certs, &addr).await,
@@ -785,7 +843,7 @@ async fn reload_keeps_the_current_certificate_on_a_bad_write() {
         b"-----BEGIN CERTIFICATE-----\nnope\n",
     )
     .expect("write partial cert");
-    tls_reload::reload(&tls, &cell, None);
+    assert!(tls_reload::reload(&tls, &cell, None).is_err());
 
     assert_eq!(
         served_cert_der(&certs, &addr).await,
@@ -796,86 +854,104 @@ async fn reload_keeps_the_current_certificate_on_a_bad_write() {
 }
 
 #[tokio::test]
-async fn watcher_reloads_the_certificate_when_files_change() {
+async fn watcher_reloads_both_listeners_once_per_rotation() {
     let certs = TestCerts::generate();
-    let tls = server_tls(&certs, 0);
-    let cell = ReloadableTls::new(tls::build_server_config(&tls).expect("build context"));
-    let (addr, shutdown) = spawn_reloadable_server(cell.clone()).await;
-    let _reloader = tls_reload::spawn_cert_reloader(tls.clone(), cell.clone(), None);
-    let before = served_cert_der(&certs, &addr).await;
+    let server = watched_tls(server_tls(&certs, 0), true);
+    let grpc = server.grpc.clone().expect("gRPC context");
+    let (http_before, grpc_before) = (server.http.current(), grpc.current());
 
+    // Rotate before anything serves, as a rotation while the model loads would.
     rotate_cert_files(&certs);
-
-    // Wait (bounded) for the watcher to debounce and rebuild.
-    let mut reloaded = false;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if served_cert_der(&certs, &addr).await != before {
-            reloaded = true;
-            break;
-        }
-    }
     assert!(
-        reloaded,
-        "watcher did not reload the rotated certificate in time"
+        swapped(&server.http, &http_before).await,
+        "HTTP context was not reloaded"
+    );
+    assert!(
+        swapped(&grpc, &grpc_before).await,
+        "gRPC context was not reloaded"
+    );
+
+    // A reload reads the files, which must not count as another change.
+    tokio::time::sleep(TEST_POLL_INTERVAL * 5).await;
+    let reloaded = server.http.current();
+    tokio::time::sleep(TEST_POLL_INTERVAL * 10).await;
+    assert!(
+        Arc::ptr_eq(&reloaded, &server.http.current()),
+        "watcher kept reloading after the rotation"
+    );
+
+    let (addr, shutdown) = spawn_reloadable_server(server.http.clone()).await;
+    assert_eq!(
+        served_cert_der(&certs, &addr).await,
+        leaf_der(certs.path("server_chain.pem"))
     );
     shutdown.cancel();
 }
 
 #[tokio::test]
 async fn watcher_reloads_across_atomic_symlink_swap() {
-    use std::os::unix::fs::symlink;
-
     let certs = TestCerts::generate();
     let mount = tempfile::tempdir().expect("tempdir");
     let root = mount.path();
 
-    // Certs behind a `..data` symlink that rotation atomically re-points; the leaf
-    // files never change, so only a directory watch (not a leaf watch) sees it.
+    // A Kubernetes Secret volume: the leaf names link through `..data`, which
+    // a rotation atomically re-points at a new timestamped directory.
     //   <root>/..v1/{tls.crt,tls.key}   real cert files
     //   <root>/..data   -> ..v1
     //   <root>/tls.crt  -> ..data/tls.crt
     //   <root>/tls.key  -> ..data/tls.key
-    let v1 = root.join("..v1");
-    std::fs::create_dir(&v1).expect("mkdir v1");
-    std::fs::copy(certs.path("server.pem"), v1.join("tls.crt")).expect("v1 cert");
-    std::fs::copy(certs.path("server.key"), v1.join("tls.key")).expect("v1 key");
-    symlink("..v1", root.join("..data")).expect("..data");
-    symlink("..data/tls.crt", root.join("tls.crt")).expect("tls.crt link");
-    symlink("..data/tls.key", root.join("tls.key")).expect("tls.key link");
+    write_secret_dir(&certs, &root.join("..v1"), "server.pem", "server.key");
+    std::os::unix::fs::symlink("..v1", root.join("..data")).expect("..data");
+    std::os::unix::fs::symlink("..data/tls.crt", root.join("tls.crt")).expect("tls.crt link");
+    std::os::unix::fs::symlink("..data/tls.key", root.join("tls.key")).expect("tls.key link");
+    let server = watched_tls(secret_tls(root), false);
+    let before = server.http.current();
 
-    let leaf = |name: &str| root.join(name).to_str().expect("utf-8").to_string();
-    let tls = TlsConfig {
-        cert_file: Some(leaf("tls.crt")),
-        key_file: Some(leaf("tls.key")),
-        ca_certs: None,
-        cert_reqs: 0,
-        ciphers: None,
-        enable_ssl_refresh: false,
-    };
-    let cell = ReloadableTls::new(tls::build_server_config(&tls).expect("build context"));
-    let (addr, shutdown) = spawn_reloadable_server(cell.clone()).await;
-    let _reloader = tls_reload::spawn_cert_reloader(tls.clone(), cell.clone(), None);
-    let before = served_cert_der(&certs, &addr).await;
+    write_secret_dir(
+        &certs,
+        &root.join("..v2"),
+        "server_chain.pem",
+        "server_chain.key",
+    );
+    swap_symlink(&root.join("..data"), "..v2");
+    std::fs::remove_dir_all(root.join("..v1")).expect("remove ..v1");
 
-    // Stage the new cert in ..v2, then atomically swap ..data -> ..v2.
-    let v2 = root.join("..v2");
-    std::fs::create_dir(&v2).expect("mkdir v2");
-    std::fs::copy(certs.path("server_chain.pem"), v2.join("tls.crt")).expect("v2 cert");
-    std::fs::copy(certs.path("server_chain.key"), v2.join("tls.key")).expect("v2 key");
-    let staged = root.join("..data_tmp");
-    symlink("..v2", &staged).expect("stage ..data");
-    std::fs::rename(&staged, root.join("..data")).expect("atomic swap");
-    std::fs::remove_dir_all(&v1).ok();
-
-    let mut reloaded = false;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if served_cert_der(&certs, &addr).await != before {
-            reloaded = true;
-            break;
-        }
-    }
-    assert!(reloaded, "watcher did not reload after the symlink swap");
+    assert!(
+        swapped(&server.http, &before).await,
+        "watcher did not reload after the symlink swap"
+    );
+    let (addr, shutdown) = spawn_reloadable_server(server.http.clone()).await;
+    assert_eq!(
+        served_cert_der(&certs, &addr).await,
+        leaf_der(certs.path("server_chain.pem"))
+    );
     shutdown.cancel();
+}
+
+#[tokio::test]
+async fn watcher_follows_a_swapped_symlinked_directory() {
+    let certs = TestCerts::generate();
+    let mount = tempfile::tempdir().expect("tempdir");
+    let root = mount.path();
+
+    // The configured paths go through a symlinked directory, re-pointed while
+    // the old target stays in place:
+    //   <root>/v1/{tls.crt,tls.key}, <root>/current -> v1
+    write_secret_dir(&certs, &root.join("v1"), "server.pem", "server.key");
+    std::os::unix::fs::symlink("v1", root.join("current")).expect("current");
+    let server = watched_tls(secret_tls(&root.join("current")), false);
+    let before = server.http.current();
+
+    write_secret_dir(
+        &certs,
+        &root.join("v2"),
+        "server_chain.pem",
+        "server_chain.key",
+    );
+    swap_symlink(&root.join("current"), "v2");
+
+    assert!(
+        swapped(&server.http, &before).await,
+        "watcher did not follow the re-pointed directory"
+    );
 }

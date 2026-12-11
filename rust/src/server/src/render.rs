@@ -22,11 +22,10 @@ use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 use crate::lora::{LoraModelResolution, check_lora_module};
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
-use crate::tls_reload::{ReloadableTls, spawn_cert_reloader};
+use crate::tls_reload::ServerTls;
 use crate::{
     HttpListenerMode, LoraModulePath, ReasoningEffort, TlsConfig,
     listener::{Listener, MaybeTlsListener},
-    tls,
 };
 
 /// Configuration for the engine-free text rendering server.
@@ -280,13 +279,12 @@ pub async fn serve_render(
     shutdown: CancellationToken,
 ) -> Result<()> {
     config.validate(&registry).context("invalid render server configuration")?;
-    let tls_config = config
+    let server_tls = config
         .tls
         .as_ref()
-        .map(tls::build_server_config)
+        .map(|tls| ServerTls::build(tls, false))
         .transpose()
-        .context("invalid TLS configuration")?
-        .map(ReloadableTls::new);
+        .context("invalid TLS configuration")?;
     let state = tokio::select! {
         result = build_state(&config, &registry) => result?,
         _ = shutdown.cancelled() => return Ok(()),
@@ -299,19 +297,13 @@ pub async fn serve_render(
         .await
         .with_context(|| format!("failed to bind {}:{}", config.host, config.port))?;
     let address = listener.local_addr_display()?;
-    let scheme = if tls_config.is_some() {
+    let scheme = if server_tls.is_some() {
         "https"
     } else {
         "http"
     };
-    let _cert_reloader = config
-        .tls
-        .as_ref()
-        .filter(|tls| tls.enable_ssl_refresh)
-        .zip(tls_config.as_ref())
-        .map(|(tls, http)| spawn_cert_reloader(tls.clone(), http.clone(), None));
-    let listener = match tls_config {
-        Some(context) => MaybeTlsListener::tls(listener, context),
+    let listener = match &server_tls {
+        Some(tls) => MaybeTlsListener::tls(listener, tls.http.clone()),
         None => MaybeTlsListener::plain(listener),
     };
     info!(
