@@ -13,6 +13,8 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.parser.ergo import ErgoParser
 from vllm.parser.parser_manager import ParserManager
 from vllm.tokenizers.ergo import ErgoTokenizer
+from vllm.tool_parsers.ergo_engine_tool_parser import bind_control_ids
+from vllm.tool_parsers.structural_tag_registry import get_model_structural_tag
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 from vllm.v1.structured_output.backend_xgrammar import (
     XgrammarBackend,
@@ -252,3 +254,21 @@ def test_text_between_calls_rejects_other_control_ids(tokenizer):
     assert grammar is not None
     for n in (0, 1, 2, 4):
         assert not _accepts(grammar, _output_ids(tokenizer, "now", n))
+
+
+def test_registry_tag_bound_outside_the_parser_matches_native_calls(tokenizer):
+    """A frontend that builds the registry tag itself binds it to CONTROL ids."""
+    import xgrammar as xgr
+
+    request = _request(tools=STRICT_TOOLS, tool_choice="required")
+    tag = get_model_structural_tag(
+        "ergo", request.tools, request.tool_choice, reasoning=False
+    )
+    info = tokenizer.xgrammar_tokenizer_info(vocab_size=tokenizer.vocab_size)
+    compiled = xgr.GrammarCompiler(info).compile_structural_tag(
+        bind_control_ids(tag, tokenizer)
+    )
+    matcher = xgr.GrammarMatcher(compiled)
+    for token_id in _output_ids(tokenizer, 3, CALL, 4, 100):
+        assert matcher.accept_token(token_id)
+    assert matcher.is_terminated()
