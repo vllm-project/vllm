@@ -43,7 +43,7 @@ You can configure how the quantization scales are computed in vLLM using three d
 
 #### DeepSeek-V4.1 Compact KV Cache on Hopper (SM90)
 
-On SM90 (H100), DeepSeek-V4.1 keeps legacy 584-byte `fp8_ds_mla` records when `--kv-cache-dtype auto` is used. Pass `--kv-cache-dtype nvfp4_ds_mla` to opt into the 528/288 compact layout for higher KV cache capacity (prefix caching is supported by default):
+On Hopper (SM90; validated on H100), DeepSeek-V4.1 keeps legacy 584-byte `fp8_ds_mla` records when `--kv-cache-dtype auto` is used. Pass `--kv-cache-dtype nvfp4_ds_mla` to opt into the 528/288 compact layout for higher KV cache capacity:
 
 ```bash
 vllm serve <model> \
@@ -56,6 +56,7 @@ Current SM90 `nvfp4_ds_mla` requirements:
 - `block_size=64` (default on SM90)
 - `prefill_context_parallel_size=1` and `decode_context_parallel_size=1`
 - Cross-instance KV transfer (`--kv-transfer-config`) disabled
+- Prefix caching is supported. Cache reuse is aligned to the 128-token sliding-window replay boundary, so prompts shorter than that window may report zero cached tokens.
 
 ### Skipping Specific Layers from KV-Cache Quantization
 
