@@ -607,3 +607,40 @@ def test_gate_builds_only_for_the_measured_setup(monkeypatch, change, built):
     if change.get("no_copies"):
         layer.ffn.experts = types.SimpleNamespace(routed_experts=None)
     assert (gate.build(layer) == "hook") is built
+
+
+def test_report_coverage_accepts_a_decoder_layer(monkeypatch):
+    """`report_coverage` is called with a decoder layer, which has no `.config`.
+
+    `process_weights_after_loading` calls `gate.report_coverage(self)` where `self`
+    is the layer. An earlier version read `model.config` directly, and because
+    `getattr(model.config, ...)` evaluates `model.config` before `getattr` is
+    reached it raised AttributeError and killed engine startup as soon as the
+    block actually built. Both paths are checked here: the HF config from the
+    running vLLM config when the layer carries none, and the all-zero fallback
+    when neither is available.
+    """
+    import types
+
+    import vllm.config
+    from vllm.models.deepseek_v41.amd.largestep import gate
+
+    monkeypatch.setattr(gate, "_built", 40, raising=False)
+
+    cfg = types.SimpleNamespace(num_hidden_layers=43, num_nextn_predict_layers=3)
+    # the gate imports this inside the function, so patch it there
+    monkeypatch.setattr(
+        vllm.config,
+        "get_current_vllm_config_or_none",
+        lambda: types.SimpleNamespace(
+            model_config=types.SimpleNamespace(hf_config=cfg)
+        ),
+    )
+
+    layer = _gate_layer()
+    assert not hasattr(layer, "config"), "the layer is the point: it has no .config"
+    gate.report_coverage(layer)
+
+    # and with nothing to read at all, the report degrades to zeros instead of raising
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: None)
+    gate.report_coverage(layer)
