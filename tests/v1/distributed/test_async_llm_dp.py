@@ -891,12 +891,23 @@ async def test_dp_pause_completion_implies_device_idle(
         def inflate_dummy_batches(worker: Any) -> bool:
             import torch
 
+            from vllm.platforms import current_platform
+
+            if current_platform.is_cuda_alike():
+                sleep = torch.cuda._sleep
+            elif current_platform.is_xpu():
+                sleep = torch.xpu._sleep
+            else:
+                raise NotImplementedError(
+                    f"Unsupported device type: {current_platform.device_type}"
+                )
+
             inner = worker.execute_dummy_batch
 
             def slow_dummy_batch() -> None:
                 inner()
                 # Keep the stream busy after launch, like a large-MoE forward.
-                torch.get_device_module(worker.device)._sleep(200_000_000)
+                sleep(200_000_000)
 
             worker.execute_dummy_batch = slow_dummy_batch
             return True
