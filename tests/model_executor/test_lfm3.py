@@ -11,7 +11,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.model_executor.kernels.linear import CutlassFp8BlockScaledMMKernel
+from vllm.model_executor.kernels.linear import CutlassFp8BlockLinearKernel
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.models.lfm3 import Lfm3MLP, get_rotary_embedding
@@ -107,7 +107,7 @@ def test_rotary_embedding_matches_hub(cpu_vllm_config, layer_type: str):
 def test_mlp_manual_fusion(tmp_path, dist_init, num_tokens, block_fp8):
     """LFM3 consumes fused block FP8 and preserves the unquantized MLP path."""
     if block_fp8:
-        supported, reason = CutlassFp8BlockScaledMMKernel.is_supported()
+        supported, reason = CutlassFp8BlockLinearKernel.is_supported()
         if not supported:
             pytest.skip(reason)
     hf_config = Lfm3Config(
