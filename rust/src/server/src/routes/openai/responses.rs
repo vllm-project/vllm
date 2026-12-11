@@ -22,16 +22,13 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::Json;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
 use futures::{Stream, StreamExt as _, pin_mut};
 use thiserror_ext::AsReport as _;
-use tracing::{error, info, trace};
-use tracing_futures::Instrument as _;
+use tracing::{Instrument as _, error, info, trace};
 use vllm_chat::{ChatEvent, ChatEventStream, ChatEventStreamTrait, ChatTokenUsage, FinishReason};
 use vllm_llm::RequestTimestamps;
 
@@ -48,15 +45,17 @@ use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, StreamDeltaLog, assistant_output_text};
 use crate::state::AppState;
-use crate::utils::{EventExt as _, resolve_request_context, sse_response, unix_timestamp};
+use crate::utils::{
+    EventExt as _, InstrumentStreamExt as _, Json, resolve_request_context, sse_response,
+    unix_timestamp,
+};
 
 /// Create one response (`POST /v1/responses`).
 pub async fn create_responses(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<ResponsesRequest>, JsonRejection>,
+    Json(body): Json<ResponsesRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body?;
     let stream_requested = body.stream.unwrap_or(false);
     let request_context = resolve_request_context(&headers, "resp_", body.request_id.as_deref())?;
     let lora_resolution = state
@@ -95,7 +94,7 @@ pub async fn create_responses(
     let items = OutputItemStreamer::new(prepared.include_reasoning, prepared.tool_names);
     if stream_requested {
         let event_stream = responses_event_stream(chat_stream, response, items, api_server_options);
-        let sse_stream = responses_sse_stream(event_stream).instrument(request_span);
+        let sse_stream = responses_sse_stream(event_stream).instrument_stream(request_span);
         Ok(sse_response(
             sse_stream,
             api_server_options.sse_keep_alive_interval,
