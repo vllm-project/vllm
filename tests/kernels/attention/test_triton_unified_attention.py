@@ -1513,3 +1513,437 @@ def test_triton_unified_attn_window_aware_segments(
             sliding_window=sliding_window,
         )
         torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+def _ref_unified_mask_attn(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    query_lens: list[int],
+    kv_lens: list[int],
+    block_tables: torch.Tensor,
+    scale: float,
+    *,
+    causal: bool | list[bool] = True,
+    sliding_window: int | None = None,
+    mm_prefix_ranges: list[list[tuple[int, int]]] | None = None,
+    mm_prefix_clamp_sw: bool = False,
+    rswa_prefix_lens: list[int] | None = None,
+    rswa_window: int | None = None,
+    chunk_lookback: int = -1,
+    chunk_size: int = -1,
+) -> torch.Tensor:
+    _, block_size, num_kv_heads, head_size = key_cache.shape
+    group_size = query.shape[1] // num_kv_heads
+    outputs = []
+    start = 0
+    for i, (q_len, kv_len) in enumerate(zip(query_lens, kv_lens, strict=True)):
+        q = query[start : start + q_len].float()
+        start += q_len
+        num_blocks = (kv_len + block_size - 1) // block_size
+        blks = block_tables[i, :num_blocks].long()
+        k = (
+            key_cache[blks]
+            .reshape(-1, num_kv_heads, head_size)[:kv_len]
+            .float()
+            .repeat_interleave(group_size, dim=1)
+        )
+        v = (
+            value_cache[blks]
+            .reshape(-1, num_kv_heads, head_size)[:kv_len]
+            .float()
+            .repeat_interleave(group_size, dim=1)
+        )
+        context_len = kv_len - q_len
+        qp = context_len + torch.arange(q_len, device=query.device)[:, None]
+        kp = torch.arange(kv_len, device=query.device)[None, :]
+        is_c = causal[i] if isinstance(causal, list) else causal
+        mask = (
+            (kp <= qp)
+            if is_c
+            else torch.ones((q_len, kv_len), dtype=torch.bool, device=query.device)
+        )
+        if chunk_lookback > -1:
+            mask = mask & ((qp // chunk_size - kp // chunk_size) <= chunk_lookback)
+        elif sliding_window is not None and rswa_window is None:
+            if is_c:
+                mask = mask & ((qp - kp) < sliding_window)
+            else:
+                mask = (
+                    mask & ((qp - kp) < sliding_window) & ((kp - qp) < sliding_window)
+                )
+        if rswa_window is not None and rswa_prefix_lens is not None:
+            mask = mask & ((kp < rswa_prefix_lens[i]) | ((qp - kp) < rswa_window))
+        if mm_prefix_ranges is not None:
+            for rs, re in mm_prefix_ranges[i]:
+                if rs < re:
+                    mm = (qp >= rs) & (qp <= re) & (kp >= rs) & (kp <= re)
+                    if mm_prefix_clamp_sw and sliding_window is not None:
+                        mm = mm & ((qp - kp) < sliding_window)
+                    mask = mask | mm
+        scores = torch.einsum("qhd,khd->hqk", q, k) * scale
+        scores = scores.masked_fill(~mask[None, :, :], float("-inf"))
+        probs = torch.softmax(scores, dim=-1)
+        # Scrub V slots masked out for all queries before matmul so NaN-poisoned
+        # evicted KV slots do not produce 0 * NaN in the reference.
+        v_clean = torch.where(mask.any(dim=0)[:, None, None], v, 0.0)
+        outputs.append(torch.einsum("hqk,khd->qhd", probs, v_clean).to(query.dtype))
+    return torch.cat(outputs, dim=0)
+
+
+@pytest.mark.parametrize("causal_mode", ["non_causal", "per_seq_causal"])
+@pytest.mark.parametrize("num_heads", [(4, 4), (8, 2)])
+@pytest.mark.parametrize("chunked", [False, True])
+@torch.inference_mode()
+def test_bidirectional_sliding_window_v_mask_matches_reference(
+    causal_mode: str,
+    num_heads: tuple[int, int],
+    chunked: bool,
+) -> None:
+    """Bidirectional SWA with BLOCK_Q > 1 must keep future V keys up to
+    qpos_hi + SLIDING_WINDOW - 1 while still scrubbing evicted NaN slots."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(42)
+    num_q_heads, num_kv_heads = num_heads
+    head_size, block_size, sliding_window = 64, 16, 16
+    dtype = torch.bfloat16
+    scale = head_size**-0.5
+
+    if causal_mode == "non_causal":
+        query_lens = [32] if chunked else [64]
+        kv_lens = [64]
+        causal_arg: bool | torch.Tensor = False
+        causal_ref: bool | list[bool] = False
+    else:
+        query_lens = [32, 32] if chunked else [64, 64]
+        kv_lens = [64, 64]
+        causal_arg = torch.tensor([True, False], dtype=torch.bool)
+        causal_ref = [True, False]
+
+    num_seqs = len(kv_lens)
+    max_blocks = max(kv_lens) // block_size
+    num_blocks = num_seqs * max_blocks + 4
+    q = torch.randn(sum(query_lens), num_q_heads, head_size, dtype=dtype)
+    k_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype)
+    v_cache = (
+        torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype) + 2.0
+    )
+    block_tables = torch.arange(num_seqs * max_blocks, dtype=torch.int32).view(
+        num_seqs, max_blocks
+    )
+    if chunked:
+        # Block 0 (slots 0..15) is outside every query's window [17..63] when
+        # context_len=32, sliding_window=16; poison with NaN to verify scrubbing.
+        for s in range(num_seqs):
+            v_cache[block_tables[s, 0]].fill_(float("nan"))
+
+    cu_q = torch.tensor(
+        [0, *torch.tensor(query_lens).cumsum(0).tolist()], dtype=torch.int32
+    )
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32)
+    out = torch.empty_like(q)
+    unified_attention(
+        q=q,
+        k=k_cache,
+        v=v_cache,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=max(query_lens),
+        seqused_k=seqused_k,
+        max_seqlen_k=max(kv_lens),
+        softmax_scale=scale,
+        causal=causal_arg,
+        window_size=(sliding_window - 1, 0),
+        block_table=block_tables,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+    )
+    assert torch.isfinite(out).all()
+    ref = _ref_unified_mask_attn(
+        q,
+        k_cache,
+        v_cache,
+        query_lens,
+        kv_lens,
+        block_tables,
+        scale,
+        causal=causal_ref,
+        sliding_window=sliding_window,
+    )
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "causal,clamp_sw",
+    [(True, False), (False, True)],
+)
+@torch.inference_mode()
+def test_mm_prefix_with_sliding_window_v_mask_matches_reference(
+    causal: bool,
+    clamp_sw: bool,
+) -> None:
+    """mm_prefix keys outside the base sliding window must not be zeroed in V."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(43)
+    num_q_heads, num_kv_heads, head_size, block_size = 4, 4, 64, 16
+    sliding_window = 16
+    dtype = torch.bfloat16
+    scale = head_size**-0.5
+
+    query_lens, kv_lens = [64], [64]
+    num_blocks = 8
+    q = torch.randn(64, num_q_heads, head_size, dtype=dtype)
+    k_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype)
+    v_cache = (
+        torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype) + 2.0
+    )
+    block_tables = torch.arange(4, dtype=torch.int32).view(1, 4)
+    mm_ranges = torch.tensor([[[0, 47]]], dtype=torch.int32)
+    cu_q = torch.tensor([0, 64], dtype=torch.int32)
+    seqused_k = torch.tensor([64], dtype=torch.int32)
+
+    out = torch.empty_like(q)
+    unified_attention(
+        q=q,
+        k=k_cache,
+        v=v_cache,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=64,
+        seqused_k=seqused_k,
+        max_seqlen_k=64,
+        softmax_scale=scale,
+        causal=causal,
+        window_size=(sliding_window - 1, 0),
+        block_table=block_tables,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        mm_prefix_range=mm_ranges,
+        mm_prefix_clamp_sliding_window=clamp_sw,
+    )
+    assert torch.isfinite(out).all()
+    ref = _ref_unified_mask_attn(
+        q,
+        k_cache,
+        v_cache,
+        query_lens,
+        kv_lens,
+        block_tables,
+        scale,
+        causal=causal,
+        sliding_window=sliding_window,
+        mm_prefix_ranges=[[(0, 47)]],
+        mm_prefix_clamp_sw=clamp_sw,
+    )
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("window_size", [(15, 0), (-1, -1)])
+@torch.inference_mode()
+def test_rswa_v_mask_preserves_prefix_and_scrubs_evicted_gap(
+    window_size: tuple[int, int],
+) -> None:
+    """R-SWA must keep prefix V rows (even when window_size is also passed)
+    while scrubbing evicted NaN slots in the gap between prefix and window."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(44)
+    num_q_heads, num_kv_heads, head_size, block_size = 4, 4, 64, 16
+    rswa_window = 16
+    dtype = torch.bfloat16
+    scale = head_size**-0.5
+
+    # Chunked prefill: context_len=48, query_len=16, kv_len=64.
+    # Prefix is [0..15]; queries [48..63] attend to [0..15] and [33..63].
+    # Block 1 (slots [16..31]) is outside every query's R-SWA mask -> poison NaN.
+    query_lens, kv_lens = [16], [64]
+    num_blocks = 8
+    q = torch.randn(16, num_q_heads, head_size, dtype=dtype)
+    k_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype)
+    v_cache = (
+        torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype) + 2.0
+    )
+    block_tables = torch.arange(4, dtype=torch.int32).view(1, 4)
+    v_cache[block_tables[0, 1]].fill_(float("nan"))
+
+    cu_q = torch.tensor([0, 16], dtype=torch.int32)
+    seqused_k = torch.tensor([64], dtype=torch.int32)
+    rswa_prefix_lens = torch.tensor([16], dtype=torch.int32)
+
+    out = torch.empty_like(q)
+    unified_attention(
+        q=q,
+        k=k_cache,
+        v=v_cache,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=16,
+        seqused_k=seqused_k,
+        max_seqlen_k=64,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        rswa_prefix_lens=rswa_prefix_lens,
+        rswa_window=rswa_window,
+    )
+    assert torch.isfinite(out).all()
+    ref = _ref_unified_mask_attn(
+        q,
+        k_cache,
+        v_cache,
+        query_lens,
+        kv_lens,
+        block_tables,
+        scale,
+        causal=True,
+        rswa_prefix_lens=[16],
+        rswa_window=rswa_window,
+    )
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@torch.inference_mode()
+def test_chunked_rswa_v_mask_scrubs_chunk_excluded_nan() -> None:
+    """When chunked attention and R-SWA are combined, keys that pass R-SWA but
+    fail the chunk mask must still have NaN V rows scrubbed."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(45)
+    num_q_heads, num_kv_heads, head_size, block_size = 4, 4, 64, 16
+    dtype = torch.bfloat16
+    scale = head_size**-0.5
+
+    # Single causal query at abs pos 96; sliding_window=16 with chunk_lookback=0
+    # gives chunk_size=16 (chunk 6: keys 96..96). Key 64 passes R-SWA
+    # (96 - 64 = 32 < 64) but fails the chunk mask.
+    query_lens, kv_lens = [1], [97]
+    num_blocks = 8
+    q = torch.randn(1, num_q_heads, head_size, dtype=dtype)
+    k_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype)
+    v_cache = (
+        torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype) + 2.0
+    )
+    block_tables = torch.arange(7, dtype=torch.int32).view(1, 7)
+    # Block 4 covers keys 64..79 (inside R-SWA window, outside chunk 6).
+    v_cache[block_tables[0, 4]].fill_(float("nan"))
+
+    cu_q = torch.tensor([0, 1], dtype=torch.int32)
+    seqused_k = torch.tensor([97], dtype=torch.int32)
+    rswa_prefix_lens = torch.tensor([16], dtype=torch.int32)
+
+    out = torch.empty_like(q)
+    unified_attention(
+        q=q,
+        k=k_cache,
+        v=v_cache,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=1,
+        seqused_k=seqused_k,
+        max_seqlen_k=97,
+        softmax_scale=scale,
+        causal=True,
+        window_size=(15, 0),
+        block_table=block_tables,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        rswa_prefix_lens=rswa_prefix_lens,
+        rswa_window=64,
+        chunk_lookback=0,
+    )
+    assert torch.isfinite(out).all()
+    ref = _ref_unified_mask_attn(
+        q,
+        k_cache,
+        v_cache,
+        query_lens,
+        kv_lens,
+        block_tables,
+        scale,
+        causal=True,
+        sliding_window=16,
+        rswa_prefix_lens=[16],
+        rswa_window=64,
+        chunk_lookback=0,
+        chunk_size=16,
+    )
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_xpu() or current_platform.has_device_capability(90)),
+    reason="Tensor-descriptor loads require XPU or Hopper+ (SM90)",
+)
+@torch.inference_mode()
+def test_bidirectional_sliding_window_use_td_scrubs_unwritten_tail_nan() -> None:
+    """With use_td=True, unwritten tail slots inside the final KV block (>= seq_len)
+    must be scrubbed by tile_mask even when bidirectional SWA widens right_ok."""
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(46)
+    if current_platform.is_cuda():
+        triton.set_allocator(
+            lambda size, alignment, stream: torch.empty(
+                size, device=DEVICE_TYPE, dtype=torch.int8
+            )
+        )
+    num_q_heads, num_kv_heads, head_size, block_size = 4, 4, 64, 32
+    sliding_window = 16
+    dtype = torch.bfloat16
+    scale = head_size**-0.5
+
+    query_lens, kv_lens = [16], [16]
+    num_blocks = 4
+    q = torch.randn(16, num_q_heads, head_size, dtype=dtype)
+    k_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype)
+    v_cache = (
+        torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype) + 2.0
+    )
+    block_tables = torch.tensor([[0]], dtype=torch.int32)
+    # Poison unwritten tail slots 16..31 inside block 0 with NaN.
+    v_cache[0, 16:].fill_(float("nan"))
+
+    cu_q = torch.tensor([0, 16], dtype=torch.int32)
+    seqused_k = torch.tensor([16], dtype=torch.int32)
+
+    out = torch.empty_like(q)
+    unified_attention(
+        q=q,
+        k=k_cache,
+        v=v_cache,
+        out=out,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=16,
+        seqused_k=seqused_k,
+        max_seqlen_k=16,
+        softmax_scale=scale,
+        causal=False,
+        window_size=(sliding_window - 1, 0),
+        block_table=block_tables,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        use_td=True,
+    )
+    assert torch.isfinite(out).all()
+    ref = _ref_unified_mask_attn(
+        q,
+        k_cache,
+        v_cache,
+        query_lens,
+        kv_lens,
+        block_tables,
+        scale,
+        causal=False,
+        sliding_window=sliding_window,
+    )
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
