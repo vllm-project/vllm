@@ -15,6 +15,8 @@ imports) should use subprocess or be run in a GPU environment.
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -237,3 +239,94 @@ def test_auto_awq_config_get_name():
     from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 
     assert AutoAWQConfig.get_name() == "auto_awq"
+
+
+requires_bf16_awq = pytest.mark.skipif(
+    not current_platform.is_cuda_alike()
+    or (current_platform.is_cuda() and not current_platform.has_device_capability(80)),
+    reason="BF16 AWQ requires ROCm or CUDA SM80+",
+)
+
+
+@pytest.fixture
+def bf16_awq_layer(dist_init):
+    from vllm.model_executor.layers.quantization.auto_awq import (
+        AutoAWQConfig,
+        AutoAWQLinearMethod,
+    )
+
+    def make_layer(group_size):
+        method = AutoAWQLinearMethod(AutoAWQConfig(4, group_size, True, False))
+        layer = torch.nn.Module()
+        with torch.device("cuda"):
+            method.create_weights(layer, 96, [64], 96, 64, torch.bfloat16)
+        return method, layer
+
+    return make_layer
+
+
+@requires_bf16_awq
+@pytest.mark.parametrize(
+    "num_tokens,group_size,batch_invariant",
+    [(1, 32, False), (256, 32, False), (1, -1, True)],
+)
+def test_bf16_awq_fallback(
+    bf16_awq_layer, monkeypatch, num_tokens, group_size, batch_invariant
+):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
+    method, layer = bf16_awq_layer(group_size)
+    layer.qweight.fill_(0x76543210)
+    layer.qzeros.fill_(0x11111111)
+    layer.scales.fill_(0.5)
+    layer.scales[-1].fill_(1)
+    x = layer.scales.new_zeros((num_tokens, 96))
+    x[:, 0] = x[:, -1] = 1
+    bias = x.new_full((64,), 0.25)
+
+    lanes = x.new_tensor([0, 4, 1, 5, 2, 6, 3, 7]).repeat(8)
+    expected = (lanes - 1) * (2 if group_size == -1 else 1.5) + bias
+    torch.testing.assert_close(
+        method.apply(layer, x, bias), expected.expand(num_tokens, -1), rtol=0, atol=0
+    )
+
+
+@requires_bf16_awq
+@pytest.mark.parametrize("group_size,rows", [(16, 96), (32, 97)])
+def test_bf16_awq_fallback_invalid_groups(bf16_awq_layer, group_size, rows):
+    method, layer = bf16_awq_layer(group_size)
+    if rows != layer.qweight.shape[0]:
+        layer.qweight = torch.nn.Parameter(
+            layer.qweight.new_empty((rows, 8)), requires_grad=False
+        )
+    with pytest.raises(ValueError, match="Unsupported group size"):
+        method.apply(layer, layer.scales.new_ones((1, rows)))
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(80),
+    reason="BF16 CUDA AWQ requires SM80+",
+)
+def test_batch_invariant_awq_bf16_generation(vllm_runner, monkeypatch, enable_pickle):
+    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQLinearMethod
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    with vllm_runner(
+        AWQ_MODELS[0],
+        dtype="bfloat16",
+        max_model_len=128,
+        max_num_seqs=2,
+        gpu_memory_utilization=0.5,
+        enable_prefix_caching=False,
+    ) as runner:
+        assert runner.apply_model(
+            lambda model: isinstance(
+                model.model.layers[0].self_attn.qkv_proj.quant_method,
+                AutoAWQLinearMethod,
+            )
+        ) == [True]
+        [(ids, text, logprobs)] = runner.generate_greedy_logprobs([PROMPT], 4, 1)
+        assert ids and text.strip() and logprobs
+        assert all(
+            math.isfinite(step[token].logprob)
+            for token, step in zip(ids, logprobs, strict=True)
+        )
