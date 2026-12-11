@@ -1396,6 +1396,21 @@ def test_qwen3_vl_unknown_source_fps_matches_hf(
     )
 
 
+@pytest.mark.parametrize("fps", [0, -1])
+@pytest.mark.parametrize("duration", [10, 600], ids=["short", "over-max-duration"])
+def test_dynamic_backend_non_positive_fps_uses_default(fps: int, duration: int):
+    source = VideoSourceMetadata(
+        total_frames_num=duration * 30, original_fps=30, duration=duration
+    )
+    default = DynamicVideoBackend.compute_frames_index_to_sample(
+        source, VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
+    )
+    indices = DynamicVideoBackend.compute_frames_index_to_sample(
+        source, VideoTargetMetadata(num_frames=-1, fps=fps, max_duration=300)
+    )
+    assert indices == default
+
+
 @pytest.mark.parametrize(
     "model_repo, expected_loader_cls, hf_sample_kwargs, appends_last_frame",
     [
