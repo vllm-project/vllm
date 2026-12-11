@@ -430,7 +430,7 @@ class ActiveKVConnector(KVConnector):
         )
         if polled:
             self.poll()
-        # Checksums of loads polled since this step's post_forward() ride this
+        # Checksums of polled loads that no earlier output took ride this
         # output, whose fence names their reports.
         with self._checksums_lock:
             taken = []
@@ -445,7 +445,10 @@ class ActiveKVConnector(KVConnector):
                 *(kv_output.kv_checksums or ()),
                 *(kv_copy.record for *_, kv_copy in taken),
             ]
-            kv_output.kv_report_fence = taken[-1][1]
+            # The fence this step's post_forward() set already names the
+            # reports of loads polled before it.
+            if taken[-1][0] == step:
+                kv_output.kv_report_fence = taken[-1][1]
         if polled and self._last_bound_step <= step:
             kv_output.kv_report_fence = self._channel.fence
         if taken:

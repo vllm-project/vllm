@@ -329,6 +329,41 @@ def test_polled_checksums_stay_with_their_loads(monkeypatch: pytest.MonkeyPatch)
         assert report.finished_recving == recving
 
 
+def test_output_with_earlier_polled_checksums_names_its_own_report(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """With async scheduling, a step's output can be taken, off the model
+    thread, before a poll finds checksummed loads. The next step's output
+    carries their checksums and still names the report of its own step's
+    checksummed loads, so both are applied with it."""
+    connector, channel, copies = _checksum_connector(
+        monkeypatch,
+        KVConnectorTransferResults(),
+        KVConnectorTransferResults(finished_recving={"a"}),
+        KVConnectorTransferResults(finished_recving={"b"}),
+    )
+
+    def run_step() -> KVConnectorOutput:
+        connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+        take = connector.transfer_results_taker()
+        assert take is not None
+        output = _empty_output()
+        output.kv_connector_output = connector.post_forward(set())
+        # Taken like the multiproc executor's async output thread does.
+        thread = threading.Thread(target=take, args=(output,))
+        thread.start()
+        thread.join()
+        assert output.kv_connector_output is not None
+        return output.kv_connector_output
+
+    run_step()
+    connector.poll()
+    kv_output = run_step()
+    assert kv_output.kv_checksums == [copies[1].record, copies[0].record]
+    reports = channel.take(kv_output.kv_report_fence)
+    assert [r.finished_recving for r in reports] == [{"a"}, {"b"}]
+
+
 def test_failed_output_keeps_polled_checksums(monkeypatch: pytest.MonkeyPatch):
     """The KV output salvaged from a step whose output fails names the reports
     of its loads and carries their checksums, already copied to host memory."""
