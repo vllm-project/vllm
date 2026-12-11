@@ -1703,11 +1703,12 @@ class TestTieringOffloadingManager:
         cut are in keys_to_retry, as the connector offers the group again from
         there; held chunks before the cut are not."""
         self._hold_only_in_secondary_tiers([0, 1, 8, 9])
-        ctx = ReqContext(req_id="req_cut")
-        self._start_request(ctx)
         offer = to_keys(range(10))
-        for position, key in enumerate(offer, start=1):
-            ctx.set_offload_key_position(key, position * 16)
+        ctx = ReqContext(
+            req_id="req_cut",
+            _offload_key_positions={k: (i + 1) * 16 for i, k in enumerate(offer)},
+        )
+        self._start_request(ctx)
 
         result = self.manager.prepare_store(offer, ctx, trigger=StoreTrigger.ON_COMPUTE)
 
@@ -1725,11 +1726,12 @@ class TestTieringOffloadingManager:
             return [make_offload_key(str(i).encode(), group) for i in ids]
 
         self._hold_only_in_secondary_tiers(keys(0, [0]) + keys(1, [3]))
-        ctx = ReqContext(req_id="req_groups")
-        self._start_request(ctx)
         offer = keys(0, range(4)) + keys(1, range(4))
-        for i, key in enumerate(offer):
-            ctx.set_offload_key_position(key, (i % 4 + 1) * 16)
+        ctx = ReqContext(
+            req_id="req_groups",
+            _offload_key_positions={k: (i % 4 + 1) * 16 for i, k in enumerate(offer)},
+        )
+        self._start_request(ctx)
 
         result = self.manager.prepare_store(offer, ctx, trigger=StoreTrigger.ON_COMPUTE)
 
@@ -1738,6 +1740,123 @@ class TestTieringOffloadingManager:
             keys(0, [1, 2]) + keys(1, range(3))
         )
         assert result.keys_to_retry == keys(0, [3])
+
+    def _async_tier_lookups(self, stack):
+        """Make the secondary tiers' lookups resolve only at the next step, as
+        fs tier lookups do. Returns the function that ends a step."""
+        from unittest.mock import patch
+
+        asked: set[tuple[int, bytes]] = set()
+        resolved: set[tuple[int, bytes]] = set()
+
+        for tier in (self.secondary_tier1, self.secondary_tier2):
+
+            def lookup(key, req_context, tier=tier):
+                if (id(tier), key) in resolved:
+                    return type(tier).lookup(tier, key, req_context)
+                asked.add((id(tier), key))
+                return LookupResult.RETRY
+
+            stack.enter_context(patch.object(tier, "lookup", side_effect=lookup))
+        return lambda: resolved.update(asked)
+
+    def _positioned_ctx(self, req_id, keys):
+        ctx = ReqContext(
+            req_id=req_id,
+            _offload_key_positions={k: (i + 1) * 16 for i, k in enumerate(keys)},
+        )
+        self._start_request(ctx)
+        return ctx
+
+    @pytest.mark.parametrize("probed", [True, False])
+    def test_store_waits_a_step_for_unresolved_lookups_of_held_chunks(
+        self, manager_setup, probed: bool
+    ):
+        """A store that does not fit offers a group again from its first chunk
+        the secondary tiers may hold but have not answered for yet. Probing the
+        device prefix on the hit resolves those lookups by the first store, so
+        it need not wait."""
+        from contextlib import ExitStack
+
+        self._hold_only_in_secondary_tiers(range(4))
+        offer = to_keys(range(8))
+        ctx = self._positioned_ctx("req_prefix", offer)
+        with ExitStack() as stack:
+            next_step = self._async_tier_lookups(stack)
+            # The load lookups of the chunks past the device prefix.
+            for key in offer[4:]:
+                for tier in (self.secondary_tier1, self.secondary_tier2):
+                    tier.lookup(key, ctx)
+            if probed:
+                self.manager.on_local_prefix_hit(ctx, 4 * 16)
+            next_step()
+
+            first = self.manager.prepare_store(
+                offer, ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            next_step()
+            second = self.manager.prepare_store(
+                offer, ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+
+        assert first is not None and second is not None
+        if probed:
+            assert first.keys_to_store == to_keys(range(4, 8))
+            assert not first.keys_to_retry
+        else:
+            assert first.keys_to_store == []
+            assert first.keys_to_retry == offer
+            assert second.keys_to_store == to_keys(range(4, 8))
+            assert not second.keys_to_retry
+
+    def test_drain_does_not_wait_for_unresolved_lookups(self, manager_setup):
+        """A drain stores what fits instead of waiting a step for lookups, since
+        the finished request's source blocks are already free."""
+        from contextlib import ExitStack
+
+        self._hold_only_in_secondary_tiers(range(4))
+        offer = to_keys(range(8))
+        ctx = self._positioned_ctx("req_drain", offer)
+        with ExitStack() as stack:
+            self._async_tier_lookups(stack)
+            result = self.manager.prepare_store(
+                offer, ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+            )
+
+        assert result is not None
+        assert result.keys_to_store == to_keys(range(5))
+        assert result.keys_to_retry == to_keys(range(5, 8))
+
+    def test_tier_without_stored_hits_keeps_held_chunks(self, manager_setup):
+        """If a tier receiving the request's stores cannot tell that a lookup
+        HIT is its own copy, every chunk stays in the offer."""
+        self._hold_only_in_secondary_tiers(range(4))
+        self.secondary_tier2.lookup_hit_is_stored = False
+
+        result = self.manager.prepare_store(
+            to_keys(range(8)), _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+
+        assert result is not None
+        assert result.keys_to_store == to_keys(range(5))
+        assert result.keys_to_retry == to_keys(range(5, 8))
+
+    def test_primary_resident_chunks_stay_in_the_offer(self, manager_setup):
+        """A held chunk still in the primary tier stays in the offer, so the
+        store does not evict it to make room for the others."""
+        self._hold_only_in_secondary_tiers(range(5))
+        trigger = StoreTrigger.ON_COMPUTE
+        resident = to_keys([0])
+        assert self.manager.prepare_store(resident, _CTX, trigger=trigger)
+        self.manager.complete_store(resident, _CTX, trigger=trigger)
+        self._simulate_on_schedule_end()
+
+        result = self.manager.prepare_store(to_keys(range(10)), _CTX, trigger=trigger)
+
+        assert result is not None
+        assert result.keys_to_store == to_keys(range(5, 9))
+        assert resident[0] not in result.evicted_keys
+        assert self.primary_tier.lookup(resident[0], _CTX) is LookupResult.HIT
 
     def test_store_keeps_held_chunks_a_request_cannot_load(self, manager_setup):
         """Held chunks stay in the offer of a request whose load filter allows

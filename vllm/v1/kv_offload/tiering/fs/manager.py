@@ -81,6 +81,7 @@ class FileSystemTierManager(SecondaryTierManager):
     """
 
     allows_deferred_primary: ClassVar[bool] = True
+    lookup_hit_is_stored: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
 
     def __init__(
@@ -200,10 +201,6 @@ class FileSystemTierManager(SecondaryTierManager):
         self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
-
-    @override
-    def is_stored(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        return self.lookup(key, req_context) is LookupResult.HIT
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:

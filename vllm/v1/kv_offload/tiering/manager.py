@@ -48,10 +48,13 @@ from vllm.v1.kv_offload.base import (
     StepEndContext,
     StepResult,
     StoreTrigger,
-    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, store_order
+from vllm.v1.kv_offload.cpu.manager import (
+    CPUOffloadingManager,
+    keys_from_group_cuts,
+    store_order,
+)
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
@@ -110,6 +113,8 @@ class RequestState:
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
+    # Device prefix length whose chunks on_local_prefix_hit() already probed.
+    probed_prefix_tokens: int = 0
     # Provenance of secondary-tier promotions not yet adopted by commit_hits().
     promotion_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
     # Committed plan's key -> source map, populated only by commit_hits().
@@ -245,43 +250,21 @@ class _SecondaryCopy(NamedTuple):
     result: LookupResult
 
 
+class _SecondaryCopies(NamedTuple):
+    """Where an offer's chunks that are new to the primary tier stand in the
+    secondary tiers that receive the request's stores."""
+
+    # Held by every one of them.
+    held: set[OffloadKey]
+    # Not missing from any of them, but with a lookup still in flight.
+    unresolved: list[OffloadKey]
+
+
 class _DeferredRelease(NamedTuple):
     event: threading.Event
     tier_idx: int
     chunk_ids: list[int]
     deferred_at: float
-
-
-def _retry_with_held_keys(
-    keys: Collection[OffloadKey],
-    keys_to_retry: list[OffloadKey],
-    held_keys: set[OffloadKey],
-    req_context: ReqContext,
-) -> list[OffloadKey]:
-    """Add the held keys a group's cut leaves behind to its keys to retry.
-
-    The connector offers each cut group again from its cut and expects
-    `keys_to_retry` to hold all of its offered keys from there on, so held
-    keys at or after the cut, in the primary tier's (position, offer) order,
-    are retried too.
-    """
-    order = store_order(keys, req_context)
-    cuts: dict[int, tuple[float, int]] = {}
-    for key in keys_to_retry:
-        group_idx = get_offload_group_idx(key)
-        if group_idx not in cuts or order[key] < cuts[group_idx]:
-            cuts[group_idx] = order[key]
-    retried = set(keys_to_retry)
-    return [
-        key
-        for key in keys
-        if key in retried
-        or (
-            key in held_keys
-            and (cut := cuts.get(get_offload_group_idx(key))) is not None
-            and order[key] >= cut
-        )
-    ]
 
 
 class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
@@ -1417,18 +1400,32 @@ class TieringOffloadingManager(OffloadingManager):
         # completes.
         # When the offer does not fit, chunks that every secondary tier receiving
         # the request's stores already holds would only take primary space from
-        # the chunks that are new.
-        held_keys = self._keys_held_by_all_secondary_tiers(keys, req_context)
-        offered = [k for k in keys if k not in held_keys] if held_keys else keys
+        # the chunks that are new. A group is offered again from its first chunk
+        # whose lookups are still in flight, unless this is a drain, whose
+        # source blocks are already free.
+        excluded: set[OffloadKey] = set()
+        deferred: list[OffloadKey] = []
+        if self.primary_tier.num_chunks_short(keys):
+            copies = self._secondary_copies(keys, req_context)
+            excluded = copies.held
+            if copies.unresolved and not drain:
+                order = store_order(keys, req_context)
+                deferred = keys_from_group_cuts(keys, copies.unresolved, order)
+                excluded = excluded.union(deferred)
+        offered = [k for k in keys if k not in excluded] if excluded else keys
         primary_result = self.primary_tier.prepare_store(
             offered, req_context, trigger=trigger, drain=drain
         )
 
         if primary_result is None:
             return None
-        if held_keys and primary_result.keys_to_retry:
-            primary_result.keys_to_retry = _retry_with_held_keys(
-                keys, primary_result.keys_to_retry, held_keys, req_context
+        if excluded and (primary_result.keys_to_retry or deferred):
+            # A group cut here or in the primary tier is offered again from its
+            # cut, left-out keys included.
+            primary_result.keys_to_retry = keys_from_group_cuts(
+                keys,
+                [*primary_result.keys_to_retry, *deferred],
+                store_order(keys, req_context),
             )
 
         if primary_result.keys_to_store:
@@ -1451,41 +1448,77 @@ class TieringOffloadingManager(OffloadingManager):
 
         return primary_result
 
-    def _keys_held_by_all_secondary_tiers(
+    def _secondary_copies(
         self, keys: Collection[OffloadKey], req_context: ReqContext
-    ) -> set[OffloadKey]:
-        """Offered keys every secondary tier this request stores to holds, when
-        the offer does not fit.
+    ) -> _SecondaryCopies:
+        """Look up the offered keys that the primary tier lacks in the secondary
+        tiers that receive this request's stores.
 
-        A key stays in the offer unless each writable tier that receives this
-        request's stores confirms it holds it (is_stored()) and one of them can
-        serve this request a load of it. A request with request-level tiers
-        keeps every key, since those tiers are cascaded each of its chunks even
-        when they hold it. A left-out key is not staged in the primary tier for
-        this request; a later load promotes it from a secondary tier.
+        A held key is left out of the primary tier for this request; a later
+        load promotes it from a secondary tier.
         """
-        state = self._req_state[req_context.req_id]
+        copies = _SecondaryCopies(held=set(), unresolved=[])
+        tiers = self._held_check_tiers(req_context)
+        if not tiers:
+            return copies
+        for key in keys:
+            if self.primary_tier.lookup(key, req_context) is not LookupResult.MISS:
+                continue
+            # Ask every tier, so that each starts its lookup this step.
+            results = [tier.lookup(key, req_context) for tier in tiers]
+            if all(result is LookupResult.HIT for result in results):
+                copies.held.add(key)
+            elif LookupResult.MISS not in results:
+                copies.unresolved.append(key)
+        return copies
+
+    def _held_check_tiers(self, req_context: ReqContext) -> list[SecondaryTierManager]:
+        """The writable secondary tiers that receive this request's stores, when
+        a store may leave out the chunks they all hold; empty otherwise.
+
+        That needs each of them to set lookup_hit_is_stored, and one of them to
+        serve this request a load. A request with request-level tiers leaves
+        out nothing, since those tiers are cascaded each of its chunks even
+        when they hold it.
+        """
+        state = self._req_state.get(req_context.req_id)
+        if state is None or state.request_level_tiers:
+            return []
         skip_tiers = state.skip_cascade_tiers or ()
         tiers = [
             tier
             for tier_idx, tier in enumerate(self.secondary_tiers)
             if tier.access_mode.can_write and tier_idx not in skip_tiers
         ]
-        if (
-            not any(
-                tier.access_mode.can_read
-                and req_context.load_tier_filter.allows(tier.medium, tier.locality)
-                for tier in tiers
-            )
-            or state.request_level_tiers
-            or not self.primary_tier.num_chunks_short(keys)
+        if not all(tier.lookup_hit_is_stored for tier in tiers) or not any(
+            tier.access_mode.can_read
+            and req_context.load_tier_filter.allows(tier.medium, tier.locality)
+            for tier in tiers
         ):
-            return set()
-        return {
-            key
-            for key in keys
-            if all(tier.is_stored(key, req_context) for tier in tiers)
-        }
+            return []
+        return tiers
+
+    @override
+    def on_local_prefix_hit(self, req_context: ReqContext, num_tokens: int) -> None:
+        """Start the secondary tier lookups a store of the device prefix may need.
+
+        Those chunks are offered for storing too, but never looked up for a
+        load. Looking them up alongside the request's load lookups lets them
+        resolve while those do, so a store that does not fit need not wait a
+        step for them.
+        """
+        state = self._req_state.get(req_context.req_id)
+        if state is None or num_tokens <= state.probed_prefix_tokens:
+            return
+        tiers = self._held_check_tiers(req_context)
+        if not tiers:
+            return
+        state.probed_prefix_tokens = num_tokens
+        for key in req_context.get_prefix_keys(num_tokens):
+            if self.primary_tier.lookup(key, req_context) is not LookupResult.MISS:
+                continue
+            for tier in tiers:
+                tier.lookup(key, req_context)
 
     def _cascade_existing_chunks_to_request_level_tiers(
         self,

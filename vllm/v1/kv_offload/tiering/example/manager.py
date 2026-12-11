@@ -58,6 +58,7 @@ class ExampleSecondaryTierManager(SecondaryTierManager):
     """
 
     allows_deferred_primary: ClassVar[bool] = True
+    lookup_hit_is_stored: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.CPU
 
     def __init__(
@@ -110,10 +111,6 @@ class ExampleSecondaryTierManager(SecondaryTierManager):
     @override
     def config_info(self) -> ConfigInfoMapping:
         return self._config_info.as_config_info()
-
-    @override
-    def is_stored(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        return self.lookup(key, req_context) is LookupResult.HIT
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
