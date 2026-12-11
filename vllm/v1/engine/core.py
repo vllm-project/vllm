@@ -1907,6 +1907,11 @@ class EngineCoreProc(EngineCore):
         """
         if self.is_sleeping():
             return EngineHealthState.SLEEPING
+        if (
+            self.vllm_config.weight_transfer_config is not None
+            and self.get_weight_update_state() != WeightUpdateState.COMMITTED
+        ):
+            raise RuntimeError("Model weights are incomplete or not committed")
         if self.has_work():
             return EngineHealthState.BUSY
         self._probe_forward()
