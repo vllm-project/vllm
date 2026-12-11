@@ -26,6 +26,7 @@ from vllm.distributed.device_communicators.pynccl_wrapper import (
     NCCL_UNIQUE_ID_BYTES,
 )
 from vllm.distributed.weight_transfer.base import WeightTransferInitInfo
+from vllm.distributed.weight_transfer.deadline import validate_transfer_timeout
 from vllm.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     DEFAULT_PACKED_NUM_BUFFERS,
@@ -103,6 +104,8 @@ class NCCLWeightTransferInitInfo(WeightTransferInitInfo):
     rank_offset: int
     world_size: int
     nccl_unique_id_b64: str | None = field(default=None, repr=False)
+    transfer_timeout_s: float = 300.0
+    """Dense NCCL only: maximum wall time per init/update operation."""
     packed: bool = False
     packed_buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES
     packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS
@@ -116,6 +119,7 @@ class NCCLWeightTransferInitInfo(WeightTransferInitInfo):
     with `use_load_plan`."""
 
     def __post_init__(self) -> None:
+        validate_transfer_timeout(self.transfer_timeout_s)
         _ = self.nccl_unique_id_bytes
 
     @property

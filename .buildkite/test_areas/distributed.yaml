@@ -811,7 +811,10 @@ steps:
   commands:
     - export NCCL_CUMEM_HOST_ENABLE=0
     - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
-    - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer.py
+    - >-
+      VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s
+      tests/distributed/test_weight_transfer.py
+      tests/distributed/test_weight_transfer_deadline.py
   mirror:
     amd:
       automatic_shard: true

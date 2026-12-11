@@ -1,5 +1,23 @@
 # NCCL Engine
 
+## Transfer deadlines
+
+Dense NCCL initialization and weight updates have a `transfer_timeout_s` deadline
+(300 seconds by default). Pass it in `NCCLTrainerInitInfo`; the trainer forwards
+it to receivers. An external sender must include the same field in each
+receiver's `init_weight_transfer_engine` payload. The limit covers each complete
+init or send call on the trainer and each init or update call on a receiver,
+including packed-buffer waits and the final device synchronization. Increase it
+when a full transfer or rendezvous legitimately takes longer than five minutes.
+
+On expiry, the affected process writes `restart_required=true` to stderr and
+exits with code 70. The orchestrator must restart it, rebuild the transfer group
+and resend a complete model before resuming generation. This bounds a stalled
+operation even when the shutdown RPC is queued behind it. It does not attempt
+in-process retry or communicator abort while outstanding GPU writes may remain.
+The deadline uses a host thread; a process that cannot schedule host threads
+still requires an external process or node watchdog.
+
 The NCCL weight transfer engine uses [NCCL](https://developer.nvidia.com/nccl) broadcast operations to transfer weights from the trainer to inference workers. It supports **multi-node** and **multi-GPU** setups where the trainer and inference engine run on separate GPUs.
 
 ## When to Use NCCL
