@@ -162,8 +162,8 @@ fn py_str_repr(value: &str) -> String {
 ///   empty body is a valid success/ack).
 /// - 400: `dp_rank` is missing while this server fronts several engines, or
 ///   names an engine this server does not front; or `connector` is missing,
-///   unknown, or ambiguous for this KV connector. A negative or non-integer
-///   `dp_rank` is a query validation error, also 400.
+///   unknown, or ambiguous for this KV connector.
+/// - 422: `dp_rank` is not a non-negative integer, as in the Python frontend.
 /// - 404: No KV connector is configured.
 /// - 501: The connector does not implement the RPC hook.
 /// - 500: The connector's handler raised.
@@ -172,7 +172,9 @@ pub async fn kv_connector_rpc(
     params: Result<Query<KvConnectorRpcParams>, QueryRejection>,
     payload: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let Query(params) = params?;
+    let Query(params) = params.map_err(|rejection| {
+        ApiError::http_exception(StatusCode::UNPROCESSABLE_ENTITY, rejection.body_text())
+    })?;
     let client = state.engine_core_client();
 
     // TODO: engines report their `VllmConfig` only under

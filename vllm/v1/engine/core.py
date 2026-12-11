@@ -972,23 +972,12 @@ class EngineCore:
     def kv_connector_rpc(
         self, payload: bytes, connector: str | None = None
     ) -> bytes | None:
-        from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
-            MultiConnector,
-        )
-
         kv_connector = self.scheduler.get_kv_connector()
         if kv_connector is None:
             # The HTTP layer returns 404 before dispatch when no KV connector
             # is configured; guard anyway for direct utility callers.
             return None
-        if isinstance(kv_connector, MultiConnector) and connector is not None:
-            return kv_connector.on_rpc_to(connector, payload)
-        if connector is not None:
-            raise ValueError(
-                "connector selects a MultiConnector child, but the configured "
-                f"KV connector is {type(kv_connector).__name__}."
-            )
-        return kv_connector.on_rpc(payload)
+        return kv_connector.on_rpc_to(connector, payload)
 
     def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.

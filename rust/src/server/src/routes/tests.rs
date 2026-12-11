@@ -13913,7 +13913,7 @@ async fn kv_connector_rpc_route_rejects_unresolvable_targets_without_engine_call
     expect_test::expect![[r#"
         [
             "?dp_rank=0: 400 Bad Request {\"error\":{\"message\":\"dp_rank=0 is not served by this server (DP ranks []).\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
-            "?dp_rank=-1: 400 Bad Request {\"error\":{\"message\":\"Failed to deserialize query string: dp_rank: invalid digit found in string\",\"type\":\"Bad Request\",\"param\":\"query.dp_rank\",\"code\":400}}",
+            "?dp_rank=-1: 422 Unprocessable Entity {\"error\":{\"message\":\"Failed to deserialize query string: dp_rank: invalid digit found in string\",\"type\":\"Unprocessable Entity\",\"param\":null,\"code\":422}}",
             "?connector=B: 400 Bad Request {\"error\":{\"message\":\"connector selects a MultiConnector child, but the configured KV connector is TestConnector.\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
         ]
     "#]].assert_debug_eq(&responses);

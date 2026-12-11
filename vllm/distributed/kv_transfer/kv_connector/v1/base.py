@@ -950,3 +950,26 @@ class KVConnectorBase_V1(ABC):
         )
 
         return None
+
+    def on_rpc_to(self, target: str | None, payload: bytes) -> bytes | None:
+        """Deliver a control RPC, optionally targeting a child connector.
+
+        Connectors that own children, such as `MultiConnector`, override this
+        to route `target`; every other connector has no children, so a target
+        is an error.
+
+        Args:
+            target: The child connector to route to, or `None` for this
+                connector.
+            payload: Forwarded verbatim.
+
+        Raises:
+            ValueError: `target` is set on a connector without children.
+
+        """
+        if target is not None:
+            raise ValueError(
+                "connector selects a MultiConnector child, but the configured "
+                f"KV connector is {type(self).__name__}."
+            )
+        return self.on_rpc(payload)

@@ -912,7 +912,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             "MultiConnector RPCs must name a target child; use on_rpc_to()."
         )
 
-    def on_rpc_to(self, target: str, payload: bytes) -> bytes | None:
+    def on_rpc_to(self, target: str | None, payload: bytes) -> bytes | None:
         """Deliver an RPC to one child connector, or to all of them.
 
         Args:
@@ -929,6 +929,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         """
         assert self._kv_transfer_config is not None
         self.check_rpc_target(self._kv_transfer_config, target)
+        assert target is not None
         names = self._rpc_child_names(self._kv_transfer_config)
         if target != self.RPC_FANOUT:
             return self._connectors[names.index(target)].on_rpc(payload)
