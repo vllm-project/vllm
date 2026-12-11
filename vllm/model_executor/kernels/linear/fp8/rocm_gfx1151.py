@@ -14,6 +14,7 @@ from vllm.platforms import current_platform
 from .aiter import AiterFp8BlockLinearKernel
 from .base import Fp8LinearLayerConfig
 from .block_base import Fp8BlockLinearKernel, FP8BlockParams
+from .triton import TritonFp8BlockLinearKernel
 
 _MAX_M = 8
 _DIRECT_M_VALUES = frozenset(range(1, 6))
@@ -63,7 +64,7 @@ def _supports_validated_nk_shape(n: int, k: int) -> bool:
 
 
 def _is_validated_shape_family(m: int, n: int, k: int) -> bool:
-    # Provider eligibility also depends on the device's AUTO staging choice.
+    # Provider eligibility also depends on the original backend and AUTO staging.
     return 1 <= m <= _MAX_M and _supports_validated_nk_shape(n, k)
 
 
@@ -148,10 +149,14 @@ class RocmGfx1151SkinnyFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
             self._launch_budget = props.multi_processor_count
             n, k = self.config.weight_shape
             if _supports_validated_nk_shape(n, k):
+                generic_fallback = isinstance(
+                    self._fallback, TritonFp8BlockLinearKernel
+                )
                 self._native_m_values |= frozenset(
                     m
                     for m in range(6, _MAX_M + 1)
-                    if _select_native_launch_config(
+                    if generic_fallback
+                    or _select_native_launch_config(
                         m=m,
                         n=n,
                         k=k,

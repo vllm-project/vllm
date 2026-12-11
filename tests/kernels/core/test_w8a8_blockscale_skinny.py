@@ -455,18 +455,25 @@ def test_wvsplitk_blockscale_native_graph_replay_changes_inputs_on_production_sh
 
 
 @pytest.mark.parametrize(
-    "m,k,expects_native",
+    "m,k,expects_native,fallback_type",
     [
-        (1, 4096, True),
-        (4, 4096, True),
-        (5, 4096, True),
-        (6, 4096, True),
-        (7, 4096, True),
-        (8, 4096, True),
-        (7, 8192, True),
-        (8, 8192, False),
-        (6, 12288, False),
-        (9, 4096, False),
+        (1, 4096, True, AiterFp8BlockLinearKernel),
+        (4, 4096, True, AiterFp8BlockLinearKernel),
+        (5, 4096, True, AiterFp8BlockLinearKernel),
+        (6, 4096, True, AiterFp8BlockLinearKernel),
+        (7, 4096, True, AiterFp8BlockLinearKernel),
+        (8, 4096, True, AiterFp8BlockLinearKernel),
+        (7, 8192, True, AiterFp8BlockLinearKernel),
+        (8, 8192, False, AiterFp8BlockLinearKernel),
+        (6, 12288, False, AiterFp8BlockLinearKernel),
+        (9, 4096, False, AiterFp8BlockLinearKernel),
+        pytest.param(8, 8192, True, TritonFp8BlockLinearKernel, id="generic_direct_M8"),
+        pytest.param(
+            6, 12288, True, TritonFp8BlockLinearKernel, id="generic_direct_M6"
+        ),
+        pytest.param(
+            9, 4096, False, TritonFp8BlockLinearKernel, id="generic_fallback_M9"
+        ),
     ],
 )
 @pytest.mark.parametrize("n", [1536, 4096])
@@ -477,6 +484,7 @@ def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
     k: int,
     expects_native: bool,
     n: int,
+    fallback_type,
 ):
     pad_cols = 256
     a, w, a_scale, w_scale = _make_case(m, n, k=k, pad_cols=pad_cols)
@@ -485,7 +493,9 @@ def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
     layer.register_parameter(
         "weight_scale_inv", torch.nn.Parameter(w_scale, requires_grad=False)
     )
-    kernel = RocmGfx1151SkinnyFp8BlockScaledMMKernel(_make_block_config(n=n, k=k))
+    kernel = RocmGfx1151SkinnyFp8BlockScaledMMKernel(
+        _make_block_config(n=n, k=k), fallback_type=fallback_type
+    )
     kernel.process_weights_after_loading(layer)
     w = layer.weight
     w_scale = layer.weight_scale_inv
@@ -501,7 +511,7 @@ def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
         skinny_calls.append((A.shape[0], B.shape[0]))
         return original_skinny(B, A, As, Bs, cu_count, **kwargs)
 
-    original_parent = AiterFp8BlockLinearKernel.apply_block_scaled_mm
+    original_parent = fallback_type.apply_block_scaled_mm
     baseline = original_parent(kernel._fallback, a_buf, w, as_buf, w_scale)
 
     def traced_parent(self, A, B, As, Bs):
@@ -510,9 +520,7 @@ def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
         return original_parent(self, A, B, As, Bs)
 
     monkeypatch.setattr(ops, "wvSplitKQBlockScale", traced_skinny)
-    monkeypatch.setattr(
-        AiterFp8BlockLinearKernel, "apply_block_scaled_mm", traced_parent
-    )
+    monkeypatch.setattr(fallback_type, "apply_block_scaled_mm", traced_parent)
 
     warmup = torch.cuda.Stream()
     warmup.wait_stream(torch.cuda.current_stream())
@@ -549,21 +557,30 @@ def test_gfx1151_skinny_provider_graph_replay_preserves_dispatch_and_math(
     torch.testing.assert_close(second, ref2, rtol=7e-2, atol=1.5e-1)
 
 
-@pytest.mark.parametrize("m", [4, 6])
+@pytest.mark.parametrize(
+    "m,k,fallback_type",
+    [
+        (4, 4096, AiterFp8BlockLinearKernel),
+        (6, 4096, AiterFp8BlockLinearKernel),
+        pytest.param(8, 8192, TritonFp8BlockLinearKernel, id="generic_direct_compile"),
+    ],
+)
 @pytest.mark.parametrize("unaligned", [False, True])
 def test_gfx1151_skinny_torch_compile_preserves_original_fallback(
-    default_vllm_config, m: int, unaligned: bool
+    default_vllm_config, m: int, k: int, fallback_type, unaligned: bool
 ):
-    a, w, a_scale, w_scale = _make_case(m, 1536, k=4096, pad_cols=256)
+    a, w, a_scale, w_scale = _make_case(m, 1536, k=k, pad_cols=256)
     if unaligned:
         storage = torch.empty(a.numel() + 1, dtype=a.dtype, device=a.device)
         unaligned_a = storage[1:].view_as(a)
         unaligned_a.copy_(a)
         a = unaligned_a
-    config = _make_block_config(n=1536, k=4096)
+    config = _make_block_config(n=1536, k=k)
     with set_current_vllm_config(default_vllm_config):
-        fallback = AiterFp8BlockLinearKernel(config)
-        skinny = RocmGfx1151SkinnyFp8BlockScaledMMKernel(config)
+        fallback = fallback_type(config)
+        skinny = RocmGfx1151SkinnyFp8BlockScaledMMKernel(
+            config, fallback_type=fallback_type
+        )
         compiled_fallback = torch.compile(
             fallback.apply_block_scaled_mm, backend="eager", fullgraph=True
         )
@@ -576,12 +593,16 @@ def test_gfx1151_skinny_torch_compile_preserves_original_fallback(
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("m", [4, 6])
+@pytest.mark.parametrize(
+    "m,k",
+    [(4, 4096), (6, 4096), pytest.param(8, 8192, id="generic_direct_scale")],
+)
 def test_gfx1151_skinny_preserves_triton_fallback_scale_format(
     default_vllm_config,  # noqa: ARG001
     m: int,
+    k: int,
 ):
-    n, k = 1536, 4096
+    n = 1536
     a, weight, a_scale, _ = _make_case(m, n, k)
     scale = torch.full((n // 128, k // 128), 127, dtype=torch.uint8, device="cuda")
     scale = scale.view(torch.float8_e8m0fnu)
@@ -835,7 +856,7 @@ def test_init_fp8_block_kernel_selects_generic_gfx1151_skinny(
         (9, 1536, 4096, False),
     ],
 )
-def test_gfx1151_skinny_dispatches_added_m_only_when_auto_stages_activations(
+def test_gfx1151_skinny_dispatches_added_m_with_aiter_fallback(
     default_vllm_config,  # noqa: ARG001
     monkeypatch: pytest.MonkeyPatch,
     m: int,
@@ -907,7 +928,17 @@ def test_gfx1151_skinny_provider_fallback_matches_aiter_on_runtime_fallback_shap
     torch.testing.assert_close(actual, expected, rtol=7e-2, atol=1.5e-1)
 
 
-@pytest.mark.parametrize("m,k", [(6, 4096), (7, 8192), (8, 6144)])
+@pytest.mark.parametrize(
+    "m,k",
+    [
+        (6, 4096),
+        (7, 8192),
+        (8, 6144),
+        pytest.param(8, 8192, id="generic_direct_first_M8"),
+        pytest.param(6, 12288, id="generic_direct_first_M6"),
+        pytest.param(7, 16384, id="generic_direct_first_M7"),
+    ],
+)
 def test_gfx1151_skinny_first_cuda_call_initializes_added_m_admission(
     default_vllm_config, m: int, k: int
 ):
