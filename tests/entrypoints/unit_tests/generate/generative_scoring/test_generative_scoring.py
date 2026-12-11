@@ -346,6 +346,35 @@ class TestGeneration:
             assert 0.0 <= item_result.score <= 1.0
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "header,expected_priority", [(None, 7), ("high", 7), ("0", 0), ("-3", -3)]
+    )
+    async def test_priority_header_overrides_the_body(self, header, expected_priority):
+        mock_engine = _create_mock_engine()
+        serving = _create_serving(mock_engine)
+        priorities = []
+
+        async def mock_generate(*args, priority, **kwargs):
+            priorities.append(priority)
+            yield _create_mock_request_output({1234: -0.5, 5678: -2.0})
+
+        mock_engine.generate = mock_generate
+        request = GenerativeScoringRequest(
+            model=MODEL_NAME,
+            query=[100],
+            items=[[200], [300]],
+            label_token_ids=[1234, 5678],
+            priority=7,
+        )
+        headers = [] if header is None else [(b"x-vllm-priority", header.encode())]
+        result = await serving.create_generative_scoring(
+            request, Request({"type": "http", "headers": headers})
+        )
+
+        assert isinstance(result, GenerativeScoringResponse)
+        assert priorities == [expected_priority] * len(request.items)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("header,expected_rank", [(None, None), ("3", 3)])
     async def test_data_parallel_rank_reaches_every_item(self, header, expected_rank):
         """The X-data-parallel-rank header pins every item's read to that rank."""

@@ -216,6 +216,7 @@ class ServingGenerativeScoring(BaseServing):
         if self.engine_client.errored:
             raise self.engine_client.dead_error
         self.engine_client.check_admission(len(request.items))
+        priority = self._get_priority(request, raw_request)
 
         # Validate label_token_ids
         vocab_size = self.model_config.get_vocab_size()
@@ -288,7 +289,7 @@ class ServingGenerativeScoring(BaseServing):
                 request_id,
                 lora_request=lora_request,
                 trace_headers=trace_headers,
-                priority=request.priority,
+                priority=priority,
                 data_parallel_rank=self._get_data_parallel_rank(raw_request),
             )
         except asyncio.CancelledError:
