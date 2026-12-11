@@ -1218,6 +1218,11 @@ class AttentionMainLoop {
           start_block_offset / blocksize_alignment;
       const int32_t end_block_idx =
           (kv_tile_start_pos + kv_tile_token_num - 1) / block_size + 1;
+      // Optional ISA hook that prefetches the KV cache region the next GEMM
+      // reads (K: next token group, V: same head dim group of the next block).
+      constexpr bool prefetch_kv = requires(const kv_cache_t* p, int64_t n) {
+        attention_impl_t::prefetch_kv_region(p, n);
+      };
 
       // compute Q@K logits
       {
@@ -1239,6 +1244,20 @@ class AttentionMainLoop {
 
           for (int32_t block_group_idx = 0;
                block_group_idx < curr_group_num_in_block; ++block_group_idx) {
+            if constexpr (prefetch_kv) {
+              // Next token group: in this block, or the first of the next.
+              if (block_group_idx + 1 < curr_group_num_in_block) {
+                attention_impl_t::prefetch_kv_region(
+                    k_cache_block_ptr + k_cache_token_group_stride,
+                    k_cache_token_group_stride);
+              } else if (block_idx + 1 < end_block_idx) {
+                attention_impl_t::prefetch_kv_region(
+                    k_head_cache_ptr +
+                        block_table[block_idx + 1] * kv_cache_num_blocks_stride,
+                    k_cache_token_group_stride);
+              }
+            }
+
             // logits_tile = q_tile @ k_tile, [MaxQHeadNumPerIteration,
             // BlockSizeAlignment] = [MaxQHeadNumPerIteration, head_dim] @
             // [head_dim, BlockSizeAlignment]
@@ -1351,6 +1370,17 @@ class AttentionMainLoop {
 
           for (int32_t head_dim_group_idx = 0;
                head_dim_group_idx < head_dim_group_num; ++head_dim_group_idx) {
+            if constexpr (prefetch_kv) {
+              if (block_idx + 1 < end_block_idx) {
+                attention_impl_t::prefetch_kv_region(
+                    v_head_cache_ptr +
+                        block_table[block_idx + 1] *
+                            kv_cache_num_blocks_stride +
+                        head_dim_group_idx * v_cache_head_group_stride,
+                    v_cache_head_group_stride);
+              }
+            }
+
             // output_tile = p_tile @ v_tile, [MaxQHeadNumPerIteration,
             // HeadDimAlignment] = [MaxQHeadNumPerIteration, block_size] @
             // [block_size, HeadDimAlignment]

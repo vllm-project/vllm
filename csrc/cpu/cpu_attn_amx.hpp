@@ -475,6 +475,27 @@ class AttentionImpl<ISA::AMX, scalar_t, head_dim, kv_cache_scalar_t> {
     return block_size * HeadDimAlignment;
   }
 
+  // Prefetch the first 4 cache lines of the region and of each 4 KB page it
+  // crosses: hardware prefetchers stay within a page, so each page of a KV
+  // block would otherwise start cold.
+  FORCE_INLINE static void prefetch_kv_region(const kv_cache_t* cache,
+                                              const int64_t elem_num) {
+    constexpr uintptr_t page_bytes = 4096;
+    constexpr uintptr_t cache_line_bytes = 64;
+    constexpr uintptr_t lead_bytes = 4 * cache_line_bytes;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(cache);
+    const uintptr_t end = addr + elem_num * sizeof(kv_cache_t);
+    while (addr < end) {
+      const uintptr_t next_page = (addr + page_bytes) & ~(page_bytes - 1);
+      const uintptr_t lead_end =
+          std::min(addr + lead_bytes, std::min(next_page, end));
+      for (uintptr_t line = addr; line < lead_end; line += cache_line_bytes) {
+        _mm_prefetch(reinterpret_cast<const char*>(line), _MM_HINT_T0);
+      }
+      addr = next_page;
+    }
+  }
+
   static void copy_q_heads_tile(
       scalar_t* __restrict__ src,  // [q_num, q_heads_per_kv, head_size]
       scalar_t* __restrict__ q_buffer, const int32_t q_num,
