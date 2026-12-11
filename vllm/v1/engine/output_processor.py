@@ -805,12 +805,20 @@ class OutputProcessor:
 
             error = engine_core_output.error
             if error is not None and req_state.queue is not None:
-                # Rejected on arrival, e.g. by a paused engine; nothing was run.
                 req_state.queue.put(error.to_exception())
                 self._finish_request(req_state)
                 if req_state.streaming_input:
                     # Input chunks sent since may re-create the session.
                     reqs_to_abort.append(req_id)
+                # Every error handled here is already queued for the caller.
+                # Skip completion stats and tracing for requests rejected before
+                # execution. A cache load failure counts even before the first token.
+                if error.code not in ("engine_paused", "validation_error"):
+                    self._update_stats_from_finished(
+                        req_state, engine_core_output.finish_reason, iteration_stats
+                    )
+                    if self.tracing_enabled:
+                        self.do_tracing(engine_core_output, req_state, iteration_stats)
                 continue
 
             # 1) Compute stats for this iteration.
@@ -999,9 +1007,6 @@ class OutputProcessor:
 
         # Build attributes dict
         attributes: dict[str, Any] = {
-            SpanAttributes.GEN_AI_LATENCY_TIME_TO_FIRST_TOKEN: (
-                metrics.first_token_latency
-            ),
             SpanAttributes.GEN_AI_LATENCY_E2E: e2e_time,
             SpanAttributes.GEN_AI_LATENCY_TIME_IN_QUEUE: queued_time,
             SpanAttributes.GEN_AI_USAGE_PROMPT_TOKENS: prompt_length,
@@ -1013,6 +1018,13 @@ class OutputProcessor:
             SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE: inference_time,
             SpanAttributes.GEN_AI_REQUEST_ID: req_state.external_req_id,
         }
+
+        # A cache load can fail before the first token arrives. Only report
+        # first-token latency if a token actually arrived.
+        if metrics.first_token_ts:
+            attributes[SpanAttributes.GEN_AI_LATENCY_TIME_TO_FIRST_TOKEN] = (
+                metrics.first_token_latency
+            )
 
         # Add optional request parameters
         if req_state.top_p:
