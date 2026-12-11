@@ -111,7 +111,7 @@ def test_empty_prefix_with_use_module_prefix_falls_back_to_model_tag(
     remove_bytecode_hooks(mod)
 
 
-def test_is_encoder_keeps_class_name_even_with_use_module_prefix(
+def test_is_encoder_uses_module_prefix_when_opted_in(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "1")
@@ -129,14 +129,25 @@ def test_is_encoder_keeps_class_name_even_with_use_module_prefix(
 
     vllm_config = _make_vllm_config()
     with set_current_vllm_config(vllm_config):
-        mod = VisionEncoderSubmod(
+        mod_with_prefix = VisionEncoderSubmod(
             vllm_config=vllm_config, prefix="model.visual.blocks.0"
         ).eval()
+        mod_empty_prefix = VisionEncoderSubmod(
+            vllm_config=vllm_config, prefix=""
+        ).eval()
 
-    assert mod._compile_prefix == "VisionEncoderSubmod"
-    assert mod._compile_tag == "VisionEncoderSubmod"
-    assert mod._aot_compile_prefix == ""
-    remove_bytecode_hooks(mod)
+    assert mod_with_prefix._is_encoder is True
+    assert mod_with_prefix._compile_prefix == "model.visual.blocks.0"
+    assert mod_with_prefix._compile_tag == "model.visual.blocks.0"
+    assert mod_with_prefix._aot_compile_prefix == "model.visual.blocks.0"
+
+    assert mod_empty_prefix._is_encoder is True
+    assert mod_empty_prefix._compile_prefix == "VisionEncoderSubmod"
+    assert mod_empty_prefix._compile_tag == "VisionEncoderSubmod"
+    assert mod_empty_prefix._aot_compile_prefix == ""
+
+    remove_bytecode_hooks(mod_with_prefix)
+    remove_bytecode_hooks(mod_empty_prefix)
 
 
 @pytest.mark.parametrize(
@@ -175,17 +186,19 @@ def test_unsafe_module_prefix_raises_value_error(
         OptInMod(vllm_config=vllm_config, prefix=bad_prefix)
 
 
+@pytest.mark.parametrize("is_encoder", [False, True])
 @torch.inference_mode()
 def test_per_instance_compile_prefix_isolated_cache_and_swapped_reload(
     fresh_vllm_cache: str,
     monkeypatch: pytest.MonkeyPatch,
+    is_encoder: bool,
 ):
     """Two instances of the same class with different graphs get separate caches
     and hit their own caches even when reloaded in swapped order."""
     monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "0")
     envs.disable_envs_cache()
 
-    @support_torch_compile(use_module_prefix=True)
+    @support_torch_compile(is_encoder=is_encoder, use_module_prefix=True)
     class PerLayerSubmod(nn.Module):
         def __init__(
             self,
@@ -230,8 +243,10 @@ def test_per_instance_compile_prefix_isolated_cache_and_swapped_reload(
             .cuda()
         )
 
+    assert layer_0._is_encoder is is_encoder
     assert layer_0._compile_prefix == "model.layers.0.sub"
     assert layer_0._compile_tag == "model.layers.0.sub"
+    assert layer_1._is_encoder is is_encoder
     assert layer_1._compile_prefix == "model.layers.1.sub"
     assert layer_1._compile_tag == "model.layers.1.sub"
 
@@ -308,7 +323,7 @@ def test_aot_compile_path_per_instance_prefix_vs_legacy(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """AOT compilation filenames include per-instance prefix only when
-    use_module_prefix=True produced a non-empty non-encoder prefix."""
+    use_module_prefix=True produces a non-empty prefix."""
     monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
     envs.disable_envs_cache()
 
