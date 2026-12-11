@@ -50,6 +50,9 @@ DSML_INVOKE_NAME_END = '">'
 DSML_INVOKE_END = f"</{_DSML}invoke>"
 DSML_PARAM_START = f"<{_DSML}parameter"
 DSML_PARAM_CLOSE = f"</{_DSML}parameter>"
+# Turn markers, so a prompt-closed reasoning block is only honored in the
+# current turn (continue_final_message, or a template that skips thinking).
+DEEPSEEK_TURN_BOUNDARY_TOKENS = frozenset({"<｜User｜>", "<｜Assistant｜>"})
 
 # Spellings variants of ``DSML_TOOL_START`` observed in production.
 DSML_TOOL_START_VARIANTS: tuple[str, ...] = (
@@ -228,6 +231,7 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
         name="deepseek_v4",
         initial_state=ParserState.REASONING if thinking else ParserState.CONTENT,
         wait_for_reasoning=thinking,
+        turn_boundary_tokens=DEEPSEEK_TURN_BOUNDARY_TOKENS,
         terminals={
             "THINK_START": DSML_THINK_START,
             "THINK_END": DSML_THINK_END,
