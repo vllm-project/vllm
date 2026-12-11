@@ -237,3 +237,136 @@ def test_auto_awq_config_get_name():
     from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 
     assert AutoAWQConfig.get_name() == "auto_awq"
+
+
+def _rocm_linear_quant_method(
+    monkeypatch,
+    group_size: int,
+    zero_point: bool,
+    input_size: int = 1024,
+    input_size_per_partition: int | None = None,
+):
+    """Resolve the AWQ linear method ROCm would pick for a given config."""
+    from vllm.model_executor.layers.linear import LinearBase
+    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
+    from vllm.platforms.interface import PlatformEnum
+
+    # Platform predicates all derive from _enum, so this flips is_rocm() on and
+    # is_cuda()/is_cpu()/is_xpu() off consistently for every module that holds a
+    # reference to the singleton.
+    monkeypatch.setattr(current_platform, "_enum", PlatformEnum.ROCM)
+
+    quant_config = AutoAWQConfig(
+        weight_bits=4,
+        group_size=group_size,
+        zero_point=zero_point,
+        lm_head_quantized=False,
+    )
+    # get_quant_method only reads the layer sizes on this path.
+    layer = object.__new__(LinearBase)
+    layer.input_size = input_size
+    layer.input_size_per_partition = input_size_per_partition or input_size
+    layer.output_size = layer.output_size_per_partition = 2048
+    return quant_config.get_quant_method(layer, prefix="model.layers.0.q_proj")
+
+
+@pytest.mark.parametrize("group_size", [-1, 32, 64, 128])
+def test_rocm_asymmetric_linear_routed_through_mp_linear_kernel(
+    group_size: int, monkeypatch
+):
+    """On ROCm, zero-point AWQ linear layers must reach choose_mp_linear_kernel.
+
+    ROCm has no Marlin kernel, but AutoAWQMarlinLinearMethod is the method that
+    dispatches through choose_mp_linear_kernel, which is where the W4A16 kernels
+    registered for PlatformEnum.ROCM live. AutoAWQLinearMethod bypasses them.
+    """
+    from vllm.model_executor.layers.quantization.auto_awq import (
+        AutoAWQMarlinLinearMethod,
+    )
+
+    quant_method = _rocm_linear_quant_method(monkeypatch, group_size, zero_point=True)
+
+    assert isinstance(quant_method, AutoAWQMarlinLinearMethod), (
+        f"Expected AutoAWQMarlinLinearMethod on ROCm for group_size={group_size}, "
+        f"got {type(quant_method)}"
+    )
+
+
+@pytest.mark.parametrize("group_size", [-1, 32, 64, 128])
+def test_rocm_symmetric_linear_falls_back(group_size: int, monkeypatch):
+    """Symmetric AWQ must keep falling back instead of failing to load.
+
+    AutoAWQMarlinLinearMethod asserts verify_marlin_supported(), which rejects
+    the AWQ uint4 type when there are no zero points. ROCm must therefore screen
+    the same condition the CUDA path screens, or symmetric checkpoints raise
+    ValueError at load time instead of using AutoAWQLinearMethod.
+    """
+    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQLinearMethod
+
+    quant_method = _rocm_linear_quant_method(monkeypatch, group_size, zero_point=False)
+
+    assert isinstance(quant_method, AutoAWQLinearMethod), (
+        f"Expected AutoAWQLinearMethod fallback on ROCm for group_size="
+        f"{group_size} without zero points, got {type(quant_method)}"
+    )
+
+
+def test_rocm_tp_straddling_group_falls_back(monkeypatch):
+    """ROCm takes the CUDA layer check: a group split across TP ranks falls back.
+
+    K=384 is a multiple of group_size=128, but at TP=2 each rank holds K=192.
+    """
+    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQLinearMethod
+
+    quant_method = _rocm_linear_quant_method(
+        monkeypatch, 128, zero_point=True, input_size=384, input_size_per_partition=192
+    )
+
+    assert isinstance(quant_method, AutoAWQLinearMethod)
+
+
+def test_rocm_tp_aligned_partition_keeps_mp_kernel(monkeypatch):
+    """K=512 at TP=2 holds whole groups per rank, so it keeps the mp kernel."""
+    from vllm.model_executor.layers.quantization.auto_awq import (
+        AutoAWQMarlinLinearMethod,
+    )
+
+    quant_method = _rocm_linear_quant_method(
+        monkeypatch, 128, zero_point=True, input_size=1024, input_size_per_partition=512
+    )
+
+    assert isinstance(quant_method, AutoAWQMarlinLinearMethod)
+
+
+def test_rocm_batch_invariant_linear_falls_back(monkeypatch):
+    """Batch invariant mode must keep using AutoAWQLinearMethod on ROCm."""
+    from vllm.model_executor.layers.quantization.auto_awq import AutoAWQLinearMethod
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    quant_method = _rocm_linear_quant_method(monkeypatch, 128, zero_point=True)
+
+    assert isinstance(quant_method, AutoAWQLinearMethod)
+
+
+def test_channelwise_row_parallel_misalignment_raises():
+    """group_size=-1 sharded along K must fail loudly, not allocate 0 groups."""
+    from vllm.model_executor.layers.quantization.auto_awq import (
+        AutoAWQConfig,
+        AutoAWQMarlinLinearMethod,
+    )
+
+    quant_config = AutoAWQConfig(
+        weight_bits=4, group_size=-1, zero_point=True, lm_head_quantized=False
+    )
+    method = AutoAWQMarlinLinearMethod(quant_config)
+
+    # Row-parallel layer at TP=2: each rank holds half of K.
+    with pytest.raises(ValueError, match="not aligned"):
+        method.create_weights(
+            torch.nn.Module(),
+            input_size_per_partition=128,
+            output_partition_sizes=[256],
+            input_size=256,
+            output_size=256,
+            params_dtype=torch.float16,
+        )
