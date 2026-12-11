@@ -439,10 +439,9 @@ def construct_input_messages(
 
     # Prepend the conversation history.
     if prev_msg is not None:
-        # Filter out system messages from previous conversation -- per the
-        # OpenAI spec, instructions should NOT carry over across responses.
-        # The current request's instructions (if any) were already added above.
-        messages.extend(m for m in prev_msg if m.get("role") != "system")
+        # The caller removes prior instructions when resolving stored history.
+        # Explicit system input items remain part of the conversation.
+        messages.extend(prev_msg)
     if prev_response_output is not None:
         # Add the previous output.
         for output_item in prev_response_output:
