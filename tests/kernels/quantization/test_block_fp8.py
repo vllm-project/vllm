@@ -28,6 +28,7 @@ from vllm.model_executor.kernels.linear.fp8.cutlass import cutlass_scaled_mm
 from vllm.model_executor.kernels.linear.fp8.flashinfer import (
     FlashInferTrtllmFp8BlockLinearKernel,
     _flashinfer_fp8_blockscale_gemm_impl,
+    _skinny_fp8_block_gemm,
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -581,7 +582,7 @@ def test_w8a8_block_fp8_b12x_matmul(M, N, K):
     not FlashInferTrtllmFp8BlockLinearKernel.is_supported()[0],
     reason="FlashInfer's TRT-LLM block-FP8 GEMM runs on SM100 and SM103 only.",
 )
-@pytest.mark.parametrize("M", [1, 2, 4, 7, 16, 32, 33, 64, 512])
+@pytest.mark.parametrize("M", [1, 7, 32, 33, 64, 512])
 @pytest.mark.parametrize(
     "N,K",
     [
@@ -589,31 +590,56 @@ def test_w8a8_block_fp8_b12x_matmul(M, N, K):
         (2048, 4096),
         (1024, 2048),
         (2048, 512),
-        (512, 2048),
-        (6144, 2048),
-        (4608, 2048),
-        (2048, 2048),
         (4096, 256),
         (2048, 384),  # K % 256 != 0: falls back to CUTLASS
         (576, 7168),
         (8192, 7168),
     ],
 )
-@pytest.mark.parametrize("skinny_plans", [False, True])
 @torch.inference_mode()
-def test_w8a8_block_fp8_trtllm_matmul(M, N, K, skinny_plans, monkeypatch):
-    """The op runs the planned skinny GEMM, else equals `cutlass_scaled_mm` exactly."""
-    from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm import (
-        SM103_SKINNY_FP8_BLOCK_GEMM_PLANS,
-    )
-
-    plans = SM103_SKINNY_FP8_BLOCK_GEMM_PLANS if skinny_plans else {}
-    monkeypatch.setattr(
-        "vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm."
-        "get_skinny_fp8_block_gemm_plan",
-        lambda n, k: plans.get((n, k)),
-    )
+def test_w8a8_block_fp8_trtllm_matmul(M, N, K):
+    """The op returns what the kernel it selects returns: this device's planned
+    skinny GEMM, else `cutlass_scaled_mm`. The skinny GEMM itself is checked in
+    test_w8a8_block_fp8_trtllm_skinny_gemm."""
     torch.manual_seed(0)
+    fp8 = torch.float8_e4m3fn
+    A = (torch.randn(M, K, device="cuda") / 4).to(fp8)
+    B = (torch.randn(N, K, device="cuda") / 4).to(fp8)
+    As = (torch.rand(K // 128, M, device="cuda") + 0.5).t()
+    Bs = torch.rand((N + 127) // 128, K // 128, device="cuda") + 0.5
+    skinny = _skinny_fp8_block_gemm()
+    config = skinny and (skinny.get_skinny_fp8_block_gemm_plan(N, K) or {}).get(M)
+    if config:
+        ref = skinny.shape_dynamic_skinny_fp8_block_gemm(A, As, B, Bs, config)
+    else:
+        ref = ops.cutlass_scaled_mm(
+            A, B.t(), out_dtype=torch.bfloat16, scale_a=As, scale_b=Bs.t()
+        )
+    out = torch.ops.vllm.trtllm_cutlass_fp8_block_gemm(A, B, As, Bs)
+    assert torch.equal(out, ref)
+
+
+def _skinny_fp8_block_gemm_cases():
+    skinny = _skinny_fp8_block_gemm()
+    if skinny is None:  # no CuTe DSL: nothing to parametrize
+        return []
+    return [
+        pytest.param(n, k, config, id=f"N{n}-K{k}-M{m}")
+        for (n, k), plan in skinny.SM103_SKINNY_FP8_BLOCK_GEMM_PLANS.items()
+        for m, config in plan.items()
+    ]
+
+
+@pytest.mark.skipif(
+    not FlashInferTrtllmFp8BlockLinearKernel.is_supported()[0],
+    reason="FlashInfer's TRT-LLM block-FP8 GEMM runs on SM100 and SM103 only.",
+)
+@pytest.mark.parametrize("N,K,config", _skinny_fp8_block_gemm_cases())
+@torch.inference_mode()
+def test_w8a8_block_fp8_trtllm_skinny_gemm(N, K, config):
+    """Every planned skinny block-FP8 GEMM config matches `cutlass_scaled_mm`."""
+    torch.manual_seed(0)
+    M = config.num_rows
     fp8 = torch.float8_e4m3fn
     A = (torch.randn(M, K, device="cuda") / 4).to(fp8)
     B = (torch.randn(N, K, device="cuda") / 4).to(fp8)
@@ -622,17 +648,12 @@ def test_w8a8_block_fp8_trtllm_matmul(M, N, K, skinny_plans, monkeypatch):
     ref = ops.cutlass_scaled_mm(
         A, B.t(), out_dtype=torch.bfloat16, scale_a=As, scale_b=Bs.t()
     )
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as p:
-        out = torch.ops.vllm.trtllm_cutlass_fp8_block_gemm(A, B, As, Bs)
-        torch.accelerator.synchronize()
-    ran_skinny = any("CuteSkinnyFp8BlockGemm" in e.name for e in p.events())
-    assert ran_skinny == (M in plans.get((N, K), {}))
-    if ran_skinny:
-        # Same operands; only the FP32 summation order differs.
-        atol = ref.float().abs().max().item() * 2**-8
-        torch.testing.assert_close(out, ref, rtol=2**-7, atol=atol)
-    else:
-        assert torch.equal(out, ref)
+    out = _skinny_fp8_block_gemm().shape_dynamic_skinny_fp8_block_gemm(
+        A, As, B, Bs, config
+    )
+    # Same operands; only the FP32 summation order differs.
+    atol = ref.float().abs().max().item() * 2**-8
+    torch.testing.assert_close(out, ref, rtol=2**-7, atol=atol)
 
 
 @pytest.mark.skipif(
