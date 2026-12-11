@@ -192,10 +192,17 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         config: Qwen4ExpTextConfig = model_config.hf_text_config
 
         self.config = config
+        parallel_config = vllm_config.parallel_config
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
-        self.use_sequence_parallel = (
-            vllm_config.parallel_config.use_sequence_parallel_moe
+        self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
+        # Slicing shrinks the MoE row count: DP naive dispatch asserts full
+        # per-rank rows, and PCP drafts on a local shard while _prefill_rows
+        # holds global indices.
+        self._can_slice_prefill = (
+            not self.use_hc_sequence_parallel
+            and parallel_config.data_parallel_size == 1
+            and parallel_config.prefill_context_parallel_size == 1
         )
         self.vocab_size = config.vocab_size
 
@@ -408,7 +415,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         if (
             spec_step_idx == 0
             and self.num_mtp_layers == 1
-            and not self.use_hc_sequence_parallel
+            and self._can_slice_prefill
             and self._prefill_rows is not None
             and not torch.cuda.is_current_stream_capturing()
             and is_forward_context_available()
