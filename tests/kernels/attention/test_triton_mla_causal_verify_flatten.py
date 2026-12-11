@@ -56,6 +56,8 @@ def _make_impl(dcp_world_size: int = 1) -> TritonMLAImpl:
     impl._sm_count = 304
     impl.dcp_world_size = dcp_world_size
     impl.decode_sliding_window = None
+    impl._max_kv_len = 4096  # max_model_len
+    impl._split_len = 0
     return impl
 
 
