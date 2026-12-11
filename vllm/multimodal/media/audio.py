@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
+import traceback
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
@@ -105,6 +106,11 @@ def _normalize_decode_limits(
     if max_decode_bytes == 0:
         max_decode_bytes = None
     return max_duration_s, max_decode_bytes
+
+
+def _validate_finite(audio: npt.NDArray) -> None:
+    if not np.isfinite(np.sum(audio, dtype=np.float64)):
+        raise ValueError("The audio contains NaN or infinite samples.")
 
 
 def load_audio_pyav(
@@ -238,6 +244,7 @@ def load_audio_pyav(
     audio = np.concatenate(chunks, axis=-1).astype(np.float32)
     if mono and audio.ndim > 1:
         audio = np.mean(audio, axis=0)
+    _validate_finite(audio)
 
     return audio, sr
 
@@ -281,6 +288,7 @@ def load_audio_soundfile(
 
     if mono and y.ndim > 1:
         y = np.mean(y, axis=tuple(range(y.ndim - 1)))
+    _validate_finite(y)
 
     if sr is not None and sr != native_sr:
         y = resample_audio_pyav(y, orig_sr=native_sr, target_sr=sr)
@@ -444,6 +452,7 @@ def load_audio_torchcodec(
         # native sample rate, which is what AudioMediaIO requests. The mean
         # over a single channel is that channel, so skip the pass over it.
         audio = audio[0] if audio.shape[0] == 1 else np.mean(audio, axis=0)
+    _validate_finite(audio)
 
     return audio, out_sr
 
@@ -657,6 +666,7 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
                     backend=self.audio_backend,
                 )
             except ValueError as exc:
+                traceback.clear_frames(exc.__traceback__)
                 if (
                     max_audio_decode_bytes is None or reserved < max_audio_decode_bytes
                 ) and "VLLM_MAX_AUDIO_DECODE_BYTES" in str(exc):
