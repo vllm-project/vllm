@@ -517,11 +517,15 @@ def test_extract_tool_calls_pre_v11_regex_fallback(
     assert result.tool_calls[0].function.arguments == json.dumps({"a": 1, "b": 2})
 
 
-@pytest.mark.parametrize(
-    "stringified_tool_calls",
-    ["not json at all", "42", '["add"]', '{"foo": 1}'],
-    ids=["invalid_json", "scalar", "list_of_str", "not_a_call"],
-)
+_PRE_V11_NO_TOOL_CALLS = [
+    pytest.param("not json at all", id="invalid_json"),
+    pytest.param("42", id="scalar"),
+    pytest.param('["add"]', id="list_of_str"),
+    pytest.param('{"foo": 1}', id="not_a_call"),
+]
+
+
+@pytest.mark.parametrize("stringified_tool_calls", _PRE_V11_NO_TOOL_CALLS)
 def test_extract_tool_calls_pre_v11_no_tool_call_returns_content(
     mistral_pre_v11_tool_parser, stringified_tool_calls
 ):
@@ -533,6 +537,31 @@ def test_extract_tool_calls_pre_v11_no_tool_call_returns_content(
     assert result == ExtractedToolCallInformation(
         tools_called=False, tool_calls=[], content=stringified_tool_calls
     )
+
+
+@pytest.mark.parametrize("driver", ["legacy", "engine"])
+@pytest.mark.parametrize("chunk_size", [1, 3])
+@pytest.mark.parametrize("stringified_tool_calls", _PRE_V11_NO_TOOL_CALLS)
+def test_extract_tool_calls_streaming_pre_v11_no_tool_call_returns_content(
+    mistral_pre_v11_tool_parser,
+    mistral_pre_v11_tokenizer,
+    stringified_tool_calls,
+    chunk_size,
+    driver,
+):
+    """Streaming returns the same content as the non-streaming path."""
+    deltas = list(
+        stream_delta_message_generator(
+            mistral_pre_v11_tool_parser,
+            mistral_pre_v11_tokenizer,
+            f"[TOOL_CALLS] {stringified_tool_calls}",
+            tools=None,
+            chunk_size=chunk_size,
+            driver=driver,
+        )
+    )
+    assert "".join(delta.content or "" for delta in deltas) == stringified_tool_calls
+    assert not any(delta.tool_calls for delta in deltas)
 
 
 # (model_output, expected (name, arguments), streamed content). Non-streaming
