@@ -211,6 +211,10 @@ class WorkerSentinel:
                 "[FT] scale_down requires EPLB with num_redundant_experts > 0 "
                 "to re-host the dead rank's experts."
             )
+        if not eplb_config.rebalance:
+            raise ValueError(
+                "[FT] scale_down does not support static EPLB (rebalance=False)."
+            )
         tp_size = self.worker.parallel_config.tensor_parallel_size
         pcp_size = self.worker.parallel_config.prefill_context_parallel_size
         dead_dp_ranks = ft_request.params["dead_dp_ranks"]
