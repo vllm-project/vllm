@@ -952,8 +952,9 @@ void reshape_and_cache_flash(
   const cudaStream_t stream = get_current_cuda_stream();
 
   if (kv_cache_dtype == "nvfp4" || kv_cache_dtype == "nvfp4_4over6") {
-#if defined(ENABLE_NVFP4_SM100) || defined(ENABLE_NVFP4_SM120)
-    // NVFP4 dispatch is compiled separately for SM100+.
+#if defined(ENABLE_NVFP4_SM100) || defined(ENABLE_NVFP4_SM120) || \
+    defined(ENABLE_NVFP4_KV_CACHE_SM90)
+    // NVFP4 dispatch is compiled separately for SM90+.
     extern void reshape_and_cache_nvfp4_dispatch(
         torch::stable::Tensor & key, torch::stable::Tensor & value,
         torch::stable::Tensor & key_cache, torch::stable::Tensor & value_cache,
@@ -964,10 +965,9 @@ void reshape_and_cache_flash(
                                      kv_cache_dtype);
     return;
 #else
-    STD_TORCH_CHECK(
-        false,
-        "NVFP4 KV cache requires SM100+ (Blackwell). "
-        "Please rebuild vllm with a Blackwell-compatible CUDA target.");
+    STD_TORCH_CHECK(false,
+                    "NVFP4 KV cache requires SM90+. "
+                    "Please rebuild vllm with an SM90+ CUDA target.");
 #endif
   }
 

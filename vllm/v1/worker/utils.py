@@ -264,8 +264,8 @@ class AttentionGroup:
     layer_names: list[str]
     kv_cache_spec: KVCacheSpec
     kv_cache_group_id: int
-    # Set when the backend needs blocks smaller than the KV cache manager's: its
-    # block tables and KV cache views then address kernel blocks, kernel block j
+    # Set when the backend needs smaller blocks or compact pages: its block
+    # tables and KV cache views then address kernel blocks, kernel block j
     # of block b being b * kernel_block_stride + j. The stride is set when a
     # packed KV cache is bound (other layers' pages sit between its blocks);
     # otherwise it stays 0 and the kernel blocks per block are used.
@@ -296,7 +296,10 @@ class AttentionGroup:
             kernel_block_size = select_common_block_size(
                 kernel_block_size, [self.backend], [spec], [self.layer_names]
             )
-            if kernel_block_size != spec.block_size:
+            if (
+                kernel_block_size != spec.block_size
+                or self.backend.requires_compact_kernel_pages()
+            ):
                 self.kernel_block_size = kernel_block_size
         if kernel_block_size is None:
             kv_cache_spec_builder = self.kv_cache_spec
@@ -392,7 +395,8 @@ class AttentionGroup:
         assert self.kernel_block_size is not None
         spec = self.kv_cache_spec
         kernel_rows = spec.get_num_kernel_states(self.kernel_block_size)
-        if kv_cache.shape[-2] == kernel_rows:
+        same_size = kv_cache.shape[-2] == kernel_rows
+        if same_size and not self.backend.requires_compact_kernel_pages():
             return kv_cache
         # A padded page spreads its kernel blocks evenly.
         row_bytes = spec.num_heads * spec.state_content_size_bytes
@@ -402,6 +406,8 @@ class AttentionGroup:
             * spec.page_size_bytes
             // (spec.num_states * row_bytes)
         )
+        if same_size and kv_cache.stride(0) == page_stride:
+            return kv_cache
         # Token and pooled caches are written through manager-block slot
         # mappings unless self-addressed, so only those and compressed caches
         # (written from their block table) can be mapped.
