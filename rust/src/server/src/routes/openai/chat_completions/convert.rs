@@ -15,6 +15,7 @@ use super::types::ChatCompletionRequest;
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
 use crate::lora::LoraModelResolution;
+use crate::routes::openai::utils::logprobs::TopLogprobSource;
 use crate::routes::openai::utils::structured_outputs::convert_from_response_format;
 use crate::routes::openai::utils::types::{
     ChatMessage, ContentPart, MessageContent, Tool, ToolChoice, ToolChoiceObject, ToolChoiceValue,
@@ -48,6 +49,7 @@ pub(super) struct PreparedRequest {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ResponseOptions {
+    pub top_logprob_source: TopLogprobSource,
     /// Whether the caller asked for the final streamed usage chunk.
     pub include_usage: bool,
     /// Whether every streamed chunk should carry cumulative usage.
@@ -86,6 +88,10 @@ pub(super) fn prepare_chat_request(
     lora_resolution.model_names.check(request.model.as_deref())?;
     validate::validate_request(&request)?;
     let n = resolve_n(request.n)?;
+    let top_logprob_source = TopLogprobSource::for_request(
+        request.use_beam_search,
+        request.allowed_token_ids.as_deref(),
+    );
     let beam_search = resolve_beam_search(request.use_beam_search, n, request.length_penalty);
 
     let prompt_truncation = resolve_generation_prompt_truncation(
@@ -240,6 +246,7 @@ pub(super) fn prepare_chat_request(
         n,
         beam_search,
         options: ResponseOptions {
+            top_logprob_source,
             include_usage,
             include_continuous_usage,
             requested_logprobs,

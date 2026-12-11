@@ -5,8 +5,8 @@
 //! and results as Python's `BeamSearchOnlineMixin.beam_search`:
 //! <https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/generate/beam_search/online.py>
 //!
-//! Each step sends one request per live beam for a single token with the top
-//! `2 * beam_width` logprobs; prefix caching makes the repeated prompt cheap.
+//! Each step scores one token per live beam using the top `2 * beam_width`
+//! logprobs, or exact scores for the allowed IDs. Prefix caching reuses the prompt.
 //! The hypotheses share one append-only tree of generated tokens, so extending
 //! a beam costs one node rather than a copy of its history.
 
@@ -73,6 +73,12 @@ fn rank_key(value: f64) -> f64 {
     }
 }
 
+fn compare_token_scores(a: &TokenLogprob, b: &TokenLogprob) -> std::cmp::Ordering {
+    rank_key(f64::from(b.logprob))
+        .total_cmp(&rank_key(f64::from(a.logprob)))
+        .then(a.token_id.cmp(&b.token_id))
+}
+
 /// Entry indices of a step's top `limit` tokens, best first. Entry 0 is the
 /// step's sampled token, not a candidate, and entries past the top `limit`
 /// only carry requested logprobs. The engine's top-k leaves the order of equal
@@ -81,12 +87,30 @@ fn rank_key(value: f64) -> f64 {
 /// the top than the top-k holds.
 fn ranked_candidates(position: &PositionLogprobs, limit: usize) -> Vec<usize> {
     let mut ranked = (1..position.entries.len()).take(limit).collect::<Vec<_>>();
-    ranked.sort_by(|&a, &b| {
-        let (a, b) = (&position.entries[a], &position.entries[b]);
-        let logprob = |entry: &TokenLogprob| rank_key(f64::from(entry.logprob));
-        (logprob(b).total_cmp(&logprob(a))).then(a.token_id.cmp(&b.token_id))
-    });
+    ranked.sort_by(|&a, &b| compare_token_scores(&position.entries[a], &position.entries[b]));
     ranked
+}
+
+/// Exact-ID rows contain the sampled token, the requested IDs in request
+/// order, and possibly padding from other requests in the batch. Beam search
+/// and its output logprobs both need the allowed alternatives in score order.
+fn rank_allowed_logprobs(position: &mut PositionLogprobs, ids: &[u32]) -> Result<()> {
+    let entries = &mut position.entries;
+    if !entries
+        .get(1..=ids.len())
+        .is_some_and(|row| row.iter().map(|e| e.token_id).eq(ids.iter().copied()))
+    {
+        return Err(Error::MissingBeamAllowlistScores);
+    }
+    entries.truncate(1 + ids.len());
+    // Entry zero is reserved for the sampled token throughout PositionLogprobs.
+    entries.extract_if(1.., |entry| !entry.logprob.is_finite()).for_each(drop);
+    entries[1..].sort_unstable_by(compare_token_scores);
+    // Exact-ID columns carry scores, but no vocabulary ranks.
+    for entry in &mut entries[1..] {
+        entry.rank = 0;
+    }
+    Ok(())
 }
 
 /// Index of a [`Node`] in [`BeamSearch::nodes`].
@@ -223,7 +247,7 @@ impl BeamSearch {
             kept_logprobs,
             nodes: Vec::new(),
             live: vec![Hypothesis::ROOT],
-            finished: Vec::with_capacity(beam_width),
+            finished: Vec::new(),
             aborted: false,
         }
     }
@@ -293,14 +317,22 @@ impl BeamSearch {
         self.finished.truncate(self.beam_width);
     }
 
-    /// Advance every live beam by the step's logprobs, given in beam order.
-    /// EOS candidates finish their hypothesis; the best `beam_width` of the
-    /// rest by cumulative logprob become the live beams.
     fn step(&mut self, positions: &[PositionLogprobs]) {
+        let limit = 2 * self.beam_width;
+        self.advance(positions, |position| ranked_candidates(position, limit));
+    }
+
+    /// Advance each live beam using the ranked candidate indices for its row.
+    /// EOS finishes a hypothesis; the best remaining hypotheses stay live.
+    fn advance<I: IntoIterator<Item = usize>>(
+        &mut self,
+        positions: &[PositionLogprobs],
+        ranked: impl Fn(&PositionLogprobs) -> I,
+    ) {
         let live = std::mem::take(&mut self.live);
-        let mut candidates = Vec::with_capacity(live.len() * 2 * self.beam_width);
+        let mut candidates = Vec::new();
         for (beam_index, (beam, position)) in live.iter().zip(positions).enumerate() {
-            for entry in ranked_candidates(position, 2 * self.beam_width) {
+            for entry in ranked(position) {
                 let token_logprob = &position.entries[entry];
                 if !self.ignore_eos && self.eos_token_ids.contains(&token_logprob.token_id) {
                     self.finish(*beam, position, entry);
@@ -377,7 +409,7 @@ pub fn validate_beam_search_request(
         // Read by beam search.
         temperature: _,
         max_tokens: _,
-        logprobs: _,
+        logprobs,
         ignore_eos: _,
         // Like Python, the per-step requests never apply the watermark.
         watermarking: _,
@@ -409,6 +441,15 @@ pub fn validate_beam_search_request(
         vllm_xargs,
     } = sampling_params;
 
+    if let Some(ids) = allowed_token_ids {
+        if ids.is_empty() {
+            return Err(crate::error::TokenIdsError::EmptyAllowedTokenIds.into());
+        }
+        crate::lower::logprobs::validate_logprob_token_ids(None, Some(ids))?;
+        if let Some(count) = logprobs {
+            crate::lower::logprobs::validate_logprobs_count_sign(*count, "logprobs")?;
+        }
+    }
     let unsupported = [
         ("top_p", top_p.is_some_and(|value| value != 1.0)),
         ("top_k", top_k.is_some_and(|value| value != 0)),
@@ -449,9 +490,6 @@ pub fn validate_beam_search_request(
             "logit_bias",
             logit_bias.as_ref().is_some_and(|bias| !bias.is_empty()),
         ),
-        // TODO: Python scores allowlisted beams with exact-ID logprobs, which
-        // need the V2 model runner.
-        ("allowed_token_ids", allowed_token_ids.is_some()),
         (
             "bad_words",
             bad_words.as_ref().is_some_and(|words| !words.is_empty()),
@@ -484,12 +522,12 @@ pub fn validate_beam_search_request(
 /// Sampling parameters of every per-step request. The neutral values are
 /// explicit so generation config defaults do not apply, as in Python.
 ///
-/// Each step asks for the `2 * beam_width` logprobs that rank candidates, or
-/// the requested number if larger. Python asks for the former only, so it
+/// Without an allowlist, each step asks for the top `2 * beam_width`
+/// logprobs, or the requested number if larger. Python asks for the former only, so it
 /// returns fewer logprobs than requested when `logprobs > 2 * beam_width`.
 ///
-/// Unlike Python, candidates come from the top-k alone, never from the token
-/// the step samples, so the search is deterministic. The temperature is still
+/// The top-k search only considers the returned alternatives, excluding the
+/// sampled entry, so the search is deterministic. The temperature is still
 /// passed on: it changes the ranking only when the engine returns processed
 /// logprobs.
 fn step_sampling_params(request: &SamplingParams, beam_width: NonZeroU32) -> SamplingParams {
@@ -504,7 +542,10 @@ fn step_sampling_params(request: &SamplingParams, beam_width: NonZeroU32) -> Sam
         temperature: request.temperature,
         watermarking: Some(false),
         max_tokens: Some(1),
-        logprobs: Some(logprobs),
+        // With an allowlist the requested count only truncates the response.
+        // The engine scores the explicit IDs, independently of its top-k limit.
+        logprobs: request.allowed_token_ids.is_none().then_some(logprobs),
+        allowed_token_ids: request.allowed_token_ids.clone(),
         skip_reading_prefix_cache: request.skip_reading_prefix_cache,
         ..SamplingParams::neutral()
     }
@@ -530,6 +571,14 @@ impl PreparedBeamSearch {
     }
 }
 
+/// Beam outputs and the prompt metadata needed to report unfilled choices.
+pub struct BeamSearchOutput<S, P> {
+    /// Finished streams in score order, or a stream reporting an engine error.
+    pub beams: Vec<S>,
+    /// Set when fewer hypotheses survived than the requested beam width.
+    pub unfilled_prompt: Option<P>,
+}
+
 impl TextLlm {
     /// Run beam search on a completions request, recording its render
     /// (tokenization) like [`Self::generate_n`].
@@ -540,7 +589,7 @@ impl TextLlm {
         &self,
         request: TextRequest,
         params: BeamSearchParams,
-    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+    ) -> Result<BeamSearchOutput<impl TextOutputStream + use<>, Arc<[u32]>>> {
         let render_start = Instant::now();
         let prepared = self.prepare_beam_search(request, params)?;
         METRICS.renderer.observe_request_render_duration(
@@ -579,7 +628,7 @@ impl TextLlm {
         let step_sampling = prepared.effective_sampling();
         let PreparedTextRequest {
             text_request,
-            generate_request: step_template,
+            generate_request: mut step_template,
         } = prepared;
         let max_tokens = resolve_max_tokens(
             user_max_tokens,
@@ -593,9 +642,28 @@ impl TextLlm {
             eos_token_ids,
             ignore_eos,
             text_request.decode_options.include_stop_str_in_output,
-            // `-1` returns every entry.
-            requested_logprobs.map(|n| usize::try_from(n).map_or(usize::MAX, |n| n + 1)),
+            // Keep the chosen token plus the requested alternatives. For an
+            // allowlist, completions returns the best n + 1 allowed tokens
+            // independently of which token this beam chose.
+            requested_logprobs.map(|n| {
+                usize::try_from(n).map_or(usize::MAX, |n| {
+                    n + 1 + usize::from(step_template.sampling_params.allowed_token_ids.is_some())
+                })
+            }),
         );
+        let step_params = &mut step_template.sampling_params;
+        if let Some(mut ids) = step_params.allowed_token_ids.take() {
+            if !self.llm.info().supports_beam_allowlist {
+                return Err(Error::UnsupportedWithBeamSearch {
+                    param: "allowed_token_ids",
+                });
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            // Read scores from the original distribution; masking the logits
+            // would change the relative scores of hypotheses across steps.
+            step_params.logprob_token_ids = Some(ids);
+        }
         Ok(PreparedBeamSearch {
             text_request,
             step_template,
@@ -618,7 +686,7 @@ impl TextLlm {
             sampling,
             mut search,
         }: PreparedBeamSearch,
-    ) -> Result<Vec<impl TextOutputStream + use<>>> {
+    ) -> Result<BeamSearchOutput<impl TextOutputStream + use<>, Arc<[u32]>>> {
         let prompt_token_ids: Arc<[u32]> = step_template.prompt_token_ids.as_slice().into();
         let registered = self.beam_searches.register(step_template.request_id.clone());
         for _ in 0..sampling.max_tokens {
@@ -642,33 +710,50 @@ impl TextLlm {
                     logprobs: None,
                     finish_reason: error,
                 };
-                return Ok(vec![self.beam_output_stream(
-                    &text_request,
-                    error_beam,
-                    &prompt_token_ids,
-                )]);
+                return Ok(BeamSearchOutput {
+                    beams: vec![self.beam_output_stream(
+                        &text_request,
+                        error_beam,
+                        &prompt_token_ids,
+                    )],
+                    unfilled_prompt: None,
+                });
             }
             if step_outputs.iter().any(|output| output.finish_reason.is_abort()) {
                 search.aborted = true;
                 break;
             }
 
-            let positions = step_outputs
+            let mut positions = step_outputs
                 .into_iter()
                 .map(|output| {
                     (output.logprobs.and_then(|logprobs| logprobs.positions.into_iter().next()))
                         .ok_or(Error::BeamStepWithoutLogprobs)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            search.step(&positions);
+            if let Some(ids) = &step_template.sampling_params.logprob_token_ids {
+                for position in &mut positions {
+                    rank_allowed_logprobs(position, ids)?;
+                }
+                search.advance(&positions, |position| 1..position.entries.len());
+            } else {
+                search.step(&positions);
+            }
             if search.live.is_empty() {
                 break;
             }
         }
 
-        Ok((search.into_beams().into_iter())
+        let width = search.beam_width;
+        let beams: Vec<_> = search
+            .into_beams()
+            .into_iter()
             .map(|beam| self.beam_output_stream(&text_request, beam, &prompt_token_ids))
-            .collect())
+            .collect();
+        Ok(BeamSearchOutput {
+            unfilled_prompt: (beams.len() < width).then_some(prompt_token_ids),
+            beams,
+        })
     }
 
     async fn run_step(
@@ -764,6 +849,30 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn exact_scores_exclude_padding_and_nonfinite_alternatives() {
+        let mut row = position(&[
+            (9, -0.1),
+            (2, f32::NEG_INFINITY),
+            (3, -4.0),
+            (5, -2.0),
+            (8, f32::NAN),
+            (0, f32::NEG_INFINITY),
+        ]);
+        assert!(matches!(
+            rank_allowed_logprobs(&mut row, &[2, 3, 4, 8]),
+            Err(Error::MissingBeamAllowlistScores)
+        ));
+        rank_allowed_logprobs(&mut row, &[2, 3, 5, 8]).unwrap();
+        assert_eq!(
+            row.entries[1..]
+                .iter()
+                .map(|entry| (entry.token_id, entry.rank))
+                .collect::<Vec<_>>(),
+            [(5, 0), (3, 0)]
+        );
     }
 
     /// A search with EOS token 0 that keeps logprobs.
@@ -1074,6 +1183,24 @@ mod tests {
         search.step(&[position(&[(1, -0.5), (1, -0.5), (2, -1.0)])]);
         search.aborted = true;
         assert_eq!(search.into_beams()[0].finish_reason, FinishReason::Abort);
+    }
+
+    #[test]
+    fn validates_allowlist_length_before_deduplication() {
+        let limit = crate::backend::SamplingLimits::MAX_LOGPROB_TOKEN_IDS;
+        let mut params = SamplingParams {
+            allowed_token_ids: Some(vec![7; limit]),
+            ..SamplingParams::default()
+        };
+        let decode = TextDecodeOptions::default();
+        validate_beam_search_request(&params, &decode).unwrap();
+
+        params.allowed_token_ids.as_mut().unwrap().push(7);
+        assert!(matches!(
+            validate_beam_search_request(&params, &decode),
+            Err(Error::Logprobs(crate::error::LogprobsError::TooManyTokenIds { requested, max_allowed }))
+                if requested == limit + 1 && max_allowed == limit
+        ));
     }
 
     #[test]

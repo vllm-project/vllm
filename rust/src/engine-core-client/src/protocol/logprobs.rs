@@ -30,7 +30,8 @@ pub struct TokenLogprob {
     /// The sampled/selected token uses its actual vocab rank. Remaining entries
     /// use 1-based top-k ranks matching the engine's returned candidate
     /// order.
-    /// A sampled/selected rank of 0 occurs when its logprob is NaN: the engine's
+    /// Zero represents an unavailable rank, including for exact-ID beam candidates.
+    /// It also occurs when the sampled logprob is NaN: the engine's
     /// `(logprobs >= selected_logprob).sum(-1)` counts no matching values.
     pub rank: u32,
 }

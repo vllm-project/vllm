@@ -110,20 +110,84 @@ pub async fn chat_completions(
     // Like Python, report reasoning-token details only when a reasoning parser
     // is configured to count them.
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
-    let chat_streams = match prepared.beam_search {
-        // The search finishes before the response starts, so a stream sends
-        // each beam whole, as Python's does.
-        Some(params) => (state.chat.beam_search(prepared.chat_request, params))
-            .instrument(request_span.clone())
-            .await
-            .map_err(|error| chat_request_error("failed to run beam search", error))?,
-        None => state
-            .chat
-            .chat_n(prepared.chat_request, prepared.n)
-            .instrument(request_span.clone())
-            .await
-            .map_err(|error| chat_request_error("failed to submit chat request", error))?,
+    let (chat_streams, unfilled_prompt) = match prepared.beam_search {
+        Some(params) => {
+            let output = state
+                .chat
+                .beam_search(prepared.chat_request, params)
+                .instrument(request_span.clone())
+                .await
+                .map_err(|error| chat_request_error("failed to run beam search", error))?;
+            (output.beams, output.unfilled_prompt)
+        }
+        None => (
+            state
+                .chat
+                .chat_n(prepared.chat_request, prepared.n)
+                .instrument(request_span.clone())
+                .await
+                .map_err(|error| chat_request_error("failed to submit chat request", error))?,
+            None,
+        ),
     };
+    let mut missing = Vec::new();
+    if let Some((ids, prompt_text)) = unfilled_prompt {
+        let usage = Usage::from_token_usage(
+            vllm_llm::TokenUsage {
+                prompt_token_count: ids.len(),
+                ..Default::default()
+            },
+            api_server_options.enable_prompt_tokens_details,
+            count_reasoning_tokens.then_some(0),
+        );
+        let prompt_token_ids = prepared.options.return_token_ids.then(|| ids.to_vec());
+        if stream {
+            let envelope = Arc::new(StreamResponseEnvelope::new(
+                prepared.request_id.clone(),
+                "chat.completion.chunk",
+                created,
+                prepared.response_model.clone(),
+            ));
+            let prompt = Arc::new(ChatCompletionStreamPrompt {
+                prompt_token_ids,
+                prompt_text,
+            });
+            let echo = prepared.options.echo.as_deref().map(Arc::<str>::from);
+            for _ in chat_streams.len()..prepared.n.get() as usize {
+                missing.push(
+                    unfilled_beam_chunks(
+                        envelope.clone(),
+                        prompt.clone(),
+                        usage.clone(),
+                        echo.clone(),
+                        prepared.options.include_usage || api_server_options.force_include_usage,
+                        prepared.options.include_continuous_usage
+                            || api_server_options.force_include_usage,
+                        state.system_fingerprint.clone(),
+                    )
+                    .right_stream(),
+                );
+            }
+        } else if chat_streams.is_empty() {
+            return Ok(Json(ChatCompletionResponse {
+                id: prepared.request_id,
+                object: "chat.completion".into(),
+                created,
+                model: prepared.response_model,
+                choices: Vec::new(),
+                usage: Some(usage),
+                prompt_token_ids,
+                prompt_text,
+                system_fingerprint: state.system_fingerprint.clone(),
+                metrics: None,
+                service_tier: None,
+                prompt_logprobs: None,
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+            })
+            .into_response());
+        }
+    }
 
     if stream {
         let chunk_streams = chat_streams
@@ -141,7 +205,9 @@ pub async fn chat_completions(
                     count_reasoning_tokens,
                     prepared.options.clone(),
                 )
+                .left_stream()
             })
+            .chain(missing)
             .collect();
         let sse_stream = openai_sse_stream(merge_choice_chunk_streams(chunk_streams))
             .instrument_stream(request_span);
@@ -222,6 +288,7 @@ async fn collect_chat_completion(
     }: ApiServerOptions,
     count_reasoning_tokens: bool,
     ResponseOptions {
+        top_logprob_source,
         // Ignored: non-streaming responses always include usage.
         include_usage: _,
         // Ignored: non-streaming responses are collected before usage is attached.
@@ -297,6 +364,7 @@ async fn collect_chat_completion(
             &logprobs,
             output_top_logprobs,
             return_tokens_as_token_ids,
+            top_logprob_source,
         )?)
     } else {
         None
@@ -409,6 +477,7 @@ async fn chat_completion_chunk_stream(
     }: ApiServerOptions,
     count_reasoning_tokens: bool,
     ResponseOptions {
+        top_logprob_source,
         include_usage,
         include_continuous_usage,
         requested_logprobs,
@@ -468,11 +537,13 @@ async fn chat_completion_chunk_stream(
                 prompt_token_ids, ..
             }) => {
                 continuous_usage.set_prompt_tokens(prompt_token_ids.len());
-                let mut chunk = start_chunk(&envelope);
-                chunk.prompt = Some(ChatCompletionStreamPrompt {
-                    prompt_token_ids: return_token_ids.then(|| prompt_token_ids.to_vec()),
-                    prompt_text: prompt_text.take(),
-                });
+                let chunk = start_chunk(
+                    &envelope,
+                    ChatCompletionStreamPrompt {
+                        prompt_token_ids: return_token_ids.then(|| prompt_token_ids.to_vec()),
+                        prompt_text: prompt_text.take(),
+                    },
+                );
                 yield_chunk!(chunk);
                 // When echo=true, emit the last assistant message content as a delta chunk.
                 if let Some(echo_text) = &echo {
@@ -532,6 +603,7 @@ async fn chat_completion_chunk_stream(
                                 lp,
                                 output_top_logprobs,
                                 return_tokens_as_token_ids,
+                                top_logprob_source,
                             )
                         })
                         .transpose()?
@@ -701,6 +773,34 @@ async fn chat_completion_chunk_stream(
     Ok(())
 }
 
+/// An unfilled beam still has an initial role and optional echo. It contributes
+/// its prompt to the shared usage, but has no generated tokens or finish reason.
+#[try_stream]
+async fn unfilled_beam_chunks(
+    envelope: Arc<StreamResponseEnvelope>,
+    prompt: Arc<ChatCompletionStreamPrompt>,
+    usage: Usage,
+    echo: Option<Arc<str>>,
+    include_usage: bool,
+    include_continuous_usage: bool,
+    system_fingerprint: Option<String>,
+    mut y: TryYielder<ChatCompletionStreamResponse, ApiError>,
+) -> Result<(), ApiError> {
+    let continuous = include_continuous_usage.then(|| usage.clone());
+    let mut start = start_chunk(&envelope, (*prompt).clone());
+    start.usage = continuous.clone();
+    y.yield_ok(start).await;
+    if let Some(echo) = echo {
+        let mut chunk = block_delta_chunk(&envelope, AssistantBlockKind::Text, echo.to_string());
+        chunk.usage = continuous;
+        y.yield_ok(chunk).await;
+    }
+    if include_usage {
+        y.yield_ok(usage_chunk(&envelope, usage, None, system_fingerprint)).await;
+    }
+    Ok(())
+}
+
 fn usage_chunk(
     envelope: &Arc<StreamResponseEnvelope>,
     usage: Usage,
@@ -831,8 +931,12 @@ fn append_delta_text(slot: &mut Option<String>, delta: String) {
 
 /// Build the initial assistant-role SSE chunk required by the OpenAI streaming
 /// protocol.
-fn start_chunk(envelope: &Arc<StreamResponseEnvelope>) -> ChatCompletionStreamResponse {
+fn start_chunk(
+    envelope: &Arc<StreamResponseEnvelope>,
+    prompt: ChatCompletionStreamPrompt,
+) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
+    chunk.prompt = Some(prompt);
     chunk.choices.push(ChatCompletionStreamChoice {
         delta: ChatMessageDelta {
             role: Some(AssistantRole),
