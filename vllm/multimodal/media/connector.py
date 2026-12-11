@@ -117,7 +117,7 @@ def _request_field(media_io: MediaIO) -> str:
 
 
 def _wrap_media_fetch_error(
-    url: str, exc: Exception, *, request_field: str = "image_url"
+    url: str, exc: Exception, *, request_field: str
 ) -> VLLMUnprocessableEntityError | Exception:
     """Convert media fetch exceptions to VLLMUnprocessableEntityError.
 
