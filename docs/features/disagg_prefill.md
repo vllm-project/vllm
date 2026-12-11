@@ -122,7 +122,7 @@ To read the reasons from a gRPC error:
 | `ENCODER_INPUT_UNAVAILABLE` | Neither cache supplies the data needed for an input, and the original input is unavailable for local encoding. | Yes |
 | `ENCODER_CACHE_SIZE_MISMATCH` | The cached encoder output has a different number of embeddings than the request expects. | No |
 
-A request can have several failure reasons. A cache error is retryable (`UNAVAILABLE`) only if all reported failures are retryable; an encoder-cache size mismatch is non-retryable (`INTERNAL`). Retrying may require the gateway to regenerate encoder outputs or KV data and supply fresh transfer information.
+A request can have several failure reasons. A cache error is retryable (`UNAVAILABLE`) only if all reported failures are retryable; an encoder-cache size mismatch is non-retryable (`INTERNAL`). The Python and Rust HTTP servers return 503 (Service Unavailable) for retryable KV and EC load failures and 500 (Internal Server Error) for an encoder-cache size mismatch. Retrying may require the gateway to regenerate encoder outputs or KV data and supply fresh transfer information.
 
 The list contains the failures detected before the request ended; other dependencies may not have been checked. Clients should accept missing details from older servers and additional reason names from newer servers. `UNAVAILABLE` alone does not identify a cache failure: it can also mean the engine is paused.
 

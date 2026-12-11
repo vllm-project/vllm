@@ -4,6 +4,7 @@
 from collections.abc import MutableSequence
 from collections.abc import Sequence as GenericSequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Generic
 
 import numpy as np
@@ -18,6 +19,24 @@ from vllm.v1.metrics.stats import RequestSpecDecodeMetrics, RequestStateStats
 
 logger = init_logger(__name__)
 
+CACHE_LOAD_FAILED = "cache_load_failed"
+
+
+class CacheErrorReason(StrEnum):
+    EC_LOAD_FAILED = "EC_LOAD_FAILED"
+    KV_LOAD_FAILED = "KV_LOAD_FAILED"
+    ENCODER_INPUT_UNAVAILABLE = "ENCODER_INPUT_UNAVAILABLE"
+    ENCODER_CACHE_SIZE_MISMATCH = "ENCODER_CACHE_SIZE_MISMATCH"
+
+
+_RETRYABLE_CACHE_ERROR_REASONS = frozenset(
+    {
+        CacheErrorReason.EC_LOAD_FAILED,
+        CacheErrorReason.KV_LOAD_FAILED,
+        CacheErrorReason.ENCODER_INPUT_UNAVAILABLE,
+    }
+)
+
 
 @dataclass(frozen=True)
 class RequestError:
@@ -30,16 +49,11 @@ class RequestError:
 
     @classmethod
     def from_cache_errors(cls, reasons: set[str]) -> "RequestError":
-        retryable = bool(reasons) and reasons <= {
-            "EC_LOAD_FAILED",
-            "KV_LOAD_FAILED",
-            "ENCODER_INPUT_UNAVAILABLE",
-        }
         ordered = sorted(reasons)
         return cls(
-            code="cache_load_failed",
+            code=CACHE_LOAD_FAILED,
             message="Cache dependency failed: " + ", ".join(ordered),
-            retryable=retryable,
+            retryable=bool(reasons) and reasons <= _RETRYABLE_CACHE_ERROR_REASONS,
             reasons=ordered,
         )
 

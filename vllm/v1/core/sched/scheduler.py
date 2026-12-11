@@ -38,7 +38,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
-from vllm.outputs import RequestError
+from vllm.outputs import CacheErrorReason, RequestError
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
@@ -2192,6 +2192,9 @@ class Scheduler(SchedulerInterface):
             num_output_tokens=num_output_tokens,
         )
 
+    def _add_cache_error(self, req_id: str, reason: CacheErrorReason) -> None:
+        self.pending_cache_error_reasons.setdefault(req_id, set()).add(reason.value)
+
     def _reject_on_encoder_cache_embed_mismatch(
         self,
         request: Request,
@@ -2212,8 +2215,8 @@ class Scheduler(SchedulerInterface):
             input_id,
             requested_num_encoder_embeds,
         )
-        self.pending_cache_error_reasons.setdefault(request.request_id, set()).add(
-            "ENCODER_CACHE_SIZE_MISMATCH"
+        self._add_cache_error(
+            request.request_id, CacheErrorReason.ENCODER_CACHE_SIZE_MISMATCH
         )
         return True
 
@@ -2247,8 +2250,8 @@ class Scheduler(SchedulerInterface):
             input_id,
             feature.identifier,
         )
-        self.pending_cache_error_reasons.setdefault(request.request_id, set()).add(
-            "ENCODER_INPUT_UNAVAILABLE"
+        self._add_cache_error(
+            request.request_id, CacheErrorReason.ENCODER_INPUT_UNAVAILABLE
         )
         return True
 
@@ -2924,16 +2927,12 @@ class Scheduler(SchedulerInterface):
         # Collect this update's cache failures from scheduling and connectors.
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
             for req_id in failed_kv_load_req_ids:
-                self.pending_cache_error_reasons.setdefault(req_id, set()).add(
-                    "KV_LOAD_FAILED"
-                )
+                self._add_cache_error(req_id, CacheErrorReason.KV_LOAD_FAILED)
             if self.aux_output_connector is not None:
                 self.aux_output_connector.loads_failed(failed_kv_load_req_ids)
         if self.ec_connector is not None:
             for req_id in self.ec_connector.take_unavailable_requests():
-                self.pending_cache_error_reasons.setdefault(req_id, set()).add(
-                    "EC_LOAD_FAILED"
-                )
+                self._add_cache_error(req_id, CacheErrorReason.EC_LOAD_FAILED)
 
         # Build one error per request from its cache failure reasons. Keep any
         # error already recorded for that request, such as a grammar validation error.
@@ -2957,7 +2956,7 @@ class Scheduler(SchedulerInterface):
                         finish_reason=request.get_finished_reason(),
                         events=request.take_events(),
                         trace_headers=request.trace_headers,
-                        error=self.pending_request_errors.get(request.request_id),
+                        error=self.pending_request_errors[request.request_id],
                     )
                 )
         self.pending_request_errors.clear()

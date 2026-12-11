@@ -1015,11 +1015,6 @@ mod tests {
         ]]
         .assert_eq(&error.to_string());
     }
-}
-
-#[cfg(test)]
-mod request_error_tests {
-    use super::RequestError;
 
     #[test]
     fn legacy_request_error_preserves_retryability_without_reasons() {
