@@ -1,5 +1,11 @@
 # Weight Updates and Weight Transfer
 
+`/health_generate` reports not ready while weights are `incomplete` or
+`poisoned`, or while a finished update is waiting for its version to commit.
+This check also applies when the caller omitted `/pause`. Always pause and
+drain generation before updating weights, finish the full update, and call
+`/resume` only after every engine has committed the expected version.
+
 vLLM provides a pluggable weight update system for synchronizing model weights from a training process to the inference engine during reinforcement learning (RL) workflows. This covers **transport** (moving tensors from trainer to workers), **reloading** (writing weights into the running model in place or layerwise with online quantization), and **verification**.
 
 ## Quick Routing Guide

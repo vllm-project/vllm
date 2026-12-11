@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from vllm.config import VllmConfig
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.engine import EngineHealthState
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -37,6 +38,7 @@ def test_engine_probes_only_idle_ranks(
     """Idle ranks run the forward probe; busy ranks get no extra work, and
     paused or sleeping ranks are not probed."""
     core = object.__new__(core_cls)
+    core.vllm_config = VllmConfig()
     core.has_work = Mock(return_value=busy)  # type: ignore[method-assign]
     core.scheduler = SimpleNamespace(
         pause_state=PauseState.PAUSED_ALL if paused else PauseState.UNPAUSED
