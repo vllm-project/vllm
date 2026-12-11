@@ -420,9 +420,10 @@ steps:
   - vllm/models/zaya/
   - vllm/v1/worker/gpu/spec_decode/single_forward/
   - tests/models/zaya/
+  working_dir: "/vllm-workspace/"
   commands:
     # The FA4, MegaMoE, CuTe low-row and router-fold kernels require SM100; those cases skip elsewhere.
-    - pytest -v -s models/zaya
+    - pytest -v -s tests/models/zaya
   mirror:
     amd:
       # The gfx950 HIP kernels' tests; the CUDA-only cases skip
@@ -430,6 +431,7 @@ steps:
       dind: false
       device: mi355_1
       timeout_in_minutes: 40
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
 
