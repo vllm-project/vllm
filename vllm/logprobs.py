@@ -539,6 +539,26 @@ class FlatLogprobs(MutableSequence[LogprobsOnePosition | None]):
         )
 
 
+@dataclass(slots=True)
+class LogprobsArrays:
+    """Sample logprobs for `logprobs_format="arrays"`: the sampled tokens'
+    float32 `sampled[N]` and the alternatives' int32 `token_ids[N, k]` and
+    float32 `logprobs[N, k]`, as raw engine values."""
+
+    sampled: np.ndarray
+    token_ids: np.ndarray
+    logprobs: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.sampled)
+
+    def extend(self, other: "LogprobsArrays") -> None:
+        """Appends the positions of `other`, as `RequestOutput.add` does."""
+        self.sampled = np.concatenate((self.sampled, other.sampled))
+        self.token_ids = np.concatenate((self.token_ids, other.token_ids))
+        self.logprobs = np.concatenate((self.logprobs, other.logprobs))
+
+
 # {token_id -> logprob} per each sequence group. None if the corresponding
 # sequence group doesn't require prompt logprob.
 PromptLogprobs = FlatLogprobs | list[LogprobsOnePosition | None]

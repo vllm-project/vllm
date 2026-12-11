@@ -8,6 +8,7 @@ import pytest
 from vllm import SamplingParams
 from vllm.config.diffusion import DiffusionConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.sampling_params import ARRAYS_REQUIRE_LOGPROBS_ERROR
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.v1.engine.input_processor import InputProcessor
 
@@ -95,6 +96,13 @@ def test_stop_strings_require_tokenizer(stop):
     with pytest.raises(VLLMValidationError, match="stop strings require") as exc:
         SamplingParams(stop=stop).verify(MockModelConfig(), None, None, None)
     assert exc.value.parameter == "stop"
+
+
+def test_arrays_logprobs_format_requires_sample_logprobs():
+    with pytest.raises(VLLMValidationError, match=ARRAYS_REQUIRE_LOGPROBS_ERROR):
+        SamplingParams(logprobs_format="arrays").verify(
+            MockModelConfig(), None, None, None
+        )
 
 
 def test_trace_replay_accepts_stop_strings_without_tokenizer():

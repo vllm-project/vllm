@@ -5,20 +5,26 @@ kept as FlatLogprobs engine rows: the same JSON (values and key order) as the
 per-entry pydantic path, which every other case still uses."""
 
 import asyncio
+import io
 import json
 from collections.abc import AsyncGenerator
 from unittest.mock import MagicMock
 
 import numpy as np
+import pybase64 as base64
 import pytest
+import regex as re
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from tests.entrypoints.scale_out.token_in_token_out.test_generate_stream import (
     MODEL_NAME,
     _build_serving_tokens,
     _make_request_output,
     _mock_engine,
+    _stream,
 )
+from tests.v1.engine.utils import make_logprobs_processor, update_sample_logprobs
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.scale_out.token_in_token_out import logprobs_render
 from vllm.entrypoints.scale_out.token_in_token_out import serving as serving_mod
@@ -27,9 +33,11 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     GenerateResponseBase,
     RenderedGenerateResponse,
 )
+from vllm.exceptions import GenerationError
 from vllm.logprobs import Logprob, create_sample_logprobs
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
+from vllm.utils.serial_utils import numpy2base64
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.outputs import LogprobsLists
 
@@ -78,16 +86,16 @@ def _final(outputs, finish_reason="length"):
             CompletionOutput(i, "", tokens, None, logprobs, finish_reason=finish_reason)
             for i, (tokens, logprobs) in enumerate(outputs)
         ],
-        finished=True,
+        finished=finish_reason is not None,
     )
 
 
-def _body(serving, k, outputs, finish_reason="length"):
+def _body(serving, k, outputs, finish_reason="length", sampling=None):
     """The response body as the router sends it, and whether it was
     rendered from the rows."""
     request = GenerateRequest(
         token_ids=[1, 2, 3],
-        sampling_params=SamplingParams(max_tokens=10, logprobs=k),
+        sampling_params=SamplingParams(max_tokens=10, **(sampling or {"logprobs": k})),
         model=MODEL_NAME,
     )
 
@@ -272,7 +280,7 @@ async def test_flat_storage_selection(
     seen = []
 
     async def generate(engine_input, params, *args, **kwargs):
-        seen.append((params.flat_logprobs, not params._detokenize_logprobs))
+        seen.append((params._flat_logprobs, not params._detokenize_logprobs))
         yield _make_request_output(
             "r",
             [10],
@@ -300,11 +308,23 @@ async def test_flat_storage_selection(
     assert seen == [(expected, expected)]
 
 
-def test_clients_cannot_skip_logprobs_detokenize():
+def test_clients_cannot_set_private_logprobs_flags():
+    """Private flags and the in-process-only `flat_logprobs` alias are ignored,
+    so the latter neither rejects text mode nor selects arrays."""
     request = GenerateRequest.model_validate(
-        {"token_ids": [1], "sampling_params": {"_detokenize_logprobs": False}}
+        {
+            "token_ids": [1],
+            "output_mode": "text",
+            "sampling_params": {
+                "_detokenize_logprobs": False,
+                "_flat_logprobs": True,
+                "flat_logprobs": True,
+            },
+        }
     )
     assert request.sampling_params._detokenize_logprobs is True
+    assert request.sampling_params._flat_logprobs is False
+    assert request.sampling_params.logprobs_format == "objects"
 
 
 def _full_request(n=40):
@@ -381,3 +401,177 @@ async def test_large_renders_run_one_at_a_time(monkeypatch):
         ("start", 41),
         ("end", 41),
     ]
+
+
+def _arrays_block(ids, lps):
+    """The exact `logprobs` JSON of engine rows for `logprobs_format="arrays"`."""
+    return (
+        f'"logprobs":{{"content":null,"arrays":{{"sampled":"{numpy2base64(lps[:, 0])}",'
+        f'"token_ids":"{numpy2base64(ids[:, 1:])}",'
+        f'"logprobs":"{numpy2base64(lps[:, 1:])}"}}}}'
+    )
+
+
+def _arrays_processor(sampling):
+    return make_logprobs_processor(SamplingParams(max_tokens=10, **sampling))
+
+
+def _decoded(arrays):
+    return {key: np.load(io.BytesIO(base64.b64decode(v))) for key, v in arrays.items()}
+
+
+@pytest.mark.parametrize(
+    "k,by_ids,num_tokens",
+    [(2, False, 5), (2, True, 5), (0, False, 5), (-1, False, 5), (2, False, 0)],
+)
+def test_arrays_logprobs_body(k, by_ids, num_tokens):
+    """Per choice, `{"content":null,"arrays":...}` with the base64 `.npy` of
+    the raw sampled column and the k alternatives (top-k, or
+    `logprob_token_ids` in request order); NaN, -inf and duplicates kept."""
+    serving = _build_serving_tokens(_mock_engine())
+    requested = [903, 901]
+    sampling = {"logprob_token_ids": requested} if by_ids else {"logprobs": k}
+    sampling["logprobs_format"] = "arrays"
+    width = 6 if k == -1 else k + 1
+    outputs, rows = [], []
+    for n in (num_tokens, 3):  # n=2 choices
+        ids, lps, ranks = (a[:n] for a in _rows(max(n, 1), width, seed=n))
+        if by_ids:
+            ids[:, 1:] = requested
+        if n:
+            lps[n // 2, -1] = np.nan
+        # The input processor resolves -1 to the vocab size.
+        processor = _arrays_processor({**sampling, "logprobs": width - 1})
+        update_sample_logprobs(processor, ids, lps, ranks)
+        outputs.append((ids[:, 0].tolist(), processor.output_logprobs()))
+        rows.append((ids, lps))
+
+    body, rendered = _body(serving, k, outputs, sampling=sampling)
+
+    assert not rendered
+    for choice, (ids, lps) in zip(json.loads(body)["choices"], rows, strict=True):
+        decoded = _decoded(choice["logprobs"]["arrays"])
+        np.testing.assert_array_equal(decoded["sampled"], lps[:, 0])
+        np.testing.assert_array_equal(decoded["token_ids"], ids[:, 1:])
+        np.testing.assert_array_equal(decoded["logprobs"], lps[:, 1:])
+
+
+def test_arrays_logprobs_match_rust_goldens():
+    """The same bytes as the Rust frontend's goldens."""
+    ids = np.array([[7, 3, 9]], np.int32)
+    lps = np.array([[-0.5, -1.0, -2.0]], np.float32)
+    processor = _arrays_processor({"logprobs": 2, "logprobs_format": "arrays"})
+    update_sample_logprobs(processor, ids, lps, np.array([1]))
+    body, _ = _body(
+        _build_serving_tokens(_mock_engine()),
+        2,
+        [([7], processor.output_logprobs())],
+        sampling={"logprobs": 2, "logprobs_format": "arrays"},
+    )
+    arrays = {
+        "sampled": (
+            "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwg"
+            "J3NoYXBlJzogKDEsKSwgfSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg"
+            "ICAgICAgICAgICAgICAgICAgICAgICAgIAoAAAC/"
+        ),
+        "token_ids": (
+            "k05VTVBZAQB2AHsnZGVzY3InOiAnPGk0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwg"
+            "J3NoYXBlJzogKDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg"
+            "ICAgICAgICAgICAgICAgICAgICAgICAgIAoDAAAACQAAAA=="
+        ),
+        "logprobs": (
+            "k05VTVBZAQB2AHsnZGVzY3InOiAnPGY0JywgJ2ZvcnRyYW5fb3JkZXInOiBGYWxzZSwg"
+            "J3NoYXBlJzogKDEsIDIpLCB9ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg"
+            "ICAgICAgICAgICAgICAgICAgICAgICAgIAoAAIC/AAAAwA=="
+        ),
+    }
+    packed = json.dumps(arrays, separators=(",", ":"))
+    expected = f'"logprobs":{{"content":null,"arrays":{packed}}}'
+    assert expected in body.decode()
+
+
+def test_arrays_logprobs_rows_narrower_than_k_fail(caplog_vllm):
+    """Engine rows narrower than `k + 1` give no arrays, with one error logged
+    per request, and fail the request (500)."""
+    sampling = {"logprobs": 3, "logprobs_format": "arrays"}
+    processor = _arrays_processor(sampling)
+    ids, lps, ranks = _rows(4, 3)
+    update_sample_logprobs(processor, ids, lps, ranks)
+    assert [processor.output_logprobs(), processor.output_logprobs()] == [None] * 2
+    assert caplog_vllm.text.count("logprob rows do not fit") == 1
+    with pytest.raises(GenerationError):
+        _body(
+            _build_serving_tokens(_mock_engine()),
+            3,
+            [(ids[:, 0].tolist(), None)],
+            sampling=sampling,
+        )
+
+
+@pytest.mark.asyncio
+async def test_arrays_logprobs_stream():
+    """Each chunk carries just its new positions, so the chunks concatenate
+    to the whole; a terminal chunk without tokens carries empty arrays."""
+    sampling = {"logprobs": 2, "logprobs_format": "arrays"}
+    processor = _arrays_processor(sampling)
+    steps = [_rows(2, 3, seed=1), _rows(1, 3, seed=2)]
+    engine = _mock_engine()
+
+    async def generate(*args, **kwargs):
+        for ids, lps, ranks in steps:
+            update_sample_logprobs(processor, ids, lps, ranks)
+            delta = processor.output_logprobs(len(ids))
+            yield _final([(ids[:, 0].tolist(), delta)], finish_reason=None)
+        yield _final([([], processor.output_logprobs(0))], finish_reason="abort")
+
+    engine.generate = MagicMock(side_effect=generate)
+    request = GenerateRequest(
+        token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(max_tokens=10, **sampling),
+        model=MODEL_NAME,
+        stream=True,
+    )
+    response = await _build_serving_tokens(engine).serve_tokens(request)
+    chunks = [chunk async for chunk in _stream(response)]
+
+    empty = (np.empty((0, 3), np.int32), np.empty((0, 3), np.float32))
+    expected = [(ids, lps) for ids, lps, _ in steps] + [empty]
+    for chunk, rows in zip(chunks, expected, strict=False):
+        assert _arrays_block(*rows) in chunk
+    decoded = [
+        _decoded(json.loads(chunk[6:])["choices"][0]["logprobs"]["arrays"])
+        for chunk in chunks[:3]
+    ]
+    assert decoded[-1]["sampled"].shape == (0,)
+    assert decoded[-1]["token_ids"].shape == (0, 2)
+    ids = np.concatenate([step[0] for step in steps])
+    lps = np.concatenate([step[1] for step in steps])
+    for key, value in [
+        ("sampled", lps[:, 0]),
+        ("token_ids", ids[:, 1:]),
+        ("logprobs", lps[:, 1:]),
+    ]:
+        np.testing.assert_array_equal(np.concatenate([d[key] for d in decoded]), value)
+
+
+@pytest.mark.parametrize(
+    "fields,sampling,message",
+    [
+        # Checked in this order: the first of several problems is reported.
+        ({"output_mode": "text"}, {}, "requires output_mode='tokens'"),
+        (
+            {},
+            {"prompt_logprobs": 1},
+            "requires sampling_params.logprobs or logprob_token_ids",
+        ),
+        ({}, {"logprobs": 2, "prompt_logprobs": 1}, "is not supported with "),
+    ],
+)
+def test_arrays_logprobs_invalid_requests(fields, sampling, message):
+    body = {
+        "token_ids": [1],
+        "sampling_params": {"max_tokens": 1, "logprobs_format": "arrays", **sampling},
+        **fields,
+    }
+    with pytest.raises(ValidationError, match=re.escape(message)):
+        GenerateRequest.model_validate(body)
