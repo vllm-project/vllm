@@ -3,6 +3,8 @@
 import numpy as np
 import pytest
 import torch
+import transformers
+from packaging.version import Version
 from transformers import Qwen3VLVideoProcessor
 
 from vllm.config import ModelConfig
@@ -219,26 +221,43 @@ def test_video_unsupported_when_processor_cannot_count_tokens(monkeypatch):
     assert "video" not in mm_processor.info.get_supported_mm_limits()
 
 
-def test_merged_token_fields_split_per_video():
-    """VideoLLaMA3's compression mask has one row per merged token, not per patch."""
+@pytest.mark.parametrize(
+    ("model_id", "num_frames", "shapes"),
+    [
+        # VideoLLaMA3's compression mask has one row per merged token, not per patch
+        (
+            "vllm/VideoLLaMA3-2B-Image-HF",
+            [8, 4],
+            {"video_compression_mask": [(128,), (64,)]},
+        ),
+        # Molmo2 has one row of pixels per frame and takes one video per prompt
+        pytest.param(
+            "allenai/Molmo2-8B",
+            [4],
+            {"pixel_values_videos": [(4, 729, 588)]},
+            marks=pytest.mark.skipif(
+                Version(transformers.__version__) < Version("5.25.0"),
+                reason="Molmo2 videos need Transformers 5.25",
+            ),
+        ),
+    ],
+)
+def test_per_video_rows_stay_with_their_video(model_id, num_frames, shapes):
     mm_processor = MULTIMODAL_REGISTRY.create_processor(
-        ModelConfig(model="vllm/VideoLLaMA3-2B-Image-HF", model_impl="transformers")
+        ModelConfig(model=model_id, model_impl="transformers")
     )
-
+    videos = [_video(n) for n in num_frames]
     result = mm_processor(
-        prompt="<|im_start|>user\n<|video_pad|>\n<|video_pad|>\nDescribe.<|im_end|>\n",
-        mm_items=mm_processor.info.parse_mm_data({"video": [_video(8), _video(4)]}),
+        prompt=mm_processor.dummy_inputs.get_dummy_text({"video": len(videos)}),
+        mm_items=mm_processor.info.parse_mm_data({"video": videos}),
         hf_processor_mm_kwargs={},
     )
 
-    items = result["mm_kwargs"]["video"]
-    assert all(item is not None for item in items)
-    assert [
-        len(item["video_compression_mask"].data) for item in items if item is not None
-    ] == [
-        128,
-        64,
-    ]
+    items = result["mm_kwargs"].require_data()["video"]
+    assert {
+        key: [tuple(torch.as_tensor(item[key].data).shape) for item in items]
+        for key in shapes
+    } == shapes
 
 
 def test_video_sampled_by_processor():
