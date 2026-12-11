@@ -6333,6 +6333,7 @@ steps:
   - vllm/distributed/eplb/plans/
   - vllm/models/deepseek_v4/common/
   - vllm/models/deepseek_v41/amd/
+  - vllm/model_executor/amd_kernels_routes.py
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/layers/activation.py
   - vllm/model_executor/layers/linear.py
@@ -6345,8 +6346,7 @@ steps:
   commands:
   - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s tests/models/test_deepseek_v4_vl_rocm.py
   - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
-  - pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
-  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes_gpu.py
+  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
   dind: false
   working_dir: "/vllm-workspace/"
