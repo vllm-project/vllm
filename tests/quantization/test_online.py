@@ -120,7 +120,6 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
     _fp8_quant_per_channel,
     _fp8_scale,
     _is_tp_sharded,
-    _per_block_cast_to_fp8_pow2,
 )
 from vllm.model_executor.layers.quantization.online.int4 import (
     Int4PerGroup32OnlineMoEMethod,
@@ -4238,9 +4237,15 @@ def test_mxfp4_dequant_rejects_nan_scale_and_overflow(out_dtype) -> None:
     ("fp8_dtype", "fp8_max"),
     [(torch.float8_e4m3fn, 448.0), (torch.float8_e4m3fnuz, 224.0)],
 )
-def test_block_fp8_pow2_cast_keeps_mxfp4_exact(fp8_dtype, fp8_max) -> None:
+def test_block_fp8_ue8m0_cast_keeps_mxfp4_exact(
+    fp8_dtype, fp8_max, monkeypatch
+) -> None:
     """Power-of-two block scales keep MXFP4 values exact when the E8M0 scales in
     a 128x128 block span at most 2**14."""
+    from vllm.utils import deep_gemm
+
+    monkeypatch.setattr(deep_gemm.current_platform, "fp8_dtype", lambda: fp8_dtype)
+    monkeypatch.setattr(deep_gemm, "get_fp8_min_max", lambda: (-fp8_max, fp8_max))
     gen = torch.Generator().manual_seed(0)
     weight = torch.randint(0, 256, (288, 128), dtype=torch.uint8, generator=gen)
     scale = torch.randint(113, 128, (288, 8), dtype=torch.uint8, generator=gen)
@@ -4250,12 +4255,11 @@ def test_block_fp8_pow2_cast_keeps_mxfp4_exact(fp8_dtype, fp8_max) -> None:
     values = torch.zeros(384, 256, dtype=torch.bfloat16)
     values[:288] = dequantize_mxfp4_e8m0(weight, scale, torch.bfloat16)
 
-    quantized, block_scale, rounded = _per_block_cast_to_fp8_pow2(
-        values, [128, 128], fp8_dtype=fp8_dtype, fp8_max=fp8_max
+    quantized, block_scale = deep_gemm.per_block_cast_to_fp8.__wrapped__(
+        values, [128, 128], use_ue8m0=True
     )
 
     assert quantized.dtype == fp8_dtype and block_scale.shape == (3, 2)
-    assert rounded == 0
     assert torch.all(torch.frexp(block_scale).mantissa == 0.5)
     restored = quantized.float().view(3, 128, 2, 128) * block_scale[:, None, :, None]
     assert torch.equal(restored.view(384, 256), values.float())
@@ -4263,21 +4267,14 @@ def test_block_fp8_pow2_cast_keeps_mxfp4_exact(fp8_dtype, fp8_max) -> None:
 
 # 192 is not a multiple of the 128 block: the shard is zero-padded to 256.
 @pytest.mark.parametrize("intermediate_size", [256, 192])
-@pytest.mark.parametrize("min_e8m0", [113, 100])
 @pytest.mark.parametrize("source_key", [kMxfp4Static, None], ids=["mxfp4", "unknown"])
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
-def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
-    source_key,
-    min_e8m0,
-    intermediate_size,
-    default_vllm_config,
-    caplog_vllm,
-    disable_log_dedup,
+def test_online_block_fp8_moe_keeps_mxfp4_values(
+    source_key, intermediate_size, default_vllm_config
 ) -> None:
     """MXFP4 experts targeted by `fp8_per_block` keep every value when the E8M0
-    scales of a 128x128 block span at most 2**14 (113 to 127). A wider span
-    rounds values, and the conversion warns with their number. A source without
+    scales of a 128x128 block span at most 2**14 (113 to 127). A source without
     a power-of-two weight key takes the regular block cast."""
     # Triton keeps the natural weight layout, so values compare directly.
     default_vllm_config.kernel_config = KernelConfig(moe_backend="triton")
@@ -4309,24 +4306,20 @@ def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
             weight = getattr(layer, f"{name}_weight")
             scale = getattr(layer, f"{name}_weight_scale")
             weight.data.copy_(torch.randint(0, 256, weight.shape, dtype=torch.uint8))
-            scale.data.copy_(
-                torch.randint(min_e8m0, 128, scale.shape, dtype=torch.uint8)
-            )
+            scale.data.copy_(torch.randint(113, 128, scale.shape, dtype=torch.uint8))
             source[name] = (weight.data.cpu(), scale.data.cpu())
         method.process_weights_after_loading(layer)
 
     # The source parameters are released once requantized.
     assert not hasattr(layer, "w13_weight_scale")
     assert not hasattr(layer, "w2_weight_scale")
-    rounded = 0
-    warnings = [m for m in caplog_vllm.messages if "requantization rounded" in m]
     for name in ("w13", "w2"):
         weight = getattr(layer, f"{name}_weight")
         assert weight.dtype == current_platform.fp8_dtype()
         scale = getattr(layer, f"{name}_weight_scale_inv").double().cpu()
         pow2 = torch.all(torch.frexp(scale).mantissa == 0.5)
         if source_key is None:
-            assert not pow2 and not warnings
+            assert not pow2
             continue
         assert pow2
         scale = scale.repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
@@ -4336,15 +4329,7 @@ def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
         assert not restored[:, :, intermediate_size:].any()
         reference = _ocp_mxfp4_to_bf16(*source[name]).double()
         restored = restored[:, :, :intermediate_size].reshape(reference.shape)
-        rounded += int((restored != reference).sum())
-    if source_key is None:
-        return
-    if min_e8m0 == 113:
-        assert rounded == 0 and not warnings
-    else:
-        # The total counts the routed weights without the shard's zero padding.
-        total = 3 * num_experts * hidden_size * intermediate_size
-        assert rounded > 0 and f"rounded {rounded} of {total} expert" in warnings[0]
+        assert torch.equal(restored, reference)
 
 
 @pytest.mark.parametrize(
@@ -4352,7 +4337,7 @@ def test_online_block_fp8_moe_keeps_or_reports_mxfp4_values(
     [(kMxfp4Static, None), (None, kMxfp8Static), (kMxfp4Static, kMxfp8Static)],
 )
 def test_online_block_fp8_moe_pow2_cast_follows_weight_keys(
-    routed_key, shared_key, monkeypatch, disable_log_dedup
+    routed_key, shared_key, monkeypatch
 ) -> None:
     """Routed experts take the power-of-two cast by the source's weight key, the
     fused shared expert (last) by the key it is stored with."""
@@ -4372,17 +4357,21 @@ def test_online_block_fp8_moe_pow2_cast_follows_weight_keys(
     method.requantization_source = SimpleNamespace(weight_quant_key=routed_key)
     monkeypatch.setattr(method, "get_weights_for_quantization", lambda _: (w13, w2))
     monkeypatch.setattr(method, "_zero_padding", lambda *_: None)
+    monkeypatch.setattr(method, "release_requantization_source_weights", lambda _: None)
+    kernel_args = []
+    monkeypatch.setattr(
+        method, "_setup_kernel", lambda *args, **_: kernel_args.extend(args)
+    )
     layer = SimpleNamespace(
         local_num_experts=3,
         shared_expert_online_loader=SimpleNamespace(
             stored_key=shared_key, num_fused_shared_experts=1
         ),
-        moe_config=SimpleNamespace(
-            hidden_dim_unpadded=128, intermediate_size_per_partition_unpadded=128
-        ),
     )
 
-    _, _, w13_scale, w2_scale = method._quantize_loaded_weights(layer)
+    method.process_weights_after_loading(layer)
+
+    _, _, _, w13_scale, w2_scale = kernel_args
 
     expected = [routed_key is not None] * 2 + [shared_key is not None]
     for scale in (w13_scale, w2_scale):

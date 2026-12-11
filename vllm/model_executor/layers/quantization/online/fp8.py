@@ -15,7 +15,6 @@ if TYPE_CHECKING:
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
-from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
@@ -84,8 +83,6 @@ from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import per_block_cast_to_fp8
 from vllm.utils.math_utils import round_up
 
-logger = init_logger(__name__)
-
 # ---------------------------------------------------------------------------
 # Online FP8 Linear Methods
 # ---------------------------------------------------------------------------
@@ -133,57 +130,6 @@ _POW2_SCALE_KEYS = (
     kMxfp8Static,
     kFp8Static128BlockE8M0Sym,
 )
-
-
-def _per_block_cast_to_fp8_pow2(
-    x: torch.Tensor,
-    block_size: list[int],
-    *,
-    fp8_dtype: torch.dtype | None = None,
-    fp8_max: float | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Block-quantize a 2D weight to FP8 with power-of-two scales.
-
-    Values with power-of-two group scales, such as MXFP4, stay exact when the
-    exponents within a block span no more than the FP8 format.
-    Unlike `per_block_cast_to_fp8(use_ue8m0=True)`, it does not clamp the block
-    maximum and it counts the values FP8 rounded.
-
-    Args:
-        x: The 2D weight.
-        block_size: `[block_m, block_n]`.
-        fp8_dtype: The FP8 dtype; the platform's by default.
-        fp8_max: The largest FP8 magnitude used for scaling; the platform's by
-            default.
-
-    Returns:
-        The FP8 weight, its block scales and the number of values FP8 rounded.
-
-    """
-    if fp8_dtype is None:
-        fp8_dtype = current_platform.fp8_dtype()
-    if fp8_max is None:
-        _, fp8_max = get_fp8_min_max()
-    m, n = x.shape
-    block_m, block_n = block_size
-    padded = x.new_zeros(
-        round_up(m, block_m), round_up(n, block_n), dtype=torch.float32
-    )
-    padded[:m, :n] = x
-    blocks = padded.view(padded.shape[0] // block_m, block_m, -1, block_n)
-    amax = blocks.abs().amax(dim=(1, 3), keepdim=True)
-    # amax / scale = mantissa * fp8_max with mantissa in [0.5, 1).
-    _, exponent = torch.frexp(amax / fp8_max)
-    scale = torch.where(amax > 0, torch.ldexp(torch.ones_like(amax), exponent), 1.0)
-    scaled = blocks / scale
-    quantized = scaled.to(fp8_dtype)
-    rounded = (quantized.to(scaled.dtype) != scaled).sum()
-    quantized = quantized.view_as(padded)[:m, :n]
-    return (
-        quantized.contiguous(),
-        scale.view(blocks.shape[0], blocks.shape[2]),
-        rounded,
-    )
 
 
 def _is_tp_sharded(layer: Module, *, reduces_output_dim: bool = True) -> bool:
@@ -878,33 +824,6 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 
-        w13, w2, w13_scale, w2_scale = self._quantize_loaded_weights(layer)
-
-        layer.weight_block_size = self.weight_block_size
-
-        # Activation quantization is dynamic (including in re-quantization)
-        layer.w13_input_scale = None
-        layer.w2_input_scale = None
-
-        # Shuffle weights to runtime format and setup kernel.
-        self._setup_kernel(
-            layer,
-            w13,
-            w2,
-            w13_scale,
-            w2_scale,
-            w13_input_scale=None,
-            w2_input_scale=None,
-        )
-        self.release_requantization_source_weights(layer)
-
-        # Prevent duplicate processing (e.g., during weight reload)
-        layer._already_called_process_weights_after_loading = True
-
-    def _quantize_loaded_weights(
-        self, layer: Module
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return the block-FP8 `(w13, w2, w13_scale, w2_scale)` of the layer."""
         w13_weight, w2_weight = self.get_weights_for_quantization(layer)
         self._zero_padding(layer, w13_weight, w2_weight)
 
@@ -937,7 +856,7 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
             device=w2.device,
         )
 
-        # Weights stored with power-of-two (E8M0) scales keep their values with
+        # Weights stored with power-of-two (E8M0) scales stay exact with
         # power-of-two block scales. Fused shared experts come last and may be
         # stored in another format than the routed experts.
         shared_loader = getattr(layer, "shared_expert_online_loader", None)
@@ -951,41 +870,39 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
         # Requantized layers with fused shared experts always have the loader.
         num_shared = shared_loader.num_fused_shared_experts if shared_loader else 0
         num_routed = num_experts - num_shared
-        rounded = torch.zeros((), dtype=torch.int64, device=w13.device)
-        num_pow2_experts = 0
         for expert in range(num_experts):
-            if not (pow2_routed if expert < num_routed else pow2_shared):
-                w13[expert], w13_scale[expert] = per_block_cast_to_fp8(
-                    w13_weight[expert], block_size=block_size, use_ue8m0=False
-                )
-                w2[expert], w2_scale[expert] = per_block_cast_to_fp8(
-                    w2_weight[expert], block_size=block_size, use_ue8m0=False
-                )
-                continue
-            w13[expert], w13_scale[expert], w13_rounded = _per_block_cast_to_fp8_pow2(
-                w13_weight[expert], block_size
+            use_ue8m0 = pow2_routed if expert < num_routed else pow2_shared
+            w13[expert], w13_scale[expert] = per_block_cast_to_fp8(
+                w13_weight[expert],
+                block_size=block_size,
+                use_ue8m0=use_ue8m0,
             )
-            w2[expert], w2_scale[expert], w2_rounded = _per_block_cast_to_fp8_pow2(
-                w2_weight[expert], block_size
+            w2[expert], w2_scale[expert] = per_block_cast_to_fp8(
+                w2_weight[expert],
+                block_size=block_size,
+                use_ue8m0=use_ue8m0,
             )
-            rounded += w13_rounded + w2_rounded
-            num_pow2_experts += 1
-        if num_rounded := int(rounded):
-            logger.warning_once(
-                "Block-FP8 requantization rounded %d of %d expert weights stored "
-                "with power-of-two scales: within a %dx%d block, their scales span "
-                "more than FP8 holds with one power-of-two scale. These weights "
-                "lose precision as with any block-FP8 scale; the others are exact.",
-                num_rounded,
-                # Weights of these experts, without the zero padding of the shard.
-                num_pow2_experts
-                * (self.moe.w13_num_shards + 1)
-                * layer.moe_config.hidden_dim_unpadded
-                * layer.moe_config.intermediate_size_per_partition_unpadded,
-                *block_size,
-                scope="process",
-            )
-        return w13, w2, w13_scale, w2_scale
+
+        layer.weight_block_size = block_size
+
+        # Activation quantization is dynamic (including in re-quantization)
+        layer.w13_input_scale = None
+        layer.w2_input_scale = None
+
+        # Shuffle weights to runtime format and setup kernel.
+        self._setup_kernel(
+            layer,
+            w13,
+            w2,
+            w13_scale,
+            w2_scale,
+            w13_input_scale=None,
+            w2_input_scale=None,
+        )
+        self.release_requantization_source_weights(layer)
+
+        # Prevent duplicate processing (e.g., during weight reload)
+        layer._already_called_process_weights_after_loading = True
 
 
 class Fp8PtpcOnlineMoEMethod(_Fp8OnlineMoEBase):
