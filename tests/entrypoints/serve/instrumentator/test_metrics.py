@@ -199,7 +199,7 @@ async def test_tpot_ignores_single_token_requests(
         )
 
     before = tpot_count()
-    for max_tokens in (1, 2):
+    for max_tokens, expected_delta in ((1, 0), (2, 1)):
         completion = await client.completions.create(
             model=MODELS[model_key],
             prompt=_PROMPT,
@@ -209,8 +209,7 @@ async def test_tpot_ignores_single_token_requests(
         )
         assert completion.usage is not None
         assert completion.usage.completion_tokens == max_tokens
-
-    assert tpot_count() == before + 1
+        assert tpot_count() == before + expected_delta
 
 
 EXPECTED_METRICS_V1 = [
