@@ -16,6 +16,11 @@ import numpy as np
 import torch
 
 from vllm.logger import init_logger
+from vllm.utils.host_memory import (
+    host_error_text,
+    register_host_range,
+    unregister_host_range,
+)
 
 logger = init_logger(__name__)
 
@@ -147,14 +152,11 @@ class ECSharedRegion:
         """
         if self._is_pinned or not torch.cuda.is_available():
             return
-        result = torch.cuda.cudart().cudaHostRegister(
-            self._blocks_ptr, self._blocks_nbytes, 0
-        )
-        if result.value != 0:
+        if (err := register_host_range(self._blocks_ptr, self._blocks_nbytes)) != 0:
             logger.warning(
-                "cudaHostRegister failed (code=%d) — "
+                "cudaHostRegister failed: %s — "
                 "transfers will still work but may be slower (unpinned DMA)",
-                result.value,
+                host_error_text(err),
             )
         else:
             logger.debug("cudaHostRegister %.2f MB", self._blocks_nbytes / 1e6)
@@ -185,9 +187,8 @@ class ECSharedRegion:
             )
             return
         if self._is_pinned:
-            result = torch.cuda.cudart().cudaHostUnregister(self._blocks_ptr)
-            if result.value != 0:
-                logger.warning("cudaHostUnregister failed (code=%d)", result)
+            if (err := unregister_host_range(self._blocks_ptr)) != 0:
+                logger.warning("cudaHostUnregister failed: %s", host_error_text(err))
             self._is_pinned = False
         if hasattr(self, "blocks"):
             del self.blocks

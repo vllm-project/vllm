@@ -233,12 +233,12 @@ def run_hisparse_qsa_attention(
     output_gate: torch.Tensor,
     kv_view: Callable[[torch.Tensor], torch.Tensor],
 ) -> None:
-    """Run HiSparse QSA attention (resident, physical-decode, and staged-prefill)."""
+    """Run HiSparse QSA attention (all-on-device, physical decode, staged prefill)."""
     cache = group.cache(0)
     num_tokens = query.shape[0]
     num_decode_tokens = metadata.num_decode_tokens
-    if cache.all_context_pages_resident and num_decode_tokens < num_tokens:
-        # The kernel resolves logical indices against the resident view.
+    if cache.all_context_pages_on_device and num_decode_tokens < num_tokens:
+        # The kernel resolves logical indices against the device view.
         state_indices = cache.runtime.request_state_indices
         assert cache.view is not None and cache.block_table is not None
         assert state_indices is not None
