@@ -75,8 +75,10 @@ class AttentionConfig:
     and buffers can be pre-allocated to avoid inflating the memory estimate."""
 
     use_trtllm_attention: bool | None = None
-    """If set to True/False, use or don't use the TRTLLM attention backend
-    in flashinfer. If None, auto-detect the attention backend in flashinfer."""
+    """If True, prefer TRTLLM attention in FlashInfer when supported. If False,
+    disable TRTLLM attention. If None, auto-detect. For CUDA tensor parallelism,
+    TRTLLM prefill and decode each require support on every rank in the group.
+    Auto-detection may still select a different backend after a restart."""
 
     disable_flashinfer_q_quantization: bool = False
     """If set, when using fp8 kv, do not quantize Q to fp8."""

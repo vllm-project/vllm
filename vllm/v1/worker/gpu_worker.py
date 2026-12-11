@@ -97,7 +97,10 @@ from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.extensible_tensor import granule_size
-from vllm.utils.flashinfer import warn_if_flashinfer_kernels_missing
+from vllm.utils.flashinfer import (
+    init_trtllm_attention_tp_support,
+    warn_if_flashinfer_kernels_missing,
+)
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.gpu_sync_debug import enable_gpu_sync_check, with_gpu_sync_check
 from vllm.utils.mem_constants import GiB_bytes
@@ -539,6 +542,10 @@ class Worker(WorkerBase):
                 current_platform.dist_backend,
             )
 
+            if current_platform.is_cuda():
+                init_trtllm_attention_tp_support(
+                    self.vllm_config.attention_config.use_trtllm_attention
+                )
             warn_if_flashinfer_kernels_missing()
 
             # Set random seed.
