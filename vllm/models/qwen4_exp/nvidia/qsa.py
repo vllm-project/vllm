@@ -968,24 +968,18 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self.num_kv_heads,
             )
         )
-        # When the fusion conditions below hold, one launch does the indexer
-        # prepare, the main QK-norm/RoPE/gate and the main K/V cache write (see
-        # QSAIndexer.forward); otherwise each takes its separate kernel. The
-        # fused writer receives an fp8 pointer, which Triton cannot lower below
-        # sm_89. Where FlashInfer reads an NVFP4 cache it also writes it, with a
-        # CUDA kernel: the fused launch then stages BF16 K|V rows instead of
-        # writing the cache and FlashInfer's writer quantizes them afterwards
-        # (see _run_qsa). That path has no Triton fp8 store, so NVFP4 does not
-        # depend on the sm_89 condition.
-        fused_main_write = (
-            self.impl.is_nvfp4
-            or self.kv_cache_torch_dtype != torch.uint8
-            or current_platform.has_device_capability(89)
-        )
+        # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
+        # the main K/V cache write (see QSAIndexer.forward); otherwise all of
+        # them take the separate kernels. FP8 caches need Triton fp8 support.
+        # Where FlashInfer writes an NVFP4 cache, the fused launch stages BF16
+        # K|V rows that FlashInfer's CUDA writer quantizes (see _run_qsa).
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
-            and fused_main_write
+            and (
+                self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
+                or current_platform.supports_fp8()
+            )
         )
         # Without a quant config here (BF16, or ModelOpt FP4, which keeps
         # attention in BF16) the fused layer is unquantized. Otherwise the
