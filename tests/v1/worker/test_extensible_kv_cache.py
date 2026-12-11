@@ -122,7 +122,7 @@ def test_views_stay_valid_across_commits(vmm, layout):
         kv_cache.free()
 
 
-@requires_cuda
+@requires_vmm_device
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LHBNC])
 def test_committed_memory_backs_the_device_pool_with_committed_segments(vmm, layout):
     """Connectors register each segment's committed bytes rather than the
@@ -130,7 +130,7 @@ def test_committed_memory_backs_the_device_pool_with_committed_segments(vmm, lay
     still hold the bytes the views address, also where a layer's heads are a
     capacity of blocks apart (LHBNC)."""
     config, _ = _make_config(layout)
-    device = torch.device("cuda")
+    device = DEVICE
     kv_cache = ExtensibleKVCache(config, device, layout)
     try:
         kv_caches = allocate_kv_cache(
