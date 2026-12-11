@@ -538,11 +538,29 @@ def test_encode_messages_scans_last_user_once_per_conversation(
 
 
 @pytest.mark.parametrize(
-    "encoding_module",
-    ENCODING_MODULES,
+    ("encoding_module", "expected_prompt"),
+    [
+        (
+            deepseek_v32_encoding,
+            # #64493 added add_generation_prompt=True by default for V3.2,
+            # opening a new assistant turn after a final assistant message.
+            (
+                "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>"
+                "Hi<｜end▁of▁sentence｜>Again<｜end▁of▁sentence｜>"
+                "<｜Assistant｜></think>"
+            ),
+        ),
+        (
+            deepseek_v4_encoding,
+            (
+                "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>"
+                "Hi<｜end▁of▁sentence｜>Again<｜end▁of▁sentence｜>"
+            ),
+        ),
+    ],
     ids=["deepseek_v32", "deepseek_v4"],
 )
-def test_encode_messages_preserves_small_chat_prompt(encoding_module):
+def test_encode_messages_preserves_small_chat_prompt(encoding_module, expected_prompt):
     prompt = encoding_module.encode_messages(
         [
             {"role": "user", "content": "Hello"},
@@ -552,10 +570,7 @@ def test_encode_messages_preserves_small_chat_prompt(encoding_module):
         thinking_mode="chat",
     )
 
-    assert prompt == (
-        "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>"
-        "Hi<｜end▁of▁sentence｜>Again<｜end▁of▁sentence｜>"
-    )
+    assert prompt == expected_prompt
 
 
 @pytest.mark.parametrize(

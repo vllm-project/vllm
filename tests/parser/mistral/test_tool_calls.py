@@ -51,9 +51,6 @@ from vllm.tokenizers.mistral import MistralTokenizer
 from vllm.tool_parsers.mistral_tool_parser import MistralToolParser
 
 _DUMMY_REQUEST = ChatCompletionRequest(messages=[], model="test")
-# Minimal request for the engine driver: tool_choice=None falls through to
-# auto extraction without triggering "tools must be set" validation.
-_ENGINE_REQUEST = ChatCompletionRequest(messages=[], model="test", tool_choice=None)
 
 
 @pytest.fixture(scope="module")
@@ -256,16 +253,16 @@ def stream_delta_message_generator(
         )
         assert _parser_cls is not None
         _engine_parser = _parser_cls(mistral_tokenizer, None)
+        _req_with_tools = ChatCompletionRequest(
+            messages=[],
+            model="test",
+            tools=SAMPLE_TOOLS_DICTS,
+            tool_choice="auto",
+        )
         if reasoning_parser is not None:
-            _req_with_tools = ChatCompletionRequest(
-                messages=[],
-                model="test",
-                tools=SAMPLE_TOOLS_DICTS,
-                tool_choice="auto",
-            )
             _engine_req = _engine_parser.adjust_request(_req_with_tools)
         else:
-            _engine_req = _ENGINE_REQUEST
+            _engine_req = _req_with_tools
 
     previous_text = ""
     previous_tokens = None
@@ -2265,13 +2262,35 @@ def test_adjust_request_json_schema_with_tools_auto_grammar(
     assert "content? fcalls" not in grammar
 
 
-def test_adjust_request_text_auto_no_grammar(
+def test_adjust_request_text_no_tools_generates_no_tools_grammar(
     mistral_tool_parser: MistralToolParser,
 ) -> None:
-    """Text response with no tools and auto tool_choice needs no grammar, so
-    the engine must not treat the request as parser-constrained."""
+    """A text request with no tools normalizes tool_choice to 'none' (#65744),
+    so MistralParser emits a content-only (no-tools) grammar to prevent
+    special-token leakage."""
     request = _make_request(tools=None, tool_choice=None)
+    assert request.tool_choice == "none"
+
     result = mistral_tool_parser.adjust_request(request)
+    assert isinstance(result, ChatCompletionRequest)
+    assert result.structured_outputs is not None
+    assert isinstance(result.structured_outputs.grammar, str)
+    assert "body: content\n" in result.structured_outputs.grammar
+    assert "body: fcalls\n" not in result.structured_outputs.grammar
+    assert "content? fcalls" not in result.structured_outputs.grammar
+    assert result._grammar_from_parser is True
+
+
+def test_adjust_request_no_grammar_leaves_structured_outputs_none(
+    mistral_tool_parser: MistralToolParser,
+) -> None:
+    """When mistral-common returns no grammar, adjust_request must leave
+    structured_outputs unset and _grammar_from_parser False."""
+    request = _make_request(tools=None, tool_choice=None)
+    factory = mistral_tool_parser.model_tokenizer.grammar_factory
+    with patch.object(factory, "get_grammar_for_chat_request", return_value=None):
+        result = mistral_tool_parser.adjust_request(request)
+
     assert isinstance(result, ChatCompletionRequest)
     assert result.structured_outputs is None
     assert result._grammar_from_parser is False

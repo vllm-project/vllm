@@ -399,6 +399,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         uv pip install -r requirements/test/cpu.txt --torch-backend cpu; \
     fi
 
+# tests/test_cmake_utils.py invokes `cmake -P`; vllm-test-deps does not inherit
+# cmake from vllm-src (requirements/build/cpu.txt).
+COPY requirements/test/cmake.txt requirements/test/cmake.txt
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --require-hashes --no-deps -r requirements/test/cmake.txt
+
 ######################### DEV IMAGE #########################
 FROM vllm-src AS vllm-dev
 
