@@ -188,14 +188,13 @@ class FSOffloadingWorker(OffloadingWorker):
                 n_blks = min(capacity, g.group_size - dev_blk)
 
                 ops: list[FileOp] = []
+                ref_offset = 0
                 for d in range(g.n_data_refs):
                     base = g.dev_ptr_offset + d * g.group_size + dev_blk
                     blk_size = int(device_ptrs.sizes[base])
                     for b in range(n_blks):
                         idx = base + b
-                        file_offset = (
-                            d * self._blocks_per_file + file_blk_start + b
-                        ) * blk_size
+                        file_offset = ref_offset + (file_blk_start + b) * blk_size
                         ops.append(
                             FileOp(
                                 device_ptr=int(device_ptrs.ptrs[idx]),
@@ -204,6 +203,7 @@ class FSOffloadingWorker(OffloadingWorker):
                             )
                         )
                         total_bytes += int(device_ptrs.sizes[idx])
+                    ref_offset += self._blocks_per_file * blk_size
 
                 file_path = self._file_mapper.get_file_name(key)
                 file_ops.append((file_path, ops))
