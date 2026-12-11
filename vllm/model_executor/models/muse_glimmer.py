@@ -88,7 +88,7 @@ from vllm.multimodal.processing import (
 )
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
-from vllm.utils.math_utils import round_up
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 
@@ -130,10 +130,20 @@ def _get_canvas_with_most_tokens(
     max_tokens: int,
     factor: int,
     overrides: ImageDummyOptions | VideoDummyOptions | None = None,
+    hint_max_tokens: int | None = None,
 ) -> ImageSize:
-    if _has_size_hint(overrides):
-        side = factor * math.isqrt(max_tokens)
-        return ImageSize(width=side, height=side)
+    if overrides is not None and (overrides.width or overrides.height):
+        side = math.isqrt(hint_max_tokens or max_tokens)
+        width = min(cdiv(overrides.width, factor), side) if overrides.width else side
+        height = min(cdiv(overrides.height, factor), side) if overrides.height else side
+        if width * height > max_tokens:
+            if not overrides.height and width <= max_tokens:
+                height = max_tokens // width
+            elif not overrides.width and height <= max_tokens:
+                width = max_tokens // height
+            else:
+                width = height = math.isqrt(max_tokens)
+        return ImageSize(width=factor * width, height=factor * height)
     height = next(
         h for h in range(math.isqrt(max_tokens), 0, -1) if max_tokens % h == 0
     )
@@ -355,6 +365,7 @@ class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessing
             tokens_per_group,
             int(video_kwargs["patch_size"]) * int(video_kwargs["merge_size"]),
             video_options,
+            int(video_kwargs["max_video_frame_tokens"]),
         )
         return {
             "image": self._get_dummy_images(

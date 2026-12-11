@@ -443,3 +443,38 @@ def test_profile_follows_hf_resize_with_flat_and_scoped_kwargs():
     ]
 
     assert profiled == [1080]
+
+
+def test_profile_honors_rectangular_video_hint_at_short_context():
+    ctx = build_model_context(
+        MODEL_ID,
+        model_config_kwargs={"max_model_len": 432},
+        limit_mm_per_prompt={
+            "image": 0,
+            "video": {"count": 1, "num_frames": 6, "width": 336, "height": 252},
+        },
+    )
+    scheduler_config = SchedulerConfig(
+        max_model_len=432,
+        max_num_batched_tokens=432,
+        max_num_seqs=1,
+        is_encoder_decoder=False,
+    )
+    budget = MultiModalBudget(
+        VllmConfig(model_config=ctx.model_config, scheduler_config=scheduler_config),
+        MULTIMODAL_REGISTRY,
+        enable_cache=False,
+    )
+    processor = budget.processor
+    processed = processor(
+        processor.dummy_inputs.get_dummy_text({"video": 1}),
+        mm_items=processor.info.parse_mm_data({"video": [_video(6, 252, 336)]}),
+        hf_processor_mm_kwargs={},
+    )
+    merge_size = processor.info.get_hf_processor().video_processor.merge_size
+    profiled = [
+        int(item.get_data()["video_grid_thw"].prod()) // merge_size**2
+        for _, item in budget.get_dummy_encoder_profile_inputs()
+    ]
+
+    assert profiled == [processed["mm_placeholders"]["video"][0].get_num_embeds()]
