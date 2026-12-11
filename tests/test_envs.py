@@ -37,6 +37,26 @@ def test_nixl_side_channel_host_is_not_compile_factor(
     assert "VLLM_NIXL_SIDE_CHANNEL_HOST" not in envs.compile_factors()
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("VLLM_NIXL_SIDE_CHANNEL_PORT", "5601"),
+        ("VLLM_P2P_SIDE_CHANNEL_HOST", "10.0.0.20"),
+        ("VLLM_P2P_SIDE_CHANNEL_PORT", "5799"),
+        ("VLLM_EC_SIDE_CHANNEL_HOST", "10.0.0.30"),
+        ("VLLM_EC_SIDE_CHANNEL_PORT", "5801"),
+        ("VLLM_MOONCAKE_BOOTSTRAP_PORT", "8999"),
+        ("MOONCAKE_REQUESTER_LOCAL_HOSTNAME", "node-1"),
+    ],
+)
+def test_connector_network_envs_are_not_compile_factors(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+):
+    monkeypatch.setenv(name, value)
+
+    assert name not in envs.compile_factors()
+
+
 def test_api_key_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_API_KEY", "sk-super-secret")
 
