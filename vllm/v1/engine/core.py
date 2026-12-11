@@ -105,6 +105,7 @@ from vllm.v1.engine import (
     UtilityResult,
     checkpoint_resources,
 )
+from vllm.v1.engine.suffix_corpus import SuffixCorpusUpdates, get_suffix_corpus_capacity
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -215,6 +216,16 @@ class EngineCore:
             hash_block_size=hash_block_size,
         )
         self._initialize_effective_attention_block_size()
+        suffix_capacity = get_suffix_corpus_capacity(vllm_config)
+        self._suffix_corpus_updates = (
+            SuffixCorpusUpdates(
+                suffix_capacity,
+                vllm_config.model_config.max_model_len,
+                vllm_config.scheduler_config.max_num_seqs,
+            )
+            if suffix_capacity
+            else None
+        )
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
@@ -697,6 +708,16 @@ class EngineCore:
         interval = self.prefill_schedule_interval
         return interval > 1 and self.num_executed_steps % interval != 0
 
+    def add_suffix_corpus_entries(self, entries: object) -> None:
+        if self._suffix_corpus_updates is not None:
+            self._suffix_corpus_updates.append(entries)
+
+    def _schedule(self) -> SchedulerOutput:
+        output = self.scheduler.schedule(self._should_throttle_prefills())
+        if self._suffix_corpus_updates is not None:
+            output.suffix_corpus_entries = self._suffix_corpus_updates.take()
+        return output
+
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
 
@@ -707,7 +728,7 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
-        scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        scheduler_output = self._schedule()
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
@@ -786,7 +807,7 @@ class EngineCore:
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
-            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            scheduler_output = self._schedule()
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -2091,6 +2112,8 @@ class EngineCoreProc(EngineCore):
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
+        elif request_type == EngineCoreRequestType.SUFFIX_CORPUS:
+            self.add_suffix_corpus_entries(request)
         elif request_type == EngineCoreRequestType.UTILITY:
             client_idx, call_id, method_name, args = request
             if self._reject_utility_in_shutdown(client_idx, call_id, method_name):
@@ -2257,6 +2280,7 @@ class EngineCoreProc(EngineCore):
             data_parallel_rank=self.engine_index,
             max_num_seqs=scheduler_config.max_num_seqs,
             max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
+            suffix_corpus_capacity=get_suffix_corpus_capacity(self.vllm_config),
             instance_id=self.vllm_config.instance_id,
             supports_lora=self.vllm_config.lora_config is not None,
             supported_tasks=supported_tasks,

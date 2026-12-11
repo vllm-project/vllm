@@ -33,14 +33,14 @@ for output in outputs:
 Suffix decoding runs on the GPU and works with async scheduling. It builds on [`ngram_gpu`](n_gram.md):
 
 - Each request is matched against its own prompt and output using the longest matching suffix, up to `suffix_decoding_max_tree_depth` tokens, rather than a fixed n-gram window.
-- Responses of finished requests are kept in a GPU corpus (`suffix_decoding_corpus_tokens`, 1M tokens by default, oldest first out; `suffix_decoding_max_cached_requests: 0` disables it). Each step, every request looks up candidate positions in the corpus by its last 2 and last 4 tokens and extends them to the longest suffix match (so corpus matching needs `suffix_decoding_max_tree_depth` of at least 2); the continuation is chosen by how often each next token follows those matches.
+- Generated tokens that a frontend approves after finalizing a response are kept in a GPU corpus (`suffix_decoding_corpus_tokens`, 1M tokens by default, oldest first out; `suffix_decoding_max_cached_requests: 0` disables it). Canceled or failed requests and responses that match a stop string leave no corpus entry. Each step, every request looks up candidate positions in the corpus by its last 2 and last 4 tokens and extends them to the longest suffix match (so corpus matching needs `suffix_decoding_max_tree_depth` of at least 2); the continuation is chosen by how often each next token follows those matches.
 
 The longer match wins. The draft always has `num_speculative_tokens` tokens; slots without a match are filled with the last sampled token. Without adaptive verification (below), every slot is verified, so keep `num_speculative_tokens` moderate (the default is `8`). `suffix_decoding_max_spec_factor` and `suffix_decoding_min_token_prob` are deprecated and have no effect.
 
 Seeded sampling isn't reproducible with suffix decoding: drafts come from previously finished requests, and with adaptive verification the number of verified slots depends on the batch. For reproducible seeded sampling, set `suffix_decoding_corpus_tokens: 0` and leave adaptive verification off.
 
 !!! warning "The corpus is shared"
-    The corpus holds responses from all requests, whatever their `cache_salt` or LoRA adapter, and any request can draft from it. Drafts never change the output distribution, but how many are accepted shows in decode speed. Where requests must not influence each other, set `suffix_decoding_corpus_tokens: 0`.
+    All requests on the same engine can draft from the corpus, regardless of `cache_salt` or LoRA adapter. With lossless verification, drafts preserve the output distribution, though draft acceptance affects decode speed. The frontend can approve output only at its own boundary. If a separate service filters or withholds responses, or requests must otherwise remain independent, set `suffix_decoding_corpus_tokens: 0`.
 
 ## Adaptive verification
 

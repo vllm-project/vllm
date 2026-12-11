@@ -192,6 +192,9 @@ pub struct EngineCoreReadyResponse {
     /// handler; `None` for generation models and engines that predate it.
     #[serde(default)]
     pub pooling_task: Option<PoolingTask>,
+    /// Maximum token capacity for frontend-approved suffix corpus entries.
+    #[serde(default)]
+    pub suffix_corpus_capacity: usize,
 }
 
 impl EngineCoreReadyResponse {

@@ -8,16 +8,14 @@ Extends the n-gram speculator with the two parts of SuffixDecoding
 * Variable-length matching: drafts continue the occurrence whose preceding
   tokens match the longest suffix of the request's history (up to
   `suffix_decoding_max_tree_depth`), instead of a fixed n-gram window.
-* Cross-request memory: responses of finished requests are appended to a
+* Cross-request memory: frontend-approved responses are appended to a
   device-resident token corpus. A hash index keyed on the last 2 and last 4
   tokens gives candidate positions, and each candidate is extended to the
   longest suffix match, so the index is only an entry point for suffix
   matching.
 
-The propose path never synchronizes with the host. Ingestion reads token
-history and lengths directly from `RequestState` and processes finished
-requests in sorted id order; index updates are order-independent, so every
-TP rank holds an identical corpus without any collective.
+The propose path never synchronizes with the host. Every TP rank receives
+the same ordered entries, and ingestion uses no collectives.
 """
 
 from __future__ import annotations
@@ -34,8 +32,6 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
@@ -49,8 +45,6 @@ _HASH_MUL = 0x9E3779B97F4A7C15 - (1 << 64)
 # last _BUCKET_SLOTS documents that contain the bucket's key tokens. Entries
 # pack (document sequence number << 32 | corpus position).
 _BUCKET_SLOTS = 8
-# Prompt tokens stored ahead of each response (longest hash key length - 1).
-_PROMPT_CONTEXT = 3
 _INGEST_BLOCK = 1024
 # Adaptive verification: acceptance is tracked per (draft source, match-length
 # bucket, position). Match lengths 1-6 get their own bucket, then 7-10, 11-20
@@ -395,11 +389,9 @@ def _suffix_observe_kernel(
 
 @triton.jit(do_not_specialize=["num_docs"])
 def _suffix_ingest_kernel(
-    token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
-    token_ids_stride,
-    docs_ptr,  # *int32  [F, 2]  (slot, start) of finished requests, sorted
+    token_ids_ptr,  # *int32  [total_tokens]
+    offsets_ptr,  # *int64  [num_docs + 1]
     num_docs,
-    total_len_ptr,  # *int32  [max_num_reqs]
     corpus_ptr,  # *int32  [corpus_len]
     corpus_len,
     head_ptr,  # *int64  [1]  next write offset
@@ -412,7 +404,7 @@ def _suffix_ingest_kernel(
     SLOTS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Append finished responses to the corpus ring and index them, with one
+    """Append responses to the corpus ring and index them, with one
     program per (document, block).
 
     Documents are placed one after another. A document that does not fit
@@ -428,22 +420,14 @@ def _suffix_ingest_kernel(
     f = tl.program_id(0).to(tl.int64)
     blk = tl.program_id(1).to(tl.int64)
     cap = tl.cast(corpus_len, tl.int64)
-    req = tl.load(docs_ptr + 2 * f).to(tl.int64)
-    end = tl.load(total_len_ptr + req).to(tl.int64)
-    # Keep the newest cap - 1 tokens of an over-long response.
-    start = tl.maximum(tl.load(docs_ptr + 2 * f + 1).to(tl.int64), end - (cap - 1))
-    n = tl.maximum(end - start, 0)
+    start = tl.load(offsets_ptr + f)
+    n = tl.load(offsets_ptr + f + 1) - start
     # Block 0 also writes the separator.
     if (blk > 0) & (blk * BLOCK >= n):
         return
     head = tl.load(head_ptr)
     for i in range(f):
-        req_i = tl.load(docs_ptr + 2 * i).to(tl.int64)
-        end_i = tl.load(total_len_ptr + req_i).to(tl.int64)
-        start_i = tl.maximum(
-            tl.load(docs_ptr + 2 * i + 1).to(tl.int64), end_i - (cap - 1)
-        )
-        n_i = tl.maximum(end_i - start_i, 0)
+        n_i = tl.load(offsets_ptr + i + 1) - tl.load(offsets_ptr + i)
         head = tl.where(head + n_i + 1 > cap, 0, head) + n_i + 1
     head = tl.where(head + n + 1 > cap, 0, head)
     doc_seq = tl.load(doc_seq_ptr) + f
@@ -456,12 +440,7 @@ def _suffix_ingest_kernel(
     keep_sep = sep >= 0
     later = head + n + 1
     for g in range(f + 1, num_docs):
-        req_g = tl.load(docs_ptr + 2 * g).to(tl.int64)
-        end_g = tl.load(total_len_ptr + req_g).to(tl.int64)
-        start_g = tl.maximum(
-            tl.load(docs_ptr + 2 * g + 1).to(tl.int64), end_g - (cap - 1)
-        )
-        n_g = tl.maximum(end_g - start_g, 0)
+        n_g = tl.load(offsets_ptr + g + 1) - tl.load(offsets_ptr + g)
         later = tl.where(later + n_g + 1 > cap, 0, later)
         # Document g and its separator occupy [later, later + n_g].
         keep = keep & ((pos < later) | (pos > later + n_g))
@@ -473,7 +452,7 @@ def _suffix_ingest_kernel(
             tl.store(head_out_ptr, sep + 1)
             tl.store(doc_seq_out_ptr, doc_seq + 1)
 
-    row = token_ids_ptr + req * token_ids_stride + start
+    row = token_ids_ptr + start
     tl.store(corpus_ptr + pos, tl.load(row + j, mask=m), mask=keep)
     # Index each position j under its preceding 2 and 4 tokens, when they lie
     # in the document. Entries order by (document, position), so atomic_max
@@ -624,28 +603,23 @@ class SuffixSpeculator(BaseSpeculator):
     def capture(self) -> None:
         return None
 
-    def on_requests_finished(self, finished_req_ids: Iterable[str]) -> None:
-        """Add finished responses to the corpus before their slots are freed."""
-        if not self.has_corpus:
+    def ingest_corpus_entries(self, entries: list[list[int]]) -> None:
+        # Leave space for a separator even when the response fills the ring.
+        max_entry_len = self.corpus_len - 1
+        if max_entry_len <= 0:
             return
-        req_states = self.req_states
-        # Sorted so every TP rank ingests documents in the same order. Starts
-        # come from the host copy of prompt_len: the device-visible copy is
-        # republished every step and may be reused for a new request before
-        # this kernel runs.
-        docs = []
-        for req_id in sorted(finished_req_ids):
-            slot = req_states.req_id_to_index.get(req_id)
-            if slot is None:
+        tokens: list[int] = []
+        offsets = [0]
+        longest = 0
+        for entry in entries:
+            if not entry:
                 continue
-            # Keep the prompt's last few tokens (typically the chat template's
-            # assistant header) so the first response tokens are indexed by
-            # the tokens that precede them.
-            start = max(int(req_states.prompt_len.np[slot]) - _PROMPT_CONTEXT, 0)
-            docs += [slot, start]
-        if not docs:
+            tokens.extend(entry[-max_entry_len:])
+            longest = max(longest, len(tokens) - offsets[-1])
+            offsets.append(len(tokens))
+        num_docs = len(offsets) - 1
+        if not num_docs:
             return
-        num_docs = len(docs) // 2
         if self.num_docs + num_docs >= 1 << 31:
             # Index entries pack doc_seq into 31 bits; start a new index (the
             # corpus tokens stay, only their entries are dropped).
@@ -653,16 +627,12 @@ class SuffixSpeculator(BaseSpeculator):
             self.doc_seq.zero_()
             self.num_docs = 0
         self.num_docs += num_docs
-        docs_gpu = async_tensor_h2d(docs, self.device, torch.int32)
-        token_ids = self.req_states.all_token_ids.gpu
-        _suffix_ingest_kernel[
-            (num_docs, triton.cdiv(self.max_model_len, _INGEST_BLOCK))
-        ](
-            token_ids,
-            token_ids.stride(0),
-            docs_gpu,
+        tokens_gpu = async_tensor_h2d(tokens, self.device, torch.int32)
+        offsets_gpu = async_tensor_h2d(offsets, self.device, torch.int64)
+        _suffix_ingest_kernel[(num_docs, triton.cdiv(longest, _INGEST_BLOCK))](
+            tokens_gpu,
+            offsets_gpu,
             num_docs,
-            req_states.total_len.gpu,
             self.corpus,
             self.corpus_len,
             self.corpus_head,

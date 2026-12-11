@@ -4602,6 +4602,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("kv_cache_metrics");
     legacy_ready.as_object_mut().unwrap().remove("supported_tasks");
     legacy_ready.as_object_mut().unwrap().remove("pooling_task");
+    legacy_ready.as_object_mut().unwrap().remove("suffix_corpus_capacity");
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
@@ -4613,6 +4614,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.device_type.is_none());
     assert!(legacy_ready.kv_connectors.is_empty());
     assert!(!legacy_ready.kv_cache_metrics);
+    assert_eq!(legacy_ready.suffix_corpus_capacity, 0);
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
     assert!(legacy_ready.supported_tasks.is_empty());
     assert!(legacy_ready.pooling_task.is_none());
@@ -4638,6 +4640,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         ["NixlConnector", "OffloadingConnector"]
     );
     assert!(ready_response.kv_cache_metrics);
+    assert_eq!(ready_response.suffix_corpus_capacity, 1024);
     assert_eq!(ready_response.kv_cache_device(), "CPU");
     let cuda_ready = EngineCoreReadyResponse {
         device_type: Some("cuda".to_string()),

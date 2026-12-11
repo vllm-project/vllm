@@ -93,6 +93,7 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         kv_cache_metrics: false,
         supported_tasks: vec![GenerationTask::Generate.into()],
         pooling_task: None,
+        suffix_corpus_capacity: 0,
     }
 }
 

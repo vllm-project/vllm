@@ -10,6 +10,8 @@ import numpy as np
 import prometheus_client
 import pytest
 import torch
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import TokenizersBackend
 
 from tests.v1.engine.utils import (
     NUM_PROMPT_LOGPROBS_UNDER_TEST,
@@ -57,6 +59,90 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import SamplingMaskLists
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize(
+    ("finish_reason", "stop", "initial", "tail", "expected"),
+    [
+        (FinishReason.LENGTH, [], [1], [2, 3, 6], [2, 3, 6]),
+        (FinishReason.STOP, [], [1], [2, 3, 5], [1, 2, 3]),
+        (FinishReason.LENGTH, ["or"], [1], [2, 3, 6], None),
+        (FinishReason.LENGTH, [], [1], [2, 3, 5], None),
+        (FinishReason.ABORT, [], [1], [2, 3, 6], None),
+        (FinishReason.ERROR, [], [1], [2, 3, 6], None),
+        # Echo-only completions can sample one internal token to obtain logprobs.
+        (FinishReason.LENGTH, [], [], [1], None),
+    ],
+)
+def test_suffix_corpus_entry_requires_finalized_visible_tokens(
+    queued: bool,
+    finish_reason: FinishReason,
+    stop: list[str],
+    initial: list[int],
+    tail: list[int],
+    expected: list[int] | None,
+) -> None:
+    backend = Tokenizer(
+        models.WordLevel(
+            vocab={
+                "<unk>": 0,
+                "hello": 1,
+                "world": 2,
+                "again": 3,
+                "prompt": 4,
+                "<eos>": 5,
+                "today": 6,
+            },
+            unk_token="<unk>",
+        )
+    )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = TokenizersBackend(
+        tokenizer_object=backend, eos_token="<eos>", unk_token="<unk>"
+    )
+    output_processor = OutputProcessor(
+        tokenizer, collect_stats=False, suffix_corpus_capacity=3
+    )
+    output_kind = RequestOutputKind.DELTA if queued else RequestOutputKind.FINAL_ONLY
+    request = EngineCoreRequest(
+        request_id="request-internal",
+        external_req_id="request",
+        prompt_token_ids=[4],
+        mm_features=None,
+        sampling_params=SamplingParams(
+            output_kind=output_kind, stop=stop, max_tokens=len(initial) + len(tail)
+        ),
+        pooling_params=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    queue = RequestOutputCollector(output_kind, request.request_id) if queued else None
+    output_processor.add_request(request, "prompt", queue=queue)
+    partial = output_processor.process_outputs(
+        [EngineCoreOutput(request.request_id, initial)]
+    )
+    assert partial.suffix_corpus_entries == []
+    if queue is not None:
+        assert queue.suffix_corpus_entry is None
+        delta = queue.get_nowait()
+        assert delta is not None and not delta.finished
+
+    terminal = output_processor.process_outputs(
+        [EngineCoreOutput(request.request_id, tail, finish_reason=finish_reason)],
+        engine_index=7,
+    )
+    if queue is None:
+        assert terminal.suffix_corpus_entries == (
+            [] if expected is None else [expected]
+        )
+    else:
+        assert terminal.suffix_corpus_entries == []
+        assert queue.suffix_corpus_entry == (
+            None if expected is None else (7, expected)
+        )
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
