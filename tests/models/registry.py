@@ -241,6 +241,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "BailingMoeV3ForCausalLM": _HfExamplesInfo(
         "inclusionAI/Ling-3.0-flash", trust_remote_code=True
     ),
+    "BasilForBlockDiffusion": _HfExamplesInfo("Rhine-AI/basil-1b"),
     "BeamForCausalLM": _HfExamplesInfo(
         "reflection/Beam-1.0-501B-A23B-NVFP4",
         is_available_online=False,

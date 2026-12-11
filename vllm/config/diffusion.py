@@ -2,16 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configuration for discrete diffusion (dLLM) models."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import Field
 
 from vllm.config.utils import config
 
+if TYPE_CHECKING:
+    from vllm.sampling_params import SamplingParams
+
 
 @config
 class DiffusionModelOptions:
     """Base class for model-specific `DiffusionConfig.model_options`."""
+
+    def validate_request(self, params: "SamplingParams") -> None:
+        """Reject request options the model's sampler does not support."""
 
 
 @config

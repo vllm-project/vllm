@@ -166,6 +166,31 @@ def _trtllm(q, k_cache, v_cache, seg, scale):
     return torch.where(token_causal[:, None, None], run(True), run(False))
 
 
+def _triton(q, k_cache, v_cache, seg, scale):
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+
+    out = torch.empty_like(q)
+    unified_attention(
+        q=q,
+        k=k_cache,
+        v=v_cache,
+        out=out,
+        cu_seqlens_q=seg.query_start_loc,
+        max_seqlen_q=seg.max_query_len,
+        seqused_k=seg.seq_lens,
+        max_seqlen_k=seg.max_seq_len,
+        softmax_scale=scale,
+        causal=seg.causal,
+        window_size=(-1, -1),
+        block_table=seg.block_table_tensor,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=1.0,
+        v_descale=1.0,
+    )
+    return out
+
+
 # (sequence length, query length, inclusive blocks)
 REQS = [
     (700, 700, [(0, 499), (500, 699)]),
@@ -177,14 +202,17 @@ REQS = [
 
 
 @pytest.mark.parametrize("ranged_only", [False, True])
-def test_segments_match_reference(ranged_only):
+@pytest.mark.parametrize("backend", ["triton", "fa4_or_trtllm"])
+def test_segments_match_reference(backend, ranged_only):
     cuda = current_platform.is_cuda()
-    if cuda and current_platform.is_device_capability_family(90):
+    if cuda and backend == "triton":
+        attention = _triton
+    elif cuda and current_platform.is_device_capability_family(90):
         attention = _fa4
     elif cuda and current_platform.is_device_capability_family(100):
         attention = _trtllm
     else:
-        pytest.skip("doc range segments run on SM90 (FA4) and SM100 (trtllm-gen)")
+        pytest.skip("doc range segments run on CUDA (Triton), SM90 and SM100")
     torch.manual_seed(0)
     dev = "cuda"
     page, num_heads, num_kv_heads, head_dim = 64, 8, 2, 512

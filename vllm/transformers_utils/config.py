@@ -220,6 +220,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     lfm3_audio="Lfm3AudioConfig",
     lfm3_omni="Lfm3OmniConfig",
     lfm3_vl="Lfm3VlConfig",
+    basil_duodit="BasilConfig",
     nemotron_labs_diffusion="NemotronLabsDiffusionConfig",
     midashenglm="MiDashengLMConfig",
     minicpm5_moe="MiniCPM5MoEConfig",

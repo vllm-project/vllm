@@ -4,6 +4,7 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import _SAMPLING_EPS
 
@@ -13,8 +14,8 @@ if TYPE_CHECKING:
 
 def validate_diffusion_sampling_params(
     params: "SamplingParams",
+    diffusion_config: DiffusionConfig | None,
     *,
-    canvas_length: int | None,
     vocab_size: int,
 ) -> None:
     """Validate request options and normalize one-canvas reads at admission.
@@ -36,6 +37,11 @@ def validate_diffusion_sampling_params(
             "bad_words, and allowed_token_ids sampling parameters "
             "are not yet supported with diffusion models."
         )
+    canvas_length = None
+    if diffusion_config is not None:
+        canvas_length = diffusion_config.canvas_length
+        if isinstance(diffusion_config.model_options, DiffusionModelOptions):
+            diffusion_config.model_options.validate_request(params)
 
     extra = params.extra_args
     if not extra:

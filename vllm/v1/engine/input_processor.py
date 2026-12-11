@@ -198,11 +198,7 @@ class InputProcessor:
                 # the ids and the read-only normalisation are still checked.
                 validate_diffusion_sampling_params(
                     params,
-                    canvas_length=(
-                        self.diffusion_config.canvas_length
-                        if self.diffusion_config is not None
-                        else None
-                    ),
+                    self.diffusion_config,
                     vocab_size=self.model_config.get_vocab_size(),
                 )
 

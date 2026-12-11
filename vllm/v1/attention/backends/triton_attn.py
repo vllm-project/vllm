@@ -31,6 +31,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import (
+    build_doc_range_segments,
     compute_mm_prefix_range_tensor,
     get_num_attention_heads_from_layers,
     set_triton_ptr_range,
@@ -107,6 +108,11 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
         self.block_size = kv_cache_spec.block_size
+        layers = vllm_config.compilation_config.static_forward_context
+        self.use_doc_segments = any(
+            getattr(layers.get(name), "doc_range_segments", False)
+            for name in layer_names
+        )
 
         model_config = vllm_config.model_config
         # Compatible with models with non-uniform per-layer head counts.
@@ -244,6 +250,10 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> TritonAttentionMetadata:
+        if self.use_doc_segments and (
+            doc_segments := build_doc_range_segments(common_attn_metadata)
+        ):
+            common_attn_metadata = doc_segments
         num_reqs = common_attn_metadata.num_reqs
         num_actual_tokens = common_attn_metadata.num_actual_tokens
         max_query_len = common_attn_metadata.max_query_len

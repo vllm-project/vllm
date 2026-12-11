@@ -1,0 +1,670 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Basil: a uniform-state block-diffusion LM.
+
+A DiT backbone conditioned on the noise level, whose middle layers loop from a
+fresh noise state. Each 32-token block starts as uniform noise and is decoded
+one token per denoising pass, every pass feeding its latent into the next.
+"""
+
+import math
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
+from types import SimpleNamespace
+from typing import Any, cast
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from vllm.compilation.decorators import support_torch_compile
+from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.logger import init_logger
+from vllm.model_executor.layers.activation import get_act_fn
+from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from vllm.sequence import IntermediateTensors
+from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
+from vllm.v1.worker.gpu.sample.penalties import use_penalty
+from vllm.v1.worker.gpu.states import RequestState
+
+from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+
+logger = init_logger(__name__)
+
+
+def _modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor):
+    return x * (1 + scale) + shift
+
+
+class BasilMLP(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        hidden_dim: int,
+        quant_config: QuantizationConfig | None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        self.fc1 = ColumnParallelLinear(
+            dim, hidden_dim, quant_config=quant_config, prefix=f"{prefix}.fc1"
+        )
+        self.act = get_act_fn("gelu_pytorch_tanh")
+        self.fc2 = RowParallelLinear(
+            hidden_dim, dim, quant_config=quant_config, prefix=f"{prefix}.fc2"
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x, _ = self.fc1(x)
+        x, _ = self.fc2(self.act(x))
+        return x
+
+
+class BasilBlock(nn.Module):
+    """adaLN-modulated attention and MLP with gated residuals."""
+
+    def __init__(
+        self,
+        config: Any,
+        quant_config: QuantizationConfig | None,
+        prefix: str = "",
+    ) -> None:
+        super().__init__()
+        dim = config.dim
+        tp_size = get_tensor_model_parallel_world_size()
+        self.q_size = config.n_heads // tp_size * config.head_dim
+        self.norm1 = nn.LayerNorm(dim, bias=False)
+        self.attn_qkv = QKVParallelLinear(
+            dim,
+            config.head_dim,
+            config.n_heads,
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.attn_qkv",
+        )
+        self.attn_out = RowParallelLinear(
+            dim,
+            dim,
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.attn_out",
+        )
+        self.norm2 = nn.LayerNorm(dim, bias=False)
+        self.mlp = BasilMLP(
+            dim, config.intermediate_size, quant_config, prefix=f"{prefix}.mlp"
+        )
+        self.adaLN_modulation = nn.Linear(config.cond_dim, 6 * dim)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        c: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb: nn.Module,
+        attn: Attention,
+    ) -> torch.Tensor:
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            self.adaLN_modulation(c).chunk(6, dim=-1)
+        )
+        qkv, _ = self.attn_qkv(_modulate(self.norm1(x), shift_msa, scale_msa))
+        q, k, v = qkv.split(self.q_size, dim=-1)
+        q, k = rotary_emb(positions, q, k)
+        out, _ = self.attn_out(attn(q, k, v))
+        x = x + gate_msa * out
+        return x + gate_mlp * self.mlp(_modulate(self.norm2(x), shift_mlp, scale_mlp))
+
+
+class BasilTimestepEmbedder(nn.Module):
+    """Sinusoidal features of the noise level, cos first, through an MLP."""
+
+    def __init__(self, cond_dim: int, num_freqs: int = 128) -> None:
+        super().__init__()
+        self.mlp = nn.Sequential(
+            OrderedDict(
+                fc1=nn.Linear(2 * num_freqs, cond_dim),
+                act=nn.SiLU(),
+                fc2=nn.Linear(cond_dim, cond_dim),
+            )
+        )
+        freqs = torch.arange(num_freqs, dtype=torch.float32) / num_freqs
+        self.register_buffer(
+            "freqs", torch.exp(-math.log(10000) * freqs), persistent=False
+        )
+
+    def forward(self, sigma: torch.Tensor) -> torch.Tensor:
+        args = sigma[:, None] * self.freqs
+        features = torch.cat([args.cos(), args.sin()], dim=-1)
+        return self.mlp(features.to(self.mlp.fc1.weight.dtype))
+
+
+class BasilFinalNorm(nn.Module):
+    def __init__(self, dim: int, cond_dim: int) -> None:
+        super().__init__()
+        self.norm_final = nn.LayerNorm(dim, bias=False)
+        self.adaLN_modulation = nn.Linear(cond_dim, 2 * dim)
+
+    def forward(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+        shift, scale = self.adaLN_modulation(c).chunk(2, dim=-1)
+        return _modulate(self.norm_final(x), shift, scale)
+
+
+class BasilDiagonalWrite(nn.Module):
+    """Gated per-channel write of the prelude state into the looped stream."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.proj = nn.Linear(dim, dim, bias=False)
+        self.log_rate = nn.Parameter(torch.empty(dim))
+        self.gate = nn.Parameter(torch.empty(dim))
+
+    def forward(self, z: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        delta = F.softplus(self.gate)
+        return torch.exp(-delta * self.log_rate.exp()) * z + delta * self.proj(v)
+
+
+@support_torch_compile
+class BasilBackbone(nn.Module):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        config = vllm_config.model_config.hf_config
+        quant_config = vllm_config.quant_config
+        loop = config.loop_layers
+        if not (
+            loop
+            and config.loophole
+            and config.loop_state_init == "noise"
+            and config.loop_input_injection == "prelude"
+            and not getattr(config, "loop_iter_conditioning", False)
+        ):
+            raise ValueError(
+                "vLLM supports Basil checkpoints whose loop starts from noise, "
+                "is written from the prelude, and uses loopholing."
+            )
+        # Layers before the loop run once, the loop body runs
+        # loop_inference_loops times, and the layers after it run once.
+        self.loop_start = loop[0]
+        self.schedule = [
+            *range(loop[0]),
+            *list(range(loop[0], loop[-1] + 1)) * config.loop_inference_loops,
+            *range(loop[-1] + 1, config.n_layers),
+        ]
+
+        self.tok_embeddings = VocabParallelEmbedding(
+            config.vocab_size, config.dim, prefix=f"{prefix}.tok_embeddings"
+        )
+        self.sigma_map = BasilTimestepEmbedder(config.cond_dim)
+        self.rotary_emb = get_rope(
+            config.head_dim,
+            max_position=config.max_position_embeddings,
+            rope_parameters=config.rope_parameters,
+        )
+        self.layers = nn.ModuleList(
+            BasilBlock(config, quant_config, prefix=f"{prefix}.layers.{i}")
+            for i in range(config.n_layers)
+        )
+        # Each executed layer has its own KV cache: a looped layer sees a
+        # different hidden state on every pass.
+        num_heads = config.n_heads // get_tensor_model_parallel_world_size()
+        self.attn = nn.ModuleList(
+            Attention(
+                num_heads,
+                config.head_dim,
+                config.head_dim**-0.5,
+                cache_config=vllm_config.cache_config,
+                quant_config=quant_config,
+                prefix=f"{prefix}.attn.{i}",
+            )
+            for i in range(len(self.schedule))
+        )
+        for attn in self.attn:
+            # Prompts attend block-causally; see BasilModelState.prepare_attn.
+            attn.doc_range_segments = True
+        self.loop_write = BasilDiagonalWrite(config.dim)
+        self.loophole_norm = nn.LayerNorm(config.dim, bias=False)
+        self.norm = BasilFinalNorm(config.dim, config.cond_dim)
+        self.output = ParallelLMHead(
+            config.vocab_size,
+            config.dim,
+            quant_config=quant_config,
+            prefix=f"{prefix}.output",
+        )
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.tok_embeddings(input_ids)
+
+    def conditioning(self, sigma: torch.Tensor) -> torch.Tensor:
+        return F.silu(self.sigma_map(sigma))
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        sigma: torch.Tensor,
+        loop_noise: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return the latent: the hidden state before the final norm."""
+        x = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
+        c = self.conditioning(sigma)
+        prelude = None
+        for attn, i in zip(self.attn, self.schedule):
+            if i == self.loop_start:
+                if prelude is None:
+                    prelude, x = x, loop_noise
+                x = self.loop_write(x, prelude)
+            x = self.layers[i](x, c, positions, self.rotary_emb, attn)
+        return x
+
+
+class BasilForBlockDiffusion(nn.Module):
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_substr={
+            "tok_embeddings.embedding": "tok_embeddings.weight",
+            "mlp.0.": "mlp.fc1.",
+            "mlp.2.": "mlp.fc2.",
+            "rotary_emb.inv_freq": None,
+        }
+    )
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        self.config = vllm_config.model_config.hf_config
+        self.backbone = BasilBackbone(
+            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "backbone")
+        )
+        self.logits_processor = LogitsProcessor(self.config.vocab_size)
+
+    def get_model_state_cls(self) -> type[ModelState]:
+        return BasilModelState
+
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.backbone.embed_input_ids(input_ids)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        *,
+        sigma: torch.Tensor,
+        loop_noise: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.backbone(input_ids, positions, inputs_embeds, sigma, loop_noise)
+
+    def compute_logits(
+        self, hidden_states: torch.Tensor, sigma: torch.Tensor | None = None
+    ) -> torch.Tensor | None:
+        """Logits of latents at noise level `sigma`, clean (0) by default."""
+        if sigma is None:
+            sigma = hidden_states.new_zeros(hidden_states.shape[0], dtype=torch.float32)
+        normed = self.backbone.norm(hidden_states, self.backbone.conditioning(sigma))
+        return self.logits_processor(self.backbone.output, normed)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+
+class BasilDecodeStates:
+    """Per-slot state of the block being decoded."""
+
+    def __init__(
+        self, max_num_reqs: int, config: Any, dtype: torch.dtype, device: torch.device
+    ) -> None:
+        cl = config.block_size
+        self.canvas_length = cl
+        self.vocab_size = config.vocab_size
+        self.canvas = torch.zeros(max_num_reqs, cl, dtype=torch.int64, device=device)
+        self.frozen = torch.zeros(max_num_reqs, cl, dtype=torch.bool, device=device)
+        self.step = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
+        self.is_commit = torch.zeros(max_num_reqs, dtype=torch.bool, device=device)
+        # The last denoising pass's normed latent, added to the next one's input.
+        self.loophole = torch.zeros(
+            max_num_reqs, cl, config.dim, dtype=dtype, device=device
+        )
+        # Pass s denoises at t = 1 - s / cl; the reference feeds sigma as bf16.
+        t = torch.linspace(1.0, 0.0, cl + 1, dtype=torch.float32, device=device)
+        alpha = config.noise_eps + (1 - config.noise_eps) * (1 - t)
+        self.sigma_table = (-alpha.log()).to(torch.bfloat16).float()
+
+    def sigma(self, slots: torch.Tensor) -> torch.Tensor:
+        """Noise level of each slot's next pass; a commit pass is clean."""
+        return torch.where(
+            self.is_commit[slots], 0.0, self.sigma_table[self.step[slots]]
+        )
+
+    def reset(self, slots: torch.Tensor) -> None:
+        """Start a new block of uniform noise with no position frozen."""
+        self.canvas[slots] = torch.randint_like(self.canvas[slots], self.vocab_size)
+        self.frozen[slots] = False
+        self.step[slots] = 0
+        self.is_commit[slots] = False
+        self.loophole[slots] = 0
+
+
+class BasilModelState(ModelState):
+    """Stepwise block decoding of Basil.
+
+    The prefill writes the prompt's KV and seeds a canvas of uniform noise.
+    Each denoising pass reruns the canvas at its noise level and freezes its
+    most confident open position to the argmax token; once every position is
+    frozen, a clean pass writes the block's KV and emits it.
+    """
+
+    num_new_sampled_tokens_per_step: int = 0
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        model: nn.Module,
+        encoder_cache: Any,
+        device: torch.device,
+    ) -> None:
+        super().__init__(vllm_config, model, encoder_cache, device)
+        config = self.model_config.hf_config
+        self.canvas_length = config.block_size
+        self.noise_std = config.dim**-0.5
+        self.states = BasilDecodeStates(self.max_num_reqs, config, self.dtype, device)
+        # Persistent so that CUDA graphs read each step's values.
+        shape = (self.max_num_tokens, config.dim)
+        self.inputs_embeds = torch.zeros(shape, dtype=self.dtype, device=device)
+        self.loop_noise = torch.zeros(shape, dtype=self.dtype, device=device)
+        self.sigma = torch.zeros(
+            self.max_num_tokens, dtype=torch.float32, device=device
+        )
+
+    def get_additional_cg_support(self) -> tuple[AttentionCGSupport, str | None]:
+        # A FULL graph applies no block ranges; uniform batches need none.
+        return AttentionCGSupport.UNIFORM_BATCH, type(self).__name__
+
+    def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
+        model = cast(BasilForBlockDiffusion, self.model)
+        return BasilStepwiseSampler(
+            model.compute_logits,
+            model.backbone.loophole_norm,
+            self.states,
+            sampler.req_states.draft_tokens,
+        ), None
+
+    def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # The sampler needs the latents and projects them at their own sigma.
+        return hidden_states
+
+    def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
+        sampler.profile_run(hidden_states)
+        return True
+
+    def prepare_inputs_embeds(
+        self,
+        scheduled_encoder_inputs: dict[str, list[int]],
+        input_batch: InputBatch,
+        req_states: RequestState,
+    ) -> torch.Tensor | None:
+        return None
+
+    def prepare_inputs(
+        self, input_batch: InputBatch, req_states: RequestState
+    ) -> dict[str, Any]:
+        num_tokens = input_batch.num_tokens
+        inputs = self.prepare_dummy_inputs(
+            input_batch.num_reqs, input_batch.num_tokens_after_padding
+        )
+        embeds, sigma = inputs["inputs_embeds"], inputs["sigma"]
+        embeds[:num_tokens] = self.model.embed_input_ids(
+            input_batch.input_ids[:num_tokens]
+        )
+        sigma.zero_()
+        # The loop starts from fresh N(0, 1/dim) noise on every pass.
+        inputs["loop_noise"].normal_(std=self.noise_std)
+        if input_batch.num_draft_tokens:
+            # The canvas tokens are exactly the logits rows.
+            n = int(input_batch.cu_num_logits_np[input_batch.num_reqs])
+            rows = input_batch.logits_indices[:n]
+            slots = input_batch.expanded_idx_mapping[:n]
+            embeds[rows] += self.states.loophole[
+                slots, input_batch.expanded_local_pos[:n]
+            ]
+            sigma[rows] = self.states.sigma(slots)
+        return inputs
+
+    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        return {
+            "inputs_embeds": self.inputs_embeds[:num_tokens],
+            "sigma": self.sigma[:num_tokens],
+            "loop_noise": self.loop_noise[:num_tokens],
+        }
+
+    def prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[Any]],
+        kv_cache_config: Any,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+    ) -> dict[str, Any]:
+        assert ubatch_idx == 0, "DBO is not supported"
+        if cudagraph_mode == CUDAGraphMode.FULL:
+            num_reqs = input_batch.num_reqs_after_padding
+            num_tokens = input_batch.num_tokens_after_padding
+        else:
+            num_reqs = input_batch.num_reqs
+            num_tokens = input_batch.num_tokens
+        return build_attn_metadata(
+            attn_groups=attn_groups,
+            num_reqs=num_reqs,
+            num_tokens=num_tokens,
+            query_start_loc_gpu=input_batch.query_start_loc,
+            query_start_loc_cpu=torch.from_numpy(input_batch.query_start_loc_np),
+            max_query_len=int(input_batch.num_scheduled_tokens.max()),
+            seq_lens=input_batch.seq_lens,
+            max_seq_len=self.max_model_len,
+            block_tables=block_tables,
+            slot_mappings=slot_mappings,
+            kv_cache_config=kv_cache_config,
+            seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+            mm_req_doc_ranges=block_ranges(
+                input_batch.prefill_len_np[: input_batch.num_reqs],
+                input_batch.is_prefilling_np[: input_batch.num_reqs],
+                self.canvas_length,
+                self.max_model_len,
+            ),
+            causal=False,
+        )
+
+
+def block_ranges(
+    prefill_lens: np.ndarray,
+    is_prefilling: np.ndarray,
+    block_size: int,
+    max_model_len: int,
+) -> dict[int, list[tuple[int, int]]] | None:
+    """Bidirectional blocks of a step that prefills a multi-block prompt.
+
+    A prompt attends block-causally on a grid of `block_size` blocks that ends
+    where the prompt ends, as if left-padded to whole blocks; a canvas is one
+    block. A step without a multi-block prompt needs no ranges.
+    """
+    if not (is_prefilling & (prefill_lens > block_size)).any():
+        return None
+    ranges = {}
+    for i, (n, prefilling) in enumerate(zip(prefill_lens.tolist(), is_prefilling)):
+        starts = range(-(-n % block_size), n, block_size)
+        ranges[i] = (
+            [(max(0, s), min(n, s + block_size) - 1) for s in starts]
+            if prefilling
+            else [(0, max_model_len - 1)]
+        )
+    return ranges
+
+
+@torch.compile(dynamic=True)
+def _top_logprobs(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Argmax token of each row and its log-probability."""
+    logits = logits.float()
+    top, token = logits.max(dim=-1)
+    return token, top - logits.logsumexp(dim=-1)
+
+
+_NO_PENALTIES_STATE = SimpleNamespace(output_bin_counts=None)
+
+
+class BasilStepwiseSampler:
+    """Freezes one canvas position per denoising pass, as Basil's reference
+    stepwise sampler does, and emits the block after its clean pass."""
+
+    def __init__(
+        self,
+        compute_logits: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        loophole_norm: nn.Module,
+        states: BasilDecodeStates,
+        draft_tokens: torch.Tensor,
+    ) -> None:
+        self.compute_logits = compute_logits
+        self.loophole_norm = loophole_norm
+        self.states = states
+        self.draft_tokens = draft_tokens
+        max_num_reqs, cl = states.canvas.shape
+        device = states.canvas.device
+        self._sampled = torch.zeros(max_num_reqs, cl, dtype=torch.int32, device=device)
+        self._num_sampled = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+
+    def add_request(self, req_idx: int, sampling_params: Any) -> None:
+        if (
+            use_penalty(sampling_params)
+            or sampling_params.temperature not in (0.0, 1.0)
+            or sampling_params.top_p < 1.0
+            or sampling_params.top_k > 0
+        ):
+            logger.warning_once(
+                "Basil decodes greedily; ignoring the request's temperature, "
+                "top-k, top-p and penalties."
+            )
+
+    def apply_staged_writes(self) -> None:
+        pass
+
+    @property
+    def penalties_state(self) -> SimpleNamespace:
+        return _NO_PENALTIES_STATE
+
+    def __call__(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        draft_logits: torch.Tensor | None = None,
+    ) -> SamplerOutput:
+        num_reqs = input_batch.num_reqs
+        sampled, num_sampled = self.step(
+            hidden_states,
+            input_batch.idx_mapping_np[:num_reqs],
+            np.diff(input_batch.cu_num_logits_np[: num_reqs + 1]),
+        )
+        # A denoising pass rejects its whole canvas; a commit keeps it.
+        num_logits = input_batch.cu_num_logits[: num_reqs + 1].diff()
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_logits - num_sampled,
+        )
+
+    def step(
+        self, latents: torch.Tensor, slots_np: np.ndarray, num_logits_np: np.ndarray
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance each request in slot `slots_np` by one pass.
+
+        `latents` holds the canvas rows of the requests with logits, in order;
+        a request without logits has just been prefilled. Returns the tokens
+        each request emits and how many.
+        """
+        states = self.states
+        cl = states.canvas_length
+        device = latents.device
+        sampled = self._sampled[: len(slots_np)]
+        num_sampled = self._num_sampled[: len(slots_np)]
+        sampled.zero_()
+        num_sampled.zero_()
+
+        prefill_np = slots_np[num_logits_np == 0]
+        if prefill_np.size:
+            slots = async_tensor_h2d(prefill_np.astype(np.int64), device=device)
+            states.reset(slots)
+            self.draft_tokens[slots, :cl] = states.canvas[slots]
+        rows_np = np.flatnonzero(num_logits_np)
+        if not rows_np.size:
+            return sampled, num_sampled
+
+        rows = async_tensor_h2d(rows_np.astype(np.int64), device=device)
+        slots = async_tensor_h2d(slots_np[rows_np].astype(np.int64), device=device)
+        valid_np = num_logits_np[rows_np]
+        valid_len = async_tensor_h2d(valid_np.astype(np.int64), device=device)
+        pos = torch.arange(cl, device=device)
+        valid = pos < valid_len[:, None]
+        if valid_np.min() < cl:
+            # A canvas cut short by max_model_len: pad its rows to the canvas.
+            starts = valid_len.cumsum(0) - valid_len
+            index = (starts[:, None] + pos).clamp_max(latents.shape[0] - 1)
+            latents = latents[index.flatten()]
+        latents = latents.view(len(rows_np), cl, -1)
+
+        is_commit = states.is_commit[slots]
+        sigma = states.sigma(slots).repeat_interleave(cl)
+        token, score = _top_logprobs(self.compute_logits(latents.flatten(0, 1), sigma))
+        token, score = token.view(-1, cl), score.view(-1, cl)
+        canvas = states.canvas[slots]
+        frozen = states.frozen[slots]
+        pick = score.masked_fill(frozen | ~valid, float("-inf")).argmax(dim=-1)
+        picked = (pos == pick[:, None]) & ~is_commit[:, None]
+        frozen = frozen | picked
+        converged = ~is_commit & ~(valid & ~frozen).any(dim=-1)
+
+        # A commit pass emits the canvas it just wrote to the KV cache.
+        sampled[rows] = (canvas * is_commit[:, None]).to(sampled.dtype)
+        num_sampled[rows] = (valid_len * is_commit).to(num_sampled.dtype)
+
+        # A committed slot starts its next block (BasilDecodeStates.reset).
+        commit = is_commit[:, None]
+        fresh = torch.randint_like(canvas, states.vocab_size)
+        states.canvas[slots] = torch.where(
+            commit, fresh, torch.where(picked, token, canvas)
+        )
+        states.frozen[slots] = frozen & ~commit
+        states.step[slots] = torch.where(is_commit, 0, states.step[slots] + 1)
+        states.is_commit[slots] = converged
+        # The next pass reads this latent only if it denoises the same block.
+        keep_latent = ~is_commit & ~converged
+        states.loophole[slots] = (
+            self.loophole_norm(latents) * keep_latent[:, None, None]
+        )
+        self.draft_tokens[slots, :cl] = states.canvas[slots]
+        return sampled, num_sampled
+
+    def profile_run(self, hidden_states: torch.Tensor) -> None:
+        """Run a denoising pass over every slot to profile its peak memory."""
+        max_num_reqs, cl = self.states.canvas.shape
+        latents = hidden_states.new_zeros(max_num_reqs * cl, hidden_states.shape[-1])
+        self.step(latents, np.arange(max_num_reqs), np.full(max_num_reqs, cl))

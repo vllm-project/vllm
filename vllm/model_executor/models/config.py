@@ -9,6 +9,7 @@ from pydantic import Field
 from vllm import envs
 from vllm.config import utils as config_utils
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 
     from vllm.config import CacheConfig, ModelConfig, VllmConfig
     from vllm.config.cache import MambaDType
+    from vllm.sampling_params import SamplingParams
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
@@ -1041,6 +1043,71 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
             model_config.override_generation_config["max_new_tokens"] = None
 
 
+@config_utils.config
+class BasilDiffusionOptions(DiffusionModelOptions):
+    """Basil `DiffusionConfig.model_options`: none yet."""
+
+    def validate_request(self, params: "SamplingParams") -> None:
+        unsupported = {
+            "logprobs": params.logprobs is not None,
+            "prompt_logprobs": params.prompt_logprobs is not None,
+            "logprob_token_ids": params.logprob_token_ids is not None,
+            "prompt_logprob_token_ids": params.prompt_logprob_token_ids is not None,
+            "structured_outputs": params.structured_outputs is not None,
+            "extra_args": any(
+                key.startswith("diffusion_") for key in params.extra_args or {}
+            ),
+        }
+        if names := [name for name, used in unsupported.items() if used]:
+            raise VLLMValidationError(
+                f"Basil does not support {', '.join(names)} yet.",
+                parameter=names[0],
+            )
+
+
+class BasilForBlockDiffusionConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # The checkpoints keep their tokenizer in a subfolder.
+        if model_config.tokenizer == model_config.model:
+            from vllm.transformers_utils.repo_utils import get_subfolder_path
+
+            model_config.tokenizer = get_subfolder_path(
+                model_config.model, "tokenizer", revision=model_config.revision
+            )
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if vllm_config.parallel_config.pipeline_parallel_size > 1:
+            raise ValueError("Basil does not support pipeline parallelism.")
+        attention_config = vllm_config.attention_config
+        if attention_config.backend is None:
+            attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+        elif attention_config.backend != AttentionBackendEnum.TRITON_ATTN:
+            raise ValueError(
+                "Basil supports only the TRITON_ATTN attention backend, not "
+                f"{attention_config.backend.name}."
+            )
+        _prefill_prompts_whole(vllm_config)
+
+        block_size = vllm_config.model_config.hf_config.block_size
+        if vllm_config.diffusion_config is None:
+            vllm_config.diffusion_config = DiffusionConfig(canvas_length=block_size)
+        diffusion_config = vllm_config.diffusion_config
+        if diffusion_config.canvas_length is None:
+            diffusion_config.canvas_length = block_size
+        if diffusion_config.canvas_length != block_size or (
+            diffusion_config.max_denoising_steps not in (None, block_size)
+        ):
+            raise ValueError(
+                f"Basil decodes {block_size}-token blocks in {block_size} steps; "
+                "leave canvas_length and max_denoising_steps unset."
+            )
+        _parse_diffusion_model_options(vllm_config, BasilDiffusionOptions)
+
+
 class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -1186,29 +1253,35 @@ class Inkling2Config(VerifyAndUpdateConfig):
         load_inkling2_quant_config(model_config)
 
 
+def _prefill_prompts_whole(vllm_config: "VllmConfig") -> None:
+    """Prefill each prompt in one uncached step, for models whose prompt
+    attends bidirectionally: its KV is not a causal function of the prefix."""
+    arch = vllm_config.model_config.architecture
+    scheduler_config = vllm_config.scheduler_config
+    if scheduler_config.enable_chunked_prefill:
+        logger.info("%s: disabling chunked prefill (non-causal prefill).", arch)
+        scheduler_config.enable_chunked_prefill = False
+    # As EngineArgs does with chunked prefill off, raise the step budget to
+    # --max-model-len so a full prompt fits in one step.
+    max_model_len = vllm_config.model_config.max_model_len
+    if scheduler_config.max_num_batched_tokens < max_model_len:
+        logger.info(
+            "%s: raising max_num_batched_tokens from %d to %d: each "
+            "prompt is prefilled in one step.",
+            arch,
+            scheduler_config.max_num_batched_tokens,
+            max_model_len,
+        )
+        scheduler_config.max_num_batched_tokens = max_model_len
+    if vllm_config.cache_config.enable_prefix_caching:
+        logger.info("%s: disabling prefix caching (non-causal prefill).", arch)
+        vllm_config.cache_config.enable_prefix_caching = False
+
+
 class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        # The prompt attends bidirectionally during prefill, so its KV is not a
-        # causal function of the prefix.
-        scheduler_config = vllm_config.scheduler_config
-        if scheduler_config.enable_chunked_prefill:
-            logger.info("HRM-Text: disabling chunked prefill (non-causal prefill).")
-            scheduler_config.enable_chunked_prefill = False
-        # As EngineArgs does with chunked prefill off, raise the step budget to
-        # --max-model-len so a full prompt fits in one step.
-        max_model_len = vllm_config.model_config.max_model_len
-        if scheduler_config.max_num_batched_tokens < max_model_len:
-            logger.info(
-                "HRM-Text: raising max_num_batched_tokens from %d to %d: each "
-                "prompt is prefilled in one step.",
-                scheduler_config.max_num_batched_tokens,
-                max_model_len,
-            )
-            scheduler_config.max_num_batched_tokens = max_model_len
-        if vllm_config.cache_config.enable_prefix_caching:
-            logger.info("HRM-Text: disabling prefix caching (non-causal prefill).")
-            vllm_config.cache_config.enable_prefix_caching = False
+        _prefill_prompts_whole(vllm_config)
 
 
 class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
@@ -2382,6 +2455,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
     "BailingMoeV3ForCausalLM": BailingModelConfig,
     "BailingMoeV3VLForConditionalGeneration": BailingModelConfig,
+    "BasilForBlockDiffusion": BasilForBlockDiffusionConfig,
     "ClefFlashForJointSchema": Qwen3_5ForConditionalGenerationConfig,
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,

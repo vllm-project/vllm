@@ -73,6 +73,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "MuseSparkConfig": "vllm.transformers_utils.configs.muse_spark",
     "KimiK3Config": "vllm.transformers_utils.configs.kimi_k3",
     "KimiK3VisionConfig": "vllm.transformers_utils.configs.kimi_k3",
+    "BasilConfig": "vllm.transformers_utils.configs.basil",
     "NemotronLabsDiffusionConfig": (
         "vllm.transformers_utils.configs.nemotron_labs_diffusion"
     ),
@@ -139,6 +140,7 @@ __all__ = [
     "MistralContrastiveConfig",
     "MistralContrastiveTextConfig",
     "Molmo3Config",
+    "BasilConfig",
     "NemotronLabsDiffusionConfig",
     "Moondream3Config",
     "Moondream3TextConfig",

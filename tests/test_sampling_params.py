@@ -8,6 +8,8 @@ import pytest
 from vllm import SamplingParams
 from vllm.config.diffusion import DiffusionConfig
 from vllm.exceptions import VLLMValidationError
+from vllm.model_executor.models.config import BasilDiffusionOptions
+from vllm.sampling_params import StructuredOutputsParams
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.v1.engine.input_processor import InputProcessor
 
@@ -116,7 +118,7 @@ def _verify_diffusion(params: SamplingParams, canvas_length: int | None = None):
     params.verify(model_config, None, None, None)
     validate_diffusion_sampling_params(
         params,
-        canvas_length=canvas_length,
+        None if canvas_length is None else DiffusionConfig(canvas_length=canvas_length),
         vocab_size=model_config.get_vocab_size(),
     )
 
@@ -292,6 +294,37 @@ def test_diffusion_accepts_extra_args():
         }
     )
     _verify_diffusion(params, canvas_length=8)
+
+
+def _verify_basil(params: SamplingParams) -> None:
+    config = DiffusionConfig(canvas_length=32, model_options=BasilDiffusionOptions())
+    validate_diffusion_sampling_params(params, config, vocab_size=1024)
+
+
+@pytest.mark.parametrize(
+    "kwargs, parameter",
+    [
+        ({"logprobs": 0}, "logprobs"),
+        ({"prompt_logprobs": 1}, "prompt_logprobs"),
+        ({"logprob_token_ids": [1]}, "logprob_token_ids"),
+        ({"prompt_logprob_token_ids": [1]}, "prompt_logprob_token_ids"),
+        (
+            {"structured_outputs": StructuredOutputsParams(json={"type": "object"})},
+            "structured_outputs",
+        ),
+        ({"extra_args": {"diffusion_read_only": True}}, "extra_args"),
+    ],
+)
+def test_basil_rejects_what_its_sampler_cannot_serve(kwargs, parameter):
+    """Basil's sampler returns no logprobs, applies no grammar and serves no
+    canvas reads, so such requests fail at admission instead of silently."""
+    with pytest.raises(VLLMValidationError, match="Basil does not support") as exc:
+        _verify_basil(SamplingParams(**kwargs))
+    assert exc.value.parameter == parameter
+
+
+def test_basil_accepts_plain_requests():
+    _verify_basil(SamplingParams(max_tokens=64, extra_args={"other": 1}))
 
 
 @pytest.mark.parametrize("value", [-(2**63) - 1, 2**64])
