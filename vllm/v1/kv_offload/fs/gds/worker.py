@@ -61,6 +61,7 @@ class GDSOffloadingWorker(ThreadPoolFSWorker):
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
+            kv_caches=kv_caches,
             device=device,
             max_io_threads=io_threads,
         )
