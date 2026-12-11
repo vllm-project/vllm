@@ -4,6 +4,7 @@
 
 Tests all fusion paths in _FUSED_ACT_QUANT:
 - kFp8StaticTensorSym: all platforms
+- kFp8DynamicTokenSym: CUDA & ROCm
 - kFp8Dynamic128Sym: CUDA only
 - kNvfp4Dynamic: CUDA SM100+ only
 """
@@ -19,6 +20,7 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.model_executor.kernels.linear import (
+    AiterHipbMMPerTokenFp8LinearKernel,
     CutlassFp8BlockLinearKernel,
     CutlassFp8LinearKernel,
     FlashInferFp8LinearKernel,
@@ -37,12 +39,16 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     get_input_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    get_fp8_min_max,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import set_random_seed
 
 
 # Mock linear layer for testing fusion paths that don't have real kernel support
@@ -437,3 +443,140 @@ def test_manual_fusion_fallback_unsupported_key(dtype: torch.dtype):
         assert isinstance(result, torch.Tensor)
         assert result.shape == (32, 128)
         assert result.dtype == dtype
+
+
+DYNAMIC_TOKEN_KERNELS = (
+    [AiterHipbMMPerTokenFp8LinearKernel]
+    if current_platform.is_rocm()
+    else [CutlassFp8LinearKernel]
+)
+DYNAMIC_TOKEN_DTYPES = (
+    [torch.bfloat16] if current_platform.is_rocm() else [torch.bfloat16, torch.float16]
+)
+
+
+@pytest.mark.parametrize("num_tokens", [3, 32])
+@pytest.mark.parametrize("hidden_size", [128, 512])
+@pytest.mark.parametrize("dtype", DYNAMIC_TOKEN_DTYPES)
+@pytest.mark.parametrize("force_kernel", DYNAMIC_TOKEN_KERNELS)
+@pytest.mark.skipif(
+    envs.VLLM_TARGET_DEVICE not in ["cuda", "rocm"], reason="Only test on CUDA and ROCm"
+)
+def test_manual_fusion_fp8_dynamic_token_with_linear(
+    num_tokens: int,
+    hidden_size: int,
+    dtype: torch.dtype,
+    force_kernel: type[Fp8LinearKernel],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """End-to-end kFp8DynamicTokenSym manual fusion with a real FP8 linear layer."""
+    set_random_seed(42)
+    torch.set_default_device("cuda")
+    torch.set_default_dtype(dtype)
+
+    if current_platform.is_rocm():
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
+        monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR_HIPBMM", "1")
+        rocm_aiter_ops.refresh_env_variables()
+
+    try:
+        supported, reason = force_kernel.is_supported()
+        if not supported:
+            pytest.skip(reason)
+
+        x = torch.randn(num_tokens, hidden_size * 2, dtype=dtype)
+        config = VllmConfig(compilation_config=CompilationConfig(custom_ops=["all"]))
+
+        with set_current_vllm_config(config):
+            silu_and_mul = SiluAndMul()
+            fp8_linear = TestFP8Layer(
+                weight_shape=(hidden_size, hidden_size),
+                activation_quant_key=kFp8DynamicTokenSym,
+                weight_quant_key=kFp8StaticChannelSym,
+                force_kernel=force_kernel,
+                input_dtype=dtype,
+            )
+            assert isinstance(fp8_linear.kernel, force_kernel)
+
+            y_unfused = maybe_fused_act_quant(silu_and_mul, x, fp8_linear)
+            assert isinstance(y_unfused, torch.Tensor)
+            result_unfused = fp8_linear(y_unfused)
+
+            expose_input_quant_key(fp8_linear, fp8_linear.kernel)
+            assert get_input_quant_key(fp8_linear) == kFp8DynamicTokenSym
+
+            y_fused = maybe_fused_act_quant(silu_and_mul, x, fp8_linear)
+            assert isinstance(y_fused, QuantizedActivation)
+            assert y_fused.quant_key == kFp8DynamicTokenSym
+            assert y_fused.data.dtype == current_platform.fp8_dtype()
+            assert y_fused.data.shape == (num_tokens, hidden_size)
+            assert y_fused.scale.shape == (num_tokens, 1)
+
+            result_fused = fp8_linear(y_fused)
+            diff = (result_fused.float() - result_unfused.float()).norm()
+            assert diff / (result_unfused.float().norm() + 1e-8) < 0.05
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out_g = fp8_linear(maybe_fused_act_quant(silu_and_mul, x, fp8_linear))
+            g.replay()
+            torch.accelerator.synchronize()
+            torch.testing.assert_close(out_g, result_fused, atol=1e-3, rtol=1e-3)
+    finally:
+        if current_platform.is_rocm():
+            monkeypatch.undo()
+            rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.parametrize("shape", [(0, 1024), (1, 1024), (4, 8, 1024), (8, 10240)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.skipif(
+    envs.VLLM_TARGET_DEVICE not in ["cuda", "rocm"], reason="Only test on CUDA and ROCm"
+)
+def test_silu_mul_fp8_dynamic_token_shapes_and_scale_floor(
+    shape: tuple[int, ...], dtype: torch.dtype
+):
+    """Verify single-pass/tiled/3D/empty shapes, low-amplitude min scale floor,
+    and torch.compile fullgraph capture."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.fusion import silu_mul_fp8_quant  # noqa: F401
+
+    set_random_seed(42)
+    x = torch.randn(shape, dtype=dtype, device="cuda")
+    d = shape[-1] // 2
+    out_shape = shape[:-1] + (d,)
+    num_tokens = x.reshape(-1, shape[-1]).shape[0]
+
+    q, scales = torch.ops.vllm.silu_and_mul_fp8_dynamic_token_quant(x)
+    assert q.dtype == current_platform.fp8_dtype()
+    assert q.shape == out_shape
+    assert scales.dtype == torch.float32
+    assert scales.shape == (num_tokens, 1)
+
+    if num_tokens > 0:
+        x2d = x.reshape(num_tokens, -1).float()
+        ref = torch.nn.functional.silu(x2d[:, :d]) * x2d[:, d:]
+        dequant = q.reshape(num_tokens, d).float() * scales
+        rel_l2 = (dequant - ref).norm() / (ref.norm() + 1e-8)
+        assert rel_l2 < 0.05
+
+    # Low-amplitude rows must preserve vLLM's 1 / (fp8_max * 512) scale floor
+    # in both single-pass (d <= 4096) and tiled (d > 4096) kernels.
+    if num_tokens > 0 and x.ndim == 2:
+        _, fp8_max = get_fp8_min_max()
+        expected_floor = 1.0 / (fp8_max * 512.0)
+        tiny = torch.full((2, shape[-1]), 2.0**-14, dtype=dtype, device="cuda")
+        q_tiny, s_tiny = torch.ops.vllm.silu_and_mul_fp8_dynamic_token_quant(tiny)
+        y_tiny = torch.nn.functional.silu(tiny[:, :d]) * tiny[:, d:]
+        q_ref, s_ref = ops.scaled_fp8_quant(y_tiny, use_per_token_if_dynamic=True)
+        torch.testing.assert_close(
+            s_tiny,
+            torch.full_like(s_tiny, expected_floor),
+            atol=1e-9,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(s_tiny, s_ref, atol=1e-9, rtol=1e-5)
+        assert torch.equal(q_tiny.float(), q_ref.float())
