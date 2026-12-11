@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import sys
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from vllm.config.kernel import (
 from vllm.distributed import get_ep_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -39,6 +41,72 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 logger = init_logger(__name__)
+
+
+@functools.cache
+def _kimi_k3_megamoe_available() -> bool:
+    try:
+        from flashinfer.moe_ep import Sm100_KimiK3_MegaMoeConfig  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+# The CuTeDSL backend runs SiTU (Kimi K3/K3.1) routed experts on the FlashInfer
+# >= 0.7.5 Kimi K3 MegaMoE provider (`Sm100_KimiK3_MegaMoeConfig`) with the
+# checkpoint's packed weights (MXFP4 x MXFP8 or NVFP4) when the installed
+# FlashInfer ships it. VLLM_K31_KIMI_MEGAMOE=1 / =0 forces it.
+def kimi_k3_megamoe_enabled() -> bool:
+    env = os.environ.get("VLLM_K31_KIMI_MEGAMOE")
+    if env is not None:
+        return env == "1"
+    return _kimi_k3_megamoe_available()
+
+
+def _kimi_k3_workspace_pool_key(self, fleet_params) -> tuple:
+    """Share one Kimi K3 MegaMoE workspace across a model's MoE layers.
+
+    The key captures everything the workspace bakes in at allocation: device,
+    EP group and size, fleet geometry, intermediate size and top-k, quant kind,
+    combine dtype, SiTU constants, input norm and knobs. Per-layer weights are
+    not baked in.
+    """
+    c = self._config
+    return (
+        self.kernel_name(),
+        torch.cuda.current_device(),
+        id(self.ep_comm_group) if self.ep_world_size > 1 else None,
+        self.ep_world_size,
+        fleet_params.num_experts,
+        fleet_params.max_tokens_per_rank,
+        fleet_params.token_hidden_size,
+        c.intermediate_size,
+        c.top_k,
+        c.quant_kind,
+        c.combine_dtype,
+        c.situ_beta,
+        c.situ_linear_beta,
+        c.fast_situ,
+        c.input_norm_const,
+        c.apply_routing_weights_before_fc2,
+        repr(c.knobs),
+        repr(c.finalize_mode),
+    )
+
+
+def _install_kimi_k3_workspace_pool() -> None:
+    """FlashInfer 0.7.5's Kimi K3 MegaMoE backend has no workspace-pool key, so
+    each MoE layer would allocate its own workspace (several GiB each). Give it
+    the key the other MegaMoE backends define, unless it already has one."""
+    try:
+        from flashinfer.moe_ep.backends.mega.kernel.sm100.kimi_k3.backend import (
+            KimiK3MegaKernelBackend,
+        )
+    except ImportError:
+        return
+    if "_workspace_pool_key" not in KimiK3MegaKernelBackend.__dict__:
+        KimiK3MegaKernelBackend._workspace_pool_key = _kimi_k3_workspace_pool_key
+
 
 FlashInferMoeEpKernel = Literal["cutedsl", "deep_gemm"]
 FlashInferMoeEpWeightFormat = Literal["nvfp4", "mxfp4", "fp8_block"]
@@ -198,6 +266,20 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("expert bias")
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         unsupported.append("custom SwiGLU alpha or beta")
+    # SiTU is passed to the NVFP4 CuTeDSL megakernel, and to the Kimi K3
+    # MegaMoE provider (kimi_k3_megamoe_enabled) for NVFP4 or MXFP4 weights;
+    # the other kernel configs are built without it.
+    if moe.activation == MoEActivation.SITU and not (
+        spec.kernel == "cutedsl"
+        and (
+            weight_format == "nvfp4"
+            or (weight_format == "mxfp4" and kimi_k3_megamoe_enabled())
+        )
+    ):
+        unsupported.append(
+            "SiTU activation outside the NVFP4 CuTeDSL kernel and the Kimi K3 "
+            "MegaMoE provider"
+        )
     if (
         spec.kernel == "deep_gemm"
         and moe.routing_method is not RoutingMethodType.DeepseekV4
@@ -294,7 +376,9 @@ def mxfp4_moe_ep_weights(
         spec.kernel == "deep_gemm"
         or is_sm107_device()
         or _current_capability() == _SM90_CAPABILITY
+        or kimi_k3_megamoe_enabled()
     ):
+        # The Kimi K3 MegaMoE provider takes the packed MXFP4 data and E8M0 scales.
         return FlashInferMoeEpWeights(w13, w2, w13_scale, w2_scale)
     return FlashInferMoeEpWeights(
         w13=_dequant_mxfp4_experts(w13, w13_scale),
@@ -391,6 +475,11 @@ class _FlashInferMoeEpApi:
         self.Sm90Mxfp4MegaMoeConfig = Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig
         self.Sm107Nvfp4MegaMoeConfig = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
         self.Sm107Mxfp4MegaMoeConfig = Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
+        try:
+            from flashinfer.moe_ep import Sm100_KimiK3_MegaMoeConfig
+        except ImportError:
+            Sm100_KimiK3_MegaMoeConfig = None
+        self.Sm100_KimiK3_MegaMoeConfig = Sm100_KimiK3_MegaMoeConfig
 
 
 def _load_flashinfer_moe_ep_api() -> _FlashInferMoeEpApi:
@@ -429,9 +518,18 @@ class FlashInferMoeEp:
             process_group=ep_group.device_group,
             device=torch.accelerator.current_device_index(),
         )
+        max_tokens_per_rank = moe.max_num_tokens
+        if spec.kernel == "cutedsl" and self._use_kimi_k3(moe, weights):
+            # Sequence-parallel prefill hands each rank 1/TP of a step's tokens;
+            # the Kimi workspace is sized by this capacity (13.45 GiB at 16384),
+            # so cap it (VLLM_K31_KIMI_MEGAMOE_CAPACITY).
+            max_tokens_per_rank = min(
+                moe.max_num_tokens,
+                int(os.environ.get("VLLM_K31_KIMI_MEGAMOE_CAPACITY", "4096")),
+            )
         fleet_params = api.FleetParams(
             num_experts=moe.num_experts,
-            max_tokens_per_rank=moe.max_num_tokens,
+            max_tokens_per_rank=max_tokens_per_rank,
             token_hidden_size=moe.hidden_dim,
         )
         capability = _current_capability()
@@ -463,6 +561,29 @@ class FlashInferMoeEp:
                 top_k=moe.experts_per_token,
                 gate_up_clamp=moe.swiglu_limit,
             )
+        elif spec.kernel == "cutedsl" and self._use_kimi_k3(moe, weights):
+            if api.Sm100_KimiK3_MegaMoeConfig is None:
+                raise RuntimeError(
+                    "VLLM_K31_KIMI_MEGAMOE=1 needs FlashInfer with "
+                    "Sm100_KimiK3_MegaMoeConfig (>= 0.7.5rc1)"
+                )
+            _install_kimi_k3_workspace_pool()
+            nvfp4 = weights.w13_scale.dtype == torch.float8_e4m3fn
+            megakernel = api.Sm100_KimiK3_MegaMoeConfig(
+                intermediate_size=moe.intermediate_size,
+                top_k=moe.experts_per_token,
+                quant_kind="nvfp4" if nvfp4 else "mxfp4_mxfp8",
+                combine_dtype=os.environ.get("VLLM_K31_KIMI_MEGAMOE_COMBINE", "bf16"),
+                activation="situ",
+                situ_beta=moe.activation_situ_beta,
+                situ_linear_beta=moe.activation_situ_linear_beta,
+                apply_routing_weights_before_fc2=apply_topk_in_fc1,
+                input_norm_const=(
+                    float(epilogue.input_norm_const)
+                    if nvfp4 and epilogue.input_norm_const is not None
+                    else 1.0
+                ),
+            )
         elif spec.kernel == "cutedsl":
             scale_kwargs: dict[str, Any] = {}
             if sm107_mxfp4:
@@ -481,10 +602,22 @@ class FlashInferMoeEp:
                     "fc1_norm_const": None,
                 }
             # In-kernel fc2 reduce keeps its default (off).
+            # SiTU (Kimi) rides the megakernel's activation / beta fields.
+            situ = getattr(moe.activation, "value", moe.activation) == "situ"
+            situ_kwargs = (
+                dict(
+                    activation="situ",
+                    situ_beta=moe.activation_situ_beta,
+                    situ_linear_beta=moe.activation_situ_linear_beta,
+                )
+                if situ
+                else {}
+            )
             megakernel = config_cls(
                 intermediate_size=moe.intermediate_size,
                 top_k=moe.experts_per_token,
                 gate_up_clamp=moe.swiglu_limit,
+                **situ_kwargs,
                 fast_math=True,
                 apply_routing_weights_before_fc2=apply_topk_in_fc1,
                 combine_dtype="bf16",
@@ -556,7 +689,7 @@ class FlashInferMoeEp:
             ]
         self._device = weights.w13.device
         self._hidden_size = moe.hidden_dim
-        self._max_num_tokens = moe.max_num_tokens
+        self._max_num_tokens = max_tokens_per_rank
         self._num_experts = moe.num_experts
         self._top_k = moe.experts_per_token
         self._epilogue: FlashInferMoeEpEpilogue | None = epilogue
@@ -566,6 +699,17 @@ class FlashInferMoeEp:
         )
         self._sm90_format = sm90_format
         logger.info_once("FlashInfer MoE-EP megakernel: %s", type(megakernel).__name__)
+
+    @staticmethod
+    def _use_kimi_k3(moe: FusedMoEConfig, weights: FlashInferMoeEpWeights) -> bool:
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+        return (
+            kimi_k3_megamoe_enabled()
+            and moe.activation == MoEActivation.SITU
+            and weights.w13_scale is not None
+            and weights.w13.dtype == torch.uint8
+        )
 
     @property
     def can_overlap_shared_experts(self) -> bool:
@@ -678,11 +822,18 @@ class FlashInferMoeEp:
         """
         if self._mega_layer is None:
             raise RuntimeError("FlashInfer MoE-EP layer was destroyed")
+        transformed = self._mega_layer._transformed
+        if hasattr(transformed, "quant_kind"):
+            # Kimi K3 MegaMoE keeps its own interleaved weights and swizzled scales.
+            return (
+                transformed.w13,
+                transformed.w13_scale,
+                transformed.w2,
+                transformed.w2_scale,
+            )
         # The SM90 legs end in two scale slots: unused by blockwise FP8, while
         # MXFP4 keeps a per-expert scale there (hence no EPLB).
-        (fc1_weight, fc1_sf, *_), (fc2_weight, fc2_sf, *_) = (
-            self._mega_layer._transformed
-        )
+        (fc1_weight, fc1_sf, *_), (fc2_weight, fc2_sf, *_) = transformed
         # Block-FP8 weights keep their dtype, so the layer holds the kernel's
         # FP8 runtime layout that preprocessed-weight loading rebuilds from.
         as_bytes = self._sm90_format != "fp8_block"

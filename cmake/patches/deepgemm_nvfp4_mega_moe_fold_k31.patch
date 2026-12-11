@@ -1,0 +1,319 @@
+Fold launch for DeepGEMM's SM100 NVFP4 Mega MoE kernel (sm100_nvfp4_mega_moe.cuh),
+on top of deepgemm_nvfp4_mega_moe_situ_k31.patch. Applied by
+cmake/external_projects/deepgemm.cmake to the pinned DeepGEMM checkout, after
+the SiTU patch, only when VLLM_K31_NVFP4_SITU_PATCH is ON (default OFF).
+
+A fold launch serves a tensor-parallel group of 8 consecutive EP ranks that all
+hold the same group rows (after the attention all-reduce). Each rank stages only
+its hidden / 8 column slice of every group row and gets back its column slice of
+the routed output (top-k weighted sum) of every group row.
+- Selected per launch by a bit in the pre-dispatch word (kK31FoldBit), so only a
+  pre-dispatched launch (K31_M1) can be a fold launch; every other launch takes
+  the existing paths. A fold launch needs the static input scale
+  (use_x_scales=false), no fused shared expert and one pull per token, and
+  asserts otherwise.
+- Dispatch: a token's source index is its group row; the pull assembles the row
+  from the 8 slice owners' staged bytes and scale-factor words, after acquiring
+  their input-ready epochs.
+- L2 epilogue: each output column goes to its slice owner in the source's TP
+  group, at the row's flat slice in that top-k slot's combine region.
+- Combine: each rank reduces its column slice of every group row with the stock
+  per-element arithmetic and order (top-k slots ascending, FP32 FMA, one BF16
+  rounding), so its output equals those columns of the stock output bitwise; y
+  is written as compact [8 * num_tokens, hidden / 8] rows.
+- Optional per-row sums of squares of the BF16 output: one tagged 64-bit word
+  (epoch << 32 | FP32 sum) per (group row, slice), stored to the 8 group ranks
+  in a reserved tail of the last top-k slot's combine region when the rows
+  leave it free.
+
+vLLM reaches it through k31_predispatch (fold=True) and k31_fold.
+
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+index 31911f0..0222450 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -1,5 +1,6 @@
+ // Modified by NVIDIA: Kimi K3 SiTU (alpha * tanh(gate / alpha) * sigmoid(gate) * beta * tanh(up / beta)) in place of the
+ // SwiGLU epilogue, static per-expert L2 input scales, and an optional pre-dispatched launch (M1).
++// Modified by NVIDIA: an optional fold launch (TP-sliced latent in and out) for tensor-parallel decode.
+ #pragma once
+ 
+ #include <cstdint>
+@@ -49,6 +50,12 @@ constexpr uint32_t kK31EpochWordIdx = layout::MegaMoESignals::kNumMaxExperts - 2
+ constexpr uint32_t kK31XReadyBaseIdx = layout::MegaMoESignals::kNumMaxExperts - 128;  // [source rank]
+ constexpr uint64_t kK31PreBit = 1ull << 62;
+ constexpr uint64_t kK31TagBit = 1ull << 63;
++// Fold launch (TP-sliced latent in, TP-sliced latent out); see the fold notes at the pull and combine
++constexpr uint64_t kK31FoldBit = 1ull << 60;
++constexpr uint32_t kK31FoldTP = 8;
++// Per-row slice sums of squares: one tagged word (epoch << 32 | FP32 bits) per (group row, slice), in a reserved
++// tail of the last top-k slot's combine region (8 * max tokens rows x 8 words), used when the fold rows leave it free
++constexpr uint32_t kK31FoldSumsqBytesPerMaxToken = kK31FoldTP * kK31FoldTP * sizeof(uint64_t);
+ 
+ template <
+     uint32_t kNumMaxTokensPerRank,
+@@ -384,7 +391,13 @@ sm100_nvfp4_mega_moe_impl(void* y,
+     const uint64_t k31_pre_word = *reinterpret_cast<volatile uint64_t*>(
+         workspace.signals->expert_send_count + kK31PreWordIdx);
+     const bool k31_is_pre = (k31_pre_word & kK31PreBit) != 0;
+-    const uint64_t k31_epoch = k31_pre_word & (kK31PreBit - 1);
++    const uint64_t k31_epoch = k31_pre_word & (kK31FoldBit - 1);
++    const bool k31_is_fold = k31_is_pre and (k31_pre_word & kK31FoldBit) != 0;
++    if constexpr (kUseXScales or kHasShared or kHidden % (kK31FoldTP * 64) != 0 or kNumBytesPerPull != kHidden / 2) {
++        // A fold launch needs the static input scale, no fused shared expert and one pull per token
++        if (k31_is_fold)
++            DG_DEVICE_ASSERT(false and "K31 fold launch with an unsupported MegaMoE configuration");
++    }
+ 
+     // Task scheduler
+     auto scheduler = sched::MegaMoEScheduler<
+@@ -606,6 +619,7 @@ sm100_nvfp4_mega_moe_impl(void* y,
+ 
+         constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
+         uint32_t k31_ready_mask = 0;  // Pre-dispatch (M1): peers whose inputs this warp has acquired
++        uint32_t k31_fold_group_mask = 0;  // Fold: TP groups whose 8 slice owners this warp has acquired
+         for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; ; token_idx += kNumGlobalWarps) {
+             // Advance expert until within the range
+             int old_expert_idx = current_expert_idx;
+@@ -714,7 +728,22 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                 while (ptx::ld_acq(empty_ptr) < l1_empty_count_target);
+             }
+ 
+-            if (k31_is_pre and not ((k31_ready_mask >> current_rank_in_expert_idx) & 1u)) {
++            const uint32_t k31_group_base = (current_rank_in_expert_idx / kK31FoldTP) * kK31FoldTP;
++            if (k31_is_fold) {
++                // Fold: the row's 8 column slices come from the source's TP group; lane l acquires the
++                // readiness of slice owner l % 8, and the warp barrier below orders every lane's remote loads after
++                // all 8 acquires
++                const uint32_t group_bit = 1u << (current_rank_in_expert_idx / kK31FoldTP);
++                if (not (k31_fold_group_mask & group_bit)) {
++                    const auto k31_ready_ptr = workspace.signals->expert_send_count + kK31XReadyBaseIdx +
++                                               k31_group_base + lane_idx % kK31FoldTP;
++                    comm::wait_until([&]() { return __all_sync(0xffffffff, ptx::ld_acq_sys(k31_ready_ptr) >= k31_epoch); }, [&]() {
++                        printf("K31 fold input-ready timeout: rank=%u, group=%u\n", sym_buffer.rank_idx, k31_group_base);
++                    });
++                    __syncwarp();
++                    k31_fold_group_mask |= group_bit;
++                }
++            } else if (k31_is_pre and not ((k31_ready_mask >> current_rank_in_expert_idx) & 1u)) {
+                 // Pre-dispatch (M1): every lane acquires the source rank's readiness before its remote loads
+                 const auto k31_ready_ptr = workspace.signals->expert_send_count + kK31XReadyBaseIdx + current_rank_in_expert_idx;
+                 comm::wait_until([&]() { return ptx::ld_acq_sys(k31_ready_ptr) >= k31_epoch; }, [&]() {
+@@ -734,7 +763,23 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                 cute::tma_store_arrive();
+                 ptx::tma_store_wait<0>();
+             };
+-            if (cute::elect_one_sync()) {
++            if (k31_is_fold) {
++                // Fold: one row = 8 slices of kHidden / 16 bytes from the 8 slice owners, one round trip
++                constexpr uint32_t kSliceBytes = kHidden / 2 / kK31FoldTP;
++                if (cute::elect_one_sync()) {
++                    #pragma unroll
++                    for (uint32_t k = 0; k < kK31FoldTP; ++ k) {
++                        const auto slice_base = sym_buffer.map(
++                            buffer.input_token_buffer.get_data_buffer(0).get_base_ptr(), k31_group_base + k);
++                        ptx::tma_load_1d(
++                            math::advance_ptr(pull_buffer.get_base_ptr(), k * kSliceBytes),
++                            math::advance_ptr(slice_base, src_token_idx * kSliceBytes),
++                            pull_mbarrier, kSliceBytes
++                        );
++                    }
++                    ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kNumBytesPerPull);
++                }
++            } else if (cute::elect_one_sync()) {
+                 #pragma unroll
+                 for (uint32_t i = 0; i < kNumChunks; ++ i) {
+                     ptx::tma_load_1d(
+@@ -764,6 +809,15 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                 buffer.input_sf_buffer.get_data_buffer(src_token_idx).get_base_ptr<uint32_t>(),
+                 current_rank_in_expert_idx);
+             const auto local_sf_ptr = buffer.l1_sf_buffer.get_base_ptr<uint32_t>();
++            // Fold: SF word j of a fold row lives with slice owner j / (kNumSFUint32 / 8), flat at
++            // group row * (kNumSFUint32 / 8) + j % (kNumSFUint32 / 8)
++            const auto k31_sf_src = [&](const uint32_t& j) {
++                constexpr uint32_t kSliceWords = kNumSFUint32 / kK31FoldTP;
++                return k31_is_fold ?
++                    sym_buffer.map(buffer.input_sf_buffer.get_data_buffer(0).get_base_ptr<uint32_t>(),
++                                   k31_group_base + j / kSliceWords) + src_token_idx * kSliceWords + j % kSliceWords :
++                    remote_sf_ptr + j;
++            };
+             const uint32_t ring_block_idx = pool_block_idx % kNumRingBlocks;
+             const uint32_t token_idx_in_block = token_idx_in_expert % BLOCK_M;
+             const auto sf_ring_token_idx = ring_block_idx * SF_BLOCK_M +
+@@ -776,7 +830,7 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                 #pragma unroll
+                 for (uint32_t i = 0; i < kNumSFLoads; ++ i) {
+                     const uint32_t j = i * 32 + lane_idx;
+-                    sf_values[i] = j < kNumSFUint32 ? remote_sf_ptr[j] : 0u;
++                    sf_values[i] = j < kNumSFUint32 ? *k31_sf_src(j) : 0u;
+                 }
+                 #pragma unroll
+                 for (uint32_t i = 0; i < kNumSFLoads; ++ i) {
+@@ -789,7 +843,7 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                 for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumSFUint32, 32u); ++ i) {
+                     const uint32_t j = i * 32 + lane_idx;
+                     if (j < kNumSFUint32)
+-                        local_sf_ptr[j * kNumSFRingTokens + sf_ring_token_idx] = remote_sf_ptr[j];
++                        local_sf_ptr[j * kNumSFRingTokens + sf_ring_token_idx] = *k31_sf_src(j);
+                 }
+             }
+             __syncwarp();
+@@ -1722,7 +1776,18 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                         const auto dst_ptr = math::advance_ptr<float4>(
+                             dst_token.get_base_ptr(),
+                             n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) + (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
+-                        *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
++                        // Fold: a fold row's columns go to their slice owner in the source's TP group, at
++                        // the row's flat slice in that top-k slot's region
++                        if (k31_is_fold) {
++                            constexpr uint32_t kSlice = kHidden / kK31FoldTP;
++                            const uint32_t col = n_idx + (lane_idx % 16) * 8;
++                            const auto fold_ptr = math::advance_ptr<float4>(
++                                buffer.combine_token_buffer.get_rank_buffer(dst_topk_idx).get_data_buffer(0).get_base_ptr(),
++                                (dst_token_idx * kSlice + col % kSlice) * static_cast<uint32_t>(sizeof(nv_bfloat16)));
++                            *sym_buffer.map(fold_ptr, (dst_rank_idx / kK31FoldTP) * kK31FoldTP + col / kSlice) = packed;
++                        } else {
++                            *sym_buffer.map(dst_ptr, dst_rank_idx) = packed;
++                        }
+                     }
+                 }
+ 
+@@ -1797,6 +1862,138 @@ sm100_nvfp4_mega_moe_impl(void* y,
+ 
+         // Iterate over all token chunks, 1 token 1 topk latency: ~3 us
+         const uint64_t grid_idx = k31_is_pre ? (k31_epoch | kK31TagBit) : static_cast<uint64_t>(ptx::get_grid_idx() + 1);
++        // Fold combine. This rank (slice k of TP group g) reduces columns [k * S, k * S + S) of every
++        // group row r in [0, 8 * num_tokens) (row owner g * 8 + r / num_tokens, its token r % num_tokens) with the
++        // stock per-element arithmetic and order (top-k slots ascending, FP32 FMA, one BF16 rounding), and writes y as
++        // compact [8 * num_tokens, S] BF16 rows
++        if (k31_is_fold) {
++            constexpr uint32_t kSlice = kHidden / kK31FoldTP;
++            constexpr uint32_t kSliceBytes = kSlice * sizeof(nv_bfloat16);
++            constexpr uint32_t kSliceUint4 = kSliceBytes / sizeof(uint4);
++            constexpr uint32_t kSliceUint4PerLane = math::constexpr_ceil_div(kSliceUint4, 32u);
++            DG_STATIC_ASSERT(kSliceBytes % 16 == 0 and kSliceBytes <= kNumChunkBytes, "Fold slice must fit a chunk slot");
++            const uint32_t k31_slice = sym_buffer.rank_idx % kK31FoldTP;
++            const uint32_t k31_base = sym_buffer.rank_idx - k31_slice;
++            // The row owners staged their top-k ids and weights before their launch and released them with their
++            // input readiness; acquire it once per warp (lane l: owner l % 8)
++            {
++                const auto owner_ready_ptr = workspace.signals->expert_send_count + kK31XReadyBaseIdx +
++                                             k31_base + lane_idx % kK31FoldTP;
++                comm::wait_until([&]() { return __all_sync(0xffffffff, ptx::ld_acq_sys(owner_ready_ptr) >= k31_epoch); },
++                                 [&]() { printf("K31 fold combine owner-ready timeout: rank=%u\n", sym_buffer.rank_idx); });
++                __syncwarp();
++            }
++            const uint32_t num_rows = num_tokens * kK31FoldTP;
++            // Tagged sums of squares only when the last slot's rows leave its reserved tail free
++            constexpr uint64_t kSumsqReserve = static_cast<uint64_t>(kNumMaxTokensPerRank) * kK31FoldSumsqBytesPerMaxToken;
++            const bool k31_publish = static_cast<uint64_t>(num_rows) * kSliceBytes + kSumsqReserve <=
++                                     static_cast<uint64_t>(kNumMaxTokensPerRank) * kNumHiddenBytes;
++            const auto k31_words = reinterpret_cast<uint64_t*>(
++                buffer.input_x_scales_buffer.get_base_ptr<uint8_t>() - kSumsqReserve);
++            for (uint32_t row = epilogue_warp_idx * kNumSMs + sm_idx; row < num_rows; row += kNumSMs * kNumEpilogueWarps) {
++                const uint32_t owner = k31_base + row / num_tokens;
++                const uint32_t token_idx = row % num_tokens;
++                const int stored_topk_slot_idx = lane_idx < kNumTopk ?
++                    static_cast<int>(*sym_buffer.map(
++                        buffer.input_topk_idx_buffer.get_base_ptr<int64_t>() + token_idx * kNumTopk + lane_idx, owner)) : -1;
++                const float stored_topk_weight = lane_idx < kNumTopk ?
++                    *sym_buffer.map(buffer.input_topk_weights_buffer.get_base_ptr<float>() + token_idx * kNumTopk + lane_idx,
++                                    owner) : 1.0f;
++                const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
++
++                const bool is_routed = lane_idx < kNumTopk and stored_topk_slot_idx >= 0;
++                const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(
++                    is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
++                comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
++                                 [&]() { printf("K31 fold combine peers timeout: rank=%u, row=%u\n", sym_buffer.rank_idx, row); });
++
++                uint32_t mask = total_mask;
++                const auto move_mask_and_load = [&](const uint32_t& i, float& weight) {
++                    if (mask) {
++                        const uint32_t slot_idx = __ffs(mask) - 1;
++                        mask ^= 1 << slot_idx;
++                        weight = ptx::exchange(stored_topk_weight, slot_idx);
++                        if (cute::elect_one_sync()) {
++                            const auto src_ptr = math::advance_ptr<uint8_t>(
++                                buffer.combine_token_buffer.get_rank_buffer(slot_idx).get_data_buffer(0).get_base_ptr(),
++                                static_cast<uint64_t>(row) * kSliceBytes);
++                            ptx::tma_load_1d(combine_load_buffer[i], src_ptr, combine_load_barriers[i], kSliceBytes);
++                            ptx::mbarrier_arrive_and_set_tx(combine_load_barriers[i], kSliceBytes);
++                        }
++                        __syncwarp();
++                        return true;
++                    }
++                    return false;
++                };
++
++                float weight = 1.0f, next_weight = 1.0f;
++                bool do_reduce = move_mask_and_load(load_stage_idx, weight);
++                float2 reduced[kSliceUint4PerLane * kNumElemsPerUint4] = {};
++                while (do_reduce) {
++                    do_reduce = move_mask_and_load(load_stage_idx ^ 1, next_weight);
++                    combine_load_barriers[load_stage_idx]->wait(combine_phase);
++                    #pragma unroll
++                    for (uint32_t j = 0; j < kSliceUint4PerLane; ++ j) {
++                        if (j * 32 + lane_idx < kSliceUint4) {
++                            const auto uint4_values = combine_load_buffer[load_stage_idx][j * 32 + lane_idx];
++                            const auto bf16_values = reinterpret_cast<const nv_bfloat162*>(&uint4_values);
++                            #pragma unroll
++                            for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
++                                reduced[j * kNumElemsPerUint4 + l] = __ffma2_rn(
++                                    __bfloat1622float2(bf16_values[l]), {weight, weight}, reduced[j * kNumElemsPerUint4 + l]);
++                        }
++                    }
++                    cutlass::arch::fence_view_async_shared();
++                    combine_phase ^= load_stage_idx;
++                    load_stage_idx ^= 1;
++                    weight = next_weight;
++                }
++
++                float k31_sq = 0.0f;  // this lane's sum of squares of its BF16 outputs (fixed order)
++                #pragma unroll
++                for (uint32_t j = 0; j < kSliceUint4PerLane; ++ j) {
++                    uint4 casted;
++                    auto casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
++                    #pragma unroll
++                    for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
++                        casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
++                    if (j * 32 + lane_idx < kSliceUint4) {
++                        #pragma unroll
++                        for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l) {
++                            const float2 v = __bfloat1622float2(casted_bf16[l]);
++                            k31_sq = __fmaf_rn(v.x, v.x, k31_sq);
++                            k31_sq = __fmaf_rn(v.y, v.y, k31_sq);
++                        }
++                    }
++                    if (j == 0) {
++                        ptx::tma_store_wait<0>();
++                        __syncwarp();
++                    }
++                    if (j * 32 + lane_idx < kSliceUint4)
++                        ptx::st_shared(combine_store_buffer + j * 32 + lane_idx, casted.x, casted.y, casted.z, casted.w);
++                }
++                __syncwarp();
++                if (cute::elect_one_sync()) {
++                    cute::tma_store_fence();
++                    ptx::tma_store_1d(
++                        math::advance_ptr(y, static_cast<uint64_t>(row) * kSliceBytes),
++                        combine_store_buffer, kSliceBytes);
++                    cute::tma_store_arrive();
++                }
++                __syncwarp();
++                // The row's slice sum of squares (butterfly: every lane ends with the same sum) to the 8 group ranks,
++                // value and epoch tag in one 64-bit word, so readers need no flag (k31_predispatch.fold_sumsq)
++                #pragma unroll
++                for (uint32_t m = 16; m > 0; m >>= 1)
++                    k31_sq += __shfl_xor_sync(0xffffffff, k31_sq, m);
++                if (k31_publish and lane_idx < kK31FoldTP) {
++                    const auto part_ptr = k31_words + row * kK31FoldTP + k31_slice;
++                    ptx::st_relaxed_sys(sym_buffer.map(part_ptr, k31_base + lane_idx),
++                                        (static_cast<uint64_t>(static_cast<uint32_t>(k31_epoch)) << 32) |
++                                            static_cast<uint64_t>(__float_as_uint(k31_sq)));
++                }
++            }
++        } else
+         for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx; token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumSMs * kNumEpilogueWarps) {
+             const uint32_t token_idx = token_chunk_idx / kNumChunks;
+             const uint32_t chunk_idx = token_chunk_idx % kNumChunks;

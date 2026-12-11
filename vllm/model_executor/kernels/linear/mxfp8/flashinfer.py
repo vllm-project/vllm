@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
+import os
+
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -223,18 +227,44 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
         else:
             assert isinstance(x, torch.Tensor)
             out_dtype, input_shape = layer.params_dtype, x.shape
-            input_mxfp8, input_scale = mxfp8_e4m3_quantize(
-                x.view(-1, K), is_sf_swizzled_layout=True
-            )
+            x2 = x.view(-1, K)
+            fast = _k31_fast_quant(x2)  # opt-in: K31_MXFP8_FASTQ=1
+            if fast is not None:
+                input_mxfp8, input_scale = fast
+            else:
+                input_mxfp8, input_scale = mxfp8_e4m3_quantize(
+                    x2, is_sf_swizzled_layout=True
+                )
 
-        output = vllm_flashinfer.mm_mxfp8(
-            input_mxfp8,
-            weight,
-            input_scale,
-            weight_scale,
-            out_dtype=out_dtype,
-            backend="cute-dsl",
-        )
+        output = None
+        if getattr(layer, "dep_decode", False):
+            # Kimi K3 DEP decode linears: the split-K / cuBLASLt engine of k7.MX_TABLE
+            # where it has one (VLLM_KIMI_K3_DEP_SPLITK_GEMMS)
+            from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.gemm import k7
+
+            output = k7.mx_linear(
+                input_mxfp8, weight, input_scale, weight_scale, out_dtype
+            )
+        if output is None:
+            output = _k31_tactic_mm(
+                input_mxfp8,
+                weight,
+                input_scale,
+                weight_scale,
+                out_dtype,
+                dep=getattr(layer, "dep_decode", False),
+            )
+        if output is None:
+            output = vllm_flashinfer.mm_mxfp8(
+                input_mxfp8,
+                weight,
+                input_scale,
+                weight_scale,
+                out_dtype=out_dtype,
+                backend=_k31_prefill_backend(
+                    input_mxfp8, weight, input_scale, weight_scale, out_dtype, N, K
+                ),
+            )
         if padded_n != N:
             output = output[:, :N].contiguous()
 
@@ -243,6 +273,258 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
 
         output_shape = (*input_shape[:-1], N)
         return output.view(output_shape)
+
+
+# K31_MXFP8_TACTICS (default on in the Kimi K3 hybrid decode,
+# VLLM_KIMI_K3_HYBRID_EP_MOE, else off): fixed cute-dsl tactics for the Kimi K3.1
+# NVFP4 checkpoint's MXFP8 linears at decode rows, picked by timing every valid
+# tactic with cold weights (the untuned default and the autotuner, which profiles one
+# hot weight, pick slower ones there). Output equals the default tactic's bit for bit
+# at the timed rows. {(N, K): [(max rows, tactic), ...]}, applied for
+# 33 <= rows <= 80.
+# K31_MXFP8_FASTQ (default as K31_MXFP8_TACTICS): decode-row activation quantization
+# by k31_mxfp8q (the CuTe-DSL quantizer's arithmetic, laid out over the real rows);
+# checked bitwise against mxfp8_e4m3_quantize on the first eager call per width, which
+# falls back to the stock quantizer on any difference.
+_K31_HYB_DEFAULT = (
+    "1" if __import__("vllm.envs").envs.VLLM_KIMI_K3_HYBRID_EP_MOE else "0"
+)
+_K31_FASTQ = __import__("os").environ.get("K31_MXFP8_FASTQ", _K31_HYB_DEFAULT) == "1"
+_K31_FASTQ_OK: dict = {}
+
+
+def _k31_fast_quant(x2):
+    if not _K31_FASTQ or x2.dtype != torch.bfloat16 or not x2.is_contiguous():
+        return None
+    rows, width = x2.shape
+    if width % 128 or not 0 < rows <= 256 or x2.data_ptr() % 16:
+        return None
+    from vllm.model_executor.layers.fused_moe import k31_mxfp8q
+
+    ok = _K31_FASTQ_OK.get(width)
+    if ok is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        q0, s0 = mxfp8_e4m3_quantize(x2, is_sf_swizzled_layout=True)
+        q1, s1 = k31_mxfp8q.mxfp8_quant(x2)
+        ok = torch.equal(q0.view(torch.uint8), q1.view(torch.uint8)) and torch.equal(
+            s0.view(torch.uint8), s1.view(torch.uint8)
+        )
+        _K31_FASTQ_OK[width] = ok
+        from vllm.logger import init_logger
+
+        init_logger(__name__).info("K31_MXFP8_FASTQ: K=%d rows=%d %s", width, rows,
+                    "bitwise equal, on" if ok else "differs, off")  # fmt: skip
+        return q0, s0
+    return k31_mxfp8q.mxfp8_quant(x2) if ok else None
+
+
+_K31_TACTICS = {
+    (7168, 12288): [(80, ((256, 64), (2, 2), True, True, 1))],  # KDA o_proj
+    (49376, 7168): [
+        (64, ((256, 64), (4, 1), True, False, 1)),  # KDA in_proj
+        (80, ((256, 128), (2, 1), True, False, 1)),
+    ],
+    (12288, 7168): [
+        (64, ((256, 64), (2, 1), True, False, 1)),  # shared gate_up
+        (80, ((256, 128), (2, 1), True, False, 1)),
+    ],
+    (7168, 6144): [(80, ((128, 64), (1, 4), False, True, 1))],  # shared down
+}
+# Opt-in (K31_MXFP8_TACTICS_HYB=1): fixed tactics for the hybrid decode's TP8 MXFP8
+# shards at group rows, picked from a cold-weight sweep of every valid tactic on GB300
+# (output bitwise equal to the default tactic at every swept row).
+# {(N, K): [(min rows, max rows, tactic), ...]}; rows outside every range keep the
+# default.
+_K31_TACTICS_HYB = {
+    # TP8 shared gate_up slice
+    (1536, 7168): [(33, 288, ((256, 64), (2, 1), True, False, 1))],
+    # KDA in_proj TP8 (6144 + f_a 128 + beta 12, padded by the model to 6288).
+    # The (1, 4) cluster tactic is valid only up to 126 rows; every group row
+    # count (multiples of 6, 18-288) swept with cold weights, each pick bitwise
+    # equal to the default tactic. Up to 32 rows the narrow swapped tiles apply.
+    (6288, 7168): [
+        (18, 32, ((128, 16), (1, 1), True, False, 1)),
+        (33, 126, ((128, 64), (1, 4), False, True, 1)),
+        (127, 192, ((256, 64), (2, 1), True, False, 1)),
+        (193, 252, ((256, 128), (2, 4), False, True, 1)),
+        (253, 288, ((256, 128), (2, 1), True, False, 1)),
+    ],
+    (7168, 1536): [
+        (33, 60, ((128, 64), (1, 1), True, False, 1)),  # KDA o_proj TP8
+        (61, 84, ((128, 64), (2, 1), True, False, 1)),
+        (85, 126, ((128, 64), (1, 1), False, False, 1)),
+        (127, 252, ((256, 128), (2, 1), False, False, 1)),
+        (253, 288, ((256, 64), (4, 1), True, False, 1)),
+    ],
+    # TP8 shared down slice
+    (7168, 768): [
+        (33, 95, ((128, 64), (1, 1), True, False, 1)),
+        (96, 120, ((128, 64), (1, 1), False, False, 1)),
+        (241, 288, ((128, 64), (1, 1), True, False, 1)),
+    ],
+}
+# The DEP (TP1) decode step's shared expert above the 80-row cap of _K31_TACTICS (DEP
+# decode rows B x (1 + draft tokens) up to 288), for the linears the DEP decode build
+# tags (`layer.dep_decode`): fixed cute-dsl tactics from a cold-weight sweep of every
+# valid tactic on GB300 at 78-288 rows, each output bitwise equal to the default
+# tactic's. us default -> tactic:
+#   gate_up 12288x7168: 96-120 rows 18.8-19.0 -> 17.9; 144-240 rows 27.8-28.5 ->
+#     19.5-19.9; 288 rows 27.9 -> 26.7
+#   down 7168x6144: 96-120 rows 13.1-13.3 -> 10.3-10.4; 144-240 rows 13.1-13.2 ->
+#     11.4-11.6; 288 rows 21.9 -> 14.4
+# {(N, K): [(min rows, max rows, tactic), ...]}; rows outside every range keep the
+# default.
+_K31_TACTICS_DEP = {
+    (12288, 7168): [
+        (81, 128, ((256, 128), (2, 1), True, False, 1)),  # shared gate_up
+        (129, 240, ((256, 192), (2, 1), False, False, 1)),
+        (241, 288, ((128, 256), (1, 1), False, False, 1)),
+    ],
+    (7168, 6144): [
+        (81, 128, ((128, 64), (1, 4), False, True, 1)),  # shared down
+        (129, 240, ((256, 128), (2, 4), False, True, 1)),
+        (241, 288, ((256, 192), (2, 1), True, False, 1)),
+    ],
+}
+_k31_cache: dict = {}
+
+
+def _k31_tactic_mm(a, b, a_descale, b_descale, out_dtype, dep=False):
+    import os
+
+    if os.environ.get("K31_MXFP8_TACTICS", _K31_HYB_DEFAULT) != "1":
+        return None
+    m = a.shape[0]
+    K, N = b.shape
+    plan = _K31_TACTICS.get((N, K))
+    if plan is None or not 33 <= m <= 80:
+        hyb = (
+            _K31_TACTICS_HYB.get((N, K))
+            if os.environ.get("K31_MXFP8_TACTICS_HYB", _K31_HYB_DEFAULT) == "1"
+            else None
+        )
+        tactic = next((t for lo, hi, t in hyb if lo <= m <= hi), None) if hyb else None
+        if tactic is None and dep:
+            plan_dep = _K31_TACTICS_DEP.get((N, K))
+            tactic = (
+                next((t for lo, hi, t in plan_dep if lo <= m <= hi), None)
+                if plan_dep
+                else None
+            )
+        if tactic is None:
+            return None
+    else:
+        tactic = next((t for max_m, t in plan if m <= max_m), None)
+    from flashinfer.gemm import gemm_base as gb
+    from flashinfer.utils import get_compute_capability
+
+    out = torch.empty((m, N), device=a.device, dtype=out_dtype)
+    ws = gb._get_stream_cache_buf(
+        "mm_mxfp8_workspace", gb.DEFAULT_WORKSPACE_SIZE, a.device
+    )
+    inputs = [a, b, a_descale, b_descale, out_dtype, out, ws]
+    key = (N, K, m, out_dtype)
+    runner = _k31_cache.get(key, 0)
+    if runner == 0:
+        runner = None
+        major, minor = get_compute_capability(a.device)
+        for r in gb._cute_dsl_mxfp8_runners(major, minor, True, out_dtype, inputs):
+            try:
+                if tactic in list(r.get_valid_tactics(inputs, None)):
+                    runner = r
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        _k31_cache[key] = runner
+        from vllm.logger import init_logger
+
+        init_logger(__name__).info(
+            "K31_MXFP8_TACTICS: N=%d K=%d rows=%d tactic=%s %s",
+            N,
+            K,
+            m,
+            tactic,
+            "used" if runner is not None else "not valid, default kept",
+        )
+    if runner is None:
+        return None
+    runner(inputs=inputs, tactic=tactic)
+    return out
+
+
+# Kimi K3 P/D prefill engines (VLLM_PD_ROLE=prefill; K31_MXFP8_PREFILL_BACKEND=auto
+# or cute-dsl overrides): the TP1 prefill shapes of the Kimi K3 MXFP8 linears (KDA
+# in_proj, KDA o_proj / shared expert down, shared expert gate_up) from 512 rows run
+# on FlashInfer's cuDNN or CUTLASS mm_mxfp8 backends (same operands, FP32
+# accumulation). Eager calls take cuDNN for the larger GEMMs (KDA in_proj from 2048
+# rows, any shape from 8192 rows), where its host-side plan cost is hidden, else
+# CUTLASS. cuDNN cannot build a plan under stream capture: the first eager call of a
+# shape builds the plans of every row bucket up to its rows, and a captured call
+# takes cuDNN only where that plan exists, else cute-dsl.
+_K31_PF_NK = frozenset({(49376, 7168), (7168, 12288), (12288, 7168), (7168, 6144)})
+_K31_PF_MIN_ROWS = 512
+_K31_CUDNN_PLANS: set = set()  # (N, K, row bucket) with a built plan
+_K31_CUDNN_SEEN: set = set()  # (N, K, rows) of the eager calls that built them
+
+
+@functools.cache
+def _k31_prefill_auto() -> bool:
+    default = "auto" if envs.VLLM_PD_ROLE == "prefill" else "cute-dsl"
+    return os.environ.get("K31_MXFP8_PREFILL_BACKEND", default) == "auto"
+
+
+def _k31_cudnn_bucket(m: int):
+    # FlashInfer's cuDNN plan cache key for m rows; None (no cuDNN under capture)
+    # if this FlashInfer has no such helper.
+    try:
+        from flashinfer.gemm.gemm_base import (
+            _MM_MXFP8_TUNING_CONFIG,
+            _effective_cache_m,
+        )
+
+        return _effective_cache_m(_MM_MXFP8_TUNING_CONFIG, m)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _k31_build_cudnn_plans(a, b, a_descale, b_descale, out_dtype, n: int, k: int):
+    rows = a.shape[0]
+    if (n, k, rows) in _K31_CUDNN_SEEN:
+        return
+    _K31_CUDNN_SEEN.add((n, k, rows))
+    # Swizzled scales are contiguous per 128-row tile.
+    sf_tile = a_descale.numel() // -(-rows // 128)
+    for m in range(_K31_PF_MIN_ROWS, rows + 1, 128):
+        bucket = _k31_cudnn_bucket(m)
+        if bucket is None or (n, k, bucket) in _K31_CUDNN_PLANS:
+            continue
+        try:
+            vllm_flashinfer.mm_mxfp8(
+                a[:m],
+                b,
+                a_descale[: m // 128 * sf_tile],
+                b_descale,
+                out_dtype=out_dtype,
+                backend="cudnn",
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning_once(
+                "cuDNN MXFP8 plan N=%d K=%d M=%d failed: %s", n, k, m, repr(e)[:200]
+            )
+            return
+        _K31_CUDNN_PLANS.add((n, k, bucket))
+
+
+def _k31_prefill_backend(a, b, a_descale, b_descale, out_dtype, n: int, k: int):
+    rows = a.shape[0]
+    if rows < _K31_PF_MIN_ROWS or (n, k) not in _K31_PF_NK or not _k31_prefill_auto():
+        return "cute-dsl"
+    if torch.cuda.is_current_stream_capturing():
+        cudnn = (n, k, _k31_cudnn_bucket(rows)) in _K31_CUDNN_PLANS
+        return "cudnn" if cudnn else "cute-dsl"
+    _k31_build_cudnn_plans(a, b, a_descale, b_descale, out_dtype, n, k)
+    return "cudnn" if rows >= 8192 or (n == 49376 and rows >= 2048) else "cutlass"
 
 
 class FlashInferTrtllmMxfp8LinearKernel(Mxfp8LinearKernel):

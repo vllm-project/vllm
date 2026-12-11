@@ -1,0 +1,229 @@
+Staged fold launch and fold combine changes for DeepGEMM's SM100 NVFP4 Mega MoE
+kernel (sm100_nvfp4_mega_moe.cuh), on top of deepgemm_nvfp4_mega_moe_fold_k31.patch.
+Applied by cmake/external_projects/deepgemm.cmake to the pinned DeepGEMM checkout,
+after the fold patch, only when VLLM_K31_NVFP4_SITU_PATCH is ON (default OFF).
+- Staged launch (kK31PxBit in the pre-dispatch word, set only by vLLM's
+  k31_predispatch px_route / px_route_part + px_stage_part): the early kernel
+  writes the source indices, counts and staged inputs and releases one
+  epoch-tagged input-ready word into every destination instead of passing the
+  before-pull barrier. The MegaMoE kernel then skips its own input-ready post;
+  warp 0 of every SM acquires every source rank's word before the count table
+  is read, and SM 0 publishes the receive totals with the arrival tag the
+  scheduler waits for (as after the barrier). Needs the compact dispatch and
+  asserts otherwise. Epochs stay below the new bit.
+- Fold combine: when every top-k slice of a row fits the warp's load chunk
+  slots, all slices are in flight at once (one barrier carries the row's bytes,
+  a slot's load is issued once its source rank's combine readiness is
+  acquired). The reduction keeps slots ascending with the same FP32 FMA chain,
+  so the output is bitwise identical to the double-buffer path.
+- A pre-dispatched launch (epoch-tagged readiness) posts its combine readiness
+  after the dispatch/epilogue sync that releases its dispatch warps to the
+  cleanup, instead of before it.
+Launches without kK31PreBit take the existing paths.
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+index 0222450..f954cee 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh
+@@ -1,6 +1,8 @@
+ // Modified by NVIDIA: Kimi K3 SiTU (alpha * tanh(gate / alpha) * sigmoid(gate) * beta * tanh(up / beta)) in place of the
+ // SwiGLU epilogue, static per-expert L2 input scales, and an optional pre-dispatched launch (M1).
+ // Modified by NVIDIA: an optional fold launch (TP-sliced latent in and out) for tensor-parallel decode.
++// Modified by NVIDIA: fold combine with every top-k slice in flight at once, the combine readiness of a
++// pre-dispatched launch posted after the cleanup sync, and an optional staged launch released by input-ready words.
+ #pragma once
+ 
+ #include <cstdint>
+@@ -52,6 +54,9 @@ constexpr uint64_t kK31PreBit = 1ull << 62;
+ constexpr uint64_t kK31TagBit = 1ull << 63;
+ // Fold launch (TP-sliced latent in, TP-sliced latent out); see the fold notes at the pull and combine
+ constexpr uint64_t kK31FoldBit = 1ull << 60;
++// Staged launch: the early kernel released one epoch-tagged input-ready word per destination after its source indices,
++// counts and inputs, instead of passing the before-pull barrier (epochs stay below this bit)
++constexpr uint64_t kK31PxBit = 1ull << 59;
+ constexpr uint32_t kK31FoldTP = 8;
+ // Per-row slice sums of squares: one tagged word (epoch << 32 | FP32 bits) per (group row, slice), in a reserved
+ // tail of the last top-k slot's combine region (8 * max tokens rows x 8 words), used when the fold rows leave it free
+@@ -391,8 +396,9 @@ sm100_nvfp4_mega_moe_impl(void* y,
+     const uint64_t k31_pre_word = *reinterpret_cast<volatile uint64_t*>(
+         workspace.signals->expert_send_count + kK31PreWordIdx);
+     const bool k31_is_pre = (k31_pre_word & kK31PreBit) != 0;
+-    const uint64_t k31_epoch = k31_pre_word & (kK31FoldBit - 1);
++    const uint64_t k31_epoch = k31_pre_word & (kK31PxBit - 1);
+     const bool k31_is_fold = k31_is_pre and (k31_pre_word & kK31FoldBit) != 0;
++    const bool k31_is_px = k31_is_pre and (k31_pre_word & kK31PxBit) != 0;
+     if constexpr (kUseXScales or kHasShared or kHidden % (kK31FoldTP * 64) != 0 or kNumBytesPerPull != kHidden / 2) {
+         // A fold launch needs the static input scale, no fused shared expert and one pull per token
+         if (k31_is_fold)
+@@ -570,7 +576,7 @@ sm100_nvfp4_mega_moe_impl(void* y,
+             }
+         }
+ 
+-        } else if (sm_idx == 0 and thread_idx < kNumRanks) {
++        } else if (sm_idx == 0 and thread_idx < kNumRanks and not k31_is_px) {
+             // Pre-dispatch (M1): this rank's inputs (staged before this launch, ordered by the grid dependency sync) are
+             // ready for this epoch; peers acquire it before their first pull from this rank
+             ptx::st_rel_sys(sym_buffer.map(workspace.signals->expert_send_count + kK31XReadyBaseIdx + sym_buffer.rank_idx,
+@@ -592,6 +598,35 @@ sm100_nvfp4_mega_moe_impl(void* y,
+         uint32_t expert_start_idx = 0, expert_end_idx = 0;
+         uint32_t expert_pool_block_offset = 0;
+ 
++        // Staged launch: acquire every source rank's input-ready word (released after its source indices, counts and
++        // inputs) before the count table is read; the dispatch barrier orders every dispatch thread after it
++        if constexpr (not kCompactDispatch) {
++            if (k31_is_px)
++                DG_DEVICE_ASSERT(false and "K31 PX launch needs the compact dispatch");
++        } else if (k31_is_px) {
++            if (warp_idx == 0) {
++                if (lane_idx < kNumRanks) {
++                    const auto k31_ready_ptr = workspace.signals->expert_send_count + kK31XReadyBaseIdx + lane_idx;
++                    comm::wait_until([&]() { return ptx::ld_acq_sys(k31_ready_ptr) >= k31_epoch; }, [&]() {
++                        printf("K31 PX input-ready timeout: rank=%u, peer=%u\n", sym_buffer.rank_idx, lane_idx);
++                    });
++                }
++                __syncwarp();
++            }
++            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++            // SM 0 publishes the receive totals with the arrival tag the scheduler waits for (as after the barrier)
++            if (sm_idx == 0) {
++                for (uint32_t i = thread_idx; i < kNumExpertsPerRank; i += kNumDispatchThreads) {
++                    uint64_t total = 0;
++                    #pragma unroll
++                    for (uint32_t j = 0; j < kNumRanks; ++ j)
++                        total += *workspace.get_expert_recv_count_ptr(j, i);
++                    ptx::st_rel(workspace.get_expert_recv_count_sum_ptr(i),
++                                (static_cast<uint64_t>(kNumSMs * kNumRanks) << 32) | total);
++                }
++            }
++        }
++
+         // Wait token data arrival
+         if constexpr (kCompactDispatch) {
+             // The per-rank receive counts are visible here: peers store them before their barrier release, SM 0 acquired
+@@ -734,7 +769,7 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                 // readiness of slice owner l % 8, and the warp barrier below orders every lane's remote loads after
+                 // all 8 acquires
+                 const uint32_t group_bit = 1u << (current_rank_in_expert_idx / kK31FoldTP);
+-                if (not (k31_fold_group_mask & group_bit)) {
++                if (not k31_is_px and not (k31_fold_group_mask & group_bit)) {
+                     const auto k31_ready_ptr = workspace.signals->expert_send_count + kK31XReadyBaseIdx +
+                                                k31_group_base + lane_idx % kK31FoldTP;
+                     comm::wait_until([&]() { return __all_sync(0xffffffff, ptx::ld_acq_sys(k31_ready_ptr) >= k31_epoch); }, [&]() {
+@@ -743,7 +778,7 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                     __syncwarp();
+                     k31_fold_group_mask |= group_bit;
+                 }
+-            } else if (k31_is_pre and not ((k31_ready_mask >> current_rank_in_expert_idx) & 1u)) {
++            } else if (k31_is_pre and not k31_is_px and not ((k31_ready_mask >> current_rank_in_expert_idx) & 1u)) {
+                 // Pre-dispatch (M1): every lane acquires the source rank's readiness before its remote loads
+                 const auto k31_ready_ptr = workspace.signals->expert_send_count + kK31XReadyBaseIdx + current_rank_in_expert_idx;
+                 comm::wait_until([&]() { return ptx::ld_acq_sys(k31_ready_ptr) >= k31_epoch; }, [&]() {
+@@ -1854,12 +1889,17 @@ sm100_nvfp4_mega_moe_impl(void* y,
+         );
+ 
+         // Notify remote ranks; ordered before the cleanup barrier by the dispatch/epilogue sync below
+-        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
++        if (not k31_is_pre and sm_idx == 0 and epilogue_thread_idx < kNumRanks)
+             ptx::st_rel_sys(sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), peer_grid_idx);
+ 
+         // Barrier with dispatch warps, so that they can do clean workspace
+         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+ 
++        // A pre-dispatched launch's readiness is epoch-tagged, so SM 0 posts it after releasing its dispatch
++        // warps to the cleanup (all local L2 writes are done after the grid sync above)
++        if (k31_is_pre and sm_idx == 0 and epilogue_thread_idx < kNumRanks)
++            ptx::st_rel_sys(sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), peer_grid_idx);
++
+         // Iterate over all token chunks, 1 token 1 topk latency: ~3 us
+         const uint64_t grid_idx = k31_is_pre ? (k31_epoch | kK31TagBit) : static_cast<uint64_t>(ptx::get_grid_idx() + 1);
+         // Fold combine. This rank (slice k of TP group g) reduces columns [k * S, k * S + S) of every
+@@ -1872,6 +1912,15 @@ sm100_nvfp4_mega_moe_impl(void* y,
+             constexpr uint32_t kSliceUint4 = kSliceBytes / sizeof(uint4);
+             constexpr uint32_t kSliceUint4PerLane = math::constexpr_ceil_div(kSliceUint4, 32u);
+             DG_STATIC_ASSERT(kSliceBytes % 16 == 0 and kSliceBytes <= kNumChunkBytes, "Fold slice must fit a chunk slot");
++            // All top-k slices at once when they fit the warp's load chunk slots (the store chunk slot stays apart)
++            constexpr uint32_t kK31SlicesPerChunk = kNumChunkBytes / kSliceBytes;
++            constexpr bool kK31SlicesAtOnce = kNumTopk <= (kNumChunkSlots - 1) * kK31SlicesPerChunk;
++            const auto k31_slice_buffer = [&](const uint32_t& slot_idx) {
++                return math::advance_ptr<uint4>(smem_buffer,
++                    (epilogue_warp_idx + (slot_idx / kK31SlicesPerChunk) * kNumEpilogueWarps) * kNumChunkBytes +
++                    (slot_idx % kK31SlicesPerChunk) * kSliceBytes);
++            };
++            uint32_t k31_phase = 0;
+             const uint32_t k31_slice = sym_buffer.rank_idx % kK31FoldTP;
+             const uint32_t k31_base = sym_buffer.rank_idx - k31_slice;
+             // The row owners staged their top-k ids and weights before their launch and released them with their
+@@ -1904,6 +1953,58 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                 const bool is_routed = lane_idx < kNumTopk and stored_topk_slot_idx >= 0;
+                 const auto peer_ready_ptr = workspace.get_combine_ready_grid_idx_ptr(
+                     is_routed ? static_cast<uint32_t>(stored_topk_slot_idx) / kNumExpertsPerRank : 0);
++                float2 reduced[kSliceUint4PerLane * kNumElemsPerUint4] = {};
++                if constexpr (kK31SlicesAtOnce) {
++                    // Every slot's slice in flight at once: one barrier carries the row's bytes, and a slot's load
++                    // is issued once its source rank's combine readiness is acquired
++                    const auto k31_bar = combine_load_barriers[0];
++                    if (total_mask != 0 and cute::elect_one_sync())
++                        ptx::mbarrier_arrive_and_set_tx(k31_bar, __popc(total_mask) * kSliceBytes);
++                    __syncwarp();
++                    uint32_t k31_todo = total_mask;
++                    comm::wait_until([&]() {
++                        const bool ready = ((k31_todo >> lane_idx) & 1u) != 0 and ptx::ld_acq_sys(peer_ready_ptr) == grid_idx;
++                        const uint32_t now = __ballot_sync(0xffffffff, ready);
++                        if (now != 0) {
++                            if (cute::elect_one_sync()) {
++                                for (uint32_t m = now; m != 0; m &= m - 1) {
++                                    const uint32_t slot_idx = __ffs(m) - 1;
++                                    const auto src_ptr = math::advance_ptr<uint8_t>(
++                                        buffer.combine_token_buffer.get_rank_buffer(slot_idx).get_data_buffer(0).get_base_ptr(),
++                                        static_cast<uint64_t>(row) * kSliceBytes);
++                                    ptx::tma_load_1d(k31_slice_buffer(slot_idx), src_ptr, k31_bar, kSliceBytes);
++                                }
++                            }
++                            __syncwarp();
++                            k31_todo ^= now;
++                        }
++                        return k31_todo == 0;
++                    },
++                                 [&]() { printf("K31 fold combine peers timeout: rank=%u, row=%u\n", sym_buffer.rank_idx, row); });
++                    if (total_mask != 0) {
++                        k31_bar->wait(k31_phase);
++                        k31_phase ^= 1;
++                        // Slots ascending, the same FMA chain as the double-buffer path
++                        for (uint32_t m = total_mask; m != 0; m &= m - 1) {
++                            const uint32_t slot_idx = __ffs(m) - 1;
++                            const float weight = ptx::exchange(stored_topk_weight, slot_idx);
++                            const auto slice = k31_slice_buffer(slot_idx);
++                            #pragma unroll
++                            for (uint32_t j = 0; j < kSliceUint4PerLane; ++ j) {
++                                if (j * 32 + lane_idx < kSliceUint4) {
++                                    const auto uint4_values = slice[j * 32 + lane_idx];
++                                    const auto bf16_values = reinterpret_cast<const nv_bfloat162*>(&uint4_values);
++                                    #pragma unroll
++                                    for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
++                                        reduced[j * kNumElemsPerUint4 + l] = __ffma2_rn(
++                                            __bfloat1622float2(bf16_values[l]), {weight, weight}, reduced[j * kNumElemsPerUint4 + l]);
++                                }
++                            }
++                        }
++                        cutlass::arch::fence_view_async_shared();
++                        __syncwarp();
++                    }
++                } else {
+                 comm::wait_until([&]() { return __all_sync(0xffffffff, not is_routed or ptx::ld_acq_sys(peer_ready_ptr) == grid_idx); },
+                                  [&]() { printf("K31 fold combine peers timeout: rank=%u, row=%u\n", sym_buffer.rank_idx, row); });
+ 
+@@ -1928,7 +2029,6 @@ sm100_nvfp4_mega_moe_impl(void* y,
+ 
+                 float weight = 1.0f, next_weight = 1.0f;
+                 bool do_reduce = move_mask_and_load(load_stage_idx, weight);
+-                float2 reduced[kSliceUint4PerLane * kNumElemsPerUint4] = {};
+                 while (do_reduce) {
+                     do_reduce = move_mask_and_load(load_stage_idx ^ 1, next_weight);
+                     combine_load_barriers[load_stage_idx]->wait(combine_phase);
+@@ -1948,6 +2048,7 @@ sm100_nvfp4_mega_moe_impl(void* y,
+                     load_stage_idx ^= 1;
+                     weight = next_weight;
+                 }
++                }
+ 
+                 float k31_sq = 0.0f;  // this lane's sum of squares of its BF16 outputs (fixed order)
+                 #pragma unroll
