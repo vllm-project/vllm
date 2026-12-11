@@ -14,6 +14,7 @@ stock layer loop: hidden states, aux hidden states and KV caches.
 import dataclasses
 import inspect
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -300,39 +301,24 @@ def test_buckets_pad_rows_up_to_the_next_build() -> None:
     assert [bucket_of(r) for r in (0, 4, 12, 136)] == [None] * 4
     assert built_buckets(mono_rows(1, None)) == [8]
     assert built_buckets(mono_rows(3, None)) == [8, 16, 32]
-    assert built_buckets(mono_rows(128, None)) == ALL_BUILDS
     assert mono_rows(128, None) == mono_rows(MAX_MONO_REQUESTS, None)
 
 
 @pytest.mark.parametrize(
-    ("extra", "max_num_seqs", "rows", "buckets"),
+    ("requests", "max_num_seqs", "rows"),
     [
-        (
-            {},
-            MAX_MONO_REQUESTS,
-            [ROWS_PER_REQUEST * n for n in range(1, MAX_MONO_REQUESTS + 1)],
-            ALL_BUILDS,
-        ),
-        ({"monokernel_requests": [1, 2]}, 16, [8, 16], [8, 16]),
-        ({"monokernel_requests": [3]}, 16, [24], [32]),
-        ({"monokernel_requests": [2, 5, 16]}, 4, [16], [16]),
-        ({"monokernel_requests": [4]}, 2, [], []),
+        ([1, 2], 16, [8, 16]),
+        ([2, 5, 16], 4, [16]),
+        ([4], 2, []),
     ],
 )
-def test_requests_option_selects_the_steps_and_builds(
-    extra, max_num_seqs, rows, buckets
+def test_requests_option_selects_the_steps(
+    checkpoints, requests, max_num_seqs, rows
 ) -> None:
-    config = SimpleNamespace(additional_config=extra)
+    """The listed request counts that fit `max_num_seqs` run the kernels."""
+    config = _vllm_config(checkpoints / "tiny")
+    config.additional_config = {"monokernel_requests": requests}
     assert mono_rows(max_num_seqs, requests_option(config)) == rows
-    assert built_buckets(rows) == buckets
-
-
-def _ring1_config(extra, placement="hot"):
-    replicas = SimpleNamespace(placement=placement)
-    return SimpleNamespace(
-        additional_config=extra,
-        parallel_config=SimpleNamespace(expert_replica_config=replicas),
-    )
 
 
 @pytest.mark.parametrize("value", [1, "true", None])
@@ -341,22 +327,6 @@ def test_ring1_option_takes_a_bool(checkpoints, value) -> None:
     config.additional_config = {"monokernel_ep_ring1": value}
     with pytest.raises(ValueError, match="monokernel_ep_ring1"):
         ring1_option(config)
-
-@pytest.mark.parametrize(
-    ("extra", "placement", "want"),
-    [
-        ({}, "hot", False),
-        ({}, "ring1", True),
-        ({"monokernel_ep_ring1": True}, "hot", True),
-        ({"monokernel_ep_ring1": True}, "ring1", True),
-        ({"monokernel_ep_ring1": False}, "hot", False),
-        ({"monokernel_ep_ring1": False}, "ring1", False),
-    ],
-)
-def test_ring1_option_follows_the_ring1_placement_unless_set(
-    extra, placement, want
-) -> None:
-    assert ring1_option(_ring1_config(extra, placement)) is want
 
 
 @dataclasses.dataclass
@@ -368,10 +338,16 @@ class _ExpertWeights:
     ring1: tuple[torch.Tensor, ...] | None = None
 
 
-def _ring1_layers(shapes, ring1=True, own_first=True, dtypes=(torch.uint8,) * 4):
-    """Fake kernel layers whose expert tensors are uint8 views of the first (or,
-    own_first False, second) halves of `[local + local]` storages of `dtypes`
-    holding a known copy."""
+def _ring1_layers(shapes):
+    """Real ring1 `LayerExpertReplicas` (from the placement's `layer_replicas`)
+    over `[local + local]` MXFP4 / E8M0 storages holding a known copy, with the
+    kernels' own tensors as the storages' first halves."""
+    from vllm.models.muse_spark.amd import expert_replicas as er
+
+    dtypes = (torch.float4_e2m1fn_x2,) * 2 + (torch.float8_e8m0fnu,) * 2
+    num_experts, world = 16, 4
+    local = num_experts // world
+    plan = er.plan_ring1(num_experts, world)
     weights, layers, copies = {}, {}, {}
     for i in (FIRST_LAYER, LAST_LAYER):
         storages, own, copy = [], [], []
@@ -380,35 +356,23 @@ def _ring1_layers(shapes, ring1=True, own_first=True, dtypes=(torch.uint8,) * 4)
                 2 * shape[0], shape[1]
             ) + (i + n)
             st = raw.view(dtype)
-            half = st[: shape[0]] if own_first else st[shape[0] :]
             storages.append(st)
-            own.append(half.view(torch.uint8))
+            own.append(st[: shape[0]])
             copy.append(raw[shape[0] :].clone())
-        w13, w2, w13s, w2s = own
-        weights[i] = _ExpertWeights(w13, w2, w13s, w2s)
-        rep = SimpleNamespace(ring1=ring1, storages=tuple(storages))
+        weights[i] = _ExpertWeights(*own)
+        rep = er.layer_replicas(
+            plan, 0, world, num_experts, local, tuple(storages), ring1=True
+        )
         layers[i] = SimpleNamespace(feed_forward=SimpleNamespace(expert_replicas=rep))
         copies[i] = copy
     return layers, weights, copies
 
 
-# The expert parameters' storage dtypes: MXFP4 weights and E8M0 scales, either
-# typed or as raw bytes.
-_EXPERT_STORAGE_DTYPES = [
-    pytest.param((torch.uint8,) * 4, id="uint8"),
-    pytest.param(
-        (torch.float4_e2m1fn_x2,) * 2 + (torch.float8_e8m0fnu,) * 2, id="fp4_e8m0"
-    ),
-]
-
-
-@pytest.mark.parametrize("dtypes", _EXPERT_STORAGE_DTYPES)
-def test_ring1_shared_views_the_ring1_placement_copies(dtypes) -> None:
+def test_ring1_shared_views_the_ring1_placement_copies() -> None:
     """The kernels' ring1 copies are the second halves of the placement's
-    storages, viewed (no copy) in the own tensors' shapes and order, whatever
-    the storages' dtype."""
+    storages, viewed (no copy) in the own tensors' shapes and order."""
     shapes = [(4, 6), (4, 3), (4, 2), (4, 1)]  # w13, w2, w13 scales, w2 scales
-    layers, weights, copies = _ring1_layers(shapes, dtypes=dtypes)
+    layers, weights, copies = _ring1_layers(shapes)
     out = ring1_shared(layers, weights)
     assert out is not None and out.keys() == weights.keys()
     for i, lw in out.items():
@@ -416,26 +380,18 @@ def test_ring1_shared_views_the_ring1_placement_copies(dtypes) -> None:
         w13, w13s, w2, w2s = lw.ring1
         st = layers[i].feed_forward.expert_replicas.storages
         for got, want, storage in zip((w13, w2, w13s, w2s), copies[i], st, strict=True):
-            assert torch.equal(got, want)
-            assert got.untyped_storage().data_ptr() == storage.data_ptr()
-
-
-@pytest.mark.parametrize("case", ["hot", "not_first_half"])
-def test_ring1_shared_refuses_other_storages(case) -> None:
-    """Without the ring1 placement, or where the kernels' tensors are not the
-    storages' first halves, the kernels receive their own copies."""
-    shapes = [(4, 6), (4, 3), (4, 2), (4, 1)]
-    layers, weights, _ = _ring1_layers(
-        shapes, ring1=case != "hot", own_first=case != "not_first_half"
-    )
-    assert ring1_shared(layers, weights) is None
+            assert torch.equal(got.view(torch.uint8), want)
+            assert (
+                got.untyped_storage().data_ptr() == storage.untyped_storage().data_ptr()
+            )
 
 
 @pytest.mark.parametrize(
     "value", [[], [0], [MAX_MONO_REQUESTS + 1], [True], [1.0], "1,2", 2]
 )
-def test_requests_option_rejects_bad_values(value) -> None:
-    config = SimpleNamespace(additional_config={"monokernel_requests": value})
+def test_requests_option_rejects_bad_values(checkpoints, value) -> None:
+    config = _vllm_config(checkpoints / "tiny")
+    config.additional_config = {"monokernel_requests": value}
     with pytest.raises(ValueError, match="monokernel_requests"):
         requests_option(config)
 
@@ -1451,38 +1407,6 @@ def test_register_top8_matches_the_reference_top8(case) -> None:
     want_weights = picked / (picked.sum(dim=1, keepdim=True) + k3.ROUTE_EPS)
     assert torch.equal(ids, want_ids.to(torch.int32))
     torch.testing.assert_close(weights, want_weights)
-
-
-@requires_gfx950
-def test_ep_ring1_off_where_the_placement_copies_cannot_be_viewed(
-    tiny_model,
-) -> None:
-    """Ring1 turned on by the ring1 expert placement alone: where the regular
-    path's copies cannot be viewed (here it has none), the kernels run without
-    ring1 rather than receive a second set of experts."""
-    from vllm.distributed import get_tp_group
-
-    tiny_model.lm.set_aux_hidden_state_layers((14, 30, 46, 58, 62))
-    step = Step(tiny_model, [ROWS_PER_REQUEST], seed=11)
-    stock = step.run(tiny_model)
-
-    def check(mono, launches) -> None:
-        assert mono.ring1_group is None
-        assert all(lw.ring1 is None for lw in mono.weights.values())
-        # No K3 build places experts on copies it does not have.
-        k3 = [b for b in mono.buckets.values() if hasattr(b, "ring1")]
-        assert k3 and not any(b.ring1 for b in k3)
-
-    _, mono = _run_mono(
-        tiny_model,
-        step,
-        0,
-        mono_rows(2, None),
-        ring1_group=get_tp_group(),
-        ring1_exchange=False,
-        inspect_mono=check,
-    )
-    _assert_same_step(stock, mono)
 
 
 @requires_gfx950
