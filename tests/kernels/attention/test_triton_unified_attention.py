@@ -19,6 +19,7 @@ from vllm.v1.attention.ops.triton_attention_helpers import (
     split_k_segment_layout,
 )
 from vllm.v1.attention.ops.triton_unified_attention import (
+    BI_SPLIT_KV_TOKENS,
     MAX_3D_QUERY_LEN,
     reduce_segments,
     unified_attention,
@@ -75,6 +76,7 @@ def _launch_kwargs(
     reduce = MagicMock()
     monkeypatch.setattr(attention, "kernel_unified_attention", kernel)
     monkeypatch.setattr(attention, "reduce_segments", reduce)
+    monkeypatch.setattr(attention, "reduce_segments_in_order", reduce)
     unified_attention(
         query,
         cache,
@@ -144,7 +146,8 @@ def _spy_reduce_segments(monkeypatch):
         (5, {"causal": False}, False),
         (5, {"causal": "per_sequence"}, False),
         (5, {"threshold": 1}, False),
-        (5, {"batch_invariant": True}, False),
+        (5, {"batch_invariant": True}, current_platform.is_cuda()),
+        (1, {"batch_invariant": True, "window_size": (1023, 0)}, False),
         (5, {"mm_prefix": True}, False),
         # BLOCK_Q is 2 for 8 query heads per KV head: 4 * ceil(4 / 2) <= 8.
         (4, {"num_seqs": 4}, True),
@@ -1513,3 +1516,83 @@ def test_triton_unified_attn_window_aware_segments(
             sliding_window=sliding_window,
         )
         torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+def test_default_mode_launches_main_kernels(monkeypatch):
+    """Without batch invariance: no fixed segments, `reduce_segments` reduces."""
+    monkeypatch.setattr(attention, "is_batch_invariant", False)
+    kernel, reduce = _launch_kwargs(monkeypatch, 1, _scratch(2))
+    assert kernel["BI_SEGMENT_TILES"] == 0 and "WINDOW_SEGMENTS" in reduce
+
+
+@pytest.mark.parametrize(
+    "num_heads,head_size,block_size,use_sinks,soft_cap",
+    [((32, 8), 128, 64, False, 0.0), ((8, 1), 128, 16, True, 50.0)],
+)
+def test_batch_invariant_split_kv_decode(
+    monkeypatch, num_heads, head_size, block_size, use_sinks, soft_cap
+):
+    """Under batch invariance a decode row has the same bits from the split-KV
+    (3D) and 2D kernels, alone or in batches of 7 and 64."""
+    monkeypatch.setattr(attention, "is_batch_invariant", True)
+    set_random_seed(0)
+    (num_q_heads, num_kv_heads), max_len = num_heads, 32 * BI_SPLIT_KV_TOKENS
+    kv = torch.randn(
+        (8 * max_len // block_size, block_size, num_kv_heads, 2 * head_size),
+        dtype=torch.bfloat16,
+        device=DEVICE_TYPE,
+    )
+    block_tables = torch.randperm(kv.shape[0], device=DEVICE_TYPE).view(8, -1)
+    queries = torch.randn(
+        (max_len, num_q_heads, head_size), dtype=torch.bfloat16, device=DEVICE_TYPE
+    )
+    sinks = torch.randn(num_q_heads, device=DEVICE_TYPE) if use_sinks else None
+
+    def decode(seq_ids, seq_lens, seq_threshold_3D):
+        n, segments = len(seq_lens), max_len // BI_SPLIT_KV_TOKENS
+        scratch = [
+            torch.full((n, num_q_heads, segments, *d), torch.nan, device=DEVICE_TYPE)
+            for d in [(next_power_of_2(head_size),), (), ()]
+        ]
+        q = queries[[s - 1 for s in seq_lens]]
+        out = torch.empty_like(q)
+        unified_attention(
+            q,
+            kv[..., :head_size],
+            kv[..., head_size:],
+            out,
+            torch.arange(n + 1, dtype=torch.int32, device=DEVICE_TYPE),
+            1,
+            torch.tensor(seq_lens, dtype=torch.int32, device=DEVICE_TYPE),
+            max(seq_lens),
+            head_size**-0.5,
+            True,
+            (-1, -1),
+            block_tables[seq_ids].int(),
+            soft_cap,
+            None,
+            None,
+            None,
+            seq_threshold_3D=seq_threshold_3D,
+            num_par_softmax_segments=segments,
+            softmax_segm_output=scratch[0],
+            softmax_segm_max=scratch[1],
+            softmax_segm_expsum=scratch[2],
+            sinks=sinks,
+        )
+        split_kv = current_platform.is_cuda() and seq_threshold_3D >= n
+        assert torch.isnan(scratch[1]).all() != split_kv
+        return out
+
+    seq_lens = [1, 777, 1024, 1025, 4097, 20000, max_len]  # segments of 1024
+    ids = list(range(len(seq_lens)))
+    ref = decode(ids, seq_lens, 0)
+    assert torch.isfinite(ref).all() and torch.equal(decode(ids, seq_lens, 64), ref)
+    for i in ids:
+        assert torch.equal(decode([i], [seq_lens[i]], 64), ref[i : i + 1])
+    generator = torch.Generator().manual_seed(1)
+    filler_ids = torch.randint(0, 8, (57,), generator=generator).tolist()
+    filler_lens = torch.randint(1, max_len, (57,), generator=generator).tolist()
+    for threshold in (0, 64):
+        out = decode(ids + filler_ids, seq_lens + filler_lens, threshold)
+        assert torch.equal(out[: len(ids)], ref)
