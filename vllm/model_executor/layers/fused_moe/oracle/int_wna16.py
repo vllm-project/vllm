@@ -297,6 +297,16 @@ def _backend_incompatibility_reason(
             return "only group-wise scales are supported"
         if quant_config.group_size not in SUPPORTED_GROUP_SIZES:
             return f"group size must be one of {SUPPORTED_GROUP_SIZES}"
+        if moe_config.in_dtype not in (torch.float16, torch.bfloat16):
+            return "only float16 and bfloat16 activations are supported"
+        if (
+            moe_config.hidden_dim % quant_config.group_size
+            or moe_config.intermediate_size_per_partition % quant_config.group_size
+        ):
+            return (
+                "the hidden size and intermediate size per partition must be "
+                "multiples of the group size"
+            )
 
     from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
     from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig

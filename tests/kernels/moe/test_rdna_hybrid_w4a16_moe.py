@@ -113,6 +113,9 @@ def _run(
         )
     atol = 2e-2 if dtype == torch.float16 else 4e-2
     torch.testing.assert_close(out, ref, atol=atol, rtol=0)
+    # Outputs are small, so atol alone misses scale errors (e.g. a router
+    # weight applied twice).
+    assert (out - ref).float().norm() <= 0.02 * ref.float().norm()
 
 
 @pytest.mark.skipif(
