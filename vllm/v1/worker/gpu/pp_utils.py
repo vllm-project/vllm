@@ -92,8 +92,9 @@ class PPHandler:
     def __init__(
         self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
     ):
-        self.is_last_rank = get_pp_group().is_last_rank
-        self.last_rank = get_pp_group().last_rank
+        self.pp_group = get_pp_group()
+        self.is_last_rank = self.pp_group.is_last_rank
+        self.last_rank = self.pp_group.last_rank
         self.max_sample_len = num_speculative_steps + 1
         self.num_speculative_steps = num_speculative_steps
         self.device = device
@@ -106,7 +107,7 @@ class PPHandler:
         # with pp_size None placeholders so the first pp_size consumes are no-ops.
         # None means no postprocess is pending for that step (broadcast skipped).
         # Only XPU can disable microbatching via VLLM_XPU_PP_MICROBATCH.
-        ring_depth = get_pp_group().world_size
+        ring_depth = self.pp_group.world_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             ring_depth = 1
         self.queue: deque[PendingRecv | DeferredRecv | None] = (
@@ -129,9 +130,11 @@ class PPHandler:
             self.broadcast_specs["drafts"] = {
                 "drafts": (torch.int64, n * num_speculative_steps)
             }
-        group = get_pp_group().make_sibling_device_group(group_desc="pp_broadcast")
+        group = self.pp_group.make_sibling_device_group(group_desc="pp_broadcast")
         self.broadcasts: dict[str, PPBroadcast] = {
-            name: NcclBroadcast(group, self.last_rank, specs, device)
+            name: NcclBroadcast(
+                group, self.last_rank, specs, device, pp_group=self.pp_group
+            )
             for name, specs in self.broadcast_specs.items()
         }
         # Whether sampled tokens were broadcast this step.
