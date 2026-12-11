@@ -477,6 +477,12 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     return False
 
 
+def _aiter_hgemm_unsafe(n: int, m: int, k: int, x: torch.Tensor) -> bool:
+    # AITER's FlyDSL A16W16 kernels address C with int32 offsets and read A/B
+    # through 4 GiB buffer descriptors (ROCm/aiter#6853).
+    return n * m >= 1 << 31 or max(n, m) * k * x.element_size() >= 1 << 32
+
+
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -487,7 +493,14 @@ def rocm_unquantized_gemm_impl(
 
         return linear_batch_invariant(x, weight, bias)
 
-    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
+    from vllm.platforms.rocm import (
+        on_gfx1x,
+        on_gfx9,
+        on_gfx11,
+        on_gfx950,
+        on_gfx1250,
+        on_rdna4,
+    )
 
     n = x.numel() // x.size(-1)
     m = weight.shape[0]
@@ -529,6 +542,10 @@ def rocm_unquantized_gemm_impl(
 
     # aiter's triton gemm_a16w16 only accepts 2D activations
     if x.dim() == 2 and use_aiter_triton_gemm(n, m, k, x.dtype):
+        if on_gfx1250() and not _aiter_hgemm_unsafe(n, m, k, x):
+            from aiter.tuned_gemm import tgemm
+
+            return tgemm.mm(x, weight, bias)
         from aiter.ops.triton.gemm_a16w16 import gemm_a16w16
 
         return gemm_a16w16(x, weight, bias)
@@ -595,10 +612,7 @@ def rocm_unquantized_gemm_impl(
         out = ops.LLMM1(weight, x_view, 4)
         return out.reshape(*x.shape[:-1], weight.shape[0])
 
-    # AITER's gfx950 FlyDSL A16W16 kernel addresses C with int32 offsets and
-    # reads A/B through 4 GiB buffer descriptors (ROCm/aiter#6853).
-    aiter_hgemm_unsafe = n * m >= 1 << 31 or max(n, m) * k * x.element_size() >= 1 << 32
-    if rocm_aiter_ops.is_tgemm_enabled() and not aiter_hgemm_unsafe:
+    if rocm_aiter_ops.is_tgemm_enabled() and not _aiter_hgemm_unsafe(n, m, k, x):
         from aiter.tuned_gemm import tgemm
 
         return tgemm.mm(x, weight, bias)
