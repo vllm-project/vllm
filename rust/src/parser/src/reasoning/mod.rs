@@ -25,12 +25,17 @@ mod glm45;
 mod hy;
 mod kimi;
 mod minimax_m3;
+mod mistral;
 mod qwen3;
 mod seed_oss;
 mod step3p5;
 
+use auto_impl::auto_impl;
 use thiserror::Error;
 use vllm_tokenizer::{DecodedText, DynTokenizer};
+use xgrammar_structural_tag::format::Format;
+
+use crate::output_grammar::{self, OutputGrammarContext};
 
 pub use self::cohere_cmd::CohereCmdReasoningParser;
 pub use self::deepseek_r1::DeepSeekR1ReasoningParser;
@@ -42,6 +47,7 @@ pub use self::glm45::Glm45ReasoningParser;
 pub(crate) use self::hy::HyReasoningParser;
 pub use self::kimi::KimiReasoningParser;
 pub use self::minimax_m3::MiniMaxM3ReasoningParser;
+pub use self::mistral::MistralReasoningParser;
 pub use self::qwen3::Qwen3ReasoningParser;
 pub use self::seed_oss::SeedOssReasoningParser;
 pub use self::step3p5::Step3p5ReasoningParser;
@@ -61,6 +67,8 @@ pub type Glm47ReasoningParser = DeepSeekV3ReasoningParser;
 // TODO: kimi k2 may implicitly end reasoning by starting a tool call section
 // using <|tool_calls_section_begin|>, we should support that.
 pub type KimiK2ReasoningParser = DeepSeekV3ReasoningParser;
+/// MiMo V2 uses bare `<think>...</think>` delimiters.
+pub type MiMoReasoningParser = DeepSeekV3ReasoningParser;
 /// MiniMax M2 currently shares the Qwen3 reasoning parser.
 pub type MiniMaxM2ReasoningParser = Qwen3ReasoningParser;
 
@@ -113,14 +121,23 @@ impl ReasoningDelta {
     }
 }
 
+/// Inputs for building one request's reasoning parser.
+///
+/// A registry builds each registered parser from this, once per request
+/// stream, with the `create` function it was registered with: by
+/// convention the parser type's inherent
+/// `create(ctx) -> Result<Box<dyn ReasoningParser>>`.
+/// [`ReasoningParser`] has only the per-stream methods, so internal
+/// components need not be constructible from a context.
+pub struct ReasoningParserContext {
+    /// The model's tokenizer.
+    pub tokenizer: DynTokenizer,
+}
+
 /// Incremental parser that splits decoded text deltas into reasoning and
 /// content.
+#[auto_impl(Box)]
 pub trait ReasoningParser: Send {
-    /// Construct a boxed parser instance for one request stream.
-    fn create(tokenizer: DynTokenizer) -> Result<Box<dyn ReasoningParser>>
-    where
-        Self: Sized + 'static;
-
     /// Initialize parser state from prompt token IDs before output deltas
     /// arrive.
     fn initialize(&mut self, _prompt_token_ids: &[u32]) -> Result<()> {
@@ -133,6 +150,15 @@ pub trait ReasoningParser: Send {
     /// parsers need `skip_special_tokens = false` while parsing is enabled.
     fn preserve_special_tokens(&self) -> bool {
         false
+    }
+
+    /// Prepend the reasoning phase implied by the initialized parser state.
+    fn wrap_visible_format(
+        &self,
+        _ctx: &OutputGrammarContext<'_>,
+        _visible: &Format,
+    ) -> output_grammar::Result<Option<Format>> {
+        Ok(None)
     }
 
     /// Feed one decoded text delta into the parser.
@@ -151,10 +177,6 @@ pub enum ReasoningError {
     Tokenizer(#[from] vllm_tokenizer::TokenizerError),
     #[error("tokenizer is missing reasoning delimiter token `{token}`")]
     MissingToken { token: String },
-    #[error(
-        "`{name}` only provides a unified parser; the same reasoning parser and tool parser should be specified together"
-    )]
-    DummyUnifiedParser { name: String },
 }
 
 #[cfg(test)]

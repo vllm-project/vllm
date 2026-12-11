@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Conformer encoder components for FireRedASR2.
+"""Conformer encoder components for FireRedASR2.
 
 The audio encoder architecture is
 (Conv2dSubsampling → RelPositionalEncoding → N × RelPosEmbConformerBlock).
@@ -30,7 +29,6 @@ class Conv2dSubsampling(nn.Module):
             bias=True,
         )
 
-        self.subsampling = 4
         left_context = right_context = 3  # both exclude current frame
         self.context = left_context + 1 + right_context  # 7
 
@@ -298,9 +296,7 @@ class RelPosEmbConformerBlock(nn.Module):
 
 
 class ConformerEncoder(nn.Module):
-    """
-    Conformer encoder used by FireRedASR2.
-    """
+    """Conformer encoder used by FireRedASR2."""
 
     def __init__(
         self,

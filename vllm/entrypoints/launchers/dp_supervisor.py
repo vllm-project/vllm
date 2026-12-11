@@ -23,7 +23,7 @@ import uvloop
 from fastapi import FastAPI, Response
 
 import vllm.envs as envs
-from vllm.logger import init_logger
+from vllm.logger import configure_logging_from_args, init_logger
 from vllm.utils.system_utils import (
     decorate_logs,
     kill_process_tree,
@@ -47,6 +47,14 @@ def infer_multi_port_external_lb_start_rank(args: argparse.Namespace) -> int:
     node_rank = getattr(args, "node_rank", 0) or 0
     local_size = getattr(args, "data_parallel_size_local", 0) or 0
     return node_rank * local_size
+
+
+def _devices_per_rank(args: argparse.Namespace) -> int:
+    return (
+        args.tensor_parallel_size
+        * args.pipeline_parallel_size
+        * args.prefill_context_parallel_size
+    )
 
 
 def validate_multi_port_external_lb_args(args: argparse.Namespace) -> None:
@@ -105,6 +113,16 @@ def validate_multi_port_external_lb_args(args: argparse.Namespace) -> None:
             "Error: multi-port supervised ranks would exceed --data-parallel-size"
         )
 
+    local_gpu_count = local_size * _devices_per_rank(args)
+    for flag, bindings in (
+        ("--numa-bind-nodes", args.numa_bind_nodes),
+        ("--numa-bind-cpus", args.numa_bind_cpus),
+    ):
+        if bindings is not None and len(bindings) < local_gpu_count:
+            raise ValueError(
+                f"{flag} has {len(bindings)} entries for {local_gpu_count} local GPUs"
+            )
+
     supervisor_port = args.data_parallel_supervisor_port
     child_port_min = args.port
     child_port_max = args.port + local_size - 1
@@ -131,6 +149,13 @@ def _build_vllm_dp_server_args(
     child_args.data_parallel_supervisor_port = None
     child_args.api_server_count = 1
     child_args.device_ids = _build_device_ids(args, local_rank)
+    devices_per_rank = len(child_args.device_ids)
+    start = local_rank * devices_per_rank
+    stop = start + devices_per_rank
+    if args.numa_bind_nodes is not None:
+        child_args.numa_bind_nodes = args.numa_bind_nodes[start:stop]
+    if args.numa_bind_cpus is not None:
+        child_args.numa_bind_cpus = args.numa_bind_cpus[start:stop]
     return child_args
 
 
@@ -141,7 +166,7 @@ def _build_device_ids(args: argparse.Namespace, local_rank: int) -> list[int | s
     var (e.g. CUDA_VISIBLE_DEVICES), so integer IDs must stay env-relative
     here rather than being translated to physical IDs.
     """
-    devices_per_rank = args.tensor_parallel_size * args.pipeline_parallel_size
+    devices_per_rank = _devices_per_rank(args)
     start = local_rank * devices_per_rank
     stop = start + devices_per_rank
     device_ids = getattr(args, "device_ids", None)
@@ -182,8 +207,7 @@ async def _probe_endpoint(
     conn_err_failure_threshold: int = 3,
     conn_err_retry_delay: float = 5.0,
 ) -> bool:
-    """
-    Probe /health endpoint for 200 status.
+    """Probe /health endpoint for 200 status.
 
     If there is a connection error, retry every N seconds.
     """
@@ -201,7 +225,7 @@ async def _probe_endpoint(
                 # vLLM returns 503 on EngineDeadError, so we should return
                 # immediately if vLLM responds with a non-200 status code.
                 return response.status == HTTPStatus.OK
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        except (TimeoutError, aiohttp.ClientError) as e:
             # Allow retry of connection errors.
             logger.debug(
                 "Probe attempt %d/%d failed on port %d: %r",
@@ -251,9 +275,9 @@ def _run_rust_vllm_dp_server(child_args: argparse.Namespace) -> None:
 
 
 def _run_vllm_dp_server(child_args: argparse.Namespace) -> None:
-    """
-    Entrypoint function for the vLLM DP Server.
-    """
+    """Entrypoint function for the vLLM DP Server."""
+    configure_logging_from_args(child_args)
+
     # Create a fresh process group for the vLLM DP Server,
     # so that CTRL-C is propagated cleanly.
     os.setpgrp()
@@ -320,8 +344,7 @@ class DPSupervisor:
                 await supervisor_server_task
 
     async def _start_server(self) -> tuple[uvicorn.Server, asyncio.Task[None]]:
-        """
-        Launch the DPSupervisor HTTP server.
+        """Launch the DPSupervisor HTTP server.
 
         Called only after the vLLM DP Servers are ready so that /health does
         not return 503 to external probes while the engines are initializing.
@@ -366,8 +389,7 @@ class DPSupervisor:
         return supervisor_server, supervisor_server_task
 
     async def _wait_until_ready(self, monitor_task: asyncio.Task[None]) -> None:
-        """
-        Block until the vLLM DP Servers are ready or shutdown is triggered.
+        """Block until the vLLM DP Servers are ready or shutdown is triggered.
 
         Returns early if monitoring stops (e.g. a DP Server dies during
         startup), in which case the supervisor server is never started.
@@ -379,14 +401,12 @@ class DPSupervisor:
             await asyncio.sleep(0.05)
 
     def _handle_signal(self, signum: int) -> None:
-        """
-        Signal handler that is added to the event loop.
+        """Signal handler that is added to the event loop.
 
         This catches the SIGTERM from K8s and begins graceful shutdown,
         by setting the _shutdown_event(), which is watched by the main
         coroutine monitoring the vLLM DP Servers.
         """
-
         if self._shutdown_event.is_set():
             return
 
@@ -400,9 +420,7 @@ class DPSupervisor:
         self._is_ready = False
 
     def _start_children(self) -> None:
-        """
-        Launch vLLM DP Servers on separate GPUs.
-        """
+        """Launch vLLM DP Servers on separate GPUs."""
         logger.info("Launching vLLM DP Servers")
         context = multiprocessing.get_context("spawn")
         for local_rank in range(self.args.data_parallel_size_local):
@@ -416,8 +434,7 @@ class DPSupervisor:
             self._processes.append(process)
 
     async def _probe_all_children(self) -> None:
-        """
-        Background coroutine: probes all child endpoints on each interval.
+        """Background coroutine: probes all child endpoints on each interval.
 
         Exits when any server becomes unhealthy after being ready, signalling
         _monitor_children to initiate shutdown.
@@ -474,8 +491,7 @@ class DPSupervisor:
                     )
 
     async def _monitor_children(self) -> None:
-        """
-        Main coroutine task that monitors the children vLLM servers.
+        """Main coroutine task that monitors the children vLLM servers.
 
         Before the vLLM servers are /ready:
         - if the pid is dead, we will shut down
@@ -569,4 +585,5 @@ class DPSupervisor:
 
 
 def run_dp_supervisor(args: argparse.Namespace) -> None:
+    configure_logging_from_args(args)
     uvloop.run(DPSupervisor(args).run())

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-import socket
 from typing import Any
 
 import torch
@@ -41,13 +40,13 @@ class CpuCommunicator(DeviceCommunicatorBase):
             )
             and hasattr(torch.ops._C, "init_shm_manager")
             and (unique_name.startswith("tp") or unique_name.startswith("pp"))
-            and self._all_group_ranks_share_shm_group_name()
+            and self._all_group_ranks_share_shm()
         ):
             self.dist_module = _CPUSHMDistributed(self)
         elif unique_name.startswith("tp") or unique_name.startswith("pp"):
             logger.info(
                 "CPU SHM communicator disabled for group %s: ranks do not share "
-                "the same SHM group name, falling back to torch.distributed.",
+                "a reachable SHM group, falling back to torch.distributed.",
                 unique_name,
             )
 
@@ -69,11 +68,10 @@ class CpuCommunicator(DeviceCommunicatorBase):
             self.all2all_manager = AgRsAll2AllManager(self.cpu_group)
             logger.info("Using allgather_reducescatter all2all manager.")
 
-    def _all_group_ranks_share_shm_group_name(self) -> bool:
-        """
-        CPUSHM requires all ranks in this group to agree on one SHM group name.
-        This is a lightweight consistency check for VLLM_DIST_IDENT/name inputs.
-        """
+    def _all_group_ranks_share_shm(self) -> bool:
+        """Check both the group name and actual shared-memory reachability."""
+        from vllm.distributed.parallel_state import in_the_same_node_as
+
         local_name = _CPUSHMDistributed.make_group_name(self)
         names: list[str] = [""] * self.world_size
         torch.distributed.all_gather_object(
@@ -81,7 +79,7 @@ class CpuCommunicator(DeviceCommunicatorBase):
             local_name,
             group=self.device_group,
         )
-        return len(set(names)) == 1
+        return len(set(names)) == 1 and all(in_the_same_node_as(self.cpu_group))
 
     def all_reduce(self, input_):
         self.dist_module.all_reduce(input_, group=self.device_group)
@@ -90,8 +88,7 @@ class CpuCommunicator(DeviceCommunicatorBase):
     def gather(
         self, input_: torch.Tensor, dst: int = 0, dim: int = -1
     ) -> torch.Tensor | None:
-        """
-        NOTE: We assume that the input tensor is on the same device across
+        """NOTE: We assume that the input tensor is on the same device across
         all the ranks.
         NOTE: `dst` is the local rank of the destination rank.
         """
@@ -181,11 +178,9 @@ class CpuCommunicator(DeviceCommunicatorBase):
         tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]
     ):
-        """
-        Dispatch the hidden states and router logits to the appropriate device.
+        """Dispatch the hidden states and router logits to the appropriate device.
         This is a no-op in the base class.
         """
-
         assert self.all2all_manager is not None
         return self.all2all_manager.dispatch_router_logits(
             hidden_states,
@@ -205,8 +200,7 @@ class CpuCommunicator(DeviceCommunicatorBase):
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]
     ):
-        """
-        Dispatch the hidden states and topk weights/ids to the appropriate device.
+        """Dispatch the hidden states and topk weights/ids to the appropriate device.
         This is a no-op in the base class.
         """
         assert self.all2all_manager is not None
@@ -221,8 +215,7 @@ class CpuCommunicator(DeviceCommunicatorBase):
     def combine(
         self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False
     ) -> torch.Tensor:
-        """
-        Combine the hidden states and router logits from the appropriate device.
+        """Combine the hidden states and router logits from the appropriate device.
         This is a no-op in the base class.
         """
         assert self.all2all_manager is not None
@@ -244,16 +237,7 @@ class _CPUSHMDistributed:
     def make_group_name(communicator: CpuCommunicator) -> str:
         instance_identifier = os.environ["VLLM_DIST_IDENT"]
         unique_name = communicator.unique_name
-        # Shared memory is node-local, so ranks on different hosts must not agree
-        # on a single SHM group name. VLLM_DIST_IDENT is broadcast (identical on
-        # every rank), so without the hostname the consistency check in
-        # _all_group_ranks_share_shm_group_name() always passes and the SHM
-        # all-reduce is selected even across nodes -- where it deadlocks, each host
-        # operating on its own segment. Including the hostname makes ranks on
-        # different hosts disagree, so they fall back to torch.distributed.
-        instance_identifier = (
-            f"{instance_identifier}-{socket.gethostname()}-{unique_name}"
-        )
+        instance_identifier = f"{instance_identifier}-{unique_name}"
         group_ranks = [str(rank) for rank in communicator.ranks]
         shm_group_identifier = f"[{'-'.join(group_ranks)}]"
         return f"{instance_identifier}-{shm_group_identifier}-cpushm"

@@ -31,8 +31,7 @@ logger = init_logger(__name__)
 
 
 class Llama4PythonicToolParser(ToolParser):
-    """
-    Toolcall parser for Llama4 that produce tool calls in a pythonic style
+    """Toolcall parser for Llama4 that produce tool calls in a pythonic style
     Use --enable-auto-tool-choice --tool-call-parser llama4_pythonic
     """
 
@@ -67,10 +66,7 @@ class Llama4PythonicToolParser(ToolParser):
     def extract_tool_calls(
         self, model_output: str, request: ChatCompletionRequest
     ) -> ExtractedToolCallInformation:
-        """
-        Extract the tool calls from a complete model response.
-        """
-
+        """Extract the tool calls from a complete model response."""
         # remove <|python_start|> and <|python_end|>
         # as Llama 4 model sometime will output those tokens
         if model_output.startswith("<|python_start|>"):
@@ -104,10 +100,7 @@ class Llama4PythonicToolParser(ToolParser):
             ):
                 return ExtractedToolCallInformation(
                     tools_called=True,
-                    tool_calls=[
-                        handle_single_tool(e)  # type: ignore
-                        for e in parsed.elts
-                    ],
+                    tool_calls=[handle_single_tool(e) for e in parsed.elts],
                     content=None,
                 )
             else:
@@ -151,10 +144,7 @@ class Llama4PythonicToolParser(ToolParser):
                 isinstance(e, ast.Call) for e in parsed.elts
             ):
                 raise UnexpectedAstError("Tool output must be a list of function calls")
-            tool_calls = [
-                handle_single_tool(e)  # type: ignore
-                for e in parsed.elts
-            ]
+            tool_calls = [handle_single_tool(e) for e in parsed.elts]
 
             tool_deltas = []
             for index, new_call in enumerate(tool_calls):
