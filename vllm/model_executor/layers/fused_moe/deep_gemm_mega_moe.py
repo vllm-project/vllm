@@ -21,7 +21,7 @@ import torch.nn as nn
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
-from vllm.distributed import get_ep_group
+from vllm.distributed import get_ep_group, get_tp_group
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
@@ -312,6 +312,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     Args:
         num_experts: Physical experts across EP ranks, redundant included.
+        expert_load_sp_size: Number of TP sequence shards with distinct router rows.
         activation: Activation fused into the L1 epilogue.
         weight_format: Routed-expert precision, a row of the feature matrix.
         shared_experts: Shared MLP to fuse if it is unsharded and in one of
@@ -351,6 +352,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         weight_format: MegaMoEWeightFormat,
         shared_experts: nn.Module | None = None,
         num_logical_experts: int | None = None,
+        expert_load_sp_size: int = 1,
         fast_math: bool = True,
         max_num_tokens: int | None = None,
         l2_input_scale: float | None = None,
@@ -378,6 +380,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
         self.prefix = prefix
         self.capture_fn: Callable[[torch.Tensor], None] | None = None
+        self.expert_load_stats_fn: Callable[[torch.Tensor], None] | None = None
         self.num_experts = num_experts
         self.num_local_experts = num_local_experts
         self.experts_start_idx = experts_start_idx
@@ -385,6 +388,17 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.num_logical_experts = (
             num_logical_experts if num_logical_experts is not None else num_experts
         )
+        if expert_load_sp_size < 1:
+            raise ValueError("Expert-load sequence parallel size must be positive")
+        self.expert_load_sp_size = expert_load_sp_size
+        self.expert_load_sp_rank = 0
+        if expert_load_sp_size > 1:
+            tp_group = get_tp_group()
+            if tp_group.world_size != expert_load_sp_size:
+                raise ValueError(
+                    "Expert-load sequence parallel size must match the TP group"
+                )
+            self.expert_load_sp_rank = tp_group.rank_in_group
         self.top_k = top_k
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
@@ -1168,6 +1182,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         # Capture logical ids; staging maps them to EPLB physical replicas.
         if self.capture_fn is not None:
             self.capture_fn(topk_ids)
+        if self.expert_load_stats_fn is not None:
+            self.expert_load_stats_fn(topk_ids)
 
         from vllm.utils.deep_gemm import _import_deep_gemm
 
@@ -1208,6 +1224,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 l2_alpha=self._l2_alpha,
                 l2_activation_scale=l2_activation_scale,
                 eplb_state=self.eplb_state,
+                token_offset=self.expert_load_sp_rank * num_tokens,
             )
             kwargs.update(
                 l1_alpha=self.w13_weight_scale_2[0],
@@ -1230,6 +1247,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 shared_block_m=shared_block_m,
                 hidden_quant=fmt.hidden_quant,
                 eplb_state=self.eplb_state,
+                token_offset=self.expert_load_sp_rank * num_tokens,
             )
 
         if self.has_fused_shared_experts:

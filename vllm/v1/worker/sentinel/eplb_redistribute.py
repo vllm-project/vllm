@@ -264,10 +264,19 @@ def reload_experts_from_disk(
     )
 
 
-def reset_eplb_async_state(model_runner: GPUModelRunner) -> None:
+def reset_eplb_async_state(
+    model_runner: GPUModelRunner,
+    *,
+    stats_resume_iterations: list[int] | None = None,
+) -> None:
     """Clear stale EPLB async state after fault or scale-down."""
     eplb_state = model_runner.eplb_state
+    if model_runner.expert_load_stats is not None:
+        model_runner.expert_load_stats.reset_trace_window(stats_resume_iterations)
+        if model_runner.eep_eplb_suppressed:
+            model_runner.expert_load_stats.active = False
     if eplb_state is None:
+        model_runner.eplb.reset_legacy_stats_reporter()
         return
 
     # Increment the epoch first, so an async worker that publishes a result
@@ -281,8 +290,8 @@ def reset_eplb_async_state(model_runner: GPUModelRunner) -> None:
             # Wake an async worker waiting on consumed_event; the in-flight
             # layer result is discarded, not applied.
             result.consumed_event.record()
-        ms.expert_load_pass.zero_()
-        ms.expert_load_window.zero_()
 
+    eplb_state.expert_load_state.reset()
     eplb_state.expert_rearrangement_step = 0
-    eplb_state.expert_load_window_step = 0
+    model_runner.eplb.refresh_recording_gate()
+    model_runner.eplb.reset_legacy_stats_reporter()

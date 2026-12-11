@@ -406,6 +406,9 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             logical_replica_count,
         )
 
+    def get_expert_load_stats_state(self) -> EplbLayerState:
+        return self.eplb_state
+
     def get_expert_weights(self) -> list[torch.Tensor]:
         """Routed-expert views EPLB migrates in place.
 

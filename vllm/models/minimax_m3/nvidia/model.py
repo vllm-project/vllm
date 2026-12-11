@@ -624,6 +624,7 @@ class MiniMaxM3MoE(nn.Module):
                 beta=1.0,
             ),
             weight_format=MEGA_MOE_NVFP4,
+            expert_load_sp_size=self.tp_size if self.use_sequence_parallel else 1,
             l2_input_scale=MEGA_MOE_FC2_INPUT_SCALE,
             shared_experts=shared_experts,
             prefix=f"{prefix}.experts",

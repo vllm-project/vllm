@@ -52,6 +52,7 @@ from vllm.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.expert_load_stats import ExpertLoadStats
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
@@ -184,6 +185,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.method = self.speculative_config.method
         self.num_speculative_steps = self.speculative_config.num_speculative_tokens
         self.draft_model_config = self.speculative_config.draft_model_config
+        self.expert_load_stats: ExpertLoadStats | None = None
 
         self.scheduler_config = vllm_config.scheduler_config
         self.max_num_reqs = self.scheduler_config.max_num_seqs
@@ -383,8 +385,15 @@ class DraftModelSpeculator(BaseSpeculator):
         """Inject EPLB state after construction."""
         self.eplb_state = eplb_state
 
+    def set_expert_load_stats(self, stats: "ExpertLoadStats | None") -> None:
+        """Inject standalone draft stats after model registration."""
+        self.expert_load_stats = stats
+
     def _prepare_eplb_forward(self, num_unpadded_tokens: int) -> None:
-        """Call EPLB prepare_forward if EPLB is active for the draft model."""
+        """Prepare EPLB and standalone stats for a draft forward."""
+        if self.expert_load_stats is not None:
+            # Draft forwards can have different lengths within one stats step.
+            self.expert_load_stats.set_valid_tokens(num_unpadded_tokens)
         if self.eplb_state is not None:
             self.eplb_state.prepare_forward(
                 self.speculative_config.draft_model_config,

@@ -9,6 +9,7 @@ import torch
 
 from vllm.config import CUDAGraphMode, DeviceConfig, ModelConfig, VllmConfig
 from vllm.config.compilation import CompilationMode
+from vllm.config.expert_load import ExpertLoadStatsConfig
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import (
     BatchDescriptor,
@@ -38,6 +39,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     MLAAttentionSpec,
 )
+from vllm.v1.worker.expert_load_stats import ExpertLoadStats
 
 pytestmark = pytest.mark.cpu_test
 
@@ -170,6 +172,176 @@ def test_base_router_capture_pre_eplb_mapping(eplb_enabled):
     assert len(captured) == 1
     assert torch.equal(captured[0], torch.tensor([[1, 2], [3, 4]]))
     assert torch.equal(topk_ids, torch.tensor([[11, 12], [13, 14]]))
+
+
+def test_expert_load_monitor_coexists_with_raw_capture():
+    router = _make_router()
+    capture = Mock()
+    monitor = Mock()
+    router.set_capture_fn(capture)
+    router.expert_load_stats = monitor
+    weights, ids = router.select_experts(torch.empty(1), torch.empty(1))
+    capture.assert_called_once()
+    monitor.record.assert_called_once()
+    torch.testing.assert_close(
+        capture.call_args.args[0], monitor.record.call_args.args[0]
+    )
+    torch.testing.assert_close(ids, torch.tensor([[11, 12], [13, 14]]))
+    torch.testing.assert_close(weights, torch.ones((2, 2)))
+
+
+@pytest.mark.parametrize("enable_eplb", [False, True])
+@pytest.mark.parametrize(
+    "has_moe,tp_rank,sp_size,naive,collect",
+    [
+        (True, 0, 1, False, True),
+        (False, 0, 1, False, False),
+        (True, 1, 1, False, False),
+        (True, 1, 2, True, False),
+        (True, 1, 2, False, True),
+    ],
+)
+def test_expert_load_binding_preserves_placement_and_capture(
+    monkeypatch,
+    enable_eplb,
+    has_moe,
+    tp_rank,
+    sp_size,
+    naive,
+    collect,
+):
+    import vllm.model_executor.layers.fused_moe.layer as layer_module
+    import vllm.v1.worker.expert_load_stats as stats_module
+    from vllm.config import EPLBConfig, ParallelConfig
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import (
+        ExpertMapManager,
+    )
+
+    class DummyMoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer_id = 3
+            self.router = _make_router()
+            self.weights = torch.arange(16).view(4, 4)
+            self._quant_method = SimpleNamespace(is_monolithic=False)
+            self.do_naive_dispatch_combine = False
+
+    module = DummyMoE()
+    module.moe_config = SimpleNamespace(
+        num_logical_experts=4,
+        experts_per_token=2,
+        sp_size=sp_size,
+        pcp_rank=0,
+        pcp_size=1,
+    )
+    module.do_naive_dispatch_combine = naive
+    module.router.capture_fn = Mock()
+    capture = module.router.capture_fn
+    mapping = torch.tensor([2, 0, 3, 1])
+    expert_load_buffer = torch.zeros(1, 4, dtype=torch.int32)
+    module.router.eplb_state = None
+    if enable_eplb:
+        eplb_state = EplbLayerState(
+            logical_to_physical_map=mapping,
+            expert_load_buffer=expert_load_buffer,
+            moe_layer_idx=0,
+            expert_load_view=expert_load_buffer[0],
+            physical_slot_owners=(0, 0, 1, 1),
+        )
+        module.router.eplb_state = eplb_state
+    eplb_state = module.router.eplb_state
+    manager = ExpertMapManager(
+        max_num_batched_tokens=4,
+        top_k=2,
+        global_num_experts=4,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=FusedMoEParallelConfig(
+            tp_size=1,
+            pcp_size=1,
+            dp_size=1,
+            ep_size=2,
+            tp_rank=0,
+            pcp_rank=0,
+            dp_rank=0,
+            ep_rank=0,
+            sp_size=sp_size,
+            use_ep=True,
+            all2all_backend="deepep_low_latency",
+            enable_eplb=enable_eplb,
+        ),
+        placement_strategy="linear",
+        enable_eplb=enable_eplb,
+    )
+    module.routed_experts = SimpleNamespace(expert_map_manager=manager)
+    expected_weights = module.weights.clone()
+    monkeypatch.setattr(layer_module, "MoERunner", DummyMoE)
+
+    class Group:
+        world_size = 2
+        device_group = object()
+
+        def __init__(self, rank_in_group=0):
+            self.rank_in_group = rank_in_group
+
+    monkeypatch.setattr(stats_module, "get_ep_group", lambda: Group())
+    monkeypatch.setattr(stats_module, "get_pp_group", lambda: Group())
+    monkeypatch.setattr(stats_module, "get_tp_group", lambda: Group(tp_rank))
+
+    def all_reduce(ownership, group):
+        ownership[0, 2:].fill_(1)
+        ownership[1, 2:].fill_(2)
+
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        all_reduce,
+    )
+    if enable_eplb:
+        monkeypatch.setattr(
+            "vllm.config.parallel.current_platform.supports_eplb", lambda: True
+        )
+    config = VllmConfig(
+        expert_load_stats_config=ExpertLoadStatsConfig(enabled=True),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=2,
+            enable_expert_parallel=True,
+            enable_eplb=enable_eplb,
+            is_moe_model=True,
+            all2all_backend="deepep_low_latency",
+            eplb_config=EPLBConfig(log_balancedness_interval=1),
+        ),
+    )
+    model = torch.nn.ModuleList([module] if has_moe else [])
+    stats = ExpertLoadStats.create(
+        config, model, torch.device("cpu"), _registration_layout_agreed=True
+    )
+    if collect:
+        assert stats is not None
+        if enable_eplb:
+            assert module.router.expert_load_stats is None
+            assert module.router.eplb_state is not None
+            assert stats.shared_counts[0] is module.router.eplb_state.expert_load_view
+            assert stats.counts is module.router.eplb_state.expert_load_buffer
+        else:
+            assert module.router.expert_load_stats is not None
+            assert (
+                module.router.expert_load_stats.counts.data_ptr()
+                == stats.counts.data_ptr()
+            )
+    elif not has_moe:
+        assert stats is None
+    else:
+        assert stats is not None
+        assert module.router.expert_load_stats is None
+    assert module.router.capture_fn is capture
+    assert module.router.eplb_state is eplb_state
+    torch.testing.assert_close(module.weights, expected_weights)
+    torch.testing.assert_close(mapping, torch.tensor([2, 0, 3, 1]))
+    if stats is not None:
+        stats.close()
 
 
 def test_public_binding_binds_target_model_router(monkeypatch):

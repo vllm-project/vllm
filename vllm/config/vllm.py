@@ -43,6 +43,7 @@ from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
+from .expert_load import ExpertLoadStatsConfig, resolve_expert_load_stats_mode
 from .kernel import KernelConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVCacheAccess, KVTransferConfig, hisparse_host_pool_gib
@@ -526,6 +527,8 @@ class VllmConfig:
     """
     profiler_config: ProfilerConfig = Field(default_factory=ProfilerConfig)
     """Profiling configuration."""
+    expert_load_stats_config: ExpertLoadStatsConfig | None = None
+    """Physical expert load reporting; `None` preserves legacy EPLB logging."""
     kv_transfer_config: KVTransferConfig | None = None
     """The configurations for distributed KV cache transfer."""
     kv_events_config: KVEventsConfig | None = None
@@ -621,6 +624,21 @@ class VllmConfig:
             "ec_transfer": get_factors(self.ec_transfer_config),
             "aux_output": get_factors(self.aux_output_config),
         }
+        stats_enabled = (
+            resolve_expert_load_stats_mode(
+                self.expert_load_stats_config,
+                (
+                    self.parallel_config.eplb_config.log_balancedness
+                    if self.expert_load_stats_config is None
+                    and self.parallel_config.enable_eplb
+                    else False
+                ),
+                eplb_enabled=self.parallel_config.enable_eplb,
+            )
+            != "disabled"
+        )
+        if stats_enabled:
+            factors["expert_load_stats"] = {"enabled": True}
         if include_version:
             from vllm import __version__
 

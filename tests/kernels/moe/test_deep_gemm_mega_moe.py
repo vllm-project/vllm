@@ -95,12 +95,82 @@ def _make_experts(**kwargs) -> DeepGemmMegaMoEExperts:
     return DeepGemmMegaMoEExperts(vllm_config, **kwargs)
 
 
+def test_expert_load_stats_records_mega_moe_without_eplb(dist_init):
+    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config.expert_load import ExpertLoadStatsConfig
+    from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+        bind_routed_experts_capturer,
+    )
+    from vllm.v1.worker.expert_load_stats import ExpertLoadStats
+
+    device = torch.device("cuda")
+    with device:
+        experts = _make_experts(
+            num_experts=4,
+            num_local_experts=4,
+            experts_start_idx=0,
+            num_logical_experts=4,
+            top_k=2,
+            hidden_size=128,
+            intermediate_size=128,
+            prefix="model.layers.0.moe.experts",
+        )
+
+    vllm_config = VllmConfig(
+        expert_load_stats_config=ExpertLoadStatsConfig(enabled=True, log_interval=1),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            enable_expert_parallel=True,
+            is_moe_model=True,
+            all2all_backend="deepep_high_throughput",
+        ),
+    )
+
+    stats = ExpertLoadStats.create(vllm_config, torch.nn.ModuleList([experts]), device)
+
+    assert stats is not None
+    assert stats.shared_counts == [None]
+    assert experts.capture_fn is None
+    assert experts.expert_load_stats_fn is not None
+    assert stats.slot_owners[0].tolist() == [0, 0, 0, 0]
+
+    class Capturer:
+        def __init__(self):
+            self.rows = []
+
+        def capture(self, layer_id, topk_ids):
+            self.rows.append((layer_id, topk_ids.clone()))
+
+    capturer = Capturer()
+    bind_routed_experts_capturer(torch.nn.ModuleList([experts]), capturer)
+    assert experts.capture_fn is not None
+    stats.warmup()
+    stats.active = True
+    stats.begin_step(2)
+    topk_ids = torch.tensor([[0, 1], [3, 3]], dtype=torch.int64, device=device)
+    experts.capture_fn(topk_ids)
+    experts.expert_load_stats_fn(topk_ids)
+    assert len(capturer.rows) == 1
+    assert capturer.rows[0][0] == 0
+    torch.testing.assert_close(capturer.rows[0][1], topk_ids)
+    torch.testing.assert_close(
+        stats.counts[0],
+        torch.tensor([1, 1, 0, 2], dtype=stats.counts.dtype, device=device),
+    )
+    stats.abort_step()
+    stats.close()
+    assert experts.expert_load_stats_fn is None
+    assert experts.capture_fn is not None
+
+
 def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
     """Routed-experts capture sees logical ids; staging maps them with EPLB."""
     experts = DeepGemmMegaMoEExperts.__new__(DeepGemmMegaMoEExperts)
     torch.nn.Module.__init__(experts)
     monkeypatch.setattr(experts, "_synchronize_first_launch", lambda: None)
     experts.prefix = "model.layers.3.ffn.experts"
+    experts.expert_load_stats_fn = None
     experts.max_num_tokens = 4
     experts.num_shared_experts = 0
     experts.shared_spec = None
@@ -118,6 +188,7 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
         ),
     )
     experts.capture_fn = None
+    experts.expert_load_sp_rank = 0
     experts.eplb_state = SimpleNamespace(
         logical_to_physical_map=torch.empty(1),
         expert_load_view=torch.empty(1),
@@ -128,9 +199,17 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
 
     topk_ids = torch.tensor([[1, 2], [3, 4]])
     captured: list[tuple[int, torch.Tensor]] = []
+    callback_order = []
+    experts.expert_load_stats_fn = lambda ids: callback_order.append(("stats", ids))
+
+    class Capturer:
+        def capture(self, layer_id, ids):
+            captured.append((layer_id, ids))
+            callback_order.append(("capture", ids))
+
     bind_routed_experts_capturer(
         SimpleNamespace(modules=lambda: [experts]),
-        SimpleNamespace(capture=lambda layer_id, ids: captured.append((layer_id, ids))),
+        Capturer(),
     )
 
     class StagingReached(Exception):
@@ -138,6 +217,7 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
 
     def stage(hidden_states, topk_weights, ids, *args, eplb_state, **kwargs):
         assert captured == [(3, topk_ids)]
+        assert callback_order == [("capture", topk_ids), ("stats", topk_ids)]
         assert ids is topk_ids
         assert eplb_state is experts.eplb_state
         raise StagingReached
@@ -1239,9 +1319,13 @@ def test_prepare_megamoe_inputs_is_bitwise_exact(num_tokens, hidden_size, hidden
 
 @requires_sm100
 @pytest.mark.parametrize("nvfp4", [False, True])
-@pytest.mark.parametrize("num_tokens", [7, 100])
+@pytest.mark.parametrize(
+    "num_tokens, num_unpadded_tokens, token_offset",
+    [(7, 4, 0), (100, 97, 0), (4, 5, 4)],
+)
+@pytest.mark.parametrize("use_padding_mask", [False, True])
 def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
-    monkeypatch, nvfp4, num_tokens
+    monkeypatch, nvfp4, num_tokens, num_unpadded_tokens, token_offset, use_padding_mask
 ):
     """Fused EPLB staging maps each routed id to a replica of its logical expert
     and records unpadded load, and a replayed graph sees map and record-flag
@@ -1255,7 +1339,11 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
     ids = ids.int()
     ids[1, 0], ids[2, 0] = -1, 8
     weights = torch.rand(num_tokens, top_k, device=device)
-    padding = torch.arange(num_tokens, device=device) % 11 == 0
+    padding = (
+        torch.arange(num_tokens, device=device) >= num_unpadded_tokens - token_offset
+        if token_offset
+        else torch.arange(num_tokens, device=device) % 11 == 0
+    )
     replicas = torch.tensor([1, 2, 3, 1, 1, 1, 1, 1])
     num_physical = int(replicas.sum())
     mapping, counts = compute_logical_maps(
@@ -1265,7 +1353,7 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
     mapping = F.pad(mapping, (0, 2), value=-1)
     num_unpadded = [
         torch.tensor(0, dtype=torch.int32, device=device),
-        torch.tensor(num_tokens - 3, dtype=torch.int32, device=device),
+        torch.tensor(num_unpadded_tokens, dtype=torch.int32, device=device),
     ]
     state = EplbLayerState(
         logical_to_physical_map=mapping.to(device),
@@ -1298,8 +1386,9 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
                 x_scales,
                 topk_idx,
                 topk_weights,
-                is_padding=padding,
+                is_padding=padding if use_padding_mask else None,
                 eplb_state=state,
+                token_offset=token_offset,
             )
     else:
         x = torch.empty(
@@ -1318,8 +1407,9 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
                 x_sf,
                 topk_idx,
                 topk_weights,
-                is_padding=padding,
+                is_padding=padding if use_padding_mask else None,
                 eplb_state=state,
+                token_offset=token_offset,
             )
 
     stage()
@@ -1329,9 +1419,13 @@ def test_prepare_megamoe_eplb_maps_and_records_under_graph_replay(
     physical = state.logical_to_physical_map
     record_flag, load = state.should_record_tensor, state.expert_load_view
     assert physical is not None and record_flag is not None and load is not None
-    logical = torch.where(padding[:, None], -1, ids).long().cpu()
+    logical = (
+        (torch.where(padding[:, None], -1, ids) if use_padding_mask else ids)
+        .long()
+        .cpu()
+    )
     valid = (logical >= 0) & (logical < 8)
-    unpadded = torch.arange(num_tokens)[:, None] < num_tokens - 3
+    unpadded = torch.arange(num_tokens)[:, None] + token_offset < num_unpadded_tokens
     for record in (False, True):
         physical.copy_(
             torch.where(physical >= 0, num_physical - 1 - physical, physical)
