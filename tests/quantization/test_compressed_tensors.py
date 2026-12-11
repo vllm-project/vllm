@@ -358,8 +358,8 @@ def test_compressed_tensors_wNa8_int(vllm_runner, backend):
                 assert kernel.config.act_type != torch.int8
                 return
             assert isinstance(kernel, HummingLinearKernel)
-            # From SM100, Humming may run int8 activations as 16-bit.
-            if not current_platform.has_device_capability(100):
+            # Humming falls back from int8 activations on SM100-SM119.
+            if not 100 <= current_platform.get_device_capability().to_int() < 120:
                 assert str(kernel.layer_config.a_dtype) == "int8"
 
         llm.apply_model(check_model)
