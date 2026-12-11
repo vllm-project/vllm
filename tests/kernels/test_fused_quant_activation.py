@@ -16,16 +16,20 @@ from vllm.config import (
 )
 from vllm.model_executor.layers.activation import (
     GELU,
+    GeluAndMul,
     ReLUSquaredActivation,
     SiluAndMul,
 )
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
@@ -94,6 +98,40 @@ def test_silu_and_mul(
     opcheck(torch.ops._C.silu_and_mul_quant, (ops_out, x, scale))
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+@pytest.mark.parametrize("num_tokens", [1, 7, 256, 1000])
+@pytest.mark.parametrize("d", [1023, 1024, 10240])
+@torch.inference_mode()
+def test_gelu_tanh_mul_fp8_per_token_quant(
+    default_vllm_config, num_tokens: int, d: int
+):
+    set_random_seed(0)
+    x = (torch.randn(num_tokens, 2 * d, device="cuda") * 3).to(torch.bfloat16)
+    ref = GeluAndMul(approximate="tanh").forward_cuda(x)
+    q_ref, scale_ref = QuantFP8(
+        static=False, group_shape=GroupShape.PER_TOKEN
+    ).forward_cuda(ref)
+
+    q, scale = torch.ops.vllm.gelu_tanh_mul_fp8_per_token_quant(x)
+
+    assert q.dtype == current_platform.fp8_dtype()
+    assert q.shape == (num_tokens, d) and scale.shape == (num_tokens, 1)
+    torch.testing.assert_close(scale, scale_ref, rtol=2e-7, atol=0)
+
+    q_bits = q.view(torch.uint8)
+    ref_bits = q_ref.view(torch.uint8)
+    byte_agreement = (q_bits == ref_bits).float().mean()
+    assert byte_agreement >= 0.995
+
+    # Reciprocal rounding can change one FP8 code; compare in signed code order.
+    q_codes = q_bits.to(torch.int16)
+    ref_codes = ref_bits.to(torch.int16)
+    q_ordered = torch.where(q_codes >= 128, -(q_codes & 127), q_codes)
+    ref_ordered = torch.where(ref_codes >= 128, -(ref_codes & 127), ref_codes)
+    torch.testing.assert_close(q_ordered, ref_ordered, rtol=0, atol=1)
+    opcheck(torch.ops.vllm.gelu_tanh_mul_fp8_per_token_quant, (x,), cond=d == 1024)
+
+
 # ---------------------------------------------------------------------------
 # Tests for maybe_fused_act_quant interface
 # ---------------------------------------------------------------------------
@@ -114,6 +152,12 @@ class MockLinearFp8Dynamic128(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self._input_quant_key = kFp8Dynamic128Sym
+
+
+class MockLinearFp8DynamicToken(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self._input_quant_key = kFp8DynamicTokenSym
 
 
 class MockLinearNoQuant(torch.nn.Module):
@@ -138,6 +182,31 @@ def native_vllm_config():
     )
     with set_current_vllm_config(config):
         yield config
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+@pytest.mark.parametrize(
+    "custom_ops, fused", [(["all"], True), (["none"], False)], ids=["cuda", "native"]
+)
+def test_gelu_tanh_fp8_respects_selected_activation(custom_ops, fused):
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE, custom_ops=custom_ops
+        )
+    )
+    with set_current_vllm_config(config):
+        act = GeluAndMul(approximate="tanh")
+        x = torch.randn((7, 64), dtype=torch.bfloat16, device="cuda")
+        expected = act(x)
+        actual = maybe_fused_act_quant(act, x, MockLinearFp8DynamicToken())
+
+    if fused:
+        assert isinstance(actual, QuantizedActivation)
+        assert actual.data.dtype == current_platform.fp8_dtype()
+        assert actual.quant_key == kFp8DynamicTokenSym
+    else:
+        assert isinstance(actual, torch.Tensor)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
