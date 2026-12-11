@@ -666,7 +666,7 @@ def _moe_reference(
     )
     exp = moe.experts
     nvfp4 = exp.nvfp4
-    quantize = not exp.a16 if _is_rocm else exp.sm100 or exp.sm120
+    quantize = not exp.bf16_activations if _is_rocm else exp.sm100 or exp.sm120
 
     def linear(a, name, e):
         prefix = f"experts.{name}_weight"
@@ -753,7 +753,7 @@ def _build_moe(
         )
         with set_current_vllm_config(vllm_config), torch.device("cuda"):
             moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
-        assert moe.experts.a16 == a16
+        assert moe.experts.bf16_activations == a16
     else:
         with torch.device("cuda"):
             moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
@@ -1085,7 +1085,9 @@ def test_rocm_activation_override(dist_init, monkeypatch):
         prefix: str = "model.layers.0.mlp",
     ) -> bool:
         with set_current_vllm_config(make_vllm_config(args)):
-            return moe_module.Inkling2MoE(MOE_CONFIG, fmt, prefix=prefix).experts.a16
+            return moe_module.Inkling2MoE(
+                MOE_CONFIG, fmt, prefix=prefix
+            ).experts.bf16_activations
 
     # GPU defaults when no override is configured.
     for is_mi3xx, expected_nvfp4, expected_mxfp8 in (

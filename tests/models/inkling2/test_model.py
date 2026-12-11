@@ -774,7 +774,8 @@ def _write_mixed_model(path, *, with_modelopt_config: bool) -> str:
 
 def _rocm_expert_modes(model: torch.nn.Module) -> list[tuple[bool, bool]]:
     return [
-        (layer.mlp.experts.nvfp4, layer.mlp.experts.a16) for layer in model.model.layers
+        (layer.mlp.experts.nvfp4, layer.mlp.experts.bf16_activations)
+        for layer in model.model.layers
     ]
 
 

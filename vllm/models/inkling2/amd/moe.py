@@ -171,7 +171,7 @@ class Inkling2Experts(nn.Module):
     ) -> None:
         super().__init__()
         self.nvfp4 = quant_format == "nvfp4"
-        self.a16 = _bf16_activations(quant_format, prefix)
+        self.bf16_activations = _bf16_activations(quant_format, prefix)
         self.ep_rank = get_tensor_model_parallel_rank()
         self.ep_size = get_tensor_model_parallel_world_size()
         assert config.n_routed_experts % self.ep_size == 0
@@ -181,9 +181,6 @@ class Inkling2Experts(nn.Module):
         self.up_cap = config.mlp_up_softcap
         hidden, inter = config.hidden_size, config.intermediate_size
         self.hidden_size, self.intermediate_size = hidden, inter
-        # The checkpoint's layouts: NVFP4 packs two e2m1 values per byte with
-        # an e4m3 scale per 16 and a per-expert outer scale (amax over a
-        # shared denominator); MXFP8 has a ue8m0 scale per 32.
         pack, group = (2, 16) if self.nvfp4 else (1, 32)
         weight_dtype = torch.uint8 if self.nvfp4 else torch.float8_e4m3fn
         scale_dtype = torch.float8_e4m3fn if self.nvfp4 else torch.uint8
@@ -237,7 +234,7 @@ class Inkling2Experts(nn.Module):
         return triton_bmm.expert_plan(tokens, self.topk, self.num_experts)
 
     def process_weights_after_loading(self) -> None:
-        if self.nvfp4 and self.a16:
+        if self.nvfp4 and self.bf16_activations:
             # Each expert's outer weight scale, for the bf16-activation GEMMs.
             for name in ("w13", "w2"):
                 amax, denominator = self.scales(name)
@@ -251,7 +248,7 @@ class Inkling2Experts(nn.Module):
         )
 
     def _gemm(self, quantized, name: str, tiles, plan, tokens: int) -> torch.Tensor:
-        if self.a16:
+        if self.bf16_activations:
             act, row_index = quantized
             # A token's experts are distinct: no expert has more rows.
             return nvfp4_bmm.bmm_a16(
@@ -295,7 +292,7 @@ class Inkling2Experts(nn.Module):
         projection."""
         src2dst, gammas, rows, tiles = routing
         m = plan.max_ctas
-        if self.a16:
+        if self.bf16_activations:
             row_index, _ = nvfp4_bmm.layout_rows(
                 src2dst, None, tiles, None, None, self.topk, plan
             )
@@ -319,11 +316,11 @@ class Inkling2Experts(nn.Module):
             plan.tile,
             weight_amax,
             weight_denominator,
-            bf16=self.a16,
+            bf16=self.bf16_activations,
         )
         del gate_up
         down_in: tuple[torch.Tensor | None, ...]
-        if self.a16:
+        if self.bf16_activations:
             down_in = (activated[0], None)
         elif self.nvfp4:
             values, block_scales, row_scale = activated
@@ -367,6 +364,6 @@ class Inkling2MoE(nn.Module):
             experts.expert_bounds,
             plan,
             is_padding,
-            quantize=not (experts.nvfp4 or experts.a16),
+            quantize=not (experts.nvfp4 or experts.bf16_activations),
         )
         return experts(x, routing, quantized, plan)
