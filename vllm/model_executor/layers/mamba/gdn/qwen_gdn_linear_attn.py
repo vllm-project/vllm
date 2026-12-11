@@ -1026,9 +1026,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and not self.num_spec
                 and not self.cache_config.use_replayssm
             ):
-                # The native BF16 kernel saves states on its chunk boundaries;
-                # FP16 runs the Triton/FLA path, whose checkpoints aren't set
-                # up on CPU.
+                # The native kernel saves states on its chunk boundaries.
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
             elif self.gdn_prefill_backend == "sycl":
                 from vllm._xpu_ops import SYCL_GDN_CHECKPOINT_ALIGNMENT
