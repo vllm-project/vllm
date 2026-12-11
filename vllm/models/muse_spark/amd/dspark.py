@@ -98,11 +98,13 @@ class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
         stream: torch.Tensor,
         attn_out: torch.Tensor,
         shard: TokenShard | None = None,
+        fused: object = None,
     ) -> MuseSparkResidualStream:
         """Attention boundary and MLP, whose norm quantizes the input of an FP8
         gate_up_proj; the MLP boundary is returned unblended."""
-        # The draft's rows are never token-sharded.
-        assert shard is None
+        # The draft's rows are never token-sharded, and its MLP has no pooler to
+        # fuse the attention output's all-reduce into (`fused`).
+        assert shard is None and fused is None
         boundary = MuseSparkResidualStream(
             stream=stream,
             branch=attn_out,
