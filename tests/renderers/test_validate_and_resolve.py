@@ -140,17 +140,9 @@ class TestChatTemplateConfigToChatParams:
 class TestChatTemplateConfigSource:
     """`None` leaves the template unset, and explicit paths must be readable."""
 
-    @pytest.mark.parametrize(
-        ("template", "message"),
-        [
-            ({"default": "Hello"}, "not a valid chat template type"),
-            ("auto", "Please use None"),
-        ],
-        ids=["mapping", "auto"],
-    )
-    def test_invalid_template_raises(self, template: object, message: str) -> None:
-        with pytest.raises(VLLMValidationError, match=message):
-            _make_config(chat_template=template)
+    def test_invalid_template_raises(self) -> None:
+        with pytest.raises(VLLMValidationError, match="not a valid chat template type"):
+            _make_config(chat_template={"default": "Hello"})
 
     def test_missing_template_file_raises_with_filename(self, tmp_path: Path) -> None:
         template = tmp_path / "missing.jinja"

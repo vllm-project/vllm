@@ -24,11 +24,6 @@ def validate_chat_template(
     if chat_template is None:
         return
 
-    if isinstance(chat_template, str) and chat_template == "auto":
-        raise VLLMValidationError(
-            'chat_template cannot be "auto". Please use None.',
-            parameter="chat_template",
-        )
     if not check_path and isinstance(chat_template, (Path, str)):
         return
 

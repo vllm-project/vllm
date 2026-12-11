@@ -185,10 +185,13 @@ class ChatParams:
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""
-        return merge_kwargs(
+        kwargs = merge_kwargs(
             self.chat_template_kwargs,
-            dict(chat_template=self.chat_template, return_dict=False),
+            {"chat_template": self.chat_template},
+            unset_values=(None,),
         )
+        kwargs["return_dict"] = False
+        return kwargs
 
 
 @dataclass(frozen=True, slots=True)
