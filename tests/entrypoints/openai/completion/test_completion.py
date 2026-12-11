@@ -854,6 +854,44 @@ async def test_echo_logprob_completion(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "server",
+    # The Rust frontend keeps the prompt in `text` under echo, so pin the
+    # Python renderer for this `return_token_ids` contract.
+    [(MODEL_NAME, {"VLLM_USE_RUST_FRONTEND": "0"})],
+    indirect=True,
+    ids=["python"],
+)
+@pytest.mark.parametrize(
+    "model_name",
+    [MODEL_NAME],
+)
+async def test_echo_logprob_completion_with_return_token_ids(
+    client: openai.AsyncOpenAI, model_name: str
+):
+    prompt = "Hello, my name is"
+    completion = await client.completions.create(
+        model=model_name,
+        prompt=prompt,
+        max_tokens=5,
+        temperature=0.0,
+        echo=True,
+        logprobs=0,
+        extra_body={"return_token_ids": True},
+    )
+
+    choice = completion.choices[0]
+    # `return_token_ids` reports the prompt as ids only and keeps it out of
+    # `text`, so the logprobs describe the generated tokens alone.
+    assert not choice.text.startswith(prompt)
+    assert choice.prompt_token_ids
+    assert choice.token_ids
+    assert choice.logprobs is not None
+    assert len(choice.logprobs.tokens) == len(choice.token_ids)
+    assert all(offset < len(choice.text) for offset in choice.logprobs.text_offset)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "model_name",
     [MODEL_NAME],
 )
