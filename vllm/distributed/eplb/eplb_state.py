@@ -281,18 +281,18 @@ class EplbModelState:
     pointers remain stable across CUDA-graph replays.  The router kernel
     indexes this list with `dbo_current_ubatch_id()`.
     """
+    _pin_p2l_layers: torch.Tensor | None = None
+    _pin_l2p_layers: torch.Tensor | None = None
+    _pin_rep_layers: torch.Tensor | None = None
+    _pin_load_window: torch.Tensor | None = None
+    _last_unpadded_tokens: list[int] | None = None
 
     def _commit_eplb_maps_for_layer(
         self,
         new_physical_to_logical_map: torch.Tensor,
         layer: int,
     ) -> None:
-        """Per-layer version of _commit_eplb_maps used by the sync portion of
-        async EPLB. Copies all of the new_* maps into this model state. After
-        this function completes, the new mappings will become the current
-        mappings and will be visible to the model.
-        """
-        # Commit physical_to_logical_map
+        """Per-layer version of _commit_eplb_maps used by async EPLB."""
         src = new_physical_to_logical_map
         dst = self.physical_to_logical_map[layer]
         assert src.shape == dst.shape, (
@@ -303,21 +303,62 @@ class EplbModelState:
             f"experts {src.shape[0]}."
         )
         if PIN_MEMORY and src.is_cpu:
-            src = src.new_empty(src.shape, pin_memory=True).copy_(src)
-        dst.copy_(src, non_blocking=True)
+            if (
+                self._pin_p2l_layers is None
+                or self._pin_p2l_layers.shape != self.physical_to_logical_map.shape
+                or self._pin_p2l_layers.dtype != src.dtype
+            ):
+                self._pin_p2l_layers = torch.empty(
+                    self.physical_to_logical_map.shape,
+                    dtype=src.dtype,
+                    pin_memory=True,
+                )
+            pin_p2l = self._pin_p2l_layers[layer]
+            pin_p2l.copy_(src)
+            dst.copy_(pin_p2l, non_blocking=True)
+        else:
+            dst.copy_(src, non_blocking=True)
 
         num_logical_experts = self.logical_to_physical_map.shape[1]
         new_logical, new_replica_count = compute_logical_maps(src, num_logical_experts)
-        # Commit logical_to_physical_map
-        _pad_out_tensor(src=new_logical, dst=self.logical_to_physical_map[layer])
+        dst_l2p = self.logical_to_physical_map[layer]
+        if PIN_MEMORY:
+            if (
+                self._pin_l2p_layers is None
+                or self._pin_l2p_layers.shape != self.logical_to_physical_map.shape
+                or self._pin_l2p_layers.dtype != dst_l2p.dtype
+            ):
+                self._pin_l2p_layers = torch.empty(
+                    self.logical_to_physical_map.shape,
+                    dtype=dst_l2p.dtype,
+                    pin_memory=True,
+                )
+            pin_l2p = self._pin_l2p_layers[layer]
+            pin_l2p.fill_(-1)
+            pin_l2p[..., : new_logical.shape[-1]] = new_logical
+            dst_l2p.copy_(pin_l2p, non_blocking=True)
+        else:
+            _pad_out_tensor(src=new_logical, dst=dst_l2p)
 
-        # Commit logical_replica_count
         src = new_replica_count
         dst = self.logical_replica_count[layer]
         assert src.shape == dst.shape
         if PIN_MEMORY:
-            src = src.pin_memory()
-        dst.copy_(src, non_blocking=True)
+            if (
+                self._pin_rep_layers is None
+                or self._pin_rep_layers.shape != self.logical_replica_count.shape
+                or self._pin_rep_layers.dtype != src.dtype
+            ):
+                self._pin_rep_layers = torch.empty(
+                    self.logical_replica_count.shape,
+                    dtype=src.dtype,
+                    pin_memory=True,
+                )
+            pin_rep = self._pin_rep_layers[layer]
+            pin_rep.copy_(src)
+            dst.copy_(pin_rep, non_blocking=True)
+        else:
+            dst.copy_(src, non_blocking=True)
 
     def _commit_eplb_maps(
         self,
@@ -725,6 +766,42 @@ class EplbState:
             device_index=self.device_index,
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
+            _pin_p2l_layers=(
+                torch.empty(
+                    physical_to_logical_map.shape,
+                    dtype=physical_to_logical_map.dtype,
+                    pin_memory=True,
+                )
+                if PIN_MEMORY
+                else None
+            ),
+            _pin_l2p_layers=(
+                torch.empty(
+                    logical_to_physical_map.shape,
+                    dtype=logical_to_physical_map.dtype,
+                    pin_memory=True,
+                )
+                if PIN_MEMORY
+                else None
+            ),
+            _pin_rep_layers=(
+                torch.empty(
+                    logical_replica_count.shape,
+                    dtype=logical_replica_count.dtype,
+                    pin_memory=True,
+                )
+                if PIN_MEMORY
+                else None
+            ),
+            _pin_load_window=(
+                torch.empty(
+                    (model.num_moe_layers, model.num_logical_experts),
+                    dtype=torch.int64,
+                    pin_memory=True,
+                )
+                if PIN_MEMORY
+                else None
+            ),
         )
         self.model_states[hash_config_cached(model_config)] = model_state
 
@@ -734,32 +811,28 @@ class EplbState:
         num_unpadded_tokens: int,
         ubatch_slices: list | None = None,
     ) -> None:
-        """Fill the per-[u]batch `num_unpadded_tokens` tensors before a
-        forward pass.
-
-        Args:
-            model_config: Identifies which `EplbModelState` to update.
-            num_unpadded_tokens: Total number of real (non-padding) tokens
-                in the batch.
-            ubatch_slices: When DBO is active, a list of
-                `UBatchSlice` objects describing each micro-batch's
-                token range.  When `None`, only `tensors[0]` is filled.
-
-        """
+        """Fill per-ubatch `num_unpadded_tokens` tensors when load recording is on."""
+        if self._should_record_value is False:
+            return
         model_state = self.model_states.get(hash_config_cached(model_config))
         if model_state is None or model_state.num_unpadded_tokens_tensors is None:
             return
         tensors = model_state.num_unpadded_tokens_tensors
+        last = model_state._last_unpadded_tokens
+        if last is None or len(last) != len(tensors):
+            last = [-1] * len(tensors)
+            model_state._last_unpadded_tokens = last
         if ubatch_slices is None:
-            tensors[0].fill_(num_unpadded_tokens)
+            if last[0] != num_unpadded_tokens:
+                tensors[0].fill_(num_unpadded_tokens)
+                last[0] = num_unpadded_tokens
         else:
             for i, ubatch_slice in enumerate(ubatch_slices):
                 ts = ubatch_slice.token_slice
-                # Real tokens in this ubatch: clamp the global count into
-                # the slice range so partially-filled ubatches get the
-                # correct count.
                 val = max(0, min(num_unpadded_tokens, ts.stop) - ts.start)
-                tensors[i].fill_(val)
+                if last[i] != val:
+                    tensors[i].fill_(val)
+                    last[i] = val
 
     def step(
         self,

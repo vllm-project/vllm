@@ -70,11 +70,23 @@ def run_rebalance_experts(
     assert model_state.eplb_stats is not None
     eplb_stats = model_state.eplb_stats
 
-    # Move the global expert load window to CPU for computation.
+    # Stage D2H via pre-allocated pinned memory so transfers do not stall the
+    # main CUDA stream.
     with device_stream(stream):
-        eplb_stats.global_expert_load_window = (
-            eplb_stats.global_expert_load_window.cpu()
-        )
+        load_win = eplb_stats.global_expert_load_window
+        pin_load = getattr(model_state, "_pin_load_window", None)
+        if (
+            pin_load is not None
+            and load_win.is_cuda
+            and pin_load.shape == load_win.shape
+            and pin_load.dtype == load_win.dtype
+        ):
+            pin_load.copy_(load_win, non_blocking=True)
+            if stream is not None:
+                stream.synchronize()
+            eplb_stats.global_expert_load_window = pin_load.clone()
+        else:
+            eplb_stats.global_expert_load_window = load_win.cpu()
     # Compute new expert mappings for the model
     policy = eplb_state.policy_process or eplb_state.policy
     new_physical_to_logical_map = policy.rebalance_experts(
@@ -144,7 +156,20 @@ def _transfer_cycle(
             # Snapshot the physical_to_logical_map (synchronized with
             # rearrange_event) and copy it to CPU
             with device_stream(stream):
-                physical_to_logical_map_cpu = model_state.physical_to_logical_map.cpu()
+                p2l = model_state.physical_to_logical_map
+                pin_p2l = getattr(model_state, "_pin_p2l_layers", None)
+                if (
+                    pin_p2l is not None
+                    and p2l.is_cuda
+                    and pin_p2l.shape == p2l.shape
+                    and pin_p2l.dtype == p2l.dtype
+                ):
+                    pin_p2l.copy_(p2l, non_blocking=True)
+                    if stream is not None:
+                        stream.synchronize()
+                    physical_to_logical_map_cpu = pin_p2l.clone()
+                else:
+                    physical_to_logical_map_cpu = p2l.cpu()
             try:
                 new_physical_to_logical_map = run_rebalance_experts(
                     model_state, state, physical_to_logical_map_cpu, stream
