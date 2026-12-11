@@ -97,6 +97,8 @@ class KVCacheCoordinator(ABC):
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
+        eviction_policy: str | None = None,
+        eviction_policy_kwargs: dict | None = None,
     ):
         self.kv_cache_config = kv_cache_config
         # The scheduling granularity (LCM of all group block sizes), must be a multiple
@@ -114,6 +116,8 @@ class KVCacheCoordinator(ABC):
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            eviction_policy=eviction_policy,
+            eviction_policy_kwargs=eviction_policy_kwargs,
         )
 
         self.single_type_managers = tuple(

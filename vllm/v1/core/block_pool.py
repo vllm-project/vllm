@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
+
+# Project extension: stdlib-only pluggable eviction policies. Importing this
+# module does not pull in torch or any compiled vLLM extension.
+from vllm.v1.core.eviction_policy import Access, make_policy
 
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -135,6 +140,8 @@ class BlockPool:
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
         medium: str = MEDIUM_GPU,
+        eviction_policy: str | None = None,
+        eviction_policy_kwargs: dict[str, Any] | None = None,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
@@ -171,6 +178,83 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+
+        # ---- project extension: pluggable eviction policy ----
+        # Default is None: the original FreeKVCacheBlockQueue LRU behaviour is
+        # byte-for-byte unchanged when no policy is requested. The environment
+        # variable provides a zero-config way to run the GPU experiment.
+        policy_name = eviction_policy or os.environ.get("VLLM_KV_EVICTION_POLICY")
+        if policy_name and policy_name.strip().lower() not in (
+            "", "none", "native", "native_lru"
+        ):
+            self.eviction_policy = make_policy(
+                policy_name, num_gpu_blocks, **(eviction_policy_kwargs or {})
+            )
+        else:
+            self.eviction_policy = None
+        # Prefix-chain metadata used by the cost-aware policy. Keyed by
+        # block_id so no extra attributes are added to slots-based blocks.
+        self._policy_meta: dict[int, dict[str, Any]] = {}
+        # Victims already reported to the policy by _take_free_blocks, so
+        # _maybe_evict_cached_block does not emit a duplicate on_evict.
+        self._policy_evicted_ids: set[int] = set()
+
+    def _policy_access(
+        self, block: KVCacheBlock, request_id: str | None = None
+    ) -> Access:
+        """Build the policy-facing view of a block without mutating it."""
+        meta = self._policy_meta.get(block.block_id, {})
+        block_hash = block.block_hash
+        try:
+            hash_bytes = bytes(block_hash) if block_hash is not None else None
+        except (TypeError, ValueError):
+            hash_bytes = None
+        token_cost = meta.get(
+            "token_cost",
+            float(block.block_hash_num_tokens or self.hash_block_size),
+        )
+        return Access(
+            block_id=block.block_id,
+            ref_cnt=block.ref_cnt,
+            block_hash=hash_bytes,
+            token_cost=float(token_cost),
+            prefix_position=int(meta.get("prefix_position", 0)),
+            chain_length=int(meta.get("chain_length", 1)),
+            request_id=request_id if request_id is not None
+            else meta.get("request_id"),
+        )
+
+    def _take_free_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        """Hand out free blocks; consult the policy when candidates exist.
+
+        Uncached free blocks stay at the head of vLLM's free queue and are
+        reused first, exactly as in the original implementation.
+        """
+        if self.eviction_policy is None or num_blocks == 0:
+            return self.free_block_queue.popleft_n(num_blocks)
+
+        ret: list[KVCacheBlock] = []
+        for _ in range(num_blocks):
+            head = self.free_block_queue.fake_free_list_head.next_free_block
+            if head is None or head is self.free_block_queue.fake_free_list_tail:
+                raise ValueError("No free blocks available")
+            candidates = self.eviction_policy.candidates()
+            if head.block_hash is None or head.block_id not in candidates:
+                ret.append(self.free_block_queue.popleft())
+                continue
+            victims = self.eviction_policy.evict(1)
+            if victims and victims[0] in candidates:
+                victim = self.blocks[victims[0]]
+                if victim.ref_cnt == 0 and victim.prev_free_block is not None:
+                    self.free_block_queue.remove(victim)
+                    ret.append(victim)
+                    self._policy_evicted_ids.add(victim.block_id)
+                    self._policy_meta.pop(victim.block_id, None)
+                    continue
+                # Defensive restore if the queue and policy drifted.
+                self.eviction_policy.on_free(self._policy_access(victim))
+            ret.append(self.free_block_queue.popleft())
+        return ret
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -274,6 +358,13 @@ class BlockPool:
                 blk,
                 num_tokens=num_hash_tokens,
             )
+            if self.eviction_policy is not None:
+                self._policy_meta[blk.block_id] = {
+                    "token_cost": float(block_size),
+                    "prefix_position": num_cached_blocks + i,
+                    "chain_length": num_full_blocks,
+                    "request_id": getattr(request, "request_id", None),
+                }
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 
@@ -693,7 +784,7 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        ret: list[KVCacheBlock] = self._take_free_blocks(num_blocks)
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -777,31 +868,64 @@ class BlockPool:
         if self.metrics_collector:
             self.metrics_collector.on_block_evicted(block)
 
+        policy_access = (
+            self._policy_access(block) if self.eviction_policy is not None else None
+        )
         evicted_hashes = self._remove_cached_block_hashes(block)
         if not evicted_hashes:
             # The block doesn't have hash, eviction is not needed
             return False
 
+        if self.eviction_policy is not None and policy_access is not None:
+            if block.block_id in self._policy_evicted_ids:
+                self._policy_evicted_ids.discard(block.block_id)
+            else:
+                self.eviction_policy.on_evict(policy_access)
+            self._policy_meta.pop(block.block_id, None)
+
         self._emit_block_removed_events(evicted_hashes)
         return True
 
-    def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
+    def touch(
+        self,
+        blocks: Sequence[KVCacheBlock],
+        request_id: str | None = None,
+    ) -> None:
         """Touch a block increases its reference count by 1, and may remove
         the block from the free queue. This is used when a block is hit by
         another request with the same prefix.
 
+        Project extension: a real hit updates policy heat even when
+        ``ref_cnt > 0`` (the block is already pinned by another request).
+        This keeps "hit frequency" and "evictable state" as separate signals.
+
         Args:
             blocks: A list of blocks to touch.
+            request_id: Optional request id, used to avoid counting one
+                request's repeated lookups as independent reuse.
 
         """
         for block in blocks:
             if block.is_null:
                 continue
+            # Access BEFORE ref_cnt changes: a pinned hit must still be seen
+            # by the policy with its real current state.
+            policy_access = (
+                self._policy_access(block, request_id)
+                if self.eviction_policy is not None else None
+            )
             # ref_cnt=0 means this block is in the free list (i.e. eviction
             # candidate), so remove it.
-            if block.ref_cnt == 0:
+            was_free = block.ref_cnt == 0
+            if was_free:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
+            if self.eviction_policy is not None and policy_access is not None:
+                self.eviction_policy.on_hit(policy_access)
+                if was_free:
+                    self.eviction_policy.on_pin(
+                        self._policy_access(block, request_id)
+                    )
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
 
@@ -836,6 +960,11 @@ class BlockPool:
                     other_pools.setdefault(pool, []).append(block)
                 continue
             block.ref_cnt -= 1
+            if (block.ref_cnt == 0 and self.eviction_policy is not None
+                    and block.block_hash is not None and self.enable_caching):
+                # Only a cached block whose ref count just reached zero may
+                # enter the policy's eviction-candidate set.
+                self.eviction_policy.on_free(self._policy_access(block))
             if block.ref_cnt == 0:
                 if block.block_hash is None or not self.enable_caching or evict_first:
                     # LIFO reuse of non-cached blocks for better GPU locality,
@@ -904,6 +1033,10 @@ class BlockPool:
         for block in self.blocks:
             block.reset_hash()
         self.free_block_queue.reset_cached_head()
+        if self.eviction_policy is not None:
+            self.eviction_policy.reset()
+            self._policy_meta.clear()
+            self._policy_evicted_ids.clear()
 
         if self.metrics_collector:
             self.metrics_collector.reset()

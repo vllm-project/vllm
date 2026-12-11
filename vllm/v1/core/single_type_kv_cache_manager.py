@@ -415,8 +415,10 @@ class SingleTypeKVCacheManager(ABC):
             new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
 
         # Touch the computed blocks to make sure they won't be evicted.
+        # request_id is forwarded so a single request's repeated lookups are
+        # not counted as independent reuse by the eviction policy.
         if self.enable_caching:
-            self.block_pool.touch(new_computed_blocks)
+            self.block_pool.touch(new_computed_blocks, request_id=request_id)
         else:
             assert not any(new_computed_blocks), (
                 "Computed blocks should be empty when prefix caching is disabled"
