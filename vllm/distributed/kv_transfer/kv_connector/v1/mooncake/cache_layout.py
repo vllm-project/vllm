@@ -48,9 +48,11 @@ class SeparateLayerCacheLayout:
         return (cache,)
 
     def block_length(self, layer_spec: Any, tensor: torch.Tensor) -> int | None:
-        # A separate tensor holds only part of a layer page, so the spec page
-        # size is not its block length.
-        return tensor.stride(0) * tensor.element_size()
+        # A component can share a page with siblings and start at a non-zero
+        # offset, so its block stride is the page, not its payload.
+        if tensor.ndim < 2 or tensor.shape[0] == 0:
+            return None
+        return tensor.numel() // tensor.shape[0] * tensor.element_size()
 
 
 def get_layer_cache_layout() -> LayerCacheLayout:
