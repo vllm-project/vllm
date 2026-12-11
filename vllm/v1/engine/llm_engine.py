@@ -22,6 +22,7 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import ProfilerAlreadyActiveError, VLLMValidationError
 from vllm.inputs import EngineInput, PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
+from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import PoolingRequestOutput, RequestOutput
@@ -73,6 +74,10 @@ class LLMEngine:
             raise ValueError(
                 "checkpoint_prepare_on_startup requires "
                 "VLLM_ENABLE_V1_MULTIPROCESSING=1"
+            )
+        if resolve_dp_lora_mode(vllm_config.lora_config, vllm_config.parallel_config):
+            raise ValueError(
+                "Data-parallel LoRA for MoE models requires AsyncLLM or vllm serve."
             )
         configure_logging_if_needed(vllm_config.logging_config)
         self.vllm_config = vllm_config
