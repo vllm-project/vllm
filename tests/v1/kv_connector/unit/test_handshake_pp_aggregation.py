@@ -87,6 +87,7 @@ def _run_engine_core_handshake(
         engine_core_module, "maybe_attach_gc_debug_callback", lambda: None
     )
     monkeypatch.setattr(engine_core_module, "enable_envs_cache", lambda: None)
+    monkeypatch.setattr(engine_core_module, "kv_config_digest", lambda vllm_config: "")
     monkeypatch.setattr(
         engine_core_module.kv_cache_utils, "NONE_HASH", None, raising=False
     )
