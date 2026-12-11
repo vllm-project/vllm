@@ -20,13 +20,16 @@ from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
 )
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine.kv_epoch import KVEpochTracker
 from vllm.v1.request import Request
 
 pytestmark = pytest.mark.cpu_test
 
 BLOCK_SIZE = 4
 PROMPT = list(range(3 * BLOCK_SIZE + 1))
+LONG_PROMPT = list(range(8 * BLOCK_SIZE + 1))
 
 
 @pytest.fixture(autouse=True)
@@ -45,10 +48,11 @@ def make_request(
     kv_epoch: KVEpoch | None,
     request_id: str = "r",
     block_hashes: list[BlockHash] | None = None,
+    prompt: list[int] = PROMPT,
 ) -> Request:
     return Request(
         request_id=request_id,
-        prompt_token_ids=PROMPT,
+        prompt_token_ids=prompt,
         sampling_params=SamplingParams(max_tokens=8),
         pooling_params=None,
         block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256, 0, kv_epoch),
@@ -151,51 +155,169 @@ def test_prefix_cache_misses_kv_cached_under_another_epoch():
     assert num_hit_tokens == 0
 
 
-def make_engine(incomplete_update: bool = False) -> SimpleNamespace:
-    engine = SimpleNamespace(
-        kv_epoch=epoch_at(None),
-        model_executor=MagicMock(),
-        _weight_version="default",
+def test_epoch_change_mid_chunked_prefill_caches_no_later_chunk():
+    kv_epoch = epoch_at("v1")
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(BLOCK_SIZE, 32),
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=BLOCK_SIZE,
+        enable_kv_cache_events=True,
     )
-    engine.model_executor.collective_rpc.return_value = [incomplete_update]
-    engine.collective_rpc = lambda method, *args: EngineCore.collective_rpc(
-        engine, method, *args
+    request = make_request(kv_epoch, prompt=LONG_PROMPT)
+    chunk = 4 * BLOCK_SIZE
+    blocks, _, _ = manager.get_computed_blocks(request)
+    manager.allocate_slots(request, chunk, 0, blocks)
+    request.num_computed_tokens = chunk
+    first_chunk_hashes = list(request.block_hashes[:4])
+    manager.take_events()
+
+    kv_epoch.commit("v2")
+    Scheduler.on_kv_epoch_change(SimpleNamespace(requests={"r": request}))
+    manager.allocate_slots(request, chunk)
+
+    assert request.block_hashes == first_chunk_hashes
+    assert not [e for e in manager.take_events() if isinstance(e, BlockStored)]
+
+
+def test_waiting_request_is_left_for_its_prefix_lookup():
+    kv_epoch = epoch_at("v1")
+    request = make_request(kv_epoch)
+    hashes_before = list(request.block_hashes)
+
+    kv_epoch.commit("v2")
+    Scheduler.on_kv_epoch_change(SimpleNamespace(requests={"r": request}))
+
+    assert request.block_hashes == hashes_before
+
+
+class FakeWorkers:
+    def __init__(self):
+        self.incomplete = False
+
+    def has_incomplete_update(self) -> bool:
+        return self.incomplete
+
+
+def make_tracker() -> tuple[KVEpochTracker, FakeWorkers]:
+    workers = FakeWorkers()
+    tracker = KVEpochTracker(
+        epoch_at(None), workers.has_incomplete_update, on_epoch_change=lambda: None
     )
-    return engine
+    return tracker, workers
+
+
+def epoch_of(tracker: KVEpochTracker) -> str | None:
+    return tracker.kv_epoch.state.epoch
+
+
+def run_update(tracker: KVEpochTracker, start: str = "start_weight_update") -> None:
+    for method in (start, "update_weights", "finish_weight_update"):
+        tracker.before_rpc(method)
+        tracker.after_rpc(method, succeeded=True)
 
 
 @pytest.mark.parametrize(
     "method", ["start_weight_update", "update_weights", "reload_weights"]
 )
 def test_weight_change_makes_the_epoch_unshared(method):
-    engine = make_engine()
-    EngineCore.set_weight_version(engine, "v1")
+    tracker, _ = make_tracker()
+    tracker.set_weight_version("v1")
 
-    engine.collective_rpc(method)
+    tracker.before_rpc(method)
 
-    assert engine.kv_epoch.state.epoch.startswith("unversioned-")
+    assert epoch_of(tracker).startswith("unversioned-")
 
 
 def test_other_worker_calls_keep_the_epoch():
-    engine = make_engine()
-    EngineCore.set_weight_version(engine, "v1")
-    engine.collective_rpc("compute_weight_checksums")
-    assert engine.kv_epoch.state == epoch_at("v1").state
+    tracker, _ = make_tracker()
+    tracker.set_weight_version("v1")
+    tracker.before_rpc("compute_weight_checksums")
+    tracker.after_rpc("compute_weight_checksums", succeeded=True)
+    assert epoch_of(tracker) == "v1"
 
 
 def test_weight_version_after_a_complete_update_is_shared():
-    engine = make_engine()
-    engine.collective_rpc("start_weight_update")
-    EngineCore.set_weight_version(engine, "v2")
-    assert engine.kv_epoch.state == epoch_at("v2").state
+    tracker, _ = make_tracker()
+    run_update(tracker)
+    tracker.set_weight_version("v2")
+    assert tracker.kv_epoch.state == epoch_at("v2").state
 
 
-def test_weight_version_during_an_incomplete_update_stays_unshared():
-    engine = make_engine(incomplete_update=True)
-    engine.collective_rpc("start_weight_update")
-    unversioned = engine.kv_epoch.state
+def test_version_set_during_an_incomplete_update_commits_when_it_finishes():
+    tracker, workers = make_tracker()
+    tracker.before_rpc("start_draft_weight_update")
+    workers.incomplete = True  # The draft update failed partway.
+    run_update(tracker)
 
-    EngineCore.set_weight_version(engine, "v2")
+    tracker.set_weight_version("v2")
+    assert epoch_of(tracker).startswith("unversioned-")
 
-    assert engine.kv_epoch.state == unversioned
-    assert engine._weight_version == "v2"
+    workers.incomplete = False  # A retried draft update finishes.
+    run_update(tracker, start="start_draft_weight_update")
+    assert epoch_of(tracker) == "v2"
+
+
+def test_failed_reload_keeps_the_epoch_unshared_until_weights_are_complete():
+    tracker, _ = make_tracker()
+    tracker.set_weight_version("v1")
+    tracker.before_rpc("reload_weights")
+    tracker.after_rpc("reload_weights", succeeded=False)
+
+    tracker.set_weight_version("v1")
+    assert epoch_of(tracker).startswith("unversioned-")
+
+    tracker.before_rpc("reload_weights")
+    tracker.after_rpc("reload_weights", succeeded=True)
+    tracker.set_weight_version("v1")
+    assert epoch_of(tracker) == "v1"
+
+
+def test_new_weight_change_drops_a_pending_version():
+    tracker, workers = make_tracker()
+    workers.incomplete = True
+    tracker.set_weight_version("v2")
+    workers.incomplete = False
+
+    tracker.before_rpc("reload_weights")
+    tracker.after_rpc("reload_weights", succeeded=True)
+    run_update(tracker)
+
+    assert epoch_of(tracker).startswith("unversioned-")
+
+
+def test_draft_update_needs_a_new_version_to_share_again():
+    tracker, _ = make_tracker()
+    tracker.set_weight_version("v1")
+    run_update(tracker, start="start_draft_weight_update")
+
+    tracker.set_weight_version("v1")
+    assert epoch_of(tracker).startswith("unversioned-")
+
+    tracker.set_weight_version("v2")
+    assert epoch_of(tracker) == "v2"
+
+
+def test_target_update_to_the_same_version_shares_again():
+    tracker, _ = make_tracker()
+    tracker.set_weight_version("v1")
+    run_update(tracker)
+    tracker.set_weight_version("v1")
+    assert epoch_of(tracker) == "v1"
+
+
+def test_engine_core_reports_a_failed_reload_to_the_tracker():
+    tracker, _ = make_tracker()
+    engine = SimpleNamespace(
+        kv_epoch_tracker=tracker,
+        model_executor=MagicMock(),
+        _weight_version="default",
+    )
+    engine.model_executor.collective_rpc.side_effect = RuntimeError("partial")
+
+    with pytest.raises(RuntimeError):
+        EngineCore.collective_rpc(engine, "reload_weights")
+    EngineCore.set_weight_version(engine, "v1")
+
+    assert engine._weight_version == "v1"
+    assert epoch_of(tracker).startswith("unversioned-")

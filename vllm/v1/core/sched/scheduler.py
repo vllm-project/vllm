@@ -3700,6 +3700,12 @@ class Scheduler(SchedulerInterface):
             )
         )
 
+    def on_kv_epoch_change(self) -> None:
+        # Waiting requests are re-hashed before their prefix lookup instead.
+        for request in self.requests.values():
+            if request.num_computed_tokens > 0:
+                request.update_block_hashes()
+
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:

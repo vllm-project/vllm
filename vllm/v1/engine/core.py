@@ -104,6 +104,7 @@ from vllm.v1.engine import (
     UtilityResult,
     checkpoint_resources,
 )
+from vllm.v1.engine.kv_epoch import KVEpochTracker
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -135,18 +136,6 @@ logger = init_logger(__name__)
 HANDSHAKE_TIMEOUT_MINS = 5
 
 _R = TypeVar("_R")  # Return type for collective_rpc
-
-# Worker methods that change the weights the KV is computed from.
-_WEIGHT_CHANGING_METHODS = frozenset(
-    {
-        "start_weight_update",
-        "start_draft_weight_update",
-        "update_weights",
-        "reload_weights",
-        "reset_weights",
-        "load_model",
-    }
-)
 
 
 class EngineCore:
@@ -185,7 +174,7 @@ class EngineCore:
         self._weight_version = "default"
         # Keys reusable KV by the weights it was computed from; set below when
         # block hashes are used.
-        self.kv_epoch: KVEpoch | None = None
+        self.kv_epoch_tracker: KVEpochTracker | None = None
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -276,12 +265,19 @@ class EngineCore:
             )
             init_none_hash(caching_hash_fn)
 
-            self.kv_epoch = KVEpoch(caching_hash_fn)
+            kv_epoch = KVEpoch(caching_hash_fn)
+            self.kv_epoch_tracker = KVEpochTracker(
+                kv_epoch,
+                has_incomplete_update=lambda: any(
+                    self.model_executor.collective_rpc("has_incomplete_weight_update")
+                ),
+                on_epoch_change=self.scheduler.on_kv_epoch_change,
+            )
             self.request_block_hasher = get_request_block_hasher(
                 hash_block_size,
                 caching_hash_fn,
                 vllm_config.num_hash_lookahead_tokens,
-                self.kv_epoch,
+                kv_epoch,
             )
             self.prefix_hash_config = PrefixHashConfig(
                 hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
@@ -1180,9 +1176,9 @@ class EngineCore:
         )
         if level < 1:
             return pause_future
-        if level >= 2 and self.kv_epoch is not None:
+        if level >= 2 and self.kv_epoch_tracker is not None:
             # The weights are discarded; whatever is loaded next is unversioned.
-            self.kv_epoch.invalidate()
+            self.kv_epoch_tracker.weights_discarded()
 
         # Level 1+: Delegate to executor for GPU memory management
         model_executor = self.model_executor
@@ -1309,31 +1305,23 @@ class EngineCore:
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
-        if (
-            self.kv_epoch is not None
-            and isinstance(method, str)
-            and method in _WEIGHT_CHANGING_METHODS
-        ):
-            # Fail closed: until a version is committed, KV computed from here
-            # on, including by a failed or partial update, is shared with no
-            # other engine. Custom worker methods are not detected; callers
-            # that use them set a weight version once the weights are in place.
-            self.kv_epoch.invalidate()
-        return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+        tracker = self.kv_epoch_tracker
+        if tracker is None or not isinstance(method, str):
+            return self.model_executor.collective_rpc(method, timeout, args, kwargs)
+        tracker.before_rpc(method)
+        try:
+            result = self.model_executor.collective_rpc(method, timeout, args, kwargs)
+        except BaseException:
+            tracker.after_rpc(method, succeeded=False)
+            raise
+        tracker.after_rpc(method, succeeded=True)
+        return result
 
     def set_weight_version(self, weight_version: str) -> None:
+        # The label is the caller's; keying KV by it waits for complete weights.
         self._weight_version = weight_version
-        if self.kv_epoch is None:
-            return
-        if any(self.collective_rpc("has_incomplete_weight_update")):
-            logger.warning(
-                "Weight version %s set during an incomplete weight update; "
-                "reusable KV stays unversioned until the update finishes and a "
-                "version is set again.",
-                weight_version,
-            )
-            return
-        self.kv_epoch.commit(weight_version)
+        if self.kv_epoch_tracker is not None:
+            self.kv_epoch_tracker.set_weight_version(weight_version)
 
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""

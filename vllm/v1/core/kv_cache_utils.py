@@ -1065,15 +1065,19 @@ def get_request_block_hasher(
 
     Hashes chain from `kv_epoch`'s root. When the epoch changes, a request with
     no computed tokens is re-hashed from the new root (its old hashes are
-    dropped first); a request that already holds KV gets no new hashes, since
-    its later blocks mix KV from both epochs and must not be cached or offloaded
-    under either.
+    dropped first). A request that already holds KV keeps only the hashes of
+    its computed blocks and gets no new ones, since its later blocks mix KV
+    from both epochs and must not be cached or offloaded under either.
     """
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
         epoch, root = kv_epoch.state if kv_epoch is not None else (None, None)
         if request.kv_epoch != epoch:
             if request.num_computed_tokens > 0:
+                # A partially prefilled prompt was hashed in full up front.
+                del request.block_hashes[
+                    request.num_computed_tokens // hash_block_size :
+                ]
                 return []
             request.block_hashes.clear()
             request.kv_epoch = epoch
