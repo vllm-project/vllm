@@ -14,18 +14,23 @@ from typing import TYPE_CHECKING, NamedTuple, Self
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_layout import _DIM_B, _DIM_L, KVCacheLayout
+from vllm.v1.kv_cache_layout import (
+    _DIM_B,
+    _DIM_L,
+    _LAYER_DIM_C,
+    _LAYER_DIM_H,
+    _LAYER_DIM_N,
+    KVCacheLayout,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.attention.backend import MultipleOf
     from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
-logger = init_logger(__name__)
 
 # ds_mla layouts pack NoPE + RoPE + scales into one opaque per-token blob,
 # so the page size is not derivable from head_size.
@@ -200,6 +205,15 @@ class KVCacheSpec:
     `MultipleOf(n)`: whole kernel blocks, when blocks are split into kernel
     blocks of up to `n` tokens."""
 
+    tokens_per_state: int | Fraction = field(default=-1, kw_only=True)
+    """Tokens covered by one stored state. Ints > 1 compress multiple tokens
+    into one state (DSv4 sparse MLA); fractions < 1 store multiple states per
+    token (Whisper block pooling: `Fraction(1, block_pool_size)`). Not
+    positive: the states do not follow the tokens of a block."""
+
+    page_size_padded: int | None = field(default=None, kw_only=True)
+    """The page size in bytes, if larger than its content."""
+
     def __post_init__(self):
         alignment = self.block_stride_alignment
         if isinstance(alignment, int) and alignment <= 0:
@@ -222,22 +236,27 @@ class KVCacheSpec:
         raise NotImplementedError
 
     @property
-    def tokens_per_state(self) -> int | Fraction:
-        raise NotImplementedError
-
-    @property
     def state_content_size_bytes(self) -> int:
         raise NotImplementedError
 
     @property
+    def unpadded_page_size_bytes(self) -> int:
+        return self.num_heads * self.num_states * self.state_content_size_bytes
+
+    @property
     def page_size_bytes(self) -> int:
-        """The size of a page with `block_size` tokens in bytes.
+        """The size of a page with `block_size` tokens in bytes."""
+        if self.page_size_padded is not None:
+            assert self.page_size_padded >= self.unpadded_page_size_bytes
+            return self.page_size_padded
+        return self.unpadded_page_size_bytes
 
-        Returns:
-            The page size
-
+    @property
+    def real_page_size_bytes(self) -> int:
+        """Alias of `unpadded_page_size_bytes`
+        TODO(lucas): follow up with TPU backend to see if we can remove this property.
         """
-        raise NotImplementedError
+        return self.unpadded_page_size_bytes
 
     @property
     def num_states(self) -> int:
@@ -267,6 +286,123 @@ class KVCacheSpec:
         they take no part in attention-backend or kernel-block selection.
         """
         return True
+
+    def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+        """The parts of `cache` that are sharded across TP, by component name
+        (`""` for a spec without components).
+
+        `cache` is a rank's `[B, H, N, C]` page view of one layer, real or on
+        the meta device. Dim 1 of each returned view is what TP shards: a rank
+        holds a contiguous run of it, or a copy of all of it. Two ranks of
+        different TP sizes each cut their own views into shards and pair them
+        with `pair_shards`.
+        """
+        return {"": cache}
+
+
+@dataclass(frozen=True, kw_only=True)
+class ComponentSpec(KVCacheSpec):
+    """A `[H, N, C]` block of bytes, sharded across TP by head: a rank holds a
+    contiguous run of the heads of all ranks, or a copy of the one head."""
+
+    num_heads: int = 1
+    num_kernel_states: int = 1
+    state_content_bytes: int
+    max_tp_shards: int | None = None
+    """Distinct shards this component splits into across TP; consecutive TP
+    ranks hold replicas when TP exceeds this. None: not replicated."""
+
+    def get_num_kernel_states(self, kernel_block_size: int) -> int:
+        return self.num_kernel_states
+
+    @property
+    def state_content_size_bytes(self) -> int:
+        return self.state_content_bytes
+
+
+@dataclass(frozen=True)
+class MultiComponentSpec(KVCacheSpec):
+    """A page made of named components, each with its own spec.
+
+    Planning and allocation see one page. `split` views its components, and
+    TP transfers slice each component with its own spec. The components are
+    back to back in the page: each is its own `[H, N, C]`, stored as the page
+    stores its heads and states and aligned to `component_alignment`. For
+    components K and V of a page with two states:
+
+        | K state 0 | K state 1 | V state 0 | V state 1 |
+
+    A subclass that packs its components another way overrides `split`.
+    """
+
+    component_specs: tuple[tuple[str, KVCacheSpec], ...] = field(
+        default=(), kw_only=True
+    )
+    """The named components, unless a subclass derives `components`."""
+
+    @property
+    def components(self) -> dict[str, KVCacheSpec]:
+        return dict(self.component_specs)
+
+    @property
+    def component_alignment(self) -> int:
+        """Byte alignment of each component within the page."""
+        return 1
+
+    @property
+    def num_heads(self) -> int:
+        return 1
+
+    @property
+    def state_content_size_bytes(self) -> int:
+        return sum(
+            round_up(
+                spec.num_heads * spec.num_states * spec.state_content_size_bytes,
+                self.component_alignment,
+            )
+            for spec in self.components.values()
+        )
+
+    def split(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Byte `[B, H, N, C]` views of the components of `cache`, a byte
+        `[B, H, N, C]` page view of this spec."""
+        assert cache.element_size() == 1, "split takes a byte page view"
+        num_blocks, _, page_states, _ = cache.shape
+        block_stride, head_stride, state_stride, _ = cache.stride()
+        tokens = (
+            page_states * self.tokens_per_state
+            if self.tokens_per_state > 0
+            else self.block_size
+        )
+        # Each component is a dense `[H, N, C]` at its offset in every block,
+        # with its heads and states in the order the page stores its own.
+        layout = (
+            KVCacheLayout.LBHNC if head_stride >= state_stride else KVCacheLayout.LBNHC
+        )
+        views = {}
+        offset = cache.storage_offset()
+        for name, spec in self.components.items():
+            _, heads, states, content = compute_layer_kv_cache_shape_bytes(
+                spec, 1, tokens
+            )
+            _, *strides = compute_layout_strides(
+                spec, 1, 1, layout, tokens, (None, block_stride, None, None, None)
+            )
+            views[name] = view = cache.as_strided(
+                (num_blocks, heads, states, content), strides, offset
+            )
+            offset += round_up(view[0].numel(), self.component_alignment)
+        return views
+
+    def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Each component's views, sliced by its own spec."""
+        return {
+            f"{name}/{sub}".rstrip("/"): view
+            for (name, spec), part in zip(
+                self.components.items(), self.split(cache).values(), strict=True
+            )
+            for sub, view in spec.slice_for_tp_transfer(part).items()
+        }
 
 
 def get_block_table_width(
@@ -426,7 +562,7 @@ def create_kv_cache_views(
 
 @dataclass(frozen=True, kw_only=True)
 class HiSparsePageSpec(KVCacheSpec):
-    """Raw pages HiSparse lays out itself (hot and GPU-resident caches)."""
+    """Raw pages HiSparse lays out itself (hot and device caches)."""
 
     page_size: int
 
@@ -464,7 +600,6 @@ class AttentionSpec(KVCacheSpec):
     dtype: torch.dtype
     head_size_v: int = None  # type: ignore[assignment]
     kv_quant_mode: KVQuantMode = KVQuantMode.NONE
-    page_size_padded: int | None = None
     num_head_slots: int | None = None
     """H of the logical `[B, H, N, C]` page when packing diverges from one
     slot per KV head. None means one slot per KV head. Published by the backend.
@@ -476,9 +611,6 @@ class AttentionSpec(KVCacheSpec):
     `h`'s K and V slots are adjacent), so every KV head is one contiguous run
     of the page and the page re-shards across TP by byte offset."""
     tokens_per_state: int | Fraction = 1
-    """Tokens covered by one stored state. Ints > 1 compress multiple tokens
-    into one state (DSv4 sparse MLA); fractions < 1 store multiple states per
-    token (Whisper block pooling: `Fraction(1, block_pool_size)`)."""
     cache_role: SparseCacheRole | None = None
     """Role in a sparse-attention index group; None for dense attention."""
     topk_buffer_width: int | None = None
@@ -496,30 +628,28 @@ class AttentionSpec(KVCacheSpec):
             return self.num_head_slots
         return self.num_kv_heads
 
+    # NOTE: KV-head placement across TP belongs to a GQA spec subclass; it
+    # moves there (or goes away) with the spec split of RFC #42449 (#61452).
+    def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+        """`cache` itself: its dim 1, the KV heads, is what TP shards.
+
+        `cache` is this rank's `[B, H, N, C]` (or head-slot) layer view. Head
+        slots (custom `num_head_slots`) are viewed `[B, H, N, slots, C]`: cut
+        by KV head if grouped by it (`kv_head_major_slots`), else not cut,
+        with an `H` of one.
+        """
+        if cache.shape[_LAYER_DIM_H] != self.num_kv_heads:
+            heads = self.num_kv_heads if self.kv_head_major_slots else 1
+            cache = cache.unflatten(_LAYER_DIM_H, (heads, -1))
+            cache = cache.movedim(_LAYER_DIM_N, _LAYER_DIM_C)
+        return {"": cache}
+
     @property
     def state_content_size_bytes(self) -> int:
         """Bytes per (head slot, stored state) cell of the page."""
         if self.state_content_bytes is not None:
             return self.state_content_bytes
         return (self.head_size + self.head_size_v) * get_dtype_size(self.dtype)
-
-    @property
-    def unpadded_page_size_bytes(self) -> int:
-        return self.num_heads * self.num_states * self.state_content_size_bytes
-
-    @property
-    def page_size_bytes(self) -> int:
-        if self.page_size_padded is not None:
-            assert self.page_size_padded >= self.unpadded_page_size_bytes
-            return self.page_size_padded
-        return self.unpadded_page_size_bytes
-
-    @property
-    def real_page_size_bytes(self) -> int:
-        """Alias of `unpadded_page_size_bytes`
-        TODO(lucas): follow up with TPU backend to see if we can remove this property.
-        """
-        return self.unpadded_page_size_bytes
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -548,44 +678,35 @@ class HiddenStateCacheSpec(MLAAttentionSpec):
 
 
 @dataclass(frozen=True)
-class MambaSpec(KVCacheSpec):
+class MambaSpec(MultiComponentSpec):
     shapes: tuple[tuple[int, ...], ...]
     dtypes: tuple[torch.dtype, ...]
-    state_alignment: int = 1
-    """Byte alignment of each state within a page."""
-    page_size_padded: int | None = None
     mamba_type: MambaAttentionBackendEnum = MambaAttentionBackendEnum.MAMBA2
-    num_heads: int = 1
-    tokens_per_state: int = -1
     # False: the state is sharded across TP ranks (e.g. GDN). True: every TP
     # rank holds the full state (e.g. the replicated PLE conv state).
     tp_replicated: bool = False
 
-    def __post_init__(self):
-        super().__post_init__()
-        if self.page_size_padded is not None:
-            assert self.page_size_padded % self.state_alignment == 0, (
-                "page_size_padded must be aligned to state_alignment"
+    @property
+    def components(self) -> dict[str, KVCacheSpec]:
+        """The states (e.g. conv, temporal) as the layer declared them, or
+        else each whole, by index: sharded across TP in a way unknown here."""
+        return super().components or {
+            str(i): ComponentSpec(
+                block_size=self.block_size,
+                state_content_bytes=prod(shape) * get_dtype_size(dtype),
             )
+            for i, (shape, dtype) in enumerate(zip(self.shapes, self.dtypes))
+        }
 
-    @property
-    def state_content_size_bytes(self) -> int:
-        return sum(
-            round_up(prod(shape) * get_dtype_size(dtype), self.state_alignment)
-            for (shape, dtype) in zip(self.shapes, self.dtypes)
+    def split_states(self, cache: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """`[B, *shape]` views of the states (e.g. conv, temporal) of `cache`,
+        a byte `[B, 1, 1, C]` page view of this spec."""
+        return tuple(
+            view.view(len(view), -1).view(dtype).view(-1, *shape)
+            for view, shape, dtype in zip(
+                self.split(cache).values(), self.shapes, self.dtypes, strict=True
+            )
         )
-
-    @property
-    def real_page_size_bytes(self) -> int:
-        return self.state_content_size_bytes
-
-    @property
-    def page_size_bytes(self) -> int:
-        page_size = self.state_content_size_bytes
-        if self.page_size_padded is not None:
-            assert self.page_size_padded >= page_size
-            return self.page_size_padded
-        return page_size
 
 
 def get_reusable_prefix_length(
@@ -606,7 +727,6 @@ def is_mamba_prefill_checkpoint_valid(
     query_end: int,
     checkpoint_position: int,
     hash_block_size: int,
-    mamba_block_size: int,
     checkpoint_alignment: int | None,
 ) -> bool:
     """Whether a backend can export the checkpoint in this query."""
@@ -614,13 +734,10 @@ def is_mamba_prefill_checkpoint_valid(
         return False
     assert checkpoint_alignment > 0
 
-    checkpoint_col = cdiv(query_end, mamba_block_size) - 2
     return (
         query_start % hash_block_size == 0
-        # A mid-block query may export into its first column (private copy).
-        and checkpoint_col >= query_start // mamba_block_size
         and query_start + hash_block_size <= checkpoint_position
-        and query_start < checkpoint_position < query_end
+        and checkpoint_position < query_end
         and (checkpoint_position - query_start) % checkpoint_alignment == 0
     )
 
@@ -944,12 +1061,32 @@ class KVCacheConfig:
             if group.host_resident
         )
 
-    def num_blocks_of(self, tensor: KVCacheTensor) -> int:
-        """Number of blocks addressable by the pool backing `tensor`."""
-        if not tensor.host_resident:
+    @cached_property
+    def block_pool_ids(self) -> tuple[int, ...]:
+        """Block pool each cache group indexes; pool 0 holds `num_blocks`.
+
+        Block IDs are unique within a pool, not across pools.
+        """
+        return tuple(int(group.host_resident) for group in self.kv_cache_groups)
+
+    def pool_num_blocks(self, pool_id: int) -> int:
+        """Number of blocks in pool `pool_id`, null block included."""
+        if pool_id == 0:
             return self.num_blocks
         assert self.hisparse_host_num_blocks is not None
         return self.hisparse_host_num_blocks
+
+    def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
+        """Blocks addressable by each cache group: its pool's size, with pool 0
+        limited to `pool0_num_blocks`."""
+        return tuple(
+            pool0_num_blocks if pool_id == 0 else self.pool_num_blocks(pool_id)
+            for pool_id in self.block_pool_ids
+        )
+
+    def num_blocks_of(self, tensor: KVCacheTensor) -> int:
+        """Number of blocks addressable by the pool backing `tensor`."""
+        return self.pool_num_blocks(int(tensor.host_resident))
 
     @property
     def has_mamba_layers(self) -> bool:

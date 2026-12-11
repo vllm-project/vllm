@@ -304,6 +304,7 @@ def build_shardq_metadata(
     shardq = ShardQMetadata(
         num_decode_tokens=num_decode_tokens,
         num_tokens_per_rank=split.num_tokens_per_rank.tolist(),
+        sequence_parallel=split.sequence_parallel,
         token_ids=async_tensor_h2d(split.token_ids, device=device),
         local_token_ids_cpu=split.local_token_ids,
         rank_offsets=async_tensor_h2d(
@@ -379,8 +380,16 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         workspace_head_size = (
             self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim
         )
-        workspace_rows = self.chunked_prefill_workspace_size
-        if self.dcp_world_size > 1:
+        attention_layer = vllm_config.compilation_config.static_forward_context[
+            layer_names[0]
+        ]
+        layer_prefill_backend = attention_layer.prefill_backend
+        # Only a prefill backend (and the DCP gather it drives) writes the
+        # workspace; without one, chunked-context planning needs only its size.
+        workspace_rows = 0
+        if layer_prefill_backend is not None:
+            workspace_rows = self.chunked_prefill_workspace_size
+        if workspace_rows and self.dcp_world_size > 1:
             # DCP gathers each rank's local KV shard into the workspace, so it
             # needs an extra 1/DCP rows beyond the TP allocation.
             assert self.chunked_prefill_workspace_size % self.dcp_world_size == 0
@@ -404,10 +413,6 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 dtype=torch.int32,
                 device=device,
             )
-        attention_layer = vllm_config.compilation_config.static_forward_context[
-            layer_names[0]
-        ]
-        layer_prefill_backend = attention_layer.prefill_backend
         self._backend_name = attention_layer.get_attn_backend().get_name()
         # The workspace follows the global KV dtype; a layer group can differ
         # (e.g. an MTP draft with its own kv_cache_dtype).
@@ -445,6 +450,13 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 kv_cache_spec, mla_layer, self.device
             )
             self.use_shardq = self.dcp_shardq is not None
+        self.use_sp_shardq = (
+            self.use_shardq
+            and self.dcp_world_size == 1
+            and all(
+                getattr(layers[name], "use_sp_shardq", False) for name in layer_names
+            )
+        )
 
     def _init_reorder_batch_threshold(
         self,
@@ -553,7 +565,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 decode_max_query_len = int(decode_query_lens_cpu.max().item())
 
         shardq_split = (
-            build_shardq_split(common_attn_metadata, self.vllm_config)
+            build_shardq_split(
+                common_attn_metadata, self.vllm_config, self.use_sp_shardq
+            )
             if self.use_shardq
             else None
         )
@@ -592,6 +606,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                         seq_lens_cpu[num_decodes : num_decodes + num_prefills],
                         self.kv_cache_spec.block_size,
                     ),
+                    first_request=num_decodes,
                 )
                 if chunked_context is not None:
                     block_table = staging_plan.block_table
@@ -1012,7 +1027,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         self.use_shardq = (
             self.supports_shardq
             and vllm_config.attention_config.sparse_mla_shard_q
-            and vllm_config.attention_config.hisparse_config is None
             and parallel_config.tensor_parallel_size > 1
             and (
                 dcp_size == 1
@@ -1136,7 +1150,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         )
         if (
             num_decode_tokens >= num_tokens
-            or index_group.cache(layer_index).all_context_pages_resident
+            or index_group.cache(layer_index).all_context_pages_on_device
         ):
             physical_topk, valid_counts = index_group.convert_logical_to_physical_topk(
                 layer_index,

@@ -4,6 +4,7 @@
 kernel that a split-key call of the layer then runs."""
 
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +25,7 @@ def _config():
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
+            max_model_len=8192,
             rswa_window=None,
             hf_text_config=SimpleNamespace(attn_logit_softcapping=None),
         ),
@@ -51,7 +53,7 @@ def test_warmup_compiles_the_combine_of_split_calls(num_heads, num_kv_heads):
         head_size=head_size,
         dtype=torch.bfloat16,
     )
-    cache = _flash_attn_fwd_combine.compile_cache  # type: ignore[attr-defined]
+    cache = cast(Any, _flash_attn_fwd_combine).compile_cache
     saved = dict(cache.cache)
     try:
         cache.cache.clear()
