@@ -197,20 +197,36 @@ class HunyuanA13BToolParser(ToolParser):
         if tool_count == 0:
             return None
         self._ensure_state_arrays(tool_count)
-        current_idx = self.streaming_state["current_tool_index"]
 
-        name_delta = self._handle_tool_name_streaming(
-            current_idx, tool_count, name_matches
-        )
-        if name_delta:
-            return name_delta
+        # Process all pending work in a single pass so that multi-token
+        # deltas that span multiple tool calls are handled correctly.
+        tool_call_deltas: list[DeltaToolCall] = []
+        made_progress = True
+        while made_progress:
+            made_progress = False
+            current_idx = self.streaming_state["current_tool_index"]
 
-        args_delta = self._handle_tool_args_streaming(
-            current_text, current_idx, tool_count
-        )
-        if args_delta:
-            return args_delta
+            # Try to emit the name for the next tool, but only after the
+            # current tool's arguments have been fully streamed.
+            name_delta = self._handle_tool_name_streaming(
+                current_idx, tool_count, name_matches
+            )
+            if name_delta is not None:
+                tool_call_deltas.append(name_delta)
+                made_progress = True
+                continue
 
+            # Try to emit arguments for the current tool.
+            args_delta = self._handle_tool_args_streaming(
+                current_text, current_idx, tool_count
+            )
+            if args_delta is not None:
+                tool_call_deltas.append(args_delta)
+                made_progress = True
+                continue
+
+        if tool_call_deltas:
+            return DeltaMessage(tool_calls=tool_call_deltas)
         return None
 
     def _try_parse_json_tools(self, current_text: str):
@@ -273,8 +289,16 @@ class HunyuanA13BToolParser(ToolParser):
 
     def _handle_tool_name_streaming(
         self, current_idx: int, tool_count: int, name_matches
-    ):
+    ) -> DeltaToolCall | None:
         if current_idx == -1 or current_idx < tool_count - 1:
+            # Only advance to the next tool once the current tool's
+            # arguments have been fully streamed (ends with "}").
+            if current_idx >= 0:
+                sent = self.streaming_state["sent_tools"][current_idx]
+                if not sent["sent_arguments"] or not sent[
+                    "sent_arguments"
+                ].endswith("}"):
+                    return None
             next_idx = current_idx + 1
             if (
                 next_idx < tool_count
@@ -286,17 +310,13 @@ class HunyuanA13BToolParser(ToolParser):
                 tool_name = name_matches[current_idx].group(1)
                 tool_id = f"call_{current_idx}_{random_uuid()}"
                 self.streaming_state["tool_ids"][current_idx] = tool_id
-                delta = DeltaMessage(
-                    tool_calls=[
-                        DeltaToolCall(
-                            index=current_idx,
-                            type="function",
-                            id=tool_id,
-                            function=DeltaFunctionCall(name=tool_name).model_dump(
-                                exclude_none=True
-                            ),
-                        )
-                    ]
+                delta = DeltaToolCall(
+                    index=current_idx,
+                    type="function",
+                    id=tool_id,
+                    function=DeltaFunctionCall(name=tool_name).model_dump(
+                        exclude_none=True
+                    ),
                 )
                 self.streaming_state["sent_tools"][current_idx]["sent_name"] = True
                 while len(self.streamed_args) <= current_idx:
@@ -306,110 +326,55 @@ class HunyuanA13BToolParser(ToolParser):
 
     def _handle_tool_args_streaming(
         self, current_text: str, current_idx: int, tool_count: int
-    ):
-        if current_idx >= 0 and current_idx < tool_count:
-            empty_args_match = self.tool_empty_arg_reg.search(current_text)
-            if empty_args_match and empty_args_match.start() > 0:
-                for i in range(tool_count):
-                    if i == current_idx:
-                        if not self.streaming_state["sent_tools"][current_idx][
-                            "sent_arguments_prefix"
-                        ]:
-                            self.streaming_state["sent_tools"][current_idx][
-                                "sent_arguments_prefix"
-                            ] = True
-                            self.streaming_state["sent_tools"][current_idx][
-                                "sent_arguments"
-                            ] = "{}"
-                            while len(self.streamed_args) <= current_idx:
-                                self.streamed_args.append("")
-                            self.streamed_args[current_idx] += "{}"
-                            delta = DeltaMessage(
-                                tool_calls=[
-                                    DeltaToolCall(
-                                        index=current_idx,
-                                        function=DeltaFunctionCall(
-                                            arguments="{}"
-                                        ).model_dump(exclude_none=True),
-                                    )
-                                ]
-                            )
-                            if current_idx < tool_count - 1:
-                                self.streaming_state["current_tool_index"] += 1
-                                self.current_tool_id = self.streaming_state[
-                                    "current_tool_index"
-                                ]
-                            return delta
+    ) -> DeltaToolCall | None:
+        if current_idx < 0 or current_idx >= tool_count:
+            return None
 
-            args_matches = list(self.tool_non_empty_arg_reg.finditer(current_text))
-            if current_idx < len(args_matches):
-                args_text = args_matches[current_idx].group(1)
-                is_last_tool = current_idx == tool_count - 1
-                if not is_last_tool:
-                    next_tool_pos = current_text.find(
-                        "},{", args_matches[current_idx].start()
-                    )
-                    if next_tool_pos != -1:
-                        args_end_pos = next_tool_pos + 1
-                        args_text = (
-                            current_text[
-                                args_matches[current_idx].start() : args_end_pos
-                            ]
-                            .split('"arguments":')[1]
-                            .strip()
-                        )
-                sent_args = self.streaming_state["sent_tools"][current_idx][
-                    "sent_arguments"
-                ]
-                if not self.streaming_state["sent_tools"][current_idx][
-                    "sent_arguments_prefix"
-                ] and args_text.startswith("{"):
-                    self.streaming_state["sent_tools"][current_idx][
-                        "sent_arguments_prefix"
-                    ] = True
-                    self.streaming_state["sent_tools"][current_idx][
-                        "sent_arguments"
-                    ] = "{"
-                    while len(self.streamed_args) <= current_idx:
-                        self.streamed_args.append("")
-                    self.streamed_args[current_idx] += "{"
-                    delta = DeltaMessage(
-                        tool_calls=[
-                            DeltaToolCall(
-                                index=current_idx,
-                                function=DeltaFunctionCall(arguments="{").model_dump(
-                                    exclude_none=True
-                                ),
-                            )
-                        ]
-                    )
-                    return delta
+        sent_state = self.streaming_state["sent_tools"][current_idx]
 
-                if args_text.startswith(sent_args):
-                    args_diff = args_text[len(sent_args) :]
-                    if args_diff:
-                        self.streaming_state["sent_tools"][current_idx][
-                            "sent_arguments"
-                        ] = args_text
-                        while len(self.streamed_args) <= current_idx:
-                            self.streamed_args.append("")
-                        self.streamed_args[current_idx] += args_diff
-                        delta = DeltaMessage(
-                            tool_calls=[
-                                DeltaToolCall(
-                                    index=current_idx,
-                                    function=DeltaFunctionCall(
-                                        arguments=args_diff
-                                    ).model_dump(exclude_none=True),
-                                )
-                            ]
-                        )
-                        return delta
+        # --- empty arguments: {} ---
+        empty_args_match = self.tool_empty_arg_reg.search(current_text)
+        if empty_args_match and empty_args_match.start() > 0:
+            if not sent_state["sent_arguments_prefix"]:
+                sent_state["sent_arguments_prefix"] = True
+                sent_state["sent_arguments"] = "{}"
+                while len(self.streamed_args) <= current_idx:
+                    self.streamed_args.append("")
+                self.streamed_args[current_idx] += "{}"
+                return DeltaToolCall(
+                    index=current_idx,
+                    function=DeltaFunctionCall(
+                        arguments="{}"
+                    ).model_dump(exclude_none=True),
+                )
 
-                if args_text.endswith("}") and args_text == sent_args:
-                    if current_idx < tool_count - 1:
-                        self.streaming_state["current_tool_index"] += 1
-                        self.current_tool_id = self.streaming_state[
-                            "current_tool_index"
-                        ]
+        # --- non-empty arguments ---
+        args_matches = list(self.tool_non_empty_arg_reg.finditer(current_text))
+        if current_idx >= len(args_matches):
+            return None
+
+        args_text = args_matches[current_idx].group(1)
+
+        sent_args = sent_state["sent_arguments"]
+
+        # Mark the prefix as seen but do NOT return early — fall through
+        # so the full available argument text is emitted in one delta.
+        if not sent_state["sent_arguments_prefix"] and args_text.startswith("{"):
+            sent_state["sent_arguments_prefix"] = True
+            sent_args = ""  # nothing sent yet, diff is the full args_text
+
+        if args_text.startswith(sent_args):
+            args_diff = args_text[len(sent_args):]
+            if args_diff:
+                sent_state["sent_arguments"] = args_text
+                while len(self.streamed_args) <= current_idx:
+                    self.streamed_args.append("")
+                self.streamed_args[current_idx] += args_diff
+                return DeltaToolCall(
+                    index=current_idx,
+                    function=DeltaFunctionCall(
+                        arguments=args_diff
+                    ).model_dump(exclude_none=True),
+                )
+
         return None
