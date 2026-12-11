@@ -237,6 +237,13 @@ def cpu_topk_topp_sampling(
     torch.ops._C.cpu_topk_topp_sampling(logits, k, p)
 
 
+def cpu_topk_topp_exact(
+    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+) -> None:
+    """In-place exact top-k/top-p masking of FP32 logits (x86 CPU only)."""
+    torch.ops._C.cpu_topk_topp_exact(logits, k, p)
+
+
 def gumbel_sample_cpu(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
@@ -573,6 +580,24 @@ if hasattr(torch.ops._C, "fp8_scaled_mm_cpu"):
 
 
 _supports_cpu_fp8_w8a16 = bool(hasattr(torch.ops._C, "fp8_scaled_mm_cpu"))
+
+
+if hasattr(torch.ops._C, "mxfp4_scaled_mm_cpu"):
+
+    @register_fake("_C::mxfp4_scaled_mm_cpu")
+    def mxfp4_scaled_mm_cpu_fake(
+        mat1: torch.Tensor,
+        mat2: torch.Tensor,
+        scales2: torch.Tensor,
+        bias: torch.Tensor | None,
+        is_vnni: bool,
+    ) -> torch.Tensor:
+        M = mat1.size(0)
+        N = mat2.size(0)
+        return torch.empty((M, N), dtype=mat1.dtype, device=mat1.device)
+
+
+_supports_cpu_mxfp4_w4a16 = bool(hasattr(torch.ops._C, "mxfp4_scaled_mm_cpu"))
 
 
 def fp8_scaled_mm_cpu(

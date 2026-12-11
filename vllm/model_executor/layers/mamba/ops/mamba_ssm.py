@@ -717,4 +717,4 @@ if current_platform.is_cpu():
         selective_state_update as selective_state_update_cpu,
     )
 
-    selective_state_update = selective_state_update_cpu  # type: ignore
+    selective_state_update = selective_state_update_cpu

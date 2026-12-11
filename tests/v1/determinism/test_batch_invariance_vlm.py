@@ -12,6 +12,7 @@ from PIL import Image
 from utils import _extract_step_logprobs, skip_if_not_cuda_alike
 
 from vllm import LLM, SamplingParams
+from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.inputs import TextPrompt
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
@@ -21,6 +22,9 @@ VLM_TEST_MODEL = os.getenv("VLLM_VLM_TEST_MODEL", "Qwen/Qwen3-VL-2B-Instruct")
 skip_if_not_vision_fa3 = pytest.mark.skipif(
     not current_platform.is_cuda() or get_flash_attn_version(head_size=64) != 3,
     reason="Requires vision FlashAttention 3 on Hopper",
+)
+skip_if_not_vision_aiter = pytest.mark.skipif(
+    not is_aiter_found_and_supported(), reason="Requires AITER on ROCm"
 )
 
 IMAGE_PROMPT = (
@@ -96,8 +100,7 @@ def _assert_batch_invariant(llm: LLM, inputs: list[TextPrompt], sampling) -> Non
         )
 
 
-@skip_if_not_vision_fa3
-def test_vision_fa3_batch_invariance() -> None:
+def _assert_vision_packing_invariant(is_rocm_aiter: bool, fa_version: int | None):
     """Packing a shorter sequence must preserve the target's attention bits."""
     target_len = 1024
     packed_len = target_len + 256
@@ -119,8 +122,8 @@ def test_vision_fa3_batch_invariance() -> None:
                 k,
                 v,
                 batch_size=1,
-                is_rocm_aiter=False,
-                fa_version=3,
+                is_rocm_aiter=is_rocm_aiter,
+                fa_version=fa_version,
                 cu_seqlens=torch.tensor(offsets, dtype=torch.int32, device="cuda"),
                 max_seqlen=max_seqlen,
             )
@@ -132,19 +135,45 @@ def test_vision_fa3_batch_invariance() -> None:
 
 
 @skip_if_not_vision_fa3
-def test_vision_fa3_mixed_image_batch_invariance(monkeypatch: pytest.MonkeyPatch):
+def test_vision_fa3_batch_invariance() -> None:
+    _assert_vision_packing_invariant(is_rocm_aiter=False, fa_version=3)
+
+
+@skip_if_not_vision_aiter
+def test_vision_aiter_fa_batch_invariance() -> None:
+    _assert_vision_packing_invariant(is_rocm_aiter=True, fa_version=None)
+
+
+def _run_mixed_image_batch_invariance(mm_encoder_attn_backend: str) -> None:
     """A shorter image must preserve the larger image request's logprobs."""
-    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
     inputs: list[TextPrompt] = [
         {"prompt": IMAGE_PROMPT, "multi_modal_data": {"image": _make_image(seed, size)}}
         for seed, size in [(42, 512), (256, 256)]
     ]
-    _run_vlm_batch_invariance(inputs, "FLASH_ATTN", enforce_eager=True)
+    _run_vlm_batch_invariance(inputs, mm_encoder_attn_backend, enforce_eager=True)
+
+
+@skip_if_not_vision_fa3
+def test_vision_fa3_mixed_image_batch_invariance(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    _run_mixed_image_batch_invariance("FLASH_ATTN")
+
+
+@skip_if_not_vision_aiter
+def test_vision_aiter_fa_mixed_image_batch_invariance():
+    _run_mixed_image_batch_invariance("ROCM_AITER_FA")
 
 
 @skip_if_not_cuda_alike
 @pytest.mark.parametrize("input_type", ["image", "video"])
-@pytest.mark.parametrize("mm_encoder_attn_backend", ["FLASH_ATTN", "TORCH_SDPA"])
+@pytest.mark.parametrize(
+    "mm_encoder_attn_backend",
+    [
+        "FLASH_ATTN",
+        "TORCH_SDPA",
+        pytest.param("ROCM_AITER_FA", marks=skip_if_not_vision_aiter),
+    ],
+)
 def test_vlm_batch_invariance_bs1_vs_bsN(
     input_type: str,
     mm_encoder_attn_backend: str,

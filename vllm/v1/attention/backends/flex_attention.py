@@ -367,7 +367,6 @@ class FlexAttentionMetadata:
     max_seq_len: int
     seq_lens: torch.Tensor
     block_table: torch.Tensor
-    slot_mapping: torch.Tensor
 
     # Block info
     total_cache_tokens: int
@@ -397,6 +396,7 @@ class FlexAttentionMetadata:
     transformed_score_mod: _score_mod_signature | None = None
     sliding_window: int | None = None
     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
+    use_mm_prefix: bool = True
     block_sparsity_hint: BlockSparsityHint | None = None
     # Shared only by encoder layers in this batch that alternate window sizes.
     encoder_masks_by_window: dict[int | None, BlockMask] | None = None
@@ -627,7 +627,7 @@ class FlexAttentionMetadata:
             # Add sliding window mask for sliding window attention
             sliding_window_mask_mod = self.get_sliding_window_mask_mod()
             mask_mod = and_masks(mask_mod, sliding_window_mask_mod)
-        if self.mm_prefix_range:
+        if self.use_mm_prefix and self.mm_prefix_range:
             # Add prefix LM mask for vision-language prefix LM attention
             prefix_lm_mask_mod = self.get_prefix_lm_mask_mod()
             mask_mod = or_masks(mask_mod, prefix_lm_mask_mod)
@@ -1007,8 +1007,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         return next(iter(mask_mods), None)
 
     def _uses_full_cudagraphs(self) -> bool:
-        mode = self.vllm_config.compilation_config.cudagraph_mode
-        return mode is not None and mode.has_full_cudagraphs()
+        return self.vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
 
     def _make_metadata(self, **kwargs: Any) -> FlexAttentionMetadata:
         """Create the metadata `build` returns and builds the block mask of. A
@@ -1038,7 +1037,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
         seq_lens = common_attn_metadata.seq_lens
         block_table_tensor = common_attn_metadata.block_table_tensor
-        slot_mapping = common_attn_metadata.slot_mapping
         num_blocks_per_seq = cdiv(seq_lens, self.block_size)
 
         block_size = self.kv_cache_spec.block_size
@@ -1129,7 +1127,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             max_seq_len=max_seq_len,
             seq_lens=self.persistent_seq_lens,
             block_table=block_table_tensor,
-            slot_mapping=slot_mapping,
             block_size=block_size,
             max_possible_sequence_length=max_possible_seq_len,
             num_reqs=num_reqs,
@@ -1331,6 +1328,14 @@ class FlexAttentionImpl(AttentionImpl):
             if attn_metadata.direct_build:
                 # update mask mod in attention metadata
                 attn_metadata.mask_mod = attn_metadata.get_mask_mod()
+            needs_rebuild_block_mask = True
+
+        if (
+            attn_metadata.mm_prefix_range
+            and attn_metadata.use_mm_prefix != layer.use_mm_prefix
+        ):
+            attn_metadata.use_mm_prefix = layer.use_mm_prefix
+            attn_metadata.mask_mod = attn_metadata.get_mask_mod()
             needs_rebuild_block_mask = True
 
         if self.mm_prefix_range != getattr(attn_metadata, "mm_prefix_range", None):

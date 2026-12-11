@@ -301,15 +301,18 @@ preflight_node() {
 
     # GPUs: vLLM asks for a fraction of TOTAL, so memory already resident is
     # subtracted from what it can get and pushes it under its own threshold.
-    if command -v rocm-smi >/dev/null 2>&1; then
+    if command -v amd-smi >/dev/null 2>&1; then
         local csv busy nbusy ncards deadline
         deadline=$(( $(date +%s) + settle ))
         while :; do
-            csv="$(rocm-smi --showmeminfo vram --csv 2>/dev/null || true)"
+            csv="$(amd-smi metric --mem-usage --csv 2>/dev/null || true)"
             busy="$(printf '%s\n' "$csv" |
-                    awk -F, -v m="$max_pct" '/^card/ && $2+0 > 0 {
-                        pct = $3 * 100 / $2
-                        if (pct > m) printf "%s=%d%%(%.0fGiB) ", $1, pct, $3/1073741824
+                    awk -F, -v m="$max_pct" '
+                    $1 == "gpu" { for (i = 1; i <= NF; i++) col[$i] = i; next }
+                    $1 ~ /^[0-9]+$/ && $col["total_vram"]+0 > 0 {
+                        total = $col["total_vram"]; used = $col["used_vram"]
+                        pct = used * 100 / total
+                        if (pct > m) printf "card%s=%d%%(%.0fGiB) ", $1, pct, used/1024
                     }' || true)"
             if [ -z "$busy" ]; then break; fi
             if [ "$(date +%s)" -ge "$deadline" ]; then break; fi
@@ -317,12 +320,12 @@ preflight_node() {
         done
         if [ -n "$busy" ]; then
             nbusy="$(printf '%s' "$busy" | tr ' ' '\n' | grep -c 'card' || true)"
-            ncards="$(printf '%s\n' "$csv" | grep -c '^card' || true)"
+            ncards="$(printf '%s\n' "$csv" | grep -c '^[0-9]' || true)"
             issues+=("${nbusy}/${ncards} GPUs hold VRAM above ${max_pct}%")
             problems="${problems}  GPU VRAM in use above ${max_pct}%: ${busy}"$'\n'
         fi
     else
-        echo "Rank $rank preflight: no rocm-smi on $host, skipping GPU check"
+        echo "Rank $rank preflight: no amd-smi on $host, skipping GPU check"
     fi
 
     # Ports this rank will bind. Every container here is --network host, so a

@@ -575,6 +575,44 @@ def test_streaming_stops_at_tools_close(chunk_size):
     assert all(CLOSE not in call["arguments"] for call in streamed)
 
 
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+def test_duplicate_argument_keys_keep_first_value(chunk_size):
+    output = _tools(
+        _call(
+            "calc",
+            1,
+            _arg("text", "string", "first"),
+            _arg("text", "object", '{"nested": true}'),
+            _arg("x", "number", "3"),
+            _arg("x", "number", "4"),
+        ),
+        _call("calc", 2, _arg("text", "string", "second call")),
+    )
+    expected = ['{"text": "first", "x": 3}', '{"text": "second call"}']
+
+    parser = KimiK3ToolParser(_dummy_tokenizer())
+    streamed = _streamed_functions(_stream(parser, output, chunk_size))
+    assert [call["arguments"] for call in streamed] == expected
+
+    parsed = parser.extract_tool_calls(output, _request())
+    assert [call.function.arguments for call in parsed.tool_calls] == expected
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+@pytest.mark.parametrize("close", ["call", "tools"])
+def test_unclosed_duplicate_argument_keeps_json_valid(chunk_size, close):
+    output = (
+        f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}'
+        + _arg("text", "string", "first")
+        + f'{OPEN}argument key="text" type="string"{SEP}discarded'
+        + f"{CLOSE}{close}{SEP}"
+    )
+
+    parser = KimiK3ToolParser(_dummy_tokenizer())
+    streamed = _streamed_functions(_stream(parser, output, chunk_size))
+    assert streamed == [{"name": "calc", "arguments": '{"text": "first"}'}]
+
+
 def test_chat_stream_processor_streams_kimi_k3_tool_arguments():
     request = _request().model_copy(
         update={"chat_template_kwargs": {"thinking": False}}
@@ -593,7 +631,9 @@ def test_chat_stream_processor_streams_kimi_k3_tool_arguments():
         f'{OPEN}tools{SEP}{OPEN}call tool="calc" index="1"{SEP}',
         f'{OPEN}argument key="code" type="string"{SEP}print(',
         '"hi")',
-        f"{CLOSE}argument{SEP}{CLOSE}call{SEP}{CLOSE}tools{SEP}",
+        f"{CLOSE}argument{SEP}"
+        + _arg("code", "string", "discarded")
+        + f"{CLOSE}call{SEP}{CLOSE}tools{SEP}",
     ]
     messages = []
     finish_reason = None
