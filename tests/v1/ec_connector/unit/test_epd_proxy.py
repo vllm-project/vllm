@@ -39,18 +39,14 @@ IMAGE_ITEM = {"type": "image_url", "image_url": {"url": "http://img/0.png"}}
 
 @pytest.mark.parametrize("modality", ["image", "video"])
 def test_generate_splice_preserves_source_order_and_duplicate_hash(modality):
-    continuations = [
-        ([1], [21, 22, 23], ["blue"], ["m1"], [3]),
-        ([0, 2], [11, 12, 11, 12], ["red", "red"], ["m0", "m2"], [2, 2]),
-    ]
+    tokens = ([11, 12], [21, 22, 23], [11, 12])
+    hashes = ("red", "blue", "red")
     paired = modality == "video"
-    if paired:
-        continuations[1:] = [
-            ([0], [11, 12], ["red"], ["m0"], [2]),
-            ([2], [11, 12], ["red"], ["m2"], [2]),
-        ]
+    groups = ([1], [0], [2]) if paired else ([1], [0, 2])
     fragments = []
-    for indices, ids, hashes, metadata, lengths in continuations:
+    for indices in groups:
+        lengths = [len(tokens[i]) for i in indices]
+        ids = [token for i in indices for token in tokens[i]]
         if paired:
             ids = [90, *ids, 91]  # Structural tokens are part of the replacement.
         spans = [
@@ -62,15 +58,15 @@ def test_generate_splice_preserves_source_order_and_duplicate_hash(modality):
             for i, n in enumerate(lengths)
         ]
         placeholders = {modality: spans}
-        feature_hashes = {modality: hashes}
-        feature_metadata = {modality: metadata}
+        feature_hashes = {modality: [hashes[i] for i in indices]}
+        feature_metadata = {modality: [f"m{i}" for i in indices]}
         if paired:
             placeholders["audio"] = [
                 {**span, "is_embed": [False] * (n - 1) + [True]}
                 for span, n in zip(spans, lengths, strict=True)
             ]
-            feature_hashes["audio"] = [f"a-{h}" for h in hashes]
-            feature_metadata["audio"] = [f"a-{m}" for m in metadata]
+            feature_hashes["audio"] = [f"a-{hashes[i]}" for i in indices]
+            feature_metadata["audio"] = [f"a-m{i}" for i in indices]
             if indices == [1]:
                 # Equal-offset features have the opposite local transfer order.
                 placeholders = {"audio": placeholders["audio"], modality: spans}
@@ -96,23 +92,20 @@ def test_generate_splice_preserves_source_order_and_duplicate_hash(modality):
     ids, features, transfers = result
     assert features["mm_hashes"][modality] == ["red", "blue", "red"]
     assert features["mm_metadata"][modality] == ["m0", "m1", "m2"]
+    expected_offsets = [2, 7, 13] if paired else [1, 4, 8]
+    expected_spans = [
+        {"offset": offset, "length": n, "is_embed": [True] * (n - 1) + [not paired]}
+        for offset, n in zip(expected_offsets, [2, 3, 2], strict=True)
+    ]
+    assert features["mm_placeholders"][modality] == expected_spans
     if paired:
         assert ids == [1, 90, 11, 12, 91, 2, 90, 21, 22, 23, 91, 3, 90, 11, 12, 91, 4]
-        assert features["mm_placeholders"]["video"] == [
-            {"offset": 2, "length": 2, "is_embed": [True, False]},
-            {"offset": 7, "length": 3, "is_embed": [True, True, False]},
-            {"offset": 13, "length": 2, "is_embed": [True, False]},
-        ]
         assert features["mm_hashes"]["audio"] == ["a-red", "a-blue", "a-red"]
-        assert [p["offset"] for p in features["mm_placeholders"]["audio"]] == [2, 7, 13]
+        audio_offsets = [p["offset"] for p in features["mm_placeholders"]["audio"]]
+        assert audio_offsets == expected_offsets
         assert transfers == ["e0:0", "e0:1", "e1:1", "e1:0", "e2:0", "e2:1"]
     else:
         assert ids == [1, 11, 12, 2, 21, 22, 23, 3, 11, 12, 4]
-        assert features["mm_placeholders"]["image"] == [
-            {"offset": 1, "length": 2, "is_embed": [True, True]},
-            {"offset": 4, "length": 3, "is_embed": [True, True, True]},
-            {"offset": 8, "length": 2, "is_embed": [True, True]},
-        ]
         assert transfers == ["e0:0", "e1:0", "e0:1"]
 
 
@@ -136,10 +129,7 @@ def test_generate_splice_preserves_source_order_and_duplicate_hash(modality):
     ]
     + [("audio", 200), ("video", 200)],
 )
-async def test_generate_proxy_hands_d_only_kv(
-    monkeypatch, unused_tcp_port, modality, fragment_status
-):
-    monkeypatch.setenv("ADMIN_API_KEY", "test-key")
+async def test_generate_proxy_hands_d_only_kv(monkeypatch, modality, fragment_status):
     monkeypatch.setattr(proxy_module, "NO_REWRITE", fragment_status == "raw")
     monkeypatch.setattr(proxy_module, "encoder_rr_idx", 0)
     if fragment_status == "batch-gap":
@@ -151,9 +141,7 @@ async def test_generate_proxy_hands_d_only_kv(
     mooncake = fragment_status in ("batch-gap", "partial-push")
     raw_prefill = fragment_status in ("raw", "missing-nixl")
     cancelled = Mock()
-    monkeypatch.setattr(
-        proxy_module, "_cancel_mooncake_pushes", cancelled, raising=False
-    )
+    monkeypatch.setattr(proxy_module, "_cancel_mooncake_pushes", cancelled)
     prompt_ids = [1, 9, 2, 9, 3, 9, 4] if len(keys) == 3 else [1, 9, 2, 9, 3]
     calls = []
 
@@ -215,58 +203,34 @@ async def test_generate_proxy_hands_d_only_kv(
 
     upstream = web.Application()
     upstream.router.add_post("/{stage}/inference/v1/generate", worker)
-    runner = web.AppRunner(upstream)
-    await runner.setup()
-    try:
-        await web.TCPSite(runner, "127.0.0.1", unused_tcp_port).start()
-        markers = {} if fragment_status == "no-fanout-marker" else {modality: 9}
-        app = build_app(
-            EPDProxyConfig(probe_interval=0, media_fanout_token_ids=markers)
-        )
-        async with (
-            app.router.lifespan_context(app),
-            AsyncClient(transport=ASGITransport(app=app), base_url="http://proxy") as c,
-        ):
-            for stage, role in [
-                ("e0", "encode"),
-                ("e1", "encode"),
-                ("p", "prefill"),
-                ("d", "decode"),
-            ]:
-                response = await c.post(
-                    "/instances",
-                    json={
-                        "role": role,
-                        "url": f"http://127.0.0.1:{unused_tcp_port}/{stage}",
-                        **(
-                            {"ec_zmq_addrs": ["tcp://consumer:1234"]}
-                            if mooncake and stage == "p"
-                            else {}
-                        ),
-                    },
-                    headers={"X-API-Key": "test-key"},
-                )
-                assert response.is_success, response.text
-            response = await c.post(
-                proxy_module.GENERATE_PATH,
-                json={
-                    "token_ids": prompt_ids,
-                    "content_parts": [
-                        {
-                            "type": f"{modality}_url",
-                            "uuid": key,
-                            "url": f"http://media/{key}",
-                        }
-                        for key in keys
-                    ],
-                    "sampling_params": {"max_tokens": 20},
-                    "mm_processor_kwargs": {"do_resize": True},
-                    "media_io_kwargs": {"image": {"example": True}},
-                    "stream": fragment_status == 500,
-                },
+    part_type = f"{modality}_url"
+    markers = {} if fragment_status == "no-fanout-marker" else {modality: 9}
+    app = build_app(EPDProxyConfig(probe_interval=0, media_fanout_token_ids=markers))
+    async with (
+        TestServer(upstream) as server,
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://proxy") as c,
+    ):
+        workers = (("e0", ENCODE), ("e1", ENCODE), ("p", PREFILL), ("d", DECODE))
+        for stage, role in workers:
+            addrs = ["tcp://consumer:1234"] if mooncake and role is PREFILL else []
+            app.state.registry.register(
+                InstanceRecord(role, str(server.make_url(f"/{stage}")), addrs)
             )
-    finally:
-        await runner.cleanup()
+        response = await c.post(
+            proxy_module.GENERATE_PATH,
+            json={
+                "token_ids": prompt_ids,
+                "content_parts": [
+                    {"type": part_type, "uuid": key, "url": f"http://media/{key}"}
+                    for key in keys
+                ],
+                "sampling_params": {"max_tokens": 20},
+                "mm_processor_kwargs": {"do_resize": True},
+                "media_io_kwargs": {"image": {"example": True}},
+                "stream": fragment_status == 500,
+            },
+        )
 
     stages = [stage for stage, _ in calls]
     if fragment_status == "no-fanout-marker":
@@ -277,10 +241,8 @@ async def test_generate_proxy_hands_d_only_kv(
     else:
         assert set(stages[:2]) == {"e0", "e1"}
         assert all(b["encode_media_fragment"] == modality for _, b in calls[:2])
-        assert sorted(len(b["content_parts"]) for _, b in calls[:2]) == [
-            1,
-            len(keys) - 1,
-        ]
+        sizes = sorted(len(b["content_parts"]) for _, b in calls[:2])
+        assert sizes == [1, len(keys) - 1]
     if mooncake:
         unused_ids = [
             f"{body['ec_transfer_params']['transfer_id_prefix']}:{i}"

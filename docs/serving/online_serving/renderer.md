@@ -377,20 +377,11 @@ when `kwargs_data` is present.
 
 ### Return the handoff from the encoder
 
-If the coordinator can render and tokenize the conversation without processing
-media, it can send the token IDs with unexpanded media markers and the original
-media in `content_parts` directly to the encode worker's
-`/inference/v1/generate`. Set `return_prompt_features: true` on this
-non-streaming request. The encode worker processes the media and returns
-`prompt_token_ids` with expanded placeholders, plus `features` with the item
-hashes, placeholder ranges, and serialized metadata but no encoder inputs.
-
-Send those IDs as `token_ids`, the returned `features`, and the encode
-response's `ec_transfer_params` to the EC consumer's
-`/inference/v1/generate`. The consumer loads the embeddings through its EC
-connector and uses the supplied layout, so it does not render the chat or
-expand the placeholders again. The existing Chat Completions EPD path is
-unchanged.
+For tokenized prompts with unexpanded media markers, send `content_parts`
+and `return_prompt_features: true` to E's non-streaming Generate endpoint.
+Forward its `prompt_token_ids` as `token_ids`, layout-only `features`, and
+`ec_transfer_params` to P/PD.
+See [Token-level HTTP handoff](../../features/disagg_encoder.md#token-level-http-handoff).
 
 ### Payload shape
 

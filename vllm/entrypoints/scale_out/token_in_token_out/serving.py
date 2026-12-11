@@ -652,30 +652,27 @@ class ServingTokens(GenerateBaseServing):
         reservations = mm_reservations if mm_reservations is not None else []
 
         metadata_only = features.metadata_only_indices() if features else {}
-        if metadata_only and request.ec_transfer_params:
-            ec_config = self.engine_client.vllm_config.ec_transfer_config
+        if metadata_only:
+            config = self.engine_client.vllm_config
             mm_config = self.model_config.multimodal_config
-            if (
-                ec_config is None
-                or not ec_config.is_ec_consumer
-                or mm_config is None
-                or not mm_config.allow_missing_mm_embeddings
-            ):
-                raise VLLMValidationError(
+            if request.ec_transfer_params:
+                ec = config.ec_transfer_config
+                is_consumer = ec is not None and ec.is_ec_consumer
+                error = (
                     "Metadata-only features with EC parameters require an EC consumer."
                 )
-        elif metadata_only:
-            kv_config = self.engine_client.vllm_config.kv_transfer_config
-            mm_config = self.model_config.multimodal_config
+            else:
+                kv = config.kv_transfer_config
+                is_consumer = kv is not None and kv.is_kv_consumer
+                error = (
+                    "Metadata-only remote prefill requires a multimodal KV consumer."
+                )
             if (
-                kv_config is None
-                or not kv_config.is_kv_consumer
+                not is_consumer
                 or mm_config is None
                 or not mm_config.allow_missing_mm_embeddings
             ):
-                raise VLLMValidationError(
-                    "Metadata-only remote prefill requires a multimodal KV consumer."
-                )
+                raise VLLMValidationError(error)
 
         if request.content_parts:
             # Items in features are already expanded; render every token

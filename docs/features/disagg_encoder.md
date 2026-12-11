@@ -88,52 +88,38 @@ proxy.
 
 ### Token-level HTTP handoff
 
-Enable `--enable-scale-out` on each worker to use
-`POST /inference/v1/generate`. Send the Python EPD proxy a Generate request
-with `token_ids` containing unexpanded media markers and `content_parts`
-in marker order. Each part has a `type` (for example, `image_url`), a
-`url`, and an optional `uuid`. The final response has the regular Generate
-format, including streaming when requested. For inline audio, use an
-`input_audio` part with `input_audio: {"data": "...", "format": "wav"}`.
-Workers handling raw media accept `mm_processor_kwargs` and `media_io_kwargs`
-when started with `--trust-request-mm-kwargs`, including `use_audio_in_video`
-on models that support it. In metadata-only mode, the proxy sends those
-overrides only to E.
+Enable `--enable-scale-out` on every worker. Call the proxy's
+`/inference/v1/generate` with unexpanded media markers in `token_ids` and
+`content_parts` in marker order. A media part has a `type` such as `image_url`,
+a `url`, and an optional `uuid`. For inline audio, use `type: "input_audio"`
+with `input_audio: {"data": "...", "format": "wav"}`. Workers that handle raw
+media accept `mm_processor_kwargs` (including supported `use_audio_in_video`)
+and `media_io_kwargs` when started with `--trust-request-mm-kwargs`.
 
-The proxy asks E for `return_prompt_features`. It forwards the expanded
-tokens, layout-only `features`, and EC parameters to P or PD. For E/P/D,
-the proxy forwards the layout and P's KV parameters to D without EC
-parameters. D only needs a KV connector. Use dynamic registration to
-advertise P's control address when using Mooncake EC with separate P and D.
+With `return_prompt_features`, E returns the expanded tokens and layout-only
+`features`. The proxy forwards them with EC parameters to P/PD and sends
+P's KV parameters with the same layout to a KV-only D. With Mooncake EC
+and separate P/D, advertise P's control address via dynamic registration.
 
-With a KV-only decoder, all media embedding positions must be covered by
-transferred KV. Decode recomputes the last prompt token even after a full KV
-hit, and a connector may report a longer tail to recompute. For prompt
-logprobs or requests that skip prefix-cache reads, use E+PD so the worker
-recomputing the prompt can load the embeddings.
+Transferred KV must cover all media embedding positions. D recomputes at least
+the last prompt token. Use E+PD for prompt logprobs or requests that skip
+prefix-cache reads.
 
-To distribute media in one request across multiple E instances, explicitly
-enable fan-out with `--image-fanout-token-id`, `--audio-fanout-token-id`, or
-`--video-fanout-token-id`. Set a marker only when every encoder in the pool
-uses the same model and processing settings and the modality expands
-identically in isolation and in the full prompt. For example, Qwen3-VL
-uses `151655` for images, and Qwen2.5-Omni uses `151646` for audio and
-`151656` for video. The proxy batches images sent to the same
-E, but sends each audio clip or video intact in its own subrequest. It
-reassembles results in input order, including repeated media. An audio
-track extracted from a video stays with that video's fragment. Mixed
-media or requests with per-item option lists go to a single E.
-When NIXL reports an unavailable encoding with no usable announcement from
-another E, the proxy forwards raw media so P/PD can compute the missing
-embedding. When the proxy discards Mooncake fragments, it attempts to cancel
-the reservations identified by their replies before rerunning the prompt.
+Opt a modality into fan-out with `--image-fanout-token-id`,
+`--audio-fanout-token-id`, or `--video-fanout-token-id`. Use matching models
+and settings on all E instances and verify that the modality expands
+identically in isolation and in the full prompt. Examples are Qwen3-VL image
+`151655` and Qwen2.5-Omni audio `151646` or video `151656`. The proxy batches
+images per E, sends each audio clip or video intact, and reassembles results
+in input order. Mixed media and per-item option lists use a single E.
 
-`--decode-retries` also applies to Generate: on a decode HTTP 500 before
-the response starts, the proxy reruns the worker stages from the original
-input with fresh transfer handles. It does not retry an in-progress stream
-or a request supplied with externally prepared features or transfer handles.
-For debugging, `--no-rewrite` forwards raw media to P/PD; an independent D
-still receives the expanded layout and KV parameters.
+The proxy falls back to raw media at P/PD when no E publishes a usable NIXL
+encoding. It attempts to cancel known Mooncake reservations for discarded fragments.
+
+`--decode-retries` can rerun the worker stages after a decode HTTP 500 before
+streaming starts, using fresh transfer handles. It applies to requests without
+externally prepared features or handles. `--no-rewrite` forwards raw media to
+P/PD for debugging.
 
 ---
 

@@ -32,7 +32,7 @@ import secrets
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
-from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, closing, suppress
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
@@ -1551,8 +1551,7 @@ def _cancel_mooncake_pushes(consumer_zmq: str, transfer_ids: list[str]) -> None:
         make_cancel_request,
     )
 
-    client = ControlClient(timeout_ms=1000)
-    try:
+    with closing(ControlClient(timeout_ms=1000)) as client:
         for shard in client.discover_shards(consumer_zmq) or ():
             for transfer_id in transfer_ids:
                 try:
@@ -1563,8 +1562,6 @@ def _cancel_mooncake_pushes(consumer_zmq: str, transfer_ids: list[str]) -> None:
                         transfer_id,
                         exc_info=True,
                     )
-    finally:
-        client.close()
 
 
 def _generate_transfer_ids(prefix: str | None, response: dict) -> list[str]:
@@ -1766,19 +1763,15 @@ async def _generate_upstream(
             json=prepared,
             headers=headers if route.prefill else consumer_headers,
         )
-        if upstream.status == 500 and attempt < retries:
-            async with upstream:
-                await upstream.read()
-            logger.warning(
-                "[%s] Generate decode failed before streaming; retrying", request_id
-            )
-            continue
         if body.get("stream") and upstream.status == 200:
             return await stack.enter_async_context(upstream)
         async with upstream:
-            return Response(
-                await upstream.read(), upstream.status, media_type="application/json"
-            )
+            content = await upstream.read()
+        if upstream.status != 500 or attempt == retries:
+            return Response(content, upstream.status, media_type="application/json")
+        logger.warning(
+            "[%s] Generate decode failed before streaming; retrying", request_id
+        )
     raise AssertionError("Generate decode exhausted retries without a response")
 
 
