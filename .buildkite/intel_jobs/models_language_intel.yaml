@@ -2,7 +2,7 @@ group: Models - Language Intel
 depends_on:
   - image-build-xpu
 steps:
-- label: ":intel: (BMG) Qwen4 Dummy Inference"
+- label: ":intel: (BMG) Qwen4 Exp"
   key: qwen4-xpu-dummy
   timeout_in_minutes: 20
   device: intel_gpu_k8s
@@ -14,11 +14,17 @@ steps:
   source_file_dependencies:
   - vllm/models/qwen4_exp/
   - tests/models/qwen4_exp/
+  - vllm/device_allocator/alloc_conf.py
+  - vllm/platforms/xpu.py
+  - vllm/utils/torch_utils.py
+  - vllm/v1/worker/xpu_model_runner.py
   commands:
     - >-
       pytest -v -s
       tests/models/qwen4_exp/test_model_xpu.py::test_xpu_dummy_prefill_decode_preserves_request_state
-      tests/models/qwen4_exp/test_qsa_xpu.py::test_xpu_qsa_selection_masks_invisible_and_pads_short_rows
+      tests/models/qwen4_exp/test_qsa_xpu.py
+      tests/models/qwen4_exp/test_ple_xpu.py
+      tests/models/qwen4_exp/test_ple.py::test_fused_ngram_ids_correctness
 
 - label: ":intel: (BMG) Language Models (Hybrid)"
   key: language-models-hybrid
