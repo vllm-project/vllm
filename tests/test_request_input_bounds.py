@@ -61,7 +61,7 @@ def prompt_embeds_processor():
     )
     renderer = Mock(tokenizer=None)
     renderer.get_eos_token_id.return_value = None
-    return InputProcessor(config, renderer, mm_registry=Mock())
+    return InputProcessor(config, renderer, mm_registry=Mock(), multiprocess_mode=False)
 
 
 @pytest.mark.parametrize("mask_len", [0, 1, 2, 4])

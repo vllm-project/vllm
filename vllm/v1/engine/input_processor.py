@@ -62,8 +62,10 @@ class InputProcessor:
         renderer: BaseRenderer | None = None,
         *,
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
+        multiprocess_mode: bool = True,
     ) -> None:
         self.vllm_config = vllm_config
+        self.multiprocess_mode = multiprocess_mode
         self.model_config = model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
@@ -269,27 +271,24 @@ class InputProcessor:
                 f"but got {type(params).__name__}"
             )
 
-        # EngineCore decodes params with msgspec, which is stricter than the
-        # constructor (e.g. a bool or float in an int field). Do the same round
-        # trip here, after verify() has normalized the params, so such a request
-        # fails instead of crashing the EngineCore input thread. A fresh codec
-        # per call: this runs on a thread pool and the codecs are not thread-safe.
-        try:
-            encoded = MsgpackEncoder().encode(params)
-        except TypeError:
-            # Not serializable (e.g. a custom object in extra_args): an
-            # in-process engine never encodes, and a multiprocess client
-            # fails at send as before, so there is nothing to check.
-            pass
-        else:
-            try:
-                MsgpackDecoder(type(params)).decode(encoded)
-            except msgspec.ValidationError as e:
-                raise VLLMValidationError(
-                    f"Invalid {type(params).__name__}: {e}"
-                ) from e
-
         return watermarking
+
+    def _validate_wire_params(self, params: SamplingParams | PoolingParams) -> None:
+        """Reject request-local params that EngineCore cannot decode.
+
+        EngineCore decodes them with msgspec outside its request error
+        handling, so a failure there would leave the request hanging.
+        """
+        if not self.multiprocess_mode:
+            return
+        is_sampling = isinstance(params, SamplingParams)
+        wire_type = SamplingParams if is_sampling else PoolingParams
+        # Fresh codecs: this runs on a thread pool and they are not thread-safe.
+        encoded = MsgpackEncoder().encode(params)
+        try:
+            MsgpackDecoder(wire_type).decode(encoded)
+        except msgspec.ValidationError as e:
+            raise VLLMValidationError(f"Invalid {wire_type.__name__}: {e}") from e
 
     def _normalize_trace_replay_params(
         self, sampling_params: SamplingParams, prompt_len: int
@@ -564,8 +563,10 @@ class InputProcessor:
                 sampling_params.update_from_tokenizer(self.tokenizer)
             if sampling_params.trace_decode_token_ids:
                 self._normalize_trace_replay_params(sampling_params, prompt_len)
+            self._validate_wire_params(sampling_params)
         else:
             pooling_params = params.clone()
+            self._validate_wire_params(pooling_params)
 
         # Multimodal related.
         mm_features: list[MultiModalFeatureSpec] | None = None

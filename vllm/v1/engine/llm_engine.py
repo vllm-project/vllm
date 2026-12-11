@@ -109,7 +109,9 @@ class LLMEngine:
         self.renderer = renderer = renderer_from_config(self.vllm_config)
 
         # Convert EngineInput --> EngineCoreRequest.
-        self.input_processor = InputProcessor(self.vllm_config, renderer)
+        self.input_processor = InputProcessor(
+            self.vllm_config, renderer, multiprocess_mode=multiprocess_mode
+        )
         # lora_int_id -> (lora_name, lora_path) of every adapter seen so far.
         self._lora_adapters: dict[int, tuple[str, str]] = {}
 
