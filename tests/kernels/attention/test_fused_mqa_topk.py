@@ -446,6 +446,34 @@ def test_flashtopk_warmup_compiles_reserved_calls(monkeypatch):
     _check(out, q, k, scales, weights, starts, ends)
 
 
+@requires_fused_mqa_topk
+@requires_flashtopk
+def test_flashtopk_budget_and_even_slicing():
+    """Slice sizing stays within VLLM_SPARSE_INDEXER_MAX_LOGITS_MB and splits
+    rows evenly so no trailing slice drops below the adaptive pruning floor."""
+    index = torch.accelerator.current_device_index()
+    budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+    for keys in (FLASHTOPK_MIN_KEYS, 1 << 20):
+        for topk in (512, 2048):
+            max_chunk = flashtopk_module._max_slice_rows(
+                index, keys, topk, envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+            )
+            assert max_chunk >= flashtopk_module._MIN_SLICE_ROWS
+            assert (
+                flashtopk_module.flashtopk_scratch_bytes(index, 16384, keys, topk)
+                <= budget
+            )
+            # Just past one slice (e.g. max_chunk + 264) must split evenly so
+            # every slice remains >= _MIN_SLICE_ROWS and eligible for pruning.
+            rows = max_chunk + 264
+            chunk = flashtopk_module._slice_chunk_size(index, rows, keys, topk)
+            tail = rows - chunk * (rows // chunk)
+            min_slice = tail if tail > 0 else chunk
+            assert chunk <= max_chunk
+            assert min_slice >= flashtopk_module._MIN_SLICE_ROWS
+            assert flashtopk_prunes(index, min_slice, keys)
+
+
 KPOOL = 4
 
 
