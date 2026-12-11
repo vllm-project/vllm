@@ -44,6 +44,25 @@ def test_rms_norm_rounds_once_to_bf16(in_dtype, width):
     torch.testing.assert_close(out, ref.bfloat16(), atol=0, rtol=1e-2)
 
 
+@pytest.mark.skipif(not _is_rocm, reason="ROCm's row kernel groups queries")
+@pytest.mark.parametrize("num_q", [2, 3])
+def test_attn_res_grouped_queries_match_one_at_a_time(num_q):
+    """A large batch's row program runs each of its queries with the same
+    arithmetic as a one-query batch: bitwise equal outputs."""
+    tokens, dim = 300, 4608
+    stack = torch.randn(3, tokens, dim, device=DEVICE).bfloat16()
+    last = torch.randn(tokens, dim, device=DEVICE).bfloat16()
+    addend = torch.randn(tokens, dim, device=DEVICE).bfloat16()
+    queries = torch.randn(num_q, dim, device=DEVICE) * dim**-0.5
+    weight = torch.randn(num_q, dim, device=DEVICE).bfloat16()
+    out = attn_res(stack, last, addend, queries, weight, 1e-6, True)
+    for i in range(num_q):
+        single = attn_res(
+            stack, last, addend, queries[i : i + 1], weight[i : i + 1], 1e-6, True
+        )
+        assert torch.equal(out[i], single[0])
+
+
 @pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
 @pytest.mark.parametrize("tokens", [0, 1, 8, 37, 8192])
 @pytest.mark.parametrize("broadcast", [False, True])
@@ -232,9 +251,14 @@ def test_prologue_shears_rel_logits(is_local, split, monkeypatch):
     torch.testing.assert_close(rel[:tokens], ref[:tokens], atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("num_stack,num_q,with_addend", [(1, 1, False), (5, 3, True)])
+# On ROCm, batches above 256 rows with up to 3 queries run one row program per
+# token for all its queries (NUM_Q 1-3); 4 queries run the tiled kernel.
+@pytest.mark.parametrize(
+    "num_stack,num_q,with_addend",
+    [(1, 1, False), (3, 2, False), (5, 3, True), (2, 4, True), (2, 4, False)],
+)
 @pytest.mark.parametrize("normalize", [True, False])
-# Small batches keep rows in registers; large ones loop over D chunks.
+# Small batches (up to 256 rows) keep each (token, query) row in registers.
 @pytest.mark.parametrize("tokens", [29, 300])
 def test_attn_res_matches_softmax_mix_then_norm(
     num_stack, num_q, with_addend, normalize, tokens
