@@ -118,7 +118,7 @@ def _has_standard_hf_decode(tokenizer: TokenizerLike) -> TypeGuard[TokenizersBac
         cls = cls.__bases__[0]
     return (
         isinstance(tokenizer, TokenizersBackend)
-        and cls.decode is TokenizersBackend.decode
+        and getattr(cls, "decode", None) is TokenizersBackend.decode
         and getattr(cls, "_decode", None) is TokenizersBackend._decode
     )
 

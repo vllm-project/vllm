@@ -206,7 +206,8 @@ async def test_echo_tokenization_retains_source_offsets(
         rendered = await serving.online_renderer.render_completion(request)
         assert isinstance(generation, list) and isinstance(rendered, list)
         prompt, reference = generation[0], rendered[0]
-        assert prompt["type"] == reference["type"] == "token"
+        assert prompt["type"] == "token"
+        assert reference["type"] == "token"
         assert "prompt_token_offsets" not in reference
         assert prompt["prompt_token_ids"] == reference["prompt_token_ids"]
         assert prompt.get("prompt") == reference.get("prompt")

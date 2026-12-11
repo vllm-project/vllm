@@ -236,7 +236,9 @@ def _get_prompt_text_offsets(
     ):
         return matched
 
-    def literal_slots(spans: list[tuple[int, int]]) -> list[int]:
+    def literal_slots(
+        spans: list[tuple[int, int]], tokenizer: TokenizerLike
+    ) -> list[int]:
         # An unmarked empty special-token span is only a candidate: the
         # remaining literal pieces must still reproduce the entire echo.
         return [
@@ -249,7 +251,7 @@ def _get_prompt_text_offsets(
     untrimmed_source = None
     if source_offsets is not None:
         if added is None:
-            slots = literal_slots(source_offsets)
+            slots = literal_slots(source_offsets, tokenizer)
             # Template-inserted tokens need not be registered as special IDs.
             needs_source_mask = any(start == end != 0 for start, end in source_offsets)
         else:
@@ -385,7 +387,7 @@ def _get_prompt_text_offsets(
                     mask = None
                 if (
                     mask is None
-                    and any(slots := literal_slots(spans))
+                    and any(slots := literal_slots(spans, tokenizer))
                     and (matched := match_literals(slots))
                 ):
                     return matched
