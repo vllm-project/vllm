@@ -200,6 +200,31 @@ async def test_rejects_oversized_image_data_url(client: openai.AsyncOpenAI):
         )
 
 
+@pytest.mark.asyncio
+async def test_over_length_request_leaves_images_to_resend(client: openai.AsyncOpenAI):
+    """A request with the images of a rejected request must still succeed."""
+    images = [
+        {"type": "image_url", "image_url": {"url": encode_image_url(image)}}
+        for image in (Image.new("RGB", (1344, 1344), c) for c in ("red", "green"))
+    ]
+
+    async def chat(text: str):
+        return await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "user", "content": [*images, {"type": "text", "text": text}]}
+            ],
+            max_completion_tokens=1,
+            temperature=0.0,
+        )
+
+    # The images expand the prompt from about 1200 to 2700 tokens.
+    with pytest.raises(openai.BadRequestError, match="maximum context length"):
+        await chat("hi " * 1200)
+    completion = await chat("Describe.")
+    assert completion.choices[0].finish_reason == "length"
+
+
 @pytest_asyncio.fixture
 async def client(server):
     async with server.get_async_client() as async_client:

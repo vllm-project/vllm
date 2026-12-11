@@ -1069,3 +1069,18 @@ MultiModalKwargsOptionalItems: TypeAlias = (
     MultiModalKwargsItems[MultiModalKwargsItem]
     | MultiModalKwargsItems[MultiModalKwargsItem | None]
 )
+
+
+def mm_hashes_with_data(
+    mm_hashes: Mapping[str, Sequence[str]],
+    mm_kwargs: MultiModalKwargsOptionalItems,
+) -> list[str]:
+    """Return the hashes of the items sent with data. With the LRU sender cache,
+    these are the items the request recorded as sent, unless processing
+    bypassed the cache."""
+    return [
+        mm_hash
+        for modality, hashes in mm_hashes.items()
+        for mm_hash, item in zip(hashes, mm_kwargs.get(modality, ()))
+        if item is not None
+    ]

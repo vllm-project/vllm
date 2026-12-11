@@ -40,6 +40,7 @@ from vllm.multimodal.cache import (
     processor_only_cache_from_config,
 )
 from vllm.multimodal.gpu_ipc_memory import maybe_init_mm_gpu_ipc_pool
+from vllm.multimodal.inputs import mm_hashes_with_data
 from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -1368,6 +1369,30 @@ class BaseRenderer(ABC, Generic[_T]):
 
         engine_input["prompt_token_ids"] = prompt_token_ids[truncation]
 
+    def _bound_expanded_prompt(
+        self,
+        engine_input: TokensInput | MultiModalInput,
+        params: TokenizeParams | None,
+        *,
+        skip_mm_cache: bool,
+    ) -> None:
+        """Apply the prompt bounds of `params` after placeholder expansion."""
+        if engine_input["type"] != "multimodal" or params is None:
+            return
+
+        try:
+            self._truncate_expanded_prompt(engine_input, params)
+            params._token_len_check(self.tokenizer, engine_input["prompt_token_ids"])
+        except VLLMValidationError:
+            # The cache recorded the new items as sent, but this request is rejected.
+            if not skip_mm_cache:
+                self.queue_mm_cache_invalidations(
+                    mm_hashes_with_data(
+                        engine_input["mm_hashes"], engine_input["mm_kwargs"]
+                    )
+                )
+            raise
+
     def _process_singleton(
         self,
         prompt: SingletonTokPrompt,
@@ -1382,7 +1407,9 @@ class BaseRenderer(ABC, Generic[_T]):
             prompt,  # type: ignore[arg-type]
             skip_mm_cache=skip_mm_cache,
         )
-        self._truncate_expanded_prompt(engine_input, tok_params)
+        self._bound_expanded_prompt(
+            engine_input, tok_params, skip_mm_cache=skip_mm_cache
+        )
         return engine_input
 
     async def _process_singleton_async(
@@ -1399,7 +1426,9 @@ class BaseRenderer(ABC, Generic[_T]):
             prompt,  # type: ignore[arg-type]
             skip_mm_cache=skip_mm_cache,
         )
-        self._truncate_expanded_prompt(engine_input, tok_params)
+        self._bound_expanded_prompt(
+            engine_input, tok_params, skip_mm_cache=skip_mm_cache
+        )
         return engine_input
 
     def _should_skip_decoder_start_token(
