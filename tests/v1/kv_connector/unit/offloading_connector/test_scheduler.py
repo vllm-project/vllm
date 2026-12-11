@@ -2578,6 +2578,7 @@ def test_zero_external_tokens_releases_plan_without_prepare_load():
     prepare_load = MagicMock(wraps=scheduler.manager.prepare_load)
     _as_mock(scheduler.manager).prepare_load = prepare_load
     commit_hits = _as_mock(scheduler.manager.commit_hits)
+    commit_hits.return_value = {make_offload_key(b"h3", 0): CacheHitSource.HOST}
 
     assert scheduler.get_num_new_matched_tokens(request, 0)[0]
     commit_hits.reset_mock()
@@ -2588,6 +2589,7 @@ def test_zero_external_tokens_releases_plan_without_prepare_load():
     commit_hits.assert_called_once_with((), req_status.make_req_context())
     prepare_load.assert_not_called()
     assert req_status.load_sources == {}
+    assert req_status.partial_tail_boundary is None
 
 
 @pytest.mark.cpu_test
