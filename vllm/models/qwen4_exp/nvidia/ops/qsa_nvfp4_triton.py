@@ -4,10 +4,12 @@
 layout is from `qsa_nvfp4._store_qat_row`: packed E2M1, then one E4M3 scale
 per 16 values."""
 
+import contextlib
 import functools
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_merge_splitk_kernel
 from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
@@ -454,7 +456,227 @@ def warmup_qsa_nvfp4_triton(
     return tuple(NUM_SPLITS for _, NUM_SPLITS in configs)
 
 
+_G2_MAX_UNION = 1040  # must match kMaxUnionG2 in csrc/qwen4_exp/qsa_nvfp4_g2.cu
+_G2_MAX_BLOCK_ID = (1 << 22) - 2
+_G2_MIN_ROWS = 64  # Below 64 rows, Triton split-K has lower launch overhead.
+_G2_WARMED_MERGE: set[tuple[int, int, torch.dtype]] = set()
+
+
+def _has_qsa_nvfp4_g2_op() -> bool:
+    if not current_platform.has_device_capability(89):
+        return False
+    if hasattr(torch.ops._C, "qwen4_exp_qsa_nvfp4_g2"):
+        return True
+    for mod in ("vllm._C", "vllm._C_stable_libtorch"):
+        with contextlib.suppress(ImportError):
+            __import__(mod)
+    return hasattr(torch.ops._C, "qwen4_exp_qsa_nvfp4_g2")
+
+
+def _ensure_g2_merge_warmed(
+    num_qo_heads: int, head_dim: int, dtype: torch.dtype
+) -> None:
+    """Pre-compile _qsa_merge_splitk_kernel for all G<=2 splits before CG capture."""
+    key = (num_qo_heads, head_dim, dtype)
+    if key in _G2_WARMED_MERGE or torch.cuda.is_current_stream_capturing():
+        return
+    num_rows = 16
+    out = TritonWarmupTensor(dtype, shape=(num_rows, num_qo_heads, head_dim))
+    use_pdl = current_platform.is_arch_support_pdl()
+    for splits in (2, 4, 8, 16):
+        p_out = TritonWarmupTensor(
+            torch.float32, shape=(splits, num_rows, num_qo_heads, head_dim)
+        )
+        p_lse = TritonWarmupTensor(
+            torch.float32, shape=(splits, num_rows, num_qo_heads)
+        )
+        _qsa_merge_splitk_kernel.warmup(
+            p_out,
+            p_lse,
+            out,
+            out,
+            out.stride(0),
+            out.stride(1),
+            out.stride(0),
+            out.stride(1),
+            num_rows,
+            HEAD_DIM=head_dim,
+            NUM_QUERY_HEADS=num_qo_heads,
+            NUM_SPLITS=splits,
+            BLOCK_SPLITS=splits,
+            num_warps=2,
+            num_stages=1,
+            launch_pdl=use_pdl,
+            grid=(num_rows, num_qo_heads),
+        )
+    _G2_WARMED_MERGE.add(key)
+
+
+def maybe_qsa_nvfp4_g2(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_ids: torch.Tensor,
+    table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    positions: torch.Tensor,
+    compress_ratio: int,
+    out: torch.Tensor,
+    gate: torch.Tensor,
+) -> bool:
+    """Opt-in SM89+ CUDA G<=2 block-union NVFP4 QSA attention; returns True if used."""
+    if not envs.VLLM_QWEN4_EXP_QSA_NVFP4_G2 or not _has_qsa_nvfp4_g2_op():
+        return False
+    rows = q.shape[0]
+    dev = q.device
+    if (
+        not q.is_cuda
+        or q.ndim != 3
+        or rows < _G2_MIN_ROWS
+        or rows > 65535
+        or q.shape[2] != 256
+        or q.dtype != torch.bfloat16
+        or q.stride(2) != 1
+        or (q.stride(0) & 3) != 0
+        or (q.stride(1) & 3) != 0
+        or (q.data_ptr() & 7) != 0
+        or compress_ratio != 4
+        or k.device != dev
+        or v.device != dev
+        or k.ndim != 4
+        or v.shape != k.shape
+        or k.dtype != torch.uint8
+        or v.dtype != torch.uint8
+        or k.shape[1] <= 0
+        or k.shape[1] % 4 != 0
+        or k.shape[2] <= 0
+        or k.shape[3] != 144
+        or q.shape[1] != k.shape[2] * 8
+        or k.stride() != v.stride()
+        or k.stride(3) != 1
+        or (k.stride(0) & 15) != 0
+        or (k.stride(1) & 15) != 0
+        or (k.stride(2) & 15) != 0
+        or (k.data_ptr() & 15) != 0
+        or (v.data_ptr() & 15) != 0
+        or block_ids.device != dev
+        or block_ids.ndim != 2
+        or block_ids.shape[0] != rows
+        or block_ids.shape[1] <= 0
+        or block_ids.shape[1] > 512
+        or block_ids.dtype != torch.int32
+        or block_ids.stride(1) != 1
+        or table.device != dev
+        or table.ndim != 2
+        or table.dtype != torch.int32
+        or table.stride(1) != 1
+        or table.shape[1] * (k.shape[1] // 4) > _G2_MAX_BLOCK_ID
+        or token_to_req.device != dev
+        or token_to_req.ndim != 1
+        or token_to_req.shape[0] != rows
+        or token_to_req.dtype != torch.int32
+        or not token_to_req.is_contiguous()
+        or positions.device != dev
+        or positions.ndim != 1
+        or positions.shape[0] != rows
+        or positions.dtype != torch.int64
+        or not positions.is_contiguous()
+        or out.device != dev
+        or gate.device != dev
+        or out.dtype != torch.bfloat16
+        or gate.dtype != torch.bfloat16
+        or out.shape != q.shape
+        or gate.numel() != q.numel()
+        or not out.is_contiguous()
+        or not gate.is_contiguous()
+        or (out.data_ptr() & 15) != 0
+        or (gate.data_ptr() & 15) != 0
+    ):
+        return False
+    qsa_nvfp4_g2(q, k, v, block_ids, table, token_to_req, positions, out, gate)
+    return True
+
+
+def qsa_nvfp4_g2(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    block_ids: torch.Tensor,
+    table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    positions: torch.Tensor,
+    out: torch.Tensor,
+    gate: torch.Tensor,
+) -> None:
+    """SM89+ CUDA G<=2 block-union ping-pong NVFP4 QSA attention."""
+    rows, num_qo_heads, head_dim = q.shape
+    if rows == 0:
+        return
+    out_view = out.view(q.shape)
+    gate_view = gate.view(q.shape)
+    _ensure_g2_merge_warmed(num_qo_heads, head_dim, out_view.dtype)
+
+    num_kv_heads = k.shape[2]
+    num_pairs = (rows + 1) // 2
+    num_slots = 2 * num_pairs
+    target_ctas = _CTAS_PER_SM * current_platform.num_compute_units()
+    base_ctas = max(1, num_pairs * num_kv_heads)
+    raw_splits = 1 if base_ctas >= target_ctas else min(16, target_ctas // base_ctas)
+    splits = 1 << (max(1, raw_splits).bit_length() - 1)
+
+    device = q.device
+    ws_u32 = torch.empty((num_slots, _G2_MAX_UNION), dtype=torch.int32, device=device)
+    ws_meta = torch.empty((num_slots * 4,), dtype=torch.int32, device=device)
+    if splits > 1:
+        partial_out = torch.empty(
+            (splits, rows, num_qo_heads, head_dim), dtype=torch.float32, device=device
+        )
+        partial_lse = torch.empty(
+            (splits, rows, num_qo_heads), dtype=torch.float32, device=device
+        )
+    else:
+        partial_out = partial_lse = ws_meta.view(torch.float32)
+
+    torch.ops._C.qwen4_exp_qsa_nvfp4_g2(
+        q,
+        k,
+        v,
+        block_ids,
+        table,
+        token_to_req,
+        positions,
+        gate_view,
+        out_view,
+        ws_u32,
+        ws_meta,
+        partial_out,
+        partial_lse,
+        splits,
+    )
+    if splits > 1:
+        _qsa_merge_splitk_kernel[(rows, num_qo_heads)](
+            partial_out,
+            partial_lse,
+            out_view,
+            gate_view,
+            out_view.stride(0),
+            out_view.stride(1),
+            gate_view.stride(0),
+            gate_view.stride(1),
+            rows,
+            HEAD_DIM=head_dim,
+            NUM_QUERY_HEADS=num_qo_heads,
+            NUM_SPLITS=splits,
+            BLOCK_SPLITS=splits,
+            num_warps=2,
+            num_stages=1,
+            launch_pdl=current_platform.is_arch_support_pdl(),
+        )
+
+
 __all__ = [
+    "maybe_qsa_nvfp4_g2",
+    "qsa_nvfp4_g2",
     "qsa_nvfp4_triton",
     "warmup_qsa_nvfp4_triton",
 ]
