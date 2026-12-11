@@ -6,7 +6,7 @@ import torch
 
 import vllm._custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import set_current_vllm_config
+from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
     RocmGfx1151SkinnyFp8BlockScaledMMKernel,
     init_fp8_linear_kernel,
@@ -868,6 +868,144 @@ def test_init_fp8_block_kernel_selects_generic_gfx1151_skinny(
             )
     rocm_aiter_ops.refresh_env_variables()
     assert isinstance(kernel, RocmGfx1151SkinnyFp8BlockScaledMMKernel) is expect_skinny
+
+
+@pytest.fixture
+def rdna_aiter_enabled(monkeypatch):
+    try:
+        with monkeypatch.context() as environment:
+            environment.setenv("VLLM_ROCM_USE_AITER", "1")
+            environment.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
+            environment.setenv("VLLM_DISABLED_KERNELS", "")
+            rocm_aiter_ops.refresh_env_variables()
+            yield
+    finally:
+        rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.parametrize(
+    "backend,expected_type",
+    [
+        ("auto", RocmGfx1151SkinnyFp8BlockScaledMMKernel),
+        ("aiter", AiterFp8BlockLinearKernel),
+        ("triton", TritonFp8BlockLinearKernel),
+    ],
+)
+def test_gfx1151_factory_backends_prepare_and_compute_real_blockscale(
+    rdna_aiter_enabled, backend, expected_type
+):
+    with torch.random.fork_rng(devices=[torch.accelerator.current_device_index()]):
+        torch.manual_seed(0)
+        a, w, a_scale, w_scale = _make_case(6, 1536)
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend=backend))
+    with set_current_vllm_config(config):
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=create_fp8_quant_key(
+                static=False, group_shape=_ACTIVATION_GROUP_128
+            ),
+            weight_quant_key=create_fp8_quant_key(
+                static=True, group_shape=_WEIGHT_GROUP_128
+            ),
+            input_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+            weight_shape=w.shape,
+        )
+        assert type(kernel) is expected_type
+        layer = torch.nn.Module()
+        layer.register_parameter("weight", torch.nn.Parameter(w, requires_grad=False))
+        layer.register_parameter(
+            "weight_scale_inv", torch.nn.Parameter(w_scale, requires_grad=False)
+        )
+        kernel.process_weights_after_loading(layer)
+        storage = (layer.weight.data_ptr(), layer.weight_scale_inv.data_ptr())
+        actual = kernel.apply_block_scaled_mm(
+            a, layer.weight, a_scale, layer.weight_scale_inv
+        )
+    expected = _blockscale_reference(a, layer.weight, a_scale, layer.weight_scale_inv)
+    torch.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-2)
+    assert storage == (layer.weight.data_ptr(), layer.weight_scale_inv.data_ptr())
+
+
+@pytest.mark.parametrize(
+    "m,n,k,e8m0_scales,fallback_type",
+    [
+        (6, 4096, 12288, False, AiterFp8BlockLinearKernel),
+        (8, 1536, 8192, False, TritonFp8BlockLinearKernel),
+        (6, 1536, 8192, True, TritonFp8BlockLinearKernel),
+    ],
+)
+def test_gfx1151_factory_preserves_original_preparation_and_fallback(
+    rdna_aiter_enabled, monkeypatch, m, n, k, e8m0_scales, fallback_type
+):
+    with torch.random.fork_rng(devices=[torch.accelerator.current_device_index()]):
+        torch.manual_seed(0)
+        a, w, a_scale, w_scale = _make_case(m, n, k=k)
+    if e8m0_scales:
+        w_scale = torch.full_like(w_scale, 127, dtype=torch.uint8).view(
+            torch.float8_e8m0fnu
+        )
+    outputs, layers = [], []
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="auto"))
+    for skinny_enabled in (False, True):
+        disabled = (
+            "" if skinny_enabled else RocmGfx1151SkinnyFp8BlockScaledMMKernel.__name__
+        )
+        with monkeypatch.context() as environment, set_current_vllm_config(config):
+            environment.setenv("VLLM_DISABLED_KERNELS", disabled)
+            kernel = init_fp8_linear_kernel(
+                activation_quant_key=create_fp8_quant_key(
+                    static=False, group_shape=_ACTIVATION_GROUP_128
+                ),
+                weight_quant_key=create_fp8_quant_key(
+                    static=True, group_shape=_WEIGHT_GROUP_128
+                ),
+                input_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+                weight_shape=w.shape,
+            )
+            if skinny_enabled:
+                assert type(kernel) is RocmGfx1151SkinnyFp8BlockScaledMMKernel
+                assert type(kernel._fallback) is fallback_type
+                assert kernel.quant_fp8 is kernel._fallback.quant_fp8
+            else:
+                assert type(kernel) is fallback_type
+            layer = torch.nn.Module()
+            layer.register_parameter(
+                "weight", torch.nn.Parameter(w.clone(), requires_grad=False)
+            )
+            layer.register_parameter(
+                "weight_scale_inv",
+                torch.nn.Parameter(w_scale.clone(), requires_grad=False),
+            )
+            scale_ptr = layer.weight_scale_inv.data_ptr()
+            kernel.process_weights_after_loading(layer)
+            if e8m0_scales:
+                assert layer.weight_scale_inv.dtype == torch.float8_e8m0fnu
+                assert layer.weight_scale_inv.data_ptr() == scale_ptr
+            storage = (layer.weight.data_ptr(), layer.weight_scale_inv.data_ptr())
+            outputs.append(
+                kernel.apply_block_scaled_mm(
+                    a, layer.weight, a_scale, layer.weight_scale_inv
+                )
+            )
+            assert storage == (
+                layer.weight.data_ptr(),
+                layer.weight_scale_inv.data_ptr(),
+            )
+            layers.append(layer)
+    assert layers[0].weight.stride() == layers[1].weight.stride()
+    assert torch.equal(
+        layers[0].weight.view(torch.uint8), layers[1].weight.view(torch.uint8)
+    )
+    assert torch.equal(
+        layers[0].weight_scale_inv.view(torch.uint8),
+        layers[1].weight_scale_inv.view(torch.uint8),
+    )
+    if e8m0_scales or fallback_type is AiterFp8BlockLinearKernel:
+        torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(outputs[1], outputs[0], rtol=3e-2, atol=3e-2)
+    assert torch.isfinite(outputs[1]).all()
 
 
 @pytest.mark.parametrize("pad_cols", [0, 256])
