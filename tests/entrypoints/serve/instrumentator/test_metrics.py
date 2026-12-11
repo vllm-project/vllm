@@ -1,22 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import gzip
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from http import HTTPStatus
 
 import openai
 import pytest
 import pytest_asyncio
 import requests
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from prometheus_client.parser import text_string_to_metric_families
 from transformers import AutoTokenizer
 
 from tests.conftest import LocalAssetServer
 from tests.utils import RemoteOpenAIServer
 from vllm import version
+from vllm.entrypoints.serve.instrumentator.metrics import _MetricsGzipMiddleware
 from vllm.utils.network_utils import get_open_port
 
 MODELS = {
@@ -66,6 +71,41 @@ def server(model_key, default_server_args, request):
 async def client(server):
     async with server.get_async_client() as cl:
         yield cl
+
+
+def test_metrics_gzip(server):
+    """Prometheus scrapes with `Accept-Encoding: gzip`."""
+    request = urllib.request.Request(
+        server.url_for("metrics"), headers={"Accept-Encoding": "gzip"}
+    )
+    # urllib leaves the body compressed, unlike requests.
+    with urllib.request.urlopen(request) as response:
+        assert response.status == HTTPStatus.OK
+        assert response.headers.get("Content-Encoding") == "gzip"
+        body = response.read()
+
+    text = gzip.decompress(body).decode()
+    assert "# HELP vllm:" in text
+
+
+def test_metrics_gzip_scoped_to_metrics():
+    app = FastAPI()
+    app.add_middleware(_MetricsGzipMiddleware, minimum_size=1)
+
+    @app.get("/metrics")
+    def metrics():
+        return "vllm: 1\n" * 100
+
+    @app.get("/generation")
+    def generation():
+        return "x" * 1000
+
+    with TestClient(app) as client:
+        headers = {"Accept-Encoding": "gzip"}
+        metrics_response = client.get("/metrics", headers=headers)
+        assert metrics_response.headers["Content-Encoding"] == "gzip"
+        generation_response = client.get("/generation", headers=headers)
+        assert "Content-Encoding" not in generation_response.headers
 
 
 _PROMPT = "Hello my name is Robert and I love magic"
