@@ -95,7 +95,8 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
+    'export VLLM_USE_RUST_FRONTEND=0 &&
+    export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
     pytest -v -s
     tests/entrypoints/unit_tests/serve
     tests/entrypoints/e2e/serve
@@ -130,7 +131,8 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
+    'export VLLM_USE_RUST_FRONTEND=0 &&
+    export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
     pytest -v -s tests/entrypoints/unit_tests/scale_out tests/entrypoints/e2e/scale_out'
 
 - label: ":intel: (BMG) Entrypoints Integration (API Server Generate)"
@@ -144,6 +146,7 @@ steps:
     REGISTRY: "public.ecr.aws/q9t5s3a7"
     REPO: "vllm-ci-test-repo"
     VLLM_TEST_DEVICE: "xpu"
+    VLLM_USE_RUST_FRONTEND: "0"
   optional: true
   source_file_dependencies:
   - vllm/
@@ -178,6 +181,7 @@ steps:
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
+    VLLM_USE_RUST_FRONTEND: "0"
   optional: true
   source_file_dependencies:
   - vllm/
@@ -207,7 +211,8 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest -v -s tests/entrypoints/e2e/openai/correctness/'
+    'export VLLM_USE_RUST_FRONTEND=0 &&
+    pytest -v -s tests/entrypoints/e2e/openai/correctness/'
 
 - label: ":intel: (BMG) Entrypoints Launchers"
   key: entrypoints-launchers-intel
@@ -218,6 +223,7 @@ steps:
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
+    VLLM_USE_RUST_FRONTEND: "0"
   optional: true
   source_file_dependencies:
   - vllm/entrypoints
@@ -250,7 +256,8 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
+    'export VLLM_USE_RUST_FRONTEND=0 &&
+    export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
     pytest -v -s
     tests/entrypoints/unit_tests/openai/completion
     tests/entrypoints/e2e/openai/completion
@@ -275,6 +282,7 @@ steps:
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
+    VLLM_USE_RUST_FRONTEND: "0"
   optional: true
   source_file_dependencies:
   - vllm/

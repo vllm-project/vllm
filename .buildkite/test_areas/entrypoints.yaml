@@ -127,9 +127,10 @@ steps:
       - image-build-amd
 
 # The "Entrypoints Integration" steps run the API server tests in
-# tests/entrypoints/e2e on the Python frontend, the default there. Each one
-# whose tests the Rust frontend serves has a "Rust Frontend Integration" twin
-# in rust_frontend.yaml running the same commands with
+# tests/entrypoints/e2e on the Python frontend, set explicitly with
+# VLLM_USE_RUST_FRONTEND=0 so they stay there whatever the default is. Each
+# one whose tests the Rust frontend serves has a "Rust Frontend Integration"
+# twin in rust_frontend.yaml running the same commands with
 # VLLM_USE_RUST_FRONTEND=1; tests the Rust frontend does not support carry
 # `skip_rust_frontend` markers.
 
@@ -139,6 +140,8 @@ steps:
   device: h200_35gb
   timeout_in_minutes: 75
   working_dir: "/vllm-workspace/"
+  env:
+    VLLM_USE_RUST_FRONTEND: "0"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -173,6 +176,8 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 68
   working_dir: "/vllm-workspace/"
+  env:
+    VLLM_USE_RUST_FRONTEND: "0"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -207,6 +212,8 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 83
   working_dir: "/vllm-workspace/"
+  env:
+    VLLM_USE_RUST_FRONTEND: "0"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -231,6 +238,8 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 50
   working_dir: "/vllm-workspace/"
+  env:
+    VLLM_USE_RUST_FRONTEND: "0"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -262,6 +271,8 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 50
   working_dir: "/vllm-workspace/"
+  env:
+    VLLM_USE_RUST_FRONTEND: "0"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -285,6 +296,8 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 45
   working_dir: "/vllm-workspace/"
+  env:
+    VLLM_USE_RUST_FRONTEND: "0"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -312,6 +325,8 @@ steps:
   - csrc/
   - vllm/entrypoints/openai/
   working_dir: "/vllm-workspace/"
+  env:
+    VLLM_USE_RUST_FRONTEND: "0"
   commands: # LMEval
   - pytest -s tests/entrypoints/e2e/openai/correctness/
   mirror:
@@ -344,6 +359,8 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 75
   working_dir: "/vllm-workspace/"
+  env:
+    VLLM_USE_RUST_FRONTEND: "0"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -370,6 +387,8 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 75
   working_dir: "/vllm-workspace/"
+  env:
+    VLLM_USE_RUST_FRONTEND: "0"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"

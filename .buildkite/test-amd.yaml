@@ -1016,6 +1016,7 @@ steps:
   - tests/entrypoints/unit_tests/common
   - vllm/platforms/rocm.py
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - pytest -v -s tests/entrypoints/unit_tests/misc
   - pytest -v -s tests/entrypoints/unit_tests/rl/weight_transfer
   - pytest -v -s tests/entrypoints/unit_tests/launchers tests/entrypoints/e2e/launchers
@@ -1034,6 +1035,7 @@ steps:
   - tests/entrypoints/unit_tests/openai/responses
   - tests/entrypoints/e2e/openai/responses
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - pytest -v -s tests/entrypoints/unit_tests/openai/responses tests/entrypoints/e2e/openai/responses
 
 - label: ":amd: (MI300 DPX) Entrypoints Integration (Multimodal)"
@@ -1049,6 +1051,7 @@ steps:
   - tests/entrypoints/unit_tests/multimodal
   - tests/entrypoints/e2e/multimodal
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/unit_tests/multimodal tests/entrypoints/e2e/multimodal
 
@@ -3430,6 +3433,7 @@ steps:
   - tests/entrypoints/unit_tests/rl
   - tests/entrypoints/e2e/rl
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
@@ -3459,6 +3463,7 @@ steps:
   - tests/entrypoints/unit_tests/openai
   - tests/entrypoints/e2e/openai
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
@@ -3490,6 +3495,7 @@ steps:
   - tests/entrypoints/unit_tests/openai
   - tests/entrypoints/e2e/openai
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/unit_tests/openai/chat_completion tests/entrypoints/e2e/openai/chat_completion
 
@@ -3513,6 +3519,7 @@ steps:
   - tests/entrypoints/unit_tests/generate
   - tests/entrypoints/e2e/generate
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - pytest -v -s tests/entrypoints/unit_tests/tool_use tests/entrypoints/e2e/tool_use
   - pytest -v -s tests/entrypoints/e2e/tool_parsers
   - pytest -v -s tests/entrypoints/unit_tests/generate tests/entrypoints/e2e/generate
@@ -3536,6 +3543,7 @@ steps:
   - vllm/platforms/rocm.py
   - vllm/model_executor/model_loader/
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - bash tools/install_torchcodec_rocm.sh || exit 1
   - pytest -s tests/entrypoints/e2e/openai/correctness/
 
@@ -3552,6 +3560,7 @@ steps:
   - tests/entrypoints/e2e/speech_to_text
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/unit_tests/speech_to_text tests/entrypoints/e2e/speech_to_text
 
@@ -3568,6 +3577,7 @@ steps:
   - tests/entrypoints/e2e/multimodal
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/unit_tests/multimodal tests/entrypoints/e2e/multimodal
 
@@ -3585,6 +3595,7 @@ steps:
   - tests/entrypoints/e2e/pooling
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/entrypoints/unit_tests/pooling tests/entrypoints/e2e/pooling --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
 
