@@ -7,6 +7,7 @@ import inspect
 import os
 import sys
 from collections.abc import Callable
+from types import FunctionType
 from typing import TYPE_CHECKING, Any
 
 from torch._subclasses.fake_tensor import is_fake
@@ -24,7 +25,7 @@ _sites: set[str] = set()
 _routes: dict[str, list[tuple[dict[str, Any], Callable[..., Any], str]]] = {}
 
 
-def kernel_site(fn: Callable[..., Any]) -> Callable[..., Any]:
+def kernel_site(fn: FunctionType) -> Callable[..., Any]:
     site = f"{fn.__module__}.{fn.__qualname__}"
     signature = inspect.signature(fn)
     _sites.add(site)
