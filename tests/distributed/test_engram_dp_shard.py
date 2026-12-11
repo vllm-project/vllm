@@ -267,7 +267,7 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
             dp_shared_memory,
         ), n_heads, sequence_parallel, packed_fp4 in product(
             [(False, False), (True, False), (True, True)],
-            [8, 7],
+            [8, 7, 1],
             [False, True] if tp_size > 1 else [False],
             [False, True],
         ):
@@ -864,7 +864,9 @@ def _check_table(
                 # A dmabuf CPU mapping cannot be pinned; lookups use the GPU views.
                 shared = layer._shared_memory
                 huge_pages = shared is not None and shared.huge_pages
-                if not (current_platform.is_rocm() and huge_pages):
+                if layer.part_num_embeddings and not (
+                    current_platform.is_rocm() and huge_pages
+                ):
                     assert layer.weight.is_pinned()
                     assert layer.weight_scale_inv.is_pinned()
             if local:
@@ -922,7 +924,7 @@ def _check_table(
                 dp_shared_memory,
             )
 
-        replay = n_heads == 7 and (
+        replay = n_heads in (7, 1) and (
             (dp_shared_memory and sequence_parallel == (tp_size > 1))
             or (
                 cpu_offload

@@ -509,6 +509,8 @@ def _engram_head_shard_weight_loader(
 ) -> None:
     """Load this rank's complete head buckets. ue8m0 scales arrive as
     float8_e8m0fnu; keep the raw bytes (the param stores uint8)."""
+    if param.numel() == 0:
+        return
     part_rows = param.shape[0]
     if loaded_weight.dtype == torch.float8_e8m0fnu:
         loaded_weight = loaded_weight.view(torch.uint8)
@@ -1099,11 +1101,9 @@ class ParallelEngramEmbedding(nn.Module):
         self.tp_size = get_tensor_model_parallel_world_size()
         num_shards, head_rank = self._get_shard_info()
         self.part_n_hash_cols = triton.cdiv(self.n_hash_cols, num_shards)
+        # Shards past the last head (e.g. 24 heads over 16 shards) hold no rows
+        # and add zeros to the head gather.
         # TODO: Support row-wise sharding when there are too few hash heads.
-        assert (num_shards - 1) * self.part_n_hash_cols < self.n_hash_cols, (
-            f"Engram sharding leaves ranks without hash heads: "
-            f"{self.n_hash_cols} heads over {num_shards} shards"
-        )
         self.head_start = head_rank * self.part_n_hash_cols
         head_end = self.head_start + self.part_n_hash_cols
         self.vocab_start_idx = sum(head_sizes[: self.head_start])
@@ -1194,6 +1194,12 @@ class ParallelEngramEmbedding(nn.Module):
                 .view(weight_dtype)
                 .view(rows, self.row_bytes),
                 buffer[values : values + rows * scale_dim].view(rows, scale_dim),
+            )
+        if self.head_start >= self.n_hash_cols:
+            # No rows to pin, share or map.
+            return (
+                torch.empty(0, self.row_bytes, dtype=weight_dtype, device="cpu"),
+                torch.empty(0, scale_dim, dtype=torch.uint8, device="cpu"),
             )
         if self.dp_shared_memory:
             group = get_engram_dp_group()
@@ -1294,6 +1300,9 @@ class ParallelEngramEmbedding(nn.Module):
             raise ValueError("MXFP4 Engram tables do not support packed FP8 output")
         rows = indices.shape[0] * self.part_n_hash_cols
         if not rows:
+            return
+        if self.head_start >= self.n_hash_cols:
+            out.zero_()
             return
         weight, scales = self._storage()
         ids_stride_t, ids_stride_h = indices.stride()
