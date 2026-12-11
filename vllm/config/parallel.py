@@ -70,6 +70,12 @@ All2AllBackend = Literal[
     "passthrough",
     "auto",
 ]
+# Backends whose dispatch and combine kernels take `all2all_timeout_seconds`.
+ALL2ALL_TIMEOUT_BACKENDS: tuple[All2AllBackend, ...] = (
+    "nixl_ep",
+    "deepep_v2",
+    "flashinfer_nvlink_one_sided",
+)
 
 
 @cache
@@ -233,6 +239,19 @@ class EPLBConfig:
       on CUDA, falls back to "torch_gloo")
     """
 
+    initial_placement: str | None = None
+    """Expert placement the MoE layers start from: a `.npz` plan holding the
+    logical expert of every physical slot per layer (`phys2log`, `layer_ids`,
+    `world_size`). Its slot count sets `num_redundant_experts` (an explicit
+    value must match). A bare file name that is not an existing file finds the
+    plans vLLM ships. Only models that load their weights in a given placement
+    accept it. None: the default placement."""
+
+    rebalance: bool = True
+    """Rearrange experts from the recorded load every `step_interval` steps.
+    False keeps the initial placement for the whole run (a static placement):
+    no load is recorded and no expert moves."""
+
     enable_migration_batching: bool = False
     """Schedule expert migrations in batches where each rank communicates with
     at most one peer. This reduces per-rank network contention at the cost of
@@ -368,6 +387,24 @@ class ParallelConfig:
     _all2all_backend_auto_one_sided: bool = Field(default=False, repr=False)
     """Whether "auto" picked "flashinfer_nvlink_one_sided"; VllmConfig falls
     back to "allgather_reducescatter" for models it does not support."""
+    all2all_timeout_seconds: int | None = Field(default=None, gt=0, le=24 * 60 * 60)
+    """GPU kernel timeout (in seconds) for all2all dispatch and combine.
+
+    If a rank waits longer than this duration for a peer during dispatch or
+    combine:
+
+    - `nixl_ep` marks the peer as invalid and masks it out. Its built-in
+      timeout is 30 s.
+    - `deepep_v2` and `flashinfer_nvlink_one_sided` trap, which crashes the
+      process. Their built-in timeouts are 100 s and 300 s, respectively.
+
+    A value that is too short can treat a peer that is only slow, for example one
+    compiling kernels on its first step, as failed: the engine reports a fault
+    on `nixl_ep` and crashes on `deepep_v2` and `flashinfer_nvlink_one_sided`.
+
+    Defaults to each backend's built-in timeout if `None`. Setting it with any
+    other all2all backend is an error.
+    """
 
     mori_ep_v2: bool | None = None
     """Whether the "mori" all2all backend runs MoRI EPv2. Resolved from
@@ -751,6 +788,15 @@ class ParallelConfig:
                     f"PCP={self.prefill_context_parallel_size}, "
                     f"DP={self.data_parallel_size}."
                 )
+            if (
+                self.eplb_config.initial_placement is not None
+                and self.expert_placement_strategy != "linear"
+            ):
+                raise ValueError(
+                    "EPLB initial_placement sets the expert placement; it "
+                    "cannot be combined with expert_placement_strategy="
+                    f"{self.expert_placement_strategy!r}."
+                )
 
         if not self.enable_eplb:
             if self.eplb_config.num_redundant_experts not in (None, 0):
@@ -759,6 +805,11 @@ class ParallelConfig:
                     f"{self.eplb_config.num_redundant_experts} but EPLB is not "
                     "enabled. Either enable EPLB or unset "
                     "num_redundant_experts."
+                )
+            if self.eplb_config.initial_placement is not None:
+                raise ValueError(
+                    "EPLB initial_placement is set but EPLB is not enabled; "
+                    "enable EPLB (with rebalance=False for a static placement)."
                 )
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
@@ -784,23 +835,43 @@ class ParallelConfig:
         """Compute and set num_redundant_experts if not explicitly specified.
 
         This method should be called after ParallelConfig is initialized and
-        when the number of logical experts is known (from ModelConfig).
+        when the number of logical experts is known (from ModelConfig). With an
+        `initial_placement` plan, the plan is checked here and its slot count
+        sets (or must match) num_redundant_experts.
 
         Args:
             num_logical_experts: The number of logical experts from the model.
 
         """
+        # The EP group spans the TP x PCP x DP ranks.
+        ep_size = (
+            self.tensor_parallel_size
+            * self.prefill_context_parallel_size
+            * self.data_parallel_size
+        )
+        if self.enable_eplb and self.eplb_config.initial_placement is not None:
+            from vllm.distributed.eplb import initial_placement
+
+            plan = initial_placement.load(
+                initial_placement.resolve(self.eplb_config.initial_placement)
+            )
+            redundant = plan.num_redundant_experts(num_logical_experts, ep_size)
+            if self.eplb_config.num_redundant_experts is None:
+                self.eplb_config.num_redundant_experts = redundant
+            elif self.eplb_config.num_redundant_experts != redundant:
+                raise ValueError(
+                    f"EPLB initial_placement {plan.path} needs "
+                    f"num_redundant_experts={redundant}, got "
+                    f"{self.eplb_config.num_redundant_experts}; leave it unset or "
+                    f"set it to {redundant}."
+                )
+            return
+
         if self.eplb_config.num_redundant_experts is not None:
             # Already explicitly set, don't override
             return
 
         if self.enable_eplb:
-            # The EP group spans the TP x PCP x DP ranks.
-            ep_size = (
-                self.tensor_parallel_size
-                * self.prefill_context_parallel_size
-                * self.data_parallel_size
-            )
             # Ensure (num_logical_experts + num_redundant_experts) is
             # divisible by ep_size, supporting non-standard ep_size values
             min_redundant = get_min_num_redundant_experts(num_logical_experts, ep_size)
@@ -1170,6 +1241,7 @@ class ParallelConfig:
             "max_parallel_loading_workers",
             "distributed_timeout_seconds",
             "cpu_distributed_timeout_seconds",
+            "all2all_timeout_seconds",
             "disable_custom_all_reduce",
             "enable_shm_tensor_arena",
             "ray_workers_use_nsight",

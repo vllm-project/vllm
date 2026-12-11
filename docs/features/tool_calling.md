@@ -419,6 +419,31 @@ Supported models:
 
 Flags: `--tool-call-parser deepseek_v31 --chat-template {see_above}`
 
+### DeepSeek-V3.2 Models (`deepseek_v32`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V3.2`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v32 --reasoning-parser deepseek_v3`
+
+### DeepSeek-V4 Models (`deepseek_v4`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V4-Flash`
+* `deepseek-ai/DeepSeek-V4-Pro`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v4 --reasoning-parser deepseek_v4`
+
+### DeepSeek-V4.1 Models (`deepseek_v41`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V4.1-Flash`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41`
+
 ### OpenAI OSS Models (`openai`)
 
 Supported models:
@@ -435,6 +460,14 @@ Supported models:
 * `moonshotai/Kimi-K2-Instruct`
 
 Flags: `--tool-call-parser kimi_k2`
+
+### Kimi-K3 Models (`kimi_k3`)
+
+Supported models:
+
+* `moonshotai/Kimi-K3`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser kimi_k3 --reasoning-parser kimi_k3`
 
 ### Kolibri 1 Models (`hf`)
 
@@ -489,14 +522,19 @@ Supported models:
 
 Flags: `--tool-call-parser glm45`
 
-### GLM-4.7 Models (`glm47`)
+### GLM-4.7 and GLM-5 Models (`glm47`)
 
 Supported models:
 
 * `zai-org/GLM-4.7`
 * `zai-org/GLM-4.7-Flash`
+* `zai-org/GLM-5`
+* `zai-org/GLM-5.1`
+* `zai-org/GLM-5.2`
+* `zai-org/GLM-5.3`
+* `zai-org/GLM-5.3-Flash`
 
-Flags: `--tool-call-parser glm47`
+Flags: `--enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47`
 
 ### FunctionGemma Models (`functiongemma`)
 
@@ -645,6 +683,18 @@ Ripple emits Hermes-style JSON tool calls inside `<tool_call>` tags after an
 optional `<think>` block. Pair it with `--reasoning-parser ripple`.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser ripple --reasoning-parser ripple`
+
+### Ergo Models (`ergo`)
+
+Supported models:
+
+* `Amazon-FMR/Ergo`
+* `Amazon-FMR/Ergo-mxfp8`
+* `Amazon-FMR/Ergo-bf16`
+
+The `ergo` parser defaults to `--tool-strict-level function` (see [Server-Side Strictness Floor](#server-side-strictness-floor)).
+
+Flags: `--enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo`
 
 ### Models with Pythonic Tool Calls (`pythonic`)
 
