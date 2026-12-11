@@ -845,7 +845,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # (breakable_cudagraph needs in-place outputs); its shape and how it is
         # projected afterwards follow the interface contract above.
         attn_out = self._alloc_attn_out(hidden_states.shape[0], hidden_states)
+        return self._forward_with_attn_out(positions, hidden_states, attn_out)
 
+    def _forward_with_attn_out(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        attn_out: "torch.Tensor | QuantizedActivation",
+        *,
+        defer_prefill_q_rope: bool = False,
+    ) -> torch.Tensor:
         # Keep the attention input preparation in the captured graph. Only the
         # sparse indexer and MLA attention run in the eager break below.
         qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
@@ -862,6 +871,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             indexer_weights,
             positions,
             attn_out,
+            defer_prefill_q_rope=defer_prefill_q_rope,
         )
         return self._o_proj(attn_out, positions)
 
@@ -1005,6 +1015,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         indexer_weights: torch.Tensor,
         positions: torch.Tensor,
         attn_out: "torch.Tensor | QuantizedActivation",
+        *,
+        defer_prefill_q_rope: bool = False,
     ) -> None:
         """Attention input preparation followed by the sparse indexer and MLA.
 
@@ -1023,6 +1035,23 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             q = self._wq_b_proj(qr, qr_scale).view(
                 -1, self.n_local_heads, self.head_dim
             )
+            if defer_prefill_q_rope:
+                assert isinstance(attn_metadata, dict) and not self.use_pcp
+                swa = cast(
+                    "DeepseekSparseSWAMetadata",
+                    attn_metadata[self.swa_cache_layer.prefix],
+                )
+                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                    kv,
+                    self.swa_cache_layer.kv_cache,
+                    swa.slot_mapping,
+                    positions,
+                    self.rotary_emb.cos_sin_cache,
+                    swa.block_size,
+                    None,
+                    self.kv_mxfp8,
+                )
+                return q
             return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         index_q: torch.Tensor | None = None

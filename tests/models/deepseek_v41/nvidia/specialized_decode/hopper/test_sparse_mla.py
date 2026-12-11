@@ -29,6 +29,56 @@ BLOCK_SIZE = 64
 WINDOW, TOP_K = 128, 512
 
 
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90), reason="needs an SM90 GPU"
+)
+@torch.inference_mode()
+def test_sm90_h64_fused_rope_grouped_projection():
+    """The grouped output feeds the stock BF16 wo_a projection directly."""
+    from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import (
+        fused_inv_rope_fp8_quant,
+    )
+    from vllm.v1.attention.ops.flashmla import flash_mla_sparse_fwd
+
+    ops = torch.ops._flashmla_C
+    if not hasattr(ops, "sparse_prefill_h64_fused_rope"):
+        pytest.skip("FlashMLA build lacks the fused H64 operator")
+    torch.manual_seed(17)
+    with torch.device(DEVICE):
+        rows = 5
+        q = torch.randn(rows, 64, 512, dtype=torch.bfloat16)
+        kv = torch.randn(127, 1, 512, dtype=torch.bfloat16)
+        indices = torch.randint(0, len(kv), (rows, 1, 128), dtype=torch.int32)
+        lengths = torch.tensor([0, 1, 63, 65, 127], dtype=torch.int32)
+        sink = torch.zeros(64)
+        positions = torch.arange(rows, dtype=torch.int64)
+        phase = positions[:, None] * torch.linspace(0.01, 0.1, 32)
+        angles = torch.cat((phase.cos(), phase.sin()), dim=-1)
+        cos, sin = angles[:, None, :].chunk(2, dim=-1)
+        even, odd = q[..., 448::2].float(), q[..., 449::2].float()
+        rotated = q.clone()
+        rotated[..., 448::2] = torch.addcmul(-odd * sin, even, cos)
+        rotated[..., 449::2] = torch.addcmul(odd * cos, even, sin)
+
+        scale = 512**-0.5
+        output, _, _ = flash_mla_sparse_fwd(
+            rotated, kv, indices, scale, attn_sink=sink, topk_length=lengths
+        )
+        unfused, _ = fused_inv_rope_fp8_quant(
+            output, positions, angles, n_groups=8, heads_per_group=8,
+            nope_dim=448, rope_dim=64, quantize=False,
+        )
+        grouped = torch.empty((8, rows, 4096), dtype=torch.bfloat16)
+        ops.sparse_prefill_h64_fused_rope(
+            q, kv, indices, scale, sink, lengths, positions, angles, grouped
+        )
+        torch.testing.assert_close(grouped, unfused.transpose(0, 1), atol=0, rtol=0)
+        weight = torch.randn(8, 4096, 16, dtype=torch.bfloat16)
+        torch.testing.assert_close(
+            grouped.bmm(weight), unfused.transpose(0, 1).bmm(weight), atol=0, rtol=0
+        )
+
+
 def _stock_cache(blocks: int) -> tuple[torch.Tensor, torch.Tensor]:
     """A V4-record cache `[blocks, 64, 584]` (pages padded to a multiple of
     576 bytes) filled by vLLM's writer, and the BF16 keys it holds."""

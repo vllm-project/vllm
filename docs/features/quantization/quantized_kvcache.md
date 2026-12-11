@@ -58,6 +58,12 @@ Current SM90 `nvfp4_ds_mla` requirements:
 - Cross-instance KV transfer (`--kv-transfer-config`) disabled
 - Prefix caching is supported. Cache reuse is aligned to the 128-token sliding-window replay boundary, so prompts shorter than that window may report zero cached tokens.
 
+With a compatible FlashMLA build, enable fused H64 prefill RoPE on this compact
+layout with `--additional-config '{"sm90_h64_fused_rope_prefill":true}'`. The fused path
+handles eager prefill-only steps with 64 local query heads, 512 head dimensions,
+and a BF16 grouped output projection. Mixed steps, single-row tails, and layouts
+outside these requirements use the standard attention path.
+
 ### Skipping Specific Layers from KV-Cache Quantization
 
 Some attention layer types (e.g. sliding-window) are more sensitive to KV-cache quantization. The `--kv-cache-dtype-skip-layers` flag leaves the specified layers at the model's native dtype while keeping the rest of the layers under the chosen quantized dtype. The flag accepts either layer indices or layer-type names:
