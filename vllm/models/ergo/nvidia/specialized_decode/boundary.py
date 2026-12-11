@@ -139,7 +139,7 @@ class _ErgoBoundaryKernel:
         self.eps, self.expert_eps, self.timeout_ns = eps, expert_eps, timeout_ns
 
     @cute.jit
-    def __call__(
+    def consume(
         self,
         mailbox: cute.Tensor,
         stage_state: cute.Tensor,
@@ -155,7 +155,7 @@ class _ErgoBoundaryKernel:
         m: Int32,
         stream: cuda.CUstream,
     ) -> None:
-        self.kernel(
+        self.consume_kernel(
             mailbox,
             stage_state,
             shared_mailbox,
@@ -184,7 +184,7 @@ class _ErgoBoundaryKernel:
         ) * H + column
 
     @cute.kernel
-    def kernel(
+    def consume_kernel(
         self,
         mailbox: cute.Tensor,
         stage_state: cute.Tensor,
@@ -459,7 +459,7 @@ def _compile(
     mailbox = make_fake_compact_tensor(BFloat16, (mailbox_numel,), assumed_align=16)
     stage = make_fake_compact_tensor(Int32, (2,), assumed_align=4)
     consumer = cute.compile(
-        kernel,
+        kernel.consume,
         mailbox,
         stage,
         mailbox,
