@@ -1153,9 +1153,10 @@ def test_checkpoint_names_map_to_vision_modules(exclude_modules):
     checkpoints keep the tower and projector unquantized."""
     mapper = NemotronH_Nano_VL_V2.hf_to_vllm_mapper.get_rename_mapper()
     assert mapper.apply_list(
-        [f"{_RADIO_BLOCK}.attn.qkv", f"{_RADIO_BLOCK}.mlp.fc1"]
+        [f"{_RADIO_BLOCK}.attn.qkv", f"{_RADIO_BLOCK}.attn", f"{_RADIO_BLOCK}.mlp.fc1"]
     ) == [
         "vision_model.encoder.layer.0.attention.qkv",
+        "vision_model.encoder.layer.0.attention",
         "vision_model.encoder.layer.0.mlp.fc1",
     ]
     quant_config = ModelOptFp8Config.from_config(
@@ -1253,11 +1254,18 @@ def test_quantized_vision_layers_load_from_checkpoint(tmp_path, dist_init):
     model = cast(NemotronH_Nano_VL_V2, loaded)
 
     layer = model.vision_model.encoder.layer[0]
-    for linear in (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1]):
+    for name, linear in zip(
+        shapes, (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1])
+    ):
         assert isinstance(linear.quant_method, ModelOptLinearMethod)
         assert linear.weight.dtype == current_platform.fp8_dtype()
-        assert linear.weight_scale.dtype == torch.float32
-        assert torch.all(linear.weight_scale == 2.0**-7)
+        # Compare dequantized values: backends may transpose the weight or
+        # rescale it (FNUZ), but must keep weight * scale.
+        weight = linear.weight.float() * linear.weight_scale
+        if weight.shape != shapes[name]:
+            weight = weight.t()
+        expected = tensors[f"{name}.weight"].float() * 2.0**-7
+        assert torch.equal(weight.cpu(), expected)
     for linear in (layer.attention.proj, model.vision_model.encoder.layer[1].mlp.fc1):
         assert linear.weight.dtype == torch.bfloat16
     assert isinstance(model.mlp1[3].quant_method, UnquantizedLinearMethod)

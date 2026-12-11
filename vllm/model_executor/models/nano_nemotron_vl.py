@@ -976,6 +976,7 @@ class NemotronH_Nano_VL_V2(
             "model.layers.vision_model": "vision_model",
             "model.layers.mlp1": "mlp1",
         },
+        orig_to_new_suffix={".attn": ".attention"},
     )
 
     @classmethod
