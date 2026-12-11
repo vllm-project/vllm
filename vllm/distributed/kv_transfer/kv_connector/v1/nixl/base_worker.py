@@ -1017,6 +1017,13 @@ class NixlBaseConnectorWorker:
         self.enforce_compat_hash = self.kv_transfer_config.get_from_extra_config(
             "enforce_handshake_compat", True
         )
+        from vllm.config.kv_transfer import hisparse_pd_enabled
+
+        from .hisparse_pd import HiSparsePD
+
+        self.hisparse_pd = (
+            HiSparsePD(self) if hisparse_pd_enabled(self.kv_transfer_config) else None
+        )
 
     def _sync_block_size_with_kernel(self) -> None:
         backends, specs, layer_names = get_current_attn_backends_and_specs(
@@ -1501,6 +1508,10 @@ class NixlBaseConnectorWorker:
             transfer_mode=self._TRANSFER_MODE,
         )
 
+        if (hisparse_pd := getattr(self, "hisparse_pd", None)) is not None:
+            hisparse_pd.register(kv_caches, self.compat_hash)
+            return
+
         if self._is_csa_linear and self.use_host_buffer:
             raise NotImplementedError(
                 "NIXL host staging does not preserve CSA-linear shared tensors."
@@ -1746,6 +1757,10 @@ class NixlBaseConnectorWorker:
     def unregister_kv_caches(self) -> None:
         if self._kv_unregistered or not self._registered_descs:
             return
+        if self.hisparse_pd is not None:
+            raise RuntimeError(
+                "KV memory release is not supported when hisparse_pd is enabled"
+            )
         self._release_local_xfer_handles()
         # Remote engines hold local handles too; they handshake again on demand.
         for engine_id in list(self._remote_agents):
@@ -2072,6 +2087,15 @@ class NixlBaseConnectorWorker:
         For Mamba hetero-TP, both tp_ratio > 0 (D_TP > P_TP) and
         tp_ratio < 0 (P_TP > D_TP) are supported by the 3-read transfer.
         """  # noqa: E501
+        if (hisparse_pd := getattr(self, "hisparse_pd", None)) is not None:
+            return hisparse_pd.add_remote(
+                nixl_agent_meta,
+                remote_tp_rank,
+                remote_tp_size,
+                remote_dcp_size,
+                remote_pp_rank,
+                remote_pp_size,
+            )
         engine_id = nixl_agent_meta.engine_id
         # TODO re-evaluate refreshing for scaling/recovery
         remote_ranks = (remote_pp_rank, remote_tp_rank)
@@ -2524,6 +2548,8 @@ class NixlBaseConnectorWorker:
                 )
                 continue
 
+            if (hisparse_pd := getattr(self, "hisparse_pd", None)) is not None:
+                hisparse_pd.finish_read(meta)
             self._send_pending_recv_notifs(req_id)
             assert meta.remote is not None
             if self.use_host_buffer:
@@ -3260,10 +3286,15 @@ class NixlBaseConnectorWorker:
         """
         assert engine_id in self._remote_agents
 
+        if (hisparse_pd := getattr(self, "hisparse_pd", None)) is not None:
+            hisparse_pd.remove_remote(engine_id)
         # Notif-only engines (push-mode D side) have no stages.
         for stage in self._remote_stages.pop(engine_id, {}).values():
             for handle in stage.xfer_side_handles.values():
-                self.nixl_wrapper.release_dlist_handle(handle)
+                if hisparse_pd is not None:
+                    hisparse_pd.release_dlist(handle)
+                else:
+                    self.nixl_wrapper.release_dlist_handle(handle)
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
             agents = self._remote_agents.pop(engine_id)
@@ -3308,7 +3339,12 @@ class NixlBaseConnectorWorker:
             for descs in self._local_desc_lists.values():
                 for handle in (descs.handle, descs.dram_handle):
                     if handle is not None:
-                        self.nixl_wrapper.release_dlist_handle(handle)
+                        if (
+                            hisparse_pd := getattr(self, "hisparse_pd", None)
+                        ) is not None:
+                            hisparse_pd.release_dlist(handle)
+                        else:
+                            self.nixl_wrapper.release_dlist_handle(handle)
         finally:
             self._local_desc_lists.clear()
 

@@ -220,9 +220,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return list(self._connectors)
 
     @property
+    def can_load_external_tokens(self) -> bool:
+        return any(c.can_load_external_tokens for c in self._connectors)
+
+    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
-        return bool(self._connectors) and all(
-            c.supports_divergent_local_hybrid_hits for c in self._connectors
+        loaders = [c for c in self._connectors if c.can_load_external_tokens]
+        return bool(loaders) and all(
+            c.supports_divergent_local_hybrid_hits for c in loaders
         )
 
     @property

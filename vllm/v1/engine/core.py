@@ -24,6 +24,7 @@ import zmq
 
 import vllm.envs as envs
 from vllm.config import ParallelConfig, VllmConfig
+from vllm.config.kv_transfer import hisparse_pd_enabled
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS
 from vllm.config.utils import hash_config
 from vllm.config.watermarking import warn_watermarking_override
@@ -1149,6 +1150,10 @@ class EngineCore:
                 `LLM.sleep`.
 
         """
+        if level >= 1 and hisparse_pd_enabled(self.vllm_config.kv_transfer_config):
+            raise RuntimeError(
+                "sleep(level >= 1) is not supported when hisparse_pd is enabled"
+            )
         if self._checkpoint_state != CheckpointState.RUNNING:
             raise RuntimeError(
                 f"Cannot sleep while the checkpoint state is {self._checkpoint_state}"
@@ -1218,6 +1223,10 @@ class EngineCore:
         and all executor memory to be resident. Kept requests are recomputed
         after wake-up. `reset_connector` is as for `sleep`.
         """
+        if hisparse_pd_enabled(self.vllm_config.kv_transfer_config):
+            raise RuntimeError(
+                "release_kv_cache_memory() is not supported when hisparse_pd is enabled"
+            )
         if not (
             self.is_scheduler_paused()
             and not self.scheduler.has_requests()

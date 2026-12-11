@@ -402,3 +402,24 @@ allocator, copy implementation, hot layout, and replacement policy should stay
 platform-specific. NVIDIA uses the current accelerator LRU and fused host/hot
 kernel. Other accelerators can implement `HiSparseBackend` and return its class
 path from their platform override without changing the shared control flow.
+
+## Prefill and decode with NIXL
+
+Set `hisparse_pd: true` in the NIXL connector's extra configuration on both sides.
+On prefill, use `MultiConnector` with only `HiSparseConnector` and
+`NixlConnector` (or `NixlPullConnector`). On decode, use NIXL alone.
+Only the prefill engine uses HiSparse.
+
+This path requires a BF16 model dtype and BF16, FP8 E4M3, or NVFP4 KV caches.
+The cache must have K256/V256 attention rows, matching numbers of core and
+indexer layers, and sharded GDP state with three convolution parts.
+Cache registration checks these layer and state specifications.
+Use equal TP2 or TP4 sizes, the `mp` executor, and PP1/PCP1/DCP1.
+Disable speculative decoding, native KV offloading, bidirectional transfer,
+and memory sleep or release. Each decode engine needs enough GPU memory for
+its full context. The router must forward the exact `remote_num_tokens`,
+registration generation, and lease fields from the producer.
+
+NVFP4 transfers packed 64-token pages into the decode cache. Repacking places
+each 288-byte token row into the native data and scale planes. After the read,
+decode permutes V scales to match the existing cache kernel. K scales stay linear.
