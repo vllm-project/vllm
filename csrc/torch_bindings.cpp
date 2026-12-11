@@ -1122,7 +1122,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                             int block_size, int block_stride,"
       "                             int entry_stride,"
       "                             Tensor? kv_scales=None,"
-      "                             str kv_cache_dtype='auto') -> ()");
+      "                             str kv_cache_dtype='auto',"
+      "                             int num_slots=-1) -> ()");
 
   ops.def(
       "hisparse_resolve_residency(Tensor host_cache,"
