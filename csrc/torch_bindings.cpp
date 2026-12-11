@@ -831,6 +831,14 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor! q, Tensor! k, Tensor! v, Tensor! g, Tensor! beta,"
       "int num_k_heads, int head_dim, bool output_g_exp,"
       "float beta_scale, int null_block_id) -> ()");
+  // GDN decode: single-CTA fused gating + recurrence + optional RMSNormGated
+  ops.def(
+      "gdn_decode_fused_rmsnorm(Tensor q, Tensor k, Tensor v,"
+      "Tensor A_log, Tensor a, Tensor b, Tensor dt_bias,"
+      "Tensor? z, Tensor? norm_w, Tensor! ssm_state,"
+      "Tensor state_indices, Tensor! out,"
+      "int num_tokens_per_seq, float softplus_beta, float softplus_threshold,"
+      "float scale, float eps, bool use_qk_l2norm) -> ()");
 #endif  // USE_ROCM
 
   // LongCat n-gram embedding index kernel. All tensor args are marked mutable
@@ -1035,6 +1043,7 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
   ops.impl("gptq_shuffle", TORCH_BOX(&gptq_shuffle));
 #ifndef USE_ROCM
   ops.impl("gdn_prefill_conv", TORCH_BOX(&gdn_prefill_conv));
+  ops.impl("gdn_decode_fused_rmsnorm", TORCH_BOX(&gdn_decode_fused_rmsnorm));
 #endif  // USE_ROCM
 }
 
