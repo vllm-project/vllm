@@ -627,6 +627,10 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
+        _, _, no_lora, _ = self._moe_meta_args(num_tokens, token_lora_mapping)
+        if no_lora:
+            return None, None, None, None
+
         import functools
 
         from vllm.lora.layers.utils import try_get_optimal_moe_lora_config
@@ -758,6 +762,10 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         use_tuned_config: bool,
         add_inputs: bool = True,
     ) -> None:
+        _, _, no_lora, _ = self._moe_meta_args(num_tokens, token_lora_mapping)
+        if no_lora:
+            return
+
         import functools
 
         from vllm.lora.layers.utils import try_get_optimal_moe_lora_config
