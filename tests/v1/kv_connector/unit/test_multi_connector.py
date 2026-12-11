@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
+    KVConnectorTransferResults,
     SupportsHMA,
     supports_hma,
 )
@@ -1513,6 +1514,37 @@ def test_transfer_polling_needs_every_child():
     assert multi.supports_transfer_polling is False
     second.supports_transfer_polling = True
     assert multi.supports_transfer_polling is True
+
+
+def test_sends_finished_before_save_counts_arrive_wait_for_every_saver():
+    """With async scheduling, a child's send can finish on the worker before the
+    scheduler's save count for the request reaches it. The request must still
+    wait for every saving child, or its blocks are freed mid-save."""
+    scheduler_mc = _make_multi_connector(["MockConnector", "MockConnector"])
+    worker_mc = _make_multi_connector(["MockConnector", "MockConnector"])
+    savers = {"one-early": (0, 1), "all-early": (0, 1), "single": (1,)}
+    for i, child in enumerate(cast(list[MagicMock], scheduler_mc._connectors)):
+        child.request_finished.side_effect = lambda request, _, i=i: (
+            i in savers[request.request_id],
+            None,
+        )
+    for req_id in savers:
+        request = MagicMock(request_id=req_id)
+        assert scheduler_mc.request_finished(request, [0]) == (True, None)
+    metadata = scheduler_mc.build_connector_meta(MagicMock())
+
+    def finished_sending(*sends: tuple[int, str]) -> set[str]:
+        for i, child in enumerate(cast(list[MagicMock], worker_mc._connectors)):
+            child.get_transfer_results.return_value = KVConnectorTransferResults(
+                finished_sending={req_id for c, req_id in sends if c == i}
+            )
+        return worker_mc.get_transfer_results(set()).finished_sending
+
+    early_sends = ((0, "one-early"), (0, "all-early"), (1, "all-early"))
+    assert finished_sending(*early_sends) == set()
+    worker_mc.bind_connector_metadata(metadata)
+    assert finished_sending((1, "single")) == {"all-early", "single"}
+    assert finished_sending((1, "one-early")) == {"one-early"}
 
 
 @pytest.mark.cpu_test
