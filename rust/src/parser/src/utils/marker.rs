@@ -408,6 +408,21 @@ impl<'m> MarkerRef<'m> {
     }
 }
 
+/// Parse the first of `markers` that matches.
+pub fn any_marker<'i, 'm, I: MarkerStream<'i>, M: MarkerLike>(
+    markers: &'m [M],
+) -> impl Parser<I, &'i str, ErrMode<ContextError>> + 'm {
+    move |input: &mut I| {
+        for marker in markers {
+            match marker.as_marker().parse_next(input) {
+                Err(ErrMode::Backtrack(_)) => {}
+                result => return result,
+            }
+        }
+        Err(ErrMode::Backtrack(ContextError::new()))
+    }
+}
+
 impl<'i, I: MarkerStream<'i>> Parser<I, &'i str, ErrMode<ContextError>> for &Marker {
     fn parse_next(&mut self, input: &mut I) -> ModalResult<&'i str> {
         self.as_marker().parse_next(input)
