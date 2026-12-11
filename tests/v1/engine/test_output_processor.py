@@ -1889,7 +1889,8 @@ def test_dropped_streaming_chunk_counts_toward_prefill_but_not_prompt():
     queue.get_nowait()
     assert processor.get_num_queued_tokens() == 5
 
-    # Downstream processors may preview an abort before committing it.
+    # vLLM-Omni calls abort_requests_collecting_outputs(commit_state=False)
+    # to preview the abort without committing the pending chunk.
     preview = processor.request_states["stream-req"].make_request_output(
         new_token_ids=[],
         pooling_output=None,

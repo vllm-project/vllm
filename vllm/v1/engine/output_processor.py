@@ -170,10 +170,10 @@ class OutputProcessorOutput:
 
 @dataclass(slots=True)
 class StreamingUpdate:
-    """Streaming input update data for output processor.
+    """Prompt data for one streaming input chunk.
 
-    Contains the incremental prompt data to be applied to a request state
-    when the current sub-request completes.
+    The chunk's first engine output determines whether to merge its prompt.
+    An abort before that output includes the active chunk in the returned prompt.
     """
 
     prompt: str | None
@@ -273,18 +273,25 @@ class RequestState:
         if update is None or dropped:
             return
 
+        self.prompt, self.prompt_token_ids = self._merge_streaming_prompt(
+            update, self.prompt_token_ids or None
+        )
+        self.prompt_len = len(self.prompt_token_ids)
+
+    def _merge_streaming_prompt(
+        self, update: StreamingUpdate, prompt_token_ids: list[int] | None
+    ) -> tuple[str | None, list[int]]:
+        """Merge the chunk, extending the supplied token list in place."""
         # TODO also include relevant output tokens in new prompt here
         #     (match scheduler behavior).
+        prompt = self.prompt
         if update.prompt:
-            self.prompt = (
-                (self.prompt + update.prompt) if self.prompt else update.prompt
-            )
-        if self.prompt_token_ids:
-            self.prompt_token_ids.extend(update.prompt_token_ids or ())
+            prompt = (prompt or "") + update.prompt
+        if prompt_token_ids is None:
+            prompt_token_ids = gc_untrack(update.prompt_token_ids or [])
         else:
-            self.prompt_token_ids = gc_untrack(update.prompt_token_ids or [])
-        assert self.prompt_token_ids is not None
-        self.prompt_len = len(self.prompt_token_ids)
+            prompt_token_ids.extend(update.prompt_token_ids or ())
+        return prompt, prompt_token_ids
 
     def observe_prefill(self, output: EngineCoreOutput) -> None:
         stats = output.prefill_stats
@@ -505,11 +512,10 @@ class RequestState:
         prompt = self.prompt
         update = self.pending_prompt_update
         if update is not None and first_output.finish_reason == "abort":
-            # An abort may be previewed before the engine settles the active chunk.
-            if update.prompt:
-                prompt = (prompt or "") + update.prompt
-            if update.prompt_token_ids is not None:
-                prompt_token_ids = [*prompt_token_ids, *update.prompt_token_ids]
+            # Preview the active chunk without modifying the session's token list.
+            prompt, prompt_token_ids = self._merge_streaming_prompt(
+                update, prompt_token_ids.copy()
+            )
 
         return RequestOutput(
             request_id=external_req_id,  # request_id is what was provided externally
