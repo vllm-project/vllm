@@ -246,19 +246,6 @@ __device__ void _moe_align_block_size_small_batch_expert(
   // Since the current kernel will use sorted_token_ids afterward,
   // we fill sorted_token_ids within the same threadblock to make
   // synchronization easier.
-  if (threadIdx.x < fill_threads) {
-    // Initialize sorted_token_ids with numel
-    for (size_t it = threadIdx.x; it < max_num_tokens_padded;
-         it += fill_threads) {
-      sorted_token_ids[sorted_token_ids_offset + it] = numel;
-    }
-    // Three __syncthreads() corresponding to the other threads
-    __syncthreads();
-    __syncthreads();
-    __syncthreads();
-    return;
-  }
-
   const size_t tid = threadIdx.x - fill_threads;
   const size_t stride = blockDim.x - fill_threads;
 
@@ -266,22 +253,30 @@ __device__ void _moe_align_block_size_small_batch_expert(
   int32_t* cumsum = shared_mem;
   int32_t* tokens_cnts = (int32_t*)(shared_mem + num_experts + 1);
 
-  for (int i = 0; i < num_experts; ++i) {
-    tokens_cnts[(tid + 1) * num_experts + i] = 0;
-  }
+  if (threadIdx.x < fill_threads) {
+    // Initialize sorted_token_ids with numel
+    for (size_t it = threadIdx.x; it < max_num_tokens_padded;
+         it += fill_threads) {
+      sorted_token_ids[sorted_token_ids_offset + it] = numel;
+    }
+  } else {
+    for (int i = 0; i < num_experts; ++i) {
+      tokens_cnts[(tid + 1) * num_experts + i] = 0;
+    }
 
-  for (size_t i = tid; i < numel; i += stride) {
-    if (int expert_id = get_local_expert_id(i, topk_ids, expert_map,
-                                            num_experts, has_expert_map);
-        expert_id != -1) {
-      int mask = token_mask == nullptr ? 1 : token_mask[i / topk_num];
-      tokens_cnts[(tid + 1) * num_experts + expert_id] += mask;
+    for (size_t i = tid; i < numel; i += stride) {
+      if (int expert_id = get_local_expert_id(i, topk_ids, expert_map,
+                                              num_experts, has_expert_map);
+          expert_id != -1) {
+        int mask = token_mask == nullptr ? 1 : token_mask[i / topk_num];
+        tokens_cnts[(tid + 1) * num_experts + expert_id] += mask;
+      }
     }
   }
 
   __syncthreads();
 
-  if (tid < num_experts) {
+  if (threadIdx.x >= fill_threads && tid < num_experts) {
     tokens_cnts[tid] = 0;
     for (int i = 1; i <= stride; ++i) {
       tokens_cnts[i * num_experts + tid] +=
@@ -291,7 +286,7 @@ __device__ void _moe_align_block_size_small_batch_expert(
 
   __syncthreads();
 
-  if (tid == 0) {
+  if (threadIdx.x >= fill_threads && tid == 0) {
     cumsum[0] = 0;
     for (int i = 1; i <= num_experts; ++i) {
       cumsum[i] =
@@ -304,6 +299,8 @@ __device__ void _moe_align_block_size_small_batch_expert(
   }
 
   __syncthreads();
+
+  if (threadIdx.x < fill_threads) return;
 
   if (tid < num_experts) {
     for (int i = cumsum[tid]; i < cumsum[tid + 1]; i += block_size) {
