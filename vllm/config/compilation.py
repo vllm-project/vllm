@@ -16,6 +16,7 @@ import vllm.envs as envs
 from vllm.config.utils import (
     CompileFactors,
     Range,
+    RuntimeDefault,
     config,
     get_compile_factors,
 )
@@ -267,29 +268,29 @@ class PassConfig:
     """
 
     # New flags
-    fuse_norm_quant: bool = None  # type: ignore[assignment]
+    fuse_norm_quant: bool = RuntimeDefault()
     """Fuse the custom RMSNorm + quant ops."""
-    fuse_act_quant: bool = None  # type: ignore[assignment]
+    fuse_act_quant: bool = RuntimeDefault()
     """Fuse the custom SiluMul + quant ops."""
-    fuse_attn_quant: bool = None  # type: ignore[assignment]
+    fuse_attn_quant: bool = RuntimeDefault()
     """Fuse the custom Attention and MLAAttention + quant ops."""
     eliminate_noops: bool = Field(default=True)
     """Eliminate no-op ops."""
-    fuse_allreduce_rms: bool = None  # type: ignore[assignment]
+    fuse_allreduce_rms: bool = RuntimeDefault()
     """Enable flashinfer allreduce fusion."""
-    enable_qk_norm_rope_fusion: bool = None  # type: ignore[assignment]
+    enable_qk_norm_rope_fusion: bool = RuntimeDefault()
     """Enable fused Q/K RMSNorm + RoPE pass."""
-    fuse_rope_kvcache_cat_mla: bool = None  # type: ignore[assignment]
+    fuse_rope_kvcache_cat_mla: bool = RuntimeDefault()
     """Enable fused MLA KV cache update with RoPE."""
 
     # ROCm/AITER specific fusions
-    fuse_act_padding: bool = None  # type: ignore[assignment]
+    fuse_act_padding: bool = RuntimeDefault()
     """Fuse the custom RMSNorm + padding ops."""
-    fuse_mla_dual_rms_norm: bool = None  # type: ignore[assignment]
+    fuse_mla_dual_rms_norm: bool = RuntimeDefault()
     """Fuse paired q/kv RMS norms in MLA attention."""
-    fuse_rope_kvcache: bool = None  # type: ignore[assignment]
+    fuse_rope_kvcache: bool = RuntimeDefault()
     """Fuse the QK rope + KV cache ops."""
-    fuse_qk_norm_rope_kvcache: bool = Field(default=None)  # type: ignore[assignment]
+    fuse_qk_norm_rope_kvcache: bool = RuntimeDefault()
     """Fuse QK RMSNorm + RoPE/MRoPE + KV cache update into an AITER HIP
     kernel. Supersedes both enable_qk_norm_rope_fusion and fuse_rope_kvcache
     for layers that support it. Auto-enabled at O2+ on ROCm for models
@@ -343,26 +344,6 @@ class PassConfig:
         Any future fields that don't affect compilation should be excluded.
         """
         return get_compile_factors(self, set())
-
-    @field_validator(
-        "fuse_norm_quant",
-        "fuse_act_quant",
-        "fuse_attn_quant",
-        "fuse_allreduce_rms",
-        "fuse_act_padding",
-        "fuse_mla_dual_rms_norm",
-        "fuse_rope_kvcache",
-        "fuse_qk_norm_rope_kvcache",
-        "enable_qk_norm_rope_fusion",
-        "fuse_rope_kvcache_cat_mla",
-        mode="wrap",
-    )
-    @classmethod
-    def _skip_none_validation(cls, value: Any, handler: Callable) -> Any:
-        """Skip validation if the value is `None` when initialisation is delayed."""
-        if value is None:
-            return value
-        return handler(value)
 
     def __post_init__(self) -> None:
         # Handle deprecation and defaults
@@ -560,7 +541,7 @@ class CompilationConfig:
     """
 
     # Top-level Compilation control
-    mode: CompilationMode = None  # type: ignore[assignment]
+    mode: CompilationMode = RuntimeDefault()
     """The compilation approach used for torch.compile-based compilation of the
     model.
 
@@ -622,7 +603,7 @@ class CompilationConfig:
     backend="inductor".
     Inductor generates (fused) Triton kernels for disabled custom ops."""
 
-    ir_enable_torch_wrap: bool = None  # type: ignore[assignment]
+    ir_enable_torch_wrap: bool = RuntimeDefault()
     """If True, enable vllm_ir torch custom op wrapping during the forward pass.
     When False, torch custom op wrapping is disabled, allowing Dynamo to trace the
     selected implementation directly or avoiding torch custom op overhead in eager mode.
@@ -747,7 +728,7 @@ class CompilationConfig:
     constructor, e.g. `CompilationConfig(inductor_passes={"a": func})`."""
 
     # CudaGraph compilation
-    cudagraph_mode: CUDAGraphMode = None  # type: ignore[assignment]
+    cudagraph_mode: CUDAGraphMode = RuntimeDefault()
     """
     The mode of the cudagraph:
 
@@ -867,7 +848,7 @@ class CompilationConfig:
     When `enable_lora` is False, this option has no effect.
     """
 
-    use_inductor_graph_partition: bool = None  # type: ignore[assignment]
+    use_inductor_graph_partition: bool = RuntimeDefault()
     """Use inductor graph partition to split the graph at cudagraph_unsafe ops.
     This partition happens at inductor codegen time after all passes and fusions
     are finished. It generates a single `call` function which wraps
@@ -918,7 +899,7 @@ class CompilationConfig:
     )
     """Configuration for dynamic shapes options"""
 
-    local_cache_dir: str = field(default=None, init=False)  # type: ignore
+    local_cache_dir: str = field(default=None, init=False)
     """local cache dir for each rank"""
 
     fast_moe_cold_start: bool | None = None
@@ -974,11 +955,6 @@ class CompilationConfig:
         "vllm::mamba_mixer2",
         "vllm::short_conv",
         "vllm::zaya_cca",
-        # Qwen4Exp's AMD backend still uses these splitting ops.
-        "vllm::qwen4_exp_ple_short_conv",
-        "vllm::qwen4_exp_qsa_with_output",
-        # The fused prepare calls this op instead of the one above.
-        "vllm::qwen4_exp_qsa_prepare_with_output",
         "vllm::linear_attention",
         "vllm::qwen_gdn_attention_core",
         "vllm::qwen_gdn_attention_core_fused_norm_packed",
@@ -1018,6 +994,17 @@ class CompilationConfig:
             "cudagraph_copy_inputs",
         }
 
+        if self.mode == CompilationMode.NONE and not self.compile_mm_encoder:
+            # Custom Inductor passes can read their source from disk in uuid().
+            ignored_factors.update(
+                {
+                    "compile_cache_save_format",
+                    "compile_ranges_endpoints",
+                    "dynamic_shapes_config",
+                    "inductor_passes",
+                    "inductor_compile_config",
+                }
+            )
         return get_compile_factors(self, ignored_factors)
 
     def __repr__(self) -> str:
@@ -1095,14 +1082,7 @@ class CompilationConfig:
             )
         return value
 
-    @field_validator(
-        "mode",
-        "cudagraph_mode",
-        "max_cudagraph_capture_size",
-        "use_inductor_graph_partition",
-        "ir_enable_torch_wrap",
-        mode="wrap",
-    )
+    @field_validator("max_cudagraph_capture_size", mode="wrap")
     @classmethod
     def _skip_none_validation(cls, value: Any, handler: Callable) -> Any:
         """Skip validation if the value is `None` when initialisation is delayed."""
@@ -1274,11 +1254,6 @@ class CompilationConfig:
             The backend for the compilation config.
 
         """
-        if self.mode is None:
-            raise ValueError(
-                "No compilation mode is set. This method should only be "
-                "called via vllm config where the mode is set if none is provided."
-            )
         if self.mode == CompilationMode.NONE:
             raise ValueError("No compilation mode is set.")
 
@@ -1325,7 +1300,7 @@ class CompilationConfig:
                 else:
                     assert isinstance(x, int)
                     computed_compile_sizes.append(x)
-        self.compile_sizes = computed_compile_sizes  # type: ignore
+        self.compile_sizes = computed_compile_sizes
 
         # make sure the sizes are in ascending order
         self.cudagraph_capture_sizes.sort()
@@ -1592,7 +1567,7 @@ class CompilationConfig:
         from vllm.v1.attention.backend import AttentionCGSupport
 
         cudagraph_mode = self.cudagraph_mode
-        if cudagraph_mode is None or cudagraph_mode == CUDAGraphMode.NONE:
+        if cudagraph_mode == CUDAGraphMode.NONE:
             self.cudagraph_mode = CUDAGraphMode.NONE
             return CUDAGraphMode.NONE
 
@@ -1731,3 +1706,11 @@ class CompilationConfig:
             return []
         endpoints = sorted(set(self.compile_ranges_endpoints))
         return [Range(s + 1, e) for s, e in zip([0] + endpoints[:-1], endpoints)]
+
+    def find_compile_range(
+        self, num_tokens: int, compile_ranges: Iterable[Range]
+    ) -> Range | None:
+        """Exact compile size if listed, else the containing compile range."""
+        if self.compile_sizes and num_tokens in self.compile_sizes:
+            return Range(start=num_tokens, end=num_tokens)
+        return next((r for r in compile_ranges if num_tokens in r), None)

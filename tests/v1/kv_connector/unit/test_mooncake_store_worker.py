@@ -10,7 +10,7 @@ import queue
 import sys
 import threading
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
@@ -28,7 +28,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     mamba_layer,
     sliding_window_layer,
 )
-from tests.v1.kv_connector.unit.utils import create_model_runner_output
+from tests.v1.kv_connector.unit.utils import create_model_runner_output, gdn_spec
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -80,7 +80,6 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
-    MambaSpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import Request, RequestStatus
@@ -508,8 +507,10 @@ def _make_hybrid_gdn_kv_cache_config(
     if conv_layout == "SD":
         conv_shape = conv_shape[::-1]
     gdn = mamba_layer(
+        spec_cls=gdn_spec,
         block_size=16,
         shapes=(conv_shape, (local_factor, 2, 2)),
+        conv_dim=int(conv_layout == "SD"),
         dtypes=(torch.uint8, torch.uint8),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
         enable_prefix_caching=True,
@@ -3625,7 +3626,7 @@ def pp_stage_layouts(tmp_path, monkeypatch):
             _FakeModelConfig, "get_total_num_hidden_layers", lambda _: num_layers
         )
         monkeypatch.setattr(
-            worker, "_draft_layer_names", lambda _: frozenset(draft_layers)
+            worker, "draft_layer_names", lambda _: frozenset(draft_layers)
         )
         stage = range(*worker.get_pp_indices(num_layers, rank, pp_size))
         stage_groups = [
@@ -5238,7 +5239,7 @@ def test_store_group_plans_cover_kimi_k3_and_deepseek_v4_specs(monkeypatch):
         )
         for name in ("swa0", "swa1")
     }
-    gdn = MambaSpec(
+    gdn = gdn_spec(
         block_size=64,
         shapes=((6, 3), (1, 2, 2)),
         dtypes=(torch.uint8, torch.uint8),
@@ -5940,7 +5941,7 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
     indexer_spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
     )
-    source_group = make_kv_cache_group(
+    host_group = make_kv_cache_group(
         ["source"],
         source_spec,
         host_resident=True,
@@ -5968,7 +5969,7 @@ def test_register_kv_caches_uses_transfer_group_memory_domain(extra_config):
                 block_stride=page_size,
             ),
         ],
-        kv_cache_groups=[source_group, indexer_group],
+        kv_cache_groups=[host_group, indexer_group],
         hisparse_host_num_blocks=host_num_blocks,
     )
     worker = _make_bare_worker(num_gpu_blocks=gpu_num_blocks)
@@ -6709,7 +6710,7 @@ def _blocked_sdk(
     run: Callable[[], object],
     *,
     keys: list[str] | None = None,
-) -> Iterator[None]:
+) -> Generator[None]:
     entered, release = threading.Event(), threading.Event()
     sdk_call = getattr(store, method)
 

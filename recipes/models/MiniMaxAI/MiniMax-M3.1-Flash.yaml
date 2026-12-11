@@ -4,7 +4,7 @@ meta:
   provider: "MiniMax"
   description: "MiniMax M3.1-Flash vision-language MoE (~428B total / 23B active) with MSA sparse attention throughout and a built-in DSpark draft; quantization-aware trained, MXFP8 dense layers and NVFP4 experts. Served TP4 on NVIDIA Blackwell or AMD MI355X, prefill/decode disaggregated as TP4 + TP4 on MI355X or DEP2 + DEP4 on GB200/GB300, and TP8 on NVIDIA Hopper."
   date_added: 2026-10-23
-  date_updated: 2026-11-23
+  date_updated: 2026-12-09
   tasks:
     - text
     - multimodal
@@ -147,13 +147,13 @@ features:
         args: []
   mono_decode:
     label: "Mono decode"
-    description: "AMD MI355X single node, MXFP4 (Quark) checkpoint, low concurrency: a decode step of up to 16 tokens (4 requests with DSpark 3) runs each layer as one fused kernel; larger steps and steps with prefill run on the normal path. Uses FP8 KV and indexer K caches (fewer KV tokens than NVFP4) and FULL_DECODE_ONLY graphs, so prefill and mixed steps run eager. With a seven-token DSpark draft, `--monokernel` also runs the draft steps as fused kernels."
+    description: "AMD MI355X single node, MXFP4 (Quark) checkpoint, low concurrency: a decode step of up to 16 tokens (4 requests with DSpark 3) runs each layer as one fused kernel; larger steps and steps with prefill run on the normal path. Uses FP8 KV and indexer K caches and FULL_DECODE_ONLY graphs, so prefill and mixed steps run eager; without the FP8 cache overrides, `--monokernel` runs over the default NVFP4 caches instead (about 1.7x the KV tokens, 5-8% slower decode steps). With a seven-token DSpark draft, `--monokernel` also runs the draft steps as fused kernels."
     strategies: [single_node_tp]
     modes:
       # The kernels read the experts as AITER MXFP4 tables, which only the
-      # Quark export loads as; they need the AITER sparse PA path, i.e. FP8 KV
-      # and FP8 indexer K caches in the shuffled KV layout, and no piecewise
-      # graphs.
+      # Quark export loads as, and need no piecewise graphs. They read FP8 KV
+      # and FP8 indexer K caches in the shuffled KV layout (as here) or NVFP4
+      # KV and NVFP4 indexer K caches.
       mono:
         variants: [mxfp4]
         args:
@@ -408,6 +408,9 @@ strategy_overrides:
           extra_env:
             CUDA_VISIBLE_DEVICES: "0,1,2,3"
             VLLM_KV_CACHE_LAYOUT: "BLHNC"
+
+kv_offload_support:
+  umbp: verified
 
 presets:
   # GB300 AgentX under Dynamo: aggregated TP4 workers, and DEP4 prefill
@@ -1574,6 +1577,207 @@ presets:
       | 32 | 395 / 245 | 63,707 | 0.16 s |
       | 64 | 166 / 114 | 113,237 | 0.19 s |
 
+  mi355x_agentx_umbp_ssd:
+    label: AgentX TP4 UMBP SSD
+    hardware: mi355x
+    strategy: single_node_tp
+    variants:
+      - mxfp4
+    workload: Agentic (InferenceX AgentX)
+    description: TP4 with a 64 GB UMBP DRAM pool and 2 TB lazy or 6 TB eager SSD offloading.
+    source:
+      label: 'InferenceX #5474'
+      href: https://github.com/SemiAnalysisAI/InferenceX/pull/5474
+      key: minimaxm31flash-fp4-mi355x-vllm-agentic-dspark-umbp-ssd
+      revision: c3ca8842bb8db120837f74f1311ef7b6075b7220
+    image: vllm/vllm-openai-rocm:m31flash-dda6553@sha256:83e2de6ab5fe7b72d2c1e16ffb27f7e0a2c36737271c9219b4f79058c2988d7d
+    tp: 4
+    select:
+      kv_offload: umbp
+      features:
+        text_only: true
+        spec_decoding: true
+    args:
+      - '--served-model-name'
+      - amd/MiniMax-M3.1-Flash-Quark-MXFP4
+      - '--trust-remote-code'
+      - '--reasoning-parser'
+      - minimax_m3
+      - '--tool-call-parser'
+      - minimax_m3
+      - '--enable-auto-tool-choice'
+      - '--attention-config'
+      - '{"indexer_kv_dtype":"nvfp4","indexer_decode_cp":true}'
+      - '--enable-prefix-caching'
+      - '--max-model-len'
+      - '1048576'
+      - '--max-num-batched-tokens'
+      - '32768'
+      - '--enable-dbo'
+      - '--dbo-prefill-token-threshold'
+      - '16384'
+      - '--dbo-decode-token-threshold'
+      - '32768'
+      - '--compilation-config'
+      - '{"max_cudagraph_capture_size":2048}'
+      - '--renderer-num-workers'
+      - '8'
+      - '--enable-batch-sharded-sampling'
+      - '--enable-prompt-tokens-details'
+      - '--disable-uvicorn-access-log'
+    env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_USE_BREAKABLE_CUDAGRAPH: '1'
+      DEBUG_HIP_DYNAMIC_QUEUES: '0'
+      DEBUG_HIP_IGNORE_STREAM_PRIORITY: '0'
+      PYTHONHASHSEED: '0'
+      PYTHONNOUSERSITE: '1'
+      PYTHONUNBUFFERED: '1'
+      VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+      VLLM_HTTP_TIMEOUT_KEEP_ALIVE: '900'
+      VLLM_KV_CACHE_LAYOUT: BLHNC
+    json_args:
+      '--speculative-config':
+        num_speculative_tokens: 3
+        rejection_sample_method: block
+      '--kv-transfer-config':
+        kv_connector: UMBPStoreConnector
+        kv_role: kv_both
+        kv_load_failure_policy: recompute
+        kv_connector_extra_config:
+          mode: standalone
+          endpoint: unix:///dev/shm/umbp/standalone.grpc.sock
+          lazy_offload: true
+          lookup_async: true
+          load_async: true
+          lazy_recheck_async: true
+    companion_overrides:
+      kv_offload:umbp:
+        description: >-
+          SSD-tiered UMBP server for this lane: a 64 GB DRAM pool over local NVMe.
+          Run it inside the preset's pinned image with all node GPUs, --ipc=host,
+          the NVMe filesystem mounted and --ulimit memlock=-1:-1; wait for
+          `[StandaloneServer] listening` before starting vllm serve.
+        env:
+          UMBP_DRAM_CAPACITY: '64000000000'
+          UMBP_SSD_EVICTED_TRACK_KEYS: '2000000'
+          SSD_BYTES: '2000000000000'
+          STAGING_SLOTS: '262144'
+          SSD_ROOT: /mnt/nvme/umbp
+          SHARD_COUNT: '8'
+          SOCKET_DIR: /dev/shm/umbp
+        command: |
+          # SSD_ROOT must be a dedicated directory on local NVMe (not tmpfs); SSD_BYTES
+          # is the total across all shards. Remove only this run's cache.* directory
+          # after both processes stop.
+          set -eo pipefail
+          mkdir -p "$SSD_ROOT" "$SOCKET_DIR"
+          test "$(df -T "$SSD_ROOT" | awk 'NR==2 {print $2}')" != tmpfs
+          test "$(df -B1 --output=avail "$SSD_ROOT" | tail -1)" -ge "$SSD_BYTES"
+          CACHE_DIR=$(mktemp -d "$SSD_ROOT/cache.XXXXXXXX")
+          SHARDS=""
+          for ((i=0; i<SHARD_COUNT; i++)); do
+            mkdir -p "$CACHE_DIR/s$i"
+            SHARDS+="${SHARDS:+,}$CACHE_DIR/s$i"
+          done
+          printf '{"backends":{"dram":{"type":"dram","capacity":"%sB"},"ssd":{"type":"ssd","capacity":"%sB","path":"%s","staging_slots":%s}},"tiers":[{"name":"hot","backends":{"dram":1},"offload_to":["ssd"],"offload_trigger":"on_evict","high_watermark":0.95,"low_watermark":0.9},{"name":"cold","backends":{"ssd":1},"high_watermark":0.95,"low_watermark":0.9}]}' \
+            "$UMBP_DRAM_CAPACITY" "$SSD_BYTES" "$SHARDS" "$STAGING_SLOTS" > "$SOCKET_DIR/policy.json"
+          export UMBP_BACKEND_POLICY="$SOCKET_DIR/policy.json"
+          export UMBP_STANDALONE_ADDRESS="unix://$SOCKET_DIR/standalone.grpc.sock"
+          export UMBP_DRAM_USE_HUGEPAGES=0 UMBP_SSD_ENABLED=0
+          export UMBP_EMBEDDED_DRAM_PAGE_SIZE=65536 UMBP_DISTRIBUTED_DRAM_PAGE_SIZE=65536
+          export UMBP_SSD_SEGMENT_SIZE=67108864 UMBP_SSD_DURABILITY=relaxed UMBP_SSD_DIRECT_IO=1 UMBP_SSD_VERIFY_CRC=1
+          export UMBP_DISTRIBUTED_CACHE_REMOTE_FETCHES=0 UMBP_DISTRIBUTED_RANGED_LOCALITY_PREFETCH=0 MORI_UMBP_LOG_LEVEL=INFO
+          MORI_DIR=$(python3 -c 'import mori, os; print(os.path.dirname(mori.__file__))')
+          export LD_LIBRARY_PATH="$MORI_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$MORI_DIR/umbp_standalone_server" "$UMBP_STANDALONE_ADDRESS"
+    points:
+      c32_2tb:
+        label: 32 (2 TB, lazy)
+        concurrency: 32
+        args:
+          - '--gpu-memory-utilization'
+          - '0.85'
+          - '--max-num-seqs'
+          - '64'
+        env:
+          UMBP_COALESCE_RANGES: '1'
+        json_args:
+          '--speculative-config':
+            num_speculative_tokens: 7
+      c64_2tb:
+        label: 64 (2 TB, lazy)
+        concurrency: 64
+        args:
+          - '--gpu-memory-utilization'
+          - '0.9'
+          - '--max-num-seqs'
+          - '128'
+        env:
+          UMBP_COALESCE_RANGES: '1'
+      c96_2tb:
+        label: 96 (2 TB, lazy)
+        concurrency: 96
+        args:
+          - '--gpu-memory-utilization'
+          - '0.9'
+          - '--max-num-seqs'
+          - '192'
+          - '--compilation-config'
+          - >-
+            {"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512],"decode_cudagraph_capture_request_sizes":[1,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128]}
+        env:
+          UMBP_COALESCE_RANGES: '1'
+          UMBP_TORCH_CAP_RESERVE_GIB: '4'
+        companion_overrides:
+          kv_offload:umbp:
+            env:
+              STAGING_SLOTS: '1048576'
+      c96_6tb:
+        label: 96 (6 TB, eager)
+        concurrency: 96
+        args:
+          - '--max-num-seqs'
+          - '192'
+          - '--gpu-memory-utilization'
+          - '0.9'
+          - '--compilation-config'
+          - >-
+            {"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512],"decode_cudagraph_capture_request_sizes":[1,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128]}
+        json_args:
+          '--kv-transfer-config':
+            kv_connector_extra_config:
+              lazy_offload: false
+              lazy_recheck_async: null
+        companion_overrides:
+          kv_offload:umbp:
+            env:
+              SSD_BYTES: '6000000000000'
+              STAGING_SLOTS: '1048576'
+              UMBP_SSD_EVICTED_TRACK_KEYS: null
+    runbook: |
+      These points passed the [InferenceX sweep](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/48256787494).
+      The pinned image includes the UMBP allocator-cap fix and its ROCm memory-query dependency.
+      The memory-utilization limits reserve headroom for this image's offload and graph allocations.
+      Serving uses real DSpark block verification; the throughput sweep used golden acceptance.
+
+      The points are measured examples, not a concurrency restriction. Pool capacity and staging size
+      are independent server parameters; lazy/eager mode is an engine parameter in `--kv-transfer-config`.
+      All measured points use a shared 64 GB DRAM pool and 64 KiB pages. Staging memory is additional
+      pinned host memory, and SSD capacity is the total across all shard directories.
+
+      | Point | SSD bytes | Staging slots | Staging memory | Offload |
+      | --- | ---: | ---: | ---: | --- |
+      | c32_2tb / c64_2tb | 2000000000000 | 262144 | 16 GiB | lazy |
+      | c96_2tb | 2000000000000 | 1048576 | 64 GiB | lazy |
+      | c96_6tb | 6000000000000 | 1048576 | 64 GiB | eager |
+
+      Each point's UMBP Server tab sets these values. The measured lazy runs exported
+      `UMBP_SSD_EVICTED_TRACK_KEYS=2000000` and the eager run left it unset; it controls evicted-key
+      tracking, not the engine's lazy/eager mode. `UMBP_SSD_ENABLED=0` disables the legacy SSD setup;
+      the backend policy enables the SSD tier. The cache uses relaxed durability, so start each run
+      in a fresh `cache.*` directory, as the server tab does.
+
   # MI355X AgentX 1P2D: one TP4 prefill engine feeds two TP4 decode engines over Mooncake
   # RDMA, on the image and engine settings of mi355x_agentx above.
   mi355x_agentx_pd:
@@ -1794,6 +1998,55 @@ presets:
       | 72 | 10 | 45,345 | 327.4 | 2.79 s |
       | 80 | 10 | 50,212 | 319.2 | 3.26 s |
 
+  # MI355X 1P1D on the baseline pd_cluster commands, with the decode engine
+  # serving the checkpoint's NVFP4 experts natively on the AITER NVFP4 MoE.
+  # The prefill engine keeps the MXFP8 re-quantization and the fused shared
+  # expert.
+  mi355x_pd_nvfp4_moe:
+    label: "1P1D, NVFP4 MoE decode"
+    hardware: mi355x
+    strategy: pd_cluster
+    variants: [default]
+    default: true
+    description: "The baseline TP4 + TP4 PD over NIXL, on an image with the AITER NVFP4 MoE: the decode engine runs the routed experts in the checkpoint's NVFP4 format (no MXFP8 re-quantization) with a separate shared expert, and the prefill engine is unchanged."
+    source: { label: "vLLM #67793", href: "https://github.com/vllm-project/vllm/pull/67793" }
+    image: "vllm/vllm-openai-rocm:minimax-m31-flash-f3c942d2@sha256:973b4ff9540cc2d546ca716ea441ddbaae6051385c441db22bb0cc1579f45fd0"
+    roles:
+      decode:
+        # Without --quantization-config.moe the NVFP4 experts load as stored.
+        remove_args: ["--quantization-config.moe"]
+        # The NVFP4 MoE rejects fused shared experts at load.
+        env:
+          VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: "0"
+    runbook: |
+      **What changes.** Only the decode engine: its routed experts stay in the checkpoint's
+      NVFP4 format and run on the AITER HIP NVFP4 MoE
+      ([ROCm/aiter#7606](https://github.com/ROCm/aiter/pull/7606), gfx950), and the MXFP8
+      shared expert runs as a separate module. The startup log of the decode engine shows
+      `MiniMax-M3 NVFP4 routed experts: AITER moe_nvfp4`. The prefill engine re-quantizes
+      the experts to MXFP8 as in the baseline. Both engines run the same image.
+
+      **Accuracy.** AIME26 pass@1 over 1P1D with three-token DSpark (sgl-eval, 16 repeats
+      per run, 4 runs per arm, checkpoint revision `c4470d48`), only the decode MoE differing:
+      NVFP4 90.10 +- 0.88, MXFP8 re-quantization 90.00 +- 1.63, MXFP4 re-quantization
+      88.49 +- 1.20. Speculative acceptance length 2.58 / 2.60 / 2.51. GSM8K (5-shot) 0.958.
+
+      **Performance.** 1P1D with seven-token DSpark at synthetic acceptance, random prompts of
+      1k / 8k / 64k tokens, 1024 output tokens (2048 at 64k), concurrency 1-64.
+      Against MXFP8 re-quantization on the decode engine, median ITL is 1.07-1.30x faster and
+      output throughput 1.07-1.29x higher in all 15 cells. Against MXFP4 re-quantization,
+      ITL is 1.06x faster at concurrency 1 and within 3% (0.97-0.99x) at 32-64.
+
+      | Prompt | Concurrency | Median ITL, NVFP4 (ms) | Median ITL, MXFP8 (ms) |
+      | ---: | ---: | ---: | ---: |
+      | 1k | 1 | 7.90 | 9.16 |
+      | 1k | 16 | 18.29 | 23.27 |
+      | 1k | 64 | 39.03 | 45.74 |
+      | 8k | 1 | 8.06 | 8.59 |
+      | 8k | 16 | 16.17 | 18.61 |
+      | 64k | 1 | 8.48 | 9.62 |
+      | 64k | 16 | 19.37 | 24.23 |
+
   h200_agentx:
     label: "AgentX TP8"
     hardware: h200
@@ -1886,7 +2139,9 @@ guide: |
   - `indexer_decode_cp` splits the indexer's decode scoring across the TP ranks
     by context instead of by index head.
   - `--quantization-config.moe mxfp8` re-quantizes the NVFP4 experts to MXFP8 at
-    load for the AITER MoE.
+    load for the AITER MoE. Omit this option to keep the checkpoint's NVFP4
+    expert weights and emulate per-token NVFP4 activations with the default
+    MoE backend selection.
   - With a seven-token DSpark draft (`num_speculative_tokens: 7`),
     `--monokernel` runs draft steps of up to 10 requests as fused FlyDSL
     kernels.
@@ -2011,7 +2266,7 @@ guide: |
   Decode node:
 
   ```bash
-  VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1 \
+  VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0 \
   VLLM_KV_CACHE_LAYOUT=BLHNC VLLM_NIXL_SIDE_CHANNEL_HOST=<D_IP> \
   vllm serve MiniMaxAI/MiniMax-M3.1-Flash \
     -tp 4 \
@@ -2019,7 +2274,6 @@ guide: |
     --block-size 128 \
     --kv-cache-dtype nvfp4 \
     --attention-config '{"indexer_kv_dtype": "nvfp4", "indexer_decode_cp": true}' \
-    --quantization-config.moe mxfp8 \
     --speculative-config '{"method":"dspark","num_speculative_tokens":3,"attention_backend":"TRITON_ATTN","kv_cache_dtype":"fp8","draft_sample_method":"probabilistic"}' \
     --disable-hybrid-kv-cache-manager \
     --port 8200 \
@@ -2031,6 +2285,17 @@ guide: |
   - `VLLM_KV_CACHE_LAYOUT=BLHNC` goes on both nodes. It keeps all layers of a
     block contiguous, so NIXL reads one region per block instead of one per
     layer.
+  - The decode node serves the routed experts in the checkpoint's NVFP4 format
+    on the AITER NVFP4 MoE, so it has no `--quantization-config.moe` and runs
+    the shared expert unfused (`VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0`).
+    This needs an image with vLLM #67793 and an AITER containing
+    `aiter.ops.moe_nvfp4`, such as
+    `vllm/vllm-openai-rocm:minimax-m31-flash-f3c942d2`; run the prefill node on
+    the same image. The prefill node keeps the MXFP8 re-quantization.
+  - Alternatively, the decode node can also re-quantize the experts to MXFP8,
+    as the prefill node does: add `--quantization-config.moe mxfp8` and set
+    `VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1`. Decode is then slower (median
+    ITL 1.07-1.30x higher in the measured PD runs).
   - The prefill node never decodes, so it leaves `indexer_decode_cp` off.
   - The prefill node also offloads KV to host memory
     (`SimpleCPUOffloadConnector`): 560 GiB per rank in 1 GiB HugeTLB pages, so

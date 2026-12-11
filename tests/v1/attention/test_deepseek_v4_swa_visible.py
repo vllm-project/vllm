@@ -844,18 +844,26 @@ def test_v41_flashinfer_mixed_sparse_indices_respect_replay_start():
     assert bounded[1:].cpu().tolist() == rows[1:]
 
 
+def _on_gfx950() -> bool:
+    # vllm.platforms.rocm calls torch.cuda at import time; only import it on ROCm.
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
+
+
 @requires_accelerator
 @pytest.mark.parametrize("rocm", [False, True])
 def test_dspark_noncausal_draft_decode_update_matches_build(rocm):
     """A DSpark draft graph refreshes its non-causal SWA metadata in place
     instead of rebuilding it, so the refresh must match a fresh build. The ROCm
     builder also refreshes the ragged form its decode kernel reads."""
-    from vllm.platforms.rocm import on_gfx950
     from vllm.v1.attention.backends.mla.compressor_utils import (
         get_dspark_swa_index_width,
     )
 
-    if rocm and not (current_platform.is_rocm() and on_gfx950()):
+    if rocm and not _on_gfx950():
         pytest.skip("the ROCm builder updates draft metadata in place on gfx950")
     builder_cls = DeepseekSparseSWAMetadataBuilder
     if rocm:
