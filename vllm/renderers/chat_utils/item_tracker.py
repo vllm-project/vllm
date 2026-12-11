@@ -424,12 +424,13 @@ def _resolve_vision_chunk_items(
                     VisionChunkImage(type="image", image=image_data, uuid=uuid)
                 )
             else:
-                processed_chunks.append(data)  # type: ignore[arg-type]
+                processed_chunks.append(cast(VisionChunk, data))
         elif inner_modality == "video":
             # For video, we may need to split into chunks
             # if processor supports it
             # For now, just wrap as a video chunk placeholder
-            if hasattr(mm_processor, "split_video_chunks") and data is not None:
+            split_video_chunks = getattr(mm_processor, "split_video_chunks", None)
+            if split_video_chunks is not None and data is not None:
                 try:
                     video_uuid = uuid or random_uuid()
                     # video await result is (video_data, video_meta) tuple
@@ -437,7 +438,7 @@ def _resolve_vision_chunk_items(
                         video_data = data[0]
                     else:
                         video_data = data
-                    video_chunks = mm_processor.split_video_chunks(video_data)
+                    video_chunks = split_video_chunks(video_data)
                     for i, vc in enumerate(video_chunks):
                         processed_chunks.append(
                             VisionChunkVideo(
@@ -451,9 +452,9 @@ def _resolve_vision_chunk_items(
                     video_idx += 1
                 except Exception as e:
                     logger.warning("Failed to split video chunks: %s", e)
-                    processed_chunks.append(data)  # type: ignore[arg-type]
+                    processed_chunks.append(cast(VisionChunk, data))
             else:
-                processed_chunks.append(data)  # type: ignore[arg-type]
+                processed_chunks.append(cast(VisionChunk, data))
     return processed_chunks, vision_chunks_uuids
 
 

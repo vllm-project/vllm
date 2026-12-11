@@ -12409,105 +12409,11 @@
         "lineCount": 1
       }
     ],
-    "vllm/renderers/chat_utils/chat_message.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 55,
-        "endColumn": 62,
-        "lineCount": 1
-      }
-    ],
-    "vllm/renderers/chat_utils/item_tracker.py": [
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 40,
-        "endColumn": 44,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-callable",
-        "startColumn": 35,
-        "endColumn": 78,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 44,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 40,
-        "endColumn": 44,
-        "lineCount": 1
-      }
-    ],
-    "vllm/renderers/cohere.py": [
-      {
-        "rule": "not-callable",
-        "startColumn": 13,
-        "endColumn": 28,
-        "lineCount": 1
-      }
-    ],
     "vllm/renderers/hf.py": [
       {
         "rule": "invalid-argument-type",
         "startColumn": 29,
         "endColumn": 36,
-        "lineCount": 1
-      }
-    ],
-    "vllm/renderers/inputs/preprocess.py": [
-      {
-        "rule": "invalid-explicit-return",
-        "startColumn": 15,
-        "endColumn": 34,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-explicit-return",
-        "startColumn": 11,
-        "endColumn": 28,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-explicit-return",
-        "startColumn": 15,
-        "endColumn": 46,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-explicit-return",
-        "startColumn": 11,
-        "endColumn": 40,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-explicit-return",
-        "startColumn": 19,
-        "endColumn": 25,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-explicit-return",
-        "startColumn": 19,
-        "endColumn": 25,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-explicit-return",
-        "startColumn": 19,
-        "endColumn": 25,
-        "lineCount": 1
-      }
-    ],
-    "vllm/renderers/params.py": [
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 19,
-        "endColumn": 34,
         "lineCount": 1
       }
     ],
