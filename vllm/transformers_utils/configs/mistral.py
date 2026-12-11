@@ -228,6 +228,8 @@ def _remap_mistral_quantization_args(config: dict) -> dict:
                     quantization["block_size_out"],
                     quantization["block_size_in"],
                 ]
+                if quantization.get("use_ue8m0_for_qscales"):
+                    config["quantization_config"]["scale_fmt"] = "ue8m0"
         elif (
             str(quantization.get("quant_method", "")).lower().replace("_", "-")
             == "compressed-tensors"
