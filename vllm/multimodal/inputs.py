@@ -388,6 +388,13 @@ class MultiModalFeatureSpec:
     shm_encoder_input_source: int | None = None
     """Input in the same request whose resolved SHM payload the worker can reuse."""
 
+    release_if_unread: bool = True
+    """
+    Whether a request dropped before any worker read `data` releases its
+    shared memory cache reference. `False` when several requests share one
+    reference, as the child requests of `n > 1` do.
+    """
+
     @staticmethod
     def gather_kwargs(features: list["MultiModalFeatureSpec"], keys: set[str]):
         kwargs = defaultdict[str, list[NestedTensors]](list)

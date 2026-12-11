@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Requests dropped before dispatch must release their SHM cache references."""
 
+import asyncio
 import copy
 import multiprocessing
 import queue
 import uuid
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import torch
@@ -25,9 +26,12 @@ from vllm.multimodal.inputs import (
     MultiModalSharedField,
     PlaceholderRange,
 )
-from vllm.v1.engine import EngineCoreRequestType
+from vllm.v1.engine import EngineCoreRequest, EngineCoreRequestType
+from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.engine.llm_engine import LLMEngine
+from vllm.v1.engine.parallel_sampling import share_mm_features
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
@@ -255,7 +259,9 @@ def test_request_aborted_after_dispatch_is_still_read_under_ring_pressure():
             WorkerWrapperBase._apply_mm_cache(worker, step)  # type: ignore
             loaded = step.scheduled_new_reqs[0].mm_features[0].data
             assert loaded is not None
-            assert bool((loaded["pixel_values"].data == 7).all())
+            pixels = loaded["pixel_values"].data
+            assert isinstance(pixels, torch.Tensor)
+            assert bool((pixels == 7).all())
 
         sender._shm_cache.free_unused()
         assert not sender.is_cached_item("victim_hash")  # reclaimable once read
@@ -315,7 +321,7 @@ def test_request_rejected_while_paused_releases_its_features():
 
     assert core._reject_add_while_paused(request)
 
-    core._send_finish_outputs_to_client.assert_called_once()
+    core._send_finish_outputs_to_client.assert_called_once()  # type: ignore[attr-defined]
     assert scheduler.schedule().unread_mm_features == request.mm_features
 
 
@@ -325,13 +331,13 @@ def test_request_rejected_while_paused_with_kv_params_is_released_once():
     scheduler = create_scheduler(model=_MM_MODEL, max_num_seqs=1)
     core = _bare_engine_core(scheduler)
     core.reject_new_requests = True
-    core.add_request = MagicMock()
+    core.add_request = MagicMock()  # type: ignore[method-assign]
     request = _unscheduled_request()
     request.kv_transfer_params = {"remote": "blocks"}
 
     assert core._reject_add_while_paused(request)
 
-    core.add_request.assert_called_once_with(request)
+    core.add_request.assert_called_once_with(request)  # type: ignore[attr-defined]
     assert not scheduler.schedule().unread_mm_features
 
 
@@ -404,3 +410,84 @@ def test_frontend_rejection_releases_only_items_that_were_handed_out():
         ["stored", "stored"]
     )
     processor.renderer.queue_mm_cache_invalidations.assert_called_once()
+
+
+# ---- child requests of n > 1 share one hand-out ----
+
+
+def test_aborted_n_children_do_not_free_an_image_another_request_needs():
+    sender, receivers = _make_caches()
+    try:
+        scheduler = create_scheduler(model=_MM_MODEL, max_num_seqs=1)
+        # Request A (n=3) and request B render the same image: two hand-outs.
+        a_handle, _ = sender.get_and_update_item((_payload_item(7), []), "x")
+        b_handle, _ = sender.get_and_update_item((_payload_item(7), []), "x")
+        (blocker,) = create_requests(1, req_ids=["blocker"])
+        scheduler.add_request(blocker)
+
+        children = _make_requests(3)
+        parent_features = children[0].mm_features
+        parent_features[0].data = a_handle
+        for child in children:
+            child.mm_features = share_mm_features(parent_features)
+            scheduler.add_request(child)
+        request_b = _unscheduled_request("b")
+        request_b.mm_features[0].data = b_handle
+        scheduler.add_request(request_b)
+
+        scheduler.schedule()  # only the blocker fits
+        for child in children:
+            scheduler.finish_requests(child.request_id, RequestStatus.FINISHED_ABORTED)
+        output = scheduler.schedule()
+        for receiver in receivers:
+            worker = SimpleNamespace(mm_receiver_cache=receiver)
+            WorkerWrapperBase._apply_mm_cache(worker, output)  # type: ignore
+
+        for i in range(N_FILLERS):
+            key = f"filler_{i}"
+            item, _ = sender.get_and_update_item((_payload_item(), []), key)
+            if "address" in item:
+                for receiver in receivers:
+                    receiver.get_and_update_item(item, key)
+
+        # B is scheduled only now; its image must still be in the ring.
+        for receiver in receivers:
+            receiver.get_and_update_item(b_handle, "x")
+    finally:
+        _close_caches(sender, receivers)
+
+
+@pytest.mark.parametrize("engine", ["sync", "async"])
+def test_engines_mark_the_features_of_n_children_as_shared(engine):
+    features = _make_requests(1)[0].mm_features
+    request = EngineCoreRequest(
+        request_id="parent",
+        external_req_id="external",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=features,
+        sampling_params=SamplingParams(n=3),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    frontend = MagicMock()
+    frontend.resumable = False
+    frontend.errored = False  # a MagicMock attribute would be truthy
+    frontend.errored = False  # a MagicMock attribute would be truthy
+
+    if engine == "sync":
+        LLMEngine.add_request(frontend, "parent", request, request.sampling_params)
+        sent = [c.args[0] for c in frontend.engine_core.add_request.call_args_list]
+    else:
+        frontend.engine_core.add_request_async = AsyncMock()
+        asyncio.run(
+            AsyncLLM.add_request(frontend, "parent", request, request.sampling_params)
+        )
+        calls = frontend.engine_core.add_request_async.call_args_list
+        sent = [c.args[0] for c in calls]
+
+    assert len(sent) == 3
+    assert not any(f.release_if_unread for r in sent for f in r.mm_features)
+    assert features[0].release_if_unread  # the caller's objects are not mutated
