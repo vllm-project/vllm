@@ -96,6 +96,10 @@ class ECCPUConnector(ECConnectorBase):
         )
 
     # Scheduler-side forwarders.
+    def on_new_request(self, request: "Request") -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_new_request(request)
+
     def bind_encoder_cache_query(
         self, query: Callable[["Request", int], int | None]
     ) -> None:

@@ -90,6 +90,7 @@ class ECTieringScheduler(ECCPUScheduler):
             raise
 
     def on_new_request(self, request: Request) -> None:
+        super().on_new_request(request)
         if self._tiering_manager is None or not self._is_consumer:
             return
         for feature in request.mm_features:

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 import uuid
+from typing import Any
 
 import pytest
 import torch
@@ -9,7 +10,7 @@ import torch
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
-from vllm.config import LoRAConfig
+from vllm.config import LoRAConfig, MultiModalConfig
 from vllm.config.ec_transfer import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
@@ -603,6 +604,37 @@ def test_remote_wait_budget_survives_retries_and_long_steps(monkeypatch, retry):
         assert s.take_unavailable_requests() == ({"r1"} if elapsed > 60 else set())
     assert len(fake.started) == (3 if retry else 1)
     s.shutdown()
+
+
+@pytest.mark.parametrize("reservations", [False, True], ids=["unreserved", "reserved"])
+def test_consumed_occurrence_preserves_wait_budget_of_later_occurrence(
+    monkeypatch, reservations
+):
+    s = _consumer_sched(monkeypatch)
+    s._enable_admission_reservations = reservations
+    session = _FakeSession()
+    s._sessions[("h", 1)] = session
+    now = 1000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    later = _feature("shared", 4)
+    later.mm_position = PlaceholderRange(offset=8, length=4)
+    req = _Request([_feature("shared", 4), later], _params("shared", 4))
+    req.status = RequestStatus.RUNNING
+    try:
+        assert not s.ensure_cache_available(req, 4)
+        assert session.started == ["shared"]
+
+        # Each retry is within the budget on its own. Together they exceed it.
+        retry_interval = sched_mod._ADMIT_DEFER_TIMEOUT_S / 2 + 1
+        for failures in (set(), {req.request_id}):
+            now += retry_interval
+            session._results.retryable.add("shared")
+            s.build_connector_meta(scheduler_output=None)
+            assert not s.ensure_cache_available(req, 4)
+            assert s.take_unavailable_requests() == failures
+        assert session.started == ["shared", "shared"]
+    finally:
+        s.shutdown()
 
 
 def test_retryable_read_re_requests_without_admitting(monkeypatch):
@@ -1590,6 +1622,228 @@ def test_oversized_request_partially_falls_back_and_keeps_remote_only(monkeypatc
         s.shutdown()
 
 
+@pytest.mark.parametrize("local_position", ["first", "later", "consumed"])
+def test_oversized_duplicate_fallback_uses_first_remaining_occurrence(
+    monkeypatch, local_position
+):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions[("h", 1)] = session
+    first = _feature("repeated", 17)
+    remote = _feature("remote", 8)
+    later = _feature("repeated", 17)
+    remote.mm_position = PlaceholderRange(offset=17, length=8)
+    later.mm_position = PlaceholderRange(offset=25, length=17)
+    source = later if local_position == "later" else first
+    source.data = _pixels()
+    req = _Request(
+        [first, remote, later], _params("repeated", 17) | _params("remote", 8)
+    )
+    computed = 17 if local_position == "consumed" else 0
+    try:
+        assert not s.ensure_cache_available(req, computed)
+        if local_position == "first":
+            assert s.take_unavailable_requests() == set()
+            assert req.ec_transfer_params == _params("remote", 8)
+            assert session.started == ["remote"]
+            session._results.completed.add("remote")
+            s.build_connector_meta(scheduler_output=None)
+            assert s.ensure_cache_available(req, computed)
+        else:
+            assert s.take_unavailable_requests() == {req.request_id}
+            assert req.ec_transfer_params == (
+                _params("repeated", 17) | _params("remote", 8)
+            )
+            assert session.started == []
+    finally:
+        s.shutdown()
+
+
+@pytest.mark.parametrize(
+    "next_step", ["processed", "rewound", "rewound-compatible", "late-failure"]
+)
+def test_capacity_fallback_preserves_read_source_for_later_occurrences(
+    monkeypatch, next_step
+):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions[("h", 1)] = session
+    prior = _feature("shared", 12)
+    if next_step == "rewound":
+        prior.data = MultiModalKwargsItem(
+            {
+                "image_grid_thw": MultiModalFieldElem(
+                    torch.tensor([1, 2, 3]), MultiModalSharedField(batch_size=1)
+                )
+            }
+        )
+        prior.is_metadata_only = True
+    local = _feature("shared", 12, data=_pixels())
+    other = _feature("other", 8)
+    later = _feature("shared", 12)
+    local.mm_position = PlaceholderRange(offset=12, length=12)
+    other.mm_position = PlaceholderRange(offset=24, length=8)
+    later.mm_position = PlaceholderRange(offset=32, length=12)
+    announcements = _params("shared", 12) | _params("other", 8)
+    req = _Request([prior, local, other, later], announcements)
+    try:
+        s.on_new_request(req)
+        assert not s.ensure_cache_available(req, 12)
+        assert req.ec_transfer_params == announcements
+        assert session.started == ["other"]
+
+        session._results.completed.add("other")
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(req, 12)
+        assert session.started == ["other"]
+
+        if next_step == "rewound":
+            # The preceding occurrence has incompatible local metadata.
+            assert not s.ensure_cache_available(req, 0)
+            assert s.take_unavailable_requests() == {req.request_id}
+            assert session.started == ["other"]
+        elif next_step == "rewound-compatible":
+            assert s.ensure_cache_available(req, 0)
+            assert s.take_unavailable_requests() == set()
+            assert session.started == ["other"]
+        else:
+            # The local occurrence and the other input are consumed, so there
+            # is now capacity for a READ of the later metadata-only occurrence.
+            assert not s.ensure_cache_available(req, 32)
+            assert session.started == ["other", "shared"]
+            if next_step == "late-failure":
+                session._results.tombstoned.add("shared")
+            else:
+                session._results.completed.add("shared")
+            s.build_connector_meta(scheduler_output=None)
+            assert s.ensure_cache_available(req, 32)
+            assert s.take_unavailable_requests() == set()
+            assert req.ec_transfer_params is not None
+            assert ("shared" in req.ec_transfer_params) == (next_step == "processed")
+    finally:
+        s.shutdown()
+
+
+@pytest.mark.parametrize("case", ["inline", "shm", "fits", "row-mismatch", "metadata"])
+@pytest.mark.parametrize("source_first", [True, False])
+def test_repeat_reuses_compatible_encoder_input(monkeypatch, case, source_first):
+    s = _consumer_sched(monkeypatch)
+    session = _FakeSession()
+    s._sessions[("h", 1)] = session
+    blocks = 12 if case == "fits" else 17
+    source = _pixels()
+    if case == "shm":
+        source = MultiModalKwargsItem(
+            {"address": MultiModalFieldElem(123, MultiModalSharedField(batch_size=1))}
+        )
+    donor = _feature("shared", blocks, data=source)
+    target = _feature("shared", blocks - (case == "row-mismatch"))
+    target.is_metadata_only = True
+    if case == "metadata":
+        target.data = MultiModalKwargsItem(
+            {
+                "image_grid_thw": MultiModalFieldElem(
+                    torch.tensor([1, 2, 3]), MultiModalSharedField(batch_size=1)
+                )
+            }
+        )
+    features = [donor, target] if source_first else [target, donor]
+    features[1].mm_position = PlaceholderRange(
+        offset=blocks + 8, length=features[1].mm_position.length
+    )
+    req = _Request(features, _params("shared", blocks))
+    try:
+        s.on_new_request(req)
+        duplicate = req.mm_features[int(source_first)]
+        assert duplicate.mm_position == target.mm_position
+        if case in ("inline", "fits"):
+            assert duplicate.data is source
+            assert not duplicate.is_metadata_only
+            assert duplicate.encoder_input_is_fallback
+            assert duplicate.skip_mm_cache
+        elif case == "shm":
+            assert duplicate.shm_encoder_input_source == int(not source_first)
+            assert duplicate.data is None
+            assert duplicate.encoder_input_is_fallback
+            assert duplicate.skip_mm_cache
+            assert s._metadata_resolver.has_encoder_input(duplicate)
+        else:
+            assert duplicate is target
+        if case == "fits":
+            assert not s.ensure_cache_available(req, 0)
+            assert session.started == ["shared"]
+            session._results.completed.add("shared")
+            s.build_connector_meta(scheduler_output=None)
+            assert s.ensure_cache_available(req, 0)
+            assert req.ec_transfer_params == _params("shared", blocks)
+    finally:
+        s.shutdown()
+
+
+@pytest.mark.parametrize("remote", ["unannounced", "oversized", "read-failed"])
+@pytest.mark.parametrize("source_first", [True, False])
+def test_repeat_reencodes_after_runner_eviction(monkeypatch, remote, source_first):
+    session = _FakeSession()
+    blocks = 8 if remote == "read-failed" else 17
+    scheduler = _create_ec_scheduler(
+        monkeypatch, session, max_num_batched_tokens=blocks, max_num_seqs=1
+    )
+    scheduler.vllm_config.model_config.multimodal_config = MultiModalConfig(
+        allow_missing_mm_embeddings=True
+    )
+    connector = scheduler.get_ec_connector()
+    assert connector is not None
+    manager = EncoderCacheManager(cache_size=blocks)
+    scheduler.encoder_cache_manager = manager
+    scheduler.max_num_encoder_input_tokens = blocks
+    connector.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    (req,) = create_requests(
+        num_requests=1,
+        num_tokens=2 * blocks + 8,
+        mm_hashes_list=[["shared", "other", "shared"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=0, length=blocks),
+                PlaceholderRange(offset=blocks, length=8),
+                PlaceholderRange(offset=blocks + 8, length=blocks),
+            ]
+        ],
+    )
+    source_id = 0 if source_first else 2
+    for input_id, feature in enumerate(req.mm_features):
+        if input_id == source_id:
+            feature.data = _pixels()
+        else:
+            feature.data = None
+            feature.is_metadata_only = True
+    req.ec_transfer_params = _params("other", 8)
+    if remote != "unannounced":
+        req.ec_transfer_params.update(_params("shared", blocks))
+    try:
+        scheduler.add_request(req)
+        assert not scheduler.schedule().num_scheduled_tokens
+        reads = ["shared", "other"] if remote == "read-failed" else ["other"]
+        assert session.started == reads
+        if remote == "read-failed":
+            session._results.tombstoned.add("shared")
+        session._results.completed.add("other")
+
+        first = scheduler.schedule()
+        assert first.scheduled_encoder_inputs == {req.request_id: [0]}
+        assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 8}
+        assert manager.get_cached_num_encoder_embeds(req, 2) is None
+
+        later = scheduler.schedule()
+        assert later.num_scheduled_tokens == {req.request_id: blocks}
+        assert later.scheduled_encoder_inputs == {req.request_id: [2]}
+        assert (
+            first.scheduled_new_reqs[0].mm_features[2].data is req.mm_features[0].data
+        )
+        assert session.started == reads
+    finally:
+        scheduler.shutdown()
+
+
 def test_oversized_local_item_alone_falls_back_without_waiting(monkeypatch):
     # An item with local input that alone exceeds the region falls back
     # immediately; nothing is fetched and the request never waits.
@@ -1605,6 +1859,101 @@ def test_oversized_local_item_alone_falls_back_without_waiting(monkeypatch):
         assert not s._cache._reservations
     finally:
         s.shutdown()
+
+
+@pytest.fixture(params=["ECCPUConnector", "ECTieringConnector"])
+def local_encode_scheduler(request, monkeypatch, tmp_path):
+    def create(*, enable_p2p=False):
+        def setup_transport(scheduler, config):
+            scheduler._transport = _FakeTransport()
+
+        monkeypatch.setattr(
+            sched_mod,
+            "create_ec_shared_region",
+            lambda config: ECSharedRegion(str(uuid.uuid4()), _N, _BS),
+        )
+        monkeypatch.setattr(ECCPUScheduler, "_setup_nixl", setup_transport)
+        extra_config: dict[str, Any] = {"ec_enable_p2p": enable_p2p}
+        if request.param == "ECTieringConnector":
+            extra_config["secondary_tiers"] = [
+                {
+                    "type": "fs",
+                    "root_dir": str(tmp_path),
+                    # The CPU-capacity boundary cases miss on disk immediately.
+                    "capacity_bytes": (_N - 1) * _BS,
+                }
+            ]
+        config = ECTransferConfig(
+            ec_connector=request.param,
+            ec_role="ec_both",
+            ec_connector_extra_config=extra_config,
+        )
+        config.mm_encoder_output_widths = {"image": _HID}
+        scheduler = create_scheduler(
+            use_ec_connector=config,
+            skip_tokenizer_init=True,
+            max_model_len=64,
+            max_num_batched_tokens=48,
+        )
+        manager = EncoderCacheManager(cache_size=48)
+        scheduler.encoder_cache_manager = manager
+        scheduler.max_num_encoder_input_tokens = 48
+        connector = scheduler.get_ec_connector()
+        assert connector is not None
+        connector.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+        return scheduler
+
+    return create
+
+
+@pytest.mark.parametrize("blocks", [_N, _N + 1])
+def test_local_encode_skips_cpu_save_only_when_embedding_exceeds_region(
+    local_encode_scheduler, blocks
+):
+    scheduler = local_encode_scheduler()
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=24,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=blocks)]],
+    )
+    request.mm_features[0].data = _pixels()
+    try:
+        scheduler.add_request(request)
+        step = scheduler.schedule()
+        assert step.scheduled_encoder_inputs == {request.request_id: [0]}
+        metadata = step.ec_connector_metadata
+        assert isinstance(metadata, ECCPUConnectorMetadata)
+        if blocks == _N:
+            assert len(metadata.saves["image"]) == _N
+        else:
+            assert metadata.saves == {}
+    finally:
+        scheduler.shutdown()
+
+
+def test_repeated_remote_input_gets_local_backup(local_encode_scheduler):
+    scheduler = local_encode_scheduler(enable_p2p=True)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=24,
+        mm_hashes_list=[["image", "image"]],
+        mm_positions=[
+            [PlaceholderRange(offset=0, length=8), PlaceholderRange(offset=8, length=8)]
+        ],
+    )
+    donor, repeated = request.mm_features
+    donor.data = _pixels()
+    repeated.data = None
+    repeated.is_metadata_only = True
+    request.ec_transfer_params = _params("image", 8)
+    try:
+        scheduler.add_request(request)
+        backup = request.mm_features[1]
+        assert backup.data is donor.data
+        assert backup.encoder_input_is_fallback
+    finally:
+        scheduler.shutdown()
 
 
 # ── reset integration (#70949 x admission state) ────────────────────────────

@@ -11,6 +11,7 @@ import heapq
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable
+from dataclasses import replace
 from itertools import count
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +33,7 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
     collect_ec_item_metadata,
 )
 from vllm.logger import init_logger
+from vllm.multimodal.inputs import MultiModalKwargsItem, nested_tensors_equal
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -150,6 +152,9 @@ class ECCPUScheduler:
         self._restored_capacity_waiters: list[tuple[int, str]] = []
         self._waiting_lora_blocked: Callable[[Request], bool] | None = None
         self._waiting_kv_lookup_blocked: set[str] = set()
+        # Bounds of the prefill frontier for an occurrence using local fallback.
+        # Later metadata-only occurrences retain the remote announcement.
+        self._capacity_fallbacks: dict[Request, dict[str, tuple[int, int]]] = {}
         # Per-request clocks survive retries and are cleared on completion.
         self._deferred_since: dict[str, dict[str, float]] = {}
         # Requests needing a remote encoding that will not arrive. Drained by
@@ -319,6 +324,66 @@ class ECCPUScheduler:
     ) -> None:
         self._encoder_cache_query = query
 
+    def on_new_request(self, request: "Request") -> None:
+        """Supply local backup input for repeated metadata-only occurrences."""
+        if not (
+            self._nixl_enabled
+            and self._is_consumer
+            and request.ec_transfer_params
+            and len(request.mm_features) > 1
+        ):
+            return
+
+        sources: dict[tuple[str, str, int], tuple[int, MultiModalKwargsItem]] = {}
+        missing_inputs: list[tuple[int, tuple[str, str, int]]] = []
+        occurrences = Counter(feature.identifier for feature in request.mm_features)
+        for input_id, feature in enumerate(request.mm_features):
+            mm_hash = feature.identifier
+            if occurrences[mm_hash] < 2 or feature.encoder_input_is_fallback:
+                continue
+            rows = feature.mm_position.get_num_embeds()
+            key = (mm_hash, feature.modality, rows)
+            data = feature.data
+            if data is not None and self._metadata_resolver.has_encoder_input(feature):
+                sources.setdefault(key, (input_id, data))
+            elif data is None or "address" not in data:
+                missing_inputs.append((input_id, key))
+
+        for input_id, key in missing_inputs:
+            donor = sources.get(key)
+            if donor is None:
+                continue
+            feature = request.mm_features[input_id]
+            data = feature.data
+            source_id, source = donor
+            is_shm = "address" in source
+            if (
+                not is_shm
+                and data
+                and any(
+                    name not in source
+                    or not nested_tensors_equal(elem.data, source[name].data)
+                    for name, elem in data.items()
+                )
+            ):
+                continue
+            if is_shm:
+                # Resolve the donor once in the worker's SHM cache.
+                request.mm_features[input_id] = replace(
+                    feature,
+                    encoder_input_is_fallback=True,
+                    shm_encoder_input_source=source_id,
+                    skip_mm_cache=True,
+                )
+            else:
+                request.mm_features[input_id] = replace(
+                    feature,
+                    data=source,
+                    is_metadata_only=False,
+                    encoder_input_is_fallback=True,
+                    skip_mm_cache=True,
+                )
+
     @staticmethod
     def _remote_announcement(
         request: "Request", identifier: str
@@ -383,16 +448,27 @@ class ECCPUScheduler:
 
         """
         if not request.ec_transfer_params:
+            self._capacity_fallbacks.pop(request, None)
             self._release_admission(request)
             return True
+        fallbacks = self._capacity_fallbacks.get(request)
+        if fallbacks is not None:
+            for mm_hash, (start, end) in tuple(fallbacks.items()):
+                if not start <= num_computed_tokens < end:
+                    del fallbacks[mm_hash]
+            if not fallbacks:
+                del self._capacity_fallbacks[request]
         if self._enable_admission_reservations and not self._reserve_request(
             request, num_computed_tokens
         ):
             return False
 
+        fallbacks = self._capacity_fallbacks.get(request)
         now = time.monotonic()
         pending = False
         for input_id, feature in enumerate(request.mm_features):
+            if fallbacks is not None and feature.identifier in fallbacks:
+                continue
             try:
                 if not self._admit_item(request, input_id, num_computed_tokens, now):
                     pending = True
@@ -409,11 +485,14 @@ class ECCPUScheduler:
     def _reserve_request(self, request: "Request", num_computed_tokens: int) -> bool:
         """Resolve failed reads and size the remaining inputs before reserving."""
         now = time.monotonic()
+        fallbacks = self._capacity_fallbacks.get(request)
         required: dict[str, int] = {}
         for input_id, feature in enumerate(request.mm_features):
             pos = feature.mm_position
             mm_hash = feature.identifier
             if pos.offset + pos.length <= num_computed_tokens or mm_hash in required:
+                continue
+            if fallbacks is not None and mm_hash in fallbacks:
                 continue
             remote = self._remote_announcement(request, mm_hash)
             if remote is None:
@@ -440,35 +519,56 @@ class ECCPUScheduler:
                     self._release_admission(request)
                     return False
 
-        if sum(required.values()) > self._region.num_blocks:
-            # An item without local input has no fallback, so keep it in the
-            # reservation and fall back the largest fallback-capable items
-            # until the rest fits: rejecting the whole request would also
-            # reject the remote-only items that do fit (e.g. an 8-block
-            # remote-only item next to a 17-block item with local input).
-            features = {f.identifier: f for f in request.mm_features}
+        capacity = self._region.num_blocks
+        required_blocks = sum(required.values())
+        if required_blocks > capacity:
+            # The first remaining occurrence must be able to populate the
+            # encoder cache for any later occurrences of the same hash.
+            features: dict[str, MultiModalFeatureSpec] = {}
+            prior_ends: dict[str, int] = {}
+            later_needs_remote: set[str] = set()
+            for feature in request.mm_features:
+                mm_hash = feature.identifier
+                if mm_hash not in required:
+                    continue
+                pos = feature.mm_position
+                end = pos.offset + pos.length
+                if end <= num_computed_tokens:
+                    prior_ends[mm_hash] = max(prior_ends.get(mm_hash, 0), end)
+                elif mm_hash not in features:
+                    features[mm_hash] = feature
+                elif required[mm_hash] <= capacity and (
+                    feature.encoder_input_is_fallback
+                    or not self._metadata_resolver.has_encoder_input(feature)
+                ):
+                    later_needs_remote.add(mm_hash)
+
+            reason = "its remote encodings exceed the CPU region"
+            remote_only = None
             for mm_hash in sorted(required, key=required.__getitem__, reverse=True):
-                if sum(required.values()) <= self._region.num_blocks:
+                if required_blocks <= capacity:
                     break
                 feature = features[mm_hash]
                 if not self._metadata_resolver.has_encoder_input(feature):
+                    remote_only = feature
                     continue
-                if not self._fail_or_fallback(
-                    request, feature, "its remote encodings exceed the CPU region"
-                ):
-                    return False
-                required.pop(mm_hash)
-            if sum(required.values()) > self._region.num_blocks:
-                # Only remote-only items remain and even they do not fit.
+                if mm_hash in later_needs_remote:
+                    # Defer the READ until the local occurrence has been
+                    # processed. A rewind before a prior occurrence also
+                    # makes the hash eligible for remote admission again.
+                    pos = feature.mm_position
+                    self._capacity_fallbacks.setdefault(request, {})[mm_hash] = (
+                        prior_ends.get(mm_hash, 0),
+                        pos.offset + pos.length,
+                    )
+                    self._clear_remote_wait(request.request_id, mm_hash)
+                else:
+                    self._fail_or_fallback(request, feature, reason)
+                required_blocks -= required.pop(mm_hash)
+            if required_blocks > capacity:
+                assert remote_only is not None
                 self._release_admission(request)
-                for feature in request.mm_features:
-                    if required.pop(
-                        feature.identifier, None
-                    ) is not None and not self._fail_or_fallback(
-                        request, feature, "its remote encodings exceed the CPU region"
-                    ):
-                        return False
-                return True
+                return self._fail_or_fallback(request, remote_only, reason)
         return self._reserve_admission(request, required)
 
     def _reserve_admission(self, request: "Request", required: dict[str, int]) -> bool:
@@ -659,7 +759,7 @@ class ECCPUScheduler:
         pos = feature.mm_position
         mm_hash = feature.identifier
         if pos.offset + pos.length <= num_computed_tokens:
-            self._clear_remote_wait(request.request_id, mm_hash)
+            # Another occurrence of this hash can still be waiting on its READ.
             return True
         entry = self._cache.get(mm_hash)
         if entry is not None and entry.ready:
@@ -941,6 +1041,9 @@ class ECCPUScheduler:
                 get_encoder_output_width(self._vllm_config, feature.modality),
             )
             n_blocks = self._num_blocks(shape)
+            if n_blocks > self._region.num_blocks:
+                # Local encoding can proceed without a CPU cache copy.
+                return
             entry = self._cache.alloc(mm_hash, n_blocks, shape)
             if entry is None and self._publication_pins:
                 counts = Counter(
@@ -1092,6 +1195,7 @@ class ECCPUScheduler:
         self, request: "Request"
     ) -> tuple[bool, "dict[str, Any] | None"]:
         self._release_admission(request)
+        self._capacity_fallbacks.pop(request, None)
         self._waiting_kv_lookup_blocked.discard(request.request_id)
         for feature in request.mm_features:
             self._clear_remote_wait(request.request_id, feature.identifier)
@@ -1169,6 +1273,7 @@ class ECCPUScheduler:
         for request in list(self._admission_claims):
             self._release_admission(request)
         self._capacity_waiters.clear()
+        self._capacity_fallbacks.clear()
         self._waiting_kv_lookup_blocked.clear()
         self.set_waiting_lora_blocked(None)
         self._cache.reset()
@@ -1183,6 +1288,7 @@ class ECCPUScheduler:
         for request in tuple(self._admission_claims):
             self._release_admission(request)
         self._capacity_waiters.clear()
+        self._capacity_fallbacks.clear()
         self._waiting_kv_lookup_blocked.clear()
         self.set_waiting_lora_blocked(None)
         self._pending_saves.clear()

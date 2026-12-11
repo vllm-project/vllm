@@ -3228,15 +3228,17 @@ class Scheduler(SchedulerInterface):
         scheduled_encoder_inputs: dict[str, list[int]],
     ) -> dict[str, dict[int, MultiModalKwargsItem | None]]:
         # Installations (including resume/streaming) replace worker features.
-        # SHM descriptors follow the processor cache's separate ACK protocol;
-        # EngineCore cannot replay their resolved tensors.
+        # SHM descriptors and their aliases retain their worker-side payload;
+        # EngineCore cannot replay the resolved tensors.
         for new_request in new_requests:
             if not new_request.mm_features:
                 continue
             self._pending_encoder_input_ids[new_request.req_id] = {
                 i
                 for i, feature in enumerate(new_request.mm_features)
-                if feature.data is not None and "address" not in feature.data
+                if feature.data is not None
+                and "address" not in feature.data
+                and feature.shm_encoder_input_source is None
             }
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
@@ -3249,11 +3251,13 @@ class Scheduler(SchedulerInterface):
             if not pending and not encoding:
                 continue
             for input_id in encoding:
-                data = request.mm_features[input_id].data
+                feature = request.mm_features[input_id]
+                data = feature.data
                 if (
                     input_id not in pending
                     and data is not None
                     and "address" not in data
+                    and feature.shm_encoder_input_source is None
                 ):
                     # A running request may rewind without being reinstalled.
                     updates.setdefault(req_id, {})[input_id] = data
