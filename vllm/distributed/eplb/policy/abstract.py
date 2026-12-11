@@ -39,8 +39,6 @@ class EplbStats:
 
 @dataclass(slots=True)
 class CovarianceEplbStats(EplbStats):
-    """EPLB stats carrying per-layer 2nd-moment load Gram and active step count."""
-
     expert_load_gram: torch.Tensor
     active_steps: torch.Tensor | None = None
 
