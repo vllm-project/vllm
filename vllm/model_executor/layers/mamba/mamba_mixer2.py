@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-import functools
 import itertools
-from collections.abc import Hashable, Sequence
+from collections.abc import Hashable
 
 import torch
 from torch import nn
@@ -73,7 +72,6 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.parameter import BasevLLMParameter
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
-from vllm.transformers_utils.config import get_safetensors_params_metadata
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -280,66 +278,29 @@ def mamba_v2_sharded_weight_loader(
 MAMBA2_IN_PROJ_SLICES = ("z", "x", "B", "C", "dt")
 
 
-def mamba2_in_proj_group_name(group: Sequence[str]) -> str:
-    """`in_proj` for all slices, else e.g. `x_proj` or `z_B_C_dt_proj`."""
+def _in_proj_group_name(group: tuple[str, ...]) -> str:
     if len(group) == len(MAMBA2_IN_PROJ_SLICES):
         return "in_proj"
     return "_".join(group) + "_proj"
 
 
-@functools.cache
-def _stores_in_proj_slices(
-    model: str, revision: str | None, mixer_name: str
-) -> bool | None:
-    """Whether the checkpoint stores in_proj as one tensor per slice (e.g.
-    `.mixer.x_proj.`); None when its tensor names are unknown."""
-    names = get_safetensors_params_metadata(model, revision=revision)
-    if not names:
-        return None
-    suffixes = [f".{mixer_name}.{name}_proj." for name in MAMBA2_IN_PROJ_SLICES]
-    return any(suffix in name for name in names for suffix in suffixes)
-
-
-def _is_fused_checkpoint(
-    checkpoint: tuple[str, str | None] | None, prefix: str
-) -> bool:
-    """Whether the checkpoint `(model, revision)` is known to store the mixer
-    `prefix`'s in_proj as one tensor."""
-    mixer_name = prefix.rpartition(".")[2]
-    return (
-        checkpoint is not None
-        and _stores_in_proj_slices(*checkpoint, mixer_name) is False
-    )
-
-
-def mamba2_in_proj_groups(
-    quant_config: QuantizationConfig | None,
-    prefix: str,
-    checkpoint: tuple[str, str | None] | None = None,
+def _in_proj_groups(
+    quant_config: QuantizationConfig | None, prefix: str
 ) -> list[tuple[str, ...]]:
-    """Groups the in_proj slices by weight format, so each format runs as one
-    GEMM. Slices can only differ in checkpoints that store them as separate
-    tensors (`z_proj`, `x_proj`, ...); a checkpoint known to store the fused
-    in_proj, e.g. one whose exclusions name a slice, keeps one group."""
+    """Group in_proj slices by weight format, one GEMM per format."""
+    if quant_config is None:
+        return [MAMBA2_IN_PROJ_SLICES]
     groups: dict[Hashable, list[str]] = {}
     for name in MAMBA2_IN_PROJ_SLICES:
-        key = None
-        if quant_config is not None:
-            key = quant_config.get_linear_format(f"{prefix}.{name}_proj")
+        key = quant_config.get_linear_format(f"{prefix}.{name}_proj")
         groups.setdefault(key, []).append(name)
-    if len(groups) > 1 and _is_fused_checkpoint(checkpoint, prefix):
-        return [MAMBA2_IN_PROJ_SLICES]
     return [tuple(group) for group in groups.values()]
 
 
 def mamba2_in_proj_stacked_mapping(
     model: nn.Module, quant_config: QuantizationConfig | None
 ) -> dict[str, tuple[str, int]]:
-    """`WeightsMapper.orig_to_new_stacked` entries that load per-slice in_proj
-    tensors into each mixer's groups, e.g. `.layers.1.mixer.C_proj.` ->
-    (`.layers.1.mixer.B_C_dt_proj.`, 1). Empty for a quant config without
-    per-layer formats, which would load an unquantized slice (e.g. an excluded
-    z_proj) into a quantized in_proj."""
+    """Map per-slice in_proj checkpoint tensors into each mixer's groups."""
     if (
         quant_config is not None
         and type(quant_config).get_linear_format is QuantizationConfig.get_linear_format
@@ -347,7 +308,7 @@ def mamba2_in_proj_stacked_mapping(
         return {}
     return {
         f".{name}.{slice_name}_proj.": (
-            f".{name}.{mamba2_in_proj_group_name(group)}.",
+            f".{name}.{_in_proj_group_name(group)}.",
             index,
         )
         for name, mixer in model.named_modules()
@@ -457,10 +418,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.groups_ssm_state_size = self.n_groups * self.ssm_state_size
         self.conv_dim = intermediate_size + 2 * self.groups_ssm_state_size
 
-        checkpoint = (
-            (model_config.model, model_config.revision) if model_config else None
-        )
-        self.in_proj_groups = mamba2_in_proj_groups(quant_config, prefix, checkpoint)
+        self.in_proj_groups = _in_proj_groups(quant_config, prefix)
         if len(self.in_proj_groups) > 1 and n_groups % self.tp_size != 0:
             raise ValueError(
                 "Mamba2 in_proj slices with different weight formats require the "
@@ -500,7 +458,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
                     use_bias,
                     quant_config,
                     prefix,
-                    checkpoint,
                 )
         else:
             # This is the n_groups == 1 case,
@@ -735,9 +692,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
         bias: bool,
         quant_config: QuantizationConfig | None,
         prefix: str,
-        checkpoint: tuple[str, str | None] | None,
     ) -> None:
-        name = mamba2_in_proj_group_name(group)
+        name = _in_proj_group_name(group)
         if len(group) == 1:
             layer = ColumnParallelLinear(
                 input_size,
@@ -747,17 +703,10 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 prefix=f"{prefix}.{name}",
             )
         else:
-            # When the config gives the group's name a different format from its
-            # slices, register the group so the config resolves it through them.
-            # A fused checkpoint's in_proj resolves by its own name.
-            if (
-                quant_config is not None
-                and quant_config.get_linear_format(f"{prefix}.{name}")
-                != quant_config.get_linear_format(f"{prefix}.{group[0]}_proj")
-                and not (name == "in_proj" and _is_fused_checkpoint(checkpoint, prefix))
-            ):
-                # Copy before adding the group: the mapping can be the model
-                # class's own dict, which configure_quant_config passes by reference.
+            if quant_config is not None and quant_config.get_linear_format(
+                f"{prefix}.{name}"
+            ) != quant_config.get_linear_format(f"{prefix}.{group[0]}_proj"):
+                # Copy first: packed_modules_mapping may be the model class's dict.
                 quant_config.packed_modules_mapping = {
                     **quant_config.packed_modules_mapping,
                     name: [f"{s}_proj" for s in group],
@@ -769,34 +718,32 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 quant_config=quant_config,
                 prefix=f"{prefix}.{name}",
             )
-            # Per-slice checkpoints have no fused-layer convention, so reject
-            # slices quantized with different NVFP4 global scales instead of
-            # running them with the group's max scale.
             layer.requires_shared_weight_global_scale = True
         setattr(self, name, layer)
 
     def _project_in(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns the gate (`z`) and the conv + SSM input. The SSM input is
-        either the fused in_proj output (`z` included, which the custom op
-        skips) or `x, B, C, dt` alone, so `z` is never copied."""
+        """Return gate (`z`) and conv + SSM input (`in_proj` or `x, B, C, dt`)."""
         if len(self.in_proj_groups) == 1:
             projected_states = self.in_proj(hidden_states)[0]
             gate = projected_states[..., : self.tped_intermediate_size]
             return gate, projected_states
         slices: dict[str, torch.Tensor] = {}
-        outputs: dict[tuple[str, ...], torch.Tensor] = {}
-        for group in self.in_proj_groups:
-            layer = getattr(self, mamba2_in_proj_group_name(group))
-            outputs[group], _ = layer(hidden_states)
-            sizes = layer.output_partition_sizes
-            slices.update(zip(group, outputs[group].split(sizes, dim=-1)))
+        ssm_in: torch.Tensor | None = None
         rest = MAMBA2_IN_PROJ_SLICES[1:]
-        if rest in outputs:
-            # x, B, C and dt come out of one GEMM, already in row order.
-            return slices["z"], outputs[rest]
-        return slices["z"], torch.cat([slices[name] for name in rest], dim=-1)
+        for group in self.in_proj_groups:
+            layer = getattr(self, _in_proj_group_name(group))
+            out, _ = layer(hidden_states)
+            if group == rest:
+                ssm_in = out
+            else:
+                slices.update(
+                    zip(group, out.split(layer.output_partition_sizes, dim=-1))
+                )
+        if ssm_in is None:
+            ssm_in = torch.cat([slices[name] for name in rest], dim=-1)
+        return slices["z"], ssm_in
 
     def forward(
         self,

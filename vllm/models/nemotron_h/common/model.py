@@ -848,8 +848,7 @@ class NemotronHForCausalLM(
         self.model = NemotronHModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        # Checkpoints may store in_proj as one tensor per slice. The mixers load
-        # them only when TP splits the groups; otherwise in_proj is replicated.
+        # Load per-slice in_proj tensors when TP divides n_groups.
         if config.n_groups % get_tensor_model_parallel_world_size() == 0:
             stacked = mamba2_in_proj_stacked_mapping(self.model, self.quant_config)
             assert self.hf_to_vllm_mapper is not None
