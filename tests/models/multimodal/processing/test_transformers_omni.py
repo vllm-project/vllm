@@ -98,7 +98,6 @@ def test_omni_multimodal_processor(model_id):
     ids = torch.tensor(result["prompt_token_ids"])
     for modality in mm_data:
         (placeholder,) = result["mm_placeholders"][modality]
-        assert placeholder.is_embed is not None
         span = ids[placeholder.offset : placeholder.offset + placeholder.length]
         assert span[placeholder.is_embed].eq(info._get_placeholder_id(modality)).all()
         assert len(result["mm_kwargs"][modality]) == 1

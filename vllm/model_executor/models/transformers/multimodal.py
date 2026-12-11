@@ -21,6 +21,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import cached_property
+from itertools import compress
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -205,6 +206,14 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         if split > 0 and empty[split:] == tokenizer_ids and nonempty[:split] == prefix:
             return prefix
         return []
+
+    @cached_property
+    def _non_special_added_ids(self) -> set[int]:
+        """Added tokens that aren't special, which the tokenizer splits out of the text
+        before anything else."""
+        tokenizer = self.get_tokenizer()
+        added_ids = set(tokenizer.get_added_vocab().values())
+        return added_ids - set(tokenizer.all_special_ids)
 
     def _get_placeholder_ids(self, modality: str) -> list[int]:
         token = getattr(self.get_hf_processor(), f"{modality}_token")
@@ -999,14 +1008,15 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         token_ids, result, placeholders = (
             super()._apply_token_matches_with_placeholders(token_ids, mm_prompt_updates)
         )
-        # Since our replacement can insert "\n\n" next to "\n" tokens, we have to
-        # combine them to be consistent with the output of the tokenizer
+        # The HF processor tokenizes each expansion with the text around it, so added
+        # tokens that meet at an item's edge can merge (e.g. Gemma 3's "\n\n" and "\n")
         tokenizer = self.info.get_tokenizer()
-        added_ids = set(tokenizer.get_added_vocab().values())
-        added_ids -= set(tokenizer.all_special_ids)
         items = [p for ps in placeholders.values() for p in ps]
+        embed_ids = set[int]()
         for p in items:
-            added_ids -= set(torch.tensor(p.tokens)[p.is_embed].tolist())
+            assert p.is_embed is not None
+            embed_ids.update(compress(p.tokens, p.is_embed.tolist()))
+        added_ids = self.info._non_special_added_ids - embed_ids
         runs = set[tuple[int, int]]()
         for edge in {i for p in items for i in (p.start_idx, p.start_idx + p.length)}:
             start = end = edge
@@ -1016,9 +1026,8 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
                 end += 1
             runs.add((start, end))
         for start, end in sorted(runs, reverse=True):
-            run = tokenizer.encode(
-                tokenizer.decode(token_ids[start:end]), add_special_tokens=False
-            )
+            text = tokenizer.decode(token_ids[start:end])
+            run = cached_encode(tokenizer, text, add_special_tokens=False)
             if run == token_ids[start:end]:
                 continue
             token_ids[start:end] = run
