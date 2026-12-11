@@ -1257,8 +1257,11 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
             explicitly_destroy=True,
         )
 
-    def _check_gin_support(self, group) -> None:
-        from vllm.utils.nccl import query_nccl_gin_type
+    def _check_gin_support(self, group, *, railed: bool, require_gdaki: bool) -> None:
+        from vllm.distributed.device_communicators.pynccl_wrapper import (
+            NCCL_GIN_TYPE_GDAKI,
+        )
+        from vllm.utils.nccl import query_nccl_comm_properties
 
         # ProcessGroupNCCL creates communicators lazily. Initialize this exact
         # group before querying so a null comm pointer is not mistaken for
@@ -1269,14 +1272,19 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
         if os.environ.get("EP_DISABLE_GIN", "0") != "0":
             return
 
-        gin_type = query_nccl_gin_type(
-            group, railed=envs.VLLM_DEEPEP_V2_ALLOW_HYBRID_MODE
-        )
-        if gin_type is None:
+        props = query_nccl_comm_properties(group)
+        if props is None:
             raise RuntimeError(
                 "DeepEPv2 communicator properties query failed; "
                 "networking capability could not be determined."
             )
+        if require_gdaki and not props.ginSupport[NCCL_GIN_TYPE_GDAKI]:
+            raise RuntimeError(
+                "DeepEP v2 EPBuffer requires the NCCL GIN GDAKI transport. "
+                "For a single NVLink domain, set EP_DISABLE_GIN=1. "
+                "See tools/ep_kernels/README.md for requirements."
+            )
+        gin_type = props.railedGinType if railed else props.ginType
         if gin_type == 0:
             raise RuntimeError(
                 "DeepEPv2 requires NCCL GIN (GPU-Initiated Networking). "
@@ -1288,12 +1296,16 @@ class DeepEPV2All2AllManager(All2AllManagerBase):
     def get_handle(self, kwargs):
         num_experts = kwargs.pop("num_experts", 256)
         buffer_kwargs = self._make_all2all_kwargs(**kwargs)
-        if not self._gin_checked:
-            self._check_gin_support(buffer_kwargs["group"])
-            self._gin_checked = True
-        logger.debug("DeepEP v2 all2all args %s", buffer_kwargs)
         buffer_class = get_deep_ep_v2_buffer_class()
         assert buffer_class is not None, deep_ep_v2_unavailable_reason()
+        if not self._gin_checked:
+            self._check_gin_support(
+                buffer_kwargs["group"],
+                railed=buffer_kwargs["allow_hybrid_mode"],
+                require_gdaki=buffer_class.__name__ == "EPBuffer",
+            )
+            self._gin_checked = True
+        logger.debug("DeepEP v2 all2all args %s", buffer_kwargs)
         handle: Any = self.handle_cache.get_or_create(buffer_kwargs, buffer_class)
         if self._num_sms is None:
             self._num_sms = handle.get_theoretical_num_sms(

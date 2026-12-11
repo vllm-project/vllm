@@ -49,7 +49,11 @@ Its build initializes DeepJIT and skips NVSHMEM setup. It requires:
 * PyTorch 2.10 or newer with CUDA support
 * NCCL 2.32.3 or newer
 * NVLink for intranode communication
-* RDMA networking for internode communication
+* RDMA networking with NCCL GIN GDAKI support for internode communication
+
+For EFA GDA deployments, use DeepEP 2.1 with NCCL 2.31 or newer.
+For a deployment within one NVLink domain, set `EP_DISABLE_GIN=1` to use the
+NVLink transport.
 
 For elfutils headers in a user-managed directory, add its `include` directory
 to `CPLUS_INCLUDE_PATH` before building. If you use a separate GCC installation,
@@ -121,8 +125,8 @@ TORCH_CUDA_ARCH_LIST="10.0" bash tools/ep_kernels/install_python_libraries.sh
 To build DeepEP 2.6, append
 `--deepep-ref 7131f4b54a0cd354e41a879fae57830678583099` to either command.
 The installer uses the buffer API to select NVSHMEM and the NCCL requirement.
-It applies the vendored GIN barrier and CUDA 13.5 symbol-parser patches only to
-the default DeepEP 2.1 pin.
+It applies the corresponding GIN barrier patch for either pinned revision.
+The CUDA 13.5 symbol-parser patch applies to the default DeepEP 2.1 pin.
 
 The Docker image builds the default DeepEP 2.1 commit. To use DeepEP 2.6,
 pass `--build-arg DEEPEP_COMMIT_HASH=7131f4b54a0cd354e41a879fae57830678583099`

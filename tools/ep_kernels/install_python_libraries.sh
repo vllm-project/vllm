@@ -11,6 +11,7 @@ CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 # Pinned in full: an abbreviated hash is not a ref, so a consumer that
 # fetches the pin directly ("git fetch origin <sha>") cannot resolve it.
 DEEPEP_V2_1_REF="a56d6156febcd9976e55adc85b5155bfac9f28f8"
+DEEPEP_V2_6_REF="7131f4b54a0cd354e41a879fae57830678583099"
 DEEPEP_COMMIT_HASH=${DEEPEP_COMMIT_HASH:-"$DEEPEP_V2_1_REF"}
 PATCHES_DIR=${PATCHES_DIR:-"$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/patches"}
 NVSHMEM_VER_SPECIFIED=0
@@ -128,6 +129,17 @@ clone_repo() {
     fi
 }
 
+apply_deepep_patch() {
+    local patch_file="$PATCHES_DIR/$1"
+    local description=$2
+    if patch --batch --force --reverse --dry-run -p1 > /dev/null 2>&1 < "$patch_file"; then
+        echo "$description is already applied."
+    elif ! patch --batch -p1 < "$patch_file"; then
+        echo "ERROR: Failed to apply $description; aborting build." >&2
+        exit 1
+    fi
+}
+
 cd "$WORKSPACE"
 
 clone_repo \
@@ -206,30 +218,28 @@ fi
 
 cd DeepEP
 
-if [[ "$DEEPEP_API" == "ElasticBuffer" ]]; then
-    # Upstream supplies the NVLink fence, but completion still signals only QP 0.
-    # Cover every context carrying RDMA puts until upstream provides that ordering.
-    # Apply only to the pinned source revision; skip loudly on any other ref.
-    deepep_head=$(git rev-parse HEAD)
-    if [[ "$deepep_head" != "$DEEPEP_V2_1_REF" ]]; then
-        echo "WARNING: Skipping DeepEP GIN barrier data-visibility patch: HEAD is $deepep_head, expected $DEEPEP_V2_1_REF." >&2
-    elif patch --batch --force --reverse --dry-run -p1 \
-        < "${PATCHES_DIR}/deepep-gin-barrier-data-visibility.patch" > /dev/null 2>&1; then
-        echo "DeepEP GIN barrier data-visibility patch is already applied."
-    elif ! patch --batch -p1 < "${PATCHES_DIR}/deepep-gin-barrier-data-visibility.patch"; then
-        echo "ERROR: Failed to apply DeepEP GIN barrier data-visibility patch; aborting build." >&2
-        exit 1
-    fi
+# Cover every context carrying RDMA puts, using the patch for this exact pin.
+deepep_head=$(git rev-parse HEAD)
+case "$deepep_head" in
+    "$DEEPEP_V2_1_REF")
+        apply_deepep_patch deepep-gin-barrier-data-visibility.patch \
+            "DeepEP GIN barrier data-visibility patch"
+        ;;
+    "$DEEPEP_V2_6_REF")
+        apply_deepep_patch deepep-v2.6-gin-barrier-data-visibility.patch \
+            "DeepEP GIN barrier data-visibility patch"
+        ;;
+    *)
+        echo "WARNING: Skipping DeepEP GIN barrier data-visibility patch: no patch for HEAD $deepep_head." >&2
+        ;;
+esac
 
+if [[ "$DEEPEP_API" == "ElasticBuffer" ]]; then
     # CUDA 13.5 cuobjdump emits FUNC/ENTRY instead of STT_FUNC/STO_ENTRY.
-    if [[ "$deepep_head" != "$DEEPEP_V2_1_REF" ]]; then
+    if [[ "$deepep_head" == "$DEEPEP_V2_1_REF" ]]; then
+        apply_deepep_patch deepep-cuda135-symbol-parser.patch "DeepEP CUDA symbol-parser patch"
+    else
         echo "WARNING: Skipping DeepEP CUDA symbol-parser patch: HEAD is $deepep_head, expected $DEEPEP_V2_1_REF." >&2
-    elif patch --batch --force --reverse --dry-run -p1 \
-        < "${PATCHES_DIR}/deepep-cuda135-symbol-parser.patch" > /dev/null 2>&1; then
-        echo "DeepEP CUDA symbol-parser patch is already applied."
-    elif ! patch --batch -p1 < "${PATCHES_DIR}/deepep-cuda135-symbol-parser.patch"; then
-        echo "ERROR: Failed to apply DeepEP CUDA symbol-parser patch; aborting build." >&2
-        exit 1
     fi
 
     # DeepEP CUDA 13 patch

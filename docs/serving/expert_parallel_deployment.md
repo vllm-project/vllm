@@ -22,12 +22,11 @@ DeepEP after changing that version.
 
 ### DeepEP GIN barrier patch diagnostics
 
-`tools/ep_kernels/install_python_libraries.sh` automatically applies the GIN
-barrier visibility patch to pinned DeepEP 2.1 (`a56d6156`). It reports when the patch
-is already applied, warns when it skips the patch on a different ElasticBuffer
-revision, and aborts the build if application fails. Use a fresh build
-workspace before retrying a failed application. DeepEP 2.6 uses its own GIN
-completion ordering.
+`tools/ep_kernels/install_python_libraries.sh` applies the GIN barrier
+visibility patch for pinned DeepEP 2.1 (`a56d6156`) and DeepEP 2.6 (`7131f4b`).
+It reports when the patch is already applied, warns when it skips a different
+revision, and aborts the build if application fails. Use a fresh build workspace
+before retrying a failed application.
 
 ### Backend Selection Guide
 

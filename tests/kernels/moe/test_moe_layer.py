@@ -80,6 +80,7 @@ from vllm.utils.import_utils import (
     has_nixl_ep,
 )
 from vllm.utils.math_utils import cdiv, next_power_of_2
+from vllm.utils.nccl import query_nccl_comm_properties
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.worker.workspace import (
@@ -1817,6 +1818,15 @@ def _parallel_worker(
 ) -> None:
     set_random_seed(7)
     is_logging_rank = pgi.rank == 0
+
+    if vllm_config.parallel_config.all2all_backend == "deepep_v2":
+        device_group = get_ep_group().device_group
+        probe = torch.zeros(1, device=pgi.device)
+        torch.distributed.all_reduce(probe, group=device_group)
+        props = query_nccl_comm_properties(device_group)
+        assert props is not None, "Could not query the DeepEP NCCL communicator"
+        if props.nLsaTeams == 1:
+            os.environ["EP_DISABLE_GIN"] = "1"
 
     total = 0
     passed = 0
