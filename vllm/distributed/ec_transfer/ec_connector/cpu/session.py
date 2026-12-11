@@ -283,6 +283,7 @@ class ProducerSession:
         # Key: "{consumer_session_id}:{mm_hash}" — matches the NIXL notif_msg exactly,
         # so completion notification lookup is a direct dict pop with no parsing.
         self._active_xfers: dict[str, ProducerXfer] = {}
+        self._granting = True
 
         self._req_decoder = msgspec.msgpack.Decoder(XferReq)
         self._req_encoder = msgspec.msgpack.Encoder()
@@ -292,6 +293,10 @@ class ProducerSession:
             self._cache.unpin(xfer.mm_hash)  # release any still-held pins
         self._active_xfers.clear()
         self._transport.close()
+
+    def stop_granting(self) -> None:
+        """Refuse new read grants; existing ones still complete or time out."""
+        self._granting = False
 
     def poll_step(self) -> None:
         """Drain the transport without blocking and process what arrived."""
@@ -315,6 +320,9 @@ class ProducerSession:
         self._sweep_timeouts()
 
     def _grant_or_nack(self, req: XferReq) -> XferAck:
+        if not self._granting:
+            # The consumer computes locally on a miss.
+            return XferAck(mm_hash=req.mm_hash, status=XferStatus.NACK_MISSING)
         if req.connector_version != EC_CONNECTOR_VERSION:
             logger.warning(
                 "EC Connector: incompatible version for mm_hash=%s", req.mm_hash
