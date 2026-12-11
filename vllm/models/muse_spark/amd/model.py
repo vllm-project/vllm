@@ -610,7 +610,7 @@ class MuseSparkMoE(nn.Module, WeightReloadValidator):
             placeholder,
             usp.gather_bytes(a1, shard).view(torch.float4_e2m1fn_x2),
             usp.gather_bytes(a1_scale, shard).view(torch.float8_e8m0fnu),
-            self._split_replicas(shard),
+            replicas=self._split_replicas(shard),
         )
         return placeholder
 
