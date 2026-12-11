@@ -392,6 +392,7 @@ class OnlineDerenderer:
                     ),
                     stop_reason=stop_reason,
                     token_ids=choice.token_ids if return_token_ids else None,
+                    routed_experts=choice.routed_experts,
                 )
             )
 
@@ -1189,6 +1190,7 @@ class OnlineDerenderer:
                         ),
                         token_ids=choice.token_ids if return_token_ids else None,
                         prompt_logprobs=prompt_logprobs,
+                        routed_experts=choice.routed_experts,
                     )
                 )
                 total_completion_tokens += len(choice.token_ids)
