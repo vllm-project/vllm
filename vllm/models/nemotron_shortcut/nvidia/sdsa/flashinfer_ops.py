@@ -33,7 +33,7 @@ _REQUIRED: dict[str, tuple[str, ...]] = {
     "vllm.vllm_flash_attn.cute.interface": ("_flash_attn_fwd",),
     "vllm.vllm_flash_attn.cute.utils": ("ssa_to_scalar",),
 }
-_HOPPER_REQUIRED = {
+_HOPPER_REQUIRED: dict[str, tuple[str, ...]] = {
     "flashinfer.sdsa": _REQUIRED["flashinfer.sdsa"],
     "flashinfer.token_sparse": ("group_union_masks",),
     "flashinfer.topk_varlen.kernels.gvr2_topk_host": ("run_varlen", "workspace_bytes"),
