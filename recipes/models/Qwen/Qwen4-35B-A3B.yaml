@@ -164,7 +164,7 @@ variants:
     model_id: "hygon/Qwen4-35B-A3B-channel-w8a8-slimquant"
     hub: modelscope
     precision: int8
-    label: "W8A8 SlimQuant"
+    label: "W8A8 (HYGON)"
     # GPU tensors: 59,828,309,496 - 21,120,473,088 host bytes; x 1.2, rounded up.
     vram_minimum_gb: 47
     description: "Hygon SlimQuant W8A8 checkpoint on ModelScope with host-resident INT8 N-gram tables"
@@ -173,7 +173,7 @@ variants:
     tp: 1
     hardware_overrides:
       bw1100:
-        docker_image: "harbor.sourcefind.cn:5443/hcu/admin/base/custom:vllm0.33.0-dtk2610-qwen4-35b-a3b-channel-w8a8-slimquant"
+        docker_image: "harbor.sourcefind.cn:5443/hcu/admin/base/custom:vllm0.33.0-dtk2610-qwen4-35b-a3b-channel-w8a8-slimquant-1210"
         docker_entrypoint: vllm
         docker_serve_command: serve
         docker_run:
@@ -188,14 +188,8 @@ variants:
           - "qwen4"
           - "--worker-extension-cls"
           - "hcu_vllm_das.qwen4.worker_quant_audit.QuantizationAuditWorker"
-          - "--host"
-          - "0.0.0.0"
-          - "--port"
-          - "8000"
           - "--gpu-memory-utilization"
           - "0.85"
-          - "--max-model-len"
-          - "auto"
           - "--max-num-batched-tokens"
           - "8192"
           - "--max-num-seqs"
