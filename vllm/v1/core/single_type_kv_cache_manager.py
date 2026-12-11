@@ -886,6 +886,11 @@ class SingleTypeKVCacheManager(ABC):
     def new_step_starts(self) -> None:
         self.block_pool.new_step_starts()
 
+    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
+        """Whether a hit must wait a step because this step's forward fills
+        a block this group cannot read in the same step."""
+        return False
+
 
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
@@ -1096,6 +1101,12 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         """Left out of prefix caching without a replay window of its own:
         another group's bounded replay recomputes enough tokens to rebuild it
         (e.g. the DeepSeek-V4 compressor states under the SWA replay)."""
+        same_step_hits: bool = True
+        """Whether a request may hit blocks that a request scheduled earlier
+        in the same step fills in this step's forward. Attention can: a layer
+        writes its KV in one launch and reads it in a later one. A state one
+        launch both writes and reads across requests (Inkling's short-conv
+        taps) cannot: such a request waits a step, as with Mamba."""
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
@@ -1165,6 +1176,72 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         params = self.manager_config.params
         assert isinstance(params, SlidingWindowManager.Params)
         self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
+        self.same_step_hits = params.same_step_hits
+        self.cached_block_ids_this_step: set[int] = set()
+
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        num_cached_before = self.num_cached_block.get(request.request_id, 0)
+        super().cache_blocks(
+            request,
+            num_tokens,
+            retention_interval,
+            replay_boundaries=replay_boundaries,
+        )
+        if self.same_step_hits:
+            return
+        num_cached_after = self.num_cached_block.get(request.request_id, 0)
+        if num_cached_after <= num_cached_before:
+            return
+        blocks = self.req_to_blocks[request.request_id]
+        for block in blocks[num_cached_before:num_cached_after]:
+            if not block.is_null and block.block_hash is not None:
+                self.cached_block_ids_this_step.add(block.block_id)
+
+    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
+        if not self.cached_block_ids_this_step or not new_computed_blocks:
+            return False
+        for block in reversed(new_computed_blocks):
+            if block.is_null:
+                break
+            if block.block_id in self.cached_block_ids_this_step:
+                return True
+        return False
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        if self.defers_hit(new_computed_blocks):
+            # Backstop for direct allocate_slots callers that bypass the
+            # scheduler's defers_hit check.
+            return self.block_pool.num_gpu_blocks + 1
+        return super().get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+        )
+
+    def new_step_starts(self) -> None:
+        self.cached_block_ids_this_step.clear()
 
     @classmethod
     def find_longest_cache_hit(
