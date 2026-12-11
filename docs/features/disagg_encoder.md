@@ -112,12 +112,13 @@ hit, and a connector may report a longer tail to recompute. For prompt
 logprobs or requests that skip prefix-cache reads, use E+PD so the worker
 recomputing the prompt can load the embeddings.
 
-To distribute media in one request across multiple E instances, set the
-corresponding `--image-fanout-token-id`, `--audio-fanout-token-id`, or
-`--video-fanout-token-id` to the model's unexpanded marker ID. For example,
-Qwen3-VL uses `151655` for images, and Qwen2.5-Omni uses `151646` for audio
-and `151656` for video. The model's processor must declare that it can
-expand the marker independently. The proxy batches images sent to the same
+To distribute media in one request across multiple E instances, explicitly
+enable fan-out with `--image-fanout-token-id`, `--audio-fanout-token-id`, or
+`--video-fanout-token-id`. Set a marker only when every encoder in the pool
+uses the same model and processing settings and the modality expands
+identically in isolation and in the full prompt. For example, Qwen3-VL
+uses `151655` for images, and Qwen2.5-Omni uses `151646` for audio and
+`151656` for video. The proxy batches images sent to the same
 E, but sends each audio clip or video intact in its own subrequest. It
 reassembles results in input order, including repeated media. An audio
 track extracted from a video stays with that video's fragment. Mixed

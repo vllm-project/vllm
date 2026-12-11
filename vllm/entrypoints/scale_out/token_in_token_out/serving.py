@@ -371,13 +371,11 @@ class ServingTokens(GenerateBaseServing):
                 return self.create_error_response(
                     "encode_media_fragment requires return_prompt_features."
                 )
-            processor = self.renderer.get_mm_processor()
-            marker = processor.get_independent_mm_token_id(fragment)
             parts = request.content_parts or []
             fragment_mm_config = self.model_config.get_multimodal_config()
             if (
-                marker is None
-                or request.token_ids != [marker] * len(parts)
+                len(request.token_ids) != len(parts)
+                or len(set(request.token_ids)) != 1
                 or any(
                     part.get("type") not in _FRAGMENT_PART_TYPES[fragment]
                     for part in parts
@@ -494,7 +492,16 @@ class ServingTokens(GenerateBaseServing):
         except (OverflowError, TypeError, ValueError) as e:
             return self.create_error_response(e)
 
-        engine_input = await self.build_engine_input(request, mm_reservations)
+        try:
+            engine_input = await self.build_engine_input(request, mm_reservations)
+        except PromptUpdateMismatchError:
+            if not fragment:
+                raise
+            return self.create_error_response(
+                "The model could not expand the media fragment markers.",
+                err_type="MediaFragmentUnsupported",
+                status_code=HTTPStatus.NOT_IMPLEMENTED,
+            )
 
         if request.return_prompt_features:
             parser = self.renderer.get_mm_processor().info.data_parser

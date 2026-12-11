@@ -1347,11 +1347,6 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
 class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo]):
     per_video_kwargs = QWEN3_VL_PER_VIDEO_KWARGS
 
-    def get_independent_mm_token_id(self, modality: str) -> int | None:
-        if modality == "image":
-            return self.info.get_hf_config().image_token_id
-        return None
-
     def _resolve_per_video_kwargs(
         self, kwargs: Mapping[str, object]
     ) -> Mapping[str, object]:

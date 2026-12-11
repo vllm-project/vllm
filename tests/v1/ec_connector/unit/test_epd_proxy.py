@@ -131,6 +131,7 @@ def test_generate_splice_preserves_source_order_and_duplicate_hash(modality):
             "partial-push",
             "duplicate-nixl",
             "missing-nixl",
+            "no-fanout-marker",
         ]
     ]
     + [("audio", 200), ("video", 200)],
@@ -218,8 +219,9 @@ async def test_generate_proxy_hands_d_only_kv(
     await runner.setup()
     try:
         await web.TCPSite(runner, "127.0.0.1", unused_tcp_port).start()
+        markers = {} if fragment_status == "no-fanout-marker" else {modality: 9}
         app = build_app(
-            EPDProxyConfig(probe_interval=0, media_fanout_token_ids={modality: 9})
+            EPDProxyConfig(probe_interval=0, media_fanout_token_ids=markers)
         )
         async with (
             app.router.lifespan_context(app),
@@ -267,9 +269,18 @@ async def test_generate_proxy_hands_d_only_kv(
         await runner.cleanup()
 
     stages = [stage for stage, _ in calls]
-    assert set(stages[:2]) == {"e0", "e1"}
-    assert all(b["encode_media_fragment"] == modality for _, b in calls[:2])
-    assert sorted(len(b["content_parts"]) for _, b in calls[:2]) == [1, len(keys) - 1]
+    if fragment_status == "no-fanout-marker":
+        assert stages == ["e0", "p", "d"]
+        first = calls[0][1]
+        assert first["token_ids"] == prompt_ids
+        assert "encode_media_fragment" not in first
+    else:
+        assert set(stages[:2]) == {"e0", "e1"}
+        assert all(b["encode_media_fragment"] == modality for _, b in calls[:2])
+        assert sorted(len(b["content_parts"]) for _, b in calls[:2]) == [
+            1,
+            len(keys) - 1,
+        ]
     if mooncake:
         unused_ids = [
             f"{body['ec_transfer_params']['transfer_id_prefix']}:{i}"
@@ -304,7 +315,8 @@ async def test_generate_proxy_hands_d_only_kv(
         assert calls[3][1]["kv_transfer_params"]["handoff"] == 1
     else:
         assert response.json()["choices"] == [{"token_ids": [42]}]
-        assert len(stages) == (5 if fragment_status in (501, "batch-gap") else 4)
+        if fragment_status != "no-fanout-marker":
+            assert len(stages) == (5 if fragment_status in (501, "batch-gap") else 4)
     assert stages[-2:] == ["p", "d"]
     prefill, decode = calls[-2][1], calls[-1][1]
     if raw_prefill:

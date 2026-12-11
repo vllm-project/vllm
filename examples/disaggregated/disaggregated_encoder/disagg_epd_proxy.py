@@ -320,6 +320,7 @@ class EPDProxyConfig:
     probe_timeout: float = 2.0
     fail_threshold: int = 3
     evicted_ttl: float = 900.0
+    # A configured marker opts that model and modality into independent expansion.
     media_fanout_token_ids: dict[str, int] = field(default_factory=dict)
     enable_per_video_kwargs_slicing: bool = False
 
@@ -2166,7 +2167,10 @@ if __name__ == "__main__":
         parser.add_argument(
             f"--{modality}-fanout-token-id",
             type=int,
-            help=f"Unexpanded {modality} marker ID for Generate fan-out.",
+            help=(
+                f"Opt into Generate fan-out for {modality} using this unexpanded "
+                "marker ID. The served model must expand these items independently."
+            ),
         )
     parser.add_argument(
         "--dynamic-registration",

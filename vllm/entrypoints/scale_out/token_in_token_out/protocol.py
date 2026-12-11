@@ -407,7 +407,7 @@ class GenerateRequest(BaseModel):
     encode_media_fragment: Literal["image", "audio", "video"] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
-    """Modality of the independent markers in an encoder fan-out fragment."""
+    """Modality of a marker-only fragment supplied by a fan-out coordinator."""
 
     output_mode: OutputMode = Field(
         default="tokens",

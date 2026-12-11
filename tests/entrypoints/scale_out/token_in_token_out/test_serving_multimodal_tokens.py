@@ -18,6 +18,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
+import numpy as np
 import pytest
 import pytest_asyncio
 import torch
@@ -30,7 +31,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
     encode_mm_kwargs_item,
 )
 from vllm.multimodal.inputs import MultiModalBatchedField, MultiModalKwargsItem
-from vllm.multimodal.utils import encode_image_url
+from vllm.multimodal.utils import encode_image_url, encode_video_url
 
 MODEL_NAME = "Qwen/Qwen3-VL-2B-Instruct"
 GEN_ENDPOINT = "/inference/v1/generate"
@@ -399,6 +400,36 @@ async def test_content_parts_returns_forwardable_features(client, test_image):
     result = response.json()
     assert result["prompt_token_ids"] == rendered["token_ids"]
     assert result["features"] == {**features, "kwargs_data": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", [151656, 42], ids=["video-marker", "unknown-marker"])
+async def test_generate_fragment_uses_normal_prompt_expansion(
+    client, test_image, marker
+):
+    frames = np.stack([np.asarray(test_image)] * 2)
+    payload = {
+        "token_ids": [marker],
+        "content_parts": [{"type": "video_url", "url": encode_video_url(frames)}],
+        "sampling_params": {"max_tokens": 1, "temperature": 0.0},
+        "return_prompt_features": True,
+    }
+    fragment = await client.post(
+        GEN_ENDPOINT, json={**payload, "encode_media_fragment": "video"}
+    )
+    if marker == 42:
+        assert fragment.status_code == 501
+        assert fragment.json()["error"]["type"] == "MediaFragmentUnsupported"
+        return
+
+    fragment.raise_for_status()
+    full = await client.post(GEN_ENDPOINT, json=payload)
+    full.raise_for_status()
+    result = fragment.json()
+    assert result["media_fragment"] is True
+    assert result["prompt_token_ids"] == full.json()["prompt_token_ids"]
+    assert result["features"] == full.json()["features"]
+    assert len(result["features"]["mm_placeholders"]["video"]) == 1
 
 
 @pytest.mark.asyncio
