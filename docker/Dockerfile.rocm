@@ -5,14 +5,15 @@
 # Everything above the per-commit marker is hashed into the runtime key by .buildkite/scripts/rocm/build.sh.
 
 FROM stack AS dev
-# Build tools plus the runtime system packages (RDMA userspace, FFmpeg for torchcodec).
+# Build tools plus the runtime system packages (RDMA userspace, FFmpeg for torchcodec,
+# libturbojpeg and libwebp for vllm-rs).
 # mold is installed but not the default linker: some packages JIT-compile at runtime
 # with flags mold does not support. Build stages opt in via LDFLAGS="-fuse-ld=mold".
-RUN apt-get update -q -y -o Acquire::Retries=3 && apt-get install -q -y -o Acquire::Retries=3 \
+RUN apt-get update -q -y && apt-get install -q -y \
     sqlite3 libsqlite3-dev libfmt-dev libmsgpack-dev libsuitesparse-dev \
     apt-transport-https ca-certificates wget curl libnuma-dev ccache mold \
     librdmacm1 libibverbs1 ibverbs-providers ibverbs-utils util-linux unzip libsodium23 \
-    pkg-config ffmpeg libavcodec-dev libavformat-dev libavutil-dev \
+    pkg-config ffmpeg libturbojpeg libwebp7 libavcodec-dev libavformat-dev libavutil-dev \
     libswscale-dev libavdevice-dev libavfilter-dev libswresample-dev \
     && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -139,8 +140,8 @@ RUN cd /opt/nixl && \
 # Fetch and verify pinned LMCache source.
 FROM dev AS lmcache_source
 ARG LMCACHE_REPO="https://github.com/LMCache/LMCache.git"
-ARG LMCACHE_REF="140819c9d57a975dbc5678a6459a218e544cb58b"
-ARG LMCACHE_VERSION="0.5.3"
+ARG LMCACHE_REF="651617efcd556edf27387b646997869a2805fad2"
+ARG LMCACHE_VERSION="0.5.8"
 
 # Remove NVIDIA-only dependencies and align NumPy and OpenTelemetry with the runtime.
 RUN printf '%s\n' "${LMCACHE_REF}" | grep -Eq '^[0-9a-f]{40}$' \
@@ -149,7 +150,7 @@ RUN printf '%s\n' "${LMCACHE_REF}" | grep -Eq '^[0-9a-f]{40}$' \
     && test "$(git -C /app/lmcache rev-parse HEAD)" = "${LMCACHE_REF}" \
     && test "$(grep -Ec '^(cufile-python|nvtx)([<=>[:space:]]|$)' \
         /app/lmcache/requirements/common.txt)" -eq 2 \
-    && test "$(grep -Fxc 'numpy<=2.2.6' \
+    && test "$(grep -Fxc 'numpy<=2.2.6; python_version < "3.14"' \
         /app/lmcache/requirements/common.txt)" -eq 1 \
     && test "$(grep -Fxc 'opentelemetry-api >= 1.20.0, <= 1.40.0' \
         /app/lmcache/requirements/common.txt)" -eq 1 \
@@ -157,7 +158,7 @@ RUN printf '%s\n' "${LMCACHE_REF}" | grep -Eq '^[0-9a-f]{40}$' \
         /app/lmcache/requirements/common.txt)" -eq 1 \
     && sed -i -E \
         -e '/^(cufile-python|nvtx)([<=>[:space:]]|$)/d' \
-        -e 's/^numpy<=2\.2\.6$/numpy<=2.3.5/' \
+        -e 's/^numpy<=2\.2\.6;/numpy<=2.3.5;/' \
         -e '/^opentelemetry-api /s/<= 1\.40\.0$/<= 1.45.2/' \
         -e '/^opentelemetry-exporter-prometheus /s/<= 0\.61b0$/<= 0.66b2/' \
         /app/lmcache/requirements/common.txt \
@@ -169,7 +170,7 @@ COPY --from=lmcache_source \
 RUN --mount=type=cache,id=vllm-rocm-uv,target=/root/.cache/uv \
     uv pip install --system -r /tmp/lmcache-build-requirements.txt
 
-ARG LMCACHE_VERSION="0.5.3"
+ARG LMCACHE_VERSION="0.5.8"
 ARG LMCACHE_ROCM_ARCH="gfx942;gfx950"
 
 COPY --from=lmcache_source /app/lmcache /app/lmcache
@@ -184,7 +185,9 @@ RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
     mkdir -p /app/install; \
     SETUPTOOLS_SCM_PRETEND_VERSION="${LMCACHE_VERSION}" \
     PYTORCH_ROCM_ARCH="${LMCACHE_ROCM_ARCH}" \
-    HIPCC_COMPILE_FLAGS_APPEND="${offload_flags}" \
+    # rocThrust in newer ROCm needs libhipcxx from include/hipccl, which LMCache's
+    # CppExtension does not add (TODO: drop once LMCache does).
+    HIPCC_COMPILE_FLAGS_APPEND="${offload_flags} -isystem ${ROCM_PATH}/include/hipccl" \
     BUILD_WITH_HIP=1 CXX=hipcc \
         python3 setup.py bdist_wheel --dist-dir=/app/install; \
     test "$(find /app/install -maxdepth 1 -name '*.whl' | wc -l)" -eq 1
@@ -192,10 +195,10 @@ RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
 RUN --mount=type=tmpfs,target=/tmp/lmcache-wheel \
     set -eu; \
     python3 -m zipfile -e /app/install/*.whl /tmp/lmcache-wheel; \
-    c_ops="$(find /tmp/lmcache-wheel -type f -name 'c_ops*.so')"; \
-    test "$(find /tmp/lmcache-wheel -type f -name 'c_ops*.so' | wc -l)" -eq 1; \
+    cuda_ops="$(find /tmp/lmcache-wheel -type f -name 'cuda_ops*.so')"; \
+    test "$(find /tmp/lmcache-wheel -type f -name 'cuda_ops*.so' | wc -l)" -eq 1; \
     expected="$(printf '%s' "${LMCACHE_ROCM_ARCH}" | tr ';' '\n' | sort -u)"; \
-    actual="$(llvm-objdump --offloading "${c_ops}" \
+    actual="$(llvm-objdump --offloading "${cuda_ops}" \
         | grep -oE 'gfx[0-9a-z]+' | sort -u)"; \
     if [ "${actual}" != "${expected}" ]; then \
         printf 'LMCache code objects mismatch\nexpected:\n%s\nactual:\n%s\n' \
@@ -224,13 +227,22 @@ RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
 # mamba-ssm and causal-conv1d, the fast path transformers uses for the hybrid-model references in the
 # language model tests. CI only. Their setup.py targets HIP_ARCHITECTURES (default: the local GPU).
 FROM dev AS build_mamba
-ARG MAMBA_COMMIT="269cbe654d10883374736eb936e61d3ee5625695"
+# mamba v2.3.2
+ARG MAMBA_COMMIT="77069de5cdb55cbe98b670889c80df211e031039"
 ARG CAUSAL_CONV1D_COMMIT="da6dbaa9fd5a919967f14d3fd031da1288ad5025"
 ARG HIP_ARCHITECTURES="gfx942,gfx950"
-RUN MAMBA_FORCE_BUILD=TRUE CAUSAL_CONV1D_FORCE_BUILD=TRUE \
+# Both pin -std=c++17; torch 2.14's ATen headers need C++20.
+RUN for src in state-spaces/mamba@${MAMBA_COMMIT} Dao-AILab/causal-conv1d@${CAUSAL_CONV1D_COMMIT}; do \
+        d=/tmp/src/${src%@*}; git init -q "$d" \
+        && git -C "$d" fetch -q --depth 1 "https://github.com/${src%@*}" "${src#*@}" \
+        && git -C "$d" checkout -q --detach FETCH_HEAD \
+        && git -C "$d" submodule update -q --init --recursive \
+        && sed -i 's/-std=c++17/-std=c++20/g' "$d/setup.py" || exit 1; \
+    done \
+    && MAMBA_FORCE_BUILD=TRUE CAUSAL_CONV1D_FORCE_BUILD=TRUE \
     python3 -m pip wheel --no-build-isolation --no-deps -w /app/mamba_install \
-        "git+https://github.com/AndreasKaratzas/mamba@${MAMBA_COMMIT}" \
-        "git+https://github.com/Dao-AILab/causal-conv1d@${CAUSAL_CONV1D_COMMIT}" \
+        /tmp/src/state-spaces/mamba /tmp/src/Dao-AILab/causal-conv1d \
+    && rm -rf /tmp/src \
     && for w in /app/mamba_install/*.whl; do python3 -m zipfile -e "$w" /tmp/whl; done \
     && for so in /tmp/whl/*.so; do for a in $(echo "$HIP_ARCHITECTURES" | tr , ' '); do \
          llvm-objdump --offloading "$so" | grep -qw "$a" || { echo "$so lacks $a" >&2; exit 1; }; done; done \
@@ -324,7 +336,7 @@ RUN --mount=type=bind,source=requirements/common.txt,target=/r/common.txt \
     --mount=type=cache,id=vllm-rocm-uv,target=/root/.cache/uv \
     uv pip install --system -c /etc/rocm-constraints.txt -c /r/test.txt -r /r/rocm.txt \
         /nixl/*.whl /lmcache/*.whl quart==0.22.0 msgpack aiohttp pyzmq \
-    && python3 -c "import lmcache, lmcache.c_ops; print('lmcache', lmcache.__version__)"
+    && python3 -c "import lmcache, lmcache.cuda_ops; print('lmcache', lmcache.__version__)"
 # Rebuild fastsafetensors from source so its C++ extension is compiled with
 # USE_ROCM and can detect libamdhip64.so at runtime.
 RUN --mount=type=bind,source=requirements/test/rocm.txt,target=/r/test.txt \
@@ -344,9 +356,6 @@ ENV KINETO_CONFIG="/app/libkineto.conf"
 # See: https://github.com/pytorch/pytorch/issues/169857
 ENV MIOPEN_DEBUG_CONV_DIRECT=0
 ENV MIOPEN_DEBUG_CONV_GEMM=0
-# Use legacy IPC mode for HSA to avoid GPU memory pinning issues with UCX rocm_ipc.
-# See: https://github.com/ROCm/rocm-libraries/issues/6266
-ENV HSA_ENABLE_IPC_MODE_LEGACY=1
 ENV UCX_ROCM_COPY_SIGPOOL_MAX_ELEMS=inf
 ENV UCX_ROCM_IPC_SIGPOOL_MAX_ELEMS=inf
 ENV TOKENIZERS_PARALLELISM=false
@@ -391,6 +400,10 @@ RUN --mount=type=bind,from=build_mamba,src=/app/mamba_install,target=/mamba \
     --mount=type=cache,id=vllm-rocm-uv,target=/root/.cache/uv \
     uv pip install --system --no-deps /mamba/*.whl
 ENV HF_XET_HIGH_PERFORMANCE=1
+# Use legacy IPC mode for HSA to avoid GPU memory pinning issues with UCX rocm_ipc.
+# Test images only: it needs the amdgpu-dkms driver (#61055).
+# See: https://github.com/ROCm/rocm-libraries/issues/6266
+ENV HSA_ENABLE_IPC_MODE_LEGACY=1
 
 # ==== per-commit stages: nothing below is part of the runtime key ====
 
@@ -591,9 +604,17 @@ RUN --mount=type=bind,from=wheel,src=/dist,target=/dist \
     && unzip -Z1 /csrc/*.whl 'vllm/*.so' | sed "s|^|/out$sp/|" | xargs rm \
     && python3 -m compileall -q -j 0 -s /out -p / /out
 
+# Pure Python, shared by the serving and test images so CI runs the routes it serves.
+FROM runtime AS amd-kernels
+ARG AMD_KERNELS_REPO="https://github.com/Inferact/amd-kernels.git"
+ARG AMD_KERNELS_TAG="v20261207.03+84f1871"
+RUN pip install --no-cache-dir --no-deps --root /out \
+    "amd-kernels @ git+${AMD_KERNELS_REPO}@${AMD_KERNELS_TAG}"
+
 FROM runtime AS vllm-openai
 COPY --link --from=native /out /
 COPY --link --from=install /out /
+COPY --link --from=amd-kernels /out /
 COPY --link benchmarks /app/vllm/benchmarks
 COPY --link examples /app/vllm/examples
 ARG CI_ARCH
@@ -650,6 +671,7 @@ RUN --mount=type=bind,source=.buildkite/scripts/hardware_ci/amd_ci_fault_trap.c,
 COPY --link --from=build_torchao /opt/quantization-deps /opt/quantization-deps
 COPY --link --from=native /out /
 COPY --link --from=install /out /
+COPY --link --from=amd-kernels /out /
 COPY --link --exclude=vllm --exclude=.git . /vllm-workspace/
 # Source under src/ so it does not shadow the installed package in tests.
 COPY --link vllm /vllm-workspace/src/vllm

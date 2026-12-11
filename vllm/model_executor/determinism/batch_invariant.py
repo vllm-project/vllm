@@ -19,7 +19,6 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.nccl import pin_nccl_env
 from vllm.utils.platform_utils import num_compute_units
-from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 
 def _matmul_launch_metadata(
@@ -384,6 +383,7 @@ def bmm_kernel(
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
+    EVEN_NK: tl.constexpr,
     A_LARGE: tl.constexpr,
     B_LARGE: tl.constexpr,
     C_LARGE: tl.constexpr,
@@ -439,45 +439,21 @@ def bmm_kernel(
     # number of K-blocks this tile iterates over
     k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
     offs_k_mask = tl.arange(0, BLOCK_SIZE_K)
+    offs_k = offs_k_mask.to(tl.int64) if (A_LARGE or B_LARGE) else offs_k_mask
+    a_ptrs = a_batch_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    b_ptrs = b_batch_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
 
     for ki in range(k_tiles):
-        if A_LARGE or B_LARGE:
-            # offs_k: [BLOCK_SIZE_K], global K indices
-            offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K).to(tl.int64)
+        if EVEN_NK:
+            a = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+            b = tl.load(b_ptrs)
         else:
-            offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
-
-        # a_ptrs: [BLOCK_SIZE_M, BLOCK_SIZE_K]
-        #   element (i, j) points to A[pid_b, offs_m[i], offs_k[j]]
-        a_ptrs = a_batch_ptr + (
-            offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
-        )
-        # b_ptrs: [BLOCK_SIZE_K, BLOCK_SIZE_N]
-        #   element (i, j) points to B[pid_b, offs_k[i], offs_n[j]]
-        b_ptrs = b_batch_ptr + (
-            offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
-        )
-
-        # valid K lanes for this block
-        k_valid = offs_k_mask < (K - ki * BLOCK_SIZE_K)
-        # A mask within (M, K): [BLOCK_SIZE_M, BLOCK_SIZE_K]
-        a_mask = mask_m[:, None] & k_valid[None, :]
-        # B mask within (K, N): [BLOCK_SIZE_K, BLOCK_SIZE_N]
-        b_mask = k_valid[:, None] & mask_n[None, :]
-
-        # a: [BLOCK_SIZE_M, BLOCK_SIZE_K] from A[offs_m, offs_k]
-        a = tl.load(
-            a_ptrs,
-            mask=a_mask,
-            other=0.0,
-        )
-        # b: [BLOCK_SIZE_K, BLOCK_SIZE_N] from B[offs_k, offs_n]
-        b = tl.load(
-            b_ptrs,
-            mask=b_mask,
-            other=0.0,
-        )
+            k_valid = offs_k_mask < (K - ki * BLOCK_SIZE_K)
+            a = tl.load(a_ptrs, mask=mask_m[:, None] & k_valid[None, :], other=0.0)
+            b = tl.load(b_ptrs, mask=k_valid[:, None] & mask_n[None, :], other=0.0)
         accumulator = tl.dot(a, b, accumulator)
+        a_ptrs += BLOCK_SIZE_K * stride_ak
+        b_ptrs += BLOCK_SIZE_K * stride_bk
 
     # c_m / c_n: [BLOCK_SIZE_M] / [BLOCK_SIZE_N], row/col indices for C
     c_m = offs_m
@@ -907,6 +883,30 @@ def bmm_batch_invariant(a, b, *, out=None):
     }
 
     cfg = configs[dtype]
+    if current_platform.is_cuda() and M > 0:
+        # Keep BLOCK_SIZE_K fixed so each element's K-reduction order is
+        # invariant across (BLOCK_SIZE_M, BLOCK_SIZE_N, num_warps) choices.
+        block_m = 16
+        while block_m < min(M, 128):
+            block_m *= 2
+        num_sms = _NUM_SMS if _NUM_SMS > 0 else num_compute_units(a.device.index)
+        num_pid_m = triton.cdiv(M, block_m)
+        block_n = cfg["BLOCK_SIZE_N"]
+        while block_n > 32 and (
+            block_n // 2 >= N or B * num_pid_m * triton.cdiv(N, block_n // 2) <= num_sms
+        ):
+            block_n //= 2
+        cfg["BLOCK_SIZE_M"] = block_m
+        cfg["BLOCK_SIZE_N"] = block_n
+        if block_m <= 64 and block_n <= 64:
+            cfg["num_warps"] = 4
+        max_sum = 192 if B * num_pid_m * triton.cdiv(N, block_n) <= num_sms else 128
+        if (
+            dtype != torch.float32
+            and cfg["BLOCK_SIZE_K"] * 3 < K
+            and block_m + block_n <= max_sum
+        ):
+            cfg["num_stages"] = 4
     # grid = (B, num_tiles_per_matrix)
     grid = (
         B,
@@ -930,6 +930,7 @@ def bmm_batch_invariant(a, b, *, out=None):
         c.stride(0),
         c.stride(1),
         c.stride(2),
+        EVEN_NK=(N % cfg["BLOCK_SIZE_N"] == 0) and (K % cfg["BLOCK_SIZE_K"] == 0),
         A_LARGE=a.numel() > 2**31,
         B_LARGE=b.numel() > 2**31,
         C_LARGE=c.numel() > 2**31,
@@ -1142,6 +1143,85 @@ def rms_norm_batch_invariant(
         HAS_WEIGHT=weight is not None,
     )
     return output.reshape(original_shape)
+
+
+@triton.jit
+def _layer_norm_kernel(
+    input_ptr,
+    weight_ptr,
+    bias_ptr,
+    output_ptr,
+    mean_ptr,
+    rstd_ptr,
+    n_cols,
+    eps,
+    BLOCK_SIZE: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    """LayerNorm over the last dim of a contiguous 2D tensor, one program per
+    row, fixed reduction order, so a row's result does not depend on how many
+    rows are in the batch."""
+    row_idx = tl.program_id(0).to(tl.int64)
+    row_ptr = input_ptr + row_idx * n_cols
+    out_ptr = output_ptr + row_idx * n_cols
+
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for col_offset in range(0, n_cols, BLOCK_SIZE):
+        col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
+        mask = col_idx < n_cols
+        acc += tl.load(row_ptr + col_idx, mask=mask, other=0.0).to(tl.float32)
+    mean = tl.sum(acc, axis=0) / n_cols
+
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for col_offset in range(0, n_cols, BLOCK_SIZE):
+        col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
+        mask = col_idx < n_cols
+        x = tl.load(row_ptr + col_idx, mask=mask, other=0.0).to(tl.float32)
+        d = tl.where(mask, x - mean, 0.0)
+        acc += d * d
+    rstd = 1.0 / tl.sqrt(tl.sum(acc, axis=0) / n_cols + eps)
+    tl.store(mean_ptr + row_idx, mean)
+    tl.store(rstd_ptr + row_idx, rstd)
+
+    for col_offset in range(0, n_cols, BLOCK_SIZE):
+        col_idx = col_offset + tl.arange(0, BLOCK_SIZE)
+        mask = col_idx < n_cols
+        x = tl.load(row_ptr + col_idx, mask=mask, other=0.0)
+        y = (x.to(tl.float32) - mean) * rstd
+        if HAS_WEIGHT:
+            y = y * tl.load(weight_ptr + col_idx, mask=mask, other=1.0).to(tl.float32)
+        if HAS_BIAS:
+            y = y + tl.load(bias_ptr + col_idx, mask=mask, other=0.0).to(tl.float32)
+        tl.store(out_ptr + col_idx, y.to(x.dtype), mask=mask)
+
+
+def native_layer_norm_batch_invariant(input, normalized_shape, weight, bias, eps):
+    """Batch-invariant replacement for `aten::native_layer_norm`.
+    Returns `(output, mean, rstd)` like the native op; mean/rstd are fp32."""
+    n_norm = len(normalized_shape)
+    n_cols = math.prod(normalized_shape)
+    x = input.contiguous().reshape(-1, n_cols)
+    n_rows = x.shape[0]
+    out = torch.empty_like(x)
+    mean = torch.empty(n_rows, dtype=torch.float32, device=x.device)
+    rstd = torch.empty(n_rows, dtype=torch.float32, device=x.device)
+    if n_rows > 0:
+        _layer_norm_kernel[(n_rows,)](
+            x,
+            weight.contiguous() if weight is not None else x,
+            bias.contiguous() if bias is not None else x,
+            out,
+            mean,
+            rstd,
+            n_cols,
+            eps,
+            BLOCK_SIZE=1024,
+            HAS_WEIGHT=weight is not None,
+            HAS_BIAS=bias is not None,
+        )
+    stat_shape = tuple(input.shape[: input.dim() - n_norm]) + (1,) * n_norm
+    return out.reshape(input.shape), mean.reshape(stat_shape), rstd.reshape(stat_shape)
 
 
 def linear_batch_invariant(input, weight, bias=None):
@@ -1368,10 +1448,12 @@ def _resolve_block_sizes():
     enables it, such as a kernel unit test.
     """
     global _fp16_block_size_n, _fp32_block_size_n, _fp32_num_stages
-    global _BLOCK_SIZES_RESOLVED
+    global _BLOCK_SIZES_RESOLVED, _NUM_SMS
     _BLOCK_SIZES_RESOLVED = True
     if not current_platform.is_cuda_alike():
         return
+    if current_platform.is_cuda():
+        _NUM_SMS = num_compute_units()
     if get_max_shared_memory_bytes() > 106496:
         _fp16_block_size_n = 256
         _fp32_block_size_n = 128
@@ -1439,6 +1521,11 @@ def enable_batch_invariant_mode():
         _batch_invariant_LIB.impl("aten::addmm.out", addmm_out_batch_invariant, key)
         _batch_invariant_LIB.impl("aten::matmul", matmul_batch_invariant, key)
         _batch_invariant_LIB.impl("aten::linear", linear_batch_invariant, key)
+        # Native XPU layer_norm changes its reduction once a call has >= 256
+        # rows (seen on torch 2.14), so a row's result depends on batch size.
+        _batch_invariant_LIB.impl(
+            "aten::native_layer_norm", native_layer_norm_batch_invariant, key
+        )
 
         _fp16_block_size_n = 128
 
@@ -1464,9 +1551,7 @@ def enable_batch_invariant_mode():
             "aten::bmm.out", bmm_out_batch_invariant, key, allow_override=True
         )
 
-    reduced_precision_val = (
-        (False, False) if is_torch_equal_or_newer("2.10.0") else False
-    )
+    reduced_precision_val = (False, False)
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (
         reduced_precision_val
     )
@@ -1484,6 +1569,11 @@ def override_envs_for_invariance():
     if current_platform.is_rocm():
         # The skinny GEMMs pick their split of K from the batch size.
         os.environ["VLLM_ROCM_USE_SKINNY_GEMM"] = "0"
+        # MIOpen's split-K forward conv solver accumulates with atomics.
+        # TODO: Replace with torch.backends.cudnn.deterministic = True once the
+        # ROCm base image is on ROCm 10.3; on 10.0, MIOpen's deterministic mode
+        # finds no solver for some forward convs.
+        os.environ["MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC"] = "0"
     else:
         # NCCL determinism settings. NCCL keeps the launch mode process-wide, so,
         # unlike the pins below, it also applies to communicators shared with other

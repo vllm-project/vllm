@@ -578,7 +578,6 @@ class OpenPanguSinkAttention(nn.Module):
         self.param_sink_number = getattr(config, "param_sink_number", 0)
         self.param_sink_with_value = getattr(config, "param_sink_with_value", False)
         self.param_sink_scalar = getattr(config, "param_sink_scalar", None)
-        self.param_sink_of_head_num = getattr(config, "param_sink_of_head_dim", False)
 
         self.qkv_proj = MergedColumnParallelLinear(
             input_size=hidden_size,
@@ -904,7 +903,6 @@ class OpenPanguDecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self.tp_group = get_tp_group().device_group
         self.sandwich_norm = getattr(config, "sandwich_norm", False)
         if self.sandwich_norm:
             self.pre_mlp_layernorm = RMSNorm(
