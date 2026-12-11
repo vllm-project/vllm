@@ -99,3 +99,35 @@ def test_disable_dynamic_rope_update(
     forbid_sync(monkeypatch)
     actual = rotary_emb(x, short)
     assert all(torch.equal(e[:, :8], a) for e, a in zip(expected, actual))
+
+
+@pytest.mark.parametrize("scale", [False, True])
+@pytest.mark.parametrize("max_model_len", [ORIGINAL + 1, 2 * ORIGINAL])
+def test_longrope_scale_to_max_model_len(max_model_len, scale):
+    """`longrope_scale_to_max_model_len` blends the long factors toward 1 by
+    `a = (max_model_len / orig - 1) / (max_position / orig - 1)` on this backend
+    too; without it the full long set is used."""
+    long_factor = [1.0 + 0.5 * i for i in range(8)]
+    params = {
+        "rope_type": "longrope",
+        "short_factor": [1.0] * 8,
+        "long_factor": long_factor,
+        "rope_theta": 1e4,
+        "longrope_scale_to_max_model_len": scale,
+    }
+    config = Phi3Config(
+        **CONFIG_KWARGS,
+        original_max_position_embeddings=ORIGINAL,
+        rope_parameters=params,
+    )
+    rotary_emb = Phi3RotaryEmbedding(config)
+    maybe_disable_dynamic_rope_update(
+        rotary_emb, make_vllm_config(config, max_model_len)
+    )
+
+    a = (max_model_len / ORIGINAL - 1) / (MAX_POSITION_EMBEDDINGS / ORIGINAL - 1)
+    factors = [1.0 + a * (f - 1.0) for f in long_factor] if scale else long_factor
+    dim = CONFIG_KWARGS["hidden_size"] // CONFIG_KWARGS["num_attention_heads"]
+    exponents = torch.arange(0, dim, 2, dtype=torch.float32) / dim
+    expected = 1.0 / (torch.tensor(factors) * 1e4**exponents)
+    torch.testing.assert_close(rotary_emb.inv_freq, expected)
