@@ -5,13 +5,15 @@
 
 use serde_json::{Map, Value, json};
 use xgrammar_structural_tag::builders::{
-    ReasoningMode, StructuralTagBuilder, StructuralTagContext,
+    ReasoningMode, StructuralTagBuilder, StructuralTagContext, StructuralTagOptions,
 };
 use xgrammar_structural_tag::format::{
     Format, JsonSchemaFormat, JsonSchemaStyle, StructuralTag, TagFormat, TriggeredTagsFormat,
 };
 use xgrammar_structural_tag::tool::{BuilderToolChoice, FunctionToolParam};
 use xgrammar_structural_tag::{Model, Result};
+
+use crate::output_grammar::arguments::one_of;
 
 use super::{
     ARG_KEY_END, ARG_KEY_START, ARG_VALUE_END, ARG_VALUE_START, TOOL_CALL_END, TOOL_CALL_START,
@@ -47,6 +49,7 @@ pub(super) struct Glm47StructuralTagBuilder;
 impl StructuralTagBuilder for Glm47StructuralTagBuilder {
     fn build(&self, ctx: StructuralTagContext<'_>) -> Result<StructuralTag> {
         let tools = ctx.function_tools;
+        let options = ctx.options;
         // Strict-only requests stay identical to the xgrammar builtin.
         if !tools.is_empty() && tools.iter().all(is_strict) {
             return Model::Glm47.builder().build(ctx);
@@ -56,17 +59,17 @@ impl StructuralTagBuilder for Glm47StructuralTagBuilder {
             .iter()
             .map(|tool| {
                 if is_strict(tool) {
-                    strict_tool_tag(tool)
+                    strict_tool_tag(tool, options)
                 } else {
-                    tool_tag(tool)
+                    tool_tag(tool, options)
                 }
             })
             .collect::<Vec<_>>();
-        let single = !ctx.options.parallel_tool_calls;
+        let single = !options.parallel_tool_calls;
         let calls = match ctx.tool_choice {
             // Keep the trigger itself out of the excludes so tag dispatch works.
             BuilderToolChoice::Auto => {
-                let excludes = VALUE_EXCLUDES
+                let excludes = text_excludes(options)
                     .iter()
                     .copied()
                     .filter(|marker| *marker != TOOL_CALL_START)
@@ -81,10 +84,10 @@ impl StructuralTagBuilder for Glm47StructuralTagBuilder {
             BuilderToolChoice::Forced => Format::tags_with_separator(tags, "", true, true),
         };
 
-        let reasoning = match ctx.options.reasoning {
+        let reasoning = match options.reasoning {
             ReasoningMode::Disabled => None,
-            ReasoningMode::Enabled => Some(reasoning_block("")),
-            ReasoningMode::Auto => Some(Format::optional(reasoning_block(THINK_START))),
+            ReasoningMode::Enabled => Some(reasoning_block("", options)),
+            ReasoningMode::Auto => Some(Format::optional(reasoning_block(THINK_START, options))),
         };
         Ok(StructuralTag::new(match reasoning {
             Some(reasoning) => Format::sequence(vec![reasoning, calls]),
@@ -101,23 +104,36 @@ fn is_strict(tool: &FunctionToolParam) -> bool {
     tool.function.strict == Some(true)
 }
 
+/// Markers excluded from free text outside argument values, as in the xgrammar builtin.
+fn text_excludes(options: StructuralTagOptions) -> &'static [&'static str] {
+    if options.exclude_special_tokens {
+        VALUE_EXCLUDES
+    } else {
+        &[]
+    }
+}
+
 /// The reasoning block before the visible output, from `begin` through `</think>`.
-fn reasoning_block(begin: &str) -> Format {
-    Format::tag(begin, Format::any_text_excluding(VALUE_EXCLUDES), THINK_END)
+fn reasoning_block(begin: &str, options: StructuralTagOptions) -> Format {
+    Format::tag(
+        begin,
+        Format::any_text_excluding(text_excludes(options)),
+        THINK_END,
+    )
 }
 
 /// Schema-pinned tag matching the xgrammar builtin's strict content.
-fn strict_tool_tag(tool: &FunctionToolParam) -> TagFormat {
+fn strict_tool_tag(tool: &FunctionToolParam, options: StructuralTagOptions) -> TagFormat {
     let parameters = tool.function.parameters.clone().unwrap_or(json!(true));
-    call_tag(tool, glm_xml_schema(parameters))
+    call_tag(tool, glm_xml_schema(parameters, options))
 }
 
 /// Shallow tag for a non-strict tool: keys and scalar value types pinned.
-fn tool_tag(tool: &FunctionToolParam) -> TagFormat {
+fn tool_tag(tool: &FunctionToolParam, options: StructuralTagOptions) -> TagFormat {
     let Some(properties) = tool.function.parameters.as_ref().and_then(plain_properties) else {
-        return call_tag(tool, glm_xml_schema(json!(true)));
+        return call_tag(tool, glm_xml_schema(json!(true), options));
     };
-    let mut pairs = properties
+    let pairs = properties
         .iter()
         .map(|(key, property)| {
             Format::sequence(vec![
@@ -129,12 +145,7 @@ fn tool_tag(tool: &FunctionToolParam) -> TagFormat {
             ])
         })
         .collect::<Vec<_>>();
-    let pair = if pairs.len() == 1 {
-        pairs.pop().unwrap()
-    } else {
-        Format::or(pairs)
-    };
-    call_tag(tool, Format::star(pair))
+    call_tag(tool, Format::star(one_of(pairs)))
 }
 
 fn call_tag(tool: &FunctionToolParam, content: Format) -> TagFormat {
@@ -145,8 +156,14 @@ fn call_tag(tool: &FunctionToolParam, content: Format) -> TagFormat {
     )
 }
 
-fn glm_xml_schema(schema: Value) -> Format {
-    Format::JsonSchema(JsonSchemaFormat::new(schema).with_style(JsonSchemaStyle::GlmXml))
+/// GLM XML schema content with the request's JSON schema options, as in the xgrammar builtin.
+fn glm_xml_schema(schema: Value, options: StructuralTagOptions) -> Format {
+    Format::JsonSchema(
+        JsonSchemaFormat::new(schema)
+            .with_style(JsonSchemaStyle::GlmXml)
+            .with_any_order(options.any_order)
+            .with_max_whitespace_cnt(options.max_whitespace_cnt),
+    )
 }
 
 /// `properties` when the schema is a plain object schema with at least one key.
@@ -166,18 +183,15 @@ fn value_format(property: &Value) -> Format {
         .and_then(Value::as_array)
         .filter(|values| !values.is_empty())
     {
-        let mut values = values
-            .iter()
-            .map(|value| match value {
-                Value::String(value) => Format::const_string(value.as_str()),
-                value => Format::const_string(value.to_string()),
-            })
-            .collect::<Vec<_>>();
-        return if values.len() == 1 {
-            values.pop().unwrap()
-        } else {
-            Format::or(values)
-        };
+        return one_of(
+            values
+                .iter()
+                .map(|value| match value {
+                    Value::String(value) => Format::const_string(value.as_str()),
+                    value => Format::const_string(value.to_string()),
+                })
+                .collect(),
+        );
     }
     let types = match property.get("type") {
         Some(Value::Array(types)) => types.iter().collect(),
@@ -187,15 +201,7 @@ fn value_format(property: &Value) -> Format {
     if types.is_empty() || !types.iter().all(scalar) {
         return Format::any_text_excluding(VALUE_EXCLUDES);
     }
-    let mut formats = types
-        .into_iter()
-        .map(|ty| Format::json_schema(json!({ "type": ty })))
-        .collect::<Vec<_>>();
-    if formats.len() == 1 {
-        formats.pop().unwrap()
-    } else {
-        Format::or(formats)
-    }
+    one_of(types.into_iter().map(|ty| Format::json_schema(json!({ "type": ty }))).collect())
 }
 
 #[cfg(test)]
@@ -233,17 +239,23 @@ mod tests {
         )
     }
 
-    fn build(tools: &[ToolParam], choice: ToolChoice, parallel: bool) -> String {
-        let tag = build_structural_tag(
-            Glm47StructuralTagBuilder,
-            tools,
-            choice,
-            StructuralTagOptions::default()
-                .with_reasoning(false)
-                .with_parallel_tool_calls(parallel),
-        )
-        .unwrap();
+    fn options(parallel: bool) -> StructuralTagOptions {
+        StructuralTagOptions::default()
+            .with_reasoning(false)
+            .with_parallel_tool_calls(parallel)
+    }
+
+    fn build_with(
+        tools: &[ToolParam],
+        choice: ToolChoice,
+        options: StructuralTagOptions,
+    ) -> String {
+        let tag = build_structural_tag(Glm47StructuralTagBuilder, tools, choice, options).unwrap();
         outline(&tag.format)
+    }
+
+    fn build(tools: &[ToolParam], choice: ToolChoice, parallel: bool) -> String {
+        build_with(tools, choice, options(parallel))
     }
 
     #[test]
@@ -275,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_triggers_on_the_call_opener_and_forced_stops_after_one_call() {
+    fn auto_without_parallel_calls_triggers_on_the_call_opener_and_stops_after_one_call() {
         let lookup = tool("lookup", json!({ "type": "object" }), false);
         let tools = [weather(false), lookup];
         expect![[r#"
@@ -303,11 +315,43 @@ mod tests {
                       `</arg_value>`
               tag `<tool_call>lookup` glm_xml(any) `</tool_call>`
         "#]].assert_eq(&build(&tools, ToolChoice::auto(), false));
+    }
+
+    #[test]
+    fn named_tool_choice_allows_one_call_even_with_parallel_calls() {
+        let lookup = tool("lookup", json!({ "type": "object" }), false);
         expect![[r#"
             tags_with_separator `` at_least_one stop_after_first
               tag `<tool_call>lookup` glm_xml(any) `</tool_call>`
         "#]]
-        .assert_eq(&build(&tools, ToolChoice::function("lookup"), true));
+        .assert_eq(&build(
+            &[weather(false), lookup],
+            ToolChoice::function("lookup"),
+            true,
+        ));
+    }
+
+    #[test]
+    fn request_options_reach_schema_content_and_free_text_like_the_builtin() {
+        let lookup = tool(
+            "lookup",
+            json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
+            true,
+        );
+        let options = options(true)
+            .with_any_order(true)
+            .with_max_whitespace_cnt(Some(2))
+            .with_exclude_special_tokens(false);
+        expect![[r#"
+            triggered_tags [`<tool_call>`]
+              tag `<tool_call>lookup` glm_xml({ q?: string }) any_order max_whitespace=2 `</tool_call>`
+              tag `<tool_call>other` glm_xml(any) any_order max_whitespace=2 `</tool_call>`
+        "#]]
+        .assert_eq(&build_with(
+            &[lookup, tool("other", json!({ "type": "object" }), false)],
+            ToolChoice::auto(),
+            options,
+        ));
     }
 
     #[test]
