@@ -105,15 +105,28 @@ def report_coverage(model) -> None:
 
             vc = get_current_vllm_config_or_none()
             cfg = vc.model_config.hf_config if vc is not None else None
+        # num_hidden_layers already counts the MTP layers: model.py builds every
+        # layer with make_layers(config.num_hidden_layers) and marks a layer as a
+        # draft when its index reaches that number, so there is no separate total
+        # to subtract from.
+        # Subtracting num_nextn_predict_layers produced "covers 40 of 37": a
+        # numerator above its own denominator. The label also called the whole
+        # model "backbone" when the block had been built on every layer,
+        # drafts included.
         total = getattr(cfg, "num_hidden_layers", 0)
-        mtp = getattr(cfg, "num_nextn_predict_layers", 0)
-        # This runs once per decoder layer, so log once and let the count
-        # speak: a per-layer line would put 43 identical lines in each log.
-        logger.info_once(
-            "DSv4.1 gfx942 large-step MoE covers %d of %d backbone decoder layers "
-            "(%d total including %d MTP)",
-            _built,
-            total - mtp,
-            total,
-            mtp,
-        )
+        # Print on the last layer, when the count is final. logger.info_once keys
+        # on the call site, so it did not stop this function printing once per
+        # layer: 40 lines in a startup log instead of one.
+        if total and _built == total:
+            logger.info(
+                "DSv4.1 gfx942 large-step MoE covers all %d decoder layers "
+                "(the block took every layer, drafts included)",
+                _built,
+            )
+        elif total and _built > total:
+            logger.warning(
+                "DSv4.1 gfx942 large-step MoE built on %d layers, more than the "
+                "%d in the config: the counter is counting something else",
+                _built,
+                total,
+            )

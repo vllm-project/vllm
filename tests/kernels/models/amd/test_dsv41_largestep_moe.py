@@ -644,3 +644,50 @@ def test_report_coverage_accepts_a_decoder_layer(monkeypatch):
     # and with nothing to read at all, the report degrades to zeros instead of raising
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: None)
     gate.report_coverage(layer)
+
+
+def test_report_coverage_prints_once_and_counts_every_layer(monkeypatch, caplog):
+    """The coverage line prints once, on the last layer, and its total is honest.
+
+    Two defects this covers, both seen on a live MI325X serve on 11 Dec 2026:
+
+    1. `logger.info_once` keys on the call site, so a function called once per
+       decoder layer still printed 40 near-identical lines. The line must appear
+       when the count reaches the model's layer total, not on every call.
+    2. The denominator subtracted `num_nextn_predict_layers` from
+       `num_hidden_layers`, but `num_hidden_layers` already counts the MTP
+       layers, so the log read "covers 40 of 37": a numerator above its own
+       denominator.
+    """
+    import types
+
+    import vllm.config
+    from vllm.models.deepseek_v41.amd.largestep import gate
+
+    total = 40
+
+    def with_total(n):
+        cfg = types.SimpleNamespace(num_hidden_layers=n)
+        monkeypatch.setattr(
+            vllm.config,
+            "get_current_vllm_config_or_none",
+            lambda: types.SimpleNamespace(
+                model_config=types.SimpleNamespace(hf_config=cfg)
+            ),
+        )
+
+    layer = _gate_layer()
+    caplog.set_level("INFO")
+
+    with_total(total)
+    monkeypatch.setattr(gate, "_built", 0, raising=False)
+    for i in range(1, total + 1):
+        monkeypatch.setattr(gate, "_built", i, raising=False)
+        gate.report_coverage(layer)
+
+    lines = [r for r in caplog.records if "large-step MoE covers" in r.getMessage()]
+    assert len(lines) == 1, f"expected one coverage line, got {len(lines)}"
+    message = lines[0].getMessage()
+    assert "covers all 40" in message, message
+    # the numerator can never exceed its own denominator again
+    assert "of 37" not in message, message
