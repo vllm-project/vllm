@@ -244,6 +244,7 @@ class ActiveKVConnector(KVConnector):
         load_kwargs: dict[str, Any] = dict(
             scheduler_output=scheduler_output,
             request_state_indices=input_batch.idx_mapping,
+            request_state_indices_np=input_batch.idx_mapping_np,
             request_ids=input_batch.req_ids,
             num_tokens=input_batch.num_tokens,
         )

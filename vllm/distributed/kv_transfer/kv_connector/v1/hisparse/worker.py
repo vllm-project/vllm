@@ -355,6 +355,9 @@ class HiSparseConnectorWorker:
             None,
         )
         self._pending_invalid_block_ids: list[int] = []
+        # Which request owns each persistent state row, to catch the
+        # handover that leaves stale hot tags behind.
+        self._state_row_owner: dict[int, str] = {}
         # Destination block ids of host copies this worker has run.
         self._completed_host_copy_dst_ids: list[int] = []
         self._post_forward_transfers: list[HiSparsePageTransfer] = []
@@ -421,6 +424,7 @@ class HiSparseConnectorWorker:
         request_state_indices: torch.Tensor | None,
         request_ids: list[str] | None = None,
         num_tokens: int = 0,
+        request_state_rows: Sequence[int] | None = None,
     ) -> None:
         self._stage_row_mirror_mapping(num_tokens)
         self._finish_previous_step()
@@ -455,6 +459,12 @@ class HiSparseConnectorWorker:
         self._pending_invalid_block_ids.extend(metadata.host_block_ids)
         if request_state_indices is not None:
             self.set_request_state_indices(request_state_indices)
+            if request_ids is not None and not (
+                self.backend.is_current_stream_capturing()
+            ):
+                if request_state_rows is None:
+                    request_state_rows = request_state_indices.tolist()
+                self.drop_reused_state_rows(request_ids, request_state_rows)
         if metadata.residency_updates:
             assert self.residency is not None
             assert request_state_indices is not None and request_ids is not None
@@ -565,6 +575,35 @@ class HiSparseConnectorWorker:
     def reset_hot_state(self) -> None:
         for runtime in self.leader_runtimes:
             runtime.reset_hot_state()
+        self._state_row_owner.clear()
+
+    def drop_reused_state_rows(
+        self, request_ids: list[str], state_rows: Sequence[int]
+    ) -> None:
+        """Clear the hot tags of a state row that a new request took over.
+
+        The tags are indexed by state row; the memory a tagged slot names is
+        reached through the hot block table of the request row. A request that
+        inherits a free state row brings its own hot blocks, so the tags left
+        by the previous owner name its bytes, not theirs. A row keeps its owner
+        while its request is out of the batch, because the request can come
+        back to the same row with its hot copies still valid.
+        """
+        stale: list[int] = []
+        for request_id, state_row in zip(request_ids, state_rows):
+            row = int(state_row)
+            if row < 0:
+                continue
+            previous = self._state_row_owner.get(row)
+            if previous is not None and previous != request_id:
+                stale.append(row)
+            self._state_row_owner[row] = request_id
+        if not stale:
+            return
+        device = self.cache_handles[0].runtime.device
+        rows = torch.tensor(stale, dtype=torch.long, device=device)
+        for runtime in self.leader_runtimes:
+            runtime.reset_hot_rows(rows)
 
     def get_kv_connector_stats(self) -> HiSparseKVConnectorStats | None:
         stats = None

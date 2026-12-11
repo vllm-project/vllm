@@ -536,3 +536,113 @@ def test_hisparse_terminal_prefix_reuse(
         assert repeated.outputs[0].token_ids == first.outputs[0].token_ids
         drain_pending_work()
         assert not coordinator.has_pending_work()
+
+
+@pytest.mark.skipif(
+    current_platform.get_hisparse_backend_cls() is None,
+    reason="HiSparse is not supported on this platform",
+)
+@create_new_process_for_each_test()
+def test_hisparse_state_row_handover_clears_hot_tags(
+    monkeypatch: pytest.MonkeyPatch,
+    vllm_runner: type[VllmRunner],
+):
+    """A state row that a new request takes over keeps no hot tags.
+
+    The tags in `device_global_indices` say which host row sits in which hot
+    slot. They are indexed by the persistent state row, while the slot's memory
+    is reached through the hot block table of the request row. A finished
+    request's state row goes back to the free list and a new request takes it,
+    with its own hot blocks, so a tag left behind names the previous owner's
+    bytes. The residency pass treats such a tag as a hit whenever the new owner
+    asks for the host row it names, which is why the requests here share one
+    long prefix: it makes them ask for the same host rows.
+
+    The step-level invalidation cannot see this case. It drops tags whose host
+    row is no longer valid, and here the host row is still valid; it is the slot
+    that moved.
+    """
+    _skip_without_sparse_mla()
+    narrow_dummy_fp8_init(monkeypatch)
+    monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
+
+    shared_prefix = [1000 + i % 64 for i in range(224)]
+    waves = [
+        [shared_prefix + [4000 + wave * 8 + idx] * 33 for idx in range(2)]
+        for wave in range(3)
+    ]
+    pressure = [[2000 + idx * 128 + i % 64 for i in range(257)] for idx in range(2)]
+
+    with vllm_runner(
+        MODEL,
+        load_format="dummy",
+        hf_overrides=_shrink_config,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(device_buffer_size=512)
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="HiSparseConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"host_pool_gib": 1},
+        ),
+        block_size=64,
+        max_model_len=320,
+        max_num_batched_tokens=512,
+        max_num_seqs=2,
+        num_gpu_blocks_override=128,
+        enable_prefix_caching=True,
+        enable_chunked_prefill=True,
+        # Graph capture resets every hot tag, which would hide the handover.
+        enforce_eager=True,
+    ) as runner:
+        worker = _get_hisparse_worker(runner)
+        owners: dict[int, str] = {}
+        handovers = 0
+        exposed = 0
+        original_start_step = worker.start_step
+
+        def live_tags(rows: list[int]) -> int:
+            """How many of these state rows still hold a tag, on any leader."""
+            count = 0
+            for runtime in worker.leader_runtimes:
+                tags = runtime.index_group.device_global_indices
+                index = torch.tensor(rows, dtype=torch.long, device=tags.device)
+                with gpu_sync_allowed():
+                    held = (tags.index_select(0, index) >= 0).any(dim=1)
+                    count += int(held.sum().item())
+            return count
+
+        def start_step(metadata, request_state_indices, request_ids=None, **kwargs):
+            nonlocal handovers, exposed
+            reused: list[int] = []
+            if request_ids is not None and request_state_indices is not None:
+                with gpu_sync_allowed():
+                    rows = request_state_indices.tolist()
+                for request_id, state_row in zip(request_ids, rows):
+                    row = int(state_row)
+                    if row < 0:
+                        continue
+                    previous = owners.get(row)
+                    if previous is not None and previous != request_id:
+                        reused.append(row)
+                    owners[row] = request_id
+            before = live_tags(reused) if reused else 0
+            original_start_step(metadata, request_state_indices, request_ids, **kwargs)
+            if reused:
+                handovers += len(reused)
+                exposed += before
+                assert live_tags(reused) == 0, (
+                    "a state row that changed hands kept the previous owner's hot tags"
+                )
+
+        monkeypatch.setattr(worker, "start_step", start_step)
+
+        for wave in waves:
+            runner.generate_greedy(wave, max_tokens=8)
+            runner.generate_greedy(pressure, max_tokens=8)
+
+        assert handovers > 0, "no state row changed hands"
+        assert exposed > 0, (
+            "no handover found a live tag: the workload never reached the "
+            "condition this test is about"
+        )

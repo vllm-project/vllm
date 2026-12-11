@@ -852,6 +852,30 @@ class HiSparseRuntime:
         group.swap_stats.zero_()
         group.copy_stream.wait_stream(compute_stream)
 
+    def reset_hot_rows(self, state_rows: torch.Tensor) -> None:
+        """Drop the hot bookkeeping of state rows whose hot blocks moved.
+
+        The tags say which global row sits in which hot slot and are indexed by
+        state row, while the slot's memory is reached through the hot block
+        table of the request row. A finished request's state row returns to the
+        free list, and the request that takes it brings its own hot blocks, so
+        the tags left behind point at another request's bytes. Clearing them
+        costs the new request a miss it would take anyway.
+        """
+        if state_rows.numel() == 0:
+            return
+        group = self.index_group
+        compute_stream = torch.accelerator.current_stream()
+        compute_stream.wait_stream(group.copy_stream)
+        rows = state_rows.to(
+            device=group.device_global_indices.device, dtype=torch.long
+        )
+        group.device_global_indices.index_fill_(0, rows, -1)
+        group.lru_slots.index_copy_(
+            0, rows, group.lru_init.expand(rows.numel(), -1).contiguous()
+        )
+        group.copy_stream.wait_stream(compute_stream)
+
     def invalidate_sorted_slots(
         self,
         sorted_slots: torch.Tensor,

@@ -350,11 +350,15 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         assert request_ids is None or isinstance(request_ids, list)
         attn_metadata = kwargs.get("attn_metadata")
         assert attn_metadata is None or isinstance(attn_metadata, dict)
+        # The host copy of the mapping keeps the state-row owner check off the
+        # device; without it the check reads the tensor back.
+        state_rows = kwargs.get("request_state_indices_np")
         self.connector_worker.start_step(
             metadata,
             request_state_indices,
             request_ids,
             num_tokens=int(kwargs.get("num_tokens") or 0),
+            request_state_rows=None if state_rows is None else list(state_rows),
         )
         self.connector_worker.prepare_forward(attn_metadata)
 
