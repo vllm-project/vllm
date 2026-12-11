@@ -51,10 +51,14 @@ else()
   # `deep_gemm/mega_moe/` (vllm-project/DeepGEMM#78), SM100 Mega MoE relu2,
   # per-expert post-expert RMSNorm and BF16 shared experts
   # (vllm-project/DeepGEMM#79), 2 KiB dispatch pulls for SM90 FP8 Mega MoE
-  # (vllm-project/DeepGEMM#70), and the device-only `fast_exp_ftz` fix for
-  # the nvcc AOT host pass (vllm-project/DeepGEMM#82).
+  # (vllm-project/DeepGEMM#70), the device-only `fast_exp_ftz` fix for
+  # the nvcc AOT host pass (vllm-project/DeepGEMM#82), TRT-LLM MXFP4
+  # ReLU² weights for the SM100 FP8/FP4 Mega MoE extension
+  # (vllm-project/DeepGEMM#84), the SM100 Mega MoE BLOCK_M hint
+  # `num_tokens_for_block_m` (vllm-project/DeepGEMM#83), and FP8 shared
+  # experts with TRT-LLM routed weights (vllm-project/DeepGEMM#85).
   # Targets the PyTorch 2.11 stable ABI (requires PyTorch 2.14+ headers at build time) and CPython 3.10 limited API.
-  set(_DEEPGEMM_UPSTREAM_TAG "e9ba7349966c8fb96d89a2d3475d36d7b62feb7c")
+  set(_DEEPGEMM_UPSTREAM_TAG "462baad06ad20b42a4b59d2f79959e5b11a08aa3")
 
   set(_deepgemm_fc_root "${FETCHCONTENT_BASE_DIR}")
   if(NOT _deepgemm_fc_root)

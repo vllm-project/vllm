@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -388,6 +388,33 @@ def make_kimi_k3_mega_moe_expert_params_mapping(
     return mapping
 
 
+def mega_moe_expert_counts(
+    num_experts: int,
+    ep_size: int,
+    parallel_config: ParallelConfig,
+    register_with_eplb: bool,
+) -> tuple[int, int, int]:
+    """Redundant, physical and per-EP-rank expert counts of a MegaMoE layer.
+
+    A layer the model registers with EPLB holds `num_redundant_experts` physical
+    replicas beyond its logical experts; any other layer, such as the MTP
+    block's, holds only the logical experts.
+    """
+    num_redundant_experts = (
+        (parallel_config.eplb_config.num_redundant_experts or 0)
+        if register_with_eplb
+        else 0
+    )
+    num_physical_experts = num_experts + num_redundant_experts
+    if num_physical_experts % ep_size != 0:
+        raise ValueError(
+            f"Kimi K3 physical experts {num_physical_experts} "
+            f"(num_experts={num_experts} + num_redundant_experts="
+            f"{num_redundant_experts}) must be divisible by EP size {ep_size}."
+        )
+    return num_redundant_experts, num_physical_experts, num_physical_experts // ep_size
+
+
 class KimiMoE(nn.Module):
     def __init__(
         self,
@@ -398,6 +425,7 @@ class KimiMoE(nn.Module):
         layer_idx: int = 0,
         use_sequence_parallel: bool = False,
         run_gemm_rs_ar: bool = False,
+        register_with_eplb: bool = False,
     ):
         super().__init__()
         hidden_size = config.hidden_size
@@ -543,6 +571,11 @@ class KimiMoE(nn.Module):
             self.routed_expert_up_proj = None
             self.routed_output_transform = None
 
+        # Whether the model registers this layer with EPLB (the main model's MegaMoE
+        # layers under --enable-eplb). The router keeps choosing logical experts;
+        # MegaMoE maps them to physical replicas through its EPLB state (identity
+        # without EPLB).
+        self.registers_with_eplb = register_with_eplb and self.use_mega_moe
         # The hybrid DEP MoE schedule: a DepMoe or None once the first forward
         # has decided (_hybrid_ep_layer).
         self._hybrid_ep: Any = _HYBRID_EP_UNBUILT
@@ -551,12 +584,20 @@ class KimiMoE(nn.Module):
             ep_group = get_ep_group()
             ep_size = ep_group.world_size
             ep_rank = ep_group.rank_in_group
-            if num_experts % ep_size != 0:
-                raise ValueError(
-                    f"Kimi K3 num_experts={num_experts} must be divisible by "
-                    f"EP size {ep_size}."
-                )
-            num_local_experts = num_experts // ep_size
+            self.n_routed_experts = num_experts
+            self.n_logical_experts = num_experts
+            self.n_shared_experts = self.num_shared_experts or 0
+            (
+                self.n_redundant_experts,
+                self.n_physical_experts,
+                num_local_experts,
+            ) = mega_moe_expert_counts(
+                num_experts,
+                ep_size,
+                vllm_config.parallel_config,
+                self.registers_with_eplb,
+            )
+            self.n_local_physical_experts = num_local_experts
             max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             if use_sequence_parallel:
                 # The layer only sees this rank's shard of the batch.
@@ -564,9 +605,10 @@ class KimiMoE(nn.Module):
             self.experts = DeepGemmMegaMoEExperts(
                 vllm_config,
                 max_num_tokens=max_num_tokens,
-                num_experts=num_experts,
+                num_experts=self.n_physical_experts,
                 num_local_experts=num_local_experts,
                 experts_start_idx=ep_rank * num_local_experts,
+                num_logical_experts=num_experts,
                 top_k=num_experts_per_token,
                 hidden_size=self.moe_hidden_size,
                 intermediate_size=self.padded_moe_intermediate_size,
@@ -768,6 +810,7 @@ class KimiDecoderLayer(nn.Module):
         aux_stream: torch.cuda.Stream | None = None,
         run_gemm_rs_ar: bool = False,
         topk_indices_buffer: torch.Tensor | None = None,
+        register_with_eplb: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -863,6 +906,7 @@ class KimiDecoderLayer(nn.Module):
                 layer_idx=layer_idx,
                 use_sequence_parallel=self.use_sequence_parallel,
                 run_gemm_rs_ar=run_gemm_rs_ar,
+                register_with_eplb=register_with_eplb,
             )
             self.mlp = self.block_sparse_moe
         else:
@@ -1118,6 +1162,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 aux_stream=aux_stream,
                 run_gemm_rs_ar=self.run_gemm_rs_ar,
                 topk_indices_buffer=self.topk_indices_buffer,
+                register_with_eplb=vllm_config.parallel_config.enable_eplb,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -1178,18 +1223,22 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         dtype: torch.dtype,
         device: torch.device,
     ) -> IntermediateTensors:
-        residual_shape: tuple[int, ...] = (batch_size, self.config.hidden_size)
+        # With sequence parallelism, each TP rank receives its own rows.
+        rows = batch_size
+        if self.use_sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
+        residual_shape: tuple[int, ...] = (rows, self.config.hidden_size)
         if self.use_attn_res:
             assert self.attn_res_block_size is not None
             residual_shape = (
-                batch_size,
+                rows,
                 cdiv(self.start_layer, self.attn_res_block_size),
                 self.config.hidden_size,
             )
         return IntermediateTensors(
             {
                 "hidden_states": torch.zeros(
-                    (batch_size, self.config.hidden_size), dtype=dtype, device=device
+                    (rows, self.config.hidden_size), dtype=dtype, device=device
                 ),
                 "residual": torch.zeros(residual_shape, dtype=dtype, device=device),
             }
@@ -1282,20 +1331,11 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
+                    forward_context.is_padding, positions
                 )
             if get_pp_group().is_first_rank:
                 hidden_states = sp_shard(hidden_states)
                 assert residual is None
-            else:
-                # The previous stage sent this TP rank's rows, which the runner
-                # put at the front of the full-size input buffers.
-                local_num_tokens = cdiv(
-                    full_num_tokens, get_tensor_model_parallel_world_size()
-                )
-                hidden_states = hidden_states[:local_num_tokens]
-                assert residual is not None
-                residual = residual[:local_num_tokens]
 
         # sharded aux hidden states when sp is enabled
         aux_hidden_states: list[torch.Tensor] = []
@@ -1593,9 +1633,6 @@ class KimiLinearForCausalLM(
         self.model = KimiLinearModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        self.pp_intermediate_tensors_are_sequence_sharded = (
-            self.model.use_sequence_parallel
-        )
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
                 self.config.vocab_size,
@@ -1617,6 +1654,62 @@ class KimiLinearForCausalLM(
         # The final norm is applied in compute_logits unless the specialized decode
         # applies it in forward.
         self.needs_norm_in_logits = True
+        self.set_moe_parameters(vllm_config)
+
+    def set_moe_parameters(self, vllm_config: VllmConfig) -> None:
+        """Register the MegaMoE layers with EPLB (`MixtureOfExperts`).
+
+        Only with `--enable-eplb`: without it the model reports no MoE layers, as
+        before, so nothing else treats it as an EPLB model.
+        """
+        parallel_config = vllm_config.parallel_config
+        self.num_expert_groups = 1
+        self.moe_layers = []
+        self.moe_mlp_layers = []
+        example: KimiMoE | None = None
+        if parallel_config.enable_eplb:
+            for layer in self.model.layers:
+                mlp = getattr(layer, "mlp", None)
+                if isinstance(mlp, KimiMoE) and mlp.registers_with_eplb:
+                    example = mlp
+                    self.moe_mlp_layers.append(mlp)
+                    self.moe_layers.append(mlp.experts)
+        self.num_moe_layers = len(self.moe_layers)
+        if parallel_config.enable_eplb and example is None:
+            logger.warning_once(
+                "--enable-eplb has no effect on Kimi K3 without MegaMoE layers "
+                "(--moe-backend deep_gemm_mega_moe)."
+            )
+        if example is not None and parallel_config.enable_elastic_ep:
+            raise NotImplementedError(
+                "Kimi K3 MegaMoE does not support elastic EP: a MegaMoE layer sizes "
+                "its expert slots and symmetric buffer once, at construction."
+            )
+        if example is None:
+            self.num_logical_experts = 0
+            self.num_physical_experts = 0
+            self.num_local_physical_experts = 0
+            self.num_routed_experts = 0
+            self.num_shared_experts = 0
+            self.num_redundant_experts = 0
+            return
+        self.num_logical_experts = example.n_logical_experts
+        self.num_physical_experts = example.n_physical_experts
+        self.num_local_physical_experts = example.n_local_physical_experts
+        self.num_routed_experts = example.n_routed_experts
+        self.num_shared_experts = example.n_shared_experts
+        self.num_redundant_experts = example.n_redundant_experts
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        # Only elastic EP changes the physical expert count, and set_moe_parameters
+        # rejects it.
+        raise NotImplementedError(
+            "Kimi K3 MegaMoE layers cannot change their physical expert count."
+        )
 
     def build_specialized_decode(self) -> None:
         from .specialized_decode.runtime.decode import SpecializedDecode
@@ -1871,7 +1964,6 @@ class KimiK3ForConditionalGeneration(
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
-        self.media_placeholder: int = self.config.media_placeholder_token_id
 
     def process_weights_after_loading(self) -> None:
         self.language_model.process_weights_after_loading()
@@ -2148,11 +2240,6 @@ class KimiK3ForConditionalGeneration(
 
     def get_model_state_cls(self) -> "type[ModelState]":
         return self.language_model.get_model_state_cls()
-
-    def get_seqlen_agnostic_capture_inputs(self, batch_size: int):
-        return self.language_model.mamba_cache.get_seqlen_agnostic_capture_inputs(
-            batch_size
-        )
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
