@@ -34,6 +34,10 @@ steps:
   source_file_dependencies:
   - vllm/plugins/
   - tests/plugins/
+  - tests/plugins_tests/test_endpoint_plugins.py
+  - vllm/entrypoints/launchers/launcher.py
+  - vllm/entrypoints/launchers/utils/server_utils.py
+  - tests/utils.py
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh

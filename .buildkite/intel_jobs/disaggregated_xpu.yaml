@@ -200,6 +200,38 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_edge_cases || true'
+- label: ':nvidia: (L4) NixlConnector PD checkpoint restore'
+  key: nixlconnector-pd-checkpoint-restore-2-gpus
+  device: intel_gpu
+  timeout_in_minutes: 60
+  num_devices: 2
+  optional: true
+  working_dir: "."
+  no_plugin: true
+  env:
+    REGISTRY: public.ecr.aws/q9t5s3a7
+    REPO: vllm-ci-test-repo
+    VLLM_TEST_DEVICE: xpu
+  agent_tags:
+    label: production
+    gpu: 2+
+    mem: 24+
+  _raw_old_commands:
+  - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
+  - pytest -v -s tests/v1/kv_connector/nixl_integration/test_checkpoint_restore.py
+  source_file_dependencies:
+  - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+  - vllm/distributed/kv_transfer/kv_connector/v1/base.py
+  - vllm/distributed/parallel_state.py
+  - vllm/config/kv_transfer.py
+  - vllm/entrypoints/serve/checkpoint/
+  - vllm/v1/engine/
+  - vllm/v1/worker/gpu_worker.py
+  - tests/v1/kv_connector/nixl_integration/
+  commands:
+  - >-
+    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+    'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_checkpoint_restore.py || true'
 - label: ':nvidia: (L4) Hybrid SSM NixlConnector PD prefix cache'
   key: hybrid-ssm-nixlconnector-pd-prefix-cache-2-gpus
   device: intel_gpu

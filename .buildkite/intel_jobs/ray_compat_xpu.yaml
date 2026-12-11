@@ -26,4 +26,5 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'bash /vllm-workspace/.buildkite/scripts/check-ray-compatibility.sh || true'
+    'cd tests &&
+    bash /vllm-workspace/.buildkite/scripts/check-ray-compatibility.sh || true'
