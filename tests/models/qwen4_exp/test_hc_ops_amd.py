@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.model_executor.layers.utils import rocm_skinny_gemm_serves
 from vllm.models.qwen4_exp.amd import hyperconnection
 from vllm.models.qwen4_exp.amd.ops.hc import (
     grouped_gemma_rmsnorm,
@@ -204,10 +205,10 @@ def _assert_combine_and_mix_close(
     )
 
 
-# Up to the cutoff (4) the op runs the two-stage skinny decode kernels; 5, 8 and
-# 64 run the Triton chain.
+# The two-stage skinny decode kernels serve up to the cutoff (4 tokens); the
+# module test below covers the Triton chain above it.
 @pytest.mark.parametrize("per_branch", [False, True])
-@pytest.mark.parametrize("num_tokens", [1, 2, 3, 4, 5, 8, 64])
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 4])
 def test_hc_two_stage_combine_and_mix(
     aiter_enabled: None, shape: Shape, num_tokens: int, per_branch: bool
 ) -> None:
@@ -227,21 +228,19 @@ def test_hc_two_stage_combine_and_mix(
         shape.hyper, shape.down_n, HC, shape.lora_rank
     )
     assert max_tokens == rocm_aiter_ops._HC_TWO_STAGE_MAX_TOKENS
-    args = (
-        residual,
-        block_output,
-        injection,
-        norm_weight,
-        w_down_inject,
-        w_down_inject_folded,
-        w_up,
-        EPS,
-        HC,
-        shape.lora_rank,
-        max_tokens,
+    actual = rocm_aiter_ops.hc_two_stage_combine_and_mix(
+        residual=residual,
+        block_output=block_output,
+        injection=injection,
+        norm_weight=norm_weight,
+        w_down_inject_folded=w_down_inject_folded,
+        w_up=w_up,
+        hc_count=HC,
+        hc_lowrank=shape.lora_rank,
+        eps=EPS,
     )
     _assert_combine_and_mix_close(
-        hyperconnection._hc_two_stage_combine_and_mix(*args),
+        actual,
         residual,
         block_output,
         injection,
@@ -251,10 +250,22 @@ def test_hc_two_stage_combine_and_mix(
     )
 
 
-# Covers the module wiring: the norm fold in process_weights_after_loading and
-# the dispatch to the two-stage kernels at 1-4 tokens only.
+# Covers the module wiring: the norm fold in process_weights_after_loading, the
+# dispatch to the two-stage kernels at 1-4 tokens only, and the Linear modules
+# above that, including an up projection switched to AITER tgemm.
 @pytest.mark.parametrize("hc_per_branch_norm", [False, True])
-@pytest.mark.parametrize("num_tokens", [1, 4, 8])
+@pytest.mark.parametrize(
+    ("num_tokens", "tgemm"),
+    [
+        (1, False),
+        (4, False),
+        (5, False),
+        (8, False),
+        (64, False),
+        (8, True),
+        (64, True),
+    ],
+)
 def test_gated_residual_combine_and_mix(
     dist_init,
     aiter_enabled: None,
@@ -262,6 +273,7 @@ def test_gated_residual_combine_and_mix(
     shape: Shape,
     num_tokens: int,
     hc_per_branch_norm: bool,
+    tgemm: bool,
 ) -> None:
     if not rocm_aiter_ops.is_hc_two_stage_enabled():
         pytest.skip("AITER FlyDSL two-stage HC kernels are not supported here")
@@ -278,6 +290,33 @@ def test_gated_residual_combine_and_mix(
         module = hyperconnection.GatedResidual(config)
     max_tokens = rocm_aiter_ops._HC_TWO_STAGE_MAX_TOKENS
     assert module.hc_two_stage_max_tokens == max_tokens
+    up_weight = module.input_mix_weight_up.weight
+    if tgemm and (
+        rocm_skinny_gemm_serves(
+            up_weight.new_empty(num_tokens, up_weight.shape[1]), up_weight
+        )
+        or not rocm_aiter_ops.is_tgemm_tuned(
+            num_tokens, *up_weight.shape, torch.bfloat16
+        )
+    ):
+        pytest.skip("The up projection doesn't take tgemm at this token count")
+
+    tgemm_calls: list[int] = []
+    if tgemm:
+        from aiter.tuned_gemm import tgemm as aiter_tgemm
+
+        from vllm.models.qwen4_exp.amd import low_latency_gemm
+
+        module.input_mix_weight_up.quant_method = (
+            low_latency_gemm.Qwen4ExpTgemmLinearMethod()
+        )
+        mm = aiter_tgemm.mm
+
+        def mm_spy(x, *args, **kwargs):
+            tgemm_calls.append(x.shape[0])
+            return mm(x, *args, **kwargs)
+
+        monkeypatch.setattr(aiter_tgemm, "mm", mm_spy)
 
     set_random_seed(0)
     norm_weight = module.hc_norm.weight
@@ -307,6 +346,7 @@ def test_gated_residual_combine_and_mix(
         actual = module.combine_and_mix(residual, block_output, injection)
 
     assert calls == ([num_tokens] if num_tokens <= max_tokens else [])
+    assert tgemm_calls == ([num_tokens] if tgemm else [])
     _assert_combine_and_mix_close(
         actual, residual, block_output, injection, norm_weight, w_down_inject, w_up
     )
@@ -323,9 +363,11 @@ def test_gated_residual_combine_and_mix(
 
     module.input_mix_weight_up = Wrapped(module.input_mix_weight_up)
     calls.clear()
+    tgemm_calls.clear()
     with torch.no_grad():
         actual = module.combine_and_mix(residual, block_output, injection)
     assert calls == []
+    assert tgemm_calls == ([num_tokens] if tgemm else [])
     _assert_combine_and_mix_close(
         actual, residual, block_output, injection, norm_weight, w_down_inject, w_up
     )

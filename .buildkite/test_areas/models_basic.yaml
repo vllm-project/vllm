@@ -657,6 +657,7 @@ steps:
   # PLE and QSA import conflicting HC registrations in a shared process.
   - pytest -v -s tests/models/qwen4_exp/test_ple.py
   - pytest -v -s tests/models/qwen4_exp/test_hc_ops_amd.py
+  - pytest -v -s tests/models/qwen4_exp/test_low_latency_gemm_amd.py
 
 - label: ":computer: (CPU) Qwen4 Exp"
   key: qwen4-exp-unit-tests-cpu

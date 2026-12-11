@@ -477,6 +477,61 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     return False
 
 
+def _rocm_skinny_gemm_paths(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> tuple[bool, bool]:
+    """(use_wvsplitk, use_llmm1) for rocm_unquantized_gemm_impl."""
+    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11
+
+    n = x.numel() // x.size(-1)
+    m = weight.shape[0]
+    k = weight.shape[1]
+
+    skinny_gemm_enabled = (
+        envs.VLLM_ROCM_USE_SKINNY_GEMM
+        and (on_gfx9() or on_gfx1x())
+        # build (gfx9/gfx11 ISA); fall back to torch GEMM there.
+        # TODO GFX1250: Include once skinny GEMM is supported on gfx1250
+        and x.dtype in [torch.float16, torch.bfloat16]
+        and k % 8 == 0
+    )
+
+    # wvSplitK allows row strides. Perf impact is only validated on gfx11.
+    weight_ok_for_wvsplitk = weight.is_contiguous() or (
+        on_gfx11() and weight.stride(1) == 1
+    )
+
+    use_wvsplitk = (
+        skinny_gemm_enabled
+        and weight_ok_for_wvsplitk
+        and (bias is None or bias.is_contiguous())
+        and (m == 1 or m > 8)
+        and 0 < n <= 5
+        and lmhead_skinny_guard_permits(weight, n)
+    )
+
+    use_llmm1 = (
+        skinny_gemm_enabled
+        and weight.is_contiguous()
+        and bias is None
+        and m % 4 == 0
+        and n == 1
+        and k <= 8192
+    )
+    return use_wvsplitk, use_llmm1
+
+
+def rocm_skinny_gemm_serves(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+) -> bool:
+    """Whether rocm_unquantized_gemm_impl runs this call on wvSplitK or LLMM1.
+
+    Only those two skinny kernels: on gfx950 and RDNA4 the impl can take other
+    kernels before reaching them.
+    """
+    return any(_rocm_skinny_gemm_paths(x, weight, bias))
+
+
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -487,7 +542,7 @@ def rocm_unquantized_gemm_impl(
 
         return linear_batch_invariant(x, weight, bias)
 
-    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
+    from vllm.platforms.rocm import on_gfx950, on_rdna4
 
     n = x.numel() // x.size(-1)
     m = weight.shape[0]
@@ -550,37 +605,7 @@ def rocm_unquantized_gemm_impl(
         out = ops.swmmac_gemm(x_view, weight, m, cu_count, bias)
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
-    skinny_gemm_enabled = (
-        envs.VLLM_ROCM_USE_SKINNY_GEMM
-        and (on_gfx9() or on_gfx1x())
-        # build (gfx9/gfx11 ISA); fall back to torch GEMM there.
-        # TODO GFX1250: Include once skinny GEMM is supported on gfx1250
-        and x.dtype in [torch.float16, torch.bfloat16]
-        and k % 8 == 0
-    )
-
-    # wvSplitK allows row strides. Perf impact is only validated on gfx11.
-    weight_ok_for_wvsplitk = weight.is_contiguous() or (
-        on_gfx11() and weight.stride(1) == 1
-    )
-
-    use_wvsplitk = (
-        skinny_gemm_enabled
-        and weight_ok_for_wvsplitk
-        and (bias is None or bias.is_contiguous())
-        and (m == 1 or m > 8)
-        and 0 < n <= 5
-        and lmhead_skinny_guard_permits(weight, n)
-    )
-
-    use_llmm1 = (
-        skinny_gemm_enabled
-        and weight.is_contiguous()
-        and bias is None
-        and m % 4 == 0
-        and n == 1
-        and k <= 8192
-    )
+    use_wvsplitk, use_llmm1 = _rocm_skinny_gemm_paths(x, weight, bias)
 
     if use_wvsplitk:
         # The skinny kernels assume contiguous K elements. A shape-preserving
