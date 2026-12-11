@@ -1128,7 +1128,6 @@ steps:
       tests/models/glm_loop/test_loop.py::test_loop_ll_mxfp8_projections_pad_least_past_64_rows
       tests/models/glm_loop/test_loop.py::test_loop_ll_mxfp8_projections_match_fp64_product
     - pytest -v -s tests/kernels/attention/test_fused_mqa_topk.py
-    - pip install --no-deps flashtopk==0.1.0
     - VLLM_FUSED_MQA_TOPK_BACKEND=flashtopk pytest -v -s tests/kernels/attention/test_fused_mqa_topk.py
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py
