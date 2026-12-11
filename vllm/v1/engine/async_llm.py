@@ -503,6 +503,7 @@ class AsyncLLM(EngineClient):
                     "latter will be used, and the former will be ignored."
                 )
             request_params = request.params
+            self.input_processor.validate_wire_params(request_params)
             if isinstance(request_params, SamplingParams):
                 # This request object is owned by the engine from here on.
                 self.input_processor.apply_watermarking(

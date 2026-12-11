@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
 import enum
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -12,7 +13,10 @@ from vllm import PoolingParams, SamplingParams
 from vllm.config.diffusion import DiffusionConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.utils.diffusion import validate_diffusion_sampling_params
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.engine.llm_engine import LLMEngine
 
 
 @dataclass(slots=True)
@@ -308,12 +312,9 @@ def test_extra_args_preserves_custom_objects_and_shared_containers():
     assert params.extra_args["first"] is params.extra_args["second"]
 
 
-def _process_inputs(
-    params: SamplingParams | PoolingParams,
-    *,
-    multiprocess_mode: bool = True,
-    generation_config: dict | None = None,
-):
+def _input_processor(
+    *, multiprocess_mode: bool = True, generation_config: dict | None = None
+) -> InputProcessor:
     model_config = Mock(
         max_model_len=2048,
         max_logprobs=20,
@@ -336,11 +337,16 @@ def _process_inputs(
     config._check_supports_watermarking.return_value = False
     renderer = Mock(tokenizer=None)
     renderer.get_eos_token_id.return_value = None
-    processor = InputProcessor(
+    return InputProcessor(
         config, renderer, mm_registry=Mock(), multiprocess_mode=multiprocess_mode
     )
+
+
+def _process_inputs(params: SamplingParams | PoolingParams, **kwargs):
     prompt = {"type": "token", "prompt_token_ids": [1, 2, 3]}
-    return processor.process_inputs("req", prompt, params, ("generate", "plugin"))
+    return _input_processor(**kwargs).process_inputs(
+        "req", prompt, params, ("generate", "plugin")
+    )
 
 
 @pytest.mark.parametrize(
@@ -410,3 +416,33 @@ def test_in_process_engine_params_are_not_serialized():
         SamplingParams(extra_args={"custom": object()}), multiprocess_mode=False
     )
     assert "custom" in request.sampling_params.extra_args
+
+
+@pytest.mark.parametrize("engine_cls", [LLMEngine, AsyncLLM])
+def test_prebuilt_request_params_are_checked(engine_cls):
+    """A prebuilt EngineCoreRequest skips process_inputs() but its params are
+    decoded by the engine all the same."""
+    engine = object.__new__(engine_cls)
+    engine.input_processor = _input_processor()
+    engine.vllm_config = engine.input_processor.vllm_config
+    engine.output_processor = Mock()
+    engine.output_handler = None
+    engine.engine_core = Mock(add_request_async=AsyncMock())
+    engine.engine_core.resources.engine_dead = False
+    request = EngineCoreRequest(
+        request_id="req",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        sampling_params=SamplingParams(max_tokens=2.5),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+
+    with pytest.raises(VLLMValidationError, match="Expected `int"):
+        result = engine.add_request("req", request, request.params)
+        if asyncio.iscoroutine(result):
+            asyncio.run(result)
+    engine.output_processor.add_request.assert_not_called()
