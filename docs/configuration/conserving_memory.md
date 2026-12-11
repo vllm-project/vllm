@@ -183,6 +183,7 @@ For backward compatibility, passing an integer works as before and is interprete
     - If a hint exceeds what the model can accept, vLLM clamps it to the model's effective maximum and may log a warning.
     - Profiling batches whole dummy items based on their processed size. The batch is bounded by the encoder budget, `max_num_seqs`, and the per-prompt limit (and by `max_num_batched_tokens` when chunked prefill is disabled). Counting whole items can leave some of the encoder budget unused. The reserved activation memory depends on the batch that actually runs during profiling.
     - For Qwen2-VL-family models, increasing `max_model_len` can increase the profiled video size and reduce the memory available for the KV cache. Profiling remains subject to the processor's pixel limits and the frame cap. Set `video` hints to profile the videos you expect instead.
+    - For LLaVA-OneVision-2, profiling covers the largest video that fits in `max_model_len` (up to 14 full-size frames), which reduces the memory available for the KV cache at long contexts. Size hints are not applied to its profiling. To keep more KV cache, lower `max_pixels` in `mm_processor_kwargs`, which caps both the largest accepted frame and the profiled video, or use a smaller `max_model_len`.
 
 !!! warning
     These size hints currently only affect activation memory profiling. Encoder cache size is determined by the actual inputs at runtime and is not limited by these hints.
