@@ -82,6 +82,7 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         config_hash: None,
         enable_expert_parallel: false,
         supports_prompt_logprobs: true,
+        supports_beam_allowlist: true,
         allow_missing_mm_embeddings: false,
         is_kv_consumer: false,
         writes_aux_objects: false,

@@ -4,11 +4,12 @@
 //! Beam search on chat requests. The search itself runs in [`vllm_text`];
 //! this module renders the request and parses each beam as its own choice.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use futures::{StreamExt as _, TryStreamExt as _};
 use vllm_metrics::{METRICS, RenderRequestType};
-use vllm_text::BeamSearchParams;
+use vllm_text::{BeamSearchOutput, BeamSearchParams};
 
 use crate::error::{Error, Result};
 use crate::{ChatEventStream, ChatLlm, ChatRequest, ChatToolChoice, PreparedChatRequest};
@@ -19,7 +20,7 @@ impl ChatLlm {
         &self,
         request: ChatRequest,
         params: BeamSearchParams,
-    ) -> Result<Vec<ChatEventStream>> {
+    ) -> Result<BeamSearchOutput<ChatEventStream, (Arc<[u32]>, Option<String>)>> {
         // Checked again when the search is prepared; checking first skips
         // rendering and media fetches for a rejected request.
         vllm_text::validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
@@ -61,10 +62,11 @@ impl ChatLlm {
             render_start.elapsed(),
         );
         let sampling = prepared.effective_sampling();
-        let beams = self.text.beam_search_prepared(prepared).await?;
-
-        // A failed search returns fewer streams than processors.
-        beams
+        let BeamSearchOutput {
+            beams,
+            unfilled_prompt,
+        } = self.text.beam_search_prepared(prepared).await?;
+        let beams = beams
             .into_iter()
             .zip(output_processors)
             .map(|(beam, output_processor)| {
@@ -75,6 +77,10 @@ impl ChatLlm {
                         .with_prompt_text(prompt_text.clone()),
                 )
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok(BeamSearchOutput {
+            beams,
+            unfilled_prompt: unfilled_prompt.map(|ids| (ids, prompt_text)),
+        })
     }
 }

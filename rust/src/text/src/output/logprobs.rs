@@ -18,8 +18,15 @@ pub struct DecodedTokenLogprob {
     pub token: String,
     /// Log probability of this token candidate.
     pub logprob: f32,
-    /// Vocabulary rank of this token candidate.
+    /// One-based rank, or zero when unavailable (including exact-ID beam scores).
     pub rank: u32,
+}
+
+impl DecodedTokenLogprob {
+    /// Return the rank when it was reported for this candidate.
+    pub fn known_rank(&self) -> Option<u32> {
+        (self.rank > 0).then_some(self.rank)
+    }
 }
 
 /// One position's decoded token candidates and their logprobs.

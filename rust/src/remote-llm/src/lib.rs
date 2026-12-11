@@ -72,6 +72,7 @@ impl GrpcLlm {
             allow_missing_mm_embeddings: false,
             is_kv_consumer: false,
             writes_aux_objects: false,
+            supports_beam_allowlist: false,
             vllm_version: "unknown".to_owned(),
             fingerprint: None,
         };

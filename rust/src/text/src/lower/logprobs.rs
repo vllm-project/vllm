@@ -208,7 +208,7 @@ fn validate_logprobs_count(
     Ok(())
 }
 
-pub(super) fn validate_logprob_token_ids(
+pub(crate) fn validate_logprob_token_ids(
     logprobs: Option<i32>,
     logprob_token_ids: Option<&[u32]>,
 ) -> Result<(), LogprobsError> {
@@ -236,7 +236,10 @@ pub(super) fn validate_logprob_token_ids(
     Ok(())
 }
 
-fn validate_logprobs_count_sign(value: i32, parameter: &'static str) -> Result<(), LogprobsError> {
+pub(crate) fn validate_logprobs_count_sign(
+    value: i32,
+    parameter: &'static str,
+) -> Result<(), LogprobsError> {
     if value < 0 && value != -1 {
         return Err(LogprobsError::InvalidCount { parameter, value });
     }

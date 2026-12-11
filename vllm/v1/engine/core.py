@@ -2247,6 +2247,10 @@ class EngineCoreProc(EngineCore):
             max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
             instance_id=self.vllm_config.instance_id,
             supports_lora=self.vllm_config.lora_config is not None,
+            supports_beam_allowlist=(
+                self.vllm_config.speculative_config is None
+                and not self.vllm_config.model_config.is_diffusion
+            ),
             max_loras=(
                 self.vllm_config.lora_config.max_loras
                 if self.vllm_config.lora_config is not None

@@ -151,20 +151,68 @@ pub async fn completions(
             |PreparedPrompt { text_request, echo }| {
                 let search = state.chat.text().beam_search(text_request, params);
                 async move {
-                    let beams = search
+                    let outcome = search
                         .await
                         .map_err(|error| text_request_error("failed to run beam search", error))?;
+                    let empty_prompt_tokens = outcome
+                        .unfilled_prompt
+                        .filter(|_| outcome.beams.is_empty())
+                        .map_or(0, |ids| ids.len());
                     future::try_join_all(
-                        (beams.into_iter())
+                        outcome
+                            .beams
+                            .into_iter()
                             .map(|beam| collect_choice(Either::Right(beam), echo.clone())),
                     )
                     .await
+                    .map(|choices| (choices, empty_prompt_tokens))
                 }
             },
         ))
         .instrument(request_span)
         .await?;
-        return Ok(Json(merge_batch_choice_responses(responses)).into_response());
+        let batched = responses.len() > 1;
+        let mut empty_prompt_tokens = 0;
+        let choices: Vec<_> = responses
+            .into_iter()
+            .map(|(choices, tokens)| {
+                empty_prompt_tokens += tokens;
+                choices
+            })
+            .collect();
+        let prompt_usage = Usage::from_token_usage(
+            vllm_llm::TokenUsage {
+                prompt_token_count: empty_prompt_tokens,
+                ..Default::default()
+            },
+            api_server_options.enable_prompt_tokens_details,
+            None,
+        );
+        let response = if choices.iter().all(Vec::is_empty) {
+            CompletionResponse {
+                id: prepared.request_id,
+                object: "text_completion".into(),
+                created,
+                model: prepared.response_model,
+                choices: Vec::new(),
+                usage: Some(prompt_usage),
+                system_fingerprint: state.system_fingerprint.clone(),
+                metrics: None,
+                service_tier: None,
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+            }
+        } else {
+            let mut response = merge_batch_choice_responses(choices);
+            if batched {
+                response.metrics = None;
+                if let Some(usage) = &mut response.usage {
+                    usage.add_prompt(&prompt_usage);
+                }
+            }
+            response
+        };
+        return Ok(Json(response).into_response());
     }
     // A failed submission drops the streams of the earlier prompts, which
     // aborts them.
@@ -281,6 +329,7 @@ async fn collect_completion(
         ..
     }: ApiServerOptions,
     ResponseOptions {
+        top_logprob_source,
         // Ignored: non-streaming responses always include usage.
         include_usage: _,
         // Ignored: non-streaming responses are collected before usage is attached.
@@ -332,6 +381,7 @@ async fn collect_completion(
                 &collected,
                 echoed_prompt_logprobs,
                 return_tokens_as_token_ids,
+                top_logprob_source,
             )?)
         }
     } else {
@@ -419,6 +469,7 @@ async fn completion_chunk_stream(
         ..
     }: ApiServerOptions,
     ResponseOptions {
+        top_logprob_source,
         include_usage,
         include_continuous_usage,
         prompt_only,
@@ -620,6 +671,7 @@ async fn completion_chunk_stream(
                             decoded_logprobs,
                             next_text_offset,
                             return_tokens_as_token_ids,
+                            top_logprob_source,
                         )?,
                         // An update without new tokens, such as the abort of a
                         // request still in prefill, has no positions to report.
