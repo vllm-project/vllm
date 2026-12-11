@@ -15,7 +15,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
-from vllm.config import CacheConfig, ModelConfig, get_current_vllm_config
+from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_config
 from vllm.config.cache import MambaDType, MambaSSMDType
 from vllm.config.model import ModelDType
 from vllm.distributed import (
@@ -27,7 +27,10 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    create_conv_temporal_state_spec,
+    is_conv_state_dim_first,
+)
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -40,6 +43,7 @@ from vllm.utils.torch_utils import direct_register_custom_op, get_kv_cache_torch
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import MambaSpec
 
 
 def gdp_state_dtype(
@@ -88,6 +92,23 @@ def gdp_state_shape(
         head_k_dim,
     )
     return conv_state_shape, temporal_state_shape
+
+
+def gdp_kv_cache_spec(
+    spec: MambaSpec,
+    num_householder: int,
+    value_dim: int,
+    key_dim: int,
+) -> MambaSpec:
+    # Convolution channels follow the value, key, query projection order.
+    return create_conv_temporal_state_spec(
+        spec,
+        {
+            "v": num_householder * value_dim,
+            "k": num_householder * key_dim,
+            "q": key_dim,
+        },
+    )
 
 
 # FlashInfer's GDP kernels: the module and the function the mixer calls.
@@ -354,6 +375,12 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             self.conv_kernel_size,
             self.num_householder,
             self.num_spec,
+        )
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        spec = super().get_kv_cache_spec(vllm_config)
+        return gdp_kv_cache_spec(
+            spec, self.num_householder, self.value_dim, self.key_dim
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
