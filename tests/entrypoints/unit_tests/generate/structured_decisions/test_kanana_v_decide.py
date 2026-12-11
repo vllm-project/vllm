@@ -468,12 +468,14 @@ async def test_images_are_read_once_and_shared(tokenizer, embedding):
 
     async def process_for_engine_async(prompt, arrival_time, **kwargs):
         rendered.append((prompt, kwargs))
+        # Like BaseRenderer, which marks what it renders with skip_mm_cache.
         return {
             "type": "multimodal",
             "prompt_token_ids": list(prompt["prompt_token_ids"]),
             "mm_kwargs": {},
             "mm_hashes": {},
             "mm_placeholders": {},
+            "skip_mm_cache": kwargs.get("skip_mm_cache", False),
         }
 
     renderer = SimpleNamespace(

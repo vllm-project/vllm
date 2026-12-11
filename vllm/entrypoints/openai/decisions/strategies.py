@@ -2714,7 +2714,6 @@ class KananaVDecideStrategy(ReadStrategy):
         except (ValueError, VLLMValidationError) as e:
             raise StructuredDecisionError(f"media: {e}") from e
         assert engine_input["type"] == "multimodal"
-        engine_input["skip_mm_cache"] = True
         return engine_input
 
     async def _prompts(
