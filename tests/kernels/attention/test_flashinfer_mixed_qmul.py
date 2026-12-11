@@ -329,14 +329,25 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
                 torch.testing.assert_close(out.float(), expected, rtol=0.006, atol=0.01)
 
 
-@pytest.mark.parametrize("page_stride", [2 * 64 * 128, 2 * 64 * 200])
-def test_staged_mixed_batch_graph(page_stride):
+@pytest.mark.parametrize(
+    ("page_stride", "compact_v"),
+    [(2 * 64 * 128, False), (2 * 64 * 200, False), (2 * 64 * 200, True)],
+)
+def test_staged_mixed_batch_graph(page_stride, compact_v):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
         (10, 0),
         (10, 3),
     ):
         pytest.skip("requires SM100a or SM103a")
     pytest.importorskip("flashinfer.attention.mixed_kv")
+    if compact_v:
+        from flashinfer import prefill
+
+        supports = getattr(
+            prefill, "trtllm_context_supports_independent_kv_strides", None
+        )
+        if not callable(supports) or not supports():
+            pytest.skip("requires independent K/V strides in the context launcher")
     from vllm.v1.attention.ops.flashinfer_mixed_kv_prefill import maybe_staged_prefill
 
     dev, fp8 = "cuda", torch.float8_e4m3fn
@@ -371,6 +382,7 @@ def test_staged_mixed_batch_graph(page_stride):
             ptr,
             out,
             max_q_len=5,
+            compact_v=compact_v,
             num_decodes=8,
             num_decode_tokens=2,
             qk_scale=0.125,

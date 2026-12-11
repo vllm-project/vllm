@@ -2659,7 +2659,16 @@ class FlashInferImpl(AttentionImpl):
                 "Staged mixed prefill requires FlashInfer TRTLLM FP8 attention"
             )
         if self.stage_mixed_prefill:
-            logger.info_once("Mixed QMUL decode with bounded FP8 staged prefill")
+            from flashinfer import prefill
+
+            supports = getattr(
+                prefill, "trtllm_context_supports_independent_kv_strides", None
+            )
+            self.compact_staged_v = callable(supports) and supports()
+            logger.info_once(
+                "Mixed QMUL decode with bounded FP8 staged prefill (compact V: %s)",
+                self.compact_staged_v,
+            )
         self.kv_cache_dtype = "nvfp4" if self.is_kvcache_nvfp4 else kv_cache_dtype
         if self.is_kvcache_fp8_k_nvfp4_v and (logits_soft_cap or sinks is not None):
             raise NotImplementedError(
@@ -3031,6 +3040,7 @@ class FlashInferImpl(AttentionImpl):
                         output,
                         max_q_len=batch.max_query_len,
                         max_kv_len=batch.max_seq_len,
+                        compact_v=self.compact_staged_v,
                         num_decodes=attn_metadata.num_decodes,
                         num_decode_tokens=attn_metadata.num_decode_tokens,
                         qk_scale=self.bmm1_scale,

@@ -96,6 +96,7 @@ def maybe_staged_prefill(
     v_scale: float,
     get_workspace: Callable[[], torch.Tensor],
     max_kv_len: int | None = None,
+    compact_v: bool = False,
 ) -> bool:
     """Return False without writing output for unsupported layouts or large batches."""
     nd, nt = num_decodes, num_decode_tokens
@@ -115,10 +116,10 @@ def maybe_staged_prefill(
         or sf.stride(2) != d // 16
     ):
         return False
-    # TRTLLM context uses K's physical page stride for both pools. The K
-    # view can span packed V/scales or padding between consecutive K pages.
-    page_bytes = k.stride(0)
-    if page_bytes < h * p * d or page_bytes % 16 or page_bytes >= _MAX_STAGING_BYTES:
+    # Legacy launchers address V using K's stride, including packed data and padding.
+    dense_page = h * p * d
+    page_bytes = dense_page if compact_v else k.stride(0)
+    if k.stride(0) < dense_page or k.stride(0) % 16 or page_bytes >= _MAX_STAGING_BYTES:
         return False
     budget_width = (_MAX_STAGING_BYTES - page_bytes) // (b * (page_bytes + 8))
     if w > budget_width:
