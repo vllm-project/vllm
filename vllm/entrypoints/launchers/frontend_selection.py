@@ -67,6 +67,8 @@ class ModelFacts:
     # Declared by the model's multimodal processor, and only while media input
     # is on.
     requires_rust_frontend: bool
+    # Python would render with `mistral_common`, which Rust does not implement.
+    mistral_tokenizer: bool = False
     # For the dry run's arguments.
     model_config: "ModelConfig | None" = None
 
@@ -84,6 +86,7 @@ def lookup_model_facts(args: argparse.Namespace) -> ModelFacts:
     after the decision."""
     from vllm.engine.arg_utils import AsyncEngineArgs
     from vllm.multimodal import MULTIMODAL_REGISTRY
+    from vllm.tokenizers.registry import tokenizer_args_from_config
 
     args = _as_served(args)
     model_config = AsyncEngineArgs.from_cli_args(args).create_model_config()
@@ -94,6 +97,10 @@ def lookup_model_facts(args: argparse.Namespace) -> ModelFacts:
         supports_multimodal_inputs=supports_mm,
         requires_rust_frontend=(
             supports_mm and MULTIMODAL_REGISTRY.requires_rust_frontend(model_config)
+        ),
+        mistral_tokenizer=(
+            not model_config.skip_tokenizer_init
+            and tokenizer_args_from_config(model_config)[0] == "mistral"
         ),
         model_config=model_config,
     )
@@ -165,6 +172,8 @@ def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | 
         return f"general-plugin: {', '.join(p.name for p in plugins)}"
     if facts.supports_multimodal_inputs:
         return "multimodal"
+    if facts.mistral_tokenizer:
+        return "mistral-tokenizer"
     return None
 
 
