@@ -2537,6 +2537,18 @@ class NixlBaseConnectorWorker:
             meta = self._recving_metadata.pop(req_id, None)
             assert meta is not None, f"{req_id} not found in recving_metadata list"
 
+            if (
+                req_id not in failed_recv_reqs
+                and (hisparse_pd := getattr(self, "hisparse_pd", None)) is not None
+            ):
+                try:
+                    hisparse_pd.finish_read(meta)
+                except Exception as error:
+                    logger.exception("hisparse_pd conversion failed for %s", req_id)
+                    self._handle_failed_transfer(
+                        req_id, None, failed_recv_reqs, error=error
+                    )
+
             # Skip KV sync and post-processing for failed requests
             if req_id in failed_recv_reqs:
                 self._pending_recv_notifs.pop(req_id, None)
@@ -2548,8 +2560,6 @@ class NixlBaseConnectorWorker:
                 )
                 continue
 
-            if (hisparse_pd := getattr(self, "hisparse_pd", None)) is not None:
-                hisparse_pd.finish_read(meta)
             self._send_pending_recv_notifs(req_id)
             assert meta.remote is not None
             if self.use_host_buffer:

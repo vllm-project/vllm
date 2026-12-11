@@ -187,7 +187,13 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig):
         if hisparse_pd_enabled(vllm_config.kv_transfer_config):
-            return None
+            assert vllm_config.kv_transfer_config is not None
+            return (
+                "LBHNC"
+                if vllm_config.attention_config.hisparse_config is None
+                and vllm_config.kv_transfer_config.kv_role == "kv_producer"
+                else None
+            )
         if vllm_config.model_config is None:
             logger.warning_once(
                 "Unable to detect current VLLM config. "

@@ -42,6 +42,10 @@ def validate_config(config: "VllmConfig") -> None:
     transfer = config.kv_transfer_config
     if transfer is None:
         raise ValueError("hisparse_pd requires NIXL KV transfer")
+    host = config.attention_config.hisparse_config is not None
+    reverse = transfer.kv_role == ("kv_consumer" if host else "kv_producer")
+    if reverse and config.cache_config.cache_dtype != "nvfp4":
+        raise ValueError("hisparse_pd requires NVFP4 KV for HiSparse decode")
     if (
         config.model_config.dtype != torch.bfloat16
         or config.cache_config.cache_dtype
@@ -57,15 +61,11 @@ def validate_config(config: "VllmConfig") -> None:
         or transfer.get_from_extra_config("bidirectional_kv_xfer", False)
         or config.speculative_config is not None
         or config.cache_config.kv_offloading_size is not None
-        or config.attention_config.hisparse_config is None
-        and transfer.kv_role == "kv_producer"
-        or config.attention_config.hisparse_config is not None
-        and transfer.kv_role == "kv_consumer"
     ):
         raise ValueError(
             "hisparse_pd requires BF16 model dtype with BF16, E4M3 or NVFP4 KV, "
             "equal TP2 or TP4/PP1/PCP1/DCP1, mp, direct CUDA pull buffers, "
-            "HiSparse on prefill only, MTP off and native offload off"
+            "HiSparse on exactly one endpoint, MTP off and native offload off"
         )
 
 
@@ -147,7 +147,9 @@ def nvfp4_regions(name, spec, cache, group_id, host, capacity, manager_stride):
     return [region]
 
 
-def swizzle_nvfp4_v_scales(cache: torch.Tensor, pages: list[int]) -> None:
+def swizzle_nvfp4_v_scales(
+    cache: torch.Tensor, pages: list[int], *, inverse: bool = False
+) -> None:
     """Match swizzle_scale_offset in csrc/nvfp4_kv_cache_kernels.cu."""
     from vllm.utils.torch_utils import async_tensor_h2d, nvfp4_split_data_scale
 
@@ -159,12 +161,15 @@ def swizzle_nvfp4_v_scales(cache: torch.Tensor, pages: list[int]) -> None:
     ids = async_tensor_h2d(pages, device=cache.device, dtype=torch.int64)
     selected = scales.index_select(0, ids)
     n, heads, tokens, width = selected.shape
-    swizzled = (
-        selected.reshape(n, heads, tokens // 4, 4, 4, width // 4)
-        .permute(0, 1, 2, 4, 5, 3)
-        .contiguous()
-        .reshape_as(selected)
-    )
+    if inverse:
+        swizzled = selected.reshape(n, heads, tokens // 4, 4, width // 4, 4).permute(
+            0, 1, 2, 5, 3, 4
+        )
+    else:
+        swizzled = selected.reshape(n, heads, tokens // 4, 4, 4, width // 4).permute(
+            0, 1, 2, 4, 5, 3
+        )
+    swizzled = swizzled.contiguous().reshape_as(selected)
     scales.index_copy_(0, ids, swizzled)
 
 
@@ -565,7 +570,14 @@ class HiSparsePD:
             positions,
         )
         worker._mixed_mem_types = bool(is_dram.any())
-        worker._skip_dram_xfer = False
+        from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
+
+        worker._skip_dram_xfer = (
+            metadata.hisparse_host
+            and worker.kv_cache_config.hisparse_shared_host_pool
+            and worker.tp_rank
+            != get_hisparse_host_leader_rank(worker.vllm_config, worker.tp_rank)
+        )
         worker.device_kv_caches = caches
         worker.src_blocks_data = all_rows
         worker.region_names = metadata.region_names
@@ -595,24 +607,85 @@ class HiSparsePD:
         worker, local = self.worker, self.local
         assert local.region_names is not None
         assert local.region_group_ids is not None
-        if (
-            not metadata.hisparse_pd
-            or not metadata.hisparse_host
-            or local.hisparse_host
-            or tp_size != worker.world_size
-            or rank != worker.tp_rank
-            or dcp_size != 1
-            or metadata.dcp_size != 1
-            or metadata.pcp_size != 1
-            or pp_size != 1
-            or pp_rank != 0
-            or metadata.block_size != PAGE
-            or not metadata.physical_blocks_per_group
-            or metadata.region_names != local.region_names
-        ):
-            raise ValueError(
-                "hisparse_pd requires a matching equal-TP HiSparse producer"
+
+        def require_admission(field, local_value, remote_value, valid, expected=None):
+            if not valid:
+                detail = f", expected={expected!r}" if expected is not None else ""
+                raise ValueError(
+                    f"hisparse_pd admission mismatch for {field}: "
+                    f"local={local_value!r}, remote={remote_value!r}{detail}"
+                )
+
+        require_admission(
+            "hisparse_pd",
+            local.hisparse_pd,
+            metadata.hisparse_pd,
+            local.hisparse_pd and metadata.hisparse_pd,
+            True,
+        )
+        require_admission(
+            "hisparse_host",
+            local.hisparse_host,
+            metadata.hisparse_host,
+            local.hisparse_host != metadata.hisparse_host,
+            "exactly one endpoint is HiSparse",
+        )
+        if local.hisparse_host:
+            require_admission(
+                "cache_dtype (remote is not advertised)",
+                worker.vllm_config.cache_config.cache_dtype,
+                "not advertised",
+                worker.vllm_config.cache_config.cache_dtype == "nvfp4",
+                "nvfp4",
             )
+            require_admission(
+                "kv_cache_layout",
+                local.kv_cache_layout,
+                metadata.kv_cache_layout,
+                local.kv_cache_layout in ("BLHNC", "BLNHC")
+                and metadata.kv_cache_layout in ("LBHNC", "BLHNC", "BLNHC"),
+                "local='BLHNC' or 'BLNHC', remote='LBHNC', 'BLHNC' or 'BLNHC'",
+            )
+        require_admission(
+            "tp_size",
+            worker.world_size,
+            tp_size,
+            tp_size == worker.world_size,
+            worker.world_size,
+        )
+        require_admission(
+            "rank", worker.tp_rank, rank, rank == worker.tp_rank, worker.tp_rank
+        )
+        require_admission("dcp_size", 1, dcp_size, dcp_size == 1, 1)
+        require_admission(
+            "remote_dcp_size", 1, metadata.dcp_size, metadata.dcp_size == 1, 1
+        )
+        require_admission(
+            "remote_pcp_size", 1, metadata.pcp_size, metadata.pcp_size == 1, 1
+        )
+        require_admission("pp_size", 1, pp_size, pp_size == 1, 1)
+        require_admission("pp_rank", 0, pp_rank, pp_rank == 0, 0)
+        require_admission(
+            "block_size",
+            worker.block_size,
+            metadata.block_size,
+            metadata.block_size == worker.block_size,
+            worker.block_size,
+        )
+        require_admission(
+            "physical_blocks_per_group",
+            worker._physical_blocks_per_group,
+            metadata.physical_blocks_per_group,
+            bool(metadata.physical_blocks_per_group),
+            "non-empty",
+        )
+        require_admission(
+            "region_names",
+            local.region_names,
+            metadata.region_names,
+            metadata.region_names == local.region_names,
+            local.region_names,
+        )
         fields = (
             metadata.block_lens,
             metadata.kv_caches_base_addr,
@@ -721,7 +794,11 @@ class HiSparsePD:
                 i, "kv_caches_base_addr", metadata.kv_caches_base_addr[i] > 0, "> 0"
             )
             require(i, "region_group_ids", metadata.region_group_ids[i] >= 0, ">= 0")
-            memory = "DRAM" if host_core else worker.nixl_memory_type
+            memory = (
+                "DRAM"
+                if host_core and metadata.hisparse_host
+                else worker.nixl_memory_type
+            )
             require(
                 i, "region_mem_types", metadata.region_mem_types[i] == memory, memory
             )
@@ -879,7 +956,10 @@ class HiSparsePD:
         if self.worker.vllm_config.cache_config.cache_dtype != "nvfp4":
             return
         local, config = self.local, self.worker.kv_cache_config
+        if local.hisparse_host and self.worker._skip_dram_xfer:
+            return
         assert local.region_names is not None and local.region_group_ids is not None
+        assert local.region_num_blocks is not None
         for i, name in enumerate(local.region_names):
             if not name.endswith("#packed"):
                 continue
@@ -895,8 +975,17 @@ class HiSparsePD:
                 for page in range(ratio)
             ][:count]
             cache = self.worker.device_kv_caches[name.split("#", 1)[0]]
-            manager_view = cache.shape[1:] == (1, ratio * PAGE, 288)
-            if manager_view:
+            manager_view = local.hisparse_host or cache.shape[1:] == (
+                1,
+                ratio * PAGE,
+                288,
+            )
+            if local.hisparse_host:
+                cache = cache.as_strided(
+                    (local.region_num_blocks[i] // ratio, ratio, 2, PAGE, 144),
+                    (local.block_strides[i], PAGE * 288, PAGE * 144, 144, 1),
+                )
+            elif manager_view:
                 cache = cache.view(cache.shape[0], ratio, 2, PAGE, 144)
             # Repack in place with at most 256 pages per buffer.
             for offset in range(0, len(pages), 256):
@@ -904,13 +993,25 @@ class HiSparsePD:
                 ids = async_tensor_h2d(chunk, device=cache.device, dtype=torch.int64)
                 indices = (ids // ratio, ids % ratio) if manager_view else ids
                 packed = cache[indices]
-                rows = packed.view(-1, PAGE, 288)
-                native = torch.empty_like(packed)
+                converted = torch.empty_like(packed)
+                rows = (converted if local.hisparse_host else packed).view(
+                    -1, PAGE, 288
+                )
+                native = packed if local.hisparse_host else converted
+                if local.hisparse_host:
+                    swizzle_nvfp4_v_scales(
+                        native, list(range(len(chunk))), inverse=True
+                    )
                 for side in range(2):
                     data, scales = nvfp4_split_data_scale(native[:, side : side + 1])
-                    data[:, 0].copy_(rows[..., side * 144 : side * 144 + 128])
-                    scales.view(torch.uint8)[:, 0].copy_(
-                        rows[..., side * 144 + 128 : (side + 1) * 144]
-                    )
-                swizzle_nvfp4_v_scales(native, list(range(len(chunk))))
-                cache[indices] = native
+                    row_data = rows[..., side * 144 : side * 144 + 128]
+                    row_scales = rows[..., side * 144 + 128 : (side + 1) * 144]
+                    if local.hisparse_host:
+                        row_data.copy_(data[:, 0])
+                        row_scales.copy_(scales.view(torch.uint8)[:, 0])
+                    else:
+                        data[:, 0].copy_(row_data)
+                        scales.view(torch.uint8)[:, 0].copy_(row_scales)
+                if not local.hisparse_host:
+                    swizzle_nvfp4_v_scales(native, list(range(len(chunk))))
+                cache[indices] = converted
