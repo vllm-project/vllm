@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skip_rust_frontend(
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 FINGERPRINT_FIXTURE = (
-    Path(__file__).parents[3] / "renderers" / "render_fingerprint_fixture"
+    Path(__file__).parents[4] / "renderers" / "render_fingerprint_fixture"
 )
 THINK_START_ID = 4
 THINK_END_ID = 5
