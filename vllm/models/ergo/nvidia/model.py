@@ -10,8 +10,7 @@ token-sharded over the TP group: each rank holds its `sp_shard` rows of the
 batch padded to a multiple of the TP size. TP-sharded projections all-gather
 their normed input and reduce-scatter their output; the norms, residual mixes
 and MoE layers run on the shard. With `VLLM_ENABLE_GEMM_RS=1` attention's `wo`
-runs fused with the reduce-scatter. On FlashInfer MoE-EP, steps below
-`VLLM_ERGO_SP_MIN_TOKENS` tokens keep the replicated stream.
+runs fused with the reduce-scatter.
 """
 
 from collections.abc import Iterable
@@ -70,10 +69,7 @@ def use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     ):
         return False
     if moe_backend in FLASHINFER_MOE_EP_BACKENDS:
-        return (
-            parallel_config.data_parallel_size == 1
-            and envs.VLLM_ERGO_SP_MIN_TOKENS >= 0
-        )
+        return parallel_config.data_parallel_size == 1
     return moe_backend == "deep_gemm_mega_moe"
 
 
@@ -181,13 +177,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.start_layer = 0
         self.end_layer = config.num_hidden_layers
         self.sequence_parallel = use_sequence_parallel(vllm_config)
-        # Smaller steps stay replicated: MegaMoE's TRT-LLM range (hybrid MoE),
-        # FlashInfer MoE-EP's below `VLLM_ERGO_SP_MIN_TOKENS`.
-        self.sp_min_tokens = (
-            envs.VLLM_ERGO_SP_MIN_TOKENS
-            if vllm_config.kernel_config.moe_backend in FLASHINFER_MOE_EP_BACKENDS
-            else trtllm_max_tokens(vllm_config) + 1
-        )
+        # Smaller steps stay replicated (hybrid MoE).
+        self.sp_min_tokens = trtllm_max_tokens(vllm_config) + 1
         gemm_rs = self.sequence_parallel and envs.VLLM_ENABLE_GEMM_RS
         if gemm_rs:
             from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import (

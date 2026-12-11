@@ -1403,4 +1403,6 @@ def _adapter_moe(backend: str, geometry: Geometry) -> SimpleNamespace:
         max_num_tokens=MAX_TOKENS_PER_RANK,
         swiglu_limit=10.0,
         routing_method=_routing_method(backend),
+        activation=MoEActivation.SILU,
+        moe_parallel_config=SimpleNamespace(dp_size=1, pcp_size=1),
     )

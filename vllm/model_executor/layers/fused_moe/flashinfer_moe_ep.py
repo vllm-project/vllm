@@ -6,7 +6,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
@@ -195,12 +195,17 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("expert bias")
     if moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         unsupported.append("custom SwiGLU alpha or beta")
-    if moe.activation == MoEActivation.RELU2_NO_MUL and not (
-        spec.kernel == "cutedsl"
-        and weight_format == "mxfp4"
-        and capability == _SM90_CAPABILITY
-    ):
-        unsupported.append(f"{moe.activation.value} activation on this kernel")
+    if moe.activation == MoEActivation.RELU2_NO_MUL:
+        if not (
+            spec.kernel == "cutedsl"
+            and weight_format == "mxfp4"
+            and capability == _SM90_CAPABILITY
+        ):
+            unsupported.append(f"{moe.activation.value} activation on this kernel")
+        elif not _sm90_mxfp4_has_relu2():
+            unsupported.append(
+                f"{moe.activation.value} activation with this FlashInfer version"
+            )
     if (
         spec.kernel == "deep_gemm"
         and moe.routing_method is not RoutingMethodType.DeepseekV4
@@ -398,6 +403,16 @@ class _FlashInferMoeEpApi:
 
 def _load_flashinfer_moe_ep_api() -> _FlashInferMoeEpApi:
     return _FlashInferMoeEpApi()
+
+
+def _sm90_mxfp4_has_relu2() -> bool:
+    """Whether the installed FlashInfer runs ReLU² on the Hopper MXFP4
+    megakernel and can return its routes unreduced."""
+    try:
+        config_cls = _load_flashinfer_moe_ep_api().Sm90Mxfp4MegaMoeConfig
+    except RuntimeError:
+        return False
+    return {"activation", "finalize_mode"} <= {f.name for f in fields(config_cls)}
 
 
 def _expose_deep_gemm_to_flashinfer() -> None:

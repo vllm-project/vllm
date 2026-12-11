@@ -246,6 +246,8 @@ class ErgoMoE(nn.Module):
                     "parallelism; enable expert parallelism instead."
                 )
             routed_experts.moe_config.skip_final_all_reduce = True
+        # `_finalize_routes` reduces every route after its norm.
+        routed_experts.moe_config.reduce_routes_in_hook = True
         self._tp_shared: torch.Tensor | None = None
         # The FlashInfer MoE-EP megakernel dispatches a rank's tokens and
         # returns them finished. Without DP the TP ranks hold the same tokens,
