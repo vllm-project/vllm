@@ -19,7 +19,6 @@ from vllm.entrypoints.serve.utils.api_utils import (
     validate_json_request,
     with_cancellation,
 )
-from vllm.logger import init_logger
 
 from ...serve.engine.protocol import ErrorResponse
 from .protocol import (
@@ -29,8 +28,6 @@ from .protocol import (
     RenderedGenerateResponse,
 )
 from .serving import ServingTokens
-
-logger = init_logger(__name__)
 
 
 def tokenization(request: Request) -> ServingTokenization:

@@ -30,7 +30,6 @@ from vllm.inputs import (
     mm_enc_dec_input,
     mm_input,
 )
-from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import flatten_2d_lists, full_groupby
 
@@ -53,8 +52,6 @@ if TYPE_CHECKING:
     from ..cache import BaseMultiModalProcessorCache
 else:
     BaseMultiModalProcessorCache = object
-
-logger = init_logger(__name__)
 
 
 @lru_cache(maxsize=2048)
@@ -1044,6 +1041,9 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
     """
 
     requires_tokenizer: ClassVar[bool] = True
+    requires_rust_frontend: ClassVar[bool] = False
+    """Only the Rust frontend preprocesses this model's media input, so
+    `VLLM_USE_RUST_FRONTEND=auto` selects it while media input is on."""
     per_video_kwargs: ClassVar[Mapping[str, VideoKwargScope]] = {}
     """Fields whose list values are indexed by video position."""
 
