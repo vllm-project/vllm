@@ -28,6 +28,7 @@ from vllm.config.model import (
     TokenizerMode,
 )
 from vllm.config.quantization import QuantizationConfigArgs
+from vllm.config.utils import ConfigT
 from vllm.engine.arg_utils import EngineArgs
 from vllm.entrypoints.common.offline import _O, _R, OfflineInferenceMixin
 from vllm.entrypoints.common.startup import log_non_default_args
@@ -273,12 +274,12 @@ class LLM(
         if hf_overrides is None:
             hf_overrides = {}
 
-        def _make_config(value: Any, cls: type[_R]) -> _R:
+        def _make_config(value: Any, cls: type[ConfigT]) -> ConfigT:
             """Convert dict/None/instance to a config instance."""
             if value is None:
                 return cls()
             if isinstance(value, dict):
-                return cls(**{k: v for k, v in value.items() if is_init_field(cls, k)})  # type: ignore[arg-type]
+                return cls(**{k: v for k, v in value.items() if is_init_field(cls, k)})
             return value
 
         if isinstance(compilation_config, int):

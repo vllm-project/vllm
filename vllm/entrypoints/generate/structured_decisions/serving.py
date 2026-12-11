@@ -78,7 +78,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
         request: StructuredDecisionRequest,
         raw_request: Request | None = None,
     ) -> StructuredDecisionResponse | ErrorResponse:
-        if (error := await self._check_model(request)) is not None:  # type: ignore[arg-type]
+        if (error := await self._check_model(request)) is not None:
             return error
         renderer = self.strategy.context.online_renderer
         if (
@@ -100,7 +100,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
             )
             read_kwargs = self._read_kwargs(request.read_kwargs)
             media = self._media(request)
-            lora_request = self._maybe_get_adapters(request)  # type: ignore[arg-type]
+            lora_request = self._maybe_get_adapters(request)
             joint = self._admit(questions, request.joint)
             trace_headers = (
                 None
