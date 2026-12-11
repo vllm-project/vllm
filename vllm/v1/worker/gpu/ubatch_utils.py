@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_dcp_group, get_tp_group
+from vllm.distributed import get_dcp_group, get_ep_group, get_tp_group
 from vllm.forward_context import (
     DPMetadata,
     ForwardContext,
@@ -31,6 +31,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlice,
     UBatchSlices,
+    check_ubatch_thresholds,
     create_sm_control_context,
     maybe_create_ubatch_slices,
 )
@@ -54,8 +55,34 @@ class UBatchState(NamedTuple):
     forward_contexts: list[ForwardContext]
 
 
+def find_request_boundary_split(
+    num_scheduled_tokens: np.ndarray,
+    alignment: int = 1,
+    max_imbalance_ratio: float = 2.0,
+) -> int | None:
+    """Pick an in-order request boundary closest to the token midpoint."""
+    if len(num_scheduled_tokens) < 2:
+        return None
+    ends = np.cumsum(num_scheduled_tokens)
+    total = int(ends[-1])
+    min_split = int(np.ceil(total / (1.0 + max_imbalance_ratio)))
+    max_split = total - min_split
+    candidates = ends[:-1]
+    candidates = candidates[(candidates >= min_split) & (candidates <= max_split)]
+    if not len(candidates):
+        return None
+    return min(
+        (int(c) for c in candidates),
+        key=lambda n: (abs(2 * n - total), int(n % alignment != 0), n),
+    )
+
+
 def create_ubatch_slices(
-    input_batch: InputBatch, num_ubatches: int, uniform_token_count: int | None = None
+    input_batch: InputBatch,
+    num_ubatches: int,
+    uniform_token_count: int | None = None,
+    *,
+    split_point: int | None = None,
 ) -> UBatchSlices:
     """Split a DP-padded batch into the slices its microbatches run on.
 
@@ -69,8 +96,9 @@ def create_ubatch_slices(
     on a request boundary instead, so each microbatch stays a uniform decode.
     `uniform_token_count` must be agreed across DP ranks.
     """
-    split_point = None
-    if uniform_token_count is not None and uniform_token_count > 1:
+    if split_point is not None:
+        assert num_ubatches == 2
+    elif uniform_token_count is not None and uniform_token_count > 1:
         num_tokens = input_batch.num_tokens_after_padding
         reqs_per_ubatch = num_tokens // (uniform_token_count * num_ubatches)
         if reqs_per_ubatch > 0:
@@ -181,6 +209,19 @@ def _slice_input_batch(
             num_reqs_padded=num_reqs_padded,
         )
 
+    mamba_prefill_checkpoints = None
+    if input_batch.mamba_prefill_checkpoints is not None:
+        sliced_ckpts: dict[int, dict[int, tuple[int, int]]] = {}
+        for group_id, group_ckpts in input_batch.mamba_prefill_checkpoints.items():
+            row_ckpts = {
+                row - req_start: ckpt
+                for row, ckpt in group_ckpts.items()
+                if req_start <= row < req_stop
+            }
+            if row_ckpts:
+                sliced_ckpts[group_id] = row_ckpts
+        mamba_prefill_checkpoints = sliced_ckpts or None
+
     return replace(
         input_batch,
         req_ids=input_batch.req_ids[req_start : min(req_stop, input_batch.num_reqs)],
@@ -217,6 +258,7 @@ def _slice_input_batch(
         ),
         max_seq_len_np=None,
         fast_prefill=None,
+        mamba_prefill_checkpoints=mamba_prefill_checkpoints,
     )
 
 
@@ -357,14 +399,31 @@ class UBatchRunner:
         self.capture_stream = torch.cuda.Stream(device=device)
         # The microbatch threads plus the thread that starts them.
         self.ready_barrier = threading.Barrier(self.num_ubatches + 1)
-        if self.parallel_config.dbo_schedule == "all-reduce-overlap":
-            # The TP all-reduces run on the comm stream. Collective: every rank
-            # binds in the same order.
-            pynccl_comm = getattr(
-                get_tp_group().device_communicator, "pynccl_comm", None
+        self.decode_threshold = 1
+        if self.parallel_config.dbo_schedule == "tp-ep-overlap":
+            self.decode_threshold = max(
+                [1]
+                + [
+                    builder.reorder_batch_threshold
+                    for groups in attn_groups
+                    for group in groups
+                    if (builder := group.get_metadata_builder()).reorder_batch_threshold
+                    is not None
+                ]
             )
-            if pynccl_comm is not None:
-                pynccl_comm.bind_stream(self.comm_stream)
+        if self.parallel_config.dbo_schedule in (
+            "all-reduce-overlap",
+            "tp-ep-overlap",
+        ):
+            # Collectives run on the comm stream. Collective: every rank binds
+            # dedicated stream communicators in the same order.
+            comm_groups = [get_tp_group()]
+            if self.parallel_config.dbo_schedule == "tp-ep-overlap":
+                comm_groups.append(get_ep_group())
+            for group in comm_groups:
+                pynccl_comm = getattr(group.device_communicator, "pynccl_comm", None)
+                if pynccl_comm is not None:
+                    pynccl_comm.bind_stream(self.comm_stream)
         self._pending_finish: Callable[[], Any] | None = None
         self.sm_control = create_sm_control_context(self.parallel_config)
         current_platform.prepare_ubatch_streams(
@@ -372,6 +431,39 @@ class UBatchRunner:
             (current_stream(), self.capture_stream, self.comm_stream),
             self.num_ubatches,
         )
+
+    def plan_tp_ep_prefill(
+        self,
+        batch_req_state: Any,
+        num_tokens: int,
+    ) -> tuple[bool, int | None]:
+        """Decide whether to split a step under `tp-ep-overlap` and where.
+
+        Decode stays single-batch. Standard MoE models split at the token
+        midpoint (`split_point=None`); hybrid models split on an in-order
+        whole-request boundary so recurrent states never straddle microbatches.
+        """
+        if (
+            self.parallel_config.dbo_schedule != "tp-ep-overlap"
+            or batch_req_state is None
+            or not batch_req_state.has_prefill
+            or not check_ubatch_thresholds(
+                self.parallel_config, num_tokens, uniform_decode=False
+            )
+        ):
+            return False, None
+        if not self.vllm_config.model_config.is_hybrid:
+            return True, None
+        if not (
+            batch_req_state.is_prefilling_np.all()
+            and (batch_req_state.num_scheduled_tokens > self.decode_threshold).all()
+        ):
+            return False, None
+        split = find_request_boundary_split(
+            batch_req_state.num_scheduled_tokens,
+            self.parallel_config.tensor_parallel_size,
+        )
+        return split is not None, split
 
     def prepare(
         self,
@@ -381,6 +473,8 @@ class UBatchRunner:
         batch_desc: "BatchExecutionDescriptor",
         dp_sync_state: "DPSyncState | None" = None,
         for_capture: bool = False,
+        *,
+        split_point: int | None = None,
     ) -> UBatchState:
         """Split the batch into the microbatches the step will run on.
 
@@ -399,43 +493,52 @@ class UBatchRunner:
             else dp_sync_state.uniform_token_count
         )
         ubatch_slices = create_ubatch_slices(
-            input_batch, self.num_ubatches, uniform_token_count
+            input_batch,
+            self.num_ubatches,
+            uniform_token_count,
+            split_point=split_point,
         )
 
         attn_metadata = []
         slot_mappings_by_layer = []
         is_padding = []
-        for i, ubatch_slice in enumerate(ubatch_slices):
-            ubatch = _slice_input_batch(
-                input_batch,
-                ubatch_slice,
-                self.ubatch_query_start_loc[i],
-                self.ubatch_seq_lens[i],
-                self.ubatch_dcp_local_seq_lens[i],
-                dcp_size=self.dcp_size,
-                dcp_rank=self.dcp_rank,
-                cp_interleave=self.cp_interleave,
-            )
-            ubatch_slot_mappings = slot_mappings[:, ubatch_slice.token_slice]
-            ubatch_block_tables = tuple(
-                block_table[ubatch_slice.request_slice] for block_table in block_tables
-            )
-            attn_metadata.append(
-                self.model_state.prepare_attn(
-                    ubatch,
-                    cg_mode,
-                    ubatch_block_tables,
-                    ubatch_slot_mappings,
-                    self.attn_groups,
-                    self.kv_cache_config,
-                    ubatch_idx=i,
-                    for_capture=for_capture,
+        with self.model_state.prepare_ubatches(
+            input_batch, ubatch_slices, self.attn_groups
+        ):
+            for i, ubatch_slice in enumerate(ubatch_slices):
+                ubatch = _slice_input_batch(
+                    input_batch,
+                    ubatch_slice,
+                    self.ubatch_query_start_loc[i],
+                    self.ubatch_seq_lens[i],
+                    self.ubatch_dcp_local_seq_lens[i],
+                    dcp_size=self.dcp_size,
+                    dcp_rank=self.dcp_rank,
+                    cp_interleave=self.cp_interleave,
                 )
-            )
-            slot_mappings_by_layer.append(
-                build_slot_mappings_by_layer(ubatch_slot_mappings, self.kv_cache_config)
-            )
-            is_padding.append(ubatch.is_padding)
+                ubatch_slot_mappings = slot_mappings[:, ubatch_slice.token_slice]
+                ubatch_block_tables = tuple(
+                    block_table[ubatch_slice.request_slice]
+                    for block_table in block_tables
+                )
+                attn_metadata.append(
+                    self.model_state.prepare_attn(
+                        ubatch,
+                        cg_mode,
+                        ubatch_block_tables,
+                        ubatch_slot_mappings,
+                        self.attn_groups,
+                        self.kv_cache_config,
+                        ubatch_idx=i,
+                        for_capture=for_capture,
+                    )
+                )
+                slot_mappings_by_layer.append(
+                    build_slot_mappings_by_layer(
+                        ubatch_slot_mappings, self.kv_cache_config
+                    )
+                )
+                is_padding.append(ubatch.is_padding)
 
         return UBatchState(
             slices=ubatch_slices,
@@ -563,12 +666,20 @@ class UBatchRunner:
 
         threads = []
         for ubatch_context, ubatch_slice in zip(ubatch_contexts, ubatch_slices):
+            inputs = slice_model_inputs(model_inputs, ubatch_slice.token_slice)
+            if self.parallel_config.dbo_schedule == "tp-ep-overlap":
+                request_slice = ubatch_slice.request_slice
+                num_reqs = request_slice.stop - request_slice.start
+                inputs.update(
+                    self.model_state.slice_ubatch_inputs(
+                        model_inputs,
+                        request_slice,
+                        self.ubatch_query_start_loc[ubatch_context.id][: num_reqs + 1],
+                    )
+                )
             thread = threading.Thread(
                 target=run_ubatch,
-                args=(
-                    ubatch_context,
-                    slice_model_inputs(model_inputs, ubatch_slice.token_slice),
-                ),
+                args=(ubatch_context, inputs),
             )
             threads.append(thread)
             thread.start()
@@ -618,7 +729,7 @@ def maybe_build_ubatch_runner(
     """Build the microbatch runner, or None when DBO is not in use.
 
     With more than one DP rank, the DP handshake agrees on each split. With one
-    DP rank, only `all-reduce-overlap` splits, as a local decision.
+    DP rank, `all-reduce-overlap` and `tp-ep-overlap` split locally.
     """
     parallel_config = vllm_config.parallel_config
     if not parallel_config.use_ubatching:

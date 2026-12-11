@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_ep_group
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
@@ -21,6 +22,7 @@ from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import (
     dbo_enabled,
     dbo_switch_to_compute_sync,
+    dbo_tp_ep_comm,
     dbo_yield_and_switch_from_compute_to_comm,
 )
 
@@ -145,8 +147,21 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # prepare()/finalize() hand the collective to the comm stream
         # themselves (see _comm_region), so the synchronous path is DBO-safe.
         # supports_async() stays False: it also selects MK-internal
-        # shared-expert overlap. Only validated on ROCm so far.
-        return current_platform.is_rocm()
+        # shared-expert overlap.
+        if current_platform.is_rocm():
+            return True
+        if current_platform.is_cuda():
+            cfg = get_current_vllm_config_or_none()
+            return dbo_enabled("tp-ep-overlap") or (
+                cfg is not None and cfg.parallel_config.dbo_schedule == "tp-ep-overlap"
+            )
+        return False
+
+    def _run_comm(self, fn, *args, **kwargs):
+        if dbo_enabled("tp-ep-overlap"):
+            return dbo_tp_ep_comm(fn, *args, **kwargs)
+        with self._comm_region():
+            return fn(*args, **kwargs)
 
     @contextmanager
     def _comm_region(self) -> Generator[None]:
@@ -214,14 +229,14 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 extra_tensors = []
             extra_tensors.append(local_token_lora_mapping)
 
-        with self._comm_region():
-            res = get_ep_group().dispatch(
-                a1q,
-                topk_weights,
-                topk_ids,
-                is_sequence_parallel=self.is_sequence_parallel,
-                extra_tensors=extra_tensors,
-            )
+        res = self._run_comm(
+            get_ep_group().dispatch,
+            a1q,
+            topk_weights,
+            topk_ids,
+            is_sequence_parallel=self.is_sequence_parallel,
+            extra_tensors=extra_tensors,
+        )
 
         if extra_tensors is None:
             assert len(res) == 3
@@ -275,12 +290,12 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             apply_router_weight_on_input=apply_router_weight_on_input,
         )
 
-        with self._comm_region():
-            get_ep_group().combine_into_output(
-                out,
-                output,
-                is_sequence_parallel=self.is_sequence_parallel,
-            )
+        self._run_comm(
+            get_ep_group().combine_into_output,
+            out,
+            output,
+            is_sequence_parallel=self.is_sequence_parallel,
+        )
 
 
 class MoEPrepareAndFinalizeNaiveDPEPMonolithic(mk.FusedMoEPrepareAndFinalizeMonolithic):

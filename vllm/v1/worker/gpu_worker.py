@@ -782,6 +782,7 @@ class Worker(WorkerBase):
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
+        pre_reserve_transient_headroom = 0
         with (
             memory_profiling(
                 self.init_snapshot,
@@ -798,7 +799,22 @@ class Worker(WorkerBase):
             set_current_vllm_config(self.vllm_config),
         ):
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            if getattr(self.parallel_config, "use_ubatching", False):
+                # Capture peak transient headroom before _reserve_dbo_workspaces
+                # increases persistent allocated bytes.
+                stats = torch.accelerator.memory_stats(self.device)
+                pre_reserve_transient_headroom = max(
+                    stats.get("allocated_bytes.all.peak", 0)
+                    - stats.get("allocated_bytes.all.current", 0),
+                    0,
+                )
             self._reserve_dbo_workspaces()
+
+        if pre_reserve_transient_headroom > profile_result.transient_peak_headroom:
+            profile_result.transient_peak_headroom = pre_reserve_transient_headroom
+            profile_result.non_kv_cache_memory = (
+                profile_result.total_consumed + profile_result.transient_peak_headroom
+            )
 
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.

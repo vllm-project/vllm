@@ -198,6 +198,10 @@ class AgRsAll2AllManager(All2AllManagerBase):
             sizes=sizes,
         )
 
+    def max_sms_used(self) -> int | None:
+        # Reserve up to 8 SMs for NCCL AllGather/ReduceScatter channels during DBO.
+        return 8
+
     def destroy(self):
         pass
 

@@ -63,6 +63,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     get_kv_quant_mode,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
@@ -1071,10 +1072,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 num_tokens, slot_mapping.shape[0]
             )
             main_kv_cache = self.impl.kv_view(device_view)
+        start = dbo_current_ubatch_token_offset()
         selected, main_outputs = self.indexer(
             projected_qk,
             positions,
-            self.topk_indices_buffer[:num_tokens],
+            self.topk_indices_buffer[start : start + num_tokens],
             attn=self,
             qkv=qkv,
             slot_mapping=slot_mapping,
@@ -1087,10 +1089,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             selected_positions = indexer_metadata.logical_positions[:num_tokens]
         else:
             if not self.indexer.skip_topk:
-                positions_buffer[:num_tokens].copy_(
+                positions_buffer[start : start + num_tokens].copy_(
                     indexer_metadata.logical_positions[:num_tokens]
                 )
-            selected_positions = positions_buffer[:num_tokens]
+            selected_positions = positions_buffer[start : start + num_tokens]
         if main_outputs is None:
             assert key is not None and value is not None
             num_rows = slot_mapping.shape[0]

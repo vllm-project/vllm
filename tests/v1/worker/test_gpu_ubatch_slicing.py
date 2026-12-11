@@ -43,6 +43,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchState,
     _slice_input_batch,
     create_ubatch_slices,
+    find_request_boundary_split,
     merge_ubatch_outputs,
     slice_model_inputs,
 )
@@ -911,3 +912,147 @@ def test_too_few_requests_to_align_keeps_midpoint_split():
     input_batch = _make_input_batch([4], [64], _make_buffers())
     first, _ = create_ubatch_slices(input_batch, 2, uniform_token_count=4)
     assert first.token_slice.stop == 2
+
+
+def test_find_request_boundary_split_picks_closest_in_order_boundary():
+    lengths = [8, 12, 20, 24]
+    split_point = find_request_boundary_split(np.array(lengths), alignment=4)
+    assert split_point == 40
+    batch = _make_input_batch(lengths, [64] * len(lengths), _make_buffers())
+    first, second = create_ubatch_slices(batch, 2, split_point=split_point)
+    assert (first.request_slice, second.request_slice) == (slice(0, 3), slice(3, 4))
+    assert (first.token_slice, second.token_slice) == (slice(0, 40), slice(40, 64))
+
+
+@pytest.mark.parametrize("lengths", [[64], [4, 60], [10, 54]])
+def test_find_request_boundary_split_skips_single_or_unbalanced(lengths):
+    assert find_request_boundary_split(np.array(lengths), alignment=4) is None
+
+
+def test_find_request_boundary_split_prefers_aligned_on_tie():
+    assert find_request_boundary_split(np.array([10, 10, 12]), alignment=4) == 20
+    assert find_request_boundary_split(np.array([4097, 4097]), alignment=4) == 4097
+    assert find_request_boundary_split(np.array([13, 15]), alignment=4) == 13
+
+
+def test_plan_tp_ep_prefill_standard_vs_hybrid_and_decode():
+    def _runner(*, is_hybrid: bool) -> UBatchRunner:
+        runner = UBatchRunner.__new__(UBatchRunner)
+        runner.parallel_config = SimpleNamespace(
+            use_ubatching=True,
+            dbo_schedule="tp-ep-overlap",
+            dbo_prefill_token_threshold=16,
+            tensor_parallel_size=4,
+        )
+        runner.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(is_hybrid=is_hybrid)
+        )
+        runner.decode_threshold = 1
+        return runner
+
+    decode_state = SimpleNamespace(
+        has_prefill=False,
+        is_prefilling_np=np.array([False, False]),
+        num_scheduled_tokens=np.array([1, 1]),
+    )
+    single_prefill = SimpleNamespace(
+        has_prefill=True,
+        is_prefilling_np=np.array([True]),
+        num_scheduled_tokens=np.array([32]),
+    )
+    two_prefills = SimpleNamespace(
+        has_prefill=True,
+        is_prefilling_np=np.array([True, True]),
+        num_scheduled_tokens=np.array([16, 16]),
+    )
+    mixed_batch = SimpleNamespace(
+        has_prefill=True,
+        is_prefilling_np=np.array([True, False]),
+        num_scheduled_tokens=np.array([31, 1]),
+    )
+
+    std = _runner(is_hybrid=False)
+    assert std.plan_tp_ep_prefill(decode_state, 64) == (False, None)
+    assert std.plan_tp_ep_prefill(single_prefill, 32) == (True, None)
+    assert std.plan_tp_ep_prefill(mixed_batch, 32) == (True, None)
+
+    hyb = _runner(is_hybrid=True)
+    assert hyb.plan_tp_ep_prefill(decode_state, 64) == (False, None)
+    assert hyb.plan_tp_ep_prefill(single_prefill, 32) == (False, None)
+    assert hyb.plan_tp_ep_prefill(mixed_batch, 32) == (False, None)
+    assert hyb.plan_tp_ep_prefill(two_prefills, 32) == (True, 16)
+
+
+def test_slice_input_batch_rebases_mamba_prefill_checkpoints():
+    from dataclasses import replace
+
+    batch = _make_input_batch([16, 16, 16, 16], [80, 96, 112, 128], _make_buffers())
+    batch = replace(
+        batch,
+        mamba_prefill_checkpoints={
+            1: {0: (8, 101), 2: (12, 202), 3: (4, 303)},
+            2: {3: (16, 404)},
+        },
+    )
+    slices = create_ubatch_slices(batch, 2, split_point=32)
+    ubatch_buffers = _make_ubatch_buffers()
+    first = _slice_input_batch(batch, slices[0], *ubatch_buffers[0])
+    second = _slice_input_batch(batch, slices[1], *ubatch_buffers[1])
+    assert first.mamba_prefill_checkpoints == {1: {0: (8, 101)}}
+    assert second.mamba_prefill_checkpoints == {
+        1: {0: (12, 202), 1: (4, 303)},
+        2: {1: (16, 404)},
+    }
+    torch.testing.assert_close(
+        first.seq_lens, torch.tensor([80, 96], dtype=torch.int32)
+    )
+    torch.testing.assert_close(
+        second.seq_lens, torch.tensor([112, 128], dtype=torch.int32)
+    )
+
+
+def test_mamba_hybrid_prepare_ubatches_slices_aligned_state_indices():
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    state = MambaHybridModelState.__new__(MambaHybridModelState)
+    state.prefix_caching = True
+    state._ubatch_aligned_state_ready = False
+    aligned = torch.arange(8, dtype=torch.int32).view(2, 4, 1)
+    calls = []
+
+    def compute(seq_lens, num_reqs):
+        calls.append((seq_lens.tolist(), num_reqs))
+        return aligned
+
+    state._mamba_ctx = SimpleNamespace(
+        mamba_group_ids=[1, 2], compute_aligned_state_indices=compute
+    )
+    builders = {
+        (g, u): SimpleNamespace(mamba_aligned_state_indices=None)
+        for g in (1, 2)
+        for u in (0, 1)
+    }
+    attn_groups = [
+        [],
+        [SimpleNamespace(get_metadata_builder=lambda u: builders[(1, u)])],
+        [SimpleNamespace(get_metadata_builder=lambda u: builders[(2, u)])],
+    ]
+    batch = _make_input_batch([16, 16, 16, 16], [80, 96, 112, 128], _make_buffers())
+    slices = create_ubatch_slices(batch, 2, split_point=32)
+
+    with state.prepare_ubatches(batch, slices, attn_groups):
+        assert state._ubatch_aligned_state_ready
+        assert calls == [([80, 96, 112, 128], 4)]
+        torch.testing.assert_close(
+            builders[(1, 0)].mamba_aligned_state_indices, aligned[0, 0:2]
+        )
+        torch.testing.assert_close(
+            builders[(1, 1)].mamba_aligned_state_indices, aligned[0, 2:4]
+        )
+        torch.testing.assert_close(
+            builders[(2, 0)].mamba_aligned_state_indices, aligned[1, 0:2]
+        )
+        torch.testing.assert_close(
+            builders[(2, 1)].mamba_aligned_state_indices, aligned[1, 2:4]
+        )
+    assert not state._ubatch_aligned_state_ready
