@@ -3548,7 +3548,9 @@ class Scheduler(SchedulerInterface):
         self._unread_mm_features.extend(
             feature
             for feature in mm_features or ()
-            if feature.data is not None and "address" in feature.data
+            if feature.release_if_unread
+            and feature.data is not None
+            and "address" in feature.data
         )
 
     def _free_request(
