@@ -97,6 +97,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # hidden_states and writes the gathered result back to the context so
         # experts can use the per-rank-local mapping.
         self._lora_context = None
+        self._prequant_nvfp4_input: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
 
     def set_lora_context(self, ctx) -> None:
         self._lora_context = ctx
@@ -181,6 +184,8 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         defer_input_quant: bool = False,
     ) -> mk.PrepareResultType:
         """Quantize and Dispatch Topk Weights and Topk Ids."""
+        prequant = getattr(self, "_prequant_nvfp4_input", None)
+        self._prequant_nvfp4_input = None
         if apply_router_weight_on_input:
             topk = topk_ids.size(1)
             assert topk == 1, (
@@ -188,9 +193,22 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             )
             a1 = a1 * topk_weights.to(a1.dtype)
 
-        a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
-            a1, quant_config, defer_input_quant
-        )
+        if (
+            not defer_input_quant
+            and not apply_router_weight_on_input
+            and prequant is not None
+            and quant_config.quant_dtype == "nvfp4"
+            and prequant[0].data_ptr() == a1.data_ptr()
+            and prequant[1].shape == (a1.shape[0], a1.shape[1] // 2)
+            and prequant[2].shape == (a1.shape[0], a1.shape[1] // 16)
+        ):
+            a1q = prequant[1]
+            a1q_scale_orig = prequant[2]
+            scales = [a1q_scale_orig]
+        else:
+            a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
+                a1, quant_config, defer_input_quant
+            )
 
         # When LoRA is active, dispatch the per-token LoRA id along with
         # hidden_states so every rank receives the correct mapping for the
