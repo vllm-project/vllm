@@ -189,6 +189,10 @@ See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration
     - In bidirectional mode, the decoder caches KV blocks for multi-turn conversations. This TTL controls how long those blocks are held before being released. Unlike the prefiller lease, this TTL is not renewed via heartbeats.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"decoder_kv_blocks_ttl": 600}}'`
 
+- `kv_load_timeout` (via `kv_connector_extra_config`): Time (in seconds) the decoder waits for the KV reads of one request. (Optional)
+    - Default: the value of `decoder_kv_blocks_ttl` (480)
+    - A request whose reads are still in flight after this time is failed under `kv_load_failure_policy` and counted in `vllm:nixl_num_failed_transfers`. Its KV blocks stay allocated until the reads complete or fail, since an in-flight read can still write to them. Set to 0 or less to disable.
+
 - `mamba_checkpoint_backoff` (via `kv_connector_extra_config`): For a prefix-cached Mamba (recurrent) model, stop the prefiller at the last Mamba prefix-cache checkpoint so the decoder caches that state. (Optional)
     - Default: `false`
     - Off, P stops at the plain backoff (N-1 for Mamba) and D's steps stay decode-only, but D holds no prefix-cached state for the prompt, so a follow-up turn routed straight to D (conditional P/D) recomputes the whole history.

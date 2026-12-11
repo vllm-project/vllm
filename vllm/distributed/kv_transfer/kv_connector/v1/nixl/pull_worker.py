@@ -4,11 +4,15 @@
 
 import math
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorTransferResults,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _LocalDescs,
@@ -42,6 +46,20 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
+        # Seconds the READs of a request may stay outstanding before the
+        # request is failed; <= 0 disables the deadline.
+        self._kv_load_timeout = float(
+            self.kv_transfer_config.get_from_extra_config(
+                "kv_load_timeout",
+                self.kv_transfer_config.get_from_extra_config(
+                    "decoder_kv_blocks_ttl", 480
+                ),
+            )
+        )
+        # Deadlines of requests with READs posted, by request.
+        self._recv_deadlines: dict[ReqId, float] = {}
+        # Aborted requests dropped before any READ was posted.
+        self._aborted_recvs: set[ReqId] = set()
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Start loading by triggering non-blocking nixl_xfer.
@@ -78,9 +96,23 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._recving_metadata[req_id] = meta
             self._read_blocks_for_req(req_id, meta)
 
+        self._drop_aborted_recvs(metadata.reqs_to_abort)
+
         # Start transfers for requests whose handshakes have now finished.
         while not self._ready_requests.empty():
-            self._read_blocks_for_req(*self._ready_requests.get_nowait())
+            req_id, meta = self._ready_requests.get_nowait()
+            if req_id not in self._recving_metadata and (
+                meta.awaiting_kvs or any(meta.local_block_ids)
+            ):
+                # Aborted while its handshake was pending: the scheduler may
+                # already have reused its blocks, so only notify the producer.
+                meta = replace(
+                    meta,
+                    local_block_ids=[],
+                    local_physical_block_ids=[],
+                    awaiting_kvs=False,
+                )
+            self._read_blocks_for_req(req_id, meta)
 
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
             # Replicated-KV PCP: only PCP rank 0 serves the KV, so this rank
@@ -218,6 +250,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # then takes the notify-only path without registering a transfer.
             # Seed the entry so this rank still reports completion.
             self._recving_transfers.setdefault(req_id, [])
+            if self._kv_load_timeout > 0:
+                self._recv_deadlines[req_id] = (
+                    time.perf_counter() + self._kv_load_timeout
+                )
 
         source_ranks = self.source_ranks[engine_id]
         all_source_ranks = sorted(set().union(*source_ranks))
@@ -611,6 +647,66 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         self._recving_transfers[request_id].append(unstarted)
                 raise
             self._recving_transfers[request_id].append(handle)
+
+    def _drop_aborted_recvs(self, req_ids: set[ReqId]) -> None:
+        """Report aborted requests with no READ posted as done receiving.
+
+        Nothing writes to their blocks, so the scheduler can free them. An
+        aborted request with READs posted is reported once they complete,
+        fail or time out.
+        """
+        for req_id in req_ids:
+            if (
+                req_id in self._recving_transfers
+                or req_id in self._recv_failures
+                or self._recving_metadata.pop(req_id, None) is None
+            ):
+                continue
+            self._aborted_recvs.add(req_id)
+
+    def get_transfer_results(self) -> KVConnectorTransferResults:
+        results = super().get_transfer_results()
+        for req_id in results.finished_recving:
+            self._recv_deadlines.pop(req_id, None)
+        self._fail_timed_out_recvs()
+        results.finished_recving |= self._aborted_recvs
+        self._aborted_recvs.clear()
+        return results
+
+    def _fail_timed_out_recvs(self) -> None:
+        """Fail requests whose READs are outstanding past `kv_load_timeout`.
+
+        Releasing an outstanding handle does not stop its DMA, so the handles
+        stay tracked. The request's blocks are reported invalid now, which
+        fails the request under `kv_load_failure_policy`, and the scheduler
+        frees them once every handle has completed or failed. When blocks are
+        not reported per request (`_report_invalid_block_ids`), the request
+        fails only then.
+        """
+        if not self._recv_deadlines:
+            return
+        now = time.perf_counter()
+        timed_out = [
+            req_id
+            for req_id, deadline in self._recv_deadlines.items()
+            if now >= deadline and req_id in self._recving_transfers
+        ]
+        for req_id in timed_out:
+            del self._recv_deadlines[req_id]
+            meta = self._recving_metadata[req_id]
+            assert meta.remote is not None
+            self._log_failure(
+                failure_type="transfer_timeout",
+                req_id=req_id,
+                msg="Keeping its blocks until the transfers complete or fail",
+                meta=meta,
+                num_outstanding_xfers=len(self._recving_transfers[req_id]),
+                kv_load_timeout=self._kv_load_timeout,
+            )
+            self.xfer_stats.record_failed_transfer()
+            self._recv_failures.add(req_id)
+            if self._report_invalid_block_ids:
+                self._invalid_block_ids.put(set(meta.local_block_ids[0]))
 
     def _get_new_notifs(self) -> set[str]:
         """Get req_ids which got a remote xfer message. When multiple consumers
