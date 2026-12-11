@@ -53,6 +53,17 @@ async def show_version():
     return JSONResponse(content=ver)
 
 
+@router.get("/v1/cache_config")
+async def show_cache_config(raw_request: Request):
+    """Resolved KV cache block size, the `block_size` label of
+    `vllm:cache_config_info`; empty on render-only servers.
+    """
+    if raw_request.app.state.engine_client is None:
+        return {}
+    cache_config = raw_request.app.state.vllm_config.cache_config
+    return JSONResponse(content={"block_size": cache_config.block_size})
+
+
 @router.get("/kv_event_sources")
 async def kv_event_sources(raw_request: Request):
     """KV-event publisher config per DP rank; empty on render-only servers."""

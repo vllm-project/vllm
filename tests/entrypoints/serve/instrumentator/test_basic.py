@@ -11,6 +11,7 @@ import pytest
 import pytest_asyncio
 import requests
 from fastapi import Request
+from prometheus_client.parser import text_string_to_metric_families
 
 from tests.utils import RemoteOpenAIServer
 from vllm import envs
@@ -89,6 +90,24 @@ async def test_show_version(server: RemoteOpenAIServer):
     assert payload["version"] == VLLM_VERSION
     if envs.VLLM_USE_RUST_FRONTEND:
         assert payload["rust_frontend_version"] == VLLM_VERSION
+
+
+@pytest.mark.asyncio
+async def test_show_cache_config(server: RemoteOpenAIServer):
+    """The route reports the metric label's block size, typed."""
+    response = requests.get(server.url_for("v1/cache_config"))
+    response.raise_for_status()
+    block_size = response.json()["block_size"]
+    assert type(block_size) is int
+
+    metrics = requests.get(server.url_for("metrics")).text
+    labels = next(
+        sample.labels
+        for family in text_string_to_metric_families(metrics)
+        if family.name == "vllm:cache_config_info"
+        for sample in family.samples
+    )
+    assert labels["block_size"] == str(block_size)
 
 
 @pytest.mark.asyncio

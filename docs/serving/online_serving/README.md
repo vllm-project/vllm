@@ -92,6 +92,7 @@ For further details on speech to text, please refer to [this page](speech_to_tex
 - `/version` - Version information
 - `/load` - Server load metrics
 - `/v1/models` - List available models
+- `/v1/cache_config` - Resolved KV cache block size, see [Automatic Prefix Caching](../../features/automatic_prefix_caching.md#predicting-cached-tokens-from-the-client)
 - `/health` - Health check
 - `/health_generate` - Generation readiness check, see [below](#generation-readiness-check)
 
