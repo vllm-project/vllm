@@ -37,17 +37,20 @@ def _direct_sparse_decode(query, kv_cache, out) -> bool:
 class Step5FlashInferSparse:
     def __init__(self, device: torch.device):
         from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
-        from flashinfer.attn_scores import fp8_paged_mqa_logits
 
         config = get_current_vllm_config_or_none()
         self._topk_backend = (
             config.kernel_config.sparse_indexer_topk_backend if config else "auto"
         )
-        if torch.cuda.get_device_capability(device) == (9, 0):
+        # FlashInfer's fp8_paged_mqa_logits only supports SM100/SM103/SM107;
+        # Hopper (SM90) and workstation Blackwell (SM120) use the Triton kernel.
+        if torch.cuda.get_device_capability(device) in ((9, 0), (12, 0)):
             from ..common.ops.sparse_indexer_scores import paged_mqa_logits_sm90
 
             self._logits = paged_mqa_logits_sm90
         else:
+            from flashinfer.attn_scores import fp8_paged_mqa_logits
+
             self._logits = fp8_paged_mqa_logits
         properties = torch.cuda.get_device_properties(device)
         self._num_sms = properties.multi_processor_count

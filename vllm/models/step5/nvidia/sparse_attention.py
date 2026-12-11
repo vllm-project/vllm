@@ -1124,6 +1124,7 @@ class Step5DSAAttentionBackend(Step5SplitKVFlashAttentionBackend):
             DeviceCapability(9, 0),
             DeviceCapability(10, 0),
             DeviceCapability(10, 3),
+            DeviceCapability(12, 0),
         )
 
     @staticmethod
