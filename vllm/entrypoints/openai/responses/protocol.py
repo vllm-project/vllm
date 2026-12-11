@@ -678,6 +678,16 @@ class ResponsesRequest(OpenAIBaseModel):
         ),
     )
 
+    reproducible: bool = Field(
+        default=False,
+        description=(
+            "Require output bits that do not depend on the other requests "
+            "batched with this one. Rejected unless the server runs "
+            "batch-invariant; sampling with temperature > 0 also requires a "
+            "`seed`."
+        ),
+    )
+
     enable_response_messages: bool = Field(
         default=False,
         description=(
@@ -897,6 +907,7 @@ class ResponsesRequest(OpenAIBaseModel):
             presence_penalty=presence_penalty,
             repetition_penalty=repetition_penalty,
             seed=self.seed,
+            reproducible=self.reproducible,
             ignore_eos=self.ignore_eos,
             output_kind=(
                 RequestOutputKind.DELTA if self.stream else RequestOutputKind.FINAL_ONLY

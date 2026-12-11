@@ -118,6 +118,7 @@ pub(crate) fn prepare_responses_request(
         frequency_penalty,
         repetition_penalty,
         seed,
+        reproducible: _,
         stop,
         ignore_eos,
         skip_special_tokens,

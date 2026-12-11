@@ -26,7 +26,7 @@ from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer, renderer_from_config
 from vllm.renderers.inputs.preprocess import parse_model_prompt
-from vllm.sampling_params import BeamSearchParams, SamplingParams
+from vllm.sampling_params import BeamSearchParams, SamplingParams, SamplingType
 from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
@@ -192,6 +192,8 @@ class InputProcessor:
                 )
 
             self.validate_logits_processors_params(params)
+            if params.reproducible:
+                self._validate_reproducible(params)
 
             if self.model_config.is_diffusion:
                 # Without --diffusion-config the served canvas is unknown here;
@@ -610,6 +612,25 @@ class InputProcessor:
             session_id=session_id,
             kv_hints=kv_hints,
         )
+
+    def _validate_reproducible(self, params: SamplingParams) -> None:
+        if not envs.VLLM_BATCH_INVARIANT:
+            raise VLLMValidationError(
+                "reproducible=True requires a batch-invariant server "
+                "(VLLM_BATCH_INVARIANT=1).",
+                parameter="reproducible",
+            )
+        if params.sampling_type == SamplingType.RANDOM:
+            raise VLLMValidationError(
+                "reproducible=True with temperature > 0 requires a seed.",
+                parameter="seed",
+            )
+        if params.top_p < 1.0 or params.top_k > 0:
+            # The top-k/top-p kernel splits its work by batch size.
+            raise VLLMValidationError(
+                "reproducible=True does not support top_p or top_k yet.",
+                parameter="top_p" if params.top_p < 1.0 else "top_k",
+            )
 
     def _validate_prompt_len(
         self,

@@ -374,6 +374,9 @@ pub struct ResponsesRequest {
     pub priority: Option<i32>,
     #[serde(default)]
     pub cache_salt: Option<String>,
+    /// Require batch-invariant output bits. Not supported by this frontend.
+    #[serde(default)]
+    pub reproducible: Option<bool>,
     #[serde(default)]
     pub chat_template_kwargs: Option<HashMap<String, Value>>,
     #[serde(default)]
