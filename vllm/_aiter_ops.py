@@ -3383,6 +3383,24 @@ class rocm_aiter_ops:
     @classmethod
     @if_aiter_supported
     @functools.cache
+    def flydsl_moe_supports_relu2_routes(cls) -> bool:
+        """Probe whether AITER's FlyDSL a16w4 MoE has the gate-only ReLU² stage 1
+        and the unweighted per-route stage 2.
+
+        Added in https://github.com/ROCm/aiter/pull/9594 (with `k_wave` and
+        `prefetch` on `flydsl_moe_stage2`).
+        """
+        import inspect
+
+        try:
+            from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage2
+        except ImportError:
+            return False
+        return "prefetch" in inspect.signature(flydsl_moe_stage2).parameters
+
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
     def fused_moe_fp8_applies_swiglu_limit(cls) -> bool:
         """Probe whether AITER's FP8 SiLU MoE applies a finite `swiglu_limit`.
 

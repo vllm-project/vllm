@@ -1025,6 +1025,81 @@ def test_aiter_route_major_permuted_idx(num_tokens, use_mask, ids_dtype):
     )
 
 
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+@pytest.mark.parametrize("num_tokens", [4, 130])
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_aiter_relu2_mxfp4_routes(num_tokens, use_mask):
+    """One unweighted row per local route for gate-only ReLU² MXFP4 experts,
+    weights prepared as `AiterMxfp4Experts` prepares them."""
+    from aiter import QuantType, dtypes, get_torch_quant
+    from aiter.utility.fp4_utils import e8m0_to_f32, mxfp4_to_f32
+
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        _route_major_permuted_idx,
+        rocm_aiter_relu2_mxfp4_routes,
+    )
+
+    _assert_aiter_supported()
+    torch.set_default_device("cuda")
+    set_random_seed(0)
+    hidden_dim, inter_dim, num_experts, top_k = 1024, 512, 8, 4
+    expert_mask = None
+    local_experts = list(range(num_experts))
+    if use_mask:
+        expert_mask = torch.zeros(num_experts + 1, dtype=torch.int32)
+        expert_mask[1:num_experts:2] = 1
+        local_experts = local_experts[1::2]
+    num_local = len(local_experts)
+    kernel_weights, ref_weights = [], []
+    for rows, cols in ((inter_dim, hidden_dim), (hidden_dim, inter_dim)):
+        w = torch.randn(num_local * rows, cols, dtype=torch.bfloat16) / math.sqrt(cols)
+        w_q, w_scale = get_torch_quant(QuantType.per_1x32)(w, quant_dtype=dtypes.fp4x2)
+        w_scale = w_scale.view(torch.uint8)[: num_local * rows, : cols // 32]
+        ref_weights.append(
+            (
+                mxfp4_to_f32(w_q).view(-1, cols // 32, 32)
+                * e8m0_to_f32(w_scale).unsqueeze(-1)
+            ).view(num_local, rows, cols)
+        )
+        kernel_weights += [
+            rocm_aiter_ops.shuffle_weight_a16w4(
+                w_q.view(torch.float4_e2m1fn_x2).view(num_local, rows, -1), 16, False
+            ),
+            rocm_aiter_ops.shuffle_scale_a16w4(
+                w_scale.contiguous().view(torch.float8_e8m0fnu), num_local, False
+            ),
+        ]
+    w1, w1_scale, w2, w2_scale = kernel_weights
+    hidden_states = torch.randn(num_tokens, hidden_dim, dtype=torch.bfloat16)
+    topk_ids = _make_topk_ids(num_tokens, num_experts, top_k).to(torch.int32)
+
+    routes = rocm_aiter_relu2_mxfp4_routes(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_ids,
+        expert_mask,
+        torch.ones(num_tokens * top_k, 1, dtype=torch.float32),
+    )
+
+    expected = torch.zeros(num_tokens, top_k, hidden_dim)
+    for slot, expert in enumerate(local_experts):
+        tokens, ks = torch.where(topk_ids == expert)
+        gate = hidden_states[tokens].float() @ ref_weights[0][slot].float().T
+        act = gate.relu().square().bfloat16().float()
+        expected[tokens, ks] = act @ ref_weights[1][slot].float().T
+    local = _route_major_permuted_idx(topk_ids, expert_mask).view(-1) >= 0
+    torch.testing.assert_close(
+        routes[local].float(),
+        expected.view(-1, hidden_dim)[local],
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+
 @pytest.mark.skipif(
     # AITER only ships an asm tkw1 build for CDNA 3/4 today; not an
     # architectural limit, so widen this if gfx1250 gets one too.

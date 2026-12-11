@@ -516,6 +516,23 @@ def _relu2_routes_block_m(num_routes: int) -> int:
     return 16 if num_routes < 2048 else 32 if num_routes < 8192 else 64
 
 
+# (block_m, stage-1 tiles, stage-2 tiles) of the FlyDSL ReLU² route stages for
+# up to 64 tokens and above, fastest at Ergo's per-rank shapes on gfx950. They
+# need hidden % 1024 == 0 (stage-1 K over 4 waves) and intermediate % 512 == 0.
+_FLYDSL_RELU2_TILES = (
+    (
+        16,
+        {"tile_n": 64, "tile_k": 256, "k_wave": 4, "b_nt": 2, "xcd_swizzle": 1},
+        {"tile_n": 64, "tile_k": 256, "k_wave": 2, "b_nt": 2, "xcd_swizzle": 1},
+    ),
+    (
+        32,
+        {"tile_n": 256, "tile_k": 128, "xcd_swizzle": 4},
+        {"tile_n": 256, "tile_k": 128, "xcd_swizzle": 4, "prefetch": 2},
+    ),
+)
+
+
 @cache
 def _ones(numel: int, device: torch.device) -> torch.Tensor:
     return torch.ones(numel, dtype=torch.float32, device=device)
@@ -580,12 +597,13 @@ def rocm_aiter_relu2_mxfp4_routes(
     ones: torch.Tensor,
 ) -> torch.Tensor:
     """One unweighted GEMM2 row per route, `[num_tokens * top_k, hidden]`, for
-    gate-only ReLU² MXFP4 experts with bf16 activations.
+    gate-only ReLU² MXFP4 experts with bf16 activations. Rows of routes to
+    experts on other ranks are unspecified.
 
-    Stage 1 runs on the unexpanded input with the top-k sort and writes the
-    `[num_tokens, top_k, intermediate]` activations. Stage 2 runs on them
-    re-sorted as top-1 rows, so it writes each route's row instead of summing
-    the routes. Rows of routes to experts on other ranks stay zero.
+    With FlyDSL, both stages run on one top-k sort and stage 2 writes each
+    route's row. With CK-Tile, stage 1 runs on the top-k sort and stage 2 on its
+    output re-sorted as top-1 rows, so that it writes each route's row instead
+    of summing the routes.
     """
     from aiter import ActivationType
     from aiter.fused_moe import (
@@ -598,8 +616,63 @@ def rocm_aiter_relu2_mxfp4_routes(
     num_tokens, top_k = topk_ids.shape
     _, hidden_size, inter_dim = get_inter_dim(w1.shape, w2.shape)
     num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
-    block_m = _relu2_routes_block_m(num_tokens * top_k)
     topk_ids = topk_ids.to(torch.int32)
+    if (
+        hidden_size % 1024 == 0
+        and inter_dim % 512 == 0
+        and rocm_aiter_ops.flydsl_moe_supports_relu2_routes()
+    ):
+        from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+
+        block_m, stage1_tiles, stage2_tiles = _FLYDSL_RELU2_TILES[num_tokens > 64]
+        sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
+            topk_ids,
+            ones.view(num_tokens, top_k),
+            num_experts,
+            hidden_size,
+            hidden_states.dtype,
+            block_size=block_m,
+            expert_mask=expert_mask,
+            accumulate=False,
+            # Stage 2 writes every row that is read: skip the sort's zero pass.
+            output=hidden_states.new_empty(0, 0),
+        )
+        act = flydsl_moe_stage1(
+            hidden_states,
+            w1,
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            topk=top_k,
+            tile_m=block_m,
+            a_dtype="bf16",
+            b_dtype="fp4",
+            out_dtype="bf16",
+            act="relu2",
+            gate_mode="gate_only",
+            w1_scale=w1_scale,
+            **stage1_tiles,
+        )
+        routes = hidden_states.new_empty(num_tokens * top_k, hidden_size)
+        flydsl_moe_stage2(
+            act,
+            w2,
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            routes,
+            top_k,
+            tile_m=block_m,
+            a_dtype="bf16",
+            b_dtype="fp4",
+            mode="reduce",
+            w2_scale=w2_scale,
+            return_per_slot=True,
+            **stage2_tiles,
+        )
+        return routes
+
+    block_m = _relu2_routes_block_m(num_tokens * top_k)
 
     sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
         topk_ids,
