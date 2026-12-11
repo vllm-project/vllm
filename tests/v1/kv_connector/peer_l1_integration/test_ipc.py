@@ -3,20 +3,28 @@
 """Three processes batch IPC reads from two owners and release their grants."""
 
 import secrets
+from dataclasses import replace
 from uuid import uuid4
 
+import msgspec
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from tests.v1.kv_connector.unit.peer_l1.utils import wait_until
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.config import PeerL1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import PeerMemory
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.index import IndexResolver
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
     CleanupQueue,
     NativeOwner,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import ByteRanges
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
+    MANIFEST_VERSION,
+    Manifest,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     NativeOwnerChannel,
     OwnerTransportError,
@@ -28,7 +36,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
 )
 
 
-def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
+def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes, options):
     device = rank % 2
     torch.accelerator.set_device_index(device)
     world = 3
@@ -39,18 +47,21 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
     source = ((rank << 50) + (block_ids << 32) + columns).contiguous()
     torch.accelerator.synchronize()
     storage = source.untyped_storage()
+    config = PeerL1Config.from_options(options)
+    endpoint = config.endpoint(rank) if options else f"{endpoint_prefix}/{rank}"
     local = PeerMemory(
         rank,
-        f"{endpoint_prefix}/{rank}",
+        endpoint,
         rank + 1,
         "local",
         "ipc-test",
         32,
         ((),),
         {peer: storage._share_cuda_() for peer in range(world) if peer != rank},
+        instance_id=endpoint_prefix,
     )
     handshake = exchange_handshake(
-        local, b"", derive_instance_id=True, group=dist.group.WORLD
+        local, config.credential, derive_instance_id=True, group=dist.group.WORLD
     )
     cleanup = CleanupQueue(credential=handshake.credential)
     owner = NativeOwner(
@@ -78,10 +89,36 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
         outsider.close()
     dist.barrier()
     channels = [
-        NativeOwnerChannel(f"{endpoint_prefix}/{peer}", peer + 1, rank + 10, cleanup)
+        NativeOwnerChannel(
+            handshake.members[peer].endpoint, peer + 1, rank + 10, cleanup
+        )
         for peer in peers
     ]
+    resolver = None
     try:
+        if options:
+            members = tuple(replace(m, handles={}) for m in handshake.members)
+            owner.set_descriptors(
+                msgspec.json.encode(members[rank]),
+                msgspec.json.encode(
+                    Manifest(
+                        MANIFEST_VERSION, members[rank].instance_id, members, world
+                    )
+                ),
+            )
+            resolver = IndexResolver(config, members[rank], [members[p] for p in peers])
+            resolver.start()
+
+            def placed():
+                view = resolver.snapshot()
+                return (
+                    view is not None
+                    and view.feed is not None
+                    and view.feed.query(peer_keys).all()
+                    and view.feed.take_feed_frames() > 0
+                )
+
+            wait_until(placed, timeout=60)
         first = channels[0].acquire_exact(peer_keys[:4])
         second = channels[1].acquire_exact(peer_keys[4:])
         assert first is not None and second is not None
@@ -110,6 +147,8 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
         wait_until(lambda: transfer.query() and not owner.refs and not cleanup.pending)
         dist.barrier()
     finally:
+        if resolver is not None:
+            resolver.close()
         stream.synchronize()
         cleanup.close()
         owner.close()
@@ -118,7 +157,7 @@ def _copy_rank(rank, rendezvous, endpoint_prefix, group_bytes):
 
 
 @pytest.mark.distributed
-def test_three_rank_ipc_copies_and_callback_release(tmp_path):
+def test_three_rank_ipc_copies_and_callback_release(tmp_path, peer_options):
     rendezvous = f"file://{tmp_path}/gloo"
     mp.spawn(
         _copy_rank,
@@ -126,6 +165,7 @@ def test_three_rank_ipc_copies_and_callback_release(tmp_path):
             rendezvous,
             f"vllm-peer-l1/bytes/{uuid4().hex}",
             (1160640, 1160640, 1315008, 1017792, 1244160),
+            peer_options,
         ),
         nprocs=3,
         join=True,

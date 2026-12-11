@@ -48,6 +48,8 @@ REQUEST_MAGIC = 0x4C314F574E455233
 
 
 SUBSCRIPTION_MAGIC = 0x4C31535542533757
+FEED_MAGIC = 0x4C31464545443031
+FEED_ENVELOPE = struct.Struct("<QQII")
 
 
 def test_native_build_loads_changed_sources_with_older_mtimes(tmp_path, monkeypatch):
@@ -1075,3 +1077,234 @@ def test_first_misses_match_exhaustive_placement_across_group_starts(peers):
         ]
         assert expected == [-1, 16]
         assert replica.first_misses(peer_keys, starts, selected).tolist() == expected
+
+
+def placement_frame(seq, snapshot, generation, window, events=()):
+    return struct.pack(
+        "<7Q",
+        SUBSCRIPTION_MAGIC,
+        37,
+        seq,
+        len(events),
+        snapshot,
+        generation,
+        window,
+    ) + b"".join(struct.pack("<3Q", *event) for event in events)
+
+
+def feed_reader(stack, endpoint, session, auth=bytes(32)):
+    sock = stack.enter_context(control_socket(endpoint))
+    sock.sendall(control_header(Operation.SUBSCRIBE, session, credential=auth))
+    sock.settimeout(15)
+    return sock
+
+
+def read_envelope(stream, session, kind):
+    while True:
+        magic, actual, slot, record = FEED_ENVELOPE.unpack(
+            stream.read(FEED_ENVELOPE.size)
+        )
+        assert magic == FEED_MAGIC and actual == session and slot == 0
+        if record != 2 or kind == 2:
+            assert record == kind
+            return
+
+
+def test_relay_attach_cursor_empty_updates_and_upstream_gap():
+    upstream, feed = (f"index/{uuid4().hex}" for _ in range(2))
+    owners = [(upstream, 37, 2)]
+    auth = make_peer_key(b"relay credential")
+    a, b = [struct.pack("<4Q", i, 0, 0, 0) for i in (11, 12)]
+    with ExitStack() as stack:
+        listener = stack.enter_context(
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        )
+        listener.settimeout(3)
+        listener.bind("\0" + upstream + ".sub")
+        listener.listen()
+        relay = native.PlacementRelay(feed, owners, credential=auth)
+        stack.callback(relay.close)
+        reader = PlacementReplica(owners, credential=auth, feed=(feed, relay.session))
+        stack.callback(reader.close)
+
+        def accept_snapshot_request():
+            sock = stack.enter_context(listener.accept()[0])
+            sock.settimeout(3)
+            stream = stack.enter_context(sock.makefile("rb"))
+            assert stream.read(80) == control_header(
+                Operation.SUBSCRIBE, 37, credential=auth
+            )
+            return sock
+
+        owner = accept_snapshot_request()
+        owner.sendall(
+            placement_frame(8, 1, 1, 5, [(8, 11, 1)])
+            + placement_frame(9, 0, 2, 4, [(9, 12, 1)])
+        )
+        wait_until(lambda: reader.query([a, b]).all())
+        assert_control_closed(feed_reader(stack, feed, relay.session))
+        wire = feed_reader(stack, feed, relay.session, auth)
+        stream = stack.enter_context(wire.makefile("rb"))
+        read_envelope(stream, relay.session, 0)
+        assert struct.unpack("<7Q", stream.read(56)) == (
+            SUBSCRIPTION_MAGIC,
+            37,
+            9,
+            2,
+            1,
+            2,
+            4,
+        )
+        assert sorted(struct.iter_unpack("<3Q", stream.read(48))) == [
+            (9, 11, 1),
+            (9, 12, 1),
+        ]
+        frames = [
+            placement_frame(10, 0, 2, 4, [(10, 11, 0)]),
+            placement_frame(10, 0, 3, 4),
+            placement_frame(10, 0, 3, 4),
+        ]
+        owner.sendall(b"".join(frames))
+        for frame in frames:
+            read_envelope(stream, relay.session, 0)
+            assert stream.read(len(frame)) == frame
+        wait_until(lambda: reader.generation(0) == 3)
+        assert reader.query([a, b]).ravel().tolist() == [0, 1]
+        assert reader.pin_window(0) == 4
+
+        owner.sendall(placement_frame(12, 0, 4, 4, [(12, 11, 1)]))
+        read_envelope(stream, relay.session, 1)
+        owner = accept_snapshot_request()
+        wait_until(lambda: reader.try_query_any([b]) is None)
+        assert not reader.query([b]).any()
+        owner.sendall(placement_frame(12, 1, 4, 2, [(12, 11, 1)]))
+        wait_until(lambda: reader.query([a, b]).ravel().tolist() == [1, 0])
+
+
+def test_feed_masks_lost_slot_and_rejects_slot_order_from_an_old_session():
+    auth = bytes(32)
+    keys = [make_peer_key(bytes([i])) for i in range(2)]
+    with ExitStack() as stack:
+
+        def start_owner(endpoint, epoch, key):
+            owner = NativeOwner(endpoint, epoch, 8, pin_cap=5, credential=auth)
+            stack.callback(owner.close)
+            owner.publish([key], [1])
+            return owner
+
+        owners = [start_owner(f"index/{uuid4().hex}", 37, key) for key in keys]
+        peers = [(owner.endpoint, owner.epoch, 8) for owner in owners]
+        endpoint = f"index/{uuid4().hex}"
+
+        def start_feed(peers):
+            relay = native.PlacementRelay(endpoint, peers, credential=auth)
+            stack.callback(relay.close)
+            reader = PlacementReplica(
+                peers, credential=auth, feed=(endpoint, relay.session)
+            )
+            stack.callback(reader.close)
+            return relay, reader
+
+        relay, reader = start_feed(peers)
+        wait_until(lambda: reader.query(keys).tolist() == [[1, 0], [0, 1]])
+        owners[0].close()
+        replacement = start_owner(owners[0].endpoint, 38, keys[0])
+
+        def subscribed_to_replacement():
+            replacement.absorb()
+            return replacement.absorb_stats()["owner_subscriptions"] > 0
+
+        wait_until(subscribed_to_replacement)
+        wait_until(lambda: reader.query(keys).tolist() == [[0, 0], [0, 1]])
+        assert reader.try_query_any(keys) is None
+        relay.close()
+        wait_until(lambda: not reader.query(keys).any())
+        new_peers = [peers[1], (replacement.endpoint, replacement.epoch, 8)]
+        new_relay, new_reader = start_feed(new_peers)
+        assert new_relay.session != relay.session
+        assert_control_closed(feed_reader(stack, endpoint, relay.session))
+        wait_until(lambda: new_reader.query(keys).tolist() == [[0, 1], [1, 0]])
+        assert reader.try_query_any(keys) is None
+        assert not reader.query(keys).any()
+
+
+def test_reader_backlog_overflow_closes_and_recovers_from_a_smaller_snapshot():
+    auth = bytes(32)
+    with ExitStack() as stack:
+        owners = [
+            NativeOwner(f"index/{uuid4().hex}", 37, 16, credential=auth)
+            for _ in range(2)
+        ]
+        for owner in owners:
+            stack.callback(owner.close)
+        owner = owners[0]
+        endpoint = f"index/{uuid4().hex}"
+        peers = [(o.endpoint, o.epoch, 16) for o in owners]
+        # Fits two snapshot headers plus two events in total.
+        relay = native.PlacementRelay(
+            endpoint, peers, credential=auth, backlog_bytes=208
+        )
+        stack.callback(relay.close)
+        reader = PlacementReplica(
+            peers, credential=auth, feed=(endpoint, relay.session)
+        )
+        stack.callback(reader.close)
+        keys = [make_peer_key(bytes([i])) for i in range(10)]
+        wait_until(lambda: reader.try_query_any(keys) is not None)
+        for i in range(3):
+            owner.publish([keys[i]], [i + 1])
+            wait_until(lambda i=i: reader.query(keys)[i, 0])
+        # Each snapshot fits alone. Their sum closes only the late subscriber.
+        assert_control_closed(feed_reader(stack, endpoint, relay.session))
+        assert reader.query(keys[:3])[:, 0].all()
+        owner.retire(1, RETIRE_UNPUBLISH_ONLY)
+        wait_until(lambda: not reader.query(keys[:1]).any())
+        reader_wire = feed_reader(stack, endpoint, relay.session)
+        stream = stack.enter_context(reader_wire.makefile("rb"))
+        assert len(stream.read(208)) == 208
+        # A seven-event delta also overflows an attached reader.
+        owner.publish(keys[3:], list(range(4, 11)))
+        heartbeat = FEED_ENVELOPE.pack(FEED_MAGIC, relay.session, 0, 2)
+        rest = stream.read()
+        assert (heartbeat * (len(rest) // len(heartbeat) + 1)).startswith(rest)
+        wait_until(lambda: not reader.query(keys).any())
+        assert reader.try_query_any(keys) is None
+        for block in range(2, 9):
+            owner.retire(block, RETIRE_UNPUBLISH_ONLY)
+        wait_until(lambda: reader.query(keys)[:, 0].tolist() == [0] * 8 + [1, 1])
+
+
+def test_feed_heartbeat_and_silent_connection_masks_ready_peer():
+    endpoint, silent = (f"index/{uuid4().hex}" for _ in range(2))
+    with ExitStack() as stack:
+        relay = native.PlacementRelay(endpoint, [], credential=bytes(32))
+        stack.callback(relay.close)
+        heartbeat = stack.enter_context(
+            feed_reader(stack, endpoint, relay.session).makefile("rb")
+        )
+        read_envelope(heartbeat, relay.session, 2)
+
+        listener = stack.enter_context(
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        )
+        listener.bind("\0" + silent)
+        listener.listen()
+        listener.settimeout(5)
+        reader = PlacementReplica(
+            [("unused", 37, 1)], credential=bytes(32), feed=(silent, relay.session)
+        )
+        stack.callback(reader.close)
+        wire = stack.enter_context(listener.accept()[0])
+        wire.settimeout(15)
+        stream = stack.enter_context(wire.makefile("rb"))
+        assert stream.read(80) == control_header(Operation.SUBSCRIBE, relay.session)
+        key = struct.pack("<4Q", 11, 0, 0, 0)
+        wire.sendall(
+            FEED_ENVELOPE.pack(FEED_MAGIC, relay.session, 0, 0)
+            + placement_frame(1, 1, 1, 2, [(1, 11, 1)])
+        )
+        assert stream.read(1) == b""
+        assert not reader.query([key]).any()
+        assert reader.try_query_any([key]) is None
+        assert reader.take_invalidations() == [0]
+        assert reader.take_invalidations() == []

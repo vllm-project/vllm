@@ -4,6 +4,7 @@
 import threading
 import time
 from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from functools import partial
@@ -13,14 +14,19 @@ import msgspec
 import pytest
 import regex as re
 import torch
+import zmq
 
 from tests.v1.core.test_prefix_caching import make_request
 from tests.v1.kv_connector.unit.peer_l1.utils import (
     COPY_BLOCKS,
+    bind_control_pair,
+    bound_scheduler,
+    cleanup_of,
     copy_bytes,
     copy_example,
     drain,
     make_session,
+    replica_of,
     scheduler_of,
     wait_remote_snapshot,
     wait_until,
@@ -40,8 +46,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.async_load import (
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.config import PeerL1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
     CopyJob,
+    PeerHandshake,
     PeerWorkerMetadata,
     TensorGeometry,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.index import (
+    IndexResolver,
+    PlacementIndex,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.native import (
     CleanupQueue,
@@ -74,6 +85,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.worker import (
 )
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 from vllm.v1.engine.utils import _apply_dp_identity_suffix
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -926,3 +938,193 @@ def test_resolver_keeps_unchanged_instance_subscribed(tcp_members):
             before.instances[0].replica.query([peer_key])
     finally:
         resolver.close()
+
+
+@contextmanager
+def running_index(auth, endpoint=None):
+    index = (
+        PlacementIndex(endpoint, auth)
+        if endpoint
+        else bind_control_pair(
+            lambda port: PlacementIndex(f"tcp://127.0.0.1:{port}", auth)
+        )
+    )
+    thread = threading.Thread(target=index.run)
+    thread.start()
+    try:
+        yield index
+    finally:
+        index.stop()
+        thread.join()
+        index.close()
+
+
+def test_index_reregisters_live_instances_and_versions_owner_epochs(tcp_members):
+    auth = tcp_members.credential
+    a, first = tcp_members.create()
+    sibling, second = tcp_members.create(rank=1, epoch=20)
+    tcp_members.publish([(sibling, second), (a, first)])
+    b, other = tcp_members.create()
+    other = replace(other, instance_id="another")
+    b.set_descriptors(
+        msgspec.json.encode(other),
+        msgspec.json.encode(Manifest(1, "another", (other,), 1)),
+    )
+    keys = [make_peer_key(bytes([i])) for i in range(3)]
+    for owner, key in zip((a, sibling, b), keys):
+        owner.publish([key], [1])
+
+    def hits(resolver):
+        snapshot = resolver.snapshot()
+        return snapshot.feed.query(keys).tolist() if snapshot and snapshot.feed else []
+
+    with ExitStack() as readers:
+        with running_index(auth) as index:
+            config = PeerL1Config(index_endpoint=index.endpoint, credential=auth)
+            local = IndexResolver(config, first, [second])
+            remote = IndexResolver(config, other, [])
+            observer = IndexResolver(
+                config,
+                replace(other, instance_id="observer", rank=1, hash_settings="other"),
+                [],
+            )
+            for resolver in (local, remote, observer):
+                resolver.start()
+                readers.callback(resolver.close)
+            expected = [[0, 0], [1, 0], [0, 1]]
+            wait_until(lambda: hits(local) == expected)
+            wait_until(lambda: hits(remote) == [[1, 0], [0, 1], [0, 0]])
+            assert index.membership.owners == (other, first, second)
+            before = index.membership
+
+            def filtered():
+                snapshot = observer.snapshot()
+                return (
+                    snapshot is not None
+                    and snapshot.version == before.session
+                    and not snapshot.members
+                )
+
+            wait_until(filtered)
+            with zmq.Context.instance().socket(zmq.REQ) as sock:
+                sock.linger = 0
+                sock.rcvtimeo = 3000
+                sock.connect(index.endpoint)
+                query = msgspec.json.encode((before.session, first.endpoint))
+                sock.send(auth + query)
+                assert sock.recv() == b"="
+                sock.send(bytes(32) + query)
+                assert sock.recv() == b""
+            assert index.membership == before
+        wait_until(lambda: hits(local) == [[0, 0]] * 3)
+        with running_index(auth, config.index_endpoint) as restarted:
+            wait_until(lambda: hits(local) == expected)
+            recovered = restarted.membership
+            assert (
+                recovered.owners == before.owners
+                and recovered.session != before.session
+            )
+            sibling.close()
+            replacement, new = tcp_members.create(
+                rank=1, endpoint=second.endpoint, epoch=21
+            )
+            replacement.publish([keys[0]], [2])
+            replacement.set_descriptors(
+                msgspec.json.encode(new),
+                msgspec.json.encode(Manifest(1, first.instance_id, (first, new), 2)),
+            )
+            wait_until(lambda: hits(remote) == [[1, 1], [0, 0], [0, 0]])
+            assert restarted.membership.version > recovered.version
+            assert restarted.membership.session != recovered.session
+            # The DP worker still maps the old IPC incarnation.
+            wait_until(lambda: hits(local) == [[0, 0], [0, 0], [0, 1]])
+
+
+def test_index_outage_cancels_deferred_and_busy_waits_preserves_grant(
+    peer_config, tcp_members, monkeypatch, clock
+):
+    monkeypatch.setattr(policy, "monotonic", clock)
+    auth = tcp_members.credential
+    owner, peer = tcp_members.create(rank=1, pin_window=5)
+    with ExitStack() as stack:
+        service = stack.enter_context(ExitStack())
+        index = service.enter_context(running_index(auth))
+        monkeypatch.setenv("PEER_INDEX_TEST_SECRET", "deployment secret")
+        peer_config.vllm_config.kv_transfer_config.kv_connector_extra_config.update(
+            index_endpoint=index.endpoint,
+            control_host="127.0.0.1",
+            control_port=23000,
+            shared_secret_env="PEER_INDEX_TEST_SECRET",
+        )
+        reader, manager = stack.enter_context(bound_scheduler(peer_config))
+
+        def bind(port):
+            local = replace(peer, rank=0, endpoint=f"tcp://127.0.0.1:{port}", epoch=33)
+            owner.set_descriptors(
+                msgspec.json.encode(peer),
+                msgspec.json.encode(Manifest(1, local.instance_id, (local, peer), 2)),
+            )
+            reader.handshake(PeerHandshake([local, peer], auth))
+
+        bind_control_pair(bind)
+        requests = []
+        keys = []
+        for n, blocks in enumerate((1, 1, 2)):
+            req = make_request(
+                str(n), list(range(100 * n, 100 * n + blocks * 16 + 1)), 4, sha256
+            )
+            requests.append(req)
+            for group, size in enumerate((16, 4)):
+                keys.extend(
+                    make_peer_key(
+                        make_block_hash_with_group_id(
+                            req.block_hashes[end // 4 - 1], group
+                        )
+                    )
+                    for end in range(size, blocks * 16 + 1, size)
+                )
+        owner.publish(keys, list(range(1, len(keys) + 1)))
+
+        def ready():
+            reader.build()
+            return reader._replica is not None and replica_of(reader).query(keys).all()
+
+        wait_until(ready)
+        accepted, busy, deferred = requests
+        assert reader.match(accepted, 0) == (16, False)
+        assert reader.match(busy, 0) == (None, False)
+        assert reader.match(deferred, 0) == (None, False)
+        assert reader._waiting[busy.request_id].queued is None
+        queued = reader._waiting[deferred.request_id].queued
+        assert queued is not None and owner.refs == 5 and owner.pending()
+        cleanup = cleanup_of(reader)
+        create = cleanup.create
+        cleanups = []
+
+        def record(endpoint, epoch, rank, sequence, **kwargs):
+            cleanups.append((endpoint, epoch, sequence, kwargs["consumed"]))
+            return create(endpoint, epoch, rank, sequence, **kwargs)
+
+        monkeypatch.setattr(cleanup, "create", record)
+        cancellation = (peer.endpoint, peer.epoch, queued.sequence, False)
+
+        service.close()
+        wait_until(lambda: not replica_of(reader).query(keys).any())
+        assert reader.match(busy, 0) == (0, False)
+        assert not reader._waiting[deferred.request_id].generations
+        assert reader.match(deferred, 0) == (0, False)
+        assert cleanups == [cancellation]
+        wait_until(lambda: not owner.deferred_block_ids())
+        assert owner.refs == 5
+        assert manager.allocate_slots(accepted, 1, num_external_computed_tokens=16)
+        reader.allocated(accepted, manager.get_blocks(accepted.request_id), 16)
+        (job,) = reader.build().jobs
+        assert job.peer == 1 and job.grant.endpoint == peer.endpoint
+        release_grant(cleanup, job.grant)
+        reader.finished(accepted.request_id)
+        assert not reader.build().jobs
+        wait_until(lambda: owner.refs == 0)
+        assert cleanups == [
+            cancellation,
+            (peer.endpoint, peer.epoch, job.grant.sequence, True),
+        ]

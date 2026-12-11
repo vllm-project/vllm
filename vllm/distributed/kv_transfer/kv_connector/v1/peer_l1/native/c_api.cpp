@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #include "replica.h"
+#include "relay.h"
 #include "owner.h"
 #include "cleanup_queue.h"
 #include "rpc.h"
@@ -133,11 +134,59 @@ int64_t l1_replica_start(const char* const* endpoints, const uint64_t* epochs,
         new Replica(endpoints, epochs, peer_key_limits, n, credential));
   });
 }
+int64_t l1_feed_replica_start(const char* endpoint, uint64_t session,
+                              const uint64_t* epochs, const uint64_t* limits,
+                              size_t n, const Credential* credential,
+                              const int64_t* mapping,
+                              size_t peer_count) noexcept {
+  return checked([&] {
+    if (!credential)
+      throw std::invalid_argument("Peer L1 feed requires a credential.");
+    return reinterpret_cast<int64_t>(new Replica(
+        endpoint, session, epochs, limits, n, credential, mapping, peer_count));
+  });
+}
+int64_t l1_relay_start(const char* endpoint, const char* const* owners,
+                       const uint64_t* epochs, const uint64_t* limits, size_t n,
+                       const Credential* credential, size_t backlog,
+                       uint64_t* session) noexcept {
+  return checked([&] {
+    if (!credential || !session || n > UINT32_MAX || !backlog)
+      throw std::invalid_argument("Invalid Peer L1 relay configuration.");
+    auto* relay =
+        new Relay(endpoint, owners, epochs, limits, n, credential, backlog);
+    *session = relay->session();
+    return reinterpret_cast<int64_t>(relay);
+  });
+}
+int64_t l1_relay_check(void* relay) noexcept {
+  return checked([&] {
+    handle<Relay>(relay);
+    return 0;
+  });
+}
+int64_t l1_relay_stop(void* relay) noexcept {
+  return checked([&] {
+    std::unique_ptr<Relay> service(static_cast<Relay*>(relay));
+    if (service) {
+      service->stop();
+      service->check_error();
+    }
+    return 0;
+  });
+}
 int64_t l1_replica_stop(void* replica) noexcept {
   return checked([&] {
     delete static_cast<Replica*>(replica);
     return 0;
   });
+}
+int64_t l1_replica_take_feed_frames(void* replica) noexcept {
+  return checked([&] { return handle<Replica>(replica)->take_feed_frames(); });
+}
+int64_t l1_replica_take_invalidations(void* replica, int64_t* out) noexcept {
+  return checked(
+      [&] { return handle<Replica>(replica)->take_invalidations(out); });
 }
 int64_t l1_replica_generation(void* replica, size_t peer) noexcept {
   return checked([&] { return handle<Replica>(replica)->generation(peer); });

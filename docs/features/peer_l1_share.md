@@ -78,8 +78,9 @@ vllm serve ibm-research/PowerMoE-3b \
 ```
 
 - Cross-instance sharing requires `"kv_load_failure_policy": "recompute"`.
-- An instance reads only from the instances it reaches through `peer_seeds`.
-  To share in both directions, list each instance in the other's seeds.
+- With direct discovery, an instance reads only from instances it reaches
+  through `peer_seeds`. To share in both directions, list each instance in
+  the other's seeds.
 - Every instance needs the same `kv_compatibility_id` and the same secret.
 - DP rank `r` listens on TCP port `control_port + 2 * r` and the next port.
   Open these ports for every DP rank.
@@ -131,6 +132,35 @@ settings to the MoRIIO child:
 }
 ```
 
+## Start a placement index
+
+Direct discovery is the default. To use an index, set the same secret in the
+environment of the index and every engine, then start the membership service
+on a numeric IP address reachable by all ranks.
+
+```bash
+python -m vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.index \
+  --endpoint tcp://10.0.0.1:28000 --shared-secret-env PEER_L1_SECRET
+```
+
+The membership service uses the endpoint port (28000 here). The placement
+feed uses the next port (28001). Allow all ranks to reach both. On each
+instance, set these options in `kv_connector_extra_config`, using that
+instance's own `control_host` and an available base port for its rank listeners.
+
+```json
+{
+  "index_endpoint": "tcp://10.0.0.1:28000",
+  "control_host": "10.0.0.2",
+  "control_port": 28600,
+  "shared_secret_env": "PEER_L1_SECRET"
+}
+```
+
+Omit `peer_seeds`. Within one instance the ranks still copy through IPC.
+Across instances, also set `instance_id`, `kv_compatibility_id` and
+`kv_load_failure_policy` as in the cross-instance example.
+
 ## Options
 
 Set these options in `kv_connector_extra_config`. Unknown keys are rejected.
@@ -142,6 +172,7 @@ Set these options in `kv_connector_extra_config`. Unknown keys are rejected.
 | `control_host` | Empty | Numeric IP address that other instances use to reach this instance. Required across instances. |
 | `control_port` | `0` | Base TCP port, from 1 to 64999. DP rank `r` uses `control_port + 2 * r` and the next port. |
 | `peer_seeds` | `[]` | Control endpoints of other instances, as `tcp://<IP>:<port>`. At most 128. |
+| `index_endpoint` | Unset | TCP membership endpoint of the placement index. Requires `control_host`, `control_port` and `shared_secret_env`. |
 | `shared_secret_env` | Empty | Name of an environment variable that holds the shared secret. Required with `control_host`. The variable must be set and nonempty for every worker. The secret cannot be set directly. |
 | `rdma_transport` | Unset | RDMA transport name; `mori` is the only one provided. If unset, exactly one transport must be installed. |
 | `read_timeout_s` | `1.0` | RDMA only. A read that makes no progress for this many seconds fails, and the prefix is recomputed. |
@@ -188,6 +219,7 @@ Metrics use the `vllm:peer_l1_` prefix and vLLM's per-engine labels.
 | Name | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `reader_lookups_total` | Counter | | Peer prefix lookups, including retries. |
+| `feed_frames_applied_total` | Counter | | Placement feed frames applied to selected owners on this rank. |
 | `reader_tokens_total` | Counter | `transport`, `owner_role` | Prompt tokens selected from peer caches, including reads that are later cancelled or fail. |
 | `reader_granted_blocks_total` | Counter | | KV blocks in selected peer reads. |
 | `reader_truncations_total` | Counter | `reason` | Peer hits shortened to a per-read block limit. |

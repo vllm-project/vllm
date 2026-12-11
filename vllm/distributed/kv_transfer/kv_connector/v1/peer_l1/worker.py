@@ -82,7 +82,7 @@ def memory_descriptor(
     )
     endpoint = (
         peer_config.endpoint(rank)
-        if peer_config.instance_id
+        if peer_config.host
         else f"vllm-peer-l1/{instance}/{rank}"
     )
     epoch = secrets.randbits(63) + 1
