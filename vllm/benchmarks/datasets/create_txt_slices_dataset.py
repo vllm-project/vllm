@@ -32,7 +32,13 @@ from __future__ import annotations
 import json
 import logging
 import random
+import stat
 import urllib.request
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TextIO
 
 import numpy as np
 from transformers import AutoTokenizer
@@ -50,6 +56,25 @@ def load_text(path: str) -> str:
             return response.read().decode("utf-8")
     with open(path, encoding="utf-8") as f:
         return f.read()
+
+
+@contextmanager
+def _open_jsonl_output(output_path: str) -> Generator[TextIO]:
+    """Publish a complete dataset at the symlink target with normal file permissions."""
+    target = Path(output_path).resolve()
+    with TemporaryDirectory(dir=target.parent) as tmp:
+        directory = Path(tmp)
+        # A restrictive umask can remove owner access to the staging directory.
+        directory.chmod(directory.stat().st_mode | stat.S_IRWXU)
+        staged = directory / "dataset.jsonl"
+        with staged.open("w", encoding="utf-8") as f:
+            yield f
+        with suppress(FileNotFoundError):
+            mode = target.stat().st_mode
+            if not stat.S_ISREG(mode):
+                raise ValueError(f"Cannot replace non-regular file: {target}")
+            staged.chmod(mode & 0o777)
+        staged.replace(target)
 
 
 def create_txt_slices_jsonl(
@@ -92,30 +117,22 @@ def create_txt_slices_jsonl(
 
     num_available_tokens = len(token_ids)
 
-    records: list[dict[str, object]] = []
-    for i in range(num_prompts):
-        req_input_len = int(input_lens[i])
-        req_output_len = int(output_lens[i])
+    with _open_jsonl_output(output_path) as f:
+        for i in range(num_prompts):
+            req_input_len = int(input_lens[i])
+            req_output_len = int(output_lens[i])
 
-        # Randomly select a start position and slice with cycling
-        start_pos = rng_py.randint(0, num_available_tokens - 1)
-        prompt_token_ids = [
-            token_ids[(start_pos + j) % num_available_tokens]
-            for j in range(req_input_len)
-        ]
-        prompt = tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
-
-        records.append({"prompt": prompt, "output_tokens": req_output_len})
-
-    with open(output_path, "w", encoding="utf-8") as f:
-        for record in records:
+            # Randomly select a start position and slice with cycling
+            start_pos = rng_py.randint(0, num_available_tokens - 1)
+            prompt_token_ids = [
+                token_ids[(start_pos + j) % num_available_tokens]
+                for j in range(req_input_len)
+            ]
+            prompt = tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
+            record = {"prompt": prompt, "output_tokens": req_output_len}
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    logger.info(
-        "Wrote %d prompts to %s",
-        len(records),
-        output_path,
-    )
+    logger.info("Wrote %d prompts to %s", num_prompts, output_path)
 
 
 def main(argv: list[str] | None = None) -> None:
