@@ -195,7 +195,6 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
     )
     handle = HiSparseCacheHandle(runtime)
     handle.mirror_slot_mapping = torch.tensor([4, 5])
-    handle.view = SimpleNamespace(cache=torch.empty(0))
     worker = object.__new__(HiSparseConnectorWorker)
     worker.cache_handles = [handle]
     worker._group_leaders = (("layer", handle),)
@@ -203,6 +202,7 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
     worker._submitted_mirror_layers = set()
     worker._draft_layers = ()
     worker.is_host_writer = True
+    worker._block_row_offsets = torch.arange(1)
     monkeypatch.setattr(worker, "_enqueue_row_dma", MagicMock())
     monkeypatch.setattr(worker, "_invalidate_written_slots", MagicMock(), raising=False)
     monkeypatch.setattr(
