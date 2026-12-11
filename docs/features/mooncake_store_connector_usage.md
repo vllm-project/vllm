@@ -90,6 +90,47 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
     --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}'
 ```
 
+### Layerwise KV Transfer (Session API)
+
+Enable stage-grouped layerwise KV transfer to overlap Mooncake Store reads and
+writes with per-layer model execution inside the forward pass:
+
+```bash
+MOONCAKE_CONFIG_PATH=mooncake_config.json \
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+    --kv-transfer-config '{
+        "kv_connector": "MooncakeStoreConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "use_layerwise": true,
+            "layerwise_transfer_interval": 5,
+            "layerwise_prefetch_stages": 2
+        }
+    }'
+```
+
+With `use_layerwise: true`, the connector uses Mooncake's Session API
+(`mooncake-transfer-engine>=0.3.14`) to open one Store session per content-hash
+chunk and stream contiguous multi-layer byte ranges into or out of that object
+at stage boundaries (`layerwise_transfer_interval` attention layers per stage).
+Because every chunk retains the same Store key and byte layout as bulk mode,
+`O(chunks)` key scaling is preserved (avoiding `O(layers * chunks)` per-layer
+keys) and layerwise instances interoperate directly with non-layerwise
+`MooncakeStoreConnector` instances.
+
+Enabling `use_layerwise: true` automatically selects `PIECEWISE` CUDA graphs so
+per-layer transfer hooks execute between graph pieces, and forces
+`load_async=False` so matched prefix KV is prefetched stage-by-stage during the
+forward pass (`layerwise_prefetch_stages` stages ahead).
+
+Current scope and limitations:
+
+- Requires the rank-local Store layout (`store_tp_size` and
+  `enable_store_tp_lcm` are not supported with `use_layerwise: true`).
+- HiSparse (`hisparse_host_num_blocks`) is not supported with
+  `use_layerwise: true`.
+- `store_pp_size` is supported when rank-local layer ranges are used.
+
 ### Disaggregated Prefill-Decode (XpYd)
 
 In disaggregated prefill-decode mode, use `MultiConnector` to combine `MooncakeConnector` (point-to-point KV transfer) with `MooncakeStoreConnector` (shared KV cache pool). This enables both direct P2P transfer between prefiller and decoder, and cross-instance prefix cache sharing via the distributed store.
@@ -434,7 +475,10 @@ reset waits at most 60 seconds.
 
 ### kv_connector_extra_config
 
-- `load_async` (bool): Enable asynchronous loading for better compute-I/O overlap. Default: `true`.
+- `load_async` (bool): Enable asynchronous loading for better compute-I/O overlap. Forced to `false` when `use_layerwise` is `true`. Default: `true`.
+- `use_layerwise` (bool): Stream KV cache blocks stage-by-stage during the forward pass via Mooncake's Session API (`0.3.14+`), preserving bulk Store keys and byte layouts while enabling `PIECEWISE` CUDA graphs and synchronous per-layer load waits. Default: `false`.
+- `layerwise_transfer_interval` (int): Number of attention layers grouped into each layerwise transfer stage (`>= 1`). Larger intervals amortize RPC overhead on deep models. Default: `1`.
+- `layerwise_prefetch_stages` (int): Number of layerwise load stages prefetched ahead on the background receive thread (`>= 1`). Default: `2`.
 - `lookup_async` (bool): Run the external prefix-cache lookup on a background thread without waiting for its result. With a positive `lookup_prefetch_limit`, lookup starts as soon as the request is added to the scheduler, so it overlaps the time the request waits in the queue. GPU KV allocation and loading still happen through the scheduler. Default: `false`.
 - `lookup_prefetch_limit` (int): Maximum number of arrival-time lookups in flight. Beyond it, a request is looked up when the scheduler first reaches it; scheduler lookups are not capped. Set to a positive value to enable arrival-time lookup. Default: `0` (disabled).
 - `lookup_prefetch_ttl_s` (float): Maximum age of a completed async lookup result, measured from when its RPC returned. Older results are looked up again, as are lookups whose token/hash range changed. Pending lookups use the separate lookup timeout above. Default: `2.0` seconds.

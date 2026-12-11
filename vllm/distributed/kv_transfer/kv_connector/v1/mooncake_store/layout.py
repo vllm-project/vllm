@@ -389,6 +389,19 @@ class LayerRangeStoreLayout(RankLocalStoreLayout):
         # Per range: block-0 addresses and block strides of its segments as
         # arrays, and their lengths.
         self._range_segments: list[tuple[np.ndarray, np.ndarray, list[int]]] = []
+        self._shard_object_sizes: tuple[int, ...] = ()
+        self._layer_raw_segments: dict[
+            tuple[StoreShardId, str], list[tuple[int, int, int, int, int]]
+        ] = {}
+        self._layer_range_segments: dict[
+            tuple[StoreShardId, str],
+            tuple[np.ndarray, np.ndarray, list[int], list[int]],
+        ] = {}
+        self._registered_layers: frozenset[str] = frozenset()
+        self._stage_segments_cache: dict[
+            tuple[StoreShardId, tuple[str, ...]],
+            tuple[np.ndarray, np.ndarray, list[int], list[int]] | None,
+        ] = {}
 
     @property
     def local_shard_ids(self) -> tuple[StoreShardId, ...]:
@@ -409,6 +422,32 @@ class LayerRangeStoreLayout(RankLocalStoreLayout):
             for metadata in self.range_objects.metadata
         )
 
+    @staticmethod
+    def _merge_offset_segments(
+        raw_segments: Iterable[tuple[int, int, int, int, int]],
+    ) -> tuple[np.ndarray, np.ndarray, list[int], list[int]]:
+        merged: list[list[int]] = []
+        for addr, block_stride, length, offset, buffer in raw_segments:
+            last = merged[-1] if merged else None
+            if (
+                last is not None
+                and last[4] == buffer
+                and last[1] == block_stride
+                and last[0] + last[2] == addr
+                and last[3] + last[2] == offset
+            ):
+                last[2] += length
+            else:
+                merged.append([addr, block_stride, length, offset, buffer])
+        addrs, strides, lengths, offsets, _ = zip(*merged, strict=True)
+        assert all(0 < n <= s for n, s in zip(lengths, strides))
+        return (
+            np.asarray(addrs, dtype=np.int64),
+            np.asarray(strides, dtype=np.int64),
+            list(lengths),
+            list(offsets),
+        )
+
     def register_kv_caches(
         self,
         kv_caches: Sequence[torch.Tensor],
@@ -419,14 +458,23 @@ class LayerRangeStoreLayout(RankLocalStoreLayout):
         spec in a block-outermost buffer, form one segment."""
         # Segments as [address, block stride, length, buffer address].
         ranges: list[list[list[int]]] = [[] for _ in self._key_prefixes]
-        for cache_index, range_index in _object_order(
-            self.range_objects, len(kv_caches), layer_names
-        ):
+        running_offset = [0] * len(self._key_prefixes)
+        layer_raw_segments: dict[
+            tuple[StoreShardId, str], list[tuple[int, int, int, int, int]]
+        ] = {}
+        order = _object_order(self.range_objects, len(kv_caches), layer_names)
+        assert layer_names is not None
+        for cache_index, range_index in order:
             cache = kv_caches[cache_index]
+            layer_name = layer_names[cache_index]
             buffer = cache.untyped_storage().data_ptr()
             segments = ranges[range_index]
             layer_segments, _ = _layer_block_segments(cache, num_blocks)
+            raw_list = layer_raw_segments.setdefault((range_index, layer_name), [])
             for addr, block_stride, length in layer_segments:
+                offset = running_offset[range_index]
+                running_offset[range_index] += length
+                raw_list.append((addr, block_stride, length, offset, buffer))
                 last = segments[-1] if segments else None
                 if (
                     last is not None
@@ -448,6 +496,92 @@ class LayerRangeStoreLayout(RankLocalStoreLayout):
                     list(lengths),
                 )
             )
+        self._shard_object_sizes = tuple(
+            sum(lengths) for _, _, lengths in self._range_segments
+        )
+        for r, obj_size in enumerate(self._shard_object_sizes):
+            assert running_offset[r] == obj_size
+        self._layer_raw_segments = layer_raw_segments
+        self._layer_range_segments = {
+            key: self._merge_offset_segments(raw)
+            for key, raw in layer_raw_segments.items()
+        }
+        self._registered_layers = frozenset(name for _, name in layer_raw_segments)
+        self._stage_segments_cache.clear()
+
+    def shard_object_size(self, shard_id: StoreShardId) -> int:
+        if not 0 <= shard_id < len(self._shard_object_sizes):
+            raise ValueError("Store shard is not a layer range of this layout")
+        return self._shard_object_sizes[shard_id]
+
+    def has_layer(self, layer_name: str) -> bool:
+        if self._registered_layers:
+            return layer_name in self._registered_layers
+        return layer_name in self.range_objects.layers
+
+    def _get_stage_segments(
+        self, shard_id: StoreShardId, stage_layers: tuple[str, ...]
+    ) -> tuple[np.ndarray, np.ndarray, list[int], list[int]] | None:
+        cache_key = (shard_id, stage_layers)
+        if cache_key not in self._stage_segments_cache:
+            present = sorted(
+                dict.fromkeys(
+                    name
+                    for name in stage_layers
+                    if (shard_id, name) in self._layer_raw_segments
+                ),
+                key=lambda name: self.range_objects.layers[name],
+            )
+            if not present:
+                self._stage_segments_cache[cache_key] = None
+            elif len(present) == 1:
+                self._stage_segments_cache[cache_key] = self._layer_range_segments[
+                    (shard_id, present[0])
+                ]
+            else:
+                raw = [
+                    seg
+                    for name in present
+                    for seg in self._layer_raw_segments[(shard_id, name)]
+                ]
+                self._stage_segments_cache[cache_key] = self._merge_offset_segments(raw)
+        return self._stage_segments_cache[cache_key]
+
+    def prepare_layer_values(
+        self,
+        chunks: Sequence[tuple[int, int]],
+        block_ids: list[int],
+        shard_ids: Sequence[StoreShardId],
+        layer_names: Sequence[str],
+    ) -> tuple[list[list[int]], list[list[int]], list[list[int]], list[int]]:
+        """Build Store multi-buffer range descriptors for `layer_names`."""
+        if not chunks:
+            return [], [], [], []
+        if len(chunks) != len(shard_ids):
+            raise ValueError("Each Store chunk must have one shard ID")
+        spans, bids = self._chunk_blocks(chunks, block_ids)
+        assert np.all(spans <= self.block_size)
+        shards = np.asarray(shard_ids, dtype=np.int64)
+        if np.any((shards < 0) | (shards >= len(self._range_segments))):
+            raise ValueError("Store shard is not a layer range of this layout")
+        stage_layers = tuple(layer_names)
+        addrs: list[list[int]] = [[] for _ in chunks]
+        sizes: list[list[int]] = [[] for _ in chunks]
+        offsets: list[list[int]] = [[] for _ in chunks]
+        for shard_id in range(len(self._range_segments)):
+            rows = np.flatnonzero(shards == shard_id)
+            if rows.size == 0:
+                continue
+            seg = self._get_stage_segments(shard_id, stage_layers)
+            if seg is None:
+                continue
+            base, stride, lengths, seg_offsets = seg
+            shard_addrs = base[None, :] + bids[rows, None] * stride[None, :]
+            for row, row_addrs in zip(rows.tolist(), shard_addrs.tolist()):
+                addrs[row] = row_addrs
+                sizes[row] = list(lengths)
+                offsets[row] = list(seg_offsets)
+        return addrs, sizes, offsets, bids.tolist()
 
     def prepare_values(
         self,
