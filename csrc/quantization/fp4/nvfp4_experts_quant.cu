@@ -273,9 +273,13 @@ void quant_impl(void* output, void* output_scale, void* input,
       vllm_runtime_blocks_per_sm(static_cast<int>(block.x));
   dim3 grid(std::min(static_cast<int>((totalWorkSize + block.x - 1) / block.x),
                      multiProcessorCount * numBlocksPerSM));
+  // Keep block.x a multiple of NUM_THREADS_PER_SF so 2-thread SF pairs never
+  // straddle CTA boundaries or lose their warp-shuffle partner.
+  static constexpr unsigned int NUM_THREADS_PER_SF =
+      CVT_FP4_SF_VEC_SIZE / CVT_FP4_ELTS_PER_THREAD;
   while (grid.x <= multiProcessorCount && block.x > 64) {
     grid.x *= 2;
-    block.x = (block.x + 1) / 2;
+    block.x = round_up(div_round_up(block.x, 2u), NUM_THREADS_PER_SF);
   }
 
   int const blockRepeat =

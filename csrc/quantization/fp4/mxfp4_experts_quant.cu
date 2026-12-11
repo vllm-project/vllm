@@ -282,9 +282,12 @@ void mxfp4_quant_impl(void* output, void* output_scale, void* input,
       vllm_runtime_blocks_per_sm(static_cast<int>(block.x));
   dim3 grid(std::min(static_cast<int>((totalWorkSize + block.x - 1) / block.x),
                      multiProcessorCount * numBlocksPerSM));
+  // Keep block.x a multiple of MXFP4_NUM_THREADS_PER_SF so 2-thread SF pairs
+  // never straddle CTA boundaries or lose their warp-shuffle partner.
   while (grid.x <= multiProcessorCount && block.x > 64) {
     grid.x *= 2;
-    block.x = (block.x + 1) / 2;
+    block.x = round_up(div_round_up(block.x, 2u),
+                       static_cast<unsigned int>(MXFP4_NUM_THREADS_PER_SF));
   }
 
   int const blockRepeat =
