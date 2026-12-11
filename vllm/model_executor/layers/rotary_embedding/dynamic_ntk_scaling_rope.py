@@ -51,9 +51,7 @@ class DynamicNTKScalingRotaryEmbedding(RotaryEmbedding):
         )
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
-        # Like the HF reference, only rescale the base once the served length
-        # exceeds the trained length. Below it the term inside the power is
-        # negative and the cache would be complex, which later turns into NaNs.
+        # Match the HF reference: only rescale the base beyond the trained length.
         seq_len = max(self.max_position_embeddings, self.max_trained_positions)
         base = self.base * (
             (self.scaling_factor * seq_len / self.max_trained_positions)

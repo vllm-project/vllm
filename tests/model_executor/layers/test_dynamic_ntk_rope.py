@@ -41,13 +41,9 @@ def _plain_cache(max_position_embeddings: int) -> torch.Tensor:
     return rope.cos_sin_cache
 
 
-@pytest.mark.parametrize("max_position_embeddings", [512, MAX_TRAINED_POSITIONS])
+@pytest.mark.parametrize("max_position_embeddings", [512, 1536, MAX_TRAINED_POSITIONS])
 def test_no_scaling_up_to_trained_length(default_vllm_config, max_position_embeddings):
-    """Serving at or below the trained length must not rescale the base.
-
-    Applying the NTK formula there raises a negative number to a fractional
-    power, which produced a complex cache and NaN outputs.
-    """
+    """Serving at or below the trained length must not rescale the base."""
     cache = _dynamic_ntk_cache(max_position_embeddings)
 
     assert cache.dtype == torch.float32
