@@ -3651,6 +3651,31 @@ class VllmConfig:
                 "with pipeline parallelism"
             )
 
+        if getattr(self.parallel_config, "prefill_context_parallel_size", 1) > 1:
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with prefill context parallelism (PCP > 1)."
+            )
+
+        from vllm.v1.worker.ubatch_utils import get_num_ubatches
+
+        if (
+            getattr(self.parallel_config, "use_ubatching", False)
+            and get_num_ubatches(self.parallel_config) > 1
+        ):
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with dual-batch overlap / microbatching (num_ubatches > 1)."
+            )
+
+        if hasattr(spec_config, "speculator_config") and not getattr(
+            spec_config.speculator_config, "supports_adaptive_verification", False
+        ):
+            raise ValueError(
+                "Adaptive verification is not supported with speculative method "
+                f"{spec_config.custom_method or spec_config.method!r}."
+            )
+
     def _validate_kv_checksum(self) -> None:
         """Validate `kv_transfer_config.enable_kv_checksum` against the platform
         and parallel setup."""

@@ -40,6 +40,7 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
     uses_target_hidden_states = True
     one_token_draft_decodes = True
     supports_watermarking = True
+    supports_adaptive_verification = True
     # Draft KV depends on the tokens the drafter reads ahead.
     draft_kv_depends_on_lookahead = True
 

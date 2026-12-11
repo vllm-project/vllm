@@ -9,6 +9,7 @@ class MultiModuleMTPSpeculatorConfig(MTPSpeculatorConfig):
         "MultiModuleMTPSpeculator"
     )
     supports_pcp = False
+    supports_adaptive_verification = False
     # Each draft step runs its own MTP module.
     one_token_draft_decodes = False
 

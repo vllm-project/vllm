@@ -280,9 +280,6 @@ class MambaHybridModelState(DefaultModelState):
             is_prefilling_np = is_prefilling_np & ~input_batch.prefill_runs_as_decode_np
         is_prefilling = torch.zeros(num_reqs, dtype=torch.bool, device="cpu")
         is_prefilling[: input_batch.num_reqs] = torch.from_numpy(is_prefilling_np)
-        # During CUDAGraph capture, num_decode_draft_tokens_cpu and num_accepted_tokens
-        # are created by attn_metadata_builder.build_for_cudagraph_capture, so we only
-        # compute them during actual (non-capture) forward execution.
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
         if not for_capture and self.num_speculative_tokens > 0:
@@ -291,10 +288,14 @@ class MambaHybridModelState(DefaultModelState):
                 num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             else:
                 num_accepted_tokens = accepted_batch[:num_reqs]
-                num_accepted_tokens[input_batch.num_reqs :].fill_(1)
-            num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
-                input_batch.idx_mapping
-            ]
+                if input_batch.is_dummy:
+                    num_accepted_tokens.fill_(1)
+                else:
+                    num_accepted_tokens[input_batch.num_reqs :].fill_(1)
+            if not input_batch.is_dummy:
+                num_accepted_tokens[: input_batch.num_reqs] = (
+                    self.num_accepted_tokens_gpu[input_batch.idx_mapping]
+                )
 
             # GDN uses >= 0 to select spec-decode rows, so non-decode rows
             # need the -1 sentinel. Decode rows without drafts stay spec rows:
@@ -383,7 +384,9 @@ class MambaHybridModelState(DefaultModelState):
                 )
         if self.recoverssm is not None:
             self.recoverssm.record_step(
-                attn_metadata, attn_groups, for_capture=for_capture
+                attn_metadata,
+                attn_groups,
+                for_capture=for_capture or input_batch.is_dummy,
             )
         return attn_metadata
 

@@ -291,6 +291,11 @@ class DraftModelSpeculator(BaseSpeculator):
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len_gpu.fill_(max_model_len)
 
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        if self.acceptance_estimator is not None:
+            self.acceptance_estimator.clear_slot(req_index)
+
     @abstractmethod
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
