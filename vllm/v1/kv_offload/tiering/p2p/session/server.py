@@ -103,6 +103,8 @@ class _OutboundRequestState:
     # but a job keeps its pin until every transfer carrying it is terminal:
     # NIXL cannot stop a WRITE that is already in flight.
     cancelled: bool = False
+    # Omit TransferDoneMsg on finalization (closed by a terminal empty fetch).
+    suppress_done: bool = False
     # Last wait-mode cancel attempt for this round's transfers (monotonic).
     last_cancel_at: float | None = None
     # Job IDs that submit_store'd blocks for this round and have not
@@ -411,8 +413,17 @@ class ServerRole:
             # Terminal empty fetch: close the lookup phase and drain
             # every round with no TransferDoneMsg (nothing waits on it).
             self._finish_inbound_lookups(kv_request_id)
-            for key in list(st.outbound):
-                self._finalize_outbound(kv_request_id, key, send_done=False)
+            for round_key, rnd in list(st.outbound.items()):
+                if rnd.inflight:
+                    rnd.suppress_done = True
+                    if not rnd.cancelled:
+                        rnd.cancelled = True
+                        rnd.available.clear()
+                        self._pending_store_results.extend(
+                            self._fail_unwritten_round_jobs(rnd)
+                        )
+                    continue
+                self._finalize_outbound(kv_request_id, round_key, send_done=False)
             return
         if req.lookup_supplied and req.demanded:
             # A symmetric round's supply always precedes its fetch, so
@@ -1032,14 +1043,18 @@ class ServerRole:
     def _finalize_cancelled(self, kv_request_id: str, round_key: int) -> None:
         """Finalize a cancelled round once its last transfer is terminal.
 
-        An aborted round gets no TransferDoneMsg: its parked abort answers
-        the peer with AbortAckMsg on the next drain.
+        Aborted and terminal-fetch-cancelled rounds omit TransferDoneMsg:
+        an aborted round answers with AbortAckMsg on the next drain.
         """
+        rnd = self._requests[kv_request_id].outbound[round_key]
         self._finalize_outbound(
             kv_request_id,
             round_key,
             success=False,
-            send_done=(kv_request_id, round_key) not in self._pending_aborts,
+            send_done=(
+                not rnd.suppress_done
+                and (kv_request_id, round_key) not in self._pending_aborts
+            ),
         )
 
     def _read_job_ids(self, rnd: _OutboundRequestState | None = None) -> set[int]:
@@ -1088,6 +1103,10 @@ class ServerRole:
         req = st.outbound[round_key]
         if req.cancelled and req.inflight:
             return
+        assert req.inflight == 0, (
+            f"cannot finalize round {round_key} of {kv_request_id} "
+            f"with {req.inflight} inflight transfer(s)"
+        )
         del st.outbound[round_key]
         if req.cancelled:
             success = False
