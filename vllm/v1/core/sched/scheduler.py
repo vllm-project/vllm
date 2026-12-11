@@ -1867,6 +1867,23 @@ class Scheduler(SchedulerInterface):
             self.running
         )
 
+        if self.rolled_back_req_ids:
+            # Workers keep a request's progress on the device, which a cached
+            # request update does not reset: re-send rolled-back ones in full.
+            cached_running_reqs = []
+            for req in scheduled_running_reqs:
+                if req.request_id not in self.rolled_back_req_ids:
+                    cached_running_reqs.append(req)
+                    continue
+                scheduled_new_reqs.append(req)
+                req_to_new_blocks[req.request_id] = self.kv_cache_manager.get_blocks(
+                    req.request_id
+                )
+            scheduled_running_reqs = cached_running_reqs
+            self.rolled_back_req_ids.difference_update(
+                req.request_id for req in scheduled_new_reqs
+            )
+
         # Construct the scheduler output.
         new_reqs_data = [
             NewRequestData.from_request(
@@ -1880,27 +1897,6 @@ class Scheduler(SchedulerInterface):
             )
             for req in scheduled_new_reqs
         ]
-        if self.rolled_back_req_ids:
-            # Workers keep a request's progress on the device, which a cached
-            # request update does not reset: re-send rolled-back ones in full.
-            self.rolled_back_req_ids.difference_update(
-                req.request_id for req in scheduled_new_reqs
-            )
-            cached_running_reqs = []
-            for req in scheduled_running_reqs:
-                if req.request_id not in self.rolled_back_req_ids:
-                    cached_running_reqs.append(req)
-                    continue
-                self.rolled_back_req_ids.remove(req.request_id)
-                new_reqs_data.append(
-                    NewRequestData.from_request(
-                        req,
-                        self.kv_cache_manager.get_block_ids(req.request_id),
-                        req.prefill_token_ids,
-                        uses_mrope=self.model_uses_mrope,
-                    )
-                )
-            scheduled_running_reqs = cached_running_reqs
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = self._make_cached_request_data(
