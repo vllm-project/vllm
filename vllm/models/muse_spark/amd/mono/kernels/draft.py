@@ -14,9 +14,10 @@ A draft layer is K3's attention block (k3.py) followed by a dense SwiGLU MLP:
            post-FFN norm (weight first, eps 1e-8), gated residual, the pre-QKV norm of layer l
            (eps 1e-5) of the bf16-rounded stream; the reduced rows and the norm partials all-gathered
     QKV    layer l's qkv + o-gate GEMV (K in eighths, as K3); the owners finish whole heads: qk-norm,
-           RoPE, q, the bf16 K / V into the layer's LBHNC draft KV cache (slot_mapping), the o-gate
+           RoPE, q, the K / V into the layer's LBHNC draft KV cache (slot_mapping; bf16, or e4m3
+           over the layer's K / V scale in kv_fp8 builds), the o-gate
     ATT    after every CTA's QKV flag: the causal sliding-window attention over the draft KV
-           (attn_frag.py, 7 query rows a request)
+           (attn_frag.py, 7 query rows a request; e4m3 keys / values in kv_fp8 builds)
     O      o-norm x sigmoid(gate), o_proj (this rank's K = 1024), partial to the block owner rank
     AB     the attention boundary (as BND: post-attention norm weightless eps 1e-8, gated residual,
            pre-FFN norm) -> ffn_in
@@ -42,7 +43,7 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
-from . import attn_frag
+from . import attn_frag, compiled_once
 from .dev import (
     BLOCKS,
     CM_DEV,
@@ -54,9 +55,11 @@ from .dev import (
     bf_hi,
     bf_lo,
     butterfly,
+    e4m3_dword,
     fresh,
     hw_exp2,
     hw_rsq,
+    inv_kv_scale,
     ld_f32,
     ld_i32,
     ld_i32_if,
@@ -148,6 +151,7 @@ def sfresh64(v):
 @dataclass(frozen=True)
 class Build:
     S: int = 8  # rows: 8 (1 request) or 16 (2 requests)
+    kv_fp8: bool = False  # e4m3 draft KV cache (insert and attention); else bf16
 
 
 def scratch_layout(S, world=W):
@@ -216,7 +220,7 @@ def build(key: Build):
     CO = OK_K // KCH // WAVES  # o_proj chunks a wave
     CD = FF // KCH // WAVES  # down_proj chunks a wave
     assert CO >= 1 and CD >= 1 and NQT == 5 and NH <= 32
-    FA = attn_frag.make(NR, True, nq=NQ, qcm=CM_DEV, kvcm=CM_DEV)
+    FA = attn_frag.make(NR, True, nq=NQ, qcm=CM_DEV, kvcm=CM_DEV, kv_fp8=key.kv_fp8)
     FaLds = FA.Lds
     _KEYSTR = _KEYSTR + FA.key
     name = f"muse_dspark_s{S}"
@@ -529,7 +533,7 @@ def build(key: Build):
         return out
 
     @traced
-    def finish(w2, hh, tt, p, q_out, kvc, kvs, slots, cos_sin, pos):
+    def finish(w2, hh, tt, p, q_out, kvc, kvs, slots, cos_sin, pos, ksc, vsc):
         """Head hh (uniform), token tt (uniform in the wave), lane p = pair (2p, 2p + 1): as
         vLLM's fused qk-norm / RoPE / KV insert (k3 vllm_finish), the KV through the draft
         group's slot_mapping (rows >= R and slot < 0 skipped), stores at device scope."""
@@ -561,17 +565,22 @@ def build(key: Build):
             kv = hh - HQ - isv.select(fx.Int32(HKV), fx.Int32(0))
             slot = uniform(ld_i32(slots, tr * 2))  # int64 slot_mapping: low word
             slot = (tt < R).select(slot, fx.Int32(-1))
+            if const_expr(key.kv_fp8):
+                w8 = e4m3_dword(o0, o1, inv_kv_scale(isv.select(vsc, ksc)))
             if slot >= 0:
                 eoff = fx.Int64(slot >> 4) * kvs + fx.Int64(
                     (kv * 16 + (slot & 15)) * 128
                     + isv.select(fx.Int32(HD), fx.Int32(0))
                 )
-                bo.buffer_store(
-                    bf16_pair(o0, o1),
-                    rsrc(kvc + eoff * fx.Int64(2)),
-                    p,
-                    cache_modifier=CM_DEV,
-                )
+                if const_expr(key.kv_fp8):
+                    st_if(p % 2 == 0, w8, kvc + eoff, p // 2, CM_DEV)
+                else:
+                    bo.buffer_store(
+                        bf16_pair(o0, o1),
+                        rsrc(kvc + eoff * fx.Int64(2)),
+                        p,
+                        cache_modifier=CM_DEV,
+                    )
 
     @traced
     def stage_qkv(
@@ -584,6 +593,8 @@ def build(key: Build):
         slots,
         cos_sin,
         pos,
+        ksc,
+        vsc,
         tag,
         health,
         tid,
@@ -700,7 +711,7 @@ def build(key: Build):
                 CM_DEV,
             )
             if head & (p < 32):
-                finish(w2, gq, tt, p, q_out, kvc, kvs, slots, cos_sin, pos)
+                finish(w2, gq, tt, p, q_out, kvc, kvs, slots, cos_sin, pos, ksc, vsc)
         rocdl.s_waitcnt(vmcnt=0, expcnt=0, lgkmcnt=0)
         gpu.barrier()
         if tid == 0:
@@ -1042,6 +1053,8 @@ def build(key: Build):
         tid, lane, wave, bid = ids(A)
         gw = tab_ptrs(wtab, T_G, G_Q, 4)  # q, g, cos_sin
         kw = ld_vec(dptr, 2, 4)  # descriptor words 1 (KV cache), 2 (block stride)
+        # words 10 / 11: the layer's K / V scale pointers (kv_fp8 builds)
+        sw = ld_vec(dptr, 20, 4) if key.kv_fp8 else kw
         stage_qkv(
             qo,
             scratch,
@@ -1052,6 +1065,8 @@ def build(key: Build):
             p64(ld_vec(A["slot_tab"], 2 * layer, 2), 0),  # the layer's slot_mapping
             gw[2],
             A["pos"],
+            p64(sw, 0),
+            p64(sw, 1),
             tl,
             health,
             tid,
@@ -1231,11 +1246,11 @@ def build(key: Build):
             x_in, out, wtab, dtab, pos, slot_tab, scratch, epoch, health, rank
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
-    _BUILDS[key] = launch
-    return launch
+    _BUILDS[key] = compiled_once(launch)
+    return _BUILDS[key]
 
 
-def build_vllm(S=8, W=8):
+def build_vllm(S=8, W=8, kv_fp8=False):
     """The draft build vLLM launches for S rows (8 / 16: 1 / 2 requests of 7 rows), TP = 8."""
     assert W == 8 and S in (8, 16), (S, W)
-    return Build(S=S)
+    return Build(S=S, kv_fp8=bool(kv_fp8))

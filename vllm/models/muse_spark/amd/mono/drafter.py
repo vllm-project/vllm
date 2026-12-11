@@ -32,10 +32,10 @@ from vllm.models.muse_spark.common.layers import (
 )
 
 from .decoder import (
-    HEALTH_POLL_INTERVAL,
     NUM_CUS,
     SLIDING_WINDOW,
     WORLD_SIZE,
+    HealthWords,
     MonoDims,
     _FusedAttention,
     kv_cache_refusal,
@@ -143,6 +143,10 @@ def draft_layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
         window = getattr(getattr(attn.attn, "impl", None), "sliding_window", None)
         if window != SLIDING_WINDOW:
             bad.append(f"draft layer {i}: sliding window {window}")
+        for name in ("_k_scale", "_v_scale"):
+            scale = getattr(attn.attn, name, None)
+            if scale is None or scale.dtype != torch.float32 or scale.numel() != 1:
+                bad.append(f"draft layer {i}: {name}")
         rope = attn.rotary_emb
         if (
             rope is None
@@ -196,15 +200,19 @@ class _DraftBuild:
         dims: MonoDims,
         device: torch.device,
         group: Any,
+        health: torch.Tensor,
+        kv_fp8: bool = False,
     ) -> None:
         self.S = S
-        self.launch = kernel.build(kernel.build_vllm(S=S, W=dims.world_size))
+        self.launch = kernel.build(
+            kernel.build_vllm(S=S, W=dims.world_size, kv_fp8=kv_fp8)
+        )
         self.peers = PeerBuffer(kernel.peer_layout(S)[1] + 256, group)
         self.scratch = torch.zeros(
             kernel.scratch_layout(S)[1] // 4 + 64, dtype=torch.int32, device=device
         )
         self.epoch = torch.zeros(4, dtype=torch.int32, device=device)
-        self.health = torch.zeros(kernel.HEALTH_WORDS, dtype=torch.int32, device=device)
+        self.health = health
         bf16 = torch.bfloat16
         self.q = torch.zeros(S, dims.q_rows, dtype=bf16, device=device)
         self.g = torch.zeros(S, dims.q_rows, dtype=bf16, device=device)
@@ -233,8 +241,10 @@ class DSparkDrafter:
         group: Any,
         device: torch.device,
         dims: MonoDims,
+        kv_fp8: bool = False,
     ) -> None:
         self.rank = rank
+        self.kv_fp8 = kv_fp8
         self.dims = dims
         self.kernel, attn_frag = kernels["draft"], kernels["attn_frag"]
         self.layer_names = [layer.self_attn.attn.layer_name for layer in model.layers]
@@ -244,20 +254,30 @@ class DSparkDrafter:
         }
         self.cos_sin = model.layers[0].self_attn.rotary_emb.cos_sin_cache
         table = self._weight_table(model, device)
+        sizes = sorted(set(DRAFT_BUILDS.values()))
+        self.health = HealthWords(
+            "Muse Spark DSpark drafter",
+            rank,
+            dict.fromkeys(sizes, self.kernel.HEALTH_WORDS),
+            device,
+        )
         self.builds = {
             S: _DraftBuild(
-                self.kernel, attn_frag, S, table, scales, self.dims, device, group
+                self.kernel,
+                attn_frag,
+                S,
+                table,
+                scales,
+                self.dims,
+                device,
+                group,
+                self.health.rows[S],
+                kv_fp8,
             )
-            for S in sorted(set(DRAFT_BUILDS.values()))
+            for S in sizes
         }
         self._fallbacks: set[str] = set()
         self._engaged: set[int] = set()
-        self._steps = 0
-        self._health_host = {
-            S: torch.zeros_like(b.health, device="cpu").pin_memory()
-            for S, b in self.builds.items()
-        }
-        self._health_event: torch.cuda.Event | None = None
         self.device = device
         self._slot_tables: dict[tuple[int, ...], torch.Tensor] = {}
         self._pinned = [
@@ -347,7 +367,9 @@ class DSparkDrafter:
             if md is None:
                 return "attn-metadata"
             _, _, kv_cache, slots = get_attention_context(name)
-            reason = kv_cache_refusal(kv_cache, self.dims.local_kv_heads)
+            reason = kv_cache_refusal(
+                kv_cache, self.dims.local_kv_heads, kv_fp8=self.kv_fp8
+            )
             if reason is not None:
                 return reason
             # uniform causal decodes of QUERY_ROWS rows (host counts of the metadata)
@@ -442,28 +464,6 @@ class DSparkDrafter:
             self._slot_tables[key] = table
         return table
 
-    def poll_health(self) -> None:
-        """Raise if a draft launch timed out waiting for a peer rank (an asynchronous
-        copy every HEALTH_POLL_INTERVAL calls, checked one interval later)."""
-        if torch.cuda.is_current_stream_capturing():
-            return
-        self._steps += 1
-        if self._health_event is not None and self._health_event.query():
-            self._health_event = None
-            for S, host in self._health_host.items():
-                if int(host[0]) != 0:
-                    records = host[8:].view(-1, 8)
-                    stuck = records[records[:, 0] != 0][:8].tolist()
-                    raise RuntimeError(
-                        f"Muse Spark DSpark drafter: rank {self.rank}, S={S}: a launch "
-                        f"timed out waiting for a peer rank {stuck}"
-                    )
-        if self._health_event is None and self._steps % HEALTH_POLL_INTERVAL == 0:
-            for S, b in self.builds.items():
-                self._health_host[S].copy_(b.health, non_blocking=True)
-            self._health_event = torch.cuda.Event()
-            self._health_event.record()
-
     def close(self) -> None:
         for b in self.builds.values():
             b.peers.close()
@@ -491,8 +491,8 @@ def static_refusals(lm: nn.Module, tp_size: int) -> list[str]:
     if not getattr(lm.config, "sample_from_anchor", True):
         reasons.append("DSpark without sample_from_anchor (1 + N query rows)")
     cache = lm.vllm_config.cache_config
-    if cache.cache_dtype not in ("auto", "bfloat16"):
-        reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16)")
+    if cache.cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3"):
+        reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16 / fp8 e4m3)")
     if cache.block_size != 16:
         reasons.append(f"kv_cache_block_size={cache.block_size} (kernel: 16)")
     reasons += draft_config_refusals(lm.config)
@@ -528,7 +528,7 @@ def maybe_attach_drafter(lm: nn.Module) -> None:
     verdict = torch.tensor([0 if reasons else 1], dtype=torch.int32)
     dist.all_reduce(verdict, op=dist.ReduceOp.MIN, group=group.cpu_group)
     if int(verdict.item()) == 0:
-        logger.info(
+        logger.warning(
             "Muse Spark DSpark drafter off (stock draft layers): %s",
             "; ".join(reasons) or "a peer rank refused the deployment",
         )
@@ -541,8 +541,9 @@ def maybe_attach_drafter(lm: nn.Module) -> None:
         group=group.cpu_group,
         device=torch.device("cuda", torch.accelerator.current_device_index()),
         dims=draft_dims(lm.config, group.world_size),
+        kv_fp8=lm.vllm_config.cache_config.cache_dtype.startswith("fp8"),
     )
-    register_health_check(id(lm), lm.mono.poll_health)
+    register_health_check(id(lm), lm.mono.health.poll)
     logger.info(
         "Muse Spark DSpark drafter attached: draft steps of %s rows run the %d draft "
         "layers and the final norm as one FlyDSL launch (builds S=%s)",

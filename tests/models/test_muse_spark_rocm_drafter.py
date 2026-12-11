@@ -12,6 +12,7 @@ host path must then match the stock draft model: hidden states and the draft
 KV caches, bit for bit; every other step runs stock.
 """
 
+import contextlib
 import dataclasses
 import inspect
 import json
@@ -356,7 +357,7 @@ class DraftStep:
 
 
 _DRAFT_PARAMS = "x_in out wtab dtab pos slot_tab scratch epoch health rank"
-_DESC_WORDS = 10
+_DESC_WORDS = 12
 
 
 class _StockDraftKernel:
@@ -371,6 +372,7 @@ class _StockDraftKernel:
     def __init__(self, tiny: TinyDraft) -> None:
         self.tiny = tiny
         self.calls: list[dict] = []
+        self.builds: list[tuple[int, bool]] = []
 
     def peer_layout(self, S, world=8):
         return {}, 4096
@@ -378,7 +380,8 @@ class _StockDraftKernel:
     def scratch_layout(self, S, world=8):
         return {}, 4096
 
-    def build_vllm(self, S, W):
+    def build_vllm(self, S, W, kv_fp8=False):
+        self.builds.append((S, kv_fp8))
         return S
 
     def build(self, S):
@@ -465,13 +468,13 @@ class _StockDraftKernel:
         _device_view(a["epoch"], (1,), torch.int32).add_(1)
 
 
-def _run_drafter(tiny: TinyDraft, step: DraftStep, **kw):
-    """The step with the draft kernels attached, on the stock launch."""
+@contextlib.contextmanager
+def _attached(tiny: TinyDraft, kv_fp8: bool = False):
+    """The draft kernels attached, on the stock launch."""
     from vllm.distributed import get_tp_group
-
-    kernel = _StockDraftKernel(tiny)
     from vllm.models.muse_spark.amd.mono.kernels import attn_frag
 
+    kernel = _StockDraftKernel(tiny)
     tiny.lm.mono = DSparkDrafter(
         tiny.model,
         {"draft": kernel, "attn_frag": attn_frag},  # type: ignore[dict-item]
@@ -479,12 +482,38 @@ def _run_drafter(tiny: TinyDraft, step: DraftStep, **kw):
         group=get_tp_group().cpu_group,
         device=torch.device("cuda", 0),
         dims=draft_dims(tiny.lm.config, 1),
+        kv_fp8=kv_fp8,
     )
     try:
-        return kernel, step.run(tiny, **kw)
+        yield kernel
     finally:
         tiny.lm.mono.close()
         tiny.lm.mono = None
+
+
+def _run_drafter(tiny: TinyDraft, step: DraftStep, **kw):
+    """The step with the draft kernels attached, on the stock launch."""
+    with _attached(tiny) as kernel:
+        return kernel, step.run(tiny, **kw)
+
+
+def _step_refusal(tiny: TinyDraft, step: DraftStep, caches: dict[str, torch.Tensor]):
+    """The attached draft kernels' verdict on the step with `caches` bound."""
+    from vllm.forward_context import set_forward_context
+    from vllm.v1.worker.utils import bind_kv_cache
+
+    context = tiny.vllm_config.compilation_config.static_forward_context
+    bind_kv_cache(caches, context, [])
+    with (
+        set_current_vllm_config(tiny.vllm_config),
+        set_forward_context(
+            step.metadata,
+            tiny.vllm_config,
+            num_tokens=step.tokens,
+            slot_mapping=step.slots,
+        ),
+    ):
+        return tiny.lm.mono._step_refusal(step.positions, None)
 
 
 def _assert_same_step(stock, mono) -> None:
@@ -541,6 +570,43 @@ def test_second_step_reuses_the_descriptor_table(tiny_draft) -> None:
         tiny_draft.lm.mono = None
     _assert_same_step(stock, first)
     _assert_same_step(stock, second)
+
+
+@requires_gfx950
+def test_fp8_cache_selects_the_fp8_draft_builds(tiny_draft) -> None:
+    """The bf16 draft kernel takes only a bf16 cache. With kv_fp8 both builds
+    (S = 8 / 16) insert and attend e4m3 and a step takes only uint8 / e4m3
+    storage. Checked up to the step's verdict: the stock layers write bf16."""
+    step = DraftStep(tiny_draft, [QUERY_ROWS], seed=5)
+    bf16 = step.kv_caches
+    fp8 = {
+        n: torch.zeros(c.shape, dtype=torch.uint8, device=c.device)
+        for n, c in bf16.items()
+    }
+    e4m3 = {n: c.view(torch.float8_e4m3fn) for n, c in fp8.items()}
+    e5m2 = {n: c.view(torch.float8_e5m2) for n, c in fp8.items()}
+
+    with _attached(tiny_draft) as kernel:
+        assert kernel.builds == [(8, False), (16, False)]
+        assert _step_refusal(tiny_draft, step, bf16) is None
+        assert _step_refusal(tiny_draft, step, fp8) == "kv:torch.uint8"
+
+    with _attached(tiny_draft, kv_fp8=True) as kernel:
+        assert kernel.builds == [(8, True), (16, True)]
+        assert _step_refusal(tiny_draft, step, fp8) is None
+        assert _step_refusal(tiny_draft, step, e4m3) is None
+        assert _step_refusal(tiny_draft, step, bf16) == "kv:torch.bfloat16"
+        assert _step_refusal(tiny_draft, step, e5m2) == "kv:torch.float8_e5m2"
+
+
+def test_fp8_draft_build_is_its_own_kernel() -> None:
+    """CPU only: kv_fp8 is part of the build key (its own compile and cache)."""
+    pytest.importorskip("flydsl")
+    from vllm.models.muse_spark.amd.mono.kernels import draft
+
+    for S in (8, 16):
+        bf16, fp8 = draft.build_vllm(S=S), draft.build_vllm(S=S, kv_fp8=True)
+        assert not bf16.kv_fp8 and fp8.kv_fp8 and bf16 != fp8
 
 
 @requires_gfx950
