@@ -36,6 +36,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.backends.mla.sparse_indexer import (
     DeepseekV41SparseIndexerMetadata,
 )
+from vllm.v1.worker.ubatching import dbo_ubatch_rows_property
 from vllm.v1.worker.workspace import current_workspace_manager
 
 
@@ -97,8 +98,11 @@ class SparseMQAIndexer(nn.Module):
         topk_indices_buffer: torch.Tensor,
         candidate_blocks: torch.Tensor,
         candidate_block_size: int,
+        ubatch_rows: bool = False,
     ):
         super().__init__()
+        # Only for callers whose forward runs eagerly; see SparseAttnIndexer.
+        self.ubatch_rows = ubatch_rows
         if not (
             current_platform.is_cuda()
             and current_platform.is_device_capability_family(100)
@@ -120,6 +124,9 @@ class SparseMQAIndexer(nn.Module):
         self.candidate_blocks = candidate_blocks
         self.candidate_block_size = candidate_block_size
         self.use_fp4_cache = dsa_indexer_uses_fp4(get_current_vllm_config())
+
+    topk_indices_buffer = dbo_ubatch_rows_property("topk_indices_buffer")
+    candidate_blocks = dbo_ubatch_rows_property("candidate_blocks")
 
     def _reserve_workspaces(self, device: torch.device) -> None:
         """Profiling run: claim the K-gather workspace and the peak sparse

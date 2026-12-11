@@ -32,6 +32,7 @@ from vllm.config import (
     CUDAGraphMode,
     HiSparseConfig,
     SpeculativeConfig,
+    VllmConfig,
     set_current_vllm_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
@@ -131,6 +132,7 @@ from vllm.v1.hisparse import runtime as hisparse_runtime
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
+    HiSparseForwardState,
     HiSparseRuntime,
     HiSparseSlotInvalidator,
     ResolvedHiSparseConfig,
@@ -2005,6 +2007,12 @@ class _StubHiSparseCacheHandle(HiSparseCacheHandle):
     """
 
     def __init__(self, **attrs: Any) -> None:
+        forward = {
+            name: attrs.pop(name)
+            for name in HiSparseForwardState.__dataclass_fields__.keys() & attrs.keys()
+        }
+        self._forward = hisparse_runtime._UBatchLocal(HiSparseForwardState)
+        self._forward.set(HiSparseForwardState(**forward))
         for name, value in attrs.items():
             setattr(self, name, value)
 
@@ -2837,6 +2845,24 @@ def test_sparse_mla_index_groups_own_distinct_physical_buffers():
     )
 
 
+@pytest.mark.parametrize("ubatch_rows", [False, True])
+def test_dbo_requires_ubatch_rows_to_share_topk(ubatch_rows):
+    """Under DBO a later microbatch's top-k overwrites the rows an earlier
+    microbatch's followers still read, unless each keeps its own rows."""
+    builder = SparseMLAIndexGroupBuilder(
+        torch.empty((8, 128), dtype=torch.int32), ubatch_rows=ubatch_rows
+    )
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.enable_dbo = True
+    with set_current_vllm_config(vllm_config):
+        builder.register_layer(True)
+        if ubatch_rows:
+            builder.register_layer(False)
+        else:
+            with pytest.raises(ValueError, match="per-microbatch top-k rows"):
+                builder.register_layer(False)
+
+
 @pytest.mark.parametrize(
     ("kv_cache_dtype", "row_width", "kv_dtype"),
     [
@@ -3665,8 +3691,9 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
         leader.prepare_group_for_batch(metadata)
         for cache in caches:
             assert cache.view is not None
-            assert cache.prefetch_decode_group and not cache.decode_batch
-            assert cache.host_mirror_required
+            assert cache.forward.prefetch_decode_group
+            assert not cache.forward.decode_batch
+            assert cache.forward.host_mirror_required
         assert leader.view is not None
         leader.view.cache[1, :query_len].copy_(current_rows[0])
         leader_result = leader.resolve_residency(
@@ -3676,9 +3703,10 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
             block_size=block_size,
             num_valid_rows=valid_rows,
         )
-        assert follower.runtime._swap_staged
+        assert follower.runtime._swap.get().staged
         assert (
-            follower.runtime._layer_ready_event is not leader.runtime._layer_ready_event
+            follower.runtime._ready_events.get()
+            is not leader.runtime._ready_events.get()
         )
         # The follower produces its current KV after the leader starts prefetch.
         assert follower.view is not None
@@ -3712,13 +3740,13 @@ def test_hisparse_speculative_prefetch_preserves_current_device_kv(use_graph):
         )
         torch.testing.assert_close(selected[physical[:, 2].to(torch.long)], current)
         assert torch.all(physical[:, 3] == -1)
-    assert not follower.runtime._swap_staged
+    assert not follower.runtime._swap.get().staged
     metadata.num_decode_tokens = 2
     leader.prepare_group_for_batch(metadata)
-    assert all(not cache.prefetch_decode_group for cache in caches)
-    assert all(cache.host_mirror_required for cache in caches)
+    assert all(not cache.forward.prefetch_decode_group for cache in caches)
+    assert all(cache.forward.host_mirror_required for cache in caches)
     leader.prepare_group_for_batch(None)
-    assert all(not cache.prefetch_decode_group for cache in caches)
+    assert all(not cache.forward.prefetch_decode_group for cache in caches)
 
 
 @requires_hisparse_ops
@@ -3912,8 +3940,7 @@ def test_hisparse_kv_update_writes_device_cache():
     slots = torch.tensor([3, 7, -1], dtype=torch.int64, device=device)
     kv_c = torch.randn(8, row_width - 2, device=device)
     k_pe = torch.randn(8, 1, 2, device=device)
-    cache_handle.num_actual_tokens = slots.numel()
-    cache_handle.decode_batch = False
+    cache_handle._forward.set(HiSparseForwardState(num_actual_tokens=slots.numel()))
     attention_cache = torch.zeros_like(cache_handle.view.cache)
     impl = object.__new__(FlashMLASparseImpl)
     layer = SimpleNamespace(
@@ -4127,7 +4154,9 @@ def test_hisparse_newest_write_and_recycled_slot_invalidation():
     kv_c = torch.randn(3, row_width - 2, device=device)
     k_pe = torch.randn(3, 1, 2, device=device)
     cache_handle.runtime.bind_host_cache(kv_pool)
-    cache_handle.num_actual_tokens = slot_mapping.numel()
+    cache_handle._forward.set(
+        HiSparseForwardState(num_actual_tokens=slot_mapping.numel())
+    )
     ops.concat_and_cache_mla(
         kv_c[:1],
         k_pe[:1, 0],
@@ -5219,6 +5248,7 @@ def test_hisparse_mixed_single_token_batch_is_not_decode_only():
             eager_host_mirror=True,
             max_swap_rows=4,
         ),
+        _forward=hisparse_runtime._UBatchLocal(HiSparseForwardState),
     )
     metadata = SimpleNamespace(
         num_decode_tokens=1,
@@ -5230,7 +5260,7 @@ def test_hisparse_mixed_single_token_batch_is_not_decode_only():
 
     HiSparseCacheHandle._prepare_for_batch(cache, metadata)
 
-    assert not cache.decode_batch
+    assert not cache._forward.get().decode_batch
 
 
 def _fa4_impl(topk_indices_buffer, **fields):
@@ -6404,6 +6434,30 @@ def test_sparse_mla_common_impl_resolves_buffer_lazily():
     assert isinstance(SparseMLACommonImpl.topk_indices_buffer, property), (
         "topk_indices_buffer must stay a lazily-resolved property"
     )
+
+
+@pytest.mark.parametrize("ubatch_rows", [False, True])
+def test_topk_buffer_microbatch_rows_follow_opt_in(monkeypatch, ubatch_rows):
+    """Under DBO only models that opt in, and so also write through this
+    property, see their microbatch's rows; others keep the whole buffer."""
+    from vllm.v1.worker import ubatching
+
+    buffer = torch.arange(8, dtype=torch.int32).view(8, 1)
+    impl = object.__new__(FlashInferMLASparseImpl)
+    impl.init_topk_indices_buffer(None, buffer)
+    impl._ubatch_topk_rows = SparseMLAIndexGroupBuilder(
+        buffer, ubatch_rows=ubatch_rows
+    ).ubatch_rows
+    monkeypatch.setattr(
+        ubatching,
+        "dbo_current_ubatch_context",
+        lambda: SimpleNamespace(token_offset=3, request_offset=1),
+    )
+
+    rows = impl.topk_indices_buffer
+
+    assert rows is not None
+    assert rows.data_ptr() == buffer[3 if ubatch_rows else 0].data_ptr()
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm model implementation")

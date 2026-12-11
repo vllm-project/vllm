@@ -10,6 +10,7 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
+from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backend import max_decode_query_len
@@ -21,6 +22,7 @@ from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
 )
+from vllm.v1.worker.ubatching import dbo_ubatch_rows
 
 
 @dataclass
@@ -118,7 +120,10 @@ class SparseMLAIndexGroup:
         idx_mapping: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         num_tokens = logical_topk_indices.shape[0]
-        if num_tokens > self.physical_topk_indices.shape[0]:
+        # Microbatches interleave between a leader and its followers, so each
+        # converts into its own rows.
+        physical_topk_indices = dbo_ubatch_rows(self.physical_topk_indices)
+        if num_tokens > physical_topk_indices.shape[0]:
             return triton_convert_req_index_to_global_index(
                 req_id_per_token,
                 block_table,
@@ -130,8 +135,8 @@ class SparseMLAIndexGroup:
                 idx_mapping=idx_mapping,
             )
 
-        physical_topk_indices = self.physical_topk_indices[:num_tokens]
-        valid_topk_counts = self.valid_topk_counts[:num_tokens]
+        physical_topk_indices = physical_topk_indices[:num_tokens]
+        valid_topk_counts = dbo_ubatch_rows(self.valid_topk_counts)[:num_tokens]
         compute_stream = self._current_stream()
         if layer_index == 0:
             if self.has_indexer and not in_piecewise_cudagraph():
@@ -233,7 +238,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         req_id_per_token = attn_metadata.req_id_per_token[:num_tokens]
         if num_tokens > cache.runtime.max_swap_rows or (
             cache.all_context_pages_on_device
-            and cache.num_decode_tokens < cache.num_actual_tokens
+            and cache.forward.num_decode_tokens < cache.forward.num_actual_tokens
         ):
             # Prefill-sized batches do not fit the decode residency workspace.
             # Prefills that read from host are staged before reaching this path.
@@ -324,9 +329,16 @@ class SparseMLAIndexGroupBuilder:
     """Assign sparse MLA layers to their index-producing layer."""
 
     def __init__(
-        self, logical_topk_indices: torch.Tensor, max_decode_rows: int | None = None
+        self,
+        logical_topk_indices: torch.Tensor,
+        max_decode_rows: int | None = None,
+        ubatch_rows: bool = False,
     ) -> None:
         self.logical_topk_indices = logical_topk_indices
+        # Whether each microbatch reads and writes its own rows of the logical
+        # buffer. Requires the model to write it through the impl's
+        # `topk_indices_buffer`.
+        self.ubatch_rows = ubatch_rows
         self.max_decode_rows = (
             logical_topk_indices.shape[0]
             if max_decode_rows is None
@@ -342,6 +354,18 @@ class SparseMLAIndexGroupBuilder:
         row_width: int | None = None,
         kv_cache_dtype: str | None = None,
     ) -> tuple[SparseMLAIndexGroup, int]:
+        current_config = get_current_vllm_config_or_none()
+        if (
+            not (is_index_producing_layer or self.ubatch_rows)
+            and current_config is not None
+            and current_config.parallel_config.use_ubatching
+        ):
+            raise ValueError(
+                "Dual batch overlap interleaves microbatches between a layer "
+                "that computes sparse top-k indices and the later layers that "
+                "reuse them; this model must keep per-microbatch top-k rows "
+                "(SparseMLAIndexGroupBuilder(ubatch_rows=True))."
+            )
         if is_index_producing_layer or self.current_group is None:
             group_cls = (
                 HiSparseMLAIndexGroup

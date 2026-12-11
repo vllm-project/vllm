@@ -3,6 +3,7 @@
 
 import copy
 import functools
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
 
@@ -82,6 +83,7 @@ from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_indexer_q_quant,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
@@ -786,11 +788,14 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         # Decode ragged topk metadata is a pure function of the indices its
         # index source published, so every consumer of a source rebuilds the
         # same thing. The source owns one cache per compress ratio, refreshed
-        # when it runs; consumers below it read through.
-        self._topk_ragged_cache: dict[int, _TopkRagged] = {}
-        self._prefill_topk_ragged_cache: dict[
-            str, tuple[torch.Tensor, torch.Tensor]
-        ] = {}
+        # when it runs; consumers below it read through. One cache per DBO
+        # microbatch, as each publishes its own indices.
+        self._topk_ragged_cache: defaultdict[int, dict[int, _TopkRagged]] = defaultdict(
+            dict
+        )
+        self._prefill_topk_ragged_cache: defaultdict[
+            int, dict[str, tuple[torch.Tensor, torch.Tensor]]
+        ] = defaultdict(dict)
         self._index_source_prefix: str | None = None
         if self.compress_ratio > 0:
             assert self.index_source_layer_id is not None
@@ -1507,14 +1512,15 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         assert self._index_source_prefix is not None
 
         source = self._static_forward_context[self._index_source_prefix]
+        cache = source._topk_ragged_cache[dbo_current_ubatch_id()]
         if source is self:
             if self.akr is not None and self.akr.ragged_fresh:
                 # amd_kernels' indexer published this step's lists
                 self.akr.ragged_fresh = False
             else:
                 # Fresh indices as of this layer; drop what the last step cached.
-                source._topk_ragged_cache = {}
-        cached = source._topk_ragged_cache.get(self.compress_ratio)
+                cache.clear()
+        cached = cache.get(self.compress_ratio)
         if cached is not None:
             return cached
 
@@ -1528,7 +1534,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 get_forward_context().attn_metadata, self._index_k_cache_prefix
             ),
         )
-        source._topk_ragged_cache[self.compress_ratio] = built
+        cache[self.compress_ratio] = built
         return built
 
     def _forward_decode(
@@ -1821,9 +1827,10 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         assert self.compressed_cache_prefix is not None
 
         source = self._static_forward_context[self._index_source_prefix]
+        cache = source._prefill_topk_ragged_cache[dbo_current_ubatch_id()]
         if source is self:
-            source._prefill_topk_ragged_cache = {}
-        cached = source._prefill_topk_ragged_cache.get(self.compressed_cache_prefix)
+            cache.clear()
+        cached = cache.get(self.compressed_cache_prefix)
         if cached is not None:
             return cached
 
@@ -1845,7 +1852,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             token_offset=num_decode_tokens,
             num_rows=compressed_k_cache.shape[0] * compressed_k_cache.shape[1],
         )
-        source._prefill_topk_ragged_cache[self.compressed_cache_prefix] = built
+        cache[self.compressed_cache_prefix] = built
         return built
 
     def _forward_prefill_aiter(
