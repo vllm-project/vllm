@@ -10,7 +10,6 @@ from transformers.configuration_utils import PreTrainedConfig
 
 INKLING2_ARCHITECTURE = "Inkling2ForConditionalGeneration"
 INKLING2_LOOP_ARCHITECTURE = "Inkling2LoopForConditionalGeneration"
-INKLING2_ARCHITECTURES = frozenset({INKLING2_ARCHITECTURE, INKLING2_LOOP_ARCHITECTURE})
 
 
 class Inkling2ModelConfig(PreTrainedConfig):
