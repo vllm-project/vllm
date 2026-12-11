@@ -919,14 +919,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
-        # them take the separate kernels. An FP8 cache's fused writer receives
-        # an fp8 pointer, which Triton cannot lower below sm_89.
+        # them take the separate kernels. FP8 caches need Triton fp8 support.
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
             and (
                 self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
-                or current_platform.has_device_capability(89)
+                or current_platform.supports_fp8()
             )
         )
         # Without a quant config here (BF16, or ModelOpt FP4, which keeps

@@ -36,10 +36,6 @@ RTOL = 1.6e-2
 ATOL = 1e-2
 MIXED_BATCH = ([260, 259, 138], [1, 1, 37], [8, 8, 8])
 MAIN_HQ, MAIN_HK, MAIN_D, MAIN_PAGE = 6, 2, 256, 16
-requires_sm89 = pytest.mark.skipif(
-    not current_platform.has_device_capability(89),
-    reason="FP8 scales need SM89+",
-)
 
 
 def _make_block_table(block_counts):
@@ -163,10 +159,7 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
 
 @requires_qsa_kernels
 @pytest.mark.usefixtures("default_vllm_config")
-@pytest.mark.parametrize(
-    "indexer_dtype",
-    [torch.bfloat16, pytest.param(torch.float8_e4m3fn, marks=requires_sm89)],
-)
+@pytest.mark.parametrize("indexer_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize(
     "mrope,is_2d_positions,cache_rope_positions,state_size,seq_lens,query_lens,history_lens,nvfp4_cache",
     [
