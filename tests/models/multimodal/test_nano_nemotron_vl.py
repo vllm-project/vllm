@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import math
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
@@ -17,12 +18,9 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import BatchEncoding, LlavaConfig, PreTrainedConfig, TokenizersBackend
 
-from tests.quantization.utils import (
-    is_quant_method_supported,
-    load_model_without_vllm_runner,
-)
+from tests.quantization.utils import is_quant_method_supported
 from tests.utils import RemoteLaunchRenderServer
-from vllm import envs
+from vllm import SamplingParams, envs
 from vllm.config import ModelConfig, MultiModalConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
@@ -1177,12 +1175,15 @@ def test_checkpoint_names_map_to_vision_modules(exclude_modules):
 
 @pytest.mark.core_model
 @pytest.mark.skipif(
-    not is_quant_method_supported("modelopt_mixed"),
-    reason="ModelOpt FP8 is not supported on this platform.",
+    not (
+        is_quant_method_supported("modelopt_mixed")
+        and is_quant_method_supported("modelopt")
+    ),
+    reason="ModelOpt mixed-precision FP8 is not supported on this platform.",
 )
-def test_quantized_vision_layers_load_from_checkpoint(tmp_path, dist_init):
+def test_quantized_vision_layers_load_from_checkpoint(tmp_path, vllm_runner):
     """A MIXED_PRECISION recipe that names tower and projector layers loads
-    their FP8 checkpoint tensors; the other vision layers keep the model dtype."""
+    their FP8 checkpoint tensors and runs image generation end to end."""
     recipe = {
         "quant_method": "modelopt",
         "quant_algo": "MIXED_PRECISION",
@@ -1200,7 +1201,8 @@ def test_quantized_vision_layers_load_from_checkpoint(tmp_path, dist_init):
         architectures=["NemotronH_Nano_VL_V2"],
         vision_config={
             "model_type": "clip_vision_model",
-            "args": {"model": "vit_small_patch16_224"},
+            "patch_size": 16,
+            "args": {"model": "vit_small_patch16_224", "cpe_max_size": 224},
         },
         text_config={
             "model_type": "nemotron_h",
@@ -1235,40 +1237,108 @@ def test_quantized_vision_layers_load_from_checkpoint(tmp_path, dist_init):
         unk_token="[UNK]",
         additional_special_tokens=image_tokens,
     ).save_pretrained(tmp_path)
+
+    gen = torch.Generator().manual_seed(0)
+
+    def rand(*shape: int) -> torch.Tensor:
+        return (torch.randn(shape, generator=gen) * 0.02).to(torch.bfloat16)
+
+    tensors: dict[str, torch.Tensor] = {
+        "language_model.backbone.embeddings.weight": rand(128, 64),
+        "language_model.backbone.norm_f.weight": torch.ones(64, dtype=torch.bfloat16),
+        "language_model.lm_head.weight": rand(128, 64),
+        "language_model.backbone.layers.0.norm.weight": torch.ones(
+            64, dtype=torch.bfloat16
+        ),
+        "language_model.backbone.layers.0.mixer.q_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.0.mixer.k_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.0.mixer.v_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.0.mixer.o_proj.weight": rand(64, 64),
+        "vision_model.radio_model.model.patch_generator.embedder.weight": rand(
+            384, 3 * 16 * 16
+        ),
+        "vision_model.radio_model.model.patch_generator.pos_embed": rand(1, 196, 384),
+        "vision_model.radio_model.model.patch_generator.cls_token.token": rand(1, 384),
+        "mlp1.0.weight": torch.ones(4 * 384, dtype=torch.bfloat16),
+        "mlp1.3.weight": rand(64, 64),
+    }
+    for i in range(12):
+        block = f"vision_model.radio_model.model.blocks.{i}"
+        tensors |= {
+            f"{block}.norm1.weight": torch.ones(384, dtype=torch.bfloat16),
+            f"{block}.norm1.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.attn.qkv.weight": rand(3 * 384, 384),
+            f"{block}.attn.qkv.bias": torch.zeros(3 * 384, dtype=torch.bfloat16),
+            f"{block}.attn.proj.weight": rand(384, 384),
+            f"{block}.attn.proj.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.ls1": torch.full((384,), 0.1, dtype=torch.bfloat16),
+            f"{block}.norm2.weight": torch.ones(384, dtype=torch.bfloat16),
+            f"{block}.norm2.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.mlp.fc1.weight": rand(1536, 384),
+            f"{block}.mlp.fc1.bias": torch.zeros(1536, dtype=torch.bfloat16),
+            f"{block}.mlp.fc2.weight": rand(384, 1536),
+            f"{block}.mlp.fc2.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.ls2": torch.full((384,), 0.1, dtype=torch.bfloat16),
+        }
     shapes = {
         f"{_RADIO_BLOCK}.attn.qkv": (3 * 384, 384),
         f"{_RADIO_BLOCK}.mlp.fc1": (1536, 384),
         "mlp1.1": (64, 4 * 384),
     }
-    tensors = {}
+    expected_fp8: dict[str, torch.Tensor] = {}
     for name, shape in shapes.items():
-        tensors[f"{name}.weight"] = torch.randn(shape).to(torch.float8_e4m3fn)
+        q = torch.randint(-4, 5, shape, generator=gen).to(torch.float8_e4m3fn)
+        tensors[f"{name}.weight"] = q
         tensors[f"{name}.weight_scale"] = torch.tensor(2.0**-7)
         tensors[f"{name}.input_scale"] = torch.tensor(2.0**-4)
+        expected_fp8[name] = q.float() * 2.0**-7
     save_file(tensors, tmp_path / "model.safetensors")
 
-    loaded, _ = load_model_without_vllm_runner(
-        str(tmp_path), model_config_kwargs={"max_model_len": 64}
-    )
-    model = cast(NemotronH_Nano_VL_V2, loaded)
+    def check_model(loaded: nn.Module) -> None:
+        model = cast(NemotronH_Nano_VL_V2, loaded)
+        layer = model.vision_model.encoder.layer[0]
+        for name, linear in zip(
+            shapes, (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1])
+        ):
+            assert isinstance(linear.quant_method, ModelOptLinearMethod)
+            assert linear.weight.dtype == current_platform.fp8_dtype()
+            # Compare dequantized values: backends may transpose the weight or
+            # rescale it (FNUZ), but must keep weight * scale.
+            weight = linear.weight.float() * linear.weight_scale
+            if weight.shape != shapes[name]:
+                weight = weight.t()
+            assert torch.equal(weight.cpu(), expected_fp8[name])
+        for linear in (
+            layer.attention.proj,
+            model.vision_model.encoder.layer[1].mlp.fc1,
+        ):
+            assert linear.weight.dtype == torch.bfloat16
+        assert isinstance(model.mlp1[3].quant_method, UnquantizedLinearMethod)
+        assert model.mlp1[3].weight.dtype == torch.bfloat16
 
-    layer = model.vision_model.encoder.layer[0]
-    for name, linear in zip(
-        shapes, (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1])
-    ):
-        assert isinstance(linear.quant_method, ModelOptLinearMethod)
-        assert linear.weight.dtype == current_platform.fp8_dtype()
-        # Compare dequantized values: backends may transpose the weight or
-        # rescale it (FNUZ), but must keep weight * scale.
-        weight = linear.weight.float() * linear.weight_scale
-        if weight.shape != shapes[name]:
-            weight = weight.t()
-        expected = tensors[f"{name}.weight"].float() * 2.0**-7
-        assert torch.equal(weight.cpu(), expected)
-    for linear in (layer.attention.proj, model.vision_model.encoder.layer[1].mlp.fc1):
-        assert linear.weight.dtype == torch.bfloat16
-    assert isinstance(model.mlp1[3].quant_method, UnquantizedLinearMethod)
-    assert model.mlp1[3].weight.dtype == torch.bfloat16
+    with vllm_runner(
+        str(tmp_path),
+        dtype="bfloat16",
+        enforce_eager=True,
+        enable_flashinfer_autotune=False,
+        max_model_len=256,
+        max_num_seqs=1,
+        kv_cache_memory_bytes=16 << 20,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+        mm_processor_kwargs={"max_num_tiles": 1},
+    ) as llm:
+        llm.apply_model(check_model)
+        outputs, logprobs = llm.generate(
+            ["<image>"],
+            SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=1),
+            images=[Image.new("RGB", (224, 224), "red")],
+            return_logprobs=True,
+        )
+    assert len(outputs[0][0][0]) >= 53
+    assert len(logprobs[0]) == 4
+    assert all(
+        math.isfinite(lp.logprob) for step in logprobs[0] for lp in step.values()
+    )
 
 
 def test_extract_audio_from_videos_passes_max_duration():
