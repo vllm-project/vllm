@@ -812,6 +812,77 @@ def test_inkling2_window_skips_expired_pages(seqs, num_splits):
 
 
 @requires_rocm
+@pytest.mark.parametrize(
+    "seqs,num_splits",
+    [
+        ([(1, 3000), (1, 1500)], 1),
+        ([(1, 3000), (1, 1500)], 9),
+        # 0: the query tiles of `gated_rel_attention`.
+        ([(200, 3000), (37, 2100)], 0),
+    ],
+)
+@pytest.mark.parametrize("is_local", [False, True])
+@torch.inference_mode()
+def test_inkling2_fp8_kv_dequantizes_before_mma(seqs, num_splits, is_local):
+    """An FP8 (E4M3) KV cache gives the outputs of its exact BF16 image, in
+    split-KV decode and in the query tiles."""
+    from vllm.models.inkling2.amd.ops.attention import (
+        gated_rel_attention,
+        rel_decode_attention,
+    )
+
+    torch.manual_seed(0)
+    batch = _paged_batch(seqs, 24, 8, 16)
+    fp8 = current_platform.fp8_dtype()
+    caches = (batch.key_cache.to(fp8), batch.value_cache.to(fp8))
+    rel_in = shear_rel_logits(batch.rel_logits, seqs, 128, is_local)
+
+    def run(key_cache, value_cache):
+        out = torch.empty_like(batch.gate)
+        if num_splits:
+            rel_decode_attention(
+                batch.q,
+                key_cache,
+                value_cache,
+                rel_in,
+                batch.gate,
+                batch.sinks,
+                out,
+                block_table=batch.block_table,
+                cache_seqlens=batch.seq_lens,
+                cu_seqlens_q=batch.cu_seqlens_q,
+                max_query_len=max(q_len for q_len, _ in seqs),
+                num_actual_tokens=batch.num_tokens,
+                softmax_scale=HEAD_DIM**-0.5,
+                is_local=is_local,
+                num_splits=num_splits,
+            )
+        else:
+            gated_rel_attention(
+                batch.q,
+                key_cache,
+                value_cache,
+                rel_in,
+                batch.gate,
+                batch.sinks,
+                out,
+                block_table=batch.block_table,
+                cache_seqlens=batch.seq_lens,
+                cu_seqlens_q=batch.cu_seqlens_q,
+                max_seqlen_q=max(q_len for q_len, _ in seqs),
+                num_actual_tokens=batch.num_tokens,
+                softmax_scale=HEAD_DIM**-0.5,
+                window=REL_EXTENT - 1 if is_local else -1,
+            )
+        return out
+
+    actual = run(*caches)
+    expected = run(*(cache.bfloat16() for cache in caches))
+    assert not actual.isnan().any()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@requires_rocm
 @pytest.mark.parametrize("window_left", [None, REL_EXTENT - 1])
 @torch.inference_mode()
 def test_inkling2_gated_rel_attention_zeroes_padding(window_left):

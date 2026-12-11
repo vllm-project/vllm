@@ -140,7 +140,7 @@ def _rel_attention_kernel(
             + d[None, :],
             key_valid[:, None],
             other=0.0,
-        )
+        ).to(q.dtype)
         s = tl.dot(q, tl.trans(k)) * scale_log2
         dist = pos[:, None] - keys[None, :]
         valid = row_valid[:, None] & key_valid[None, :] & (dist >= 0)
@@ -167,7 +167,7 @@ def _rel_attention_kernel(
             + d[None, :],
             key_valid[:, None],
             other=0.0,
-        )
+        ).to(q.dtype)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
 
