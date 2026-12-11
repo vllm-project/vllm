@@ -587,6 +587,8 @@ def test_attention_config():
             "true",
             "--attention-config.disable_flashinfer_q_quantization",
             "true",
+            "--attention-config.disable_triton_q_quantization",
+            "true",
         ]
     )
     assert args is not None
@@ -597,6 +599,7 @@ def test_attention_config():
     assert engine_args.attention_config.flash_attn_max_num_splits_for_cuda_graph == 16
     assert engine_args.attention_config.use_trtllm_attention is True
     assert engine_args.attention_config.disable_flashinfer_q_quantization is True
+    assert engine_args.attention_config.disable_triton_q_quantization is True
 
     # set to string form of a dict with all fields
     args = parser.parse_args(
@@ -606,7 +609,8 @@ def test_attention_config():
                 '{"backend": "FLASHINFER", "flash_attn_version": 2, '
                 '"flash_attn_max_num_splits_for_cuda_graph": 8, '
                 '"use_trtllm_attention": false, '
-                '"disable_flashinfer_q_quantization": false}'
+                '"disable_flashinfer_q_quantization": false, '
+                '"disable_triton_q_quantization": false}'
             ),
         ]
     )
@@ -618,6 +622,7 @@ def test_attention_config():
     assert engine_args.attention_config.flash_attn_max_num_splits_for_cuda_graph == 8
     assert engine_args.attention_config.use_trtllm_attention is False
     assert engine_args.attention_config.disable_flashinfer_q_quantization is False
+    assert engine_args.attention_config.disable_triton_q_quantization is False
 
     # test --attention-backend flows into VllmConfig.attention_config
     args = parser.parse_args(
