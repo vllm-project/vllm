@@ -15,6 +15,9 @@ from fastapi.responses import JSONResponse, Response
 
 from vllm.config import ModelConfig
 from vllm.entrypoints.generate.factories import get_generate_invocation_types
+from vllm.entrypoints.generate.structured_decisions.factories import (
+    get_structured_decisions_invocation_types,
+)
 from vllm.entrypoints.pooling.factories import get_pooling_invocation_types
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.engine.serving import BaseServing
@@ -100,10 +103,15 @@ def _attach_router(
 
     router = APIRouter()
 
-    # NOTE: Construct the TypeAdapters only once
-    INVOCATION_TYPES = get_generate_invocation_types(
-        supported_tasks, model_config
-    ) + get_pooling_invocation_types(supported_tasks, model_config)
+    # NOTE: Construct the TypeAdapters only once.
+    # Structured decisions (systemone) is registered unconditionally and first;
+    # its state/questions body is disjoint from the generate/pooling types, and
+    # its handler accessor returns None for models without decisions support.
+    INVOCATION_TYPES = (
+        get_structured_decisions_invocation_types()
+        + get_generate_invocation_types(supported_tasks, model_config)
+        + get_pooling_invocation_types(supported_tasks, model_config)
+    )
 
     INVOCATION_VALIDATORS = [
         (
