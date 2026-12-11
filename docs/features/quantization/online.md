@@ -219,7 +219,7 @@ per model or consider MXFP8 for dense and attention linears.
 
 For MoE experts stored with power-of-two (E8M0) scales, such as MXFP4, `fp8_per_block`
 uses power-of-two block scales. MXFP4 converts exactly when its scales within each
-128×128 block span at most 2^14.
+128×128 block span at most 2^14 and the block's largest value is at least 1e-4.
 
 The MoE weight `int4_per_group_32` (ROCm only) quantizes routed experts to
 symmetric int4 with one scale per 32 input channels and BF16 activations. It
