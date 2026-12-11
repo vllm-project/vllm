@@ -290,13 +290,14 @@ def ring1_shared(
         if rep is None or not rep.ring1:
             return None
         views = []
-        # storages: w13, w2, w13 scales, w2 scales
+        # storages: w13, w2, w13 scales, w2 scales. The kernels' tensors are byte
+        # views of the parameters, whose dtype (e.g. FP4 / E8M0) may differ, so
+        # the comparison is by bytes.
         for t, st in zip((lw.w13, lw.w2, lw.w13s, lw.w2s), rep.storages):
             n = t.numel() * t.element_size()
             if (
                 not t.is_contiguous()
                 or not st.is_contiguous()
-                or t.dtype != st.dtype
                 or st.data_ptr() != t.data_ptr()
                 or st.numel() * st.element_size() != 2 * n
             ):
@@ -1176,13 +1177,22 @@ class MuseSparkMono:
                     "Muse Spark monokernel EP ring1: the regular path's ring1 copies "
                     "can no longer be viewed"
                 )
-            logger.info(
+            logger.warning(
                 "Muse Spark monokernel: EP ring1 off (the ring1 expert placement's "
                 "copies cannot be viewed on every rank; set additional_config "
                 "monokernel_ep_ring1 to receive own copies)"
             )
             self.ring1_group = None
         if self.ring1_group is not None and shared is None:
+            rep = getattr(
+                model.layers[FIRST_LAYER].feed_forward, "expert_replicas", None
+            )
+            if rep is not None and rep.ring1:
+                logger.warning(
+                    "Muse Spark monokernel EP ring1: the ring1 expert placement's "
+                    "copies cannot be viewed; receiving a second copy of rank r + 1's "
+                    "experts"
+                )
             before = torch.accelerator.memory_allocated()
             weights = ring1_exchange(
                 weights, self.ring1_group, getattr(self, "weights", None)
