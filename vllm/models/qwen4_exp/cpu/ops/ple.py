@@ -6,15 +6,13 @@ from typing import Literal
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from ..runtime import has_active_triton_cpu_backend
-
 
 def _require_cpu_triton(*tensors: torch.Tensor) -> None:
-    if not has_active_triton_cpu_backend():
+    if not HAS_TRITON:
         raise RuntimeError("CPU Qwen4Exp PLE requires an active Triton CPU backend")
     if any(tensor.device.type != "cpu" for tensor in tensors):
         raise RuntimeError("CPU Qwen4Exp PLE requires CPU tensors")

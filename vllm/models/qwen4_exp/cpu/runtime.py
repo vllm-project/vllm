@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Runtime requirements for the Qwen4Exp CPU implementation."""
 
-from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -13,19 +12,6 @@ from vllm.triton_utils import HAS_TRITON
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-
-
-@cache
-def has_active_triton_cpu_backend() -> bool:
-    """Return whether Triton's selected runtime target is CPU."""
-    if not HAS_TRITON:
-        return False
-    try:
-        from triton.runtime import driver
-
-        return driver.active.get_current_target().backend == "cpu"
-    except Exception:
-        return False
 
 
 def verify_cpu_config(vllm_config: "VllmConfig") -> None:
@@ -60,7 +46,7 @@ def verify_cpu_config(vllm_config: "VllmConfig") -> None:
         )
     if vllm_config.cache_config is not None and vllm_config.cache_config.use_replayssm:
         raise NotImplementedError("Qwen4Exp CPU support does not support ReplaySSM.")
-    if not has_active_triton_cpu_backend():
+    if not HAS_TRITON:
         raise ValueError(
             "Qwen4Exp on CPU requires Triton with an active CPU backend. "
             "Use the official x86 CPU build or image containing Triton-CPU."

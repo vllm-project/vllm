@@ -1,34 +1,56 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU kernel and operator parity tests for the Qwen4Exp CPU backend."""
 
 import math
+from itertools import accumulate
 
 import pytest
 import torch
+import torch.nn.functional as F
+from torch import nn
 
+from tests.models.qwen4_exp.test_ple import (
+    _ConvBatchCase,
+    _make_conv_case,
+    _make_conv_metadata,
+    _ngram_hash_params,
+    _reference_ngram_ids,
+    _short_conv_dilated_dispatch_pytorch,
+)
 from vllm import _cpu_ops as cpu_ops
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 from vllm.models.qwen4_exp.common import qsa_indexer
+from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
+from vllm.models.qwen4_exp.cpu.hyperconnection import GatedResidual
+from vllm.models.qwen4_exp.cpu.ops.ple import ple_gate, ple_ngram_ids
 from vllm.models.qwen4_exp.cpu.ops.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_select_paged_blocks,
     qsa_store_cache_rows,
 )
+from vllm.models.qwen4_exp.cpu.ple_layer import Qwen4ExpPLELayer
 from vllm.models.qwen4_exp.cpu.qsa import (
     Qwen4ExpQSACPUAttentionImpl,
     Qwen4ExpQSACPUMetadata,
 )
 from vllm.models.qwen4_exp.cpu.qsa_indexer import apply_qsa_rope
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-if torch.cpu._is_amx_tile_supported():
+if current_platform.is_cpu() and torch.cpu._is_amx_tile_supported():
     torch.cpu._init_amx()
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cpu(),
-    reason="Qwen4Exp CPU QSA tests require a CPU platform",
+    reason="Qwen4Exp CPU kernel tests require a CPU platform",
+)
+requires_triton_cpu = pytest.mark.skipif(
+    not HAS_TRITON,
+    reason="Qwen4Exp Triton-CPU tests require Triton with CPU backend",
 )
 requires_amx_qsa = pytest.mark.skipif(
     not (
@@ -41,6 +63,224 @@ requires_amx_qsa = pytest.mark.skipif(
     ),
     reason="C++ AVX-512/AMX QSA kernels are not available on this host",
 )
+
+EPS = 1e-6
+
+
+def _ref_combine_and_mix(
+    gr: GatedResidual,
+    residual: torch.Tensor,
+    block_out: torch.Tensor,
+    injection: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    hc, hs = gr.hc_count, gr.hidden_size
+    r = residual.float().view(-1, hc, hs)
+    b = block_out.float().view(-1, 1, hs)
+    if injection is None:
+        comb = (r + b).view(-1, hc * hs).to(residual.dtype)
+    else:
+        inj_w = 2.0 * torch.sigmoid(injection.float() / hc).unsqueeze(-1)
+        comb = (r + b * inj_w).view(-1, hc * hs).to(residual.dtype)
+    x = comb.float().view(-1, hc, hs)
+    rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + EPS)
+    w = (1.0 + gr.hc_norm.weight.float()).view(
+        1, hc if gr.config.hc_per_branch_norm else 1, hs
+    )
+    x_norm = (x * rms * w).view(-1, hc * hs).to(residual.dtype)
+    down_inj = gr.input_mix_weight_down_block_inject(x_norm)
+    down, new_inj, _ = down_inj.split([gr.hc_lowrank, hc, gr.pad_size], dim=-1)
+    act = F.silu(down.float() / hc).to(residual.dtype)
+    up = gr.input_mix_weight_up(act)
+    gate = torch.sigmoid(up.float()).view(-1, hc, hs)
+    block_in = (x_norm.float().view(-1, hc, hs) * gate).mean(dim=1).to(residual.dtype)
+    return comb, block_in, new_inj
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "unit_injection", "per_branch_norm"),
+    [(1, False, True), (16, True, False)],
+)
+def test_gated_residual_eager_and_compiled_parity(
+    dist_init: None,
+    num_tokens: int,
+    unit_injection: bool,
+    per_branch_norm: bool,
+) -> None:
+    del dist_init
+    torch.manual_seed(3)
+    hc, hs, lowrank = 4, 256, 32
+    cfg = HyperConnectionConfig(
+        hidden_size=hs,
+        hc_count=hc,
+        hc_lowrank=lowrank,
+        hc_per_branch_norm=per_branch_norm,
+        rms_norm_eps=EPS,
+        params_dtype=torch.bfloat16,
+    )
+    gr = GatedResidual(cfg, use_combine=True)
+    with torch.no_grad():
+        gr.hc_norm.weight.copy_(torch.randn_like(gr.hc_norm.weight))
+        for p in gr.parameters():
+            if p is not gr.hc_norm.weight:
+                p.normal_(0.0, 0.02)
+    for mod in gr.modules():
+        qm = getattr(mod, "quant_method", None)
+        if qm is not None:
+            qm.process_weights_after_loading(mod)
+
+    residual = torch.randn(num_tokens, hc * hs, dtype=torch.bfloat16)
+    block_out = torch.randn(num_tokens, hs, dtype=torch.bfloat16)
+    inj = None if unit_injection else torch.randn(num_tokens, hc, dtype=torch.bfloat16)
+
+    ref_out = _ref_combine_and_mix(gr, residual, block_out, inj)
+    eager_out = gr.combine_and_mix(residual, block_out, inj)
+    compiled_out = torch.compile(gr.combine_and_mix)(residual, block_out, inj)
+
+    for actual, expected in zip(eager_out, ref_out):
+        assert actual is not None
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    for compiled, eager in zip(compiled_out, eager_out):
+        assert compiled is not None and eager is not None
+        torch.testing.assert_close(compiled, eager, rtol=1e-2, atol=1e-2)
+
+
+@requires_triton_cpu
+def test_cpu_ple_ngram_ids_match_reference_and_reuse_output() -> None:
+    query_lens = [1, 33, 0, 2]
+    query_start_loc = torch.tensor([0, *accumulate(query_lens)], dtype=torch.int32)
+    input_ids = torch.arange(
+        1_000_000_000,
+        1_000_000_000 + sum(query_lens),
+        dtype=torch.int32,
+    )
+    input_ids[[5, 32]] = 251
+    ngram_context = torch.tensor(
+        [
+            [1_000_000_036, 1_000_000_037],
+            [1_000_000_038, 1_000_000_039],
+            [1_000_000_040, 1_000_000_041],
+            [1_000_000_042, 251],
+        ],
+        dtype=torch.int32,
+    )
+    params = _ngram_hash_params(torch.device("cpu"), ngram_context.shape[1])
+
+    expected = _reference_ngram_ids(input_ids, query_start_loc, ngram_context, **params)
+    output = torch.empty_like(expected)
+    actual = ple_ngram_ids(
+        input_ids,
+        query_start_loc,
+        ngram_context,
+        output=output,
+        **params,
+    )
+
+    assert actual.data_ptr() == output.data_ptr()
+    assert torch.equal(actual, expected)
+
+
+@requires_triton_cpu
+def test_cpu_ple_gate_matches_torch_reference() -> None:
+    torch.manual_seed(7)
+    num_tokens, hc_count, hidden_size = 3, 4, 64
+    key_value = torch.randn(
+        num_tokens, (hc_count + 1) * hidden_size, dtype=torch.bfloat16
+    )
+    key = key_value[:, : hc_count * hidden_size]
+    value = key_value[:, hc_count * hidden_size :]
+    hidden = torch.randn(num_tokens, hc_count * hidden_size, dtype=torch.bfloat16)
+    norm_key = torch.randn(hc_count * hidden_size, dtype=torch.bfloat16)
+    norm_query = torch.randn(hc_count * hidden_size, dtype=torch.bfloat16)
+    norm_conv = torch.randn(hc_count * hidden_size, dtype=torch.bfloat16)
+
+    def grouped_norm(inputs: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        grouped = inputs.float().unflatten(-1, (hc_count, hidden_size))
+        variance = grouped.square().mean(dim=-1, keepdim=True)
+        normalized = grouped * torch.rsqrt(variance + 1e-6)
+        return (normalized.flatten(-2) * (1.0 + weight.float())).bfloat16()
+
+    actual_gated, actual_normed = ple_gate(
+        key, value, hidden, norm_key, norm_query, norm_conv, 1e-6
+    )
+    normalized_key = grouped_norm(key, norm_key).unflatten(-1, (hc_count, hidden_size))
+    normalized_query = grouped_norm(hidden, norm_query).unflatten(
+        -1, (hc_count, hidden_size)
+    )
+    dot = (
+        (normalized_key * normalized_query).sum(-1, keepdim=True)
+        / math.sqrt(hidden_size)
+    ).bfloat16()
+    gate = torch.sigmoid(dot.sign() * dot.abs().clamp_min(1e-6).sqrt()).bfloat16()
+    expected_gated = (gate * value.unsqueeze(-2)).flatten(-2)
+    expected_normed = grouped_norm(expected_gated, norm_conv)
+
+    torch.testing.assert_close(actual_gated, expected_gated)
+    torch.testing.assert_close(actual_normed, expected_normed)
+
+
+@requires_triton_cpu
+@pytest.mark.parametrize("state_layout", ["DS", "SD"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(_ConvBatchCase(num_decodes=2, channels=64), id="decode"),
+        pytest.param(
+            _ConvBatchCase(prefill_query_lens=(5, 0, 7), channels=64), id="prefill"
+        ),
+        pytest.param(
+            _ConvBatchCase(num_decodes=2, prefill_query_lens=(2, 5), channels=64),
+            id="mixed-short-chunk",
+        ),
+    ],
+)
+def test_cpu_ple_short_conv_matches_shared_reference(
+    case: _ConvBatchCase,
+    state_layout: str,
+) -> None:
+    device = torch.device("cpu")
+    metadata, num_real_tokens = _make_conv_metadata(case, device)
+    module = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
+    nn.Module.__init__(module)
+    module.conv_state_len = (case.kernel_size - 1) * case.dilation
+    module.short_conv_dilation = case.dilation
+    rng, state_reference, conv_state, weights = _make_conv_case(
+        device,
+        seed=num_real_tokens + case.channels,
+        channels=case.channels,
+        kernel_size=case.kernel_size,
+        dilation=case.dilation,
+        state_layout=state_layout,
+        spec_query_len=case.spec_query_len,
+    )
+    inputs = torch.randn(
+        metadata.num_actual_tokens, case.channels, dtype=torch.bfloat16, generator=rng
+    )
+    residual = torch.randn(inputs.shape, dtype=torch.bfloat16, generator=rng)
+    actual = residual.clone()
+    expected = residual.clone()
+    null_state = conv_state[NULL_BLOCK_ID].clone()
+
+    module._short_conv_dilated_dispatch(
+        inputs=inputs,
+        residual=actual,
+        metadata=metadata,
+        conv_state=conv_state,
+        conv_weights=weights,
+    )
+    _short_conv_dilated_dispatch_pytorch(
+        inputs=inputs,
+        residual=expected,
+        metadata=metadata,
+        conv_state=state_reference,
+        conv_weights=weights,
+        conv_state_len=module.conv_state_len,
+        dilation=module.short_conv_dilation,
+    )
+
+    assert torch.equal(actual[:num_real_tokens], expected[:num_real_tokens])
+    assert torch.equal(conv_state, state_reference)
+    assert torch.equal(conv_state[NULL_BLOCK_ID], null_state)
+    assert torch.equal(actual[num_real_tokens:], residual[num_real_tokens:])
 
 
 def _qsa_mqa_paged_reference(
@@ -92,7 +332,81 @@ def _sparse_attn_reference(
     return torch.einsum("hk,khd->hd", probs, v_rep[token_indices]).bfloat16()
 
 
-def test_qsa_metadata_cpu_fallback() -> None:
+def _expand_sparse_tokens(
+    block_indices_row: torch.Tensor, query_pos: int, compress_ratio: int
+) -> torch.Tensor:
+    toks: list[int] = []
+    for blk in block_indices_row.tolist():
+        if blk >= 0:
+            toks.extend(range(blk * compress_ratio, (blk + 1) * compress_ratio))
+    tail_start = ((query_pos + 1) // compress_ratio) * compress_ratio
+    toks.extend(range(tail_start, query_pos + 1))
+    return torch.tensor(toks, dtype=torch.long)
+
+
+def _make_dense_amx_meta(
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    seq_len: int,
+    block_table: torch.Tensor,
+    slot: int,
+    *,
+    enable_kv_split: bool,
+) -> Qwen4ExpQSACPUMetadata:
+    seq_lens = torch.tensor([seq_len], dtype=torch.int32)
+    q_start = torch.tensor([0, 1], dtype=torch.int32)
+    sched = cpu_ops.cpu_attn_get_scheduler_metadata(
+        num_reqs=1,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        seq_lens=seq_lens,
+        dtype=torch.bfloat16,
+        query_start_loc=q_start,
+        causal=True,
+        sliding_window_size=-1,
+        isa="amx",
+        enable_kv_split=enable_kv_split,
+        dynamic_causal=None,
+        kv_cache_dtype="bfloat16",
+    )
+    return Qwen4ExpQSACPUMetadata(
+        num_actual_tokens=1,
+        max_query_len=1,
+        block_table=block_table,
+        slot_mapping=torch.tensor([slot], dtype=torch.int64),
+        max_seq_len=seq_len,
+        seq_lens=seq_lens,
+        query_start_loc=q_start,
+        scheduler_metadata=sched,
+    )
+
+
+@requires_triton_cpu
+@pytest.mark.parametrize(
+    ("compress_ratio", "circular_buffer_size"),
+    [(2, 0), (1, 4)],
+    ids=["compressed", "circular-ring"],
+)
+def test_qsa_metadata_cpu_triton_and_torch_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    compress_ratio: int,
+    circular_buffer_size: int,
+) -> None:
+    assert qsa_indexer.build_qsa_metadata is qsa_indexer.build_qsa_metadata_triton
+    builder = qsa_indexer.QSAIndexerMetadataBuilder.__new__(
+        qsa_indexer.QSAIndexerMetadataBuilder
+    )
+    builder.is_circular_buffer = False
+    builder.compress_ratio = 4
+    assert builder._build_k_work is False
+    with monkeypatch.context() as m:
+        m.setattr(current_platform, "is_cpu", lambda: False)
+        assert builder._build_k_work is True
+        builder.is_circular_buffer = True
+        assert builder._build_k_work is False
+
     query_start_loc = torch.tensor([0, 2, 3], dtype=torch.int32)
     seq_lens = torch.tensor([4, 2], dtype=torch.int32)
     common = CommonAttentionMetadata(
@@ -106,18 +420,34 @@ def test_qsa_metadata_cpu_fallback() -> None:
         block_table_tensor=torch.tensor([[0], [1]], dtype=torch.int32),
         slot_mapping=torch.tensor([2, 3, 5, -1], dtype=torch.int64),
     )
-    token_to_req, logical_positions, visible_blocks, _ = qsa_indexer.build_qsa_metadata(
+    actual = qsa_indexer.build_qsa_metadata(
         common,
         torch.full((4,), 9, dtype=torch.int32),
         torch.zeros((4,), dtype=torch.int64),
         torch.zeros((4,), dtype=torch.int32),
         torch.zeros((4,), dtype=torch.int64),
         storage_block_size=4,
-        compress_ratio=2,
+        compress_ratio=compress_ratio,
+        circular_buffer_size=circular_buffer_size,
     )
+    expected = qsa_indexer._build_qsa_metadata_torch(
+        common,
+        torch.full((4,), 9, dtype=torch.int32),
+        torch.zeros((4,), dtype=torch.int64),
+        torch.zeros((4,), dtype=torch.int32),
+        torch.zeros((4,), dtype=torch.int64),
+        storage_block_size=4,
+        compress_ratio=compress_ratio,
+        circular_buffer_size=circular_buffer_size,
+    )
+    for actual_tensor, expected_tensor in zip(actual, expected):
+        assert torch.equal(actual_tensor, expected_tensor)
+
+    token_to_req, logical_positions, visible_blocks, _ = actual
     assert token_to_req.tolist() == [0, 0, 1, 0]
     assert logical_positions.tolist() == [2, 3, 1, -1]
-    assert visible_blocks.tolist() == [1, 2, 1, 0]
+    if compress_ratio == 2:
+        assert visible_blocks.tolist() == [1, 2, 1, 0]
 
 
 @requires_amx_qsa
@@ -222,7 +552,7 @@ def test_qsa_cpu_streaming_compression_and_cache_store(
         assert rope_cache[0, 2, 0].tolist() == [12, 22, 32]
         assert rope_cache[0, 7, 0].tolist() == [17, 27, 37]
 
-        # Exercise parallel paths (num_rows > 256, num_valid > 64).
+        # Exercise parallel paths (num_rows > 256, num_valid > 64) and FP8 row store.
         n_par = 320
         rk_par = torch.randn(n_par, 1, head_dim, dtype=torch.bfloat16)
         c_slots = torch.full((n_par,), -1, dtype=torch.int64)
@@ -246,6 +576,17 @@ def test_qsa_cpu_streaming_compression_and_cache_store(
         dst_cache = torch.zeros(1, n_par, 1, head_dim, dtype=torch.bfloat16)
         qsa_store_cache_rows(dst_cache, torch.arange(n_par, dtype=torch.int64), rk_par)
         torch.testing.assert_close(dst_cache[0, :, 0], rk_par[:, 0])
+        fp8_cache = torch.zeros(2, 8, 1, head_dim, dtype=torch.float8_e4m3fn)
+        fp8_rows = rk_par[:3].to(torch.float8_e4m3fn)
+        qsa_store_cache_rows(
+            fp8_cache, torch.tensor([2, -1, 10], dtype=torch.int64), fp8_rows
+        )
+        assert torch.equal(
+            fp8_cache[0, 2].view(torch.uint8), fp8_rows[0].view(torch.uint8)
+        )
+        assert torch.equal(
+            fp8_cache[1, 2].view(torch.uint8), fp8_rows[2].view(torch.uint8)
+        )
     else:
         assert first_positions[:, 0].tolist() == [0, 4]
         qsa_store_cache_rows(state_cache, torch.tensor([-1, 3, 0, 1, 2, -1]), raw_keys)
@@ -320,33 +661,15 @@ def test_qsa_cpu_kv_cache_update_handles_padded_kv_and_negative_slots() -> None:
 
     # Read back slots 0 and 1 via dense AMX attention to verify VNNI packing.
     query = torch.randn(1, num_heads, head_dim, dtype=torch.bfloat16)
-    seq_lens = torch.tensor([2], dtype=torch.int32)
-    q_start = torch.tensor([0, 1], dtype=torch.int32)
-    sched = cpu_ops.cpu_attn_get_scheduler_metadata(
-        num_reqs=1,
-        num_heads=num_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=head_dim,
-        seq_lens=seq_lens,
-        dtype=torch.bfloat16,
-        query_start_loc=q_start,
-        causal=True,
-        sliding_window_size=-1,
-        isa="amx",
-        enable_kv_split=False,
-        dynamic_causal=None,
-        kv_cache_dtype="bfloat16",
-    )
     out = torch.empty_like(query)
-    meta = Qwen4ExpQSACPUMetadata(
-        num_actual_tokens=1,
-        max_query_len=1,
+    meta = _make_dense_amx_meta(
+        num_heads,
+        num_kv_heads,
+        head_dim,
+        seq_len=2,
         block_table=torch.tensor([[0]], dtype=torch.int32),
-        slot_mapping=torch.tensor([1], dtype=torch.int64),
-        max_seq_len=2,
-        seq_lens=seq_lens,
-        query_start_loc=q_start,
-        scheduler_metadata=sched,
+        slot=1,
+        enable_kv_split=False,
     )
     impl.forward_dense(torch.nn.Module(), query, kv_cache, meta, out)
 
@@ -394,19 +717,6 @@ def test_qsa_select_paged_blocks_cpu_parity(indexer_dtype: torch.dtype) -> None:
         indexer_dtype
     )
 
-    if indexer_dtype == torch.float8_e4m3fn:
-        test_cache = torch.zeros(2, 8, 1, head_dim, dtype=indexer_dtype)
-        test_rows = k_cache[0, :3]
-        qsa_store_cache_rows(
-            test_cache, torch.tensor([2, -1, 10], dtype=torch.int64), test_rows
-        )
-        assert torch.equal(
-            test_cache[0, 2].view(torch.uint8), test_rows[0].view(torch.uint8)
-        )
-        assert torch.equal(
-            test_cache[1, 2].view(torch.uint8), test_rows[2].view(torch.uint8)
-        )
-
     ref_logits, ref_vis = _qsa_mqa_paged_reference(
         q,
         k_cache,
@@ -429,12 +739,6 @@ def test_qsa_select_paged_blocks_cpu_parity(indexer_dtype: torch.dtype) -> None:
         score_scale=1.0 / math.sqrt(head_dim),
         token_to_req=token_to_req,
     )
-    finite = torch.isfinite(ref_logits)
-    assert torch.equal(torch.isfinite(cpp_logits), finite)
-    torch.testing.assert_close(
-        cpp_logits[finite], ref_logits[finite], rtol=1e-3, atol=1e-3
-    )
-
     # Exercise end-to-end qsa_select_paged_blocks dispatch (<=512 & >512 blocks).
     selected = qsa_select_paged_blocks(
         q,
@@ -448,7 +752,13 @@ def test_qsa_select_paged_blocks_cpu_parity(indexer_dtype: torch.dtype) -> None:
     )
     for r in range(len(token_to_req)):
         vis = int(ref_vis[r].item())
+        ref_row = ref_logits[r, :vis]
         row_scores = cpp_logits[r, :vis]
+        finite = torch.isfinite(ref_row)
+        assert torch.equal(torch.isfinite(row_scores), finite)
+        torch.testing.assert_close(
+            row_scores[finite], ref_row[finite], rtol=1e-3, atol=1e-3
+        )
         finite_idx = torch.nonzero(torch.isfinite(row_scores), as_tuple=False).flatten()
         k = min(512, finite_idx.numel())
         if k == finite_idx.numel():
@@ -544,14 +854,12 @@ def test_qsa_sparse_attention_cpu_amx_parity(group_size: int, seq_len: int) -> N
     k_rep = k_all.repeat_interleave(group_size, dim=1).float()
     v_rep = v_all.repeat_interleave(group_size, dim=1).float()
     for r, qp in enumerate(q_positions.tolist()):
-        toks: list[int] = []
-        for blk in block_indices[r].tolist():
-            if blk >= 0:
-                toks.extend(range(blk * compress_ratio, (blk + 1) * compress_ratio))
-        tail_start = ((qp + 1) // compress_ratio) * compress_ratio
-        toks.extend(range(tail_start, qp + 1))
         expected = _sparse_attn_reference(
-            query[r], k_rep, v_rep, torch.tensor(toks, dtype=torch.long), scale
+            query[r],
+            k_rep,
+            v_rep,
+            _expand_sparse_tokens(block_indices[r], qp, compress_ratio),
+            scale,
         )
         torch.testing.assert_close(actual[r], expected, rtol=2e-2, atol=2e-2)
 
@@ -604,38 +912,21 @@ def test_qsa_amx_dense_to_sparse_boundary_transition() -> None:
             continue
         q = torch.randn(1, num_heads, head_dim, dtype=torch.bfloat16)
         out = torch.empty_like(q)
-        seq_lens = torch.tensor([cur_seq_len], dtype=torch.int32)
-        q_start = torch.tensor([0, 1], dtype=torch.int32)
 
         if cur_seq_len <= token_topk:
-            sched = cpu_ops.cpu_attn_get_scheduler_metadata(
-                num_reqs=1,
-                num_heads=num_heads,
-                num_kv_heads=num_kv_heads,
-                head_dim=head_dim,
-                seq_lens=seq_lens,
-                dtype=torch.bfloat16,
-                query_start_loc=q_start,
-                causal=True,
-                sliding_window_size=-1,
-                isa="amx",
-                enable_kv_split=True,
-                dynamic_causal=None,
-                kv_cache_dtype="bfloat16",
-            )
-            meta = Qwen4ExpQSACPUMetadata(
-                num_actual_tokens=1,
-                max_query_len=1,
+            meta = _make_dense_amx_meta(
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                seq_len=cur_seq_len,
                 block_table=block_table,
-                slot_mapping=torch.tensor([pos], dtype=torch.int64),
-                max_seq_len=cur_seq_len,
-                seq_lens=seq_lens,
-                query_start_loc=q_start,
-                scheduler_metadata=sched,
+                slot=pos,
+                enable_kv_split=True,
             )
             impl.forward_dense(torch.nn.Module(), q, kv_cache, meta, out)
             expected_idx = torch.arange(cur_seq_len, dtype=torch.long)
         else:
+            seq_lens = torch.tensor([cur_seq_len], dtype=torch.int32)
             vis_blocks = cur_seq_len // compress_ratio
             sel = torch.arange(vis_blocks - block_topk, vis_blocks, dtype=torch.int32)
             block_indices = sel.view(1, block_topk)
@@ -659,12 +950,7 @@ def test_qsa_amx_dense_to_sparse_boundary_transition() -> None:
                 seq_lens=seq_lens,
                 compress_ratio=compress_ratio,
             )
-            toks: list[int] = []
-            for b in sel.tolist():
-                toks.extend(range(b * compress_ratio, (b + 1) * compress_ratio))
-            tail_start = (cur_seq_len // compress_ratio) * compress_ratio
-            toks.extend(range(tail_start, cur_seq_len))
-            expected_idx = torch.tensor(toks, dtype=torch.long)
+            expected_idx = _expand_sparse_tokens(sel, pos, compress_ratio)
 
         expected = _sparse_attn_reference(q[0], k_rep, v_rep, expected_idx, scale)
         torch.testing.assert_close(out[0], expected, rtol=2e-2, atol=2e-2)
