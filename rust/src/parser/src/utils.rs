@@ -16,7 +16,7 @@ pub(crate) mod marker;
 pub(crate) mod recursion;
 
 pub use marker::{
-    Attributed, AttributedExt, Marker, MarkerLike, MarkerStream, SpecialToken,
+    Attributed, AttributedExt, Marker, MarkerLike, MarkerStream, MarkerToken,
     attributed_with_markers,
 };
 
@@ -74,7 +74,7 @@ pub(crate) enum Scan {
 ///
 /// Candidates come from the stream ([`MarkerStream::next_candidate`]): text
 /// occurrences for plain markers, visible anchors for markers guarded by a
-/// special token. Each candidate is decided by probing the marker's own parser
+/// marker token. Each candidate is decided by probing the marker's own parser
 /// on a cloned cursor, so the scanner and the consuming `alt` branch can never
 /// disagree; a rejected candidate (an ordinary lookalike) is skipped and the
 /// scan continues.
@@ -104,6 +104,24 @@ pub(crate) fn scan_markers<'i, I: MarkerStream<'i>, M: MarkerLike>(
     Ok(Scan::Clear(start + input.eof_offset()))
 }
 
+/// Match any of `markers` at the cursor without consuming it.
+///
+/// Markers are tried in order like an `alt` over them: the first that matches
+/// or needs more input decides, and an empty list never matches.
+pub fn peek_markers<'i, I: MarkerStream<'i>, M: MarkerLike>(
+    input: &I,
+    markers: &[M],
+) -> ModalResult<()> {
+    for marker in markers {
+        match marker.as_marker().parse_next(&mut input.clone()) {
+            Ok(_) => return Ok(()),
+            Err(ErrMode::Backtrack(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ErrMode::Backtrack(ContextError::new()))
+}
+
 /// Parse a safe text run before the next marker.
 /// This is the single-marker variant of [`safe_text_len_mul`].
 ///
@@ -119,7 +137,7 @@ pub fn safe_text_len<'i, I: MarkerStream<'i>, M: MarkerLike>(
 /// This is the multi-marker variant of [`safe_text_len`].
 ///
 /// Text that may still grow into a marker is held back: a partial spelling at
-/// the end of the input for plain markers, and only a genuine special token's
+/// the end of the input for plain markers, and only a genuine marker token's
 /// incomplete marker for guarded ones.
 ///
 /// Returns the text length in bytes, and advances the input. Fails with

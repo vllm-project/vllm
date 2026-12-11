@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import math
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
@@ -12,22 +13,30 @@ import pytest
 import torch
 import torch.nn as nn
 from PIL import Image
+from safetensors.torch import save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
-from transformers import BatchEncoding, LlavaConfig, TokenizersBackend
+from transformers import BatchEncoding, LlavaConfig, PreTrainedConfig, TokenizersBackend
 
+from tests.quantization.utils import is_quant_method_supported
 from tests.utils import RemoteLaunchRenderServer
-from vllm import envs
+from vllm import SamplingParams, envs
 from vllm.config import ModelConfig, MultiModalConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptFp8Config,
+    ModelOptLinearMethod,
+)
 from vllm.model_executor.models.nano_nemotron_vl import (
     NanoNemotronVLDummyInputsBuilder,
     NanoNemotronVLImagePixelInputsDynamic,
     NanoNemotronVLMultiModalProcessor,
     NanoNemotronVLVideoPixelInputs,
     NemotronH_Nano_VL_V2,
+    _has_vision_final_layernorm,
 )
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -655,8 +664,9 @@ def test_nemotron_dynamic_cpu_pixels_are_patch_flat(default_vllm_config):
 
 @pytest.mark.parametrize("modality", ["image", "video"])
 def test_nemotron_processor_device_resize_sends_source_pixels(
-    modality: str, default_vllm_config
+    modality: str, monkeypatch: pytest.MonkeyPatch, default_vllm_config
 ):
+    monkeypatch.setattr(nemotron_processors, "_cvcuda_available", lambda: True)
     device_kwargs = MultiModalConfig(
         mm_device_do_normalize=True
     ).merge_mm_processor_kwargs({})
@@ -697,7 +707,10 @@ def test_nemotron_processor_device_resize_sends_source_pixels(
         assert torch.equal(raw_pixels, torch.from_numpy(source))
 
 
-def test_nemotron_device_resize_profiles_a_real_video_resize(default_vllm_config):
+def test_nemotron_device_resize_profiles_a_real_video_resize(
+    monkeypatch: pytest.MonkeyPatch, default_vllm_config
+):
+    monkeypatch.setattr(nemotron_processors, "_cvcuda_available", lambda: True)
     device_kwargs = MultiModalConfig(
         mm_device_do_normalize=True
     ).merge_mm_processor_kwargs({})
@@ -717,7 +730,7 @@ def test_nemotron_device_resize_profiles_a_real_video_resize(default_vllm_config
             ),
             sound_config=None,
         )
-        builder = NanoNemotronVLDummyInputsBuilder(info)  # type: ignore[arg-type]
+        builder = NanoNemotronVLDummyInputsBuilder(info)
         videos = cast(list, builder.get_dummy_mm_data(64, {"video": 1}, {})["video"])
         results[device_resize] = (
             videos[0][0].shape,
@@ -1089,6 +1102,23 @@ def test_vision_layernorm_is_loaded_and_applied_before_pixel_shuffle(
     torch.testing.assert_close(output, expected)
 
 
+@pytest.mark.parametrize(
+    ("flag", "num_nextn_predict_layers", "expected"),
+    [
+        ({}, 0, False),
+        ({}, 1, True),  # MTP checkpoints (Nemotron Super) always have it
+        # The config flag alone, as in the HF model.
+        ({"vision_final_layernorm": True}, 0, True),
+    ],
+)
+def test_vision_final_layernorm_follows_config_flag_or_mtp(
+    flag, num_nextn_predict_layers, expected
+):
+    text_config = PreTrainedConfig(num_nextn_predict_layers=num_nextn_predict_layers)
+    config = PreTrainedConfig(text_config=text_config, **flag)
+    assert _has_vision_final_layernorm(config) is expected
+
+
 def _make_mm_items_with_video_bytes(
     video_bytes: bytes,
 ) -> MultiModalDataItems:
@@ -1099,6 +1129,248 @@ def _make_mm_items_with_video_bytes(
         metadata=[{"original_video_bytes": video_bytes}],
     )
     return items
+
+
+_RADIO_BLOCK = "vision_model.radio_model.model.blocks.0"
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize(
+    "exclude_modules",
+    [
+        # nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-FP8
+        ["language_model.lm_head", "mlp1*", "sound_encoder*", "vision_model*"],
+        # nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-FP8
+        ["model.layers.mlp1*", "model.layers.vision_model*", "lm_head"],
+    ],
+    ids=["omni", "nano-12b-v2"],
+)
+def test_checkpoint_names_map_to_vision_modules(exclude_modules):
+    """Quantization configs name the RADIO tower in its legacy checkpoint form;
+    mapped, they reach the module paths, so the excludes of real FP8
+    checkpoints keep the tower and projector unquantized."""
+    mapper = NemotronH_Nano_VL_V2.hf_to_vllm_mapper.get_rename_mapper()
+    assert mapper.apply_list(
+        [f"{_RADIO_BLOCK}.attn.qkv", f"{_RADIO_BLOCK}.attn", f"{_RADIO_BLOCK}.mlp.fc1"]
+    ) == [
+        "vision_model.encoder.layer.0.attention.qkv",
+        "vision_model.encoder.layer.0.attention",
+        "vision_model.encoder.layer.0.mlp.fc1",
+    ]
+    quant_config = ModelOptFp8Config.from_config(
+        {"quantization": {"quant_algo": "FP8", "exclude_modules": exclude_modules}}
+    )
+    quant_config.apply_vllm_mapper(mapper)
+    for name in (
+        "vision_model.encoder.layer.0.attention.qkv",
+        "vision_model.encoder.layer.0.mlp.fc1",
+        "mlp1.1",
+        "mlp1.3",
+    ):
+        assert quant_config.is_layer_excluded(name)
+    assert not quant_config.is_layer_excluded(
+        "language_model.model.layers.0.mixer.in_proj"
+    )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not (
+        is_quant_method_supported("modelopt_mixed")
+        and is_quant_method_supported("modelopt")
+    ),
+    reason="ModelOpt mixed-precision FP8 is not supported on this platform.",
+)
+def test_quantized_vision_layers_load_from_checkpoint(
+    tmp_path, vllm_runner, enable_pickle
+):
+    """A MIXED_PRECISION recipe that names tower and projector layers loads
+    their FP8 checkpoint tensors and runs image generation end to end."""
+    recipe = {
+        "quant_method": "modelopt",
+        "quant_algo": "MIXED_PRECISION",
+        "kv_cache_quant_algo": None,
+        "quantized_layers": {
+            name: {"quant_algo": "FP8"}
+            for name in (
+                f"{_RADIO_BLOCK}.attn.qkv",
+                f"{_RADIO_BLOCK}.mlp.fc1",
+                "mlp1.1",
+            )
+        },
+    }
+    LlavaConfig(
+        architectures=["NemotronH_Nano_VL_V2"],
+        vision_config={
+            "model_type": "clip_vision_model",
+            "patch_size": 16,
+            "args": {"model": "vit_small_patch16_224", "cpe_max_size": 224},
+        },
+        text_config={
+            "model_type": "nemotron_h",
+            "architectures": ["NemotronHForCausalLM"],
+            "dtype": "bfloat16",
+            "vocab_size": 128,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "hybrid_override_pattern": "M*",
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "mamba_num_heads": 2,
+            "mamba_head_dim": 32,
+            "ssm_state_size": 16,
+            "n_groups": 1,
+            "conv_kernel": 4,
+            "use_conv_bias": True,
+            "use_bias": False,
+            "mamba_hidden_act": "silu",
+        },
+        force_image_size=224,
+        patch_size=16,
+        downsample_ratio=0.5,
+        use_thumbnail=False,
+        template="n5h_5p5_nanov2",
+        ps_version="v2",
+        image_tag_type="internvl",
+        vit_hidden_size=384,
+        projector_hidden_size=64,
+        norm_mean=_NORM_MEAN,
+        norm_std=_NORM_STD,
+        quantization_config=recipe,
+    ).save_pretrained(tmp_path)
+    image_tokens = ["<img>", "<image>", "</img>"]
+    vocab = {token: i for i, token in enumerate(["[UNK]", *image_tokens])}
+    TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="[UNK]")),
+        unk_token="[UNK]",
+        additional_special_tokens=image_tokens,
+    ).save_pretrained(tmp_path)
+
+    gen = torch.Generator().manual_seed(0)
+
+    def rand(*shape: int) -> torch.Tensor:
+        return (torch.randn(shape, generator=gen) * 0.02).to(torch.bfloat16)
+
+    tensors: dict[str, torch.Tensor] = {
+        "language_model.backbone.embeddings.weight": rand(128, 64),
+        "language_model.backbone.norm_f.weight": torch.ones(64, dtype=torch.bfloat16),
+        "language_model.lm_head.weight": rand(128, 64),
+        "language_model.backbone.layers.0.norm.weight": torch.ones(
+            64, dtype=torch.bfloat16
+        ),
+        # Mamba: in_proj = [z, x, B, C, dt], conv over [x, B, C].
+        "language_model.backbone.layers.0.mixer.in_proj.weight": rand(162, 64),
+        "language_model.backbone.layers.0.mixer.conv1d.weight": rand(96, 1, 4),
+        "language_model.backbone.layers.0.mixer.conv1d.bias": rand(96),
+        "language_model.backbone.layers.0.mixer.A_log": torch.zeros(2),
+        "language_model.backbone.layers.0.mixer.D": torch.ones(2),
+        "language_model.backbone.layers.0.mixer.dt_bias": torch.zeros(2),
+        "language_model.backbone.layers.0.mixer.norm.weight": torch.ones(
+            64, dtype=torch.bfloat16
+        ),
+        "language_model.backbone.layers.0.mixer.out_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.norm.weight": torch.ones(
+            64, dtype=torch.bfloat16
+        ),
+        "language_model.backbone.layers.1.mixer.q_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.mixer.k_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.mixer.v_proj.weight": rand(64, 64),
+        "language_model.backbone.layers.1.mixer.o_proj.weight": rand(64, 64),
+        "vision_model.radio_model.model.patch_generator.embedder.weight": rand(
+            384, 3 * 16 * 16
+        ),
+        "vision_model.radio_model.model.patch_generator.pos_embed": rand(1, 196, 384),
+        "vision_model.radio_model.model.patch_generator.cls_token.token": rand(1, 384),
+        "mlp1.0.weight": torch.ones(4 * 384, dtype=torch.bfloat16),
+        "mlp1.3.weight": rand(64, 64),
+    }
+    for i in range(12):
+        block = f"vision_model.radio_model.model.blocks.{i}"
+        tensors |= {
+            f"{block}.norm1.weight": torch.ones(384, dtype=torch.bfloat16),
+            f"{block}.norm1.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.attn.qkv.weight": rand(3 * 384, 384),
+            f"{block}.attn.qkv.bias": torch.zeros(3 * 384, dtype=torch.bfloat16),
+            f"{block}.attn.proj.weight": rand(384, 384),
+            f"{block}.attn.proj.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.ls1": torch.full((384,), 0.1, dtype=torch.bfloat16),
+            f"{block}.norm2.weight": torch.ones(384, dtype=torch.bfloat16),
+            f"{block}.norm2.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.mlp.fc1.weight": rand(1536, 384),
+            f"{block}.mlp.fc1.bias": torch.zeros(1536, dtype=torch.bfloat16),
+            f"{block}.mlp.fc2.weight": rand(384, 1536),
+            f"{block}.mlp.fc2.bias": torch.zeros(384, dtype=torch.bfloat16),
+            f"{block}.ls2": torch.full((384,), 0.1, dtype=torch.bfloat16),
+        }
+    shapes = {
+        f"{_RADIO_BLOCK}.attn.qkv": (3 * 384, 384),
+        f"{_RADIO_BLOCK}.mlp.fc1": (1536, 384),
+        "mlp1.1": (64, 4 * 384),
+    }
+    expected_fp8: dict[str, torch.Tensor] = {}
+    for name, shape in shapes.items():
+        q = torch.randint(-4, 5, shape, generator=gen).to(torch.float8_e4m3fn)
+        tensors[f"{name}.weight"] = q
+        tensors[f"{name}.weight_scale"] = torch.tensor(2.0**-7)
+        tensors[f"{name}.input_scale"] = torch.tensor(2.0**-4)
+        expected_fp8[name] = q.float() * 2.0**-7
+    save_file(tensors, tmp_path / "model.safetensors")
+
+    def check_model(loaded: nn.Module) -> None:
+        model = cast(NemotronH_Nano_VL_V2, loaded)
+        layer = model.vision_model.encoder.layer[0]
+        for name, linear in zip(
+            shapes, (layer.attention.qkv, layer.mlp.fc1, model.mlp1[1])
+        ):
+            assert isinstance(linear.quant_method, ModelOptLinearMethod)
+            assert linear.weight.dtype == current_platform.fp8_dtype()
+            # Compare dequantized values: backends may transpose the weight or
+            # rescale it (FNUZ), but must keep weight * scale.
+            weight = linear.weight.float() * linear.weight_scale
+            if weight.shape != shapes[name]:
+                weight = weight.t()
+            assert torch.equal(weight.cpu(), expected_fp8[name])
+        for linear in (
+            layer.attention.proj,
+            model.vision_model.encoder.layer[1].mlp.fc1,
+        ):
+            assert linear.weight.dtype == torch.bfloat16
+        assert isinstance(model.mlp1[3].quant_method, UnquantizedLinearMethod)
+        assert model.mlp1[3].weight.dtype == torch.bfloat16
+
+    with vllm_runner(
+        str(tmp_path),
+        dtype="bfloat16",
+        enforce_eager=True,
+        enable_flashinfer_autotune=False,
+        max_model_len=256,
+        max_num_seqs=1,
+        kv_cache_memory_bytes=16 << 20,
+        gpu_memory_utilization=0.5,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+        mm_processor_kwargs={"max_num_tiles": 1},
+    ) as llm:
+        llm.apply_model(check_model)
+        _, logprobs = llm.generate(
+            ["<image>", "<image>"],
+            SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=5),
+            images=[
+                Image.new("RGB", (224, 224), "red"),
+                Image.new("RGB", (224, 224), "blue"),
+            ],
+            return_logprobs=True,
+        )
+    assert [len(seq) for seq in logprobs] == [4, 4]
+    assert all(
+        math.isfinite(lp.logprob)
+        for seq in logprobs
+        for step in seq
+        for lp in step.values()
+    )
+    first_step = [{tok: lp.logprob for tok, lp in seq[0].items()} for seq in logprobs]
+    assert first_step[0] != first_step[1]
 
 
 def test_extract_audio_from_videos_passes_max_duration():

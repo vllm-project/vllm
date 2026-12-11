@@ -2,7 +2,9 @@
 sequence
   optional
     sequence
-      tag `<think>` text `</think>`
+      token `<think>`
+      tokens excluding [`</think>`, `<tool_call>`]
+      token `</think>`
       `\n\n`
   triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`]
     tag `<tool_call>\n{"name": "get_weather", "arguments": ` json({ location: string }) `}\n</tool_call>`
@@ -12,7 +14,9 @@ sequence
 sequence
   optional
     sequence
-      tag `<think>` text `</think>`
+      token `<think>`
+      tokens excluding [`</think>`, `<tool_call>`]
+      token `</think>`
       `\n\n`
   triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`] at_least_one
     tag `<tool_call>\n{"name": "get_weather", "arguments": ` json({ location: string }) `}\n</tool_call>`
@@ -22,7 +26,9 @@ sequence
 sequence
   optional
     sequence
-      tag `<think>` text `</think>`
+      token `<think>`
+      tokens excluding [`</think>`, `<tool_call>`]
+      token `</think>`
       `\n\n`
   tag `<tool_call>\n{"name": "get_weather", "arguments": ` json({ location: string }) `}\n</tool_call>`
 
@@ -30,7 +36,9 @@ sequence
 sequence
   optional
     sequence
-      tag `<think>` text `</think>`
+      token `<think>`
+      tokens excluding [`</think>`, `<tool_call>`]
+      token `</think>`
       `\n\n`
   json({ answer: string })
 
@@ -38,7 +46,9 @@ sequence
 sequence
   optional
     sequence
-      tag `<think>` text `</think>`
+      token `<think>`
+      tokens excluding [`</think>`, `<tool_call>`]
+      token `</think>`
       `\n\n`
   or
     triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`] at_least_one
