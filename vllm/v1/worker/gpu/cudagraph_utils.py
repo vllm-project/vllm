@@ -49,6 +49,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -88,6 +89,9 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+
+    def dummy_num_reqs(self, max_num_reqs: int) -> int:
+        return self.num_reqs or min(self.num_tokens, max_num_reqs)
 
 
 def make_cudagraph_stats(
@@ -462,9 +466,9 @@ class CudaGraphManager:
 
         Args:
             create_forward_fn: Factory that prepares inputs (OUTSIDE graph) and
-                returns a forward_fn. For FULL and breakable PIECEWISE modes,
-                it is called again after warmup to prepare fresh attention
-                metadata for capture.
+                returns a forward_fn. For warmed FULL and breakable PIECEWISE
+                descriptors, it is called again after warmup to prepare fresh
+                attention metadata for capture.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
 
@@ -490,12 +494,19 @@ class CudaGraphManager:
                     # graphs; the total cost is extrapolated from their
                     # per-graph memory deltas.
                     descs = descs[: self._max_full_descs_to_capture]
+                to_warm = descs_to_warm(
+                    descs, self.compilation_config, self.max_num_reqs
+                )
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
                 for desc in descs:
                     # Prepare inputs and get forward function
                     forward_fn = create_forward_fn(desc)
-                    self._warmup_for_capture(forward_fn)
+                    if desc in to_warm:
+                        self._warmup_for_capture(forward_fn)
+                        if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
+                            # The eager forward consumed the prepared state.
+                            forward_fn = create_forward_fn(desc)
 
                     # Capture
                     logger.debug(
@@ -503,17 +514,9 @@ class CudaGraphManager:
                         desc.cg_mode.name,
                         desc,
                     )
-                    if (
-                        desc.cg_mode == CUDAGraphMode.PIECEWISE
-                        and not self.use_breakable_cg
-                    ):
+                    if desc.cg_mode == CUDAGraphMode.PIECEWISE:
                         forward_fn(CUDAGraphMode.PIECEWISE)
                     else:
-                        # Capture with fresh attention state.
-                        forward_fn = create_forward_fn(desc)
-                        if desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                            forward_fn(CUDAGraphMode.PIECEWISE)
-                            continue
                         assert desc not in self.graphs, (
                             f"Graph already captured for {desc}"
                         )
@@ -752,7 +755,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             desc: BatchExecutionDescriptor,
         ) -> Callable[[CUDAGraphMode], None]:
             num_tokens = desc.num_tokens
-            num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
+            num_reqs = desc.dummy_num_reqs(self.max_num_reqs)
 
             # Set LoRA state before capture so kernels see correct adapters.
             if lora_capture_hook is not None:

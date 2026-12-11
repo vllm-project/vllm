@@ -51,8 +51,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     DFlashSlidingWindowManager,
     FullAttentionManager,
+    HiSparseDeviceManager,
     HiSparseHotManager,
-    HiSparseResidentManager,
     MambaManager,
     SlidingWindowManager,
     get_kv_cache_kind,
@@ -169,7 +169,7 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
     assert indexer_group.prefix_cacheable
     assert host_group.enable_kv_transfer
     auxiliary_managers = [group.manager_cls for group in auxiliary_groups]
-    assert HiSparseResidentManager in auxiliary_managers
+    assert HiSparseDeviceManager in auxiliary_managers
     assert HiSparseHotManager in auxiliary_managers
     assert all(
         isinstance(spec, HiSparsePageSpec) and spec.block_size == gpu_block_size
@@ -199,8 +199,8 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         "get_hisparse_backend_cls",
         lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
     )
-    source_names = {"model.layers.0.self_attn", "model.layers.1.self_attn"}
-    indexer_names = {f"{name}.indexer" for name in source_names}
+    host_names = {"model.layers.0.self_attn", "model.layers.1.self_attn"}
+    indexer_names = {f"{name}.indexer" for name in host_names}
     layer_configs: dict[str, KVCacheLayerConfig] = {
         # Dense attention has no sparse cache role, so it stays on the device.
         "dense": full_layer(
@@ -209,7 +209,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
             )
         )
     }
-    for name in sorted(source_names):
+    for name in sorted(host_names):
         layer_configs[name] = full_layer(
             AttentionSpec(
                 block_size=16,
@@ -266,7 +266,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
     backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda _: [16])
     layers = {
         name: SimpleNamespace(get_attn_backend=lambda: backend)
-        for name in source_names | indexer_names
+        for name in host_names | indexer_names
     }
     layer_configs = resolve_hisparse_specs(config, layer_configs, layers)
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
@@ -279,16 +279,14 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
     assert cache_config.hisparse_host_num_blocks == 128
     assert cache_config.hisparse_host_block_stride == 4096
     (host_group,) = [g for g in cache_config.kv_cache_groups if g.host_resident]
-    assert set(host_group.layer_names) == source_names
+    assert set(host_group.layer_names) == host_names
     hot_groups = [
         group
         for group in cache_config.kv_cache_groups
         if group.manager_cls is HiSparseHotManager
     ]
     (hot_group,) = hot_groups
-    assert set(hot_group.layer_names) == {
-        f"{name}.hisparse_hot" for name in source_names
-    }
+    assert set(hot_group.layer_names) == {f"{name}.hisparse_hot" for name in host_names}
     # Both layers share five 16-token blocks for 35 selected rows plus LRU slack.
     assert hot_group.manager_config == HiSparseHotManager.config(blocks_per_request=5)
 
@@ -306,7 +304,7 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
 def test_hisparse_pool_must_fit_max_model_len(
     monkeypatch, max_model_len, num_gpu_blocks, ok
 ):
-    """The four layers share 32 resident and four hot blocks. The indexer needs
+    """The four layers share 32 device and four hot blocks. The indexer needs
     32 slabs at 8192 tokens (128 blocks, four per slab) or 103 at 32768
     (512 blocks, five per slab). The null slab adds one to each minimum."""
     monkeypatch.setattr(
@@ -346,11 +344,11 @@ def test_hisparse_pool_must_fit_max_model_len(
     config.model_config.hf_config.index_topk = 128
     config.cache_config.num_gpu_blocks_override = num_gpu_blocks
     config.cache_config.kv_cache_layout = "BLHNC"
-    # Workers report the resident/hot caches HiSparse derives.
+    # Workers report the device/hot caches HiSparse derives.
     specs |= {
         name: KVCacheLayerConfig(group.manager_config, spec)
         for group in get_hisparse_kv_cache_groups(config, specs) or []
-        if issubclass(group.manager_cls, (HiSparseResidentManager, HiSparseHotManager))
+        if issubclass(group.manager_cls, (HiSparseDeviceManager, HiSparseHotManager))
         for name, spec in group.kv_cache_specs.items()
     }
 
@@ -1923,6 +1921,36 @@ def test_unify_hybrid_promotes_manager_and_keeps_spec_class():
     assert promoted.manager_config == FullAttentionManager.config()
     assert type(promoted.spec) is type(swa_mla.spec) is MLAAttentionSpec
     assert promoted.spec == swa_mla.spec
+
+
+def test_unify_hybrid_rejects_same_step_hits_false():
+    """A sliding-window group with `same_step_hits=False` (Inkling's short conv)
+    cannot be promoted to `FullAttentionManager`: keeping every block does not
+    remove the single-launch read/write race, so disabling HMA must fail closed
+    rather than silently dropping `same_step_hits=False`."""
+    conv = sliding_window_layer(
+        new_kv_cache_spec(num_kv_heads=1, head_size=64, dtype=torch.bfloat16),
+        sliding_window=4,
+        same_step_hits=False,
+    )
+    layers = {
+        "full": new_kv_cache_layer(dtype=torch.bfloat16),
+        "swa": new_sliding_window_layer(sliding_window=1024, dtype=torch.bfloat16),
+        "conv": conv,
+    }
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+    with pytest.raises(ValueError, match="Failed to promote local KV cache specs"):
+        get_kv_cache_groups(vllm_config, layers)
+
+    # A model whose layers are all `same_step_hits=False` already shares one
+    # block table and keeps its `SlidingWindowManager` intact.
+    conv_only = {"conv_0": conv, "conv_1": conv}
+    groups = get_kv_cache_groups(vllm_config, conv_only)
+    assert len(groups) == 1
+    assert groups[0].manager_cls is SlidingWindowManager
+    assert isinstance(groups[0].manager_config.params, SlidingWindowManager.Params)
+    assert groups[0].manager_config.params.same_step_hits is False
 
 
 @pytest.mark.parametrize("use_override", [True, False])

@@ -502,7 +502,7 @@ def create_kv_cache_views(
 
 @dataclass(frozen=True, kw_only=True)
 class HiSparsePageSpec(KVCacheSpec):
-    """Raw pages HiSparse lays out itself (hot and GPU-resident caches)."""
+    """Raw pages HiSparse lays out itself (hot and device caches)."""
 
     requires_shared_block_stride: ClassVar[bool] = True
     page_size: int

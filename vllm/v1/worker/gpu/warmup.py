@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
@@ -85,7 +85,7 @@ def _run_step(
 
 
 @contextmanager
-def _fixed_draft_counts(model_runner: GPUModelRunner) -> Iterator[None]:
+def _fixed_draft_counts(model_runner: GPUModelRunner) -> Generator[None]:
     """Verify fixed draft counts: adaptive costs are calibrated during
     capture, after the warmups."""
     adaptive_verification = model_runner.adaptive_verification
@@ -414,7 +414,7 @@ def run_context_prefill_warmup(
 
 
 @contextmanager
-def _measure_sizing_step(model_runner: GPUModelRunner) -> Iterator[None]:
+def _measure_sizing_step(model_runner: GPUModelRunner) -> Generator[None]:
     """Record how far a sizing step grows torch's reservation from an emptied
     cache, as serving starts once the cache is sized. Unlike the allocated
     peak, this includes fragmentation, e.g. a large per-layer workspace that
