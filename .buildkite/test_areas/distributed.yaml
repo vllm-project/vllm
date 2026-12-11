@@ -778,6 +778,9 @@ steps:
       - tests/models/test_muse_spark_rocm_mono.py
       - tests/models/test_muse_spark_rocm_ulysses_sp.py
       - tests/models/test_muse_spark_rocm_fp8_dense.py
+      - vllm/models/ergo/
+      - tests/models/ergo/test_amd_moe.py
+      - tests/models/ergo/test_mega_moe.py
       - vllm/models/muse_spark/common/ops/fused_rmsnorm.py
       - vllm/models/muse_spark/common/layers.py
       - tests/v1/e2e/general/test_rocm_aiter_custom_ar.py
@@ -798,6 +801,7 @@ steps:
       - pytest -v -s tests/distributed/test_muse_spark_decode_moe.py
       - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'distributed(num_gpus=2)'
       - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=2)'
+      - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'distributed(num_gpus=2)'
 
 # Plain NCCL 2-GPU tests (no SM90/NVLink required).
 - label: ":nvidia: (L4) [Nightly] Distributed Features"

@@ -254,7 +254,7 @@ steps:
       - pytest -v -s tests/models/hy_v4/test_flash_decode_bench_config.py
       - pytest -v -s tests/models/hy_v4/test_flash_dp_config.py
       - pytest -v -s tests/models/test_dsv4_mono_decode.py
-      - pytest -v -s tests/models/ergo/test_amd_moe.py
+      - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
 
 - label: ":nvidia: (B200) Inkling"
   key: inkling-unit-tests-b200
