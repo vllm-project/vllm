@@ -597,6 +597,16 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         return True
 
     @override
+    def _check_shared_region_fits(self) -> bool:
+        # Tiering has no private-buffer fallback, so fail here rather than at the
+        # first GPU allocation after a failed registration. Count only this
+        # engine, since other DP engines may run on other nodes.
+        reason = self._host_registration_over_limit(num_engines=1)
+        if reason is not None:
+            raise ValueError(f"TieringOffloadingSpec: {reason}.")
+        return True
+
+    @override
     def _num_kv_copies(self) -> int:
         return super()._num_kv_copies() // self.config.canonical_kv_replicas
 

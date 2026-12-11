@@ -162,6 +162,15 @@ vllm serve <model> \
 
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
+## ROCm Host Memory Limit
+
+On ROCm, the amdgpu driver (amdkfd) charges every host memory registration against one node-wide limit of about `RAM - RAM/64 - 1.5 GiB`, once per registering process. With the replicated layout (MLA models under tensor parallelism), workers on each host share one copy of that host's share of `cpu_bytes_to_use` and every local worker registers that whole copy, so the per-host charge is `local_world_size` times that host's share (`world_size * cpu_bytes_to_use` on a single host). Otherwise each local worker registers only its own part (`CPUOffloadingSpec` gives every worker its own region, `TieringOffloadingSpec` registers each worker's slots), so the per-host charge is about that host's share of `cpu_bytes_to_use`. `TieringOffloadingSpec` with the canonical layout, or with slots that would leave less than 3 MiB of each row unregistered, has every local worker register the whole region instead.
+
+- `CPUOffloadingSpec` uses the shared host region, with one copy of replicated KV per host, when the per-host charge of all DP engines fits after leaving 10 GiB per local worker for its other host allocations, which share the same limit. Otherwise it allocates a private buffer per worker without deduplication and logs a warning with the largest `cpu_bytes_to_use` that fits. DP engines on other nodes are counted as if they shared this node.
+- `TieringOffloadingSpec` has no private-buffer fallback, so it fails at startup with that size when the per-host charge of its own engine does not fit. Several DP engines on one node can still exceed the limit together, which then fails during registration.
+- With several nodes, each node checks its own limit. `CPUOffloadingSpec` fails at startup when nodes with different RAM or `amdgpu.no_system_mem_limit` settings would size the CPU tier differently, and `TieringOffloadingSpec` fails on the nodes where it does not fit.
+- Booting with `amdgpu.no_system_mem_limit=1` lifts the limit, for every process on the node.
+
 ## `kv_connector_extra_config` Reference
 
 | Key | Required | Default | Scope | Notes |
