@@ -299,3 +299,27 @@ def test_instance_built_before_decoration_keeps_plain_call():
 
     torch.testing.assert_close(trainer_model(x), expected)
     assert len(calls) == 2
+
+
+def test_instance_built_after_decoration_outside_vllm_keeps_plain_call():
+    # Same setup as above, but the instance is built after the decoration
+    # without a vllm_config, e.g. a colocated trainer's model (#72201).
+    class Decoder(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(MLP_SIZE, MLP_SIZE)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
+
+    support_torch_compile(Decoder)
+
+    trainer_model = Decoder()
+    calls = []
+    trainer_model.register_forward_pre_hook(lambda module, args: calls.append(1))
+    trainer_model.register_forward_hook(lambda *args: calls.append(1))
+    x = torch.randn(2, MLP_SIZE)
+    expected = trainer_model(x)
+
+    torch.testing.assert_close(trainer_model(x), expected)
+    assert len(calls) == 4
