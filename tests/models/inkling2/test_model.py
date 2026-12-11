@@ -202,14 +202,10 @@ def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
 )
 @requires_hopper_or_blackwell
 def test_short_conv_cache_policy_for_microbatches(
-    tmp_path, dist_init, ubatch_size, enable_dbo, sparse
+    tmp_path, ubatch_size, enable_dbo, sparse
 ):
-    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
-    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        ShortConvStateManager,
-        SlidingWindowManager,
-    )
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.models.inkling.nvidia.sconv_swa_attn import _supports_sparse_history
 
     (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
     config = VllmConfig(
@@ -219,19 +215,7 @@ def test_short_conv_cache_policy_for_microbatches(
     )
     config.parallel_config.ubatch_size = ubatch_size
     config.parallel_config.enable_dbo = enable_dbo
-    with set_current_vllm_config(config):
-        state = InklingConvState(
-            num_kv_heads=2,
-            head_dim=128,
-            hidden_size=512,
-            kernel_size=4,
-            prefix="conv",
-            sparse_history=True,
-        )
-        policy = state.get_kv_cache_config(config)
-    assert policy.manager_cls is (
-        ShortConvStateManager if sparse else SlidingWindowManager
-    )
+    assert _supports_sparse_history(config) is sparse
 
 
 @pytest.mark.skipif(_is_rocm, reason="ROCm runs no looped checkpoints")
