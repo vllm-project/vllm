@@ -67,6 +67,8 @@ The aux output connector (`vllm/distributed/aux_output_connector/`) stores routi
 
 The scheduler holds the rows of every block it keeps in the GPU prefix cache, and, when a KV connector is configured, of blocks the connector may load back, up to the store capacity. It reuses a cached block only while it holds that block's rows and otherwise computes the block again, producing new rows. Positions before `routed_experts_prompt_start` need no rows: a request reuses cached KV up to that position even when their rows are gone. A KV connector hit that reaches past `routed_experts_prompt_start` is refused as a whole unless the engine holds the rows of every block it would load, and the engine logs a warning the first time this happens. To keep such hits, set `routed_experts_prompt_start` to the number of tokens whose rows the client already holds, or size `max_bytes` for the connector tier (see [Sizing `max_bytes`](#sizing-max_bytes)).
 
+When a hybrid model caches a prompt boundary inside a physical KV block, inline replay can reuse that boundary on a later turn if this engine holds every routing row in the tail. This also applies to attention blocks sharded across decode context-parallel ranks.
+
 ## Replica affinity
 
 A later turn of a session reuses its prefix only on the engine that holds the prefix's KV and rows. Sent to any other engine, the request computes the whole prefix again:

@@ -19,6 +19,9 @@ import torch
 import vllm.v1.core.kv_cache_manager as kv_cache_manager
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from vllm.config import KVTransferConfig, VllmConfig
+from vllm.distributed.aux_output_connector.connector import (
+    InlineAuxOutputSchedulerConnector,
+)
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_GPU,
@@ -5119,6 +5122,42 @@ def test_lookahead_checkpoint_has_available_hash(
     )
     _, hit_tokens, _ = manager.get_computed_blocks(replay)
     assert hit_tokens == expected_boundary
+
+
+def test_inline_routed_experts_reuse_dcp_prompt_tail():
+    config = _make_hybrid_kv_cache_config(16, 64, ["full", "mamba"])
+    config.prefix_cache_retention_interval = 0
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=512,
+        enable_caching=True,
+        dcp_world_size=4,
+        hash_block_size=16,
+        scheduler_block_size=64,
+    )
+    connector = InlineAuxOutputSchedulerConnector(manager, 16)
+    seed = make_request("seed", list(range(150)), 16, sha256)
+    for end in (144, 150):
+        chunk = end - seed.num_computed_tokens
+        assert manager.allocate_slots(seed, chunk) is not None
+        step = SchedulerOutput.make_empty()
+        step.num_scheduled_tokens[seed.request_id] = chunk
+        connector.build_connector_meta(step, {seed.request_id: seed})
+        seed.num_computed_tokens = end
+    seed.append_output_token_ids(5000)
+    connector.request_finished(seed)
+    manager.free(seed)
+    manager.new_step_starts()
+
+    reader = make_request("reader", [*seed.all_token_ids, *range(20)], 16, sha256)
+    _, hit, _ = manager.get_computed_blocks(reader, connector.max_cache_hit(reader))
+    assert hit == 144
+    meta = connector.build_connector_meta(SchedulerOutput.make_empty(), {})
+    assert list(meta.retained_block_hashes or ()) == seed.block_hashes[:9]
+    isolated = make_request(
+        "isolated", list(reader.all_token_ids), 16, sha256, cache_salt="other"
+    )
+    assert connector.max_cache_hit(isolated) == 0
 
 
 def test_hash_lookahead_hybrid_mamba_hits_partial_prompt_boundary():
