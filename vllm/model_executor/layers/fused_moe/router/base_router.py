@@ -66,6 +66,39 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         )
         tl.store(out_ids_ptr + offs, physical_id, mask=mask)
 
+    @triton.jit
+    def _eplb_k0_map_and_record_i32_kernel(
+        topk_ids_ptr,
+        logical_to_physical_ptr,
+        out_ids_ptr,
+        out_ptr,
+        record_enabled_ptr,
+        num_unpadded_tokens_ptr,
+        num_logical_experts,
+        out_size,
+        numel,
+        num_active_experts,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offs < numel
+        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=-1)
+        valid = mask & (expert_id >= 0) & (expert_id < num_logical_experts)
+        physical_id = tl.load(
+            logical_to_physical_ptr + tl.where(valid, expert_id, 0),
+            mask=valid,
+            other=-1,
+        )
+        tl.store(out_ids_ptr + offs, physical_id, mask=mask)
+        if tl.load(record_enabled_ptr) != 0:
+            record = valid & (physical_id >= 0) & (physical_id < out_size)
+            if num_unpadded_tokens_ptr is not None:
+                record &= (offs // num_active_experts) < tl.load(
+                    num_unpadded_tokens_ptr
+                )
+            tl.atomic_add(out_ptr + tl.where(record, physical_id, 0), 1, mask=record)
+
     def _eplb_map_and_record_triton(
         topk_ids: torch.Tensor,
         logical_to_physical_map: torch.Tensor,
@@ -74,24 +107,49 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         record_enabled: torch.Tensor,
         num_unpadded_tokens: torch.Tensor | None,
     ) -> torch.Tensor:
-        topk_ids_in = topk_ids.contiguous().to(dtype=torch.int32)
+        topk_ids_in = topk_ids
+        if topk_ids_in.dtype != torch.int32:
+            topk_ids_in = topk_ids_in.to(dtype=torch.int32)
+        if not topk_ids_in.is_contiguous():
+            topk_ids_in = topk_ids_in.contiguous()
         numel = topk_ids_in.numel()
         if numel == 0:
             return topk_ids
         num_active_experts = topk_ids_in.shape[-1]
         out_flat = torch.empty((numel,), device=topk_ids.device, dtype=topk_ids.dtype)
-        grid = lambda meta: (triton.cdiv(numel, meta["BLOCK_SIZE"]),)
         assert expert_load_view.is_contiguous()
+        l2p = (
+            logical_to_physical_map
+            if logical_to_physical_map.is_contiguous()
+            else logical_to_physical_map.contiguous()
+        )
+        map_slots = l2p.shape[1]
+        if map_slots == 1:
+            _eplb_k0_map_and_record_i32_kernel[(triton.cdiv(numel, 1024),)](
+                topk_ids_in,
+                l2p,
+                out_flat,
+                expert_load_view,
+                record_enabled,
+                num_unpadded_tokens,
+                logical_replica_count.shape[0],
+                expert_load_view.shape[0],
+                numel,
+                num_active_experts,
+                BLOCK_SIZE=1024,
+            )
+            return out_flat.reshape(topk_ids.shape)
+        grid = lambda meta: (triton.cdiv(numel, meta["BLOCK_SIZE"]),)
         _eplb_map_and_record_i32_kernel[grid](
             topk_ids_in,
             logical_replica_count.contiguous(),
-            logical_to_physical_map.contiguous(),
+            l2p,
             out_flat,
             expert_load_view,
             record_enabled,
             num_unpadded_tokens,
             logical_replica_count.shape[0],
-            logical_to_physical_map.shape[1],
+            map_slots,
             expert_load_view.shape[0],
             numel,
             num_active_experts,
@@ -168,6 +226,7 @@ class BaseRouter(FusedMoERouter):
         self.top_k = top_k
         self.global_num_experts = global_num_experts
         self.capture_fn: Callable[[torch.Tensor], None] | None = None
+        self._eplb_applied_in_routing: bool = False
 
     def set_capture_fn(self, capture_fn: Callable[[torch.Tensor], None] | None) -> None:
         """Set a capture callback for logical routed expert IDs."""
@@ -276,6 +335,7 @@ class BaseRouter(FusedMoERouter):
         self._validate_eplb_state()
 
         # Step 2: Compute routing (delegated to subclass)
+        self._eplb_applied_in_routing = False
         topk_weights, topk_ids = self._compute_routing(
             hidden_states, router_logits, topk_indices_dtype, input_ids=input_ids
         )
@@ -284,8 +344,9 @@ class BaseRouter(FusedMoERouter):
         if self.capture_fn is not None:
             self.capture_fn(topk_ids)
 
-        # Step 3: Apply EPLB mapping
-        topk_ids = self._apply_eplb_mapping(topk_ids)
+        # Step 3: Apply EPLB mapping (skip if fused inside custom routing kernel)
+        if not self._eplb_applied_in_routing:
+            topk_ids = self._apply_eplb_mapping(topk_ids)
 
         # Step 4: Convert indices dtype
         topk_ids = self._convert_indices_dtype(topk_ids, topk_indices_dtype)
