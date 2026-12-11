@@ -718,6 +718,10 @@ class EngineArgs:
     enable_prefill_hold: bool = SchedulerConfig.enable_prefill_hold
     prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
     prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
+    reserved_priority_slots: int = SchedulerConfig.reserved_priority_slots
+    low_priority_prefill_tokens_per_step: int = (
+        SchedulerConfig.low_priority_prefill_tokens_per_step
+    )
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
@@ -1874,6 +1878,14 @@ class EngineArgs:
             **scheduler_kwargs["prefill_hold_max_wait"],
         )
         scheduler_group.add_argument(
+            "--reserved-priority-slots",
+            **scheduler_kwargs["reserved_priority_slots"],
+        )
+        scheduler_group.add_argument(
+            "--low-priority-prefill-tokens-per-step",
+            **scheduler_kwargs["low_priority_prefill_tokens_per_step"],
+        )
+        scheduler_group.add_argument(
             "--cache-aware-admission-window",
             **scheduler_kwargs["cache_aware_admission_window"],
         )
@@ -2780,6 +2792,10 @@ class EngineArgs:
             enable_prefill_hold=self.enable_prefill_hold,
             prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
             prefill_hold_max_wait=self.prefill_hold_max_wait,
+            reserved_priority_slots=self.reserved_priority_slots,
+            low_priority_prefill_tokens_per_step=(
+                self.low_priority_prefill_tokens_per_step
+            ),
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
