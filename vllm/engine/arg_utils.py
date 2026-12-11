@@ -46,6 +46,7 @@ from vllm.config import (
     EncoderCacheManagerConfig,
     EngramConfig,
     EPLBConfig,
+    ExpertReplicaConfig,
     FaultToleranceConfig,
     KernelConfig,
     KVEventsConfig,
@@ -574,6 +575,9 @@ class EngineArgs:
     expert_placement_strategy: ExpertPlacementStrategy = (
         ParallelConfig.expert_placement_strategy
     )
+    expert_replica_config: ExpertReplicaConfig = get_field(
+        ParallelConfig, "expert_replica_config"
+    )
     _api_process_count: int = ParallelConfig._api_process_count
     _api_process_rank: int = ParallelConfig._api_process_rank
     max_parallel_loading_workers: int | None = (
@@ -918,6 +922,10 @@ class EngineArgs:
             self.ec_manager_config = EncoderCacheManagerConfig(**self.ec_manager_config)
         if isinstance(self.eplb_config, dict):
             self.eplb_config = EPLBConfig(**self.eplb_config)
+        if isinstance(self.expert_replica_config, dict):
+            self.expert_replica_config = ExpertReplicaConfig(
+                **self.expert_replica_config
+            )
         if isinstance(self.weight_transfer_config, dict):
             self.weight_transfer_config = WeightTransferConfig(
                 **self.weight_transfer_config
@@ -1393,6 +1401,9 @@ class EngineArgs:
         parallel_group.add_argument(
             "--expert-placement-strategy",
             **parallel_kwargs["expert_placement_strategy"],
+        )
+        parallel_group.add_argument(
+            "--expert-replica-config", **parallel_kwargs["expert_replica_config"]
         )
 
         parallel_group.add_argument(
@@ -2690,6 +2701,7 @@ class EngineArgs:
             enable_eplb=self.enable_eplb,
             eplb_config=self.eplb_config,
             expert_placement_strategy=self.expert_placement_strategy,
+            expert_replica_config=self.expert_replica_config,
             max_parallel_loading_workers=self.max_parallel_loading_workers,
             disable_custom_all_reduce=self.disable_custom_all_reduce,
             ray_workers_use_nsight=self.ray_workers_use_nsight,
