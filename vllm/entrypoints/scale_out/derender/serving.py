@@ -30,7 +30,9 @@ from ..token_in_token_out.protocol import (
     DerenderCompletionRequest,
     DerenderCompletionStreamRequest,
     DerenderStreamState,
+    GenerateTokensChoice,
     GenerateTokensResponse,
+    GenerateTokensStreamChoice,
     GenerateTokensStreamResponse,
     MultiModalFeatures,
 )
@@ -91,32 +93,8 @@ class ServingDerender(BaseServing):
                 )
 
             for choice in gen.choices:
-                if choice.token_ids and len(choice.token_ids) > max_model_len:
-                    return self.create_error_response(
-                        f"token_ids length ({len(choice.token_ids)}) in "
-                        f"choice {choice.index} exceeds "
-                        f"max_model_len ({max_model_len})."
-                    )
-                if choice.logprobs and choice.logprobs.content:
-                    if len(choice.logprobs.content) > max_model_len:
-                        return self.create_error_response(
-                            f"logprobs.content length "
-                            f"({len(choice.logprobs.content)}) in "
-                            f"choice {choice.index} exceeds "
-                            f"max_model_len ({max_model_len})."
-                        )
-                    for entry in choice.logprobs.content:
-                        if (
-                            max_logprobs >= 0
-                            and entry.top_logprobs
-                            and len(entry.top_logprobs) > max_logprobs
-                        ):
-                            return self.create_error_response(
-                                f"top_logprobs count "
-                                f"({len(entry.top_logprobs)}) in "
-                                f"choice {choice.index} exceeds "
-                                f"max_logprobs ({max_logprobs})."
-                            )
+                if error := self._validate_choice_bounds(choice, max_logprobs):
+                    return error
 
             if gen.prompt_logprobs and len(gen.prompt_logprobs) > max_model_len:
                 return self.create_error_response(
@@ -127,52 +105,61 @@ class ServingDerender(BaseServing):
 
         return None
 
-    def _validate_stream_chunk_bounds(
+    def _validate_choice_bounds(
         self,
-        chunk: GenerateTokensStreamResponse,
-        logprob_token_ids: list[int] | None = None,
+        choice: GenerateTokensChoice | GenerateTokensStreamChoice,
+        max_logprobs: int,
+        *,
+        streaming: bool = False,
     ) -> ErrorResponse | None:
-        if error := self._validate_prompt_token_ids([chunk.prompt_token_ids]):
-            return error
-
-        if len(chunk.choices) > 1:
-            return self.create_error_response(
-                "streaming derender expects at most one choice per chunk "
-                f"(got {len(chunk.choices)})."
-            )
-        if not chunk.choices:
-            return None
-
-        choice = chunk.choices[0]
-        num_tokens = len(choice.token_ids) if choice.token_ids is not None else 0
         max_model_len = self.model_config.max_model_len
+        num_tokens = len(choice.token_ids) if choice.token_ids is not None else 0
         if num_tokens > max_model_len:
             return self.create_error_response(
-                f"token_ids length ({num_tokens}) exceeds max_model_len "
-                f"({max_model_len})."
+                f"token_ids length ({num_tokens}) in choice {choice.index} "
+                f"exceeds max_model_len ({max_model_len})."
             )
 
         content = choice.logprobs.content if choice.logprobs is not None else None
         if not content:
             return None
-        if len(content) > num_tokens:
+        if len(content) > max_model_len:
+            return self.create_error_response(
+                f"logprobs.content length ({len(content)}) in choice "
+                f"{choice.index} exceeds max_model_len ({max_model_len})."
+            )
+        if streaming and len(content) > num_tokens:
             return self.create_error_response(
                 f"logprobs.content length ({len(content)}) exceeds token_ids "
                 f"length ({num_tokens})."
             )
 
-        max_logprobs = self.model_config.max_logprobs
-        if logprob_token_ids:
-            max_logprobs = min(len(logprob_token_ids), MAX_LOGPROB_TOKEN_IDS)
         max_candidates = self.model_config.get_vocab_size()
         if max_logprobs >= 0:
-            # The sampled token can be outside the top k or the requested IDs.
-            max_candidates = min(max_candidates, max_logprobs + 1)
+            # Generate can also return exact token-ID candidates and the sampled token.
+            max_candidates = min(
+                max_candidates, max(max_logprobs, MAX_LOGPROB_TOKEN_IDS) + 1
+            )
         if any(len(entry.top_logprobs) > max_candidates for entry in content):
             return self.create_error_response(
                 f"top_logprobs count exceeds the per-token limit ({max_candidates})."
             )
 
+        return None
+
+    def _validate_stream_chunk_bounds(
+        self,
+        chunk: GenerateTokensStreamResponse,
+    ) -> ErrorResponse | None:
+        if len(chunk.choices) > 1:
+            return self.create_error_response(
+                "streaming derender expects at most one choice per chunk "
+                f"(got {len(chunk.choices)})."
+            )
+        if chunk.choices:
+            return self._validate_choice_bounds(
+                chunk.choices[0], self.model_config.max_logprobs, streaming=True
+            )
         return None
 
     def _validate_prompt_token_ids(
@@ -384,10 +371,11 @@ class ServingDerender(BaseServing):
                 "reasoning content as plain content."
             )
 
-        if error := self._validate_stream_chunk_bounds(
-            request.generate_chunk,
-            request.chat_request.logprob_token_ids if request.chat_request else None,
+        if error := self._validate_prompt_token_ids(
+            [request.prompt_token_ids, request.generate_chunk.prompt_token_ids]
         ):
+            return error
+        if error := self._validate_stream_chunk_bounds(request.generate_chunk):
             return error
 
         prompt_ids = request.prompt_token_ids
@@ -463,26 +451,12 @@ class ServingDerender(BaseServing):
         if request.completion_request is not None and request.completion_request.stop:
             return self.create_error_response(_STREAM_STOP_STRINGS_ERROR)
 
-        prompt_ids_error = self._validate_prompt_token_ids([request.prompt_token_ids])
-        if prompt_ids_error is not None:
-            return prompt_ids_error
-
-        if error := self._validate_stream_chunk_bounds(
-            request.generate_chunk,
-            request.completion_request.logprob_token_ids
-            if request.completion_request
-            else None,
+        if error := self._validate_prompt_token_ids(
+            [request.prompt_token_ids, request.generate_chunk.prompt_token_ids]
         ):
             return error
-
-        if request.stream_state is not None:
-            prior_len = len(request.stream_state.output_token_ids)
-            max_model_len = self.model_config.max_model_len
-            if prior_len > max_model_len:
-                return self.create_error_response(
-                    f"output_token_ids length ({prior_len}) exceeds max_model_len "
-                    f"({max_model_len})."
-                )
+        if error := self._validate_stream_chunk_bounds(request.generate_chunk):
+            return error
 
         model_name = request.model or self.models.model_name()
         try:
