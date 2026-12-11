@@ -37,7 +37,7 @@ def tokenizer():
 def _make_generate_response(
     token_ids: list[int] | None,
     request_id: str = "chatcmpl-test-id",
-    finish_reason: str = "stop",
+    finish_reason: str | None = "stop",
     logprobs: dict | None = None,
     prompt_logprobs: list | None = None,
     kv_transfer_params: dict | None = None,
@@ -456,9 +456,9 @@ async def test_derender_completion_stream_leaves_out_stop_token(tokenizer):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("return_weight_versions", [None, False, True])
-@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("mode", ["non-streaming", "streaming", "finish-only"])
 async def test_derender_completion_preserves_requested_weight_versions(
-    tokenizer, return_weight_versions, stream
+    tokenizer, return_weight_versions, mode
 ):
     derenderer = _make_derenderer(tokenizer)
     request = (
@@ -468,17 +468,27 @@ async def test_derender_completion_preserves_requested_weight_versions(
             model=MODEL_NAME, prompt="Hi", return_weight_versions=return_weight_versions
         )
     )
-    span = WeightVersionSpan(version="step-10", start=0, end=2)
-    payload = _make_generate_response(
-        tokenizer.encode("Hello world", add_special_tokens=False)
-    )
+    token_ids = tokenizer.encode("Hello world", add_special_tokens=False)
+    span = WeightVersionSpan(version="step-10", start=0, end=len(token_ids))
+    payload = _make_generate_response([] if mode == "finish-only" else token_ids)
     payload["choices"][0]["weight_versions"] = [
         {"version": span.version, "start": span.start, "end": span.end}
     ]
-    if stream:
+    state = None
+    if mode == "finish-only":
+        token_chunk = _make_generate_response(token_ids, finish_reason=None)
+        response, state = await derenderer.derender_completion_stream(
+            MODEL_NAME,
+            GenerateTokensStreamResponse.model_validate(token_chunk),
+            completion_request=request,
+        )
+        assert response.choices[0].weight_versions is None
+
+    if mode != "non-streaming":
         response, _ = await derenderer.derender_completion_stream(
             MODEL_NAME,
             GenerateTokensStreamResponse.model_validate(payload),
+            state=state,
             completion_request=request,
         )
         choices = response.choices
