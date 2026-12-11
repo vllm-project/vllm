@@ -532,6 +532,10 @@ _MULTIMODAL_MODELS = {
         "llava_onevision",
         "LlavaOnevisionForConditionalGeneration",
     ),
+    "LlavaOnevision2_5ForConditionalGeneration": (
+        "llava_onevision2_5",
+        "LlavaOnevision2_5ForConditionalGeneration",
+    ),
     "LlavaOnevision2ForConditionalGeneration": (
         "llava_onevision2",
         "LlavaOnevision2ForConditionalGeneration",
