@@ -40,10 +40,10 @@ new, reading vLLM's KV records and weights as loaded.
   (`MonoBuild.tuned_front`), and so does the FFN seam of K2 and of the FFN
   launch (`MonoBuild.tuned_seam`, on the generic layout). `MonoBuild.generic`
   builds the generic code for them too: the numerics test's bit-for-bit
-  reference. A TP4 ratio-2 target layer at up to 24 rows
+  reference. A TP4 / TP8 ratio-2 target layer at up to 24 rows
   (`MonoBuild.tp4_tuned`) also moves tag-free peer words and runs a shorter
   chain in front of the MoE; the FFN seam's tag-free words
-  (`MonoBuild.dense_seam`) serve every TP4 layer at up to 24 rows.
+  (`MonoBuild.dense_seam`) serve every TP4 / TP8 layer at up to 24 rows.
 - gfx942's fast build (`MonoBuild.fast`): at TP8 on an MI300X (304 compute
   units), K2 runs one CTA a CU (`arch.k2_ctas`) and the whole
   layers take paths built for that grid: the attention all-reduce as a
@@ -112,10 +112,13 @@ step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units
   (value, tag) pairs. Every rank runs the same launches, so the epochs agree;
   peer regions alternate by epoch parity, and a rank cannot run two steps ahead
   of a peer (each step's reduce waits on every rank's push).
-  The TP4 tuned build's two all-gathers (FFN seam, MoE) push tag-free words
-  instead (`common/sync.py`, `dense_put`), in regions past the tagged ones.
+  The TP4 / TP8 tuned builds' two all-gathers (FFN seam, MoE) push tag-free
+  words instead (`common/sync.py`, `dense_put`), in regions past the tagged
+  ones. A tag-free wait gives up after `DENSE_SPIN_LIMIT` (2^31 - 1)
+  back-to-back re-polls, minutes, and sets a sticky error word that the runner
+  asserts is 0 once a step.
   gfx942's fast build keeps its reduce-scatter and all-gather regions there
-  (`layer.rsag_shift`).
+  (`layer.rsag_shift`) and no tag-free words.
 
 ## DSpark draft head and glue (outside the layer launches)
 
