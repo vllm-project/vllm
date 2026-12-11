@@ -274,13 +274,15 @@ steps:
       source_file_dependencies:
       - tests/models/test_deepseek_v4_vl_rocm.py
       - tests/models/test_deepseek_v4_aiter_mega_moe.py
-      - tests/models/deepseek_v41/amd/test_expert_placement.py
+      - tests/models/deepseek_v41/amd/
       - vllm/models/deepseek_v4/amd/
       - vllm/models/deepseek_v41/amd/expert_counts.py
       - vllm/models/deepseek_v41/amd/expert_placement_plan.py
       - vllm/distributed/eplb/plans/
       - vllm/distributed/eplb/initial_placement.py
       - vllm/models/deepseek_v4/common/
+      - vllm/models/deepseek_v41/amd/
+      - vllm/model_executor/amd_kernels_routes.py
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/layers/activation.py
       - vllm/model_executor/layers/linear.py
@@ -295,6 +297,7 @@ steps:
       # Pin the tested BF16 Triton routing and shared-expert path before imports.
       - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s tests/models/test_deepseek_v4_vl_rocm.py
       - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
 
 # Own job so mHC never shares a process with FlashInfer's import-time
@@ -1425,6 +1428,8 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - csrc/moe/
       - csrc/rocm/
@@ -1440,6 +1445,25 @@ steps:
       - vllm/utils/torch_utils.py
       - vllm/platforms/
       - vllm/_aiter_ops.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/custom_all_reduce.cu
+      - csrc/custom_all_reduce.cuh
+      - csrc/custom_collective_common.cuh
+      - csrc/dispatch_utils.h
+      - csrc/quantization/fused_kernels/fused_silu_mul_block_quant.cu
+      - csrc/quantization/fused_kernels/quant_conversions.cuh
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cu
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/quantization/w8a8/fp8/per_token_group_quant.cu
+      - csrc/torch_utils.h
 
 - label: ":nvidia: (B200) FusedMoE Layer Kernels"
   key: kernels-fusedmoe-layer-test-2-b200s
@@ -1472,6 +1496,8 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - tests/kernels/moe/test_mori_moe.py
       - tests/kernels/moe/test_mori_mxfp8_dispatch.py
@@ -1491,6 +1517,16 @@ steps:
       - vllm/platforms/
       - vllm/_aiter_ops.py
       - requirements/test/rocm.txt
+      - csrc/core/
+      - csrc/cub_helpers.h
+      - csrc/dispatch_utils.h
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cu
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/torch_utils.h
       # Same-node MoRI/AITER BF16 and per-token/channel FP8, plus the MXFP8
       # dispatch selection for AITER's gfx950-only MXFP4 experts. TODO: the
       # DeepEP v2 FlashInfer backend matrix has no direct AMD implementation.
