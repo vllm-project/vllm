@@ -37,7 +37,9 @@ from vllm.model_executor.model_loader.reload import direct, finish_reload, start
 from vllm.model_executor.model_loader.reload.direct import (
     begin_direct_reload,
     direct_reload_enabled,
+    direct_reload_loaded_params,
     finish_direct_reload,
+    mark_loaded,
     record_checkpoint_layout,
     reloads_directly,
     track_loaded_params,
@@ -377,6 +379,32 @@ class TestUnsent:
         with pytest.raises(RuntimeError, match="attn.kv_b.weight"):
             finish_direct_reload(model, _MODEL_CONFIG, _DEVICE)
 
+    def test_failed_first_update_after_dummy_start_does_not_set_required(
+        self, monkeypatch
+    ):
+        with _DEVICE:
+            model = _ToyModel()
+        track_loaded_params(model)
+        process_weights_after_loading(model, _MODEL_CONFIG, _DEVICE)
+
+        def fail(layer):
+            raise ValueError("boom")
+
+        orig_fn = model.proj.quant_method.fn
+        monkeypatch.setattr(model.proj.quant_method, "fn", fail)
+        begin_direct_reload(model)
+        model.load_weights(list(_checkpoint().items())[:1])
+        with pytest.raises(ValueError, match="boom"):
+            finish_direct_reload(model, _MODEL_CONFIG, _DEVICE)
+
+        monkeypatch.setattr(model.proj.quant_method, "fn", orig_fn)
+        _reload(model, _checkpoint())
+        _assert_same(_state(model), _state(_cold_start(_checkpoint())))
+        begin_direct_reload(model)
+        model.load_weights(list(_checkpoint().items())[:1])
+        with pytest.raises(RuntimeError, match="proj.weight"):
+            finish_direct_reload(model, _MODEL_CONFIG, _DEVICE)
+
     def test_tensor_without_post_processing_keeps_its_bytes(self):
         # a frozen table the trainer does not send (Engram, an n-gram
         # embedding), kept by level 2 sleep: its module has no post-load
@@ -396,6 +424,43 @@ class TestUnsent:
         _assert_same(after, before, names=["attn.kv_b.weight"], addresses=True)
         expected = dict(new, **{"attn.kv_b.weight": old["attn.kv_b.weight"]})
         _assert_same(after, _state(_cold_start(expected)))
+
+    def test_loaded_params_exposed_only_during_finish(self, monkeypatch):
+        model = _cold_start(_checkpoint())
+        assert direct_reload_loaded_params() is None
+        seen: list[frozenset[torch.nn.Parameter] | None] = []
+        orig_fn = model.proj.quant_method.fn
+
+        def record_then_run(layer):
+            seen.append(direct_reload_loaded_params())
+            orig_fn(layer)
+
+        monkeypatch.setattr(model.proj.quant_method, "fn", record_then_run)
+        sent = {n: t for n, t in _checkpoint(1.01).items() if n != "attn.kv_b.weight"}
+        config = SimpleNamespace(
+            **vars(_MODEL_CONFIG), sleep_preserve_parameter_names=["attn.kv_b.*"]
+        )
+        begin_direct_reload(model)
+        # Mix ordinary load_weights and mark_loaded (as load_planned uses).
+        model.load_weights([(n, t) for n, t in sent.items() if n != "proj.weight"])
+        model.proj.weight.data.copy_(sent["proj.weight"])
+        mark_loaded(model, "proj.weight")
+        finish_direct_reload(model, config, _DEVICE)
+        assert direct_reload_loaded_params() is None
+        assert len(seen) == 1 and seen[0] is not None
+        assert model.proj.weight in seen[0]
+        assert model.attn.kv_b.weight not in seen[0]
+
+        def fail(layer):
+            assert direct_reload_loaded_params() is not None
+            raise ValueError("boom")
+
+        monkeypatch.setattr(model.proj.quant_method, "fn", fail)
+        begin_direct_reload(model)
+        model.load_weights(_checkpoint(1.01).items())
+        with pytest.raises(ValueError, match="boom"):
+            finish_direct_reload(model, _MODEL_CONFIG, _DEVICE)
+        assert direct_reload_loaded_params() is None
 
 
 class TestRefusals:

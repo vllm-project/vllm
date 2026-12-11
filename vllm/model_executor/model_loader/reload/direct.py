@@ -24,6 +24,7 @@ owner's `begin`.
 
 import weakref
 from collections.abc import Iterator
+from contextvars import ContextVar
 from fnmatch import fnmatchcase
 
 import torch
@@ -43,6 +44,7 @@ __all__ = [
     "begin_direct_reload",
     "direct_reload_active",
     "direct_reload_enabled",
+    "direct_reload_loaded_params",
     "direct_reload_refusal",
     "finish_direct_reload",
     "loadable_tensors",
@@ -125,9 +127,21 @@ def reloads_directly(model: torch.nn.Module) -> bool:
     return hasattr(model, "_ckpt_param_names")
 
 
+_direct_reload_loaded: ContextVar[frozenset[torch.nn.Parameter] | None] = ContextVar(
+    "direct_reload_loaded", default=None
+)
+
+
 def direct_reload_active(model: torch.nn.Module) -> bool:
     """Whether `model` is between `begin_direct_reload` and its finish."""
     return getattr(model, "_direct_reload_begun", False)
+
+
+def direct_reload_loaded_params() -> frozenset[torch.nn.Parameter] | None:
+    """Parameters delivered by the direct reload currently finishing, or
+    `None` outside `finish_direct_reload` (or when `load_weights` does not
+    report loaded names)."""
+    return _direct_reload_loaded.get()
 
 
 def _layout(t: torch.Tensor) -> tuple:
@@ -182,20 +196,24 @@ def mark_loaded(model: torch.nn.Module, name: str) -> None:
         names.add(name)
 
 
-def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) -> None:
+def _check_update_complete(
+    model: torch.nn.Module, model_config: ModelConfig
+) -> tuple[frozenset[torch.nn.Parameter] | None, set[str] | None]:
     """Raise unless the update loaded every parameter cold start loaded, except
     tensors owned by another model and those level 2 sleep preserves.
     `load_weights` reports parameter names, whatever checkpoint names fed
     them (fused or per-expert); a tied parameter counts under either name."""
     loaded = model.__dict__.pop("_loaded_params", None)
     required = model.__dict__.get("_required_params")
-    if loaded is None or required is None:  # the model does not report loads
-        return
-    if not required:  # dummy start: the first update sets what is required
-        model._required_params = loaded
-        return
-    preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
+    if loaded is None:  # the model does not report loads
+        return None, None
     params = dict(model.named_parameters(remove_duplicate=False))
+    delivered = frozenset(p for n in loaded if (p := params.get(n)) is not None)
+    if required is None:  # cold start did not track loads
+        return delivered, None
+    if not required:  # dummy start: the first successful update sets what is required
+        return delivered, loaded
+    preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
     covered = {params.get(n, n) for n in loaded}
     # A drafter can adopt the target's embeddings and head after cold start.
     # Only a checkpoint tensor with a known, different owner is exempt.
@@ -217,6 +235,7 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
             f"cold start loaded (e.g. {missing[:8]}); every update must resend "
             "them, start a new full update"
         )
+    return delivered, None
 
 
 def _module_refusal(model: torch.nn.Module) -> str | None:
@@ -390,7 +409,7 @@ def finish_direct_reload(
         raise RuntimeError(
             "direct reload: finish without a begin; start a new full update"
         )
-    _check_update_complete(model, model_config)
+    delivered, first_required = _check_update_complete(model, model_config)
     if device.type != "cpu":
         torch.accelerator.synchronize()  # engines may write on other streams
 
@@ -401,4 +420,10 @@ def finish_direct_reload(
         if isinstance(getattr(module, "quant_method", None), QuantizeMethodBase):
             module.__dict__.pop("_already_called_process_weights_after_loading", None)
 
-    process_weights_after_loading(model, model_config, device)
+    token = _direct_reload_loaded.set(delivered)
+    try:
+        process_weights_after_loading(model, model_config, device)
+    finally:
+        _direct_reload_loaded.reset(token)
+    if first_required is not None:
+        model._required_params = first_required
