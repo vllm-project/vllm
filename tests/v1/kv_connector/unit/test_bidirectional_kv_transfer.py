@@ -709,20 +709,20 @@ def test_no_double_read_blocks_after_reschedule():
     assert_scheduler_empty(scheduler)
 
 
-def test_remote_num_tokens_bounded_by_blocks():
-    """Edge case 2: D-node request_finished must return
-    remote_num_tokens <= len(remote_block_ids) * block_size.
-    request.num_tokens includes the last sampled token which has no KV
-    in the cache, so remote_num_tokens must use num_computed_tokens."""
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_d_node_exports_only_processed_tokens(async_scheduling: bool):
+    """A pending decode step must not export an extra KV block past EOS."""
     vllm_config = create_vllm_config(
         kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG,
     )
+    vllm_config.scheduler_config.async_scheduling = async_scheduling
     scheduler = create_scheduler(vllm_config)
     BS = vllm_config.cache_config.block_size
     req = create_request(
         request_id=501,
         block_size=BS,
-        num_tokens=int(BS * 2.5),
+        num_tokens=2 * BS,
+        num_remote_blocks=2,
         do_remote_prefill=True,
     )
     scheduler.add_request(req)
@@ -732,18 +732,16 @@ def test_remote_num_tokens_bounded_by_blocks():
         so, create_model_runner_output(reqs=[], finished_recving={req_id})
     )
     so = scheduler.schedule()
+    if async_scheduling:
+        ahead = scheduler.schedule()
+        assert ahead.num_scheduled_tokens[req_id] == 1
     eco = scheduler.update_from_output(
         so, create_model_runner_output(reqs=[req], use_eos=True)
     )
     kv = eco[0].outputs[0].kv_transfer_params
     assert kv is not None
-    total_blocks = sum(len(g) for g in kv["remote_block_ids"])
-    max_tokens_in_blocks = total_blocks * BS
-    assert kv["remote_num_tokens"] <= max_tokens_in_blocks, (
-        f"remote_num_tokens ({kv['remote_num_tokens']}) exceeds "
-        f"block capacity ({max_tokens_in_blocks})"
-    )
-    assert kv["remote_num_tokens"] > 0
+    assert kv["remote_num_tokens"] == 2 * BS
+    assert len(kv["remote_block_ids"][0]) == 2
 
 
 def test_kv_recompute_threshold_skips_small_transfer():
