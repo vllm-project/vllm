@@ -28,6 +28,7 @@ used for classification and routing.
 | `D3ForSequenceClassification`           | T + I + V                             | `D3Strategy`                   | `classify`       | Linear (`score`)  | `vllm-sr/d3`, `vllm-sr/d3-mini`, etc.    |
 | `Gemma4ForConditionalGeneration`        | T + I<sup>+</sup> + V + A<sup>*</sup> | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-E2B-it`, etc.            |
 | `Gemma4UnifiedForConditionalGeneration` | T + I<sup>+</sup> + V + A             | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-12B-it`, etc.            |
+| `KarpoForTokenClassification`           | T + I                                 | `KarpoStrategy`                | `token_classify` | `score` (FP32)    | `MachinePulseAI/karpo-decision-9B`       |
 | `Lfm2VlForConditionalGeneration`        | T + I<sup>+</sup>                     | `LiquidStrategy`               | `generate`       | N/A               | `LiquidAI/d1-3B`                         |
 | `Qwen3_5ForConditionalGeneration`       | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-0.8B`, etc.                |
 | `Qwen3_5MoeForConditionalGeneration`    | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-35B-A3B`, etc.             |
@@ -543,3 +544,55 @@ layout the checkpoint's `config.json` names under the same key, which
   tokens. Lengths that are not two or more positive integers return 400, as
   does any `segment_lengths` on a server that does not run packed reads.
   Lengths that do not sum to the prompt length are read as a plain prompt.
+
+## Karpo Decision
+
+`MachinePulseAI/karpo-decision-9B` uses a Qwen3.5 dense backbone and a separate
+FP32 readout. vLLM recognizes its `decision_config.json` and reads every
+question at its `<|fim_suffix|>` marker. Full-attention layers are bidirectional;
+linear-attention layers remain causal. The model returns probabilities without
+generating answer tokens.
+
+```bash
+vllm serve MachinePulseAI/karpo-decision-9B \
+  --runner pooling --dtype bfloat16 --max-model-len 32768 \
+  --no-enable-prefix-caching --no-enable-chunked-prefill
+```
+
+```bash
+curl http://localhost:8000/v1/systemone \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "MachinePulseAI/karpo-decision-9B",
+    "state": "The parcel arrived damaged and the customer has a receipt.",
+    "questions": {
+      "route": {
+        "type": "choice",
+        "instructions": "Which team should handle this request?",
+        "criteria": {"returns": "Damaged deliveries", "billing": "Payments"}
+      },
+      "receipt": {"type": "noul", "instructions": "Is there a receipt?"}
+    }
+  }'
+```
+
+Each request accepts up to 64 questions. The normal read groups them into one
+sequence. If it exceeds
+`max_model_len`, the questions are split recursively while retaining the complete
+state and images in each part. An individual question that does not fit is
+rejected before any part runs. Each choice can have up to 255 options; no
+knockout rounds are needed. Input usage counts every part once.
+
+For images, use the System One endpoint's top-level `images` list of URLs or data
+URLs and remove `state.viewport_screenshot`. The native `/v1/decisions` endpoint
+supports text with its existing request format. Video, inline image assets,
+request-level prompt overrides, and LoRA are not supported by this strategy.
+Responses follow vLLM's confidence convention (the winning probability), rather
+than the reference server's chance-adjusted confidence. Compare option
+probabilities when validating against the reference.
+
+For offline inference, call `LLM.encode` with `pooling_task="token_classify"`
+and `PoolingParams(step_tag_id=marker_id, use_activation=False)`, using the
+checkpoint's joint prompt and its tokenizer's marker ID. Each output is a
+`number_of_questions × 255` tensor of raw code logits. Apply the checkpoint's
+per-type temperature and softmax over each question's own options.

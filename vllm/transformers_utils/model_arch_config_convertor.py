@@ -661,6 +661,17 @@ class Qwen3_5ModelArchConfigConvertor(ModelArchConfigConvertorBase):
                 hf_config.joint_head_config = get_hf_file_to_dict(
                     "joint_head_config.json", model_path, revision
                 )
+            elif (
+                model_path
+                and (
+                    decision := get_hf_file_to_dict(
+                        "decision_config.json", model_path, revision
+                    )
+                )
+                and decision.get("template") == "karpo-joint-preview-v1"
+            ):
+                hf_config.architectures = ["KarpoForTokenClassification"]
+                hf_config.decision_config = decision
             elif getattr(hf_config, "modeling_overrides", None) is not None:
                 hf_config.architectures = ["Qwen3_5ForSlotDecision"]
         elif getattr(hf_config, "architectures", None) == ["Qwen3_5Model"]:
