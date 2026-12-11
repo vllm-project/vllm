@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import pytest
 
 from vllm.benchmarks.sweep import serve as sweep_serve
 from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
+from vllm.benchmarks.sweep.server import ServerProcess
 
 
 class TestParameterSweepItem:
@@ -250,33 +252,43 @@ class TestParameterSweepItemKeyNormalization:
         assert any("compilation-config.some_nested_param" in arg for arg in cmd)
 
 
-def test_run_comb_excludes_warmup_from_measured_results(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-):
-    calls: list[tuple[int, int, str]] = []
+@pytest.fixture
+def benchmark_command(tmp_path):
+    script = tmp_path / "benchmark.py"
+    events = tmp_path / "events.jsonl"
+    script.write_text(
+        """
+import argparse
+import json
+from pathlib import Path
 
-    def fake_run_benchmark(
-        server,
-        bench_cmd,
-        *,
-        serve_overrides,
-        bench_overrides,
-        run_number,
-        output_path,
-        dry_run,
-    ):
-        calls.append(
-            (run_number, int(bench_overrides["num_prompts"]), output_path.name)
-        )
-        return {"run_number": run_number}
+parser = argparse.ArgumentParser()
+parser.add_argument("--events")
+parser.add_argument("--num-prompts", type=int)
+parser.add_argument("--result-dir")
+parser.add_argument("--result-filename")
+parser.add_argument("--fail-first", action="store_true")
+args, _ = parser.parse_known_args()
+with Path(args.events).open("a") as f:
+    f.write(json.dumps([args.result_filename, args.num_prompts]) + "\\n")
+if args.fail_first and args.result_filename == "run=0.json":
+    raise SystemExit(1)
+result = Path(args.result_dir) / args.result_filename
+result.write_text(json.dumps({"completed": args.num_prompts}))
+"""
+    )
+    server = ServerProcess(
+        [sys.executable], [sys.executable, "-c", "pass"], show_stdout=True
+    )
+    return server, [sys.executable, str(script), "--events", str(events)], events
 
-    monkeypatch.setattr(sweep_serve, "run_benchmark", fake_run_benchmark)
+
+def test_run_comb_excludes_warmup_from_measured_results(tmp_path, benchmark_command):
+    server, command, events = benchmark_command
     base_path = tmp_path / "combination"
-    base_path.mkdir()
-
     measured = sweep_serve.run_comb(
-        None,
-        [],
+        server,
+        command,
         serve_comb=ParameterSweepItem(),
         bench_comb=ParameterSweepItem({"num_prompts": 320}),
         link_vars=[],
@@ -285,42 +297,29 @@ def test_run_comb_excludes_warmup_from_measured_results(
         warmup_num_prompts=32,
         dry_run=False,
     )
-
-    assert calls == [
-        (-1, 32, "warmup.json"),
-        (0, 320, "run=0.json"),
-        (1, 320, "run=1.json"),
+    assert [json.loads(line) for line in events.read_text().splitlines()] == [
+        ["warmup.json", 32],
+        ["run=0.json", 320],
+        ["run=1.json", 320],
     ]
-    assert measured == [{"run_number": 0}, {"run_number": 1}]
+    assert measured == [
+        {"completed": 320, "run_number": number, "num_prompts": 320}
+        for number in range(2)
+    ]
+    assert json.loads((base_path / "summary.json").read_text()) == measured
+    assert json.loads((base_path / "warmup.json").read_text()) == {
+        "completed": 32,
+        "run_number": -1,
+        "num_prompts": 32,
+    }
 
 
-def test_run_comb_continue_on_error_keeps_later_runs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-):
-    calls: list[int] = []
-
-    def fake_run_benchmark(
-        server,
-        bench_cmd,
-        *,
-        serve_overrides,
-        bench_overrides,
-        run_number,
-        output_path,
-        dry_run,
-    ):
-        calls.append(run_number)
-        if run_number == 0:
-            raise RuntimeError("synthetic run failure")
-        return {"run_number": run_number}
-
-    monkeypatch.setattr(sweep_serve, "run_benchmark", fake_run_benchmark)
+def test_run_comb_continue_on_error_keeps_later_runs(tmp_path, benchmark_command):
+    server, command, events = benchmark_command
     base_path = tmp_path / "combination"
-    base_path.mkdir()
-
     measured = sweep_serve.run_comb(
-        None,
-        [],
+        server,
+        command + ["--fail-first"],
         serve_comb=ParameterSweepItem(),
         bench_comb=ParameterSweepItem({"num_prompts": 100}),
         link_vars=[],
@@ -330,39 +329,24 @@ def test_run_comb_continue_on_error_keeps_later_runs(
         dry_run=False,
         continue_on_error=True,
     )
+    assert [json.loads(line) for line in events.read_text().splitlines()] == [
+        ["run=0.json", 100],
+        ["run=1.json", 100],
+    ]
+    assert measured == [{"completed": 100, "run_number": 1, "num_prompts": 100}]
+    failure = json.loads((base_path / "run=0.failure.json").read_text())
+    assert failure["error_type"] == "CalledProcessError"
+    assert not (base_path / "run=0.json").exists()
+    assert json.loads((base_path / "summary.json").read_text()) == measured
 
-    assert calls == [0, 1]
-    assert measured == [{"run_number": 1}]
-    assert (base_path / "run=0.failure.json").exists()
-    assert (base_path / "summary.json").exists()
 
-
-def test_run_comb_warmup_default_is_backward_compatible(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-):
+def test_run_comb_warmup_default_is_backward_compatible(tmp_path, benchmark_command):
     """Older callers can omit warmup_num_prompts."""
-    calls: list[int] = []
-
-    def fake_run_benchmark(
-        server,
-        bench_cmd,
-        *,
-        serve_overrides,
-        bench_overrides,
-        run_number,
-        output_path,
-        dry_run,
-    ):
-        calls.append(run_number)
-        return {"run_number": run_number}
-
-    monkeypatch.setattr(sweep_serve, "run_benchmark", fake_run_benchmark)
+    server, command, events = benchmark_command
     base_path = tmp_path / "combination"
-    base_path.mkdir()
-
     measured = sweep_serve.run_comb(
-        None,
-        [],
+        server,
+        command,
         serve_comb=ParameterSweepItem(),
         bench_comb=ParameterSweepItem({"num_prompts": 10}),
         link_vars=[],
@@ -370,6 +354,8 @@ def test_run_comb_warmup_default_is_backward_compatible(
         num_runs=1,
         dry_run=False,
     )
-
-    assert calls == [0]
-    assert measured == [{"run_number": 0}]
+    assert [json.loads(line) for line in events.read_text().splitlines()] == [
+        ["run=0.json", 10]
+    ]
+    assert measured == [{"completed": 10, "run_number": 0, "num_prompts": 10}]
+    assert not (base_path / "warmup.json").exists()

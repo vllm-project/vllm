@@ -485,6 +485,8 @@ pub struct BenchServeArgs {
     pub ready_check_timeout_sec: u64,
 
     /// Key-value pairs for extra headers (KEY=VALUE).
+    /// The Authorization header name is case-insensitive. Its last value
+    /// overrides earlier values and OPENAI_API_KEY.
     #[arg(long = "header", num_args = 1..)]
     pub headers: Option<Vec<String>>,
 
@@ -640,7 +642,7 @@ pub struct BenchServeArgs {
     pub sweep_request_rate: Option<String>,
 
     /// Reset the server's prefix cache before each sweep iteration.
-    /// Requires VLLM_SERVER_DEV_MODE=1 on the vLLM server.
+    /// Requires --enable-cache-reset on the vLLM server.
     #[arg(long, default_value_t = false)]
     pub reset_prefix_cache: bool,
 
@@ -751,7 +753,13 @@ impl BenchServeArgs {
                             "Invalid header format. Use KEY=VALUE".into(),
                         )
                     })?;
-                    map.insert(k.trim().to_string(), v.trim().to_string());
+                    let key = k.trim();
+                    let key = if key.eq_ignore_ascii_case("authorization") {
+                        "Authorization"
+                    } else {
+                        key
+                    };
+                    map.insert(key.to_string(), v.trim().to_string());
                 }
                 Ok(Some(map))
             }
