@@ -95,7 +95,12 @@ from .interfaces import (
     supports_eagle3,
 )
 from .module_mapping import MultiModelKeys
-from .utils import StageMissingLayer, init_vllm_registered_model, maybe_prefix
+from .utils import (
+    StageMissingLayer,
+    cast_overflow_tensors,
+    init_vllm_registered_model,
+    maybe_prefix,
+)
 from .vision import (
     VisionEncoderInfo,
     VisionFeatureSelectStrategy,
@@ -1761,6 +1766,8 @@ class PixtralHFTransformerBlock(nn.Module):
         h = hidden_states + r
         r = self.feed_forward.forward(self.ffn_norm(h))
         out = h + r
+        if out.dtype == torch.float16:
+            out = cast_overflow_tensors(out)
         return out
 
 
