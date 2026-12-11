@@ -27,6 +27,7 @@ from vllm.entrypoints.anthropic.protocol import (
     AnthropicDisabledThinkingEffortOption,
     AnthropicEffort,
     AnthropicError,
+    AnthropicMessage,
     AnthropicMessagesRequest,
     AnthropicMessagesResponse,
     AnthropicOutputConfig,
@@ -700,6 +701,18 @@ class AnthropicServingMessages(OpenAIServingChat):
                 }
             )
 
+    @staticmethod
+    def _is_assistant_prefill(messages: list[AnthropicMessage]) -> bool:
+        if not messages or messages[-1].role != "assistant":
+            return False
+        content = messages[-1].content
+        if isinstance(content, str):
+            return bool(content)
+        # Continuing at the last text block would truncate a rendered tool call.
+        if any(block.type == "tool_use" for block in content):
+            return False
+        return any(block.type == "text" and block.text for block in content)
+
     @classmethod
     def _build_base_request(
         cls,
@@ -707,16 +720,21 @@ class AnthropicServingMessages(OpenAIServingChat):
         openai_messages: list[dict[str, Any]],
     ) -> ChatCompletionRequest:
         """Build base ChatCompletionRequest."""
+        prefill = cls._is_assistant_prefill(anthropic_request.messages)
         if isinstance(anthropic_request, AnthropicCountTokensRequest):
             return _CountTokensChatRequest(
                 model=anthropic_request.model,
                 messages=openai_messages,
+                continue_final_message=prefill,
+                add_generation_prompt=not prefill,
                 chat_template_kwargs=anthropic_request.chat_template_kwargs,
             )
 
         return ChatCompletionRequest(
             model=anthropic_request.model,
             messages=openai_messages,
+            continue_final_message=prefill,
+            add_generation_prompt=not prefill,
             max_tokens=anthropic_request.max_tokens,
             max_completion_tokens=anthropic_request.max_tokens,
             stop=anthropic_request.stop_sequences,
