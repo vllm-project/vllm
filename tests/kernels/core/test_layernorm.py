@@ -258,3 +258,143 @@ def test_gemma_rms_norm_mixed_input_weight_dtype(default_vllm_config) -> None:
 
     assert out.dtype == x.dtype
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 64, 128),
+        (17, 13, 64),
+        (32, 16, 192),
+        (16, 8, 256),
+        (64, 512),
+        (3, 5, 7, 128),
+    ],
+)
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("has_weight", [True, False])
+@pytest.mark.parametrize("dtype", [torch.half, torch.bfloat16])
+@torch.inference_mode()
+def test_rms_norm_qknorm_and_subwarp_layouts(
+    shape: tuple[int, ...],
+    strided: bool,
+    has_weight: bool,
+    dtype: torch.dtype,
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    torch.set_default_device(device)
+
+    hidden_size = shape[-1]
+    if strided:
+        padded = list(shape)
+        padded[-2] = padded[-2] + 3
+        base = torch.randn(padded, dtype=dtype) * 0.5
+        slices = [slice(None)] * len(shape)
+        slices[-2] = slice(0, shape[-2])
+        x = base[tuple(slices)]
+        assert not x.is_contiguous()
+    else:
+        x = torch.randn(shape, dtype=dtype) * 0.5
+
+    weight = torch.randn(hidden_size, dtype=dtype) * 0.2 + 1.0 if has_weight else None
+    out = torch.empty(shape, dtype=dtype)
+    torch.ops._C.rms_norm(out, x, weight, 1e-6)
+
+    xf = x.float()
+    ref = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + 1e-6)
+    if weight is not None:
+        ref = ref * weight.float()
+    ref = ref.to(dtype)
+    tol = _rms_norm_tolerance(dtype)
+    torch.testing.assert_close(out, ref, **tol)
+
+
+@pytest.mark.parametrize("dtype", [torch.half, torch.bfloat16])
+@torch.inference_mode()
+def test_rms_norm_zero_tokens_and_unaligned_views(dtype: torch.dtype) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    torch.set_default_device(device)
+
+    scale = torch.tensor(1.0, dtype=torch.float32)
+    for hidden_size in [128, 4096]:
+        w = torch.ones(hidden_size, dtype=dtype)
+        x0 = torch.empty((0, hidden_size), dtype=dtype)
+        o0 = torch.empty_like(x0)
+        r0 = torch.empty_like(x0)
+        q0 = torch.empty((0, hidden_size), dtype=FP8_DTYPE)
+        torch.ops._C.rms_norm(o0, x0, w, 1e-6)
+        torch.ops._C.fused_add_rms_norm(x0, r0, w, 1e-6)
+        torch.ops._C.rms_norm_static_fp8_quant(q0, x0, w, scale, 1e-6)
+        torch.ops._C.fused_add_rms_norm_static_fp8_quant(q0, x0, r0, w, scale, 1e-6)
+
+        if not current_platform.is_rocm():
+            buf = torch.randn((9, hidden_size + 3), dtype=dtype) * 0.5
+            xu = buf[:, 1 : 1 + hidden_size]
+            assert xu.data_ptr() % 16 != 0
+            out = torch.empty((9, hidden_size), dtype=dtype)
+            torch.ops._C.rms_norm(out, xu, w, 1e-6)
+            xf = xu.float()
+            ref = (xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + 1e-6)).to(
+                dtype
+            )
+            tol = _rms_norm_tolerance(dtype)
+            torch.testing.assert_close(out, ref, **tol)
+
+
+@pytest.mark.parametrize("dtype", [torch.half, torch.bfloat16])
+@torch.inference_mode()
+def test_rms_norm_cudagraph_replay(dtype: torch.dtype) -> None:
+    if not torch.cuda.is_available() or current_platform.is_rocm():
+        pytest.skip("CUDA Graph replay check targets CUDA")
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    torch.set_default_device(device)
+
+    x_qk = torch.randn((64, 16, 128), dtype=dtype) * 0.5
+    w_qk = torch.randn(128, dtype=dtype) * 0.2 + 1.0
+    ref_qk = torch.empty_like(x_qk)
+    torch.ops._C.rms_norm(ref_qk, x_qk, w_qk, 1e-6)
+
+    x_2d = torch.randn((64, 4096), dtype=dtype) * 0.5
+    r_2d = torch.randn_like(x_2d) * 0.5
+    w_2d = torch.randn(4096, dtype=dtype) * 0.2 + 1.0
+    ref_x, ref_r = x_2d.clone(), r_2d.clone()
+    torch.ops._C.fused_add_rms_norm(ref_x, ref_r, w_2d, 1e-6)
+
+    scale = torch.tensor(0.5, dtype=torch.float32)
+    ref_q = torch.empty((64, 4096), dtype=FP8_DTYPE)
+    ref_rq = r_2d.clone()
+    torch.ops._C.fused_add_rms_norm_static_fp8_quant(
+        ref_q, x_2d, ref_rq, w_2d, scale, 1e-6
+    )
+
+    out_qk = torch.empty_like(x_qk)
+    gx, gr = torch.empty_like(x_2d), torch.empty_like(r_2d)
+    gq, grq = torch.empty_like(ref_q), torch.empty_like(r_2d)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        torch.ops._C.rms_norm(out_qk, x_qk, w_qk, 1e-6)
+        torch.ops._C.fused_add_rms_norm(gx, gr, w_2d, 1e-6)
+        torch.ops._C.fused_add_rms_norm_static_fp8_quant(
+            gq, x_2d, grq, w_2d, scale, 1e-6
+        )
+
+    for _ in range(10):
+        out_qk.zero_()
+        gx.copy_(x_2d)
+        gr.copy_(r_2d)
+        gq.zero_()
+        grq.copy_(r_2d)
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(out_qk, ref_qk)
+        assert torch.equal(gx, ref_x)
+        assert torch.equal(gr, ref_r)
+        assert torch.equal(gq.view(torch.uint8), ref_q.view(torch.uint8))
+        assert torch.equal(grq, ref_rq)
