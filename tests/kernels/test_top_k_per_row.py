@@ -322,6 +322,52 @@ def test_top_k_per_row(
     ), "CUDA top_k_per_row_prefill results don't match torch.topk"
 
 
+def _radix_key(x: torch.Tensor) -> torch.Tensor:
+    """The kernel's order key: smaller is a larger score; every NaN is above +inf."""
+    bits = x.float().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    neg = (bits >= 2**31) & (bits <= 0xFF800000)
+    return torch.where(neg, bits, ~bits & 0x7FFFFFFF)
+
+
+@pytest.mark.parametrize("nan_count", [600, 1174, 2000])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@torch.inference_mode()
+def test_top_k_per_row_prefill_nan_rows(nan_count: int) -> None:
+    """NaN-heavy rows whose NaN bin fits the final pass take the insertion
+    sort, where a float comparison gave the NaNs one slot and left the others
+    holding stale shared memory; every slot must hold a distinct top-k index."""
+    set_random_seed(0)
+    num_rows, num_columns, top_k = 16, 4095, 512
+    logits = torch.randn(num_rows, num_columns, device="cuda")
+    nan_cols = torch.rand(num_rows, num_columns, device="cuda").argsort(dim=-1)
+    nan_cols = nan_cols[:, :nan_count]
+    nans = torch.full((num_rows, nan_count), float("nan"), device="cuda")
+    nans[:, ::3] = -float("nan")
+    logits.scatter_(1, nan_cols, nans)
+    row_starts = torch.zeros(num_rows, dtype=torch.int32, device="cuda")
+    row_ends = torch.full((num_rows,), num_columns, dtype=torch.int32, device="cuda")
+    indices = torch.empty((num_rows, top_k), dtype=torch.int32, device="cuda")
+    for scores in (torch.randn_like(logits), logits):  # first call dirties smem
+        indices.fill_(-7)
+        torch.ops._C.top_k_per_row_prefill(
+            scores,
+            row_starts,
+            row_ends,
+            indices,
+            num_rows,
+            scores.stride(0),
+            scores.stride(1),
+            top_k,
+        )
+    indices, logits = indices.cpu(), logits.cpu()
+    assert ((indices >= 0) & (indices < num_columns)).all()
+    for r in range(num_rows):
+        assert indices[r].unique().numel() == top_k
+        got = _radix_key(logits[r, indices[r].long()]).sort().values
+        want = _radix_key(logits[r]).sort().values[:top_k]
+        assert torch.equal(got, want)
+
+
 def _run_top_k_per_row_decode_test(
     top_k: int,
     batch_size: int,
