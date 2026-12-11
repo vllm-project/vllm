@@ -131,7 +131,7 @@ def test_expert_load_stats_records_mega_moe_without_eplb(dist_init):
 
     assert stats is not None
     assert stats.shared_counts == [None]
-    assert experts.capture_fn is not None
+    assert experts.capture_fn is None
     assert experts.expert_load_stats_fn is not None
     assert stats.slot_owners[0].tolist() == [0, 0, 0, 0]
 
@@ -144,6 +144,7 @@ def test_expert_load_stats_records_mega_moe_without_eplb(dist_init):
 
     capturer = Capturer()
     bind_routed_experts_capturer(torch.nn.ModuleList([experts]), capturer)
+    assert experts.capture_fn is not None
     stats.warmup()
     stats.active = True
     stats.begin_step(2)
