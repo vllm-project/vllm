@@ -300,8 +300,8 @@ class CacheConfig:
     """Prefer the next uncached free block in a slab this group holds, then other
     uncached capacity. "shared" prefers individual blocks; "exclusive" prefers slabs.
     For eviction, "shared" compares the oldest block and slab. "exclusive"
-    takes the successor if older than the oldest slab, otherwise a slab,
-    falling back to individual blocks when no slab is available."""
+    continues the request's slab, evicting if needed, then takes slabs while
+    the held Mamba states keep room to grow, then individual blocks."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the

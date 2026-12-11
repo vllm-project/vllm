@@ -28,6 +28,12 @@ from vllm.v1.request import Request
 # A group's kept hits and selected writable block IDs.
 BlockSelection = tuple[Sequence[KVCacheBlock], list[int]]
 
+# Tokens each held prefix-cached Mamba state may grow by, for which admission
+# keeps free slabs: such a state takes a whole slab each Mamba block, and none
+# left forces a preemption. "exclusive" slab sharing keeps a quarter of them
+# free, so running requests use the rest before sharing slabs.
+MAMBA_STATE_HEADROOM_TOKENS = 16
+
 
 def _validate_prefix_cache_retention_interval(
     retention_interval: int | None,
@@ -279,6 +285,9 @@ class KVCacheCoordinator(ABC):
                 num_encoder_tokens=num_encoder_tokens,
                 delay_cache_blocks=delay_cache_blocks,
             )
+            if not count:
+                selections.append((group_hits, []))
+                continue
             last = m.last_block(request.request_id, group_hits)
             block_ids, slab_ids = m.block_pool.select_blocks(
                 count,
@@ -286,6 +295,9 @@ class KVCacheCoordinator(ABC):
                 hit_ids,
                 global_selected_slab_ids,
                 selected_slabs_by_group[m.kv_cache_group_id],
+                keep_free=self.get_num_state_headroom_slabs(
+                    request.request_id, MAMBA_STATE_HEADROOM_TOKENS // 4
+                ),
             )
             if len(block_ids) < count:
                 return None
@@ -297,13 +309,30 @@ class KVCacheCoordinator(ABC):
             return None
         return selections
 
+    def get_num_state_headroom_slabs(self, request_id: str, num_tokens: int) -> int:
+        """Slabs the prefix-cached Mamba states of requests other than
+        `request_id` take to grow by `num_tokens` each."""
+        return sum(
+            cdiv(
+                cdiv(
+                    (len(m.req_to_blocks) - (request_id in m.req_to_blocks))
+                    * num_tokens,
+                    m.block_size,
+                ),
+                m.block_pool.blocks_per_slab,
+            )
+            for m in self.single_type_managers
+            if isinstance(m, MambaManager) and m.prefix_caching
+        )
+
     def claim(self, selections: list[BlockSelection]) -> None:
         """Acquire exactly the selected physical blocks and retain their hits."""
         assert len(selections) == len(self.single_type_managers)
         for manager, (kept_hits, block_ids) in zip(
             self.single_type_managers, selections
         ):
-            manager.block_pool.claim(block_ids, kept_hits)
+            if block_ids or kept_hits:
+                manager.block_pool.claim(block_ids, kept_hits)
 
     def post_process_allocation(
         self,
@@ -321,23 +350,26 @@ class KVCacheCoordinator(ABC):
         for i, (m, selection) in enumerate(zip(self.single_type_managers, selections)):
             kept_hits, block_ids = selection
             blocks = [m.block_pool.blocks[block_id] for block_id in block_ids]
-            m.process_partial_hits(
-                request,
-                kept_hits,
-                blocks,
-                total_computed_tokens=total_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-            )
-            m.record_blocks_for_zeroing(
-                request,
-                kept_hits,
-                blocks,
-                total_computed_tokens=total_computed_tokens,
-                num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-                zero_external=i not in skip_zeroing_group_ids,
-            )
+            # A step with neither hits nor new blocks only extends the table.
+            changed = bool(kept_hits or blocks)
+            if changed:
+                m.process_partial_hits(
+                    request,
+                    kept_hits,
+                    blocks,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                )
+                m.record_blocks_for_zeroing(
+                    request,
+                    kept_hits,
+                    blocks,
+                    total_computed_tokens=total_computed_tokens,
+                    num_local_computed_tokens=num_local_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    zero_external=i not in skip_zeroing_group_ids,
+                )
             new_blocks.append(
                 m.update_block_table(
                     request,
@@ -349,13 +381,14 @@ class KVCacheCoordinator(ABC):
                     delay_cache_blocks=delay_cache_blocks,
                 )
             )
-            m.prepare_checkpoint(
-                request,
-                blocks,
-                total_computed_tokens=total_computed_tokens,
-                num_tokens_main_model=num_tokens_main_model,
-                delay_cache_blocks=delay_cache_blocks,
-            )
+            if changed:
+                m.prepare_checkpoint(
+                    request,
+                    blocks,
+                    total_computed_tokens=total_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    delay_cache_blocks=delay_cache_blocks,
+                )
         return tuple(new_blocks)
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
@@ -451,6 +484,7 @@ class KVCacheCoordinator(ABC):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
+        num_scheduled_tokens: int | None = None,
     ) -> None:
         """Remove the blocks that are no longer needed from `blocks` and replace
         the removed blocks with null_block.
@@ -462,11 +496,18 @@ class KVCacheCoordinator(ABC):
             num_prompt_tokens: Optional prompt length. R-SWA managers use this to
                 free gap blocks between the prefill tail and decode window; other
                 manager types ignore it.
+            num_scheduled_tokens: Computed-token prefix length including
+                in-flight tokens, for managers that free by the scheduled boundary.
 
         """
         for manager in self.single_type_managers:
             manager.remove_skipped_blocks(
-                request_id, processed_computed_tokens, num_prompt_tokens
+                request_id,
+                num_scheduled_tokens
+                if num_scheduled_tokens is not None
+                and manager.frees_by_scheduled_tokens
+                else processed_computed_tokens,
+                num_prompt_tokens,
             )
 
     def get_blocks(self, request_id: str) -> tuple[list[KVCacheBlock], ...]:

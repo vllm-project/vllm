@@ -249,6 +249,10 @@ class SingleTypeKVCacheManager(ABC):
         # ``CacheConfig.enable_mamba_shared_prefix_checkpoint``, narrowed and set
         # by ``KVCacheManager``; only a prefix-caching Mamba group ever gets it.
         self.shared_prefix_checkpoint = False
+        # Whether blocks may be freed by the scheduled rather than the processed
+        # boundary: no in-flight step reads them, and a later step reusing them
+        # runs after the in-flight ones.
+        self.frees_by_scheduled_tokens = False
         # Partial-hit copy-on-write copies. Populated only by fine-grained
         # managers (full attention, mamba); harmlessly empty elsewhere.
         self._pending_cow_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
@@ -1829,6 +1833,11 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         self.prefix_caching = params.enable_prefix_caching
         self.num_speculative_blocks: int = params.num_speculative_blocks
+        # A superseded state is never read again unless rejected speculative
+        # tokens roll the position back.
+        self.frees_by_scheduled_tokens = (
+            self.prefix_caching and not self.num_speculative_blocks
+        )
         self.prefill_checkpoint_alignment = params.prefill_checkpoint_alignment
         self.has_prefill_checkpoint_blocks = (
             self.enable_caching and params.num_prefill_checkpoint_blocks > 0
@@ -2155,6 +2164,19 @@ class MambaManager(SingleTypeKVCacheManager):
                 num_encoder_tokens=num_encoder_tokens,
                 delay_cache_blocks=delay_cache_blocks,
             )
+        request_id = request.request_id
+        if (
+            not kept_hits
+            and request_id not in self._partial_hit_reqs
+            and self._fits_allocated_blocks(request_id, num_tokens_main_model)
+            and not self._step_checkpoint(
+                request,
+                total_computed_tokens=total_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                delay_cache_blocks=delay_cache_blocks,
+            )
+        ):
+            return 0
         # The base counts the external positions and a partial hit's CoW tail.
         num_adopted = super().get_num_blocks_to_allocate(
             request,
@@ -2166,7 +2188,6 @@ class MambaManager(SingleTypeKVCacheManager):
             num_encoder_tokens=num_encoder_tokens,
             delay_cache_blocks=delay_cache_blocks,
         )
-        request_id = request.request_id
         num_blocks = max(
             len(self.req_to_blocks.get(request_id, ())),
             cdiv(total_computed_tokens, self.block_size),
@@ -2190,6 +2211,15 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         num_blocks = num_adopted + num_table_new + has_producer_tail + has_checkpoint
         return num_blocks
+
+    def _fits_allocated_blocks(
+        self, request_id: str, num_tokens_main_model: int
+    ) -> bool:
+        """Whether the step stays in the request's allocated blocks, as most
+        decode steps do."""
+        return request_id in self._allocated_block_reqs and self._num_required_blocks(
+            num_tokens_main_model
+        ) <= len(self.req_to_blocks[request_id])
 
     def _num_required_blocks(self, num_tokens_main_model: int) -> int:
         # With prefix caching, lookahead tokens get no blocks: they would break the
@@ -2221,6 +2251,12 @@ class MambaManager(SingleTypeKVCacheManager):
                 delay_cache_blocks=delay_cache_blocks,
             )
         request_id = request.request_id
+        if (
+            not kept_hits
+            and not blocks
+            and self._fits_allocated_blocks(request_id, num_tokens_main_model)
+        ):
+            return []
         # The base places the hits, the external blocks and a partial hit's tail.
         num_adopted = super().get_num_blocks_to_allocate(
             request,

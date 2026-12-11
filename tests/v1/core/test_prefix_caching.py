@@ -7686,6 +7686,26 @@ def test_block_candidates_follow_cache_and_watcher_changes(
     assert all(pool.blocks[i].ref_cnt == 1 for i in selected)
 
 
+def test_exclusive_continues_own_slab_and_keeps_free_slabs():
+    """Exclusive sharing evicts a cached successor before taking a slab, and takes
+    free blocks of held slabs before the last `keep_free` free slabs."""
+    manager = make_slab_kv_cache_manager(4)
+    pool = manager.block_pool
+    source = make_request("source", list(range(64)), 16, sha256)
+    allocated = manager.allocate_slots(source, 64)
+    assert allocated is not None
+    blocks = allocated.blocks[0]
+    manager.free(source)
+    pool.touch(blocks[:2])
+    successor, tail = blocks[2].block_id, blocks[3].block_id
+    pool.evict_blocks({tail})
+
+    assert pool.select_blocks(1, blocks[1], (), set()) == ([successor], set())
+    # Two slabs are free: one is spare above `keep_free=1`, none above 2.
+    assert pool.select_blocks(1, None, (), set(), keep_free=1) == ([8], {2})
+    assert pool.select_blocks(1, None, (), set(), keep_free=2) == ([tail], set())
+
+
 @pytest.mark.parametrize("claim_hit", [False, True])
 @pytest.mark.parametrize("hit_slab_older", [False, True])
 def test_prefix_hit_preserves_sibling_eviction_age(claim_hit, hit_slab_older):
@@ -7796,6 +7816,7 @@ def test_mamba_sync_external_hit_fits_at_capacity(
         num_new_computed_tokens=num_local_tokens,
         new_computed_blocks=computed_blocks,
         num_external_computed_tokens=num_external_tokens,
+        has_scheduled_reqs=False,
     )
     assert blocks is not None
     # The prediction is exact: everything reserved was taken.

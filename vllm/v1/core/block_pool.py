@@ -860,8 +860,11 @@ class BlockPool:
         protected_hit_ids: Collection[int],
         selected_slab_ids: Set[int],
         group_selected_slab_ids: Set[int] = frozenset(),
+        keep_free: int = 0,
     ) -> tuple[list[int], set[int]]:
         """Select writable IDs using this group's hit slabs and unreserved slabs.
+        "exclusive" uses free blocks of held slabs before the last `keep_free`
+        free slabs.
 
         Return the IDs and newly selected slabs. Fewer IDs mean capacity ran out.
         """
@@ -887,7 +890,10 @@ class BlockPool:
         already_selected_slabs = set(selected_slab_ids)
 
         def take_block(
-            i: int | None = None, *, allow_eviction: bool = False
+            i: int | None = None,
+            *,
+            allow_eviction: bool = False,
+            if_oldest: bool = True,
         ) -> Sequence[int] | None:
             if i is None:
                 i = next((i for i in candidates if i not in selected_block_ids), None)
@@ -899,20 +905,17 @@ class BlockPool:
                     return None
                 slab = self.slab_pool.peek_free_slab(excluding=already_selected_slabs)
                 if (
-                    slab is not None
+                    if_oldest
+                    and slab is not None
                     and age >= self.slab_pool.last_release[slab.block_id]
                 ):
                     return None
             return (i,)
 
-        def take_successor(
-            *, allow_eviction_if_oldest: bool = False
-        ) -> Sequence[int] | None:
+        def take_successor(**kwargs) -> Sequence[int] | None:
             if last is None or (last.block_id + 1) % k == 0:
                 return None
-            return take_block(
-                last.block_id + 1, allow_eviction=allow_eviction_if_oldest
-            )
+            return take_block(last.block_id + 1, **kwargs)
 
         def take_slab(*, allow_eviction: bool = False) -> Sequence[int] | None:
             slab = self.slab_pool.peek_free_slab(
@@ -924,18 +927,28 @@ class BlockPool:
             start = slab.block_id * k
             return range(start, start + min(k, count - len(block_ids)))
 
+        def take_spare_slab(*, allow_eviction: bool = False) -> Sequence[int] | None:
+            num_free = self.slab_pool.get_num_free_slabs() - len(already_selected_slabs)
+            if num_free <= keep_free:
+                return None
+            return take_slab(allow_eviction=allow_eviction)
+
         successor = take_successor
-        evict_successor = partial(take_successor, allow_eviction_if_oldest=True)
         evict_block = partial(take_block, allow_eviction=True)
         evict_slab = partial(take_slab, allow_eviction=True)
         if self.slab_sharing_preference == "exclusive":
+            # Free blocks of slabs other requests hold come after spare slabs:
+            # sharing a slab keeps it from being freed whole, which slab-sized
+            # groups need. The request's own slab is continued first.
             policy = [
                 successor,
-                take_slab,
+                partial(take_successor, allow_eviction=True, if_oldest=False),
+                take_spare_slab,
+                partial(take_spare_slab, allow_eviction=True),
                 take_block,
-                evict_successor,
-                evict_slab,
                 evict_block,
+                take_slab,
+                evict_slab,
             ]
         else:
             policy = [successor, take_block, take_slab, evict_block, evict_slab]

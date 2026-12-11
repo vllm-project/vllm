@@ -10,6 +10,7 @@ from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
+    MAMBA_STATE_HEADROOM_TOKENS,
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
 )
@@ -581,7 +582,11 @@ class KVCacheManager:
             RequestStatus.WAITING,
             RequestStatus.PREEMPTED,
         ):
-            watermark_slabs = self.watermark_slabs
+            watermark_slabs = self.watermark_slabs + (
+                self.coordinator.get_num_state_headroom_slabs(
+                    request.request_id, MAMBA_STATE_HEADROOM_TOKENS
+                )
+            )
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
@@ -594,11 +599,12 @@ class KVCacheManager:
         #
         # Use the processed-token boundary. In-flight attention windows may still
         # read earlier blocks, and rejected speculative tokens can roll back the
-        # optimistic boundary.
+        # optimistic boundary. Managers that opt in use the scheduled boundary.
         self.coordinator.remove_skipped_blocks(
             request.request_id,
             max(0, total_computed_tokens - request.num_in_flight_tokens),
             num_prompt_tokens=request.num_prompt_tokens,
+            num_scheduled_tokens=total_computed_tokens,
         )
 
         if full_sequence_must_fit:
