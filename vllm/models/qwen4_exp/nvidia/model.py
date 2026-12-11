@@ -374,7 +374,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
+        return_block_input: bool = False,
+    ) -> (
+        tuple[torch.Tensor, BlockOutput, torch.Tensor]
+        | tuple[torch.Tensor, BlockOutput, torch.Tensor, torch.Tensor]
+    ):
         if prev_block_output is None:
             assert prev_injection is None
         attn_hc = self.attn_hyper_connection
@@ -403,6 +407,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         else:
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+        # Aux tap: this layer's attention block input (the HC read after PLE),
+        # on local token rows; cloned so no consumer can alias it.
+        tap = block_input.clone() if return_block_input else None
 
         if self.use_hc_sequence_parallel:
             # Positions retain the full token axis for both text and MRoPE inputs.
@@ -437,6 +444,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 mlp_out = (
                     sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
                 )
+        if return_block_input:
+            return hidden_states, mlp_out, injection, tap
         return hidden_states, mlp_out, injection
 
 
@@ -683,7 +692,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                     query_start_loc,
                     ngram_context,
                 )
-            hidden_states, block_output, injection = layer(
+            # aux_hidden_state_layers holds target_layer_id + 1: the tap of
+            # target t is layer t + 1's attention block input.
+            tap_here = layer_idx in self.aux_hidden_state_layers
+            out = layer(
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
                 prev_injection=injection,
@@ -691,18 +703,13 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                return_block_input=tap_here,
             )
-            if (layer_idx + 1) in self.aux_hidden_state_layers:
-                # Single-stream aux tap: materialize the pending HC combine
-                # and average the HC streams.
-                value = layer.mlp_hyper_connection.combine(
-                    hidden_states, block_output, injection
-                )
-                aux_hidden_states.append(
-                    value.unflatten(
-                        -1, (self.config.hc_count, self.config.hidden_size)
-                    ).mean(dim=-2)
-                )
+            if tap_here:
+                hidden_states, block_output, injection, tap = out
+                aux_hidden_states.append(tap)
+            else:
+                hidden_states, block_output, injection = out
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
             ):
@@ -843,11 +850,6 @@ class Qwen4ExpForCausalLM(
     IsHybrid,
     SupportsReplaySSM,
 ):
-    # Maps PEFT lm_head LoRA targets onto vLLM embedding wrappers.
-    embedding_modules = {
-        "embed_tokens": "input_embeddings",
-        "lm_head": "output_embeddings",
-    }
     # The QSA indexer is not listed: quant configs read this mapping before the
     # model is built, and `Qwen4ExpQSAAttention` fuses `indexer.index_qk_proj`
     # into `qkv_proj` only when it is quantized like q/k/v.
