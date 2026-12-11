@@ -2218,6 +2218,50 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
+def test_queued_heartbeat_is_handled_before_the_reap(default_vllm_config, dist_init):
+    """A heartbeat queued before the step renews a lease that is due for reaping."""
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(block_size=block_size)
+    connector = NixlConnector(
+        vllm_config, KVConnectorRole.WORKER, make_kv_cache_config(block_size=block_size)
+    )
+    connector.connector_worker = FakeNixlConnectorWorker(
+        vllm_config, connector.engine_id, hand_shake_latency=0
+    )
+    worker = connector.connector_worker
+
+    def step(notifs, **fields):
+        meta = NixlConnectorMetadata()
+        meta.scheduler_clock = time.perf_counter()
+        for name, value in fields.items():
+            setattr(meta, name, value)
+        # NIXL hands each notification out once.
+        queued = [{"decode-agent": notifs}] if notifs else []
+        worker.nixl_wrapper.get_new_notifs = MagicMock(
+            side_effect=lambda: queued.pop() if queued else {}
+        )
+        connector.bind_connector_metadata(meta)
+        connector.start_load_kv(
+            ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        )
+        done_sending, _ = connector.get_finished(finished_req_ids=set())
+        connector.clear_connector_metadata()
+        return done_sending
+
+    lease = {"req": time.perf_counter() + 1}
+    assert not step([], reqs_in_batch={"req"}, reqs_to_send=lease)
+    worker._reqs_to_send["req"] = time.perf_counter() - 1
+    assert not step([HB_NOTIF_PREFIX.encode() + b"req"])
+    assert worker._reqs_to_send["req"] > time.perf_counter()
+    # The next step reports the read completion once.
+    assert step([b"req:1"]) == {"req"}
+    assert not step([])
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
 def test_notification_after_expiry_is_counted(default_vllm_config, dist_init):
     block_size = maybe_update_block_size(16)
     vllm_config = create_vllm_config(block_size=block_size)
