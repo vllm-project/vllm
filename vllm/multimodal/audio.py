@@ -474,6 +474,12 @@ def split_audio(
         )
 
     chunk_size = int(sample_rate * max_clip_duration_s)
+    if chunk_size <= 0:
+        raise ValueError(
+            "split_audio requires sample_rate * max_clip_duration_s to be "
+            f"at least 1 sample, got sample_rate={sample_rate}, "
+            f"max_clip_duration_s={max_clip_duration_s}"
+        )
     overlap_size = int(sample_rate * overlap_duration_s)
     chunks = []
     i = 0
