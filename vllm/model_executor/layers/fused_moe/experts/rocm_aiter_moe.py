@@ -973,8 +973,6 @@ class AiterMxfp4Experts(AiterExperts):
             return supported, reason
         executed_key = cls.executed_activation_key(weight_key, activation_key)
         # This class also implements the distinct MXFP4-activation backend.
-        if executed_key == kMxfp4Dynamic and moe_config.has_bias:
-            return False, "kernel does not support expert bias with mxfp4 activations"
         if executed_key != kMxfp4Dynamic:
             fixed_mxfp8 = cls._uses_fixed_mxfp8(moe_config)
             if executed_key is None and fixed_mxfp8:
