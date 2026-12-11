@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorTransferResults,
+    LoadPhase,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -54,6 +55,13 @@ from vllm.v1.request import Request
 
 
 class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
+    @property
+    def supports_phased_load_submission(self) -> bool:
+        # The worker classifies each job by request (`TransferJob.sync`), so a
+        # step's in-step loads and its later-step loads can be submitted at
+        # different points of the step.
+        return True
+
     @cached_property
     def _bounding_group_ids(self) -> tuple[int, ...]:
         """Prefix-cacheable groups this connector does not offload.
@@ -129,7 +137,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, OffloadingConnectorMetadata)
-        self.connector_worker.start_kv_transfers(self._connector_metadata)
+        self.connector_worker.start_kv_transfers(
+            self._connector_metadata,
+            kwargs.get("phase", LoadPhase.AFTER_FORWARD),
+        )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         pass
