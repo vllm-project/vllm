@@ -547,8 +547,9 @@ class Worker(WorkerBase):
             # then fail even though torch holds idle memory it could have given back.
             # Create the handles now, before the snapshot, so they count as baseline
             # like the NCCL buffers. mm uses cuBLAS; linear with a bias uses cuBLASLt.
-            # Their workspaces stay out of expandable segments, which on Blackwell
-            # leave the process uncheckpointable by cuda-checkpoint
+            # Their workspaces stay out of expandable segments. Each segment reserves
+            # address space for 1.125x the GPU's memory, and on large-memory GPUs a
+            # few of them fill the lowest 1 TB, which cuda-checkpoint needs
             # (https://github.com/NVIDIA/cuda-checkpoint/issues/66).
             with non_expandable_allocations():
                 x = torch.ones(
