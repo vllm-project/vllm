@@ -54,9 +54,9 @@ class Fp8PerTensorOnlineLinearMethod(LinearMethodBase):
         layer._already_called_process_weights_after_loading = True
 ```
 
-With runtime weight updates, [Direct Weight Reload](direct_reload.md) is the
-default where it applies; layerwise reload serves the configurations it refuses
-and `VLLM_RELOAD_MODE=layerwise`.
+[Direct Weight Reload](direct_reload.md) is the default where it applies;
+layerwise reload serves the configurations it refuses and
+`VLLM_RELOAD_MODE=layerwise`.
 
 ## Example Usages
 

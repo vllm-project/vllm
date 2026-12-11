@@ -14,6 +14,7 @@ Read through these pages for a step-by-step guide:
 - [Basic Model](basic.md)
 - [Registering a Model](registration.md)
 - [Unit Testing](tests.md)
+- [Reload-Safe Weights](weight_reload.md)
 - [Multi-Modal Support](multimodal.md)
 - [Speech-to-Text Support](transcription.md)
 
