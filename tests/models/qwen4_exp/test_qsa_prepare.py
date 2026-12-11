@@ -125,14 +125,14 @@ def _check_staged_rows(main, kv_cache, q_out, gate_out, q, k, v, gate) -> None:
     assert torch.equal(gate_out.flatten(1), gate)
     torch.testing.assert_close(q_out.flatten(1), q, rtol=RTOL, atol=ATOL)
     assert not kv_cache.any()
-    rows = torch.cat([x.view(-1, MAIN_HK, MAIN_D) for x in (k, v)], dim=-1)
+    k, v = (x.view(-1, MAIN_HK, MAIN_D) for x in (k, v))
+    rows = torch.cat((k, v), dim=-1)
     torch.testing.assert_close(stage[valid], rows[valid], rtol=RTOL, atol=ATOL)
     assert stage[~valid].isnan().all()
 
-    def write(rows):
+    def write(key, value):
         cache = torch.zeros_like(kv_cache)
-        key, value = rows.split(MAIN_D, dim=-1)
-        unit_scale = torch.ones((), device=stage.device)
+        unit_scale = torch.ones((), dtype=torch.float32, device=stage.device)
         qsa_store_nvfp4_cache_flashinfer(
             *cache.split(MAIN_D // 2 + MAIN_D // 16, dim=-1),
             slots,
@@ -142,7 +142,8 @@ def _check_staged_rows(main, kv_cache, q_out, gate_out, q, k, v, gate) -> None:
         )
         return cache
 
-    assert torch.equal(write(stage), write(rows))
+    # The staged K|V views are strided per head, unlike the reference rows.
+    assert torch.equal(write(*stage.split(MAIN_D, dim=-1)), write(k, v))
 
 
 def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:

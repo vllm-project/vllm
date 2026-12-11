@@ -52,7 +52,8 @@ requires_primts_nvfp4 = pytest.mark.skipif(
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
 )
 requires_flashinfer_nvfp4_writer = pytest.mark.skipif(
-    not qsa_nvfp4_ops.qsa_nvfp4_uses_flashinfer_writer(),
+    (cap := current_platform.get_device_capability()) is None
+    or cap.major not in (8, 9),
     reason="FlashInfer writes the NVFP4 cache on SM80-SM90 only",
 )
 requires_triton_nvfp4 = pytest.mark.skipif(
@@ -498,8 +499,8 @@ def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
         assert (packed[~written] == 0xFF).all()
 
 
-@pytest.mark.parametrize("major", [8, 9, 10, 12])
-def test_qsa_nvfp4_flashinfer_writer_scope(monkeypatch, major) -> None:
+@pytest.mark.parametrize("cap", [(8, 0), (8, 9), (9, 0), (10, 0), (12, 0)])
+def test_qsa_nvfp4_flashinfer_writer_scope(monkeypatch, cap) -> None:
     """FlashInfer writes the cache, and so serves `nvfp4_4over6`, on SM80-90,
     where its default kernel reads it."""
     from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
@@ -507,9 +508,9 @@ def test_qsa_nvfp4_flashinfer_writer_scope(monkeypatch, major) -> None:
     monkeypatch.setattr(
         current_platform,
         "get_device_capability",
-        lambda device_id=0: DeviceCapability(major, 0),
+        lambda device_id=0: DeviceCapability(*cap),
     )
-    flashinfer_writer = major in (8, 9)
+    flashinfer_writer = cap[0] in (8, 9)
     assert qsa_nvfp4_ops.qsa_nvfp4_uses_flashinfer_writer() is flashinfer_writer
     if flashinfer_writer:
         assert Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4_4over6").nvfp4_4over6
@@ -3236,7 +3237,7 @@ def test_qsa_nvfp4_impl_write_replays_in_cuda_graph(
 @requires_qsa_kernels
 @requires_flashinfer_nvfp4_writer
 def test_qsa_nvfp4_reader_attends_over_special_value_cache(nvfp4_reader_inputs) -> None:
-    """NaN, Inf and tiny blocks decode finite and change only their own block;
+    """NaN, Inf, tiny and zero blocks decode finite and change only their own block;
     the default reader matches the decoded cache."""
     data = dict(nvfp4_reader_inputs)
     key, value = data["key"].clone(), data["value"].clone()
@@ -3246,6 +3247,7 @@ def test_qsa_nvfp4_reader_attends_over_special_value_cache(nvfp4_reader_inputs) 
     key[residue == 1, 1, 20] = torch.inf
     value[residue == 2, 0, 40] = -torch.inf
     key[residue == 3, 1, 64:80] = 2**-12
+    value[residue == 3, 1, 80:96] = 0
     unit = torch.ones((), device="cuda")
     qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(
         data["k"], data["v"], data["slots"], key, value, unit
@@ -3259,6 +3261,7 @@ def test_qsa_nvfp4_reader_attends_over_special_value_cache(nvfp4_reader_inputs) 
         data[f"decoded_{name}"] = decoded
     tiny = data["decoded_k"].reshape(96, 2, 256)[residue == 3, 1, 64:80]
     assert tiny.abs().max() <= 2**-12  # flushed, within the block's own size
+    assert not data["decoded_v"].reshape(96, 2, 256)[residue == 3, 1, 80:96].any()
     out = torch.empty_like(data["q"])
     qsa_nvfp4_ops.qsa_nvfp4_paged_attention(
         data["q"],
