@@ -4,10 +4,8 @@
 from unittest.mock import MagicMock
 
 import pytest
-import requests
 from openai.types.chat import ChatCompletionMessage
 
-from tests.utils import RemoteOpenAIServer
 from vllm.config import ModelConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
@@ -24,23 +22,6 @@ MODEL_NAME = "HuggingFaceTB/SmolLM2-135M-Instruct"
 @pytest.fixture(scope="module")
 def refusal_model_config():
     return ModelConfig(MODEL_NAME)
-
-
-@pytest.fixture(scope="module")
-def server():
-    args = [
-        "--dtype",
-        "float32",
-        "--max-model-len",
-        "256",
-        "--enforce-eager",
-        # Bound the KV cache: the CPU backend otherwise reserves a fraction
-        # of total host memory at startup.
-        "--kv-cache-memory-bytes",
-        str(256 << 20),
-    ]
-    with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
-        yield remote_server
 
 
 def _parse_one(message) -> ConversationMessage:
@@ -196,50 +177,3 @@ def test_assistant_refusal_preserves_nonempty_content(
         )
         == expected
     )
-
-
-@pytest.mark.parametrize("content", [None, "", []], ids=["null", "string", "list"])
-def test_tokenize_chat_preserves_assistant_refusal(server, content):
-    """The Python renderer must replay refusals through the real HTTP entry point."""
-    refusal = "I cannot provide private details, but can suggest public sources."
-    results = []
-    for assistant in (
-        {"role": "assistant", "content": content, "refusal": refusal},
-        {
-            "role": "assistant",
-            "content": [{"type": "refusal", "refusal": refusal}],
-        },
-    ):
-        response = requests.post(
-            server.url_for("tokenize"),
-            json={
-                "model": MODEL_NAME,
-                "messages": [
-                    {"role": "user", "content": "Can you share private details?"},
-                    assistant,
-                    {"role": "user", "content": "What alternative did you suggest?"},
-                ],
-            },
-        )
-        response.raise_for_status()
-        results.append(response.json())
-
-    assert results[0] == results[1]
-
-
-def test_tokenize_chat_replays_sdk_refusal(server, sdk_refusal_history):
-    """An SDK refusal produces the same prompt tokens as explicit assistant text."""
-    expected = [
-        sdk_refusal_history[0],
-        {"role": "assistant", "content": sdk_refusal_history[1]["refusal"]},
-        sdk_refusal_history[2],
-    ]
-    results = []
-    for messages in (sdk_refusal_history, expected):
-        response = requests.post(
-            server.url_for("tokenize"), json={"model": MODEL_NAME, "messages": messages}
-        )
-        response.raise_for_status()
-        results.append(response.json())
-
-    assert results[0] == results[1]

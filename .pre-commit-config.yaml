@@ -377,6 +377,12 @@ repos:
     language: python
     types: [python]
     files: ^vllm/
+  - id: check-e2e-server-tests
+    name: Check API server tests live under tests/entrypoints/e2e
+    entry: python tools/pre_commit/check_e2e_server_tests.py
+    language: python
+    types: [python]
+    files: ^tests/entrypoints/(?!e2e/)
   - id: check-dead-code
     name: Check for unused Python code (unref)
     entry: python tools/pre_commit/check_dead_code.py
