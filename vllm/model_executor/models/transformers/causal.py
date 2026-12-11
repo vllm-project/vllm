@@ -30,10 +30,10 @@ from transformers import PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from vllm.logger import init_logger
+from vllm.model_executor import hw_agnostic
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
-    ParallelLMHead,
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces_base import VllmModelForTextGeneration
@@ -332,18 +332,28 @@ class CausalMixin(VllmModelForTextGeneration, Base):
 
     def _init_lm_head(self, spec: OutputHead, prefix: str) -> None:
         vocab_size = self.text_config.vocab_size
-        self.logits_processor = LogitsProcessor(
+        processor_cls = hw_agnostic.resolve("logits_processor", "LogitsProcessor")
+        self.logits_processor = processor_cls(
             vocab_size, scale=spec.scale, soft_cap=spec.soft_cap
         )
-        self.lm_head = ParallelLMHead(
+        lm_head_cls = hw_agnostic.resolve("vocab_parallel_embedding", "ParallelLMHead")
+        self.lm_head = lm_head_cls(
             vocab_size,
             spec.in_features,
             quant_config=self.quant_config,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         if self._get_tie_word_embeddings():
+            # Embeddings that subclass `nn.Embedding` are rebased on the in-tree
+            # class even on the hw-agnostic path, so accept both
+            embedding_classes = (
+                hw_agnostic.resolve(
+                    "vocab_parallel_embedding", "VocabParallelEmbedding"
+                ),
+                VocabParallelEmbedding,
+            )
             for module in self.model.get_input_embeddings().modules():
-                if isinstance(module, VocabParallelEmbedding):
+                if isinstance(module, embedding_classes):
                     self.lm_head = self.lm_head.tie_weights(module)
                     break
 
