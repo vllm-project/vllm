@@ -99,6 +99,34 @@ def test_reasoning_content_and_tool_call(tokenizer, streaming):
 
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(
+    ("body", "expected_args"),
+    [
+        ('{"name":"f","arguments":{"x":1', '{"x":1'),
+        ('{"name":"f","arguments":{x:1}}', "{x:1}"),
+    ],
+    ids=["truncated", "malformed"],
+)
+def test_unparsable_arguments_pass_through(tokenizer, streaming, body, expected_args):
+    """Arguments cut by `max_tokens` or not valid JSON are returned as-is,
+    without the call envelope, in both streaming and non-streaming."""
+    ids = _output_ids(tokenizer, "the", 2, "now", 3, body)
+    request = _request(tools=TOOLS)
+    parser = ErgoParser(tokenizer, request.tools)
+    if streaming:
+        _, _, calls = _stream(parser, tokenizer, ids, request)
+    else:
+        _, _, tool_calls = parser.parse(
+            tokenizer.decode(ids),
+            request,
+            enable_auto_tools=True,
+            model_output_token_ids=ids,
+        )
+        calls = [{"name": c.name, "arguments": c.arguments} for c in tool_calls or []]
+    assert calls == [{"name": "f", "arguments": expected_args}]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
     ("prompt_tail", "expected"), [((1,), ("brown", "")), ((1, 2), ("", "brown"))]
 )
 def test_prompt_tail_picks_reasoning_or_content(
