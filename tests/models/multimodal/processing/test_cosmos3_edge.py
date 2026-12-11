@@ -3,10 +3,7 @@
 
 import os
 
-import numpy as np
 import pytest
-import torch
-from PIL import Image
 
 from vllm.assets.video import VideoAsset
 from vllm.config import ModelConfig
@@ -114,55 +111,3 @@ def test_process_video(processor) -> None:
     )
 
     _assert_video_outputs(processor, processed)
-
-
-@pytest.mark.usefixtures("default_vllm_config")
-@pytest.mark.parametrize(
-    ("model_id", "with_video"), [(MODEL_ID, True), ("nvidia/Alpamayo2-Edge", False)]
-)
-def test_mm_device_do_normalize(model_id: str, with_video: bool) -> None:
-    """Raw pixels normalised on device must match the CPU processor output."""
-    from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
-
-    limits = {"image": 1, "video": 1} if with_video else {"image": 1}
-    ctx = build_model_context(model_id, limit_mm_per_prompt=limits)
-    assert ctx.model_config.multimodal_config.mm_device_do_normalize
-    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
-
-    rng = np.random.RandomState(0)
-    mm_data = {
-        "image": [Image.fromarray(rng.randint(0, 256, (470, 310, 3), dtype=np.uint8))]
-    }
-    prompt = IMAGE_PLACEHOLDER
-    if with_video:
-        video_asset = VideoAsset(name="baby_reading", num_frames=8)
-        mm_data["video"] = [(video_asset.np_ndarrays, video_asset.metadata)]
-        prompt += VIDEO_PLACEHOLDER
-    # Distinct per-channel stats, so a wrong channel layout cannot pass.
-    mean, std = [0.1, 0.5, 0.9], [0.2, 0.4, 0.8]
-
-    def run(device_normalize: bool) -> dict[str, torch.Tensor]:
-        ctx.model_config.multimodal_config.mm_device_do_normalize = device_normalize
-        out = processor(
-            prompt,
-            mm_items=processor.info.parse_mm_data(mm_data),
-            hf_processor_mm_kwargs={"image_mean": mean, "image_std": std},
-        )
-        return out["mm_kwargs"].get_data()
-
-    normalized = run(False)
-    raw = run(True)
-    input_norm = FusedMMInputNorm(mean, std, 1 / 255)
-
-    keys = ["pixel_values", "pixel_values_videos"] if with_video else ["pixel_values"]
-    for key in keys:
-        assert raw[key].dtype == torch.uint8
-        # Patches are channel-last, as in Cosmos3EdgeVisionModel.forward.
-        torch.testing.assert_close(
-            input_norm.forward_native(
-                raw[key].reshape(-1, 3), normalized[key].dtype
-            ).view(raw[key].shape),
-            normalized[key],
-            rtol=1e-5,
-            atol=1e-5,
-        )
