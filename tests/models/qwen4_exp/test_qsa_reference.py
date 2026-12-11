@@ -4,11 +4,13 @@
 import dataclasses
 import itertools
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
@@ -18,10 +20,12 @@ from vllm.models.qwen4_exp.common.qsa_indexer import (
 from vllm.models.qwen4_exp.nvidia import (
     model as _qwen4_exp_model,  # noqa: F401
 )
-from vllm.models.qwen4_exp.nvidia import qsa_indexer
+from vllm.models.qwen4_exp.nvidia import qsa_hisparse, qsa_indexer
 from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
+from vllm.models.qwen4_exp.nvidia.ops import qsa_nvfp4 as qsa_nvfp4_ops
+from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
@@ -41,6 +45,14 @@ requires_qsa_kernels = pytest.mark.skipif(
 requires_qsa_metadata_kernels = pytest.mark.skipif(
     not current_platform.is_cuda_alike() or not HAS_TRITON,
     reason="QSA metadata kernels require CUDA or ROCm and Triton",
+)
+requires_primts_nvfp4 = pytest.mark.skipif(
+    current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
+)
+requires_triton_nvfp4 = pytest.mark.skipif(
+    not current_platform.has_device_capability(110),
+    reason="QSA uses the Triton NVFP4 kernel on SM11x-12x only",
 )
 
 
@@ -116,6 +128,41 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
 
 
 @requires_qsa_kernels
+def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
+    """Hybrid block sizing must preserve the 32-row ring for 16 draft tokens."""
+    from transformers import Qwen4ExpTextConfig
+
+    Qwen4ExpTextConfig(
+        **_TINY_QSA_TEXT_CONFIG,
+        architectures=["Qwen4ExpForCausalLM"],
+        vocab_size=128,
+        num_hidden_layers=2,
+        full_attention_interval=2,
+        moe_intermediate_size=64,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        output_gate_type="sigmoid",
+        hc_lowrank=28,
+    ).save_pretrained(tmp_path)
+    with vllm_runner(
+        str(tmp_path),
+        skip_tokenizer_init=True,
+        load_format="dummy",
+        block_size=48,
+        speculative_config={"method": "ngram", "num_speculative_tokens": 16},
+        enable_prefix_caching=False,
+        additional_config={"gdn_prefill_backend": "triton"},
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=2,
+        kv_cache_memory_bytes=128 * 1024**2,
+    ) as runner:
+        cache_config = runner.llm.llm_engine.vllm_config.cache_config
+        effective_size = cache_config.effective_attention_block_size
+        assert effective_size is not None and effective_size % 32 == 0
+
+
+@requires_qsa_kernels
 def test_qsa_kv_cache_spec_ignores_language_model_only(
     tmp_path, vllm_runner, enable_pickle
 ):
@@ -174,7 +221,7 @@ def test_qsa_kv_cache_spec_ignores_language_model_only(
 def test_qsa_mtp_index_share_updates_cache_but_skips_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    rows = torch.tensor([[3, 1, -1], [5, 2, 0]], dtype=torch.int32)
+    rows = torch.tensor([[3, 1, 6], [5, 2, 7]], dtype=torch.int32)
     raw_metadata = SimpleNamespace(
         num_actual_tokens=2,
         slot_mapping=torch.arange(2),
@@ -206,6 +253,7 @@ def test_qsa_mtp_index_share_updates_cache_but_skips_selection(
         q_layernorm=SimpleNamespace(weight=torch.ones(1), variance_epsilon=1e-6),
         k_layernorm=SimpleNamespace(weight=torch.ones(1)),
         compress_ratio=2,
+        token_topk=4,
     )
     attn = SimpleNamespace(
         use_fused_qsa_prepare=True,
@@ -242,7 +290,6 @@ def test_qsa_mtp_index_share_updates_cache_but_skips_selection(
         qkv=torch.zeros(2, 4),
         slot_mapping=torch.arange(2),
         main_kv_cache=attn.kv_cache,
-        block_indices=torch.empty(2, 1, dtype=torch.int32),
     )
 
     assert actual is rows
@@ -393,6 +440,699 @@ def _qsa_sparse_paged_attention_reference(
         probabilities = torch.softmax(scores * softmax_scale, dim=-1)
         output[row] = torch.einsum("hk,khd->hd", probabilities, values).to(out_dtype)
     return output
+
+
+@requires_qsa_kernels
+def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
+    """Compare written cache bytes with independent QAT quantization."""
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(13)
+    page_size, head_dim, num_heads = 16, 64, 2
+    # Match the backend's view, including interleaved K/V within each head slot.
+    backing = torch.full(
+        (2, num_heads, page_size, 2 * 36), 0xFF, dtype=torch.uint8, device=device
+    )
+    packed_k, packed_v = backing.transpose(1, 2).split(36, dim=-1)
+    slots = torch.tensor([17, 0, 5, 30, -1], device=device)
+    src = torch.randn(
+        2, 6, num_heads, head_dim, device=device, dtype=torch.bfloat16, generator=gen
+    )
+    key, value = src.unbind()
+    # Exact ties with scale = 1 exercise the even-code rule and signed zeros.
+    key[0, 0, :16] = torch.tensor(
+        [6, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5, -0.0, -(2**-14), -0.25, -6] + [0] * 4,
+        device=device,
+    )
+    key[0, 1, 0] = torch.nan
+    value[0, 1, 16] = torch.inf
+
+    for x, packed in ((key, packed_k), (value, packed_v)):
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(packed, slots, x)
+        # Choose the nearest grid entry, giving even codes first priority on ties.
+        values = x[:4].float().unflatten(-1, (-1, 16))
+        amax = values.abs().amax(-1)
+        scale = (amax * (1 / 6)).clamp(2**-9, 448).to(torch.float8_e4m3fn)
+        scale = torch.where(amax.isfinite(), scale.view(torch.uint8), 0x7F).view(
+            torch.float8_e4m3fn
+        )
+        codes = torch.tensor([0, 2, 4, 6, 1, 3, 5, 7], device=device)
+        table = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
+        grid = scale.float()[..., None, None] * table[codes]
+        magnitudes = codes[(values.abs().unsqueeze(-1) - grid).abs().argmin(-1)]
+        nibbles = magnitudes | (values.signbit().to(torch.int64) << 3)
+        even, odd = nibbles.unflatten(-1, (8, 2)).unbind(-1)
+        bytes_ = (even | (odd << 4)).to(torch.uint8)
+        selected = packed[slots[:4] // page_size, slots[:4] % page_size]
+        assert torch.equal(selected[..., 32:], scale.view(torch.uint8))
+        assert torch.equal(
+            selected[..., :32].unflatten(-1, (4, 8))[amax.isfinite()],
+            bytes_[amax.isfinite()],
+        )
+        written = torch.zeros((2, page_size), dtype=torch.bool, device=device)
+        written[slots[:4] // page_size, slots[:4] % page_size] = True
+        assert (packed[~written] == 0xFF).all()
+
+
+def _dequantize_nvfp4(cache):
+    data, scales = cache.split([128, 16], dim=-1)
+    codes = torch.stack((data & 15, data >> 4), dim=-1).flatten(-2).long()
+    grid = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")
+    values = grid[codes & 7] * torch.where(codes & 8 != 0, -1, 1)
+    return (
+        values * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
+    ).to(torch.bfloat16)
+
+
+@pytest.fixture
+def nvfp4_reader_inputs():
+    """Strided K/V pages and selections with empty, full, and partial blocks."""
+    gen = torch.Generator(device="cuda").manual_seed(23)
+    backing = torch.empty(6, 2, 16, 288, device="cuda", dtype=torch.uint8)
+    k, v = backing.transpose(1, 2).split(144, dim=-1)
+    slots = torch.arange(96, device="cuda")
+    for cache in (k, v):
+        rows = torch.randn(
+            96, 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen
+        )
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(cache, slots, rows)
+
+    positions = torch.tensor([2, 3, 4, 5, 6, 31, 32, 33], device="cuda")
+    # The indexer fills min(visible blocks, top-k) distinct IDs before padding.
+    blocks = torch.tensor(
+        [[-1, -1, -1, -1]] + [[0, -1, -1, -1]] * 4 + [[7, 1, 0, 5]] * 3,
+        dtype=torch.int32,
+        device="cuda",
+    )
+    logical = _expand_qsa_indices_reference(blocks, positions, positions + 1, 4, 16)
+    packed = torch.cat((logical, (logical >= 0).sum(-1, keepdim=True).int()), dim=1)
+    workspace = torch.zeros(
+        qsa_nvfp4_ops.qsa_nvfp4_max_workspace_size(
+            max_num_batched_tokens=8,
+            max_num_seqs=2,
+            max_decode_query_len=5,
+            capture_sizes=[8],
+            num_heads=4,
+            num_kv_heads=2,
+            head_dim=256,
+            page_size=16,
+            max_seq_len=48,
+            block_topk=4,
+            compress_ratio=4,
+            device=k.device,
+        )
+        # Only the SM100 PrimTS readers use it, and sizing it needs clusters.
+        if current_platform.is_device_capability_family(100)
+        else 0,
+        dtype=torch.uint8,
+        device=k.device,
+    )
+    return dict(
+        workspace=workspace,
+        q=torch.randn(8, 4, 256, device="cuda", dtype=torch.bfloat16, generator=gen),
+        gate=torch.randn(8, 4, 256, device="cuda", dtype=torch.bfloat16, generator=gen),
+        cache=backing,
+        k=k,
+        v=v,
+        decoded_k=_dequantize_nvfp4(k),
+        decoded_v=_dequantize_nvfp4(v),
+        table=torch.tensor([[3, 0, 5], [2, 4, 1]], device="cuda", dtype=torch.int32),
+        token_to_req=torch.tensor([0] * 5 + [1] * 3, device="cuda", dtype=torch.int32),
+        positions=positions,
+        blocks=blocks,
+        logical=logical,
+        packed=packed,
+    )
+
+
+def _nvfp4_reader_reference(data, rows):
+    out = _qsa_sparse_paged_attention_reference(
+        data["q"][rows],
+        data["decoded_k"],
+        data["decoded_v"],
+        data["logical"][rows],
+        data["table"],
+        data["token_to_req"][rows],
+        256**-0.5,
+    )
+    return (out.float() * torch.sigmoid(data["gate"][rows].float())).to(out.dtype)
+
+
+@requires_qsa_kernels
+@requires_primts_nvfp4
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_qsa_nvfp4_readers_match_reference_and_graph(is_prefill, nvfp4_reader_inputs):
+    """Check eager prefill and captured decode against the numerical reference."""
+    data = nvfp4_reader_inputs
+    out = torch.empty_like(data["q"])
+
+    def build_metadata(offsets):
+        return qsa_nvfp4_ops.build_qsa_nvfp4_primts_metadata(
+            offsets,
+            4,
+            data["k"].shape[2],
+            256,
+            data["k"].shape[1],
+            data["table"].shape[1] * data["k"].shape[1],
+            4,
+            4,
+            data["q"].device,
+            is_prefill,
+            8,
+            2,
+            workspace_buffer=data["workspace"],
+        )
+
+    metadata = build_metadata([0, 5, 8])
+    plans_before = len(qsa_nvfp4_ops._primts_plans)
+
+    def run():
+        qsa_nvfp4_ops.qsa_nvfp4_primts_attention(
+            data["q"],
+            data["k"],
+            data["v"],
+            data["blocks"],
+            data["table"],
+            data["token_to_req"],
+            data["positions"],
+            metadata,
+            4,
+            is_prefill,
+            out,
+            data["gate"],
+        )
+
+    run()
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
+    if is_prefill:
+        prefills_after = len(qsa_nvfp4_ops._primts_prefill_plans)
+        misses = qsa_nvfp4_ops.qsa_nvfp4_workspace_size.cache_info().misses
+        for _ in range(128):
+            metadata = build_metadata([0, 5, 8])
+            run()
+            assert metadata._qo_indptr is None
+        assert len(qsa_nvfp4_ops._primts_prefill_plans) == prefills_after
+        assert qsa_nvfp4_ops.qsa_nvfp4_workspace_size.cache_info().misses == misses
+        # Different layer bindings must obey the prefill limit without evicting decode.
+        for _ in range(4):
+            data["k"] = data["k"].clone()
+            run()
+        assert len(qsa_nvfp4_ops._primts_prefill_plans) <= metadata.prefill_plan_limit
+        assert len(qsa_nvfp4_ops._primts_plans) == plans_before
+        retained = set(qsa_nvfp4_ops._primts_prefill_plans)
+        metadata = build_metadata([0, 5, 8])
+        metadata.cache_group = ("other-cache-group",)
+        for _ in range(4):
+            data["k"] = data["k"].clone()
+            run()
+        assert retained <= qsa_nvfp4_ops._primts_prefill_plans.keys()
+        assert (
+            sum(
+                key[0] == metadata.cache_group
+                for key in qsa_nvfp4_ops._primts_prefill_plans
+            )
+            <= metadata.prefill_plan_limit
+        )
+        data["q"].mul_(0.5)
+        data["gate"].neg_()
+        run()
+        torch.testing.assert_close(
+            out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+        )
+        return
+    plans_after = len(qsa_nvfp4_ops._primts_plans)
+    for _ in range(128):
+        metadata = build_metadata([0, 5, 8])
+        run()
+        assert metadata._qo_indptr is None
+    assert len(qsa_nvfp4_ops._primts_plans) == plans_after
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    data["q"].mul_(0.5)
+    data["gate"].neg_()
+    graph.replay()
+    replayed = out.clone()
+    run()
+    torch.testing.assert_close(replayed, out, rtol=0, atol=0)
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
+
+    # Same number of rows, but different request boundaries and ownership.
+    data["token_to_req"].copy_(
+        torch.tensor([0] * 4 + [1] * 4, device="cuda", dtype=torch.int32)
+    )
+    metadata = build_metadata([0, 4, 8])
+    run()
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
+
+
+@requires_qsa_kernels
+@requires_triton_nvfp4
+@pytest.mark.parametrize("num_rows", [1, 8, 64, 256])
+def test_qsa_nvfp4_triton_correctness(num_rows):
+    """The Triton NVFP4 kernel matches dense attention over the dequantized
+    cache, split-K and single-split, with padded selections."""
+    gen = torch.Generator(device="cuda").manual_seed(29)
+    num_pages, block_topk = 64, 64
+    backing = torch.empty(num_pages, 2, 16, 288, device="cuda", dtype=torch.uint8)
+    k, v = backing.transpose(1, 2).split(144, dim=-1)
+    slots = torch.arange(num_pages * 16, device="cuda")
+    for cache in (k, v):
+        rows = torch.randn(
+            slots.numel(), 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen
+        )
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(cache, slots, rows)
+    table = torch.randperm(num_pages, device="cuda", generator=gen).int().view(2, 32)
+    token_to_req = torch.arange(num_rows, device="cuda", dtype=torch.int32) % 2
+    positions = torch.randint(300, 512, (num_rows,), device="cuda", generator=gen)
+    # Distinct visible blocks, valid entries first; row 0 is half padding.
+    scores = torch.rand(num_rows, 128, device="cuda", generator=gen)
+    visible = torch.arange(128, device="cuda") < ((positions + 1) // 4)[:, None]
+    blocks = scores.masked_fill(~visible, -1).topk(block_topk).indices.int()
+    blocks[0, block_topk // 2 :] = -1
+    q, gate = torch.randn(
+        2, num_rows, 16, 256, device="cuda", dtype=torch.bfloat16, generator=gen
+    )
+    out = torch.empty_like(q)
+    qsa_nvfp4_triton(q, k, v, blocks, table, token_to_req, positions, 4, out, gate)
+    logical = _expand_qsa_indices_reference(
+        blocks, positions, positions + 1, 4, 4 * block_topk
+    )
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        _dequantize_nvfp4(k),
+        _dequantize_nvfp4(v),
+        logical,
+        table,
+        token_to_req,
+        256**-0.5,
+    )
+    expected = (expected.float() * torch.sigmoid(gate.float())).to(expected.dtype)
+    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+
+def _make_nvfp4_mtp(tmp_path, share_topk):
+    from transformers import Qwen4ExpConfig
+
+    from vllm.config import set_current_vllm_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.models.qwen4_exp.nvidia.mtp import Qwen4ExpMultiTokenPredictor
+
+    Qwen4ExpConfig(
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        text_config={
+            **_TINY_QSA_TEXT_CONFIG,
+            "vocab_size": 128,
+            "num_attention_heads": 4,
+            "head_dim": 256,
+            "indexer_budget": 16,
+            "num_hidden_layers": 1,
+            "layer_types": ["indexed_attention"],
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "hc_lowrank": 28,
+            "ple_layer_ids": [],
+            "mtp_num_hidden_layers": 1,
+            "max_position_embeddings": 128,
+            "rope_parameters": {"rope_type": "default", "partial_rotary_factor": 0.25},
+        },
+    ).save_pretrained(tmp_path)
+    config = EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        language_model_only=True,
+        dtype="bfloat16",
+        kv_cache_dtype="nvfp4",
+        block_size=16,
+        load_format="dummy",
+        max_model_len=128,
+        max_num_seqs=8,
+        max_num_batched_tokens=128,
+        speculative_config={
+            "method": "mtp",
+            "num_speculative_tokens": 3,
+            "index_share_for_mtp_iteration": share_topk,
+        },
+    ).create_engine_config()
+    with set_current_vllm_config(config), torch.device("cuda"):
+        mtp = Qwen4ExpMultiTokenPredictor(vllm_config=config, prefix="mtp")
+    return config, mtp
+
+
+@pytest.fixture
+def nvfp4_owner(tmp_path, dist_init):
+    if current_platform.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    ) and not current_platform.has_device_capability(110):
+        pytest.skip("The QSA owner serves NVFP4 on SM100, SM103, SM107 or SM11x-12x")
+    config, mtp = _make_nvfp4_mtp(tmp_path, False)
+    return config, mtp.layers[0].self_attn
+
+
+def _nvfp4_owner_runner(data, primts_metadata, seq_lens, is_prefill, out, nvfp4_owner):
+    from vllm.forward_context import set_forward_context
+    from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSANvidiaMetadata
+
+    config, owner = nvfp4_owner
+    rows = data["q"].shape[0]
+    empty = torch.empty(0, dtype=torch.int32, device="cuda")
+    compressed = QSAIndexerMetadata(
+        block_table=data["table"],
+        slot_mapping=empty,
+        seq_lens=seq_lens,
+        query_start_loc=empty,
+        token_to_req=data["token_to_req"],
+        logical_positions=data["positions"],
+        visible_blocks=empty,
+        k_work_metadata=empty,
+        common_slot_mapping=empty,
+        num_actual_tokens=rows,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=2,
+        num_prefill_tokens=rows,
+        max_query_len=5,
+        decode_query_len=4,
+        max_seq_len=34,
+        storage_block_size=4,
+        compress_ratio=4,
+    )
+    metadata = Qwen4ExpQSANvidiaMetadata(
+        num_actual_tokens=rows,
+        max_query_len=5,
+        block_table=data["table"],
+        slot_mapping=empty,
+        num_decodes=0,
+        num_decode_tokens=0,
+        flashinfer_prefill=None,
+        nvfp4_primts=primts_metadata,
+        seq_lens=seq_lens,
+    )
+
+    def run():
+        with set_forward_context(
+            {owner.indexer.compressed_key_cache.prefix: compressed}, config
+        ):
+            owner.impl.forward(
+                owner,
+                data["q"],
+                data["cache"],
+                metadata,
+                out,
+                token_to_req=data["token_to_req"],
+                use_prefill_config=is_prefill,
+                output_gate=data["gate"],
+                block_indices=data["blocks"],
+                positions=data["positions"],
+            )
+
+    return run
+
+
+@requires_qsa_kernels
+@requires_triton_nvfp4
+def test_qsa_nvfp4_triton_owner_correctness(nvfp4_reader_inputs, nvfp4_owner):
+    """The owner layer serves NVFP4 KV on SM12x."""
+    data = nvfp4_reader_inputs
+    out = torch.empty_like(data["q"])
+    seq_lens = torch.tensor([7, 34], device="cuda", dtype=torch.int32)
+    _nvfp4_owner_runner(data, None, seq_lens, False, out, nvfp4_owner)()
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
+
+
+@requires_qsa_kernels
+@requires_primts_nvfp4
+@pytest.mark.parametrize("is_prefill", [False, True])
+@pytest.mark.parametrize("batch", ["normal", "padding", "dummy"])
+def test_qsa_nvfp4_dirty_tail_and_padding(
+    nvfp4_reader_inputs, nvfp4_owner, is_prefill, batch
+):
+    """Dirty partial KV blocks and inactive graph rows must stay finite."""
+    data = nvfp4_reader_inputs
+    active_rows = {"normal": 8, "padding": 5, "dummy": 0}[batch]
+    offsets = {"normal": [0, 5, 8], "padding": [0, 5, 5], "dummy": [0, 0, 0]}[batch]
+    lengths = {"normal": [7, 34], "padding": [7, 0], "dummy": [0, 0]}[batch]
+    original = data["cache"].clone()
+    data["cache"].fill_(0xFF)
+    written = torch.zeros((6, 16), dtype=torch.bool, device="cuda")
+    tail = torch.zeros_like(written)
+    for req, length in enumerate(lengths):
+        tokens = torch.arange(length, device="cuda")
+        pages = data["table"][req, tokens // 16].long()
+        written[pages, tokens % 16] = True
+        tokens = torch.arange(length, (length + 3) // 4 * 4, device="cuda")
+        tail[data["table"][req, tokens // 16].long(), tokens % 16] = True
+    data["cache"].transpose(1, 2)[written] = original.transpose(1, 2)[written]
+    data["positions"][active_rows:] = -1
+    data["blocks"][active_rows:] = -1
+    data["token_to_req"][active_rows:] = 0
+    seq_lens = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    metadata = qsa_nvfp4_ops.build_qsa_nvfp4_primts_metadata(
+        offsets,
+        4,
+        2,
+        256,
+        16,
+        48,
+        4,
+        4,
+        data["q"].device,
+        is_prefill,
+        2,
+        4,
+        num_tokens=8,
+        cache_group=("dirty-tail", batch, str(is_prefill)),
+        workspace_buffer=data["workspace"],
+    )
+    if batch != "normal":
+        assert metadata.group == 1 and metadata.routes == 8
+    out = torch.empty_like(data["q"])
+
+    run = _nvfp4_owner_runner(data, metadata, seq_lens, is_prefill, out, nvfp4_owner)
+
+    def check():
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(
+            out[:active_rows],
+            _nvfp4_reader_reference(data, slice(0, active_rows)),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+        assert torch.count_nonzero(out[active_rows:]) == 0
+        assert torch.count_nonzero(data["cache"].transpose(1, 2)[tail]) == 0
+        torch.testing.assert_close(
+            data["cache"].transpose(1, 2)[written],
+            original.transpose(1, 2)[written],
+            rtol=0,
+            atol=0,
+        )
+
+    run()
+    check()
+    if not is_prefill:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        data["cache"].transpose(1, 2)[tail] = 0xFF
+        data["q"].mul_(0.5)
+        graph.replay()
+        replayed = out.clone()
+        check()
+        run()
+        torch.testing.assert_close(out, replayed, rtol=0, atol=0)
+
+
+@requires_qsa_kernels
+@requires_primts_nvfp4
+def test_qsa_nvfp4_grouped_graph_padding(nvfp4_reader_inputs, nvfp4_owner):
+    """Replay a grouped graph after requests become padding, without new offsets."""
+    data = nvfp4_reader_inputs
+    device = data["q"].device
+    metadata = qsa_nvfp4_ops.build_qsa_nvfp4_primts_metadata(
+        [0, 5, 8],
+        4,
+        2,
+        256,
+        16,
+        48,
+        4,
+        4,
+        device,
+        False,
+        2,
+        4,
+        cache_group=("grouped-padding",),
+        workspace_buffer=data["workspace"],
+    )
+    offsets = (0, 2, 4, 5, 7, 8)
+    metadata = replace(
+        metadata,
+        group=2,
+        routes=5,
+        offsets=offsets,
+        query_layout=offsets,
+    )
+    seq_lens = torch.tensor([7, 34], dtype=torch.int32, device=device)
+    out = torch.empty_like(data["q"])
+
+    run = _nvfp4_owner_runner(data, metadata, seq_lens, False, out, nvfp4_owner)
+
+    run()
+    torch.testing.assert_close(
+        out,
+        _nvfp4_reader_reference(data, slice(None)),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for active_rows in (5, 0):
+        data["positions"][active_rows:] = -1
+        data["blocks"][active_rows:] = -1
+        seq_lens[1 if active_rows else 0 :] = 0
+        graph.replay()
+        assert torch.isfinite(out).all()
+        assert torch.count_nonzero(out[active_rows:]) == 0
+        torch.testing.assert_close(
+            out[:active_rows],
+            _nvfp4_reader_reference(data, slice(0, active_rows)),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+        replayed = out.clone()
+        run()
+        torch.testing.assert_close(out, replayed, rtol=0, atol=0)
+
+
+@requires_qsa_kernels
+@requires_primts_nvfp4
+@pytest.mark.parametrize("share_topk", [False, True])
+def test_qsa_primts_mtp_reuses_compacted_selection(
+    tmp_path, dist_init, nvfp4_reader_inputs, share_topk
+):
+    """MTP must compact and retain each selected block row's step-0 position."""
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSANvidiaMetadata
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    config, mtp = _make_nvfp4_mtp(tmp_path, share_topk)
+    owner = mtp.layers[0].self_attn
+    if not share_topk:
+        assert owner.topk_positions_buffer is None
+        return
+    assert owner.topk_positions_buffer is not None
+    data = nvfp4_reader_inputs
+    offsets = torch.tensor([0, 5, 8], device="cuda", dtype=torch.int32)
+    empty = torch.empty(0, device="cuda", dtype=torch.int32)
+    common = CommonAttentionMetadata(
+        num_actual_tokens=8,
+        num_reqs=2,
+        max_query_len=5,
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets.cpu(),
+        max_seq_len=34,
+        seq_lens=data["positions"][[4, 7]] + 1,
+        block_table_tensor=data["table"],
+        slot_mapping=empty,
+    )
+    from vllm.v1.worker.workspace import (
+        init_workspace_manager,
+        is_workspace_manager_initialized,
+        reset_workspace_manager,
+    )
+
+    was_init = is_workspace_manager_initialized()
+    if not was_init:
+        init_workspace_manager(torch.device("cuda"))
+    try:
+        builder = owner.get_attn_backend().get_builder_cls()(
+            owner.get_kv_cache_config(config).spec,
+            [owner.layer_name],
+            config,
+            torch.device("cuda"),
+        )
+        assert builder.eager_plan_limit == 2
+        assert builder.prefill_plan_limit == 4
+        metadata = builder.build(0, common)
+    finally:
+        if not was_init:
+            reset_workspace_manager()
+    assert metadata.nvfp4_primts is not None
+    owner.topk_indices_buffer[:8].copy_(data["blocks"])
+    owner.topk_positions_buffer[:8].copy_(data["positions"])
+    out = torch.empty_like(data["q"])
+    owner.impl.forward(
+        owner,
+        data["q"],
+        data["cache"],
+        metadata,
+        out,
+        token_to_req=data["token_to_req"],
+        use_prefill_config=True,
+        output_gate=data["gate"],
+        block_indices=owner.topk_indices_buffer[:8],
+        positions=owner.topk_positions_buffer[:8],
+    )
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
+    keep = torch.tensor([7, 2, 5], device="cuda")
+    mtp.compact_topk_indices(keep)
+    mtp.set_skip_topk(True)
+    torch.testing.assert_close(owner.topk_indices_buffer[:3], data["blocks"][keep])
+    torch.testing.assert_close(owner.topk_positions_buffer[:3], data["positions"][keep])
+    metadata = Qwen4ExpQSANvidiaMetadata(
+        num_actual_tokens=3,
+        max_query_len=1,
+        block_table=data["table"],
+        slot_mapping=empty,
+        num_decodes=3,
+        num_decode_tokens=3,
+        flashinfer_prefill=None,
+        seq_lens=common.seq_lens,
+        nvfp4_primts=qsa_nvfp4_ops.build_qsa_nvfp4_primts_metadata(
+            [0, 1, 2, 3],
+            4,
+            data["k"].shape[2],
+            256,
+            data["k"].shape[1],
+            data["table"].shape[1] * data["k"].shape[1],
+            4,
+            4,
+            data["q"].device,
+            False,
+            8,
+            2,
+            workspace_buffer=data["workspace"],
+        ),
+    )
+    out = torch.empty_like(data["q"][keep])
+    owner.impl.forward(
+        owner,
+        data["q"][keep],
+        data["cache"],
+        metadata,
+        out,
+        token_to_req=data["token_to_req"][keep],
+        use_prefill_config=False,
+        output_gate=data["gate"][keep],
+        block_indices=owner.topk_indices_buffer[:3],
+        positions=owner.topk_positions_buffer[:3],
+    )
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, keep), atol=2e-2, rtol=2e-2
+    )
 
 
 @requires_qsa_metadata_kernels
@@ -590,16 +1330,18 @@ def test_clearing_qsa_key_cache_releases_its_storage() -> None:
 
 @pytest.mark.parametrize(
     ("compress_ratio", "num_spec", "expected"),
-    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 12), (2, 3, 6)],
+    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 16), (2, 3, 8), (3, 2, 8)],
 )
 def test_qsa_ring_capacity_covers_one_speculative_step(
-    compress_ratio: int, num_spec: int, expected: int
+    compress_ratio: int, num_spec: int, expected: int, default_vllm_config: VllmConfig
 ) -> None:
-    """Capacity spans the open group plus one speculative step, in whole groups."""
-    layer_config = _qsa_key_cache(
-        block_size=48, compress_ratio=compress_ratio
-    ).get_kv_cache_config(SimpleNamespace(num_speculative_tokens=num_spec))
-    assert layer_config.spec.block_size == expected
+    """The power-of-two ring covers the open group and every speculative row."""
+    if num_spec:
+        default_vllm_config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_spec
+        )
+    raw = _qsa_key_cache(block_size=48, compress_ratio=compress_ratio)
+    assert raw.get_kv_cache_config(default_vllm_config).spec.block_size == expected
 
 
 def test_qsa_kv_cache_dtype_honors_skip_layers() -> None:
@@ -798,9 +1540,8 @@ def test_qsa_unfused_cache_update_ignores_padded_qk() -> None:
         indexer,
         torch.cat((torch.ones_like(padded_keys), padded_keys), dim=-1),
         torch.zeros(8, dtype=torch.long, device=device),
-        torch.full((5, 5), -1, dtype=torch.int32, device=device),
+        torch.full((5, 1), -1, dtype=torch.int32, device=device),
         attn=SimpleNamespace(use_fused_qsa_prepare=False),
-        block_indices=torch.empty(8, 1, dtype=torch.int32, device=device),
     )
     torch.testing.assert_close(raw_cache[0, :, 0], keys[[4, 1, 2, 3]])
     expected_compressed = torch.zeros_like(compressed_cache)
@@ -957,14 +1698,13 @@ def test_qsa_fused_metadata_matches_pytorch_for_large_padded_prefill() -> None:
 @create_new_process_for_each_test("spawn")
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
 def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> None:
-    """Host and resident pool sizes must reuse the warmed logical-index kernel."""
+    """Host and device pool sizes must reuse the warmed logical-index kernel."""
     from vllm.triton_utils import triton
 
     if fp8 and not current_platform.has_device_capability(89):
         pytest.skip("Native FP8 pointers require sm_89 or newer")
 
     torch.manual_seed(7)
-    # The packed selection's final column contains the valid count.
     q = torch.randn(4, 24, 64, device="cuda", dtype=torch.bfloat16)
     gate = torch.randn_like(q)
     cache = torch.randn(17, 16, 2, 128, device="cuda", dtype=torch.bfloat16)
@@ -983,14 +1723,16 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
     gate_view = gate[1:]
     block_table = torch.zeros(2, 1, device="cuda", dtype=torch.int32)
     requests = torch.tensor([0, 1, 1], device="cuda", dtype=torch.int32)
-    indices = torch.full((3, 32), -1, device="cuda", dtype=torch.int32)
-    indices[:, :16] = torch.arange(16, device="cuda")
-    indices[:, -1] = 16
+    block_ids = torch.full((3, 8), -1, device="cuda", dtype=torch.int32)
+    block_ids[:, :4] = torch.arange(4, device="cuda", dtype=torch.int32)
+    positions = torch.full((3,), 15, device="cuda", dtype=torch.int64)
+    expanded = torch.full((3, 35), -1, device="cuda", dtype=torch.int32)
+    expanded[:, :16] = torch.arange(16, device="cuda", dtype=torch.int32)
     expected = _qsa_sparse_paged_attention_reference(
         q_view,
         k_cache,
         v_cache,
-        indices[:, :-1],
+        expanded,
         block_table,
         requests,
         64**-0.5,
@@ -1002,7 +1744,8 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
         warmup_cache,
         block_table,
         num_query_heads=24,
-        selection_width=31,
+        block_topk=8,
+        compress_ratio=4,
     )
 
     def fail_compile(**kwargs):
@@ -1017,7 +1760,7 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
                 q_view,
                 k_cache[:num_blocks],
                 v_cache[:num_blocks],
-                indices,
+                block_ids,
                 block_table,
                 requests,
                 use_prefill_config=True,
@@ -1025,6 +1768,8 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
                 k_scale=k_scale if fp8 else None,
                 v_scale=v_scale if fp8 else None,
                 output_gate=gate_view,
+                positions=positions,
+                compress_ratio=4,
             )
             torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
@@ -1257,22 +2002,12 @@ def test_qsa_block_expansion_correctness() -> None:
     blocks = torch.tensor([[0, -1], [1, 0]], device="cuda", dtype=torch.int32)
     query_positions = torch.tensor([5, 10], device="cuda")
     sequence_lengths = torch.tensor([6, 11], device="cuda")
-    token_to_req = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
-    visible_blocks = torch.minimum(
-        (query_positions + 1) // 4,
-        sequence_lengths.index_select(0, token_to_req.long()) // 4,
-    ).to(torch.int32)
-
-    # Packed layout: one trailing column per row holds the valid-entry count
-    # (never a token index). Row 0: 1 visible block + 2 tail; row 1: 2 blocks
-    # + 3 tail.
-    actual = torch.empty((2, 12), device="cuda", dtype=torch.int32)
-    qsa_indexer_ops.expand_qsa_block_indices(
+    # Row 0: 1 visible block + 2 tail; row 1: 2 blocks + 3 tail.
+    actual = torch.empty((2, 11), device="cuda", dtype=torch.int32)
+    qsa_hisparse.expand_qsa_block_indices(
         blocks,
         query_positions,
-        visible_blocks,
         compress_ratio=4,
-        token_topk=8,
         out=actual,
     )
     expected = _expand_qsa_indices_reference(
@@ -1283,8 +2018,7 @@ def test_qsa_block_expansion_correctness() -> None:
         token_topk=8,
     )
 
-    torch.testing.assert_close(actual[:, :11], expected)
-    assert actual[:, 11].tolist() == [6, 11]
+    torch.testing.assert_close(actual, expected)
 
 
 @requires_qsa_kernels
@@ -1404,22 +2138,13 @@ def test_qsa_sparse_paged_attention_correctness(
         - request_row_counts[token_to_req.long()]
         + rows_within_request
     ).to(torch.int64)
-    sequence_lengths = context_lengths
-    visible_blocks = torch.minimum(
-        (query_positions + 1) // indexer_compress_ratio,
-        sequence_lengths.index_select(0, token_to_req.long()) // indexer_compress_ratio,
-    ).to(torch.int32)
-    # +1: the packed trailing column holds each row's valid-entry count
-    # (never a token index); the reference reads only the selection region.
     logical_indices = torch.empty(
-        (num_rows, selection_width + 1), device="cuda", dtype=torch.int32
+        (num_rows, selection_width), device="cuda", dtype=torch.int32
     )
-    qsa_indexer_ops.expand_qsa_block_indices(
+    qsa_hisparse.expand_qsa_block_indices(
         block_indices,
         query_positions,
-        visible_blocks,
         indexer_compress_ratio,
-        indexer_budget,
         logical_indices,
     )
 
@@ -1446,7 +2171,7 @@ def test_qsa_sparse_paged_attention_correctness(
         q,
         k_cache,
         v_cache,
-        logical_indices,
+        block_indices,
         block_table,
         token_to_req,
         use_prefill_config=use_prefill_config,
@@ -1454,12 +2179,14 @@ def test_qsa_sparse_paged_attention_correctness(
         k_scale=k_scale,
         v_scale=v_scale,
         output_gate=output_gate,
+        positions=query_positions,
+        compress_ratio=indexer_compress_ratio,
     )
     expected = _qsa_sparse_paged_attention_reference(
         q,
         k_cache,
         v_cache,
-        logical_indices[:, :selection_width],
+        logical_indices,
         block_table,
         token_to_req,
         scale,
@@ -1558,10 +2285,10 @@ def test_qsa_flashinfer_prefill_correctness(
     scores[blocks >= visible_blocks.unsqueeze(1)] = -1
     top_scores, block_indices = scores.topk(budget // ratio, dim=1)
     block_indices = torch.where(top_scores >= 0, block_indices, -1).int()
-    selected = torch.empty(num_rows, budget + ratio, device="cuda", dtype=torch.int32)
-    qsa_indexer_ops.expand_qsa_block_indices(
-        block_indices, positions, visible_blocks, ratio, budget, selected
+    selected = torch.empty(
+        num_rows, budget + ratio - 1, device="cuda", dtype=torch.int32
     )
+    qsa_hisparse.expand_qsa_block_indices(block_indices, positions, ratio, selected)
     k_scale = v_scale = 1.0
     if fp8:
         # The reference sees the FP8-rounded Q, K and V.
@@ -1576,7 +2303,7 @@ def test_qsa_flashinfer_prefill_correctness(
         q.float(),
         k_cache,
         v_cache,
-        selected[:, : budget + ratio - 1],
+        selected,
         block_table,
         token_to_req,
         scale,
@@ -1659,7 +2386,8 @@ def test_qsa_fp8_kernel_correctness(
     cpu_generator = torch.Generator().manual_seed(0)
     generator = torch.Generator(device="cuda").manual_seed(0)
     head_dim, page_size = 256, 1920
-    rows_per_request, selection_width = 4, 2051
+    rows_per_request, block_topk, compress_ratio = 4, 512, 4
+    selection_width = block_topk * compress_ratio + compress_ratio - 1
     num_rows = num_requests * rows_per_request
     context_lengths = torch.randint(
         600, 3 * page_size, (num_requests,), generator=cpu_generator
@@ -1679,16 +2407,24 @@ def test_qsa_fp8_kernel_correctness(
         num_requests, device="cuda", dtype=torch.int32
     ).repeat_interleave(rows_per_request)
     token_to_req[-1] = -1  # CUDA-graph padding
-    logical_indices = torch.full(
-        (num_rows, selection_width + 1), -1, device="cuda", dtype=torch.int32
-    )
+    positions = torch.empty(num_rows, device="cuda", dtype=torch.int64)
+    block_ids = torch.full((num_rows, block_topk), -1, device="cuda", dtype=torch.int32)
     for row in range(num_rows):
         length = context_lengths[row // rows_per_request]
-        count = min(length, selection_width)
-        logical_indices[row, :count] = torch.randperm(
-            length, device="cuda", generator=generator
-        )[:count]
-        logical_indices[row, selection_width] = count
+        pos = length - rows_per_request + (row % rows_per_request)
+        positions[row] = -1 if row == num_rows - 1 else pos
+        visible = (pos + 1) // compress_ratio
+        count = min(visible, block_topk)
+        if row != num_rows - 1 and count > 0:
+            block_ids[row, :count] = torch.randperm(
+                visible, device="cuda", generator=generator
+            )[:count]
+    logical_indices = torch.empty(
+        (num_rows, selection_width), device="cuda", dtype=torch.int32
+    )
+    qsa_hisparse.expand_qsa_block_indices(
+        block_ids, positions, compress_ratio, logical_indices
+    )
     kv_cache = (
         torch.randn(
             sum(pages),
@@ -1717,19 +2453,21 @@ def test_qsa_fp8_kernel_correctness(
         q,
         k_cache,
         v_cache,
-        logical_indices,
+        block_ids,
         block_table,
         token_to_req,
         use_prefill_config=False,
         k_scale=k_scale,
         v_scale=v_scale,
         output_gate=output_gate,
+        positions=positions,
+        compress_ratio=compress_ratio,
     )
     expected = _qsa_sparse_paged_attention_reference(
         q,
         k_cache,
         v_cache,
-        logical_indices[:, :selection_width],
+        logical_indices,
         block_table,
         token_to_req,
         head_dim**-0.5,
@@ -1843,9 +2581,9 @@ def test_qsa_attention_consumes_hisparse_physical_indices(fp8: bool) -> None:
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("all_context_pages_resident", [False, True])
+@pytest.mark.parametrize("all_context_pages_on_device", [False, True])
 def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
-    tmp_path, dist_init, workspace_init, all_context_pages_resident: bool
+    tmp_path, dist_init, workspace_init, all_context_pages_on_device: bool
 ) -> None:
     """Unequal active lengths and reordered state slots keep the right KV rows."""
     from dataclasses import replace
@@ -1919,17 +2657,17 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     original[6].fill_(17)
     original[7].fill_(-19)
     backing = original.flatten().clone()
-    source_table = torch.tensor(
+    host_table = torch.tensor(
         [[1, 2, 0], [3, 4, 5], [6, 6, 6], [7, 7, 7]],
         device="cuda",
         dtype=torch.int32,
     )
-    resident_table = source_table.clone()
-    if not all_context_pages_resident:
-        resident_table[1, 0] = 0
+    device_table = host_table.clone()
+    if not all_context_pages_on_device:
+        device_table[1, 0] = 0
     # Residency uses persistent state rows, independent of this batch's order.
     state_indices = torch.tensor([1, 0, 2, 3], device="cuda", dtype=torch.int32)
-    resident_table = resident_table.index_select(0, state_indices)
+    device_table = device_table.index_select(0, state_indices)
     slots = torch.tensor([31, 32, 79, 80], device="cuda", dtype=torch.int64)
     requests = torch.tensor([0, 0, 1, 1], device="cuda", dtype=torch.int32)
     positions = torch.tensor([15, 16, 31, 32], device="cuda", dtype=torch.int64)
@@ -1959,7 +2697,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         max_seq_len=33,
         seq_lens=torch.tensor([17, 33], device="cuda", dtype=torch.int32),
         seq_lens_cpu_upper_bound=torch.tensor([17, 33], dtype=torch.int32),
-        block_table_tensor=source_table[:2],
+        block_table_tensor=host_table[:2],
         slot_mapping=slots,
     )
     builder = owner.get_attn_backend().get_builder_cls()(
@@ -1971,7 +2709,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     all_metadata = {owner.layer_name: builder.build(0, common)}
     for side_cache, table in (
         (owner.indexer.raw_key_cache, torch.tensor([[1], [2]], dtype=torch.int32)),
-        (owner.indexer.compressed_key_cache, source_table[:2]),
+        (owner.indexer.compressed_key_cache, host_table[:2]),
     ):
         spec = side_cache.get_kv_cache_config(vllm_config).spec
         assert isinstance(spec, AttentionSpec)
@@ -1992,20 +2730,20 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
         block_stride=block_size * row_width * backing.element_size(),
         num_blocks=num_blocks,
         block_size=block_size,
-        block_table=resident_table,
+        block_table=device_table,
         slot_mapping=slots,
     )
     assert cache.view is not None
-    cache.source_block_table = source_table
+    cache.host_block_table = host_table
     runtime.request_state_indices = state_indices
-    cache.all_context_pages_resident = all_context_pages_resident
+    cache.all_context_pages_on_device = all_context_pages_on_device
     owner.bind_kv_cache(original.transpose(1, 2))
     host, registered = allocate_pinned_host_pool(original.nbytes)
     try:
         host_rows = host.view(original.dtype).view(-1, row_width)
         host_rows.copy_(original.flatten(2).reshape(-1, row_width).cpu())
-        runtime.bind_source_cache(host_rows, registered_host_pool=registered)
-        if not all_context_pages_resident:
+        runtime.bind_host_cache(host_rows, registered_host_pool=registered)
+        if not all_context_pages_on_device:
             # Only host retains this selected history page.
             cache.view.cache[3].fill_(29)
         new_rows = torch.cat((key, value), dim=-1)
@@ -2018,7 +2756,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
                 reference_k,
                 reference_v,
                 selection,
-                source_table[:2],
+                host_table[:2],
                 requests,
                 dim**-0.5,
             )
@@ -2041,7 +2779,7 @@ def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
             rtol=0,
             atol=0,
         )
-        if not all_context_pages_resident:
+        if not all_context_pages_on_device:
             assert torch.all(cache.view.cache[3] == 29)
     finally:
         release_pinned_state([registered])
@@ -2110,17 +2848,13 @@ def test_qsa_split_selection_correctness(workspace_init, decode_query_len: int) 
         block_indices[prefill_slice],
         max_seq_len=sequence_lengths.max().item(),
     )
-    # +1: the packed trailing count column (never a token index; excluded
-    # from the comparison).
     actual = torch.empty(
-        (rows, token_topk + compress_ratio), device="cuda", dtype=torch.int32
+        (rows, token_topk + compress_ratio - 1), device="cuda", dtype=torch.int32
     )
-    qsa_indexer_ops.expand_qsa_block_indices(
+    qsa_hisparse.expand_qsa_block_indices(
         block_indices,
         query_positions,
-        visible_blocks,
         compress_ratio,
-        token_topk,
         actual,
     )
     expected_blocks = _qsa_select_paged_reference(
@@ -2142,7 +2876,7 @@ def test_qsa_split_selection_correctness(workspace_init, decode_query_len: int) 
     )
 
     torch.testing.assert_close(
-        actual[:, : token_topk + compress_ratio - 1].sort().values,
+        actual.sort().values,
         expected.sort().values,
     )
 
@@ -2169,22 +2903,18 @@ def test_qsa_selection_handles_no_complete_compressed_blocks(workspace_init) -> 
         block_indices=block_indices,
         max_seq_len=64,  # clamps to the page-table capacity
     )
-    selected = torch.empty((2, 2052), device="cuda", dtype=torch.int32)
-    qsa_indexer_ops.expand_qsa_block_indices(
+    selected = torch.empty((2, 2051), device="cuda", dtype=torch.int32)
+    qsa_hisparse.expand_qsa_block_indices(
         block_indices,
         query_positions,
-        visible_blocks,
         compress_ratio=4,
-        token_topk=2048,
         out=selected,
     )
 
     assert selected[0, :2].tolist() == [0, 1]
     assert selected[1, :3].tolist() == [0, 1, 2]
-    assert torch.all(selected[0, 2:2051] == -1)
-    assert torch.all(selected[1, 3:2051] == -1)
-    # The packed trailing column holds each row's valid-entry count.
-    assert selected[:, 2051].tolist() == [2, 3]
+    assert torch.all(selected[0, 2:] == -1)
+    assert torch.all(selected[1, 3:] == -1)
 
 
 @requires_qsa_kernels
@@ -2327,3 +3057,31 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
                 rope_cache[block, position % 4, 0],
                 position_row(request, position).to("cuda"),
             )
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    (cap := current_platform.get_device_capability()) is None
+    or cap.major not in (8, 9),
+    reason="Requires SM80-SM90 FlashInfer default backend",
+)
+def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
+    """Verify FlashInfer qsa_sparse_paged_attention NVFP4 path matches reference."""
+    data = nvfp4_reader_inputs
+    out = torch.empty_like(data["q"])
+    qsa_nvfp4_ops.qsa_nvfp4_paged_attention(
+        data["q"],
+        data["k"],
+        data["v"],
+        data["blocks"],
+        data["table"],
+        data["token_to_req"],
+        data["positions"],
+        4,
+        False,
+        out,
+        data["gate"],
+    )
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )

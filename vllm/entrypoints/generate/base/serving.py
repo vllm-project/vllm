@@ -5,7 +5,6 @@ from collections.abc import Awaitable
 from http import HTTPStatus
 from typing import TypeVar
 
-import numpy as np
 from fastapi import Request
 
 from vllm import RequestOutput
@@ -121,13 +120,6 @@ def build_spec_decoding_metrics(
     return SpeculativeDecodingMetrics(**metrics.to_dict())
 
 
-def activation_scores_as_list(
-    scores: np.ndarray | None,
-) -> list[list[float]] | None:
-    """JSON form of a `CompletionOutput.activation_scores` array."""
-    return scores.tolist() if scores is not None else None
-
-
 class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
     def __init__(
         self,
@@ -209,21 +201,6 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
     ) -> str:
         """Convert GenerationError to streaming error response."""
         return self.create_streaming_error_response(e)
-
-    @staticmethod
-    def _get_data_parallel_rank(raw_request: Request | None) -> int | None:
-        """Pulls the data parallel rank from a header, if provided."""
-        if raw_request is None:
-            return None
-
-        rank_str = raw_request.headers.get("X-data-parallel-rank")
-        if rank_str is None:
-            return None
-
-        try:
-            return int(rank_str)
-        except ValueError:
-            return None
 
     @staticmethod
     def _get_session_id_from_headers(raw_request: Request | None) -> str | None:

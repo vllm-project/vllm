@@ -18,7 +18,6 @@ from vllm.entrypoints.generate.base.protocol import (
 )
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
-    activation_scores_as_list,
     build_per_request_timing_metrics,
     build_spec_decoding_metrics,
     clamp_prompt_logprobs,
@@ -47,7 +46,11 @@ from vllm.logger import init_logger
 from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.outputs import RequestOutput
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.sampling_params import BeamSearchParams, SamplingParams
+from vllm.sampling_params import (
+    STOP_STRINGS_REQUIRE_TOKENIZER_ERROR,
+    BeamSearchParams,
+    SamplingParams,
+)
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.async_utils import merge_async_iterators
 from vllm.utils.collection_utils import as_list
@@ -189,6 +192,13 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
         self._preflight(request.n or 1)
 
+        if request.stop and self.renderer.tokenizer is None:
+            # Reject before a streaming response can send its HTTP status.
+            return self.create_error_response(
+                STOP_STRINGS_REQUIRE_TOKENIZER_ERROR,
+                param="stop",
+            )
+
         return await self.online_renderer.render_completion(request)
 
     async def create_completion(
@@ -258,6 +268,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+                if len(engine_inputs) > 1:
+                    self._set_prompt_transfer_id(sampling_params, i)
 
             request_id_item = f"{request_id}-{i}"
 
@@ -370,18 +382,22 @@ class OpenAIServingCompletion(GenerateBaseServing):
         except asyncio.CancelledError:
             return self.create_error_response("Client disconnected")
 
-        # When user requests streaming but we don't stream, we still need to
-        # return a streaming response with a single event.
-        if request.stream:
-            response_json = response.model_dump_json()
-
-            async def fake_stream_generator() -> AsyncGenerator[str, None]:
-                yield f"data: {response_json}\n\n"
-                yield "data: [DONE]\n\n"
-
-            return fake_stream_generator()
-
         return response
+
+    @staticmethod
+    def _set_prompt_transfer_id(sampling_params: SamplingParams, index: int) -> None:
+        """Give each prompt of a batch its own transfer_id for P/D pairing."""
+        extra_args = sampling_params.extra_args or {}
+        kv_params = extra_args.get("kv_transfer_params")
+        if not kv_params or not kv_params.get("transfer_id"):
+            return
+        sampling_params.extra_args = {
+            **extra_args,
+            "kv_transfer_params": {
+                **kv_params,
+                "transfer_id": f"{kv_params['transfer_id']}-{index}",
+            },
+        }
 
     async def completion_stream_generator(
         self,
@@ -396,6 +412,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
     ) -> AsyncGenerator[str, None]:
         num_choices = 1 if request.n is None else request.n
+        # Echo-only requests still sample one token internally; the response
+        # drops it, so usage and token_ids must drop it too.
+        echo_only = bool(request.echo and request.max_tokens == 0)
         next_text_offsets = [0] * num_choices * num_prompts
         previous_num_tokens = [0] * num_choices * num_prompts
         previous_texts = [""] * num_choices * num_prompts
@@ -420,6 +439,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 and request.logprobs is None
                 and not request.return_token_ids
                 and not request.return_weight_versions
+                and not request.return_activation_scores
                 and not include_continuous_usage
             ):
                 delta_template = _delta_frame_template(
@@ -469,12 +489,17 @@ class OpenAIServingCompletion(GenerateBaseServing):
                         assert prompt_token_ids is not None
                         echo_token_ids = prompt_token_ids
                         echo_logprobs = None
-                        if request.logprobs is not None:
+                        if request.return_token_ids:
+                            # The prompt goes back as `prompt_token_ids`, not
+                            # `text`, so the logprobs cover the generated
+                            # tokens only.
+                            echo_token_ids = []
+                            echo_logprobs = []
+                        elif request.logprobs is not None:
                             engine_input = engine_inputs[prompt_idx]
                             echo_mask = (
                                 engine_input.get("prompt_echo_mask")
-                                if not request.return_token_ids
-                                and engine_input["type"] == "token"
+                                if engine_input["type"] == "token"
                                 else None
                             )
                             echo_token_ids, echo_logprobs = _get_echoed_prompt_logprobs(
@@ -548,7 +573,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     else:
                         logprobs = None
 
-                    previous_num_tokens[i] += len(output.token_ids)
+                    if not echo_only:
+                        previous_num_tokens[i] += len(output.token_ids)
                     stop_reason = output.stop_reason
 
                     if self.enable_log_outputs and self.request_logger:
@@ -564,11 +590,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                                 delta=True,
                             )
 
-                    if (
-                        delta_template is not None
-                        and finish_reason is None
-                        and output.activation_scores is None
-                    ):
+                    if delta_template is not None and finish_reason is None:
                         prefix, infix, suffix = delta_template
                         yield (
                             f"{prefix}{i}{infix}"
@@ -577,36 +599,36 @@ class OpenAIServingCompletion(GenerateBaseServing):
                         )
                         continue
 
-                    choice = CompletionResponseStreamChoice(
-                        index=i,
-                        text=delta_text,
-                        logprobs=logprobs,
-                        finish_reason=finish_reason,
-                        stop_reason=stop_reason,
-                        prompt_token_ids=prompt_token_ids_to_return,
-                        token_ids=(
-                            as_list(output.token_ids)
-                            if request.return_token_ids
-                            else None
-                        ),
-                        weight_versions=(
-                            output.weight_versions
-                            if request.return_weight_versions
-                            else None
-                        ),
-                    )
-                    if output.activation_scores is not None:
-                        # Set only when present: chunks are serialized with
-                        # `exclude_unset`, so other streams keep their shape.
-                        choice.activation_scores = activation_scores_as_list(
-                            output.activation_scores
-                        )
                     chunk = CompletionStreamResponse(
                         id=request_id,
                         object="text_completion",
                         created=created_time,
                         model=model_name,
-                        choices=[choice],
+                        choices=[
+                            CompletionResponseStreamChoice(
+                                index=i,
+                                text=delta_text,
+                                logprobs=logprobs,
+                                finish_reason=finish_reason,
+                                stop_reason=stop_reason,
+                                prompt_token_ids=prompt_token_ids_to_return,
+                                token_ids=(
+                                    ([] if echo_only else as_list(output.token_ids))
+                                    if request.return_token_ids
+                                    else None
+                                ),
+                                weight_versions=(
+                                    output.weight_versions
+                                    if request.return_weight_versions
+                                    else None
+                                ),
+                                activation_scores=(
+                                    output.activation_scores.tolist()
+                                    if output.activation_scores is not None
+                                    else None
+                                ),
+                            )
+                        ],
                         kv_transfer_params=(
                             res.kv_transfer_params
                             if finish_reason is not None
@@ -719,6 +741,9 @@ class OpenAIServingCompletion(GenerateBaseServing):
         prompt_echo_masks: list[list[bool] | None] | None = None,
     ) -> CompletionResponse:
         choices: list[CompletionResponseChoice] = []
+        # Echo-only requests still sample one token internally; it is not part
+        # of the response, so it must not be reported either.
+        echo_only = bool(request.echo and request.max_tokens == 0)
         num_prompt_tokens = 0
         num_generated_tokens = 0
         kv_transfer_params = None
@@ -741,11 +766,16 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 if request.echo:
                     echo_token_ids = prompt_token_ids
                     echo_logprobs = None
-                    if request.logprobs is not None:
+                    if request.return_token_ids:
+                        # The prompt goes back as `prompt_token_ids`, not
+                        # `text`, so the logprobs cover the generated tokens
+                        # only.
+                        echo_token_ids = []
+                        echo_logprobs = []
+                    elif request.logprobs is not None:
                         echo_mask = (
                             prompt_echo_masks[prompt_idx]
-                            if not request.return_token_ids
-                            and prompt_echo_masks is not None
+                            if prompt_echo_masks is not None
                             else None
                         )
                         echo_token_ids, echo_logprobs = _get_echoed_prompt_logprobs(
@@ -801,15 +831,19 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     logprobs=logprobs,
                     finish_reason=output.finish_reason,
                     stop_reason=output.stop_reason,
-                    activation_scores=activation_scores_as_list(
-                        output.activation_scores
+                    activation_scores=(
+                        output.activation_scores.tolist()
+                        if output.activation_scores is not None
+                        else None
                     ),
                     prompt_logprobs=final_res.prompt_logprobs,
                     prompt_token_ids=(
                         prompt_token_ids if request.return_token_ids else None
                     ),
                     token_ids=(
-                        as_list(output.token_ids) if request.return_token_ids else None
+                        ([] if echo_only else as_list(output.token_ids))
+                        if request.return_token_ids
+                        else None
                     ),
                     routed_experts=routed_experts_b64,
                     weight_versions=(
@@ -820,7 +854,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 )
                 choices.append(choice_data)
 
-                num_generated_tokens += len(output.token_ids)
+                if not echo_only:
+                    num_generated_tokens += len(output.token_ids)
 
             num_prompt_tokens += len(prompt_token_ids)
 

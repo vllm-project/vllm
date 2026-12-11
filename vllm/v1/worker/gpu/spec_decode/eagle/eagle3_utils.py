@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import cast
 
-import torch
 import torch.nn as nn
 
 from vllm.config import SpeculativeConfig
@@ -17,41 +16,45 @@ logger = init_logger(__name__)
 
 
 def set_eagle3_aux_hidden_state_layers(
-    model: nn.Module,
-    spec_config: SpeculativeConfig,
-    use_pp: bool = False,
-    *,
-    additional_layers: tuple[int, ...] = (),
-) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
-    """Set the captured layers and, if shared, return drafter and extra indices."""
+    model: nn.Module, spec_config: SpeculativeConfig, use_pp: bool = False
+) -> None:
     if not supports_eagle3(model):
         raise RuntimeError("Model does not support EAGLE3 interface")
     if isinstance(model, type):
         raise RuntimeError("Expected model instance for EAGLE3 configuration")
     eagle3_model = cast(SupportsEagle3, model)
-
-    aux_layers = get_eagle3_aux_layers_from_config(spec_config)
-    if aux_layers:
-        logger.info("Using Eagle3 auxiliary layers from config: %s", aux_layers)
-    else:
-        aux_layers = eagle3_model.get_eagle3_default_aux_hidden_state_layers()
-        logger.info("Using Eagle3 auxiliary layers from model: %s", aux_layers)
-    indices = None
-    if additional_layers:
-        # Decoder aux outputs follow forward order, regardless of config order.
-        drafter_layers = sorted(set(aux_layers))
-        aux_layers = tuple(sorted(set(aux_layers).union(additional_layers)))
-        indices = (
-            tuple(aux_layers.index(layer) for layer in drafter_layers),
-            tuple(aux_layers.index(layer) for layer in additional_layers),
-        )
-    eagle3_model.set_aux_hidden_state_layers(aux_layers)
-    reserve_aux_intermediate_tensor_slots(model)
+    eagle3_model.set_aux_hidden_state_layers(
+        resolve_eagle3_aux_layers(eagle3_model, spec_config)
+    )
 
     if use_pp:
         assert spec_config.method is not None
         verify_supports_aux_hidden_states_over_pp(model, spec_config.method)
-    return indices
+
+
+def resolve_eagle3_aux_layers(
+    model: SupportsEagle3, spec_config: SpeculativeConfig
+) -> tuple[int, ...]:
+    """Returns the target layers whose aux hidden states the drafter reads.
+
+    The decoder returns them in forward order, once each.
+
+    Args:
+        model: The target model.
+        spec_config: The speculative decoding config.
+
+    Returns:
+        The layers the draft config lists, in its order, else the target
+        model's defaults.
+
+    """
+    aux_layers = get_eagle3_aux_layers_from_config(spec_config)
+    if aux_layers:
+        logger.info("Using Eagle3 auxiliary layers from config: %s", aux_layers)
+        return aux_layers
+    aux_layers = model.get_eagle3_default_aux_hidden_state_layers()
+    logger.info("Using Eagle3 auxiliary layers from model: %s", aux_layers)
+    return aux_layers
 
 
 def verify_supports_aux_hidden_states_over_pp(model: nn.Module, method: str) -> None:
@@ -61,32 +64,6 @@ def verify_supports_aux_hidden_states_over_pp(model: nn.Module, method: str) -> 
             f"{type(model).__name__} does not support {method} with "
             "pipeline parallelism"
         )
-
-
-def reserve_aux_intermediate_tensor_slots(model: nn.Module) -> None:
-    from vllm.distributed.parallel_state import model_parallel_is_initialized
-
-    if not model_parallel_is_initialized():
-        return
-    decoder = get_eagle_decoder(model)
-    if decoder is None or not decoder.supports_aux_hidden_states_over_pp:
-        return
-    upstream_keys, _ = decoder.aux_hidden_state_slot_keys()
-    if not upstream_keys:
-        return
-
-    hidden_size = cast(nn.Module, decoder).config.hidden_size
-    make_empty = model.make_empty_intermediate_tensors
-
-    def make_empty_with_aux(batch_size, dtype, device):
-        tensors = make_empty(batch_size, dtype, device)
-        for key in upstream_keys:
-            tensors[key] = torch.zeros(
-                (batch_size, hidden_size), dtype=dtype, device=device
-            )
-        return tensors
-
-    model.make_empty_intermediate_tensors = make_empty_with_aux
 
 
 def get_eagle3_aux_layers_from_config(

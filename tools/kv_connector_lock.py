@@ -12,6 +12,10 @@ Subcommands:
     verify LOCK: check that every lock entry is installed at its locked
         version and that the installed environment satisfies the requirements
         of every locked package.
+    verify-release REQUIREMENTS: for CUDA 13 images built without the lock
+        (aarch64 or PyTorch nightly), check that the release requirements are
+        installed as their CUDA 13 variants and that the installed environment
+        satisfies the requirements of those packages.
 
 Only the exceptions listed below are tolerated.
 """
@@ -19,6 +23,7 @@ Only the exceptions listed below are tolerated.
 import argparse
 import importlib.metadata as metadata
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 from packaging.requirements import Requirement
@@ -119,11 +124,9 @@ def plan(lock_path: Path, out: Path) -> list[str]:
     return []
 
 
-def verify(lock_path: Path) -> list[str]:
-    lock = read_lock(lock_path)
-    errors = version_mismatches(lock)
-    errors += [f"{name}: not installed" for name in lock if not installed_version(name)]
-    for name in sorted(lock):
+def unmet_dependencies(names: Iterable[str]) -> list[str]:
+    errors = []
+    for name in sorted(names):
         if not installed_version(name):
             continue
         for req in metadata.requires(name) or []:
@@ -139,6 +142,36 @@ def verify(lock_path: Path) -> list[str]:
     return errors
 
 
+def verify(lock_path: Path) -> list[str]:
+    lock = read_lock(lock_path)
+    errors = version_mismatches(lock)
+    errors += [f"{name}: not installed" for name in lock if not installed_version(name)]
+    return errors + unmet_dependencies(lock)
+
+
+def verify_release(requirements_path: Path) -> list[str]:
+    errors = []
+    names = set(CI_ONLY)
+    for req in read_requirements(requirements_path):
+        name = canonicalize_name(req.name)
+        name = CUDA13_VARIANTS.get(name, name)
+        names.add(name)
+        installed = installed_version(name)
+        if installed is not None and not req.specifier.contains(
+            installed, prereleases=True
+        ):
+            errors.append(
+                f"{name}: image has {installed}, {requirements_path.name} "
+                f"requires {req.specifier}"
+            )
+    errors += [
+        f"{name}: not installed"
+        for name in sorted(names)
+        if not installed_version(name)
+    ]
+    return errors + unmet_dependencies(names)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -148,12 +181,16 @@ def main() -> int:
     plan_parser.add_argument("out", type=Path)
     verify_parser = sub.add_parser("verify")
     verify_parser.add_argument("lock", type=Path)
+    release_parser = sub.add_parser("verify-release")
+    release_parser.add_argument("requirements", type=Path)
     args = parser.parse_args()
 
     if args.command == "align":
         errors = align()
     elif args.command == "plan":
         errors = plan(args.lock, args.out)
+    elif args.command == "verify-release":
+        errors = verify_release(args.requirements)
     else:
         errors = verify(args.lock)
     for error in errors:

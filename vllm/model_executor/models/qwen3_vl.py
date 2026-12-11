@@ -35,7 +35,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import BatchFeature, ProcessorMixin
+import transformers
+from packaging.version import Version
+from transformers import BatchFeature
 from transformers.models.qwen2_vl import Qwen2VLImageProcessor
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     smart_resize as image_smart_resize,
@@ -589,7 +591,6 @@ class Qwen3_VisionTransformer(nn.Module):
         self.num_position_embeddings = vision_config.num_position_embeddings
         self.patch_size = vision_config.patch_size
         self.spatial_merge_size = vision_config.spatial_merge_size
-        self.spatial_merge_unit = self.spatial_merge_size**2
         self.temporal_patch_size = vision_config.temporal_patch_size
         self.deepstack_visual_indexes = (
             vision_config.deepstack_visual_indexes
@@ -978,6 +979,51 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         supported["videos_kwargs"].update({"min_pixels", "max_pixels"})
         return supported
 
+    def _get_hf_video_kwargs(
+        self, videos_kwargs: Mapping[str, object]
+    ) -> dict[str, object]:
+        """Fold vLLM's `min_pixels`/`max_pixels` into the full `size` HF needs."""
+        videos_kwargs = dict(videos_kwargs)
+        if videos_kwargs.keys() & {"size", "min_pixels", "max_pixels"}:
+            videos_kwargs["size"] = self._get_vision_size(
+                videos_kwargs, default_size=self.get_video_processor().size
+            )
+        videos_kwargs.pop("min_pixels", None)
+        videos_kwargs.pop("max_pixels", None)
+        return videos_kwargs
+
+    def _get_num_video_patches(
+        self,
+        video_processor: Qwen3VLVideoProcessor,
+        num_frames: int,
+        height: int,
+        width: int,
+        videos_kwargs: Mapping[str, object],
+    ) -> int:
+        return video_processor.get_num_of_video_patches(
+            num_frames, height, width, dict(videos_kwargs)
+        )
+
+    def get_num_video_tokens(
+        self,
+        *,
+        image_width: int,
+        image_height: int,
+        num_frames: int,
+        image_processor: Qwen2VLImageProcessor | Qwen3VLVideoProcessor,
+        mm_kwargs: Mapping[str, object],
+    ) -> int:
+        merged_mm_kwargs = self._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        videos_kwargs = merged_mm_kwargs.get("videos_kwargs", {})
+        num_patches = self._get_num_video_patches(
+            self.get_video_processor(),
+            num_frames,
+            image_height,
+            image_width,
+            self._get_hf_video_kwargs(videos_kwargs),
+        )
+        return num_patches // self.get_hf_config().vision_config.spatial_merge_size ** 2
+
     def _get_vision_info(
         self,
         *,
@@ -1080,7 +1126,8 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         target_width, target_height = self.get_image_size_with_most_features(
             max_pixels=video_max_pixels // temporal_patch_size
         )
-        num_video_soft_tokens = self.get_num_video_tokens(
+        # The nominal budget: HF's per-frame cap can only shrink two frames.
+        _, num_video_soft_tokens = self._get_vision_info(
             image_width=target_width,
             image_height=target_height,
             num_frames=2,
@@ -1178,6 +1225,20 @@ def _get_max_video_tokens_per_frame(
     return getattr(video_processor, "max_video_tokens", None)
 
 
+def _get_capped_video_max_pixels(
+    max_video_tokens: int,
+    factor: int,
+    size: Mapping[str, int],
+    num_frames: int,
+) -> int:
+    # Mirrors HF `Qwen3VLVideoProcessor.resize` with `cap_pixels_per_frame`.
+    pixels_per_frame = max(
+        min(max_video_tokens * factor**2, size["longest_edge"] // num_frames),
+        int(size["shortest_edge"] * 1.05),
+    )
+    return pixels_per_frame * num_frames
+
+
 class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
         num_images = mm_counts.get("image", 0)
@@ -1242,6 +1303,7 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
         max_video_tokens = _get_max_video_tokens_per_frame(
             video_processor, video_mm_kwargs
         )
+        capped_max_pixels = None
         if max_video_tokens is not None and video_mm_kwargs.get(
             "do_resize", video_processor.do_resize
         ):
@@ -1253,19 +1315,41 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
                 target_num_frames,
                 min(video_processor.max_frames, cdiv(video_max_pixels, per_frame_cap)),
             )
+            # HF counts frames padded to `temporal_patch_size` in the budget.
+            target_num_frames = round_up(target_num_frames, temporal_patch_size)
+            capped_max_pixels = _get_capped_video_max_pixels(
+                max_video_tokens,
+                patch_size * merge_size,
+                video_size,
+                target_num_frames,
+            )
 
         target_video_width, target_video_height = (
             self.info.get_image_size_with_most_features(
                 max_pixels=video_max_pixels // temporal_patch_size
+                if capped_max_pixels is None
+                else capped_max_pixels // target_num_frames
             )
         )
-        target_video_size, _ = self.info._get_vision_info(
-            image_width=target_video_width,
-            image_height=target_video_height,
-            num_frames=target_num_frames,
-            image_processor=video_processor,
-            mm_kwargs={},
-        )
+        if capped_max_pixels is None:
+            target_video_size, _ = self.info._get_vision_info(
+                image_width=target_video_width,
+                image_height=target_video_height,
+                num_frames=target_num_frames,
+                image_processor=video_processor,
+                mm_kwargs={},
+            )
+        else:
+            height, width = video_smart_resize(
+                num_frames=target_num_frames,
+                height=target_video_height,
+                width=target_video_width,
+                factor=patch_size * merge_size,
+                temporal_factor=temporal_patch_size,
+                min_pixels=video_size["shortest_edge"],
+                max_pixels=capped_max_pixels,
+            )
+            target_video_size = ImageSize(width=width, height=height)
         # NOTE: we need to do this check here since Qwen3-VL resizes video
         # frames depending on how many frames there are.
         target_video_width, target_video_height = (
@@ -1359,14 +1443,10 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             {"videos_kwargs": kwargs.get("videos_kwargs", {})}, num_videos
         )
 
-    @staticmethod
-    def _expands_only_video_token(hf_processor: ProcessorMixin) -> bool:
-        """Transformers>=5.10 processors override `replace_video_token`
-        to expand only the bare video token, keeping the prompt's outer
-        `<|vision_start|>`/`<|vision_end|>` markers."""
-        mixin_impl = getattr(ProcessorMixin, "replace_video_token", None)
-        proc_impl = getattr(type(hf_processor), "replace_video_token", None)
-        return proc_impl is not None and proc_impl is not mixin_impl
+    # Whether the HF processor keeps the chat template's outer
+    # `<|vision_start|>`/`<|vision_end|>` around all the frames.
+    # TODO: remove once Transformers 5.25 is the minimum supported version.
+    _expands_only_video_token = Version(transformers.__version__).release < (5, 25)
 
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
@@ -1403,26 +1483,9 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             merged_mm_kwargs["images_kwargs"] = image_scoped_kwargs
 
         if "videos_kwargs" in merged_mm_kwargs:
-            video_scoped_kwargs = dict(merged_mm_kwargs["videos_kwargs"])
-
-            # Qwen3VLVideoProcessor requires both `size` edges. If a partial size
-            # override is passed, fill missing edges from the processor defaults
-            # before any HF call.
-            if video_scoped_kwargs.keys() & {"size", "min_pixels", "max_pixels"}:
-                default_video_size = self.info.get_video_processor().size
-                video_scoped_kwargs["size"] = self.info._get_vision_size(
-                    video_scoped_kwargs,
-                    default_size=default_video_size,
-                )
-
-            # Qwen3VLVideoProcessor does not accept vLLM's min/max pixel
-            # compatibility kwargs. They have already been folded into `size`,
-            # so remove them before any HF call, including calls that contain
-            # only text/images.
-            video_scoped_kwargs.pop("min_pixels", None)
-            video_scoped_kwargs.pop("max_pixels", None)
-
-            merged_mm_kwargs["videos_kwargs"] = video_scoped_kwargs
+            merged_mm_kwargs["videos_kwargs"] = self.info._get_hf_video_kwargs(
+                merged_mm_kwargs["videos_kwargs"]
+            )
 
         # Separate video processing from image processing. Because the videos
         # are processed into several image patches
@@ -1503,39 +1566,16 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                         fps=video_kwargs.get("fps", video_processor.fps),
                     )
                 height, width, channels = get_video_frame_dimensions(video_array)
+                num_pixels = round_up(frame_count, temporal_patch_size) * height * width
                 if video_kwargs.get("do_resize", video_processor.do_resize):
-                    size = video_kwargs.get("size", video_processor.size)
-                    factor = patch_size * merge_size
-                    max_pixels = size["longest_edge"]
-                    max_video_tokens = _get_max_video_tokens_per_frame(
-                        video_processor, video_kwargs
+                    num_patches = self.info._get_num_video_patches(
+                        video_processor, frame_count, height, width, video_kwargs
                     )
-                    if max_video_tokens is not None:
-                        frame_cap = max_video_tokens * factor**2
-                        pixels_per_frame = max(
-                            min(frame_cap, max_pixels // frame_count),
-                            int(size["shortest_edge"] * 1.05),
-                        )
-                        max_pixels = pixels_per_frame * frame_count
-                    height, width = video_smart_resize(
-                        num_frames=frame_count,
-                        height=height,
-                        width=width,
-                        factor=factor,
-                        temporal_factor=temporal_patch_size,
-                        min_pixels=size["shortest_edge"],
-                        max_pixels=max_pixels,
-                    )
-                padded_frames = round_up(frame_count, temporal_patch_size)
-                estimated_bytes = (
-                    padded_frames
-                    * height
-                    * width
-                    * channels
-                    * estimate_video_pixel_element_size(
-                        video_array, video_processor, video_kwargs
-                    )
+                    num_pixels = num_patches * temporal_patch_size * patch_size**2
+                element_size = estimate_video_pixel_element_size(
+                    video_array, video_processor, video_kwargs
                 )
+                estimated_bytes = num_pixels * channels * element_size
                 validate_video_preprocessing_budget(
                     video_tensor_bytes + 2 * estimated_bytes
                 )
@@ -1680,16 +1720,11 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 select_token_id=select_token_id,
             )
 
-        if self._expands_only_video_token(hf_processor):
-            # transformers>=5.10 expands only the bare video_token
-            video_target = [video_token_id]
-        else:
-            # Old-style processors expand the full placeholder
-            video_target = [
-                vision_start_token_id,
-                video_token_id,
-                vision_end_token_id,
-            ]
+        video_targets = [[video_token_id]]
+        if not self._expands_only_video_token:
+            # Tried first, the bare token remains for prompts without the wrapper
+            wrapper = [vision_start_token_id, video_token_id, vision_end_token_id]
+            video_targets.insert(0, wrapper)
 
         return [
             PromptReplacement(
@@ -1697,10 +1732,13 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 target=[hf_processor.image_token_id],
                 replacement=get_image_replacement_qwen3vl,
             ),
-            PromptReplacement(
-                modality="video",
-                target=video_target,
-                replacement=get_video_replacement_qwen3vl,
+            *(
+                PromptReplacement(
+                    modality="video",
+                    target=target,
+                    replacement=get_video_replacement_qwen3vl,
+                )
+                for target in video_targets
             ),
         ]
 

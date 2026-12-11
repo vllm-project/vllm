@@ -11,9 +11,10 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 import vllm.envs as envs
 from vllm.entrypoints.generate.base.protocol import (
     MMPayload,
-    reject_activation_scores,
     resolve_return_mm_kwargs_alias,
 )
+
+_INT64_MAX = 2**63 - 1
 
 
 class AnthropicError(BaseModel):
@@ -284,7 +285,7 @@ class AnthropicMessagesRequest(BaseModel):
     temperature: float | None = None
     tool_choice: AnthropicToolChoice | None = None
     tools: list[AnthropicTool] | None = None
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     top_p: float | None = None
 
     # vLLM-specific fields that are not in Anthropic spec
@@ -393,11 +394,6 @@ class AnthropicMessagesRequest(BaseModel):
     @classmethod
     def apply_return_mm_kwargs_alias(cls, data: Any) -> Any:
         return resolve_return_mm_kwargs_alias(data)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_activation_scores(cls, data: Any) -> Any:
-        return reject_activation_scores(data, "Anthropic Messages")
 
     @model_validator(mode="after")
     def validate_thinking_budget(self) -> "AnthropicMessagesRequest":

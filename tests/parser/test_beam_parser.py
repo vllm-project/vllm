@@ -16,9 +16,6 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
-from vllm.entrypoints.openai.chat_completion.stream_processor import (
-    ChatStreamProcessor,
-)
 from vllm.entrypoints.openai.responses.protocol import (
     ResponsesRequest,
     ResponsesResponse,
@@ -191,41 +188,6 @@ def test_parser_manager_selects_beam_parser():
     assert parser_cls.reasoning_parser_cls is BeamReasoningParser
     assert parser_cls.tool_parser_cls is BeamToolParser
     assert parser_cls._enable_auto_tools
-
-
-@pytest.mark.parametrize(
-    ("reasoning_parser_name", "hides_metadata"), [(None, False), ("beam", True)]
-)
-def test_hidden_reasoning_hides_metadata_only_with_beam_reasoning_parser(
-    reasoning_parser_name, hides_metadata
-):
-    """With only `--tool-call-parser beam`, the analysis channel stays in the
-    visible content, so `include_reasoning=false` must keep token IDs,
-    logprobs and activation scores."""
-    parser_cls = ParserManager.get_parser(
-        tool_parser_name="beam",
-        reasoning_parser_name=reasoning_parser_name,
-        enable_auto_tools=True,
-        tokenizer=BeamTokenizer(),
-    )
-    assert parser_cls is not None
-    parser = parser_cls(BeamTokenizer(), TOOLS)
-    parser.set_prompt_token_ids(PROMPT_TOKEN_IDS)
-    chat_request = ChatCompletionRequest(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        include_reasoning=False,
-    )
-
-    reasoning, content, _ = parser.parse(f"{THOUGHT}{FINAL}ok<|return|>", chat_request)
-    processor = ChatStreamProcessor(
-        chat_request, parser, enable_auto_tools=True, parser_cls=parser_cls
-    )
-
-    assert (reasoning, content) == (
-        ("plan", "ok") if hides_metadata else (None, "planok")
-    )
-    assert processor.hide_metadata is hides_metadata
 
 
 @pytest.mark.parametrize("other", ["hermes", "hf"])

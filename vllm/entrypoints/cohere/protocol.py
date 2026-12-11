@@ -47,7 +47,6 @@ from cohere.types import (
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 import vllm.envs as envs
-from vllm.entrypoints.generate.base.protocol import reject_activation_scores
 from vllm.exceptions import VLLMValidationError
 
 # Re-export the SDK wire-format types alongside our local extensions so
@@ -211,11 +210,6 @@ class CohereChatV2Request(BaseModel):
                 value=v,
             )
         return v
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_activation_scores(cls, data: Any) -> Any:
-        return reject_activation_scores(data, "Cohere Chat")
 
     @model_validator(mode="after")
     def _validate_tool_choice(self) -> CohereChatV2Request:

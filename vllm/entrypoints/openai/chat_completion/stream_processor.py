@@ -47,11 +47,7 @@ class ChatStreamProcessor:
         self.tools_streamed = False
         # Logprobs and token IDs would leak hidden reasoning through decoded
         # logprob tokens or raw IDs, so callers drop both on every chunk.
-        self.hide_metadata = (
-            parser is not None
-            and parser.separates_reasoning
-            and not request.include_reasoning
-        )
+        self.hide_metadata = parser is not None and not request.include_reasoning
 
     def step(
         self,
