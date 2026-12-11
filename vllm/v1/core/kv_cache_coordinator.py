@@ -245,27 +245,43 @@ class KVCacheCoordinator(ABC):
         self,
         request_ids: Iterable[str],
         new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
-    ) -> int:
-        """Extra blocks parked loads need if `new_computed_blocks` share their KV.
+    ) -> dict[str, int]:
+        """Extra blocks each parked load needs if `new_computed_blocks` share its KV.
 
         A cached reservation subtracts blocks with `ref_cnt == 1`. Touching
         those blocks on admission raises `ref_cnt` and makes that reservation
         too small, so the check has to count the overlap before the touch.
+
+        Only a hit block held by exactly one request can be such a block, so
+        `request_ids` is not read unless the hit contains one: admitting a
+        load must not cost a pass over every parked load.
         """
-        shared_block_ids = {
-            id(block)
-            for group in new_computed_blocks
-            for block in group
-            if not block.is_null
-        }
-        if not shared_block_ids:
-            return 0
-        request_ids = tuple(request_ids)
-        return sum(
-            manager.num_exclusive_suffix_blocks_shared(request_id, shared_block_ids)
-            for manager in self.single_type_managers
-            for request_id in request_ids
-        )
+        extra: dict[str, int] = {}
+        ids: tuple[str, ...] | None = None
+        for manager, hits in zip(self.single_type_managers, new_computed_blocks):
+            if (
+                not manager.uses_recyclable_admission_cap
+                or manager.max_admission_blocks_per_request is None
+            ):
+                continue
+            # Live blocks are a suffix, as in `get_num_blocks_to_allocate`.
+            shared_block_ids: set[int] = set()
+            for block in reversed(hits):
+                if block.is_null:
+                    break
+                if block.ref_cnt == 1:
+                    shared_block_ids.add(id(block))
+            if not shared_block_ids:
+                continue
+            if ids is None:
+                ids = tuple(request_ids)
+            for request_id in ids:
+                num_shared = manager.num_exclusive_suffix_blocks_shared(
+                    request_id, shared_block_ids
+                )
+                if num_shared:
+                    extra[request_id] = extra.get(request_id, 0) + num_shared
+        return extra
 
     def allocate_new_computed_blocks(
         self,

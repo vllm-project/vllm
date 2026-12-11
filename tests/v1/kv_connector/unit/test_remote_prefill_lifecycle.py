@@ -1170,16 +1170,21 @@ def test_parked_reservation_counts_prefix_blocks_about_to_be_shared():
     )
     assert warmup.is_finished()
 
+    # The remote side holds one block past the prefix. `req_a` then still has
+    # 8 blocks to prefill, more than its window can recycle, so its
+    # sliding-window reservation is `cap - exclusive` and depends on `ref_cnt`.
+    remote_tokens = prefix + block_size
+
     def matched(request, num_computed_tokens, *_args, **_kwargs):
         if not (request.kv_transfer_params or {}).get("do_remote_prefill"):
             return (0, False)
-        external = request.num_tokens - num_computed_tokens
+        external = remote_tokens - num_computed_tokens
         return (external, True) if external > 0 else (0, False)
 
     req_a = create_request(
         request_id=2,
         block_size=block_size,
-        num_tokens=prefix + block_size,
+        num_tokens=remote_tokens + block_size * 8,
         common_prefix_len=prefix,
         do_remote_prefill=True,
         max_tokens=1,
@@ -1199,15 +1204,17 @@ def test_parked_reservation_counts_prefix_blocks_about_to_be_shared():
         scheduler.schedule()
         assert req_a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         before = scheduler._parked_reservations[req_a]
+        assert before == scheduler._request_remaining_blocks(req_a) > 0
 
         scheduler.add_request(req_b)
         hits, num_local, _, _ = scheduler._get_local_prefix_cache_hit(req_b)
         assert num_local >= prefix
-        extra = (
-            scheduler.kv_cache_manager.coordinator.extra_reservation_for_shared_blocks(
-                (req_a.request_id,), hits.blocks
-            )
+        coordinator = scheduler.kv_cache_manager.coordinator
+        shared = coordinator.extra_reservation_for_shared_blocks(
+            (req_a.request_id,), hits.blocks
         )
+        assert set(shared) == {req_a.request_id}
+        extra = shared[req_a.request_id]
         assert extra >= 1
 
         reserved: list[int] = []
@@ -1224,14 +1231,15 @@ def test_parked_reservation_counts_prefix_blocks_about_to_be_shared():
 
     assert reserved
     assert max(reserved) >= before + extra
-    if req_b.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-        # The touch has landed, so the cache must match the live estimate
-        # and the blocks left free must still cover it.
-        assert scheduler._parked_reservations[req_a] == (
-            scheduler._request_remaining_blocks(req_a)
-        )
-        free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
-        assert free >= scheduler._request_remaining_blocks(req_a)
+    assert req_b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    # The touch has landed: the cached reservation has grown by the shared
+    # blocks, matches the live estimate, and the free blocks still cover it.
+    after = scheduler._parked_reservations[req_a]
+    assert after == before + extra == scheduler._request_remaining_blocks(req_a)
+    assert scheduler._parked_reserved_blocks == sum(
+        scheduler._parked_reservations.values()
+    )
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() >= after
 
 
 @pytest.mark.parametrize(
