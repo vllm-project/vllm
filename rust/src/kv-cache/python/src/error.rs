@@ -39,7 +39,7 @@ impl From<KVCacheError> for Error {
             kind @ ErrorKind::UnknownRequest { .. } => PyKeyError::new_err(kind.to_string()),
             kind @ ErrorKind::Invariant { .. } => PyAssertionError::new_err(kind.to_string()),
             // Re-raise the caller's own exception with its type and traceback.
-            ErrorKind::BlockHashSource(source) => match source.downcast::<PyErr>() {
+            ErrorKind::RequestSource(source) => match source.downcast::<PyErr>() {
                 Ok(err) => *err,
                 Err(source) => PyRuntimeError::new_err(source.to_report_string()),
             },

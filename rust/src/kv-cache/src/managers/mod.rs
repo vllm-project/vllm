@@ -27,15 +27,15 @@ use crate::managers::sliding_window::{DFlashSlidingWindowManager, SlidingWindowM
 
 /// Shared read-only coordinator parameters passed into per-policy managers.
 #[derive(Clone, Copy)]
-pub struct CoordConfig {
+pub(crate) struct CoordConfig {
     pub(crate) scheduler_block_size: usize,
     pub(crate) hash_block_size: usize,
     pub(crate) cache_hit_alignment_tokens: usize,
     pub(crate) num_hash_lookahead_tokens: usize,
-    pub enable_caching: bool,
+    pub(crate) enable_caching: bool,
     pub(crate) enable_partial_hash_hits: bool,
     pub(crate) needs_kv_cache_zeroing: bool,
-    pub retention_interval: Option<usize>,
+    pub(crate) retention_interval: Option<usize>,
 }
 
 impl CoordConfig {

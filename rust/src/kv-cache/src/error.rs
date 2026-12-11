@@ -31,10 +31,11 @@ pub enum ErrorKind {
     /// manager state can no longer be trusted.
     #[error("{message}")]
     Invariant { message: String },
-    /// The caller's block-hash sequence failed to yield a hash. The source
-    /// stays intact so the binding can re-raise the caller's original error.
-    #[error("failed to read a block hash")]
-    BlockHashSource(#[source] BoxedError),
+    /// The caller's request state, such as an attribute or a block hash,
+    /// could not be read. The source stays intact so the binding can re-raise
+    /// the caller's original error.
+    #[error("failed to read request state")]
+    RequestSource(#[source] BoxedError),
 }
 
 // Keep `Result<T>` one pointer wide so hot paths have the same stack layout

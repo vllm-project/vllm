@@ -43,6 +43,7 @@ pub struct CoordAllocCheck<'a> {
 
 pub struct KVCacheCoordinator {
     pub(crate) config: CoordConfig,
+    pub(crate) max_model_len: usize,
     pub pool: BlockPool,
     pub(crate) managers: Vec<Box<dyn SingleTypeManager>>,
     pub(crate) req_ids: ReqIdInterner,
@@ -59,6 +60,7 @@ impl KVCacheCoordinator {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         num_blocks: usize,
+        max_model_len: usize,
         scheduler_block_size: usize,
         hash_block_size: usize,
         num_hash_lookahead_tokens: usize,
@@ -165,6 +167,7 @@ impl KVCacheCoordinator {
 
         Ok(Self {
             config,
+            max_model_len,
             pool,
             managers,
             req_ids: ReqIdInterner::default(),
@@ -178,28 +181,12 @@ impl KVCacheCoordinator {
         })
     }
 
-    pub fn config(&self) -> &CoordConfig {
-        &self.config
-    }
-
     pub fn req_ids(&self) -> &ReqIdInterner {
         &self.req_ids
     }
 
     pub fn num_groups(&self) -> usize {
         self.managers.len()
-    }
-
-    pub fn has_remove_skipped(&self) -> bool {
-        self.has_remove_skipped
-    }
-
-    pub fn has_mamba_prefix_cached(&self) -> bool {
-        self.has_mamba_prefix_cached
-    }
-
-    pub fn needs_prompt_metadata(&self) -> bool {
-        self.needs_prompt_metadata
     }
 
     pub fn full_attention_group_id(&self) -> Option<usize> {
@@ -467,7 +454,7 @@ impl KVCacheCoordinator {
         Ok(needed)
     }
 
-    pub fn remove_skipped_blocks_by_id(
+    pub(crate) fn remove_skipped_blocks_by_id(
         &mut self,
         req_id: ReqId,
         processed_tokens: usize,
@@ -506,7 +493,7 @@ impl KVCacheCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn allocate_new_computed_blocks(
+    pub(crate) fn allocate_new_computed_blocks(
         &mut self,
         outputs: &mut StepOutputs,
         req_id: Option<ReqId>,
@@ -571,7 +558,7 @@ impl KVCacheCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn allocate_new_blocks(
+    pub(crate) fn allocate_new_blocks(
         &mut self,
         outputs: &mut StepOutputs,
         req_id: Option<ReqId>,
@@ -604,7 +591,7 @@ impl KVCacheCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare_prefill_checkpoints(
+    pub(crate) fn prepare_prefill_checkpoints(
         &mut self,
         outputs: &mut StepOutputs,
         req_id: ReqId,
@@ -634,7 +621,7 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
-    pub fn needs_caching(
+    pub(crate) fn needs_caching(
         &self,
         req_id: ReqId,
         num_tokens_main_model: usize,
@@ -661,7 +648,7 @@ impl KVCacheCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn cache_blocks_by_id(
+    pub(crate) fn cache_blocks_by_id(
         &mut self,
         outputs: &mut StepOutputs,
         req_id: ReqId,
