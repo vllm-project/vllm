@@ -987,6 +987,52 @@ def _with_elem(item: MultiModalKwargsItem, key: str, data) -> MultiModalKwargsIt
     return MultiModalKwargsItem(elems)
 
 
+@pytest.mark.parametrize("source_first", [True, False])
+def test_shm_receiver_reuses_resolved_payload_for_duplicate_input(
+    monkeypatch, source_first
+):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(world_size=1),
+        model_config=_StubModelConfig(
+            mm_processor_cache_gb=4 * MiB_bytes / GiB_bytes,
+            mm_shm_cache_buffer_name="test_shm_duplicate_encoder_input",
+        ),
+    )
+    sender = ShmObjectStoreSenderCache(config)
+    receiver = ShmObjectStoreReceiverCache(config, mp.Lock())
+    item = MultiModalKwargsItem.dummy(1024)
+    try:
+        handle, _ = sender.get_and_update_item((item, []), "image")
+        get_item = Mock(wraps=receiver.get_and_update_item)
+        monkeypatch.setattr(receiver, "get_and_update_item", get_item)
+        source_id = int(not source_first)
+        target_id = 1 - source_id
+        source = MultiModalFeatureSpec(
+            data=handle,
+            modality="image",
+            identifier="image",
+            mm_position=PlaceholderRange(offset=16 * source_id, length=8),
+        )
+        target = MultiModalFeatureSpec(
+            data=None,
+            modality="image",
+            identifier="image",
+            mm_position=PlaceholderRange(offset=16 * target_id, length=8),
+            skip_mm_cache=True,
+            is_metadata_only=True,
+            shm_encoder_input_source=source_id,
+        )
+        features = [source, target] if source_first else [target, source]
+        resolved = receiver.get_and_update_features(features)
+        get_item.assert_called_once()
+        assert resolved[target_id].data is resolved[source_id].data
+        assert resolved[target_id].data == item
+        assert not resolved[target_id].is_metadata_only
+    finally:
+        receiver._shm_cache.close()
+        sender.close()
+
+
 def test_shm_sender_validates_client_supplied_handles():
     sender_cache = ShmObjectStoreSenderCache(_small_shm_vllm_config())
     mm_hash = "image_A"
