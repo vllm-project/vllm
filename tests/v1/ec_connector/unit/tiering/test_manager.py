@@ -487,6 +487,40 @@ def test_restart_restores_exact_bytes_or_recomputes_after_deletion(
         restored.shutdown()
 
 
+@pytest.mark.parametrize("cpu_blocks", [2, 1])
+def test_restart_skips_filesystem_entry_larger_than_cpu_capacity(
+    indexed_scheduler, cpu_blocks
+):
+    from vllm.distributed.ec_transfer.ec_connector.tiering.scheduler import (
+        ECTieringScheduler,
+    )
+
+    config = indexed_scheduler._vllm_config
+    ec_config = config.ec_transfer_config
+    assert ec_config is not None
+    block_size = indexed_scheduler._primary.block_size_bytes
+    indexed_scheduler.shutdown()
+    ec_config.ec_connector_extra_config["ec_cpu_bytes"] = cpu_blocks * block_size
+
+    restored = ECTieringScheduler(config)
+    request = image_request("A")
+    try:
+        filesystem = restored._filesystem
+        assert filesystem is not None
+        namespace = ECTieringScheduler._build_namespace(config).digest()
+        cache_key = build_ec_cache_key(namespace, "A", "image", 2, 2 * block_size)
+        assert filesystem.contains(cache_key)
+
+        restored.on_new_request(request)
+        filesystem.drain()
+        assert restored.ensure_cache_available(request, 0)
+        assert restored.has_cache_item("A") == (cpu_blocks == 2)
+        assert filesystem.contains(cache_key)
+    finally:
+        restored.request_finished(request)
+        restored.shutdown()
+
+
 @pytest.mark.parametrize("filesystem_enabled", [False, True])
 @pytest.mark.parametrize("arrival_prefetch", [False, True])
 def test_prompt_embeds_bypass_tiering_while_image_transfers_remain_enabled(
