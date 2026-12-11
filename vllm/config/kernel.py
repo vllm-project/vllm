@@ -449,6 +449,14 @@ class KernelConfig:
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
     `AmdKernelsConfig`."""
 
+    monokernel_shared_experts: bool = False
+    """With `monokernel` on gfx942 (DeepSeek-V4.1): keep one copy of each mono
+    layer's routed experts. vLLM's AITER Triton MoE (prefill and steps above the
+    mono row limit) reads the mono kernels' copy (AITER `moe_gemm_a16w4` with
+    `w_layout="GFX942_TILE_MAJOR"`), and vLLM's own converted copy is freed at
+    load, before the KV cache is sized. Needs the `aiter_triton_mxfp4_bf16` MoE
+    backend and an AITER with that layout. No effect on other GPUs."""
+
     moe_backend: MoEBackend = "auto"
     """Backend for MoE expert computation kernels. Out-of-tree platforms can
     add names to the in-tree options:
