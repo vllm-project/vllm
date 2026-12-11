@@ -682,17 +682,12 @@ class Qwen3_VisionTransformer(nn.Module):
                 grid_thw_list = grid_thw
             else:
                 grid_thw_list = grid_thw.tolist()
-            local_metadata = self.prepare_encoder_metadata(grid_thw_list)
-            pos_embeds = local_metadata.pop("pos_embeds")
-            encoder_metadata = local_metadata
-        else:
-            # Keep caller-owned metadata intact for CUDA graph replay.
-            pos_embeds = encoder_metadata["pos_embeds"]
+            encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
 
-        assert pos_embeds is not None
+        residual: torch.Tensor | None = encoder_metadata.pop("pos_embeds")
+        assert residual is not None
         hidden_states = hidden_states.unsqueeze(1)
-        residual: torch.Tensor | None = pos_embeds.unsqueeze(1)
-        del pos_embeds
+        residual = residual.unsqueeze(1)
 
         deepstack_feature_lists = []
         for layer_num, blk in enumerate(self.blocks):
