@@ -276,6 +276,19 @@ FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 AITER_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
 
 
+def _use_default_gemm(layer: nn.Module) -> None:
+    """Take an unquantized projection off the FlashInfer BF16 dispatch of
+    --linear-backend=flashinfer: it keeps cuda_unquantized_gemm and its default
+    weight preparation (a skinny GEMM plan where one exists, F.linear else)."""
+    method = getattr(layer, "quant_method", None)
+    if (
+        isinstance(method, UnquantizedLinearMethod)
+        and method.uses_flashinfer_bf16_dispatch
+    ):
+        method._gemm_impl = cuda_unquantized_gemm
+        method.uses_flashinfer_bf16_dispatch = False
+
+
 def supports_fused_mtp_decode() -> bool:
     """ROCm runs the Triton port; elsewhere the CUDA op must be built."""
     return current_platform.is_rocm() or hasattr(
@@ -941,6 +954,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.in_proj_qkvz",
         )
+        # qkvz keeps the default GEMM path and its skinny GEMM plan, like ba below.
+        _use_default_gemm(self.in_proj_qkvz)
 
         # ba_proj doesn't support blockwise fp8 quantization.
         # Qwen3-Next and Qwen3.5 have different in_proj_ba checkpoint
@@ -965,9 +980,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and not vllm_config.parallel_config.use_ubatching
             and vllm_config.lora_config is None
         ):
-            if ba_method.uses_flashinfer_bf16_dispatch:
-                ba_method._gemm_impl = cuda_unquantized_gemm
-                ba_method.uses_flashinfer_bf16_dispatch = False
+            _use_default_gemm(self.in_proj_ba)
             if ba_method._gemm_impl is cuda_unquantized_gemm:
                 self._ba_stream = aux_stream()
                 self._ba_events = (torch.cuda.Event(), torch.cuda.Event())
