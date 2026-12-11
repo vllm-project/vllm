@@ -1047,3 +1047,67 @@ def test_multi_process_tensor_parallel_pipeline_parallel(
     monkeypatch: pytest.MonkeyPatch,
 ):
     multi_process_parallel(monkeypatch, tp_size, pp_size, test_target)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def all_reduce_batch_invariant_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: str,
+):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    device = torch.device(f"{current_platform.device_type}:{rank}")
+    torch.accelerator.set_device_index(device)
+    init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+
+    from vllm.distributed import get_tp_group
+
+    comm = get_tp_group().device_communicator
+    dtypes = (
+        (torch.bfloat16, torch.uint16),
+        (torch.float16, torch.uint16),
+        (torch.float32, torch.uint32),
+    )
+    # Test both unaligned H=5 (switches between fallback and CustomAllreduce
+    # across M) and ca_comm=None fallback (--disable-custom-all-reduce / PCIe).
+    for ca_comm, hidden_size in ((comm.ca_comm, 5), (None, 1024)):
+        monkeypatch.setattr(comm, "ca_comm", ca_comm)
+        for dtype, bits in dtypes:
+            gen = torch.Generator(device=device).manual_seed(1234 + rank)
+            x = torch.randn(
+                (129, hidden_size), dtype=dtype, device=device, generator=gen
+            ) * (10.0**rank)
+            x[0, 0] = -0.0
+            ref = tensor_model_parallel_all_reduce(x[:1].contiguous())[0]
+            for m in (3, 8, 129):
+                out = tensor_model_parallel_all_reduce(x[:m].contiguous())[0]
+                assert torch.equal(out.view(bits), ref.view(bits)), (
+                    f"mismatch for ca_comm={ca_comm is not None}, {dtype}, M={m}"
+                )
+
+    empty = torch.empty((0, 1024), dtype=torch.bfloat16, device=device)
+    assert tensor_model_parallel_all_reduce(empty).shape == empty.shape
+
+    if current_platform.is_cuda():
+        static_in = x[:16].contiguous()
+        eager_out = tensor_model_parallel_all_reduce(static_in)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_out = tensor_model_parallel_all_reduce(static_in)
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(graph_out.view(torch.uint32), eager_out.view(torch.uint32))
+        if comm.pynccl_comm is not None:
+            monkeypatch.setattr(comm.pynccl_comm, "disabled", True)
+            dist_out = tensor_model_parallel_all_reduce(static_in)
+            assert torch.equal(
+                dist_out.view(torch.uint32), eager_out.view(torch.uint32)
+            )
+
+
+@multi_gpu_test(num_gpus=4)
+def test_all_reduce_batch_invariant(monkeypatch: pytest.MonkeyPatch):
+    multi_process_parallel(monkeypatch, 4, 1, all_reduce_batch_invariant_worker)

@@ -1238,8 +1238,8 @@ def _fixed_order_sum_kernel(
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < numel
 
-    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-    for r in tl.static_range(WORLD_SIZE):
+    acc = tl.load(src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    for r in tl.static_range(1, WORLD_SIZE):
         vals = tl.load(src_ptr + r * stride_rank + offs, mask=mask, other=0.0)
         acc += vals.to(tl.float32)
 
@@ -1247,7 +1247,9 @@ def _fixed_order_sum_kernel(
 
 
 def all_reduce_batch_invariant(
-    input_: torch.Tensor, group: "torch.distributed.ProcessGroup | None" = None
+    input_: torch.Tensor,
+    group: "torch.distributed.ProcessGroup | None" = None,
+    pynccl_comm: Any = None,
 ) -> torch.Tensor:
     """Sum all-reduce whose result does not depend on the message size.
 
@@ -1257,15 +1259,22 @@ def all_reduce_batch_invariant(
 
     Instead, all-gather the contributions -- pure data movement, so bitwise
     reproducible at any size -- and reduce them with `_fixed_order_sum_kernel`.
+    Pass `pynccl_comm` on CUDA for CUDA-graph-capturable `all_gather`.
     """
-    world_size = dist.get_world_size(group)
+    use_pynccl = pynccl_comm is not None and not pynccl_comm.disabled
+    world_size = pynccl_comm.world_size if use_pynccl else dist.get_world_size(group)
     if world_size == 1:
         return input_
 
     x = input_.contiguous()
     numel = x.numel()
+    if numel == 0:
+        return x.clone()
     gathered = torch.empty((world_size, numel), dtype=x.dtype, device=x.device)
-    dist.all_gather_into_tensor(gathered, x.view(-1), group=group)
+    if use_pynccl:
+        pynccl_comm.all_gather(gathered, x.view(-1))
+    else:
+        dist.all_gather_into_tensor(gathered, x.view(-1), group=group)
 
     out = torch.empty_like(x)
     BLOCK_SIZE = 1024
