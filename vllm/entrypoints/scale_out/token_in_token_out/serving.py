@@ -481,8 +481,8 @@ class ServingTokens(GenerateBaseServing):
         if (
             not request.stream
             and request.output_mode == "tokens"
-            and sampling_params.logprobs is not None
-            and sampling_params.logprobs >= 0
+            and (num_logprobs := sampling_params.num_logprobs) is not None
+            and num_logprobs >= 0
             and sampling_params.prompt_logprobs is None
         ):
             # Keep sample logprobs as rows without decoded tokens, to render
@@ -1184,14 +1184,14 @@ class ServingTokens(GenerateBaseServing):
     ) -> tuple[int | None, int | None]:
         """Logprob count to gate on and the `top_logprobs` cut.
 
-        The derender level returns chat logprobs, so it honors
-        logprob_token_ids and applies the chat top_logprobs cut.
+        The derender level returns chat logprobs, so it applies the chat
+        top_logprobs cut.
         """
         if derender_mode:
             return sampling_params.num_logprobs, chat_top_logprobs_limit(
-                sampling_params.logprobs, bool(sampling_params.logprob_token_ids)
+                sampling_params.num_logprobs, bool(sampling_params.logprob_token_ids)
             )
-        return sampling_params.logprobs, None
+        return sampling_params.num_logprobs, None
 
     def _logprobs_tokenizer(
         self, request: GenerateRequest, text_mode: bool

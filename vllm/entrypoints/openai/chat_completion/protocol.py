@@ -811,12 +811,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
             stop=self.stop,
             stop_token_ids=stop_token_ids,
             logprobs=(
-                self.top_logprobs
-                if self.logprobs and not self.logprob_token_ids
-                else None
+                (self.logprob_token_ids or self.top_logprobs) if self.logprobs else None
             ),
             prompt_logprobs=prompt_logprobs,
-            logprob_token_ids=self.logprob_token_ids or None,
             ignore_eos=self.ignore_eos,
             max_tokens=max_tokens,
             min_tokens=self.min_tokens,

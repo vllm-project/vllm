@@ -18,8 +18,9 @@ use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_llm::PromptCacheUsage;
 use vllm_text::{
-    DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
-    PromptTruncationLimit, SamplingParams, TextDecodeOptions, TextRequest, TruncationSide,
+    DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Logprobs, Prompt,
+    PromptTruncation, PromptTruncationLimit, SamplingParams, TextDecodeOptions, TextRequest,
+    TruncationSide,
 };
 
 use super::pb;
@@ -237,8 +238,7 @@ fn build_sampling_params(
     if let Some(r) = response {
         if r.output_logprobs {
             let (count, token_ids) = candidate_logprob_spec(r.output_candidates.as_ref());
-            params.logprobs = count;
-            params.logprob_token_ids = token_ids;
+            params.logprobs = token_ids.map(Logprobs::TokenIds).or(count.map(Logprobs::TopK));
         }
         if r.prompt_logprobs {
             // The engine-core protocol has only one shared `logprob_token_ids` field

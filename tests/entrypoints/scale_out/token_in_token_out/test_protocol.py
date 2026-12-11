@@ -95,13 +95,17 @@ def test_internal_instance_construction_treats_all_as_provided():
 def test_dump_roundtrip_keeps_default_max_tokens_provided():
     """`/render` returns `model_dump()` of a request built from a resolved
     `SamplingParams`. `max_tokens=16` equals the dataclass default, which
-    `omit_defaults` leaves out; it must still reach generate as provided."""
-    sp = SamplingParams(max_tokens=16)
+    `omit_defaults` leaves out; it must still reach generate as provided.
+    Token-ID logprobs go out in the public `logprobs` list form."""
+    sp = SamplingParams(max_tokens=16, logprobs=[7, 8])
     req = GenerateRequest(token_ids=[1, 2, 3], sampling_params=sp)
     dumped = req.model_dump()
     assert dumped["sampling_params"]["max_tokens"] == 16
+    assert dumped["sampling_params"]["logprobs"] == [7, 8]
+    assert "logprob_token_ids" not in dumped["sampling_params"]
     parsed = GenerateRequest.model_validate(json.loads(json.dumps(dumped)))
     assert parsed.sampling_params.max_tokens == 16
+    assert parsed.sampling_params.logprob_token_ids == [7, 8]
     assert parsed.is_sampling_param_provided("max_tokens")
 
     # A body that omitted ``max_tokens`` still omits it after a round trip.

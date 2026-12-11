@@ -340,9 +340,7 @@ class NextTokenStrategy(ReadStrategy):
     def _sampling_params(
         self, label_ids: list[int], prompt_ids: list[int]
     ) -> SamplingParams:
-        return SamplingParams(
-            max_tokens=1, temperature=0.0, logprob_token_ids=label_ids
-        )
+        return SamplingParams(max_tokens=1, temperature=0.0, logprobs=label_ids)
 
     def _read_input(
         self, engine_input: EngineInput, prompt_ids: list[int]
@@ -768,7 +766,7 @@ class DiffusionGemmaCanvasStrategy(NextTokenStrategy):
     ) -> SamplingParams:
         return SamplingParams(
             max_tokens=max_tokens,
-            logprob_token_ids=label_ids,
+            logprobs=label_ids,
             extra_args={
                 "diffusion_seed_canvas": canvas,
                 "diffusion_canvas_length": len(canvas),
@@ -2234,7 +2232,7 @@ class SlotLMStrategy(NextTokenStrategy):
                 SamplingParams(
                     max_tokens=1,
                     temperature=0.0,
-                    logprob_token_ids=self.slot_ids[: len(groups)],
+                    logprobs=self.slot_ids[: len(groups)],
                     extra_args={PREFIX_LM_LEN: prefix_len},
                     # The read needs ids only: up to 255 label tokens per read
                     # would each be detokenized otherwise.

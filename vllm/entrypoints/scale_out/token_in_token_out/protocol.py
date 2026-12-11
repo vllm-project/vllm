@@ -430,6 +430,11 @@ class GenerateRequest(BaseModel):
             sp = data.get("sampling_params")
             if isinstance(sp, dict):
                 provided = set(sp.keys())
+                if "logprob_token_ids" in provided:
+                    logger.warning_once(
+                        "sampling_params.logprob_token_ids is deprecated; pass "
+                        "the token IDs as sampling_params.logprobs instead."
+                    )
         instance = handler(data)
         instance._sampling_params_provided_keys = provided
         return instance
@@ -442,6 +447,9 @@ class GenerateRequest(BaseModel):
         sp = data.get("sampling_params")
         if isinstance(sp, dict) and self.is_sampling_param_provided("max_tokens"):
             sp.setdefault("max_tokens", self.sampling_params.max_tokens)
+        # Emit the public list form rather than the deprecated alias.
+        if isinstance(sp, dict) and "logprobs" not in sp and "logprob_token_ids" in sp:
+            sp["logprobs"] = sp.pop("logprob_token_ids")
         return data
 
     @model_validator(mode="before")

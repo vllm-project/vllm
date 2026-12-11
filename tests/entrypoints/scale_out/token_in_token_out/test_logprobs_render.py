@@ -256,6 +256,7 @@ def test_aborted_choice_without_tokens():
     [
         (False, "tokens", 3, None, True),
         (False, "tokens", 0, None, True),
+        (False, "tokens", [10, 11], None, True),
         (False, "tokens", 3, 2, False),
         (True, "tokens", 3, None, False),
         (False, "text", 3, None, False),
@@ -266,8 +267,8 @@ def test_aborted_choice_without_tokens():
 async def test_flat_storage_selection(
     stream, output_mode, logprobs, prompt_logprobs, expected
 ):
-    """Only non-streaming tokens-mode requests with top-k sample logprobs and
-    no prompt logprobs, which the response returns as lists."""
+    """Only non-streaming tokens-mode requests with top-k or token-ID sample
+    logprobs and no prompt logprobs, which the response returns as lists."""
     engine = _mock_engine()
     seen = []
 

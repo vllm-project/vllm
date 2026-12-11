@@ -57,6 +57,16 @@ impl Default for Prompt {
     }
 }
 
+/// Output logprobs to return per generated token, besides the sampled token's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Logprobs {
+    /// The `k` most likely tokens; `-1` requests the full vocabulary.
+    TopK(i32),
+    /// Exactly these token IDs.
+    TokenIds(Vec<u32>),
+}
+
 /// User-facing sampling parameters accepted by `vllm-text`.
 ///
 /// This intentionally keeps only the subset that the current Rust text layer
@@ -92,10 +102,9 @@ pub struct SamplingParams {
     /// here; `-1` is normalized to `None` (and other negatives rejected) during
     /// lowering (see `lower_sampling_params`).
     pub thinking_token_budget: Option<i64>,
-    /// Number of log probabilities to return per generated token.
-    ///
-    /// `None` disables sample logprobs. `-1` requests the full vocabulary.
-    pub logprobs: Option<i32>,
+    /// Log probabilities to return per generated token. `None` disables sample
+    /// logprobs.
+    pub logprobs: Option<Logprobs>,
     /// Number of log probabilities to return per prompt token.
     ///
     /// `None` disables prompt logprobs. `-1` requests the full vocabulary.
@@ -134,12 +143,7 @@ pub struct SamplingParams {
     pub bad_words: Option<Vec<String>>,
     /// Pre-tokenized sequences to prohibit, in addition to `bad_words`.
     pub bad_words_token_ids: Option<Vec<Vec<u32>>>,
-    /// Specific token IDs for which log probabilities should be returned at
-    /// each position.
-    ///
-    /// When set, the engine returns logprobs for exactly these tokens in
-    /// addition to the sampled/scored token. Mutually exclusive with
-    /// `logprobs` in practice.
+    /// Deprecated alias for `logprobs` as [`Logprobs::TokenIds`].
     pub logprob_token_ids: Option<Vec<u32>>,
     /// Parameters for configuring structured outputs (guided decoding).
     pub structured_outputs: Option<StructuredOutputsParams>,
@@ -241,10 +245,14 @@ impl SamplingParams {
         }
         crate::lower::normalize_thinking_token_budget(self.thinking_token_budget)?;
         crate::lower::validate_repetition_detection(self.repetition_detection.as_ref())?;
-        crate::lower::logprobs::validate_explicit_logprobs(
-            self.logprobs,
-            self.prompt_logprobs,
+        let (logprobs, logprob_token_ids) = crate::lower::logprobs::split_logprobs(
+            self.logprobs.as_ref(),
             self.logprob_token_ids.as_deref(),
+        )?;
+        crate::lower::logprobs::validate_explicit_logprobs(
+            logprobs,
+            self.prompt_logprobs,
+            logprob_token_ids,
             self.prompt_logprob_token_ids.as_deref(),
             self.prompt_logprob_start,
         )?;

@@ -6,7 +6,8 @@ use std::num::NonZeroU32;
 use thiserror_ext::AsReport as _;
 use vllm_chat::ChatRequestProcessor;
 use vllm_text::{
-    BeamSearchParams, Prompt, SamplingParams, TextDecodeOptions, TextRequest, TextRequestProcessor,
+    BeamSearchParams, Logprobs, Prompt, SamplingParams, TextDecodeOptions, TextRequest,
+    TextRequestProcessor,
 };
 
 use super::types::CompletionRequest;
@@ -127,11 +128,9 @@ pub(super) fn prepare_completion_request(
     } else {
         Some(request.max_tokens.unwrap_or(DEFAULT_COMPLETION_MAX_TOKENS))
     };
-    let logprob_token_ids = request.logprob_token_ids.filter(|ids| !ids.is_empty());
-    let logprobs = if logprob_token_ids.is_some() {
-        None
-    } else {
-        logprobs
+    let logprobs = match request.logprob_token_ids.filter(|ids| !ids.is_empty()) {
+        Some(ids) => Some(Logprobs::TokenIds(ids)),
+        None => logprobs.map(Logprobs::TopK),
     };
 
     let structured_outputs =
@@ -187,7 +186,7 @@ pub(super) fn prepare_completion_request(
             allowed_token_ids: request.allowed_token_ids,
             bad_words: request.bad_words,
             bad_words_token_ids: None,
-            logprob_token_ids,
+            logprob_token_ids: None,
             structured_outputs,
             skip_reading_prefix_cache: None,
             routed_experts_prompt_start: request.routed_experts_prompt_start,
@@ -336,7 +335,7 @@ mod tests {
     };
     use vllm_text::tokenizer::DynTokenizer;
     use vllm_text::{
-        Prompt, PromptTruncation, PromptTruncationLimit, TextBackend, TextRequest,
+        Logprobs, Prompt, PromptTruncation, PromptTruncationLimit, TextBackend, TextRequest,
         TextRequestProcessor, TruncationSide,
     };
     use vllm_tokenizer::test_utils::TestTokenizer;
@@ -602,7 +601,10 @@ mod tests {
             Prompt::TokenIds(vec![11, 22, 33])
         );
         assert_eq!(prepared.text_request().sampling_params.max_tokens, Some(7));
-        assert_eq!(prepared.text_request().sampling_params.logprobs, Some(2));
+        assert_eq!(
+            prepared.text_request().sampling_params.logprobs,
+            Some(Logprobs::TopK(2))
+        );
         assert_eq!(prepared.text_request().sampling_params.top_p, Some(0.9));
         assert_eq!(prepared.text_request().sampling_params.top_k, Some(42));
         assert_eq!(prepared.text_request().sampling_params.min_p, Some(0.1));
@@ -782,7 +784,10 @@ mod tests {
         .expect("prepare");
 
         assert!(prepared.options.prompt_only);
-        assert_eq!(prepared.text_request().sampling_params.logprobs, Some(3));
+        assert_eq!(
+            prepared.text_request().sampling_params.logprobs,
+            Some(Logprobs::TopK(3))
+        );
         assert_eq!(
             prepared.text_request().sampling_params.prompt_logprobs,
             Some(3)
@@ -808,7 +813,10 @@ mod tests {
         )
         .expect("prepare");
 
-        assert_eq!(prepared.text_request().sampling_params.logprobs, Some(3));
+        assert_eq!(
+            prepared.text_request().sampling_params.logprobs,
+            Some(Logprobs::TopK(3))
+        );
         assert_eq!(
             prepared.text_request().sampling_params.prompt_logprobs,
             Some(3)
@@ -856,8 +864,12 @@ mod tests {
             .unwrap();
             let params = &prepared.text_request().sampling_params;
             let selected = !ids.is_empty();
-            assert_eq!(params.logprob_token_ids, selected.then_some(ids));
-            assert_eq!(params.logprobs, (!selected).then_some(0));
+            let expected = if selected {
+                Logprobs::TokenIds(ids)
+            } else {
+                Logprobs::TopK(0)
+            };
+            assert_eq!(params.logprobs, Some(expected));
             assert_eq!(prepared.options.requested_logprobs, Some(0));
         }
     }
@@ -880,7 +892,10 @@ mod tests {
             &test_processors(),
         )
         .expect("prepare");
-        assert_eq!(prepared.text_request().sampling_params.logprobs, Some(1));
+        assert_eq!(
+            prepared.text_request().sampling_params.logprobs,
+            Some(Logprobs::TopK(1))
+        );
         assert_eq!(
             prepared.text_request().sampling_params.prompt_logprobs,
             Some(2)
@@ -905,7 +920,10 @@ mod tests {
         )
         .expect("prepare full-vocabulary logprobs");
 
-        assert_eq!(prepared.text_request().sampling_params.logprobs, Some(-1));
+        assert_eq!(
+            prepared.text_request().sampling_params.logprobs,
+            Some(Logprobs::TopK(-1))
+        );
         assert_eq!(prepared.options.requested_logprobs, Some(-1));
     }
 
