@@ -877,6 +877,7 @@ def test_decode_attention_fixed_split_len(H_Q, H_KV, D_QK, D_V, is_mla, sliding_
     """With `split_len`, a row's splits depend on its own length only, so its
     output and LSE are the same bits alone and in a batch that launches more
     splits (batch-invariant decode), and still match the reference."""
+    set_random_seed(0)
     PAGE_SIZE = 16
     num_pages = 2048
     split_len = 512
