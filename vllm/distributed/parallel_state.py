@@ -566,6 +566,8 @@ class GroupCoordinator:
         from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 
         self.mq_broadcaster: MessageQueue | None = None
+        # Run by `destroy` (see `add_destroy_callback`).
+        self._destroy_callbacks: list[Callable[[], None]] = []
         if use_message_queue_broadcaster and self.world_size > 1:
             self.mq_broadcaster = MessageQueue.create_from_process_group(
                 self.cpu_group, 1 << 22, 6
@@ -1413,7 +1415,15 @@ class GroupCoordinator:
             raise ValueError("No device communicator found")
         return self.device_communicator.recv(size, dtype, src)
 
+    def add_destroy_callback(self, callback: Callable[[], None]) -> None:
+        """Run `callback` at the start of `destroy`, to release a workspace
+        built over this group outside its device communicator."""
+        self._destroy_callbacks.append(callback)
+
     def destroy(self):
+        callbacks, self._destroy_callbacks = self._destroy_callbacks, []
+        for callback in callbacks:
+            callback()
         # Device communicators can own collective workspaces whose teardown
         # uses these process groups (for example FlashInfer PCIe IPC barriers).
         # Release them before destroying the groups they depend on.
