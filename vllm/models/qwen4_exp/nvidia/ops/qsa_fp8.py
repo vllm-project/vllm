@@ -410,7 +410,8 @@ _DECODE_DEFAULT_CONFIG = (64, 1, 5, False)
 _DECODE_SM90_CONFIG_TABLE: tuple[tuple[int, int, int, int, bool], ...] = (
     (32, 64, 64, 5, True),
     (64, 32, 8, 5, False),
-    (256, 64, 4, 3, False),
+    (128, 64, 4, 3, False),
+    (256, 64, 2, 3, False),
 )
 _DECODE_SM90_DEFAULT_CONFIG = (64, 1, 3, False)
 
