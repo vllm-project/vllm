@@ -34,6 +34,10 @@ from vllm.models.deepseek_v4.amd.rocm import (
 )
 from vllm.models.deepseek_v41.amd import akr_attn, akr_indexer, akr_mla
 from vllm.models.deepseek_v41.amd.ops.sparse_indexer import Gfx942SparseAttnIndexer
+from vllm.models.deepseek_v41.amd.rocm_opus import (
+    opus_sparse_mla,
+    opus_sparse_mla_enabled,
+)
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Attention,
     DeepseekV4Indexer,
@@ -115,6 +119,14 @@ def _indexer_shardq_enabled(vllm_config: VllmConfig) -> bool:
 def _aiter_sparse_mla_enabled(has_foreign_kv_writer: bool) -> bool:
     from vllm._aiter_ops import rocm_aiter_ops
 
+    if opus_sparse_mla_enabled():
+        if has_foreign_kv_writer:
+            raise ValueError(
+                "DeepSeek V4.1 on gfx1250 (aiter OPUS sparse MLA over V4.1 KV "
+                "records) does not support a KV connector that may load "
+                "non-canonical KV."
+            )
+        return True
     if not rocm_aiter_ops.is_triton_sparse_mla_enabled():
         return False
     # The aiter kernel does not scrub NaNs, so like the trust check above it
@@ -806,6 +818,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
             self._has_foreign_kv_writer
         )
+        self._use_opus_sparse_mla = opus_sparse_mla_enabled()
+        if self._use_opus_sparse_mla:
+            assert self.kv_mxfp8, "OPUS sparse MLA needs the V4.1 KV records"
         self._plain_fp8_kv = self.kv_cache_torch_dtype == torch.float8_e4m3fn
         if self._plain_fp8_kv:
             _register_plain_fp8_kv_scales(self, self._use_aiter_sparse_mla)
@@ -1463,7 +1478,11 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         # standalone pass. Settle that here rather than in _o_proj: the split
         # is batch-dependent and _o_proj runs compiled, where such a value
         # freezes at its trace-time value.
-        end = num_decode_tokens if self._use_aiter_sparse_mla else output.shape[0]
+        end = (
+            num_decode_tokens
+            if self._use_aiter_sparse_mla and not self._use_opus_sparse_mla
+            else output.shape[0]
+        )
         rocm_inverse_rope_rows_(
             output[rotated:end, : self.n_local_heads, :],
             positions[rotated:end],
@@ -1596,7 +1615,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 positions=positions,
                 output_mxfp8=output_mxfp8,
             )
-            return q.shape[0]
+            return 0 if self._use_opus_sparse_mla else q.shape[0]
 
         fuse_inv_rope = not on_gfx1250()
         assert output_mxfp8 is None or fuse_inv_rope, (
@@ -1913,6 +1932,21 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         from vllm._aiter_ops import rocm_aiter_ops
 
         assert (output is None) != (output_mxfp8 is None)
+        if self._use_opus_sparse_mla:
+            assert output is not None, "OPUS sparse MLA writes BF16 output"
+            opus_sparse_mla(
+                q,
+                output,
+                swa_k_cache,
+                swa_indices,
+                swa_indptr,
+                compressed_k_cache,
+                topk_indices,
+                topk_indptr,
+                attn_sink=self.attn_sink[: q.shape[1]],
+                scale=self.scale,
+            )
+            return
         if self._plain_fp8_kv:
             _plain_fp8_sparse_mla(
                 self,
