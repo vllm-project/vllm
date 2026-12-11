@@ -279,11 +279,19 @@ fn load_result_json(path: &str) -> Result<serde_json::Value> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| BenchError::Config(format!("Cannot read result file '{path}': {e}")))?;
 
-    // Support JSONL: take the last line (most recent run)
-    let json_str = content.lines().rfind(|l| !l.trim().is_empty()).unwrap_or(&content);
-
-    serde_json::from_str(json_str)
+    parse_result_json(&content)
         .map_err(|e| BenchError::Config(format!("Cannot parse JSON from '{path}': {e}")))
+}
+
+fn parse_result_json(content: &str) -> serde_json::Result<serde_json::Value> {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(content)
+        .or_else(|whole_file_error| {
+            // JSONL has a result per line. Fall back to its most recent run.
+            let last_record =
+                content.lines().rfind(|line| !line.trim().is_empty()).ok_or(whole_file_error)?;
+            serde_json::from_str(last_record)
+        })
+        .map(serde_json::Value::Object)
 }
 
 fn get_f64(json: &serde_json::Value, key: &str) -> Option<f64> {
@@ -303,5 +311,46 @@ fn format_delta(d: f64) -> String {
         format!("{:+}", d as i64)
     } else {
         format!("{:+.2}", d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_result_json;
+    use serde_json::json;
+
+    #[test]
+    fn loads_pretty_printed_benchmark_json() {
+        let record = json!({"mean_e2el_ms": null, "num_e2el_samples": 0});
+        let input = serde_json::to_string_pretty(&record).unwrap();
+        assert_eq!(parse_result_json(&input).unwrap(), record);
+    }
+
+    #[test]
+    fn loads_the_last_nonempty_jsonl_record() {
+        let input = "{\"mean_e2el_ms\":800}\n\n{\"mean_e2el_ms\":700}\n \n";
+        assert_eq!(
+            parse_result_json(input).unwrap(),
+            json!({"mean_e2el_ms": 700})
+        );
+    }
+
+    #[test]
+    fn rejects_non_object_records() {
+        for input in [
+            "null",
+            "42",
+            "[]",
+            r#"[{"mean_e2el_ms": 10}]"#,
+            "{}\nnull\n",
+        ] {
+            assert!(parse_result_json(input).is_err(), "accepted: {input}");
+        }
+    }
+
+    #[test]
+    fn rejects_an_invalid_final_record() {
+        let input = "{\"mean_e2el_ms\":800}\n{invalid}\n";
+        assert!(parse_result_json(input).is_err());
     }
 }
