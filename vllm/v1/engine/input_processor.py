@@ -302,6 +302,14 @@ class InputProcessor:
                 f"Got lora_request {lora_request} but LoRA is not enabled!"
             )
 
+        if (
+            self.speculative_config
+            and not self.speculative_config.speculator_config.supports_request_lora
+        ):
+            raise VLLMValidationError(
+                "This speculator does not support request-specific LoRA adapters"
+            )
+
         if self.tokenizer is not None:
             logger.warning_once(
                 "vLLM has deprecated support for supporting different "
