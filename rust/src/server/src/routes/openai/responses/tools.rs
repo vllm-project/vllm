@@ -117,11 +117,19 @@ fn merge_declared_tool(
             namespace.description = description;
             for NamespacedTool::Function(function) in functions {
                 let key = (name.clone(), function.name.clone());
-                if let Some(&(_, function_index)) = namespaced_function_indices.get(&key) {
+                let (owner_index, function_index) = namespaced_function_indices
+                    .get(&key)
+                    .map_or((namespace_index, None), |&(owner_index, function_index)| {
+                        (owner_index, Some(function_index))
+                    });
+                let ResponsesTool::Namespace(namespace) = &mut tools[owner_index] else {
+                    unreachable!("namespace index points to a function tool");
+                };
+                if let Some(function_index) = function_index {
                     namespace.tools[function_index] = NamespacedTool::Function(function);
                 } else {
                     let function_index = namespace.tools.len();
-                    namespaced_function_indices.insert(key, (namespace_index, function_index));
+                    namespaced_function_indices.insert(key, (owner_index, function_index));
                     namespace.tools.push(NamespacedTool::Function(function));
                 }
             }
@@ -523,6 +531,28 @@ mod tests {
                 "get_weather: v2",
                 "get_time: v1",
                 "clock: v2 [sleep: v3, timer: v1]",
+            ]
+        "#]]
+        .assert_debug_eq(&summary(&tools));
+    }
+
+    #[test]
+    fn additional_tools_preserve_the_owner_of_a_redefined_function() {
+        let (_, tools) = hoist(
+            json!([additional_tools(json!([clock(
+                "updated",
+                json!([function("timer", "v2"), function("sleep", "v1")])
+            )]))]),
+            json!([
+                clock("first", json!([function("read", "v1")])),
+                clock("second", json!([function("timer", "v1")])),
+            ]),
+        );
+
+        expect![[r#"
+            [
+                "clock: updated [read: v1, sleep: v1]",
+                "clock: second [timer: v2]",
             ]
         "#]]
         .assert_debug_eq(&summary(&tools));
