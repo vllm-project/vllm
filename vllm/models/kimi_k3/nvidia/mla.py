@@ -46,11 +46,13 @@ from vllm.config import (
 )
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import (
     _init_kv_cache_quant,
     set_default_quant_scales,
     should_load_quant_weights,
+)
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_transfer_kv_layer,
 )
 from vllm.model_executor.layers.attention.mla_attention import (
     _get_kv_b_proj_input_dtype,
@@ -115,7 +117,6 @@ from vllm.v1.kv_cache_interface import (
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 
-logger = init_logger(__name__)
 
 # Below this conservative threshold, overlap the gate projection with attention
 # on the auxiliary stream.
@@ -544,7 +545,9 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        self._attention(positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out)
+        self._attention(
+            positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out, self.layer_name
+        )
         return attn_out
 
     def _forward_q_lora(
@@ -616,7 +619,9 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        self._attention(positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out)
+        self._attention(
+            positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out, self.layer_name
+        )
 
         gate = self.g_proj(hidden_states)[0] if self.g_proj is not None else None
         return attn_out, gate
@@ -640,6 +645,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         return self.o_proj(attn_out)[0]
 
     @eager_break_during_capture
+    @maybe_transfer_kv_layer
     def _attention(
         self,
         positions: torch.Tensor,
@@ -647,6 +653,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         kv_c_normed: torch.Tensor,
         k_pe: torch.Tensor,
         attn_out: torch.Tensor,
+        layer_name: str,
     ) -> None:
         forward_context = get_forward_context()
         attn_metadata_by_layer = forward_context.attn_metadata

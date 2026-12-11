@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from copy import deepcopy
 from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
 import numpy as np
@@ -15,10 +17,12 @@ from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.molmo2 import (
     Molmo2DummyInputsBuilder,
+    Molmo2ForConditionalGeneration,
     Molmo2VisionBackbone,
     build_flat_image_bool_length,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.utils import encode_image_url
 
 from ...utils import build_model_context
@@ -322,3 +326,166 @@ def test_molmo2_render_validates_image_preprocessing():
             assert response.status_code == status, response.text[:512]
             if status == 400:
                 assert "Image preprocessing exceeds" in response.text
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"num_frames": 4}, {"max_fps": 1}, {"do_sample_frames": False}]
+)
+@pytest.mark.parametrize("kwargs_on_init", [False, True])
+@pytest.mark.parametrize("token_prompt", [False, True])
+def test_video_placeholders_follow_processor_sampling(
+    kwargs,
+    kwargs_on_init,
+    token_prompt,
+):
+    """Use the sampled video tokens, including timestamps, on cache misses and hits."""
+    ctx = build_model_context(
+        "allenai/Molmo2-8B",
+        limit_mm_per_prompt={"video": 1},
+        mm_processor_cache_gb=1,
+        mm_processor_kwargs=kwargs if kwargs_on_init else None,
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    frames = np.zeros((12, 224, 320, 3), dtype=np.uint8)
+    metadata = {
+        "fps": 4.0,
+        "duration": 3.0,
+        "total_num_frames": 12,
+        "frames_indices": list(range(12)),
+        "video_backend": "opencv",
+        "do_sample_frames": True,
+    }
+    prompt = "<|video|>"
+    hf_processor = processor.info.get_hf_processor()
+    reference = hf_processor(
+        text=prompt,
+        videos=[frames],
+        video_metadata=[{k: v for k, v in metadata.items() if k != "do_sample_frames"}],
+        return_tensors="pt",
+        **({"do_sample_frames": True} | kwargs),
+    )
+    expected_ids = reference["input_ids"][0].tolist()
+    if token_prompt:
+        prompt = [expected_ids[0]] + ctx.tokenizer.encode(
+            prompt, add_special_tokens=False
+        )
+    cache = MultiModalProcessorOnlyCache(ctx.model_config)
+    for _ in range(2):
+        processed = processor(
+            prompt,
+            mm_items=processor.info.parse_mm_data(
+                {"video": [(frames, deepcopy(metadata))]}
+            ),
+            hf_processor_mm_kwargs={} if kwargs_on_init else kwargs,
+            cache=cache,
+        )
+        data = processed["mm_kwargs"].get_data()
+        num_video_tokens = data["num_video_tokens"]
+        assert isinstance(num_video_tokens, torch.Tensor)
+        assert processed["mm_placeholders"]["video"][0].get_num_embeds() == int(
+            num_video_tokens.sum()
+        )
+        assert processed["prompt_token_ids"] == expected_ids
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_embed_multimodal_adds_patch_features_to_token_embeddings(
+    modality: str,
+) -> None:
+    """Molmo2 adds vision patch features onto the learned patch token embedding."""
+
+    class _StubLanguageModel(torch.nn.Module):
+        def __init__(self, embed: torch.nn.Embedding) -> None:
+            super().__init__()
+            self.embed = embed
+
+        def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return self.embed(input_ids)
+
+        def forward(self, *args: object, **kwargs: object) -> torch.Tensor:
+            raise NotImplementedError
+
+    class _StubVisionBackbone(torch.nn.Module):
+        def __init__(self, features: torch.Tensor) -> None:
+            super().__init__()
+            self.features = features
+
+        def forward(
+            self, images: torch.Tensor, token_pooling: torch.Tensor
+        ) -> torch.Tensor:
+            return self.features
+
+    img_patch_id = 1
+    embed = torch.nn.Embedding(4, 3)
+    with torch.no_grad():
+        embed.weight.copy_(
+            torch.tensor(
+                [
+                    [1.0, 2.0, 3.0],
+                    [0.5, -1.5, 2.5],
+                    [4.0, 5.0, 6.0],
+                    [7.0, 8.0, 9.0],
+                ]
+            )
+        )
+    orig_weight = embed.weight.detach().clone()
+
+    patch_features = torch.tensor(
+        [
+            [10.0, 20.0, 30.0],
+            [-1.0, -2.0, -3.0],
+            [0.25, 0.5, 0.75],
+        ]
+    )
+
+    model: Molmo2ForConditionalGeneration = object.__new__(
+        cast(Any, Molmo2ForConditionalGeneration)
+    )
+    torch.nn.Module.__init__(model)
+    model.img_patch_id = img_patch_id
+    model.model = _StubLanguageModel(embed)
+    model.vision_backbone = _StubVisionBackbone(patch_features)
+
+    tokens_list = [
+        torch.tensor([0, img_patch_id, 2, img_patch_id], dtype=torch.long),
+        torch.tensor([0, img_patch_id, 3], dtype=torch.long),
+    ]
+    all_tokens = torch.cat(tokens_list, dim=0)
+    num_tokens = torch.tensor([len(t) for t in tokens_list], dtype=torch.long)
+    num_pooled_patches = torch.tensor([2, 1], dtype=torch.long)
+    num_patches = torch.tensor([2, 1], dtype=torch.long)
+    token_pooling = torch.zeros((3, 1), dtype=torch.int32)
+    pixels = torch.zeros((2, 1, 1))
+
+    if modality == "image":
+        kwargs: dict[str, object] = {
+            "pixel_values": pixels,
+            "image_token_pooling": token_pooling,
+            "image_num_pooled_patches": num_pooled_patches,
+            "image_num_patches": num_patches,
+            "image_tokens": all_tokens,
+            "num_image_tokens": num_tokens,
+        }
+    else:
+        kwargs = {
+            "pixel_values_videos": pixels,
+            "video_token_pooling": token_pooling,
+            "video_num_pooled_patches": num_pooled_patches,
+            "video_num_patches": num_patches,
+            "video_tokens": all_tokens,
+            "num_video_tokens": num_tokens,
+        }
+
+    result = model.embed_multimodal(**kwargs)
+    assert result is not None
+    assert len(result) == 2
+
+    expected_patches = patch_features.split(num_pooled_patches.tolist(), dim=0)
+    for out_i, tokens_i, patch_feats_i in zip(result, tokens_list, expected_patches):
+        is_patch = tokens_i == img_patch_id
+        torch.testing.assert_close(
+            out_i[is_patch], embed(tokens_i[is_patch]) + patch_feats_i
+        )
+        torch.testing.assert_close(out_i[~is_patch], embed(tokens_i[~is_patch]))
+
+    torch.testing.assert_close(embed.weight, orig_weight)

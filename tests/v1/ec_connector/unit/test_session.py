@@ -5,6 +5,7 @@
 import time
 from unittest.mock import MagicMock
 
+import msgspec
 import pytest
 
 from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
@@ -31,6 +32,8 @@ def _make_data(xfer_state: str = "PROC") -> MagicMock:
     data = MagicMock()
     data.check_xfer_state.return_value = xfer_state
     data.post_read.return_value = 99
+    # Releasing a handle ends its transfer (the DataTransport default).
+    data.xfer_in_flight.return_value = False
     return data
 
 
@@ -96,13 +99,15 @@ def _xfer_req(mm_hash: str = "h1", session_id: str = "sess-1") -> XferReq:
 
 
 def _make_producer_session(
-    cache: EmbeddingCache | None = None, data: MagicMock | None = None
+    cache: EmbeddingCache | None = None,
+    data: MagicMock | None = None,
+    transport: MagicMock | None = None,
 ) -> ProducerSession:
     data = data or _make_data()
     data.get_agent_metadata.return_value = b"meta"
     data.get_mem_descriptor.return_value = b"desc"
     return ProducerSession(
-        transport=MagicMock(),
+        transport=transport or MagicMock(),
         data=data,
         cache=cache or EmbeddingCache(num_blocks=8),
         compat_hash="hash-abc",
@@ -208,6 +213,29 @@ def test_producer_session_sweep_timeouts_unpins_via_cache():
     assert entry is not None
     assert entry.evictable
     assert s._active_xfers == {}
+
+
+def test_producer_session_stop_granting_drains_existing_and_nacks_new():
+    """A new read arriving as an existing one completes is refused."""
+    cache = EmbeddingCache(num_blocks=8)
+    for h in ("h1", "h2"):
+        cache.alloc(h, 2)
+        cache.mark_ready(h)
+    data = _make_data()
+    transport = MagicMock()
+    s = _make_producer_session(cache, data, transport)
+    assert s._grant_or_nack(_xfer_req("h1", "sess-1")).status == XferStatus.OK
+
+    s.stop_granting()
+    data.get_new_notifs.return_value = {"agent": [b"sess-1:h1"]}
+    req = msgspec.msgpack.encode(_xfer_req("h2", "sess-2"))
+    s.poll([(b"peer", req)])
+
+    (_, payload), _ = transport.send.call_args
+    ack = msgspec.msgpack.decode(payload, type=XferAck)
+    assert ack.status == XferStatus.NACK_MISSING
+    assert s._active_xfers == {}
+    assert not cache.has_held_entries()
 
 
 # ── ConsumerXfer.handle_ack ───────────────────────────────────────────────────
@@ -349,6 +377,22 @@ def test_consumer_xfer_quarantined_timeout_evicts_blocks():
     assert x.transfer_handle is None
 
 
+def test_consumer_xfer_quarantine_timeout_keeps_blocks_while_transfer_runs():
+    """A release that cannot end the transfer must not free its blocks."""
+    data = _make_data(xfer_state="PROC")
+    data.xfer_in_flight.return_value = True
+    x = _started(data)
+    x.poll(time.monotonic() + 9999)  # → QUARANTINED
+    expired_time = time.monotonic() + 9999 + _CONSUMER_QUARANTINE_TIMEOUT_S + 1
+    assert x.poll(expired_time) == XferState.QUARANTINED
+    data.release_xfer_handle.assert_called_once_with(99)
+    assert x.poll(expired_time + 1) == XferState.QUARANTINED
+    data.xfer_in_flight.return_value = False
+    assert x.poll(expired_time + 2) == XferState.SETTLED
+    data.xfer_in_flight.assert_called_with(99)
+    data.release_xfer_handle.assert_called_once()
+
+
 # ── ConsumerXfer.cancel / release ────────────────────────────────────────────
 
 
@@ -478,3 +522,25 @@ def test_consumer_session_on_peer_down_cancels_waiting_ack():
     results = s.take_results()
     assert "h1" in results.retryable
     assert not results.tombstoned
+
+
+def test_consumer_session_peer_down_read_settles_once_done():
+    """A READ in flight when its producer goes down must still settle."""
+    import msgspec
+
+    data = _make_data(xfer_state="PROC")
+    data.add_remote_peer.return_value = "agent-1"
+    s = _make_consumer_session(data)
+    s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
+    s.poll(
+        [msgspec.msgpack.encode(_ok_ack(session_id=s._session_id))], time.monotonic()
+    )
+    s.on_peer_down()
+    assert "h1" in s.take_results().quarantined
+
+    (xfer,) = s.take_quarantined()
+    assert s.take_quarantined() == []
+    assert xfer.poll(time.monotonic()) == XferState.QUARANTINED
+    data.check_xfer_state.return_value = "DONE"
+    assert xfer.poll(time.monotonic()) == XferState.SETTLED
+    data.release_xfer_handle.assert_called_once_with(99)
