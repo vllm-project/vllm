@@ -10,9 +10,9 @@ decode steps. `topk_pack` and `swa_decode_meta` build the decode
 attention metadata, `fused_markov` is DSpark's Markov sampling in one
 launch, and `draft_lm_head` keeps the DSpark draft's 5-row logits GEMM off
 wvSplitK. All of them run only when `enabled()` is true, except
-`fused_markov`, which runs when `monokernel_cdna3_or_4()` is true, and
-`swa_decode_meta`, which runs on gfx950 and, when `monokernel_cdna3_or_4()`
-is true, on gfx942.
+`fused_markov`, which runs when `monokernel_cdna3_or_4()` is true,
+`swa_decode_meta`, which runs on gfx950 and gfx942, and `topk_pack`, which
+runs on gfx942 (`on_gfx942()`).
 """
 
 import functools
@@ -57,3 +57,15 @@ def monokernel_cdna3_or_4() -> bool:
     from vllm.platforms.rocm import get_cdna_version
 
     return get_cdna_version() in (3, 4)
+
+
+@functools.cache
+def on_gfx942() -> bool:
+    """True on a gfx942 GPU, with or without --monokernel. The decode
+    metadata builders (swa_decode_meta, topk_pack) use no mono kernel, so
+    they also run on gfx942 parts too small for --monokernel (MI308X)."""
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942 as _on_gfx942
+
+    return _on_gfx942()
