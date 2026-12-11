@@ -423,7 +423,10 @@ class PendingKVChecksums:
         checksums: dict[str, dict[int, KVChecksumGroup]] = {
             req_id: {} for req_id in self._req_ids
         }
+        copy_stream = torch.accelerator.current_stream()
         for group_id, segments, replica_keys, device_values in self._groups:
+            # Not reused before the copy is done, however soon it is freed.
+            device_values.record_stream(copy_stream)
             values = device_values.to("cpu", non_blocking=True).numpy()
             values = values.view(np.uint64)
             row = 0
