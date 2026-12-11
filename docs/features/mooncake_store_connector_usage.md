@@ -449,6 +449,17 @@ reset waits at most 60 seconds.
 - `store_pp_size` (int | list[int]): Layer ranges of Store objects for sharing
   one Store across PP sizes, as a PP size or per-range layer counts. See
   [Sharing one Store across PP sizes](#sharing-one-store-across-pp-sizes). Unset by default.
+- `io_subbatch_size` (int): Maximum number of store keys per `batch_put_from_multi_buffers`
+  or `batch_get_into_multi_buffers` call. Set to a positive value (e.g. `128`) on
+  long-context multi-NIC RDMA deployments where a single request transfers hundreds of
+  KV chunks across many layers, splitting descriptor preparation and RDMA posting into
+  bounded sub-batches. `0` issues one batch call per transfer. Default: `0`.
+- `io_workers` (int): Number of worker threads per rank used to execute sub-batches
+  in parallel when `io_subbatch_size > 0` (e.g. `"io_subbatch_size": 128, "io_workers": 4`
+  to overlap C++ slice preparation with RDMA transfers). `1` runs sub-batches serially
+  without creating a thread pool. Because disk-offload owners share a staging buffer,
+  use `io_workers: 1` or increase `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` when
+  `enable_offload` is active. Default: `1`.
 
 #### Automatic cache prefix
 
