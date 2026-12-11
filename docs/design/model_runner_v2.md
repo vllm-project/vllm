@@ -199,6 +199,24 @@ Some attention backends also materialize derived state, such as scheduler metada
 
 For draft models that advance positions, the fused path is enabled only when every draft attention group declares `supports_draft_decode_metadata_update`. Otherwise, MRV2 falls back to rebuilding attention metadata between draft steps. Draft models that keep positions fixed do not require this update. Before enabling a backend, developers must audit all derived metadata, including state inherited from parent builders or owned by auxiliary attention backends.
 
+## Pipeline-parallel broadcast groups
+
+`GPUModelRunner` accepts an optional `pp_broadcast_group` process group and
+passes it to `PPHandler` as `broadcast_group`. Downstream runners can create a
+device process group with backend-specific options before initializing the
+parent runner:
+
+```python
+super().__init__(vllm_config, device, pp_broadcast_group=broadcast_group)
+```
+
+The group must have the same ranks as the local PP group and be separate from
+the hidden-state point-to-point communication group. All world ranks must
+participate in its collective creation before constructing the runner. The
+caller manages the supplied group's lifetime. Sampled-token and draft-token
+broadcasts share it. When omitted, `PPHandler` creates a sibling device group
+as before. This option is used only when pipeline parallelism is enabled.
+
 ## Development Philosophy
 
 MRV2 changes should meet a higher code quality bar. Features should be designed from first principles in the MRV2 design context, not ported from other model runners.
