@@ -72,6 +72,7 @@ from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     gdp_spec_first_split,
     metadata_cached,
 )
+from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -90,12 +91,16 @@ def gdp_state_dtype(
     mamba_cache_dtype: MambaDType,
     mamba_ssm_cache_dtype: MambaSSMDType = "auto",
 ) -> tuple[torch.dtype, torch.dtype]:
-    """The GDP kernels read and write the recurrent state in float32."""
+    """Resolve the convolution and recurrent cache dtypes independently."""
     conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
+    if mamba_ssm_cache_dtype == "float16":
+        if not current_platform.is_device_capability(90):
+            raise ValueError("FP16 GDP recurrent state requires Hopper CAKE.")
+        return (conv_state_dtype, torch.float16)
     if mamba_ssm_cache_dtype not in ("auto", "float32"):
         raise ValueError(
-            "Gated DeltaProduct recurrent state supports only auto and "
-            f"float32; got {mamba_ssm_cache_dtype}"
+            "GDP recurrent state supports auto, float32 and float16 on Hopper; "
+            f"got {mamba_ssm_cache_dtype}"
         )
     return (conv_state_dtype, torch.float32)
 
@@ -186,25 +191,55 @@ def gdp_prefill(
     cu_seqlens: torch.Tensor,
     out: torch.Tensor | None = None,
     gates: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    cu_seqlens_cpu: torch.Tensor | None = None,
+    state_indices: torch.Tensor | None = None,
+    output_state_indices: torch.Tensor | None = None,
+    rand_seed: torch.Tensor | None = None,
+    philox_rounds: int = 10,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked GDP prefill over packed sequences: the outputs and each
     sequence's final state. `key`, `value` and `beta` hold each token's
     Householder steps on dim 1 ([tokens, steps, heads, ...]); q/k are already
     L2-normalized; `decay` is the log-space decay. `gates`, if given, are the
-    kernel's (g, beta) already computed (mixed_fast.gdp_gates); `decay` and
-    `beta` are then unused."""
-    # FlashInfer takes a token's steps as consecutive sub-token rows and the
-    # decay in linear space, whose neutral value is 1.
-    return gdp_prefill_fast.gdp_prefill(
-        query,
-        key.flatten(0, 1),
-        value.flatten(0, 1),
-        decay.exp() if gates is None else gates[0],
-        beta.flatten(0, 1).float() if gates is None else gates[1].flatten(0, 1),
-        key.size(1),
-        initial_state,
-        cu_seqlens,
-        out,
+    kernel's (g, beta) already computed (mixed_fast.gdp_gates)."""
+    k = key.flatten(0, 1)
+    v = value.flatten(0, 1)
+    g = decay.exp() if gates is None else gates[0]
+    beta = beta.flatten(0, 1).float() if gates is None else gates[1].flatten(0, 1)
+    if not current_platform.is_device_capability(90):
+        return gdp_prefill_fast.gdp_prefill(
+            query, k, v, g, beta, key.size(1), initial_state, cu_seqlens, out
+        )
+
+    from flashinfer.gdp_prefill import chunk_gated_delta_product
+
+    pool_kwargs = (
+        dict(
+            output_state=initial_state,
+            state_indices=state_indices,
+            output_state_indices=output_state_indices,
+            rand_seed=rand_seed,
+            philox_rounds=philox_rounds,
+        )
+        if state_indices is not None
+        else {}
+    )
+    return chunk_gated_delta_product(
+        q=query,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        num_householder=key.size(1),
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        use_qk_l2norm_in_kernel=False,
+        output=out,
+        backend="cake",
+        **pool_kwargs,
     )
 
 
@@ -622,12 +657,22 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         compilation_config.static_forward_context[prefix] = self
         self.kv_cache = (torch.tensor([]), torch.tensor([]))
         self.num_spec = vllm_config.num_speculative_tokens
+        mamba_config = vllm_config.mamba_config
+        self.stochastic_rounding = mamba_config.enable_stochastic_rounding
+        self.philox_rounds = mamba_config.stochastic_rounding_philox_rounds or 10
+        if self.stochastic_rounding and not 5 <= self.philox_rounds <= 16:
+            raise ValueError("GDP stochastic rounding requires 5 to 16 Philox rounds.")
+
         self.vllm_config = vllm_config
         # The MTP verify's kernel: the CUDA recurrence where it serves this
         # layer's shapes (gdp_recur.supported), else FlashInfer's. The verify
         # stores a state per window token.
-        self._recurrence = self.num_spec > 0 and gdp_recur.supported(
-            self.num_householder, self.key_head_dim, self.head_dim
+        self._recurrence = (
+            self.num_spec > 0
+            and vllm_config.cache_config.mamba_ssm_cache_dtype != "float16"
+            and gdp_recur.supported(
+                self.num_householder, self.key_head_dim, self.head_dim
+            )
         )
         if self._recurrence:
             # NVRTC builds the kernels now: module loading is not allowed during
@@ -638,7 +683,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # the chunk that reaches it by running the recurrence in two calls cut
         # there (GdpCheckpointSplit), so the scheduler need not stop the
         # prefill at the block boundary.
-        self._single_pass = vllm_config.cache_config.enable_prefix_caching
+        # Hopper CAKE stores state at the boundaries set by the scheduler.
+        self._single_pass = (
+            vllm_config.cache_config.enable_prefix_caching
+            and not current_platform.is_device_capability(90)
+        )
         if self._single_pass:
             # Checkpoint offsets on the prefix-cache grid: whole blocks.
             self.requires_grid_checkpoint_alignment = True
@@ -669,6 +718,12 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             self._single_pass
             and get_mamba_prefill_checkpoint_alignment(self.vllm_config) is not None
         )
+
+    def _state_write_seed(self, state: torch.Tensor) -> torch.Tensor | None:
+        if self.stochastic_rounding and state.dtype == torch.float16:
+            # Generate on-device per launch so CUDA graph replays draw fresh seeds.
+            return torch.randint(0, 2**63 - 1, (1,), device=state.device)
+        return None
 
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
@@ -945,10 +1000,18 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         for idx, part in zip((spec_idx, non_idx), (r[1] for r in results)):
             core_out.index_copy_(0, idx, part)
 
-    def _gdp_decode_kernel(self):
+    def _gdp_decode_kernel(self, state: torch.Tensor):
         """FlashInfer's decode / verify kernel, launched with a prebuilt
         argument list (mixed_fast.CakeMtpLauncher; calls outside its rules take
         FlashInfer's call)."""
+        if state.dtype == torch.float16:
+            from flashinfer.cake_gdp import cake_gated_delta_product_mtp
+
+            return functools.partial(
+                cake_gated_delta_product_mtp,
+                rand_seed=self._state_write_seed(state),
+                philox_rounds=self.philox_rounds,
+            )
         if _CAKE_LAUNCHER[0] is None:
             _CAKE_LAUNCHER[0] = CakeMtpLauncher()
         return _CAKE_LAUNCHER[0]
@@ -1071,7 +1134,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
             gated_delta_product_mtp = gdp_recur.gdp_recur_mtp_cuda
         else:
-            gated_delta_product_mtp = self._gdp_decode_kernel()
+            gated_delta_product_mtp = self._gdp_decode_kernel(ssm_state)
             # FlashInfer's kernel takes dense, aligned gate rows.
             b, a = (_fresh_aligned(t.contiguous()) for t in (b, a))
         core_out, _ = gated_delta_product_mtp(
@@ -1355,6 +1418,29 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 ).sigmoid()
             has_initial_state = attn_metadata.has_initial_state
             assert has_initial_state is not None
+            cu_seqlens_cpu = attn_metadata.non_spec_query_start_loc_cpu
+            if ssm_state.dtype == torch.float16:
+                write_slots = state_indices.masked_fill(
+                    state_indices == NULL_BLOCK_ID, -1
+                )
+                read_slots = write_slots.masked_fill(~has_initial_state, -1)
+                core_out, _ = gdp_prefill(
+                    query,
+                    key,
+                    value,
+                    decay,  # type: ignore[arg-type]
+                    beta,  # type: ignore[arg-type]
+                    ssm_state,
+                    query_start_loc,
+                    out,
+                    gates=gates,
+                    cu_seqlens_cpu=cu_seqlens_cpu,
+                    state_indices=read_slots,
+                    output_state_indices=write_slots,
+                    rand_seed=self._state_write_seed(ssm_state),
+                    philox_rounds=self.philox_rounds,
+                )
+                return core_out
             # The gather and the zero fill in one PDL launch.
             initial_state = (
                 gdp_pdl.gather_rows(ssm_state, state_indices, has_initial_state)
@@ -1410,6 +1496,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 query_start_loc,
                 out,
                 gates=gates,
+                cu_seqlens_cpu=cu_seqlens_cpu,
             )
             # The final-state scatter in one PDL launch, else index_put_.
             if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_state)):
@@ -1422,7 +1509,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # FlashInfer's kernel takes dense, aligned gate rows.
         b, a = (_fresh_aligned(t.contiguous()) for t in (b, a))
         decode_indices = state_indices[:num_decodes].to(torch.int32)
-        core_out, _ = self._gdp_decode_kernel()(
+        core_out, _ = self._gdp_decode_kernel(ssm_state)(
             q=query.reshape(num_decodes, 1, self.num_groups, self.key_head_dim),
             k=key.reshape(
                 num_decodes, 1, self.num_householder, self.num_groups, self.key_head_dim
