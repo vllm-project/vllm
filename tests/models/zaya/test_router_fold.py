@@ -11,6 +11,7 @@ from torch import nn
 
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 MODEL = "Zyphra/ZAYA1-8B"
 
@@ -192,7 +193,9 @@ def _install_route_check(model) -> tuple[int, int]:
             stock = router.forward(hidden_states, router_states)[0]
             ids, ref = out[0][:, 1].view(torch.int32), stock[:, 1].view(torch.int32)
             skip, ref_skip = out[0][:, 0] == 0, stock[:, 0] == 0
-            _COUNTS[i][0] += int(((ids != ref) | (skip != ref_skip)).sum())
+            # The test's own count; CI runs with VLLM_GPU_SYNC_CHECK=error
+            with gpu_sync_allowed():
+                _COUNTS[i][0] += int(((ids != ref) | (skip != ref_skip)).sum())
             _COUNTS[i][1] += ids.numel()
 
         layer.mlp.gate.register_forward_hook(hook)
