@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -40,8 +39,6 @@ from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-
-logger = init_logger(__name__)
 
 
 def prepare_deepseek_fp8_x_sf(x: torch.Tensor, x_sf: torch.Tensor) -> torch.Tensor:
@@ -143,10 +140,15 @@ class TrtLlmFp8ExpertsBase:
                 "parameters only for block-scaled weights with a SwiGLU "
                 f"activation, but got {weight_key} and {moe_config.activation}"
             )
-        if moe_config.num_experts > 2048:
+        num_experts = (
+            moe_config.num_logical_experts
+            if cls.is_monolithic()
+            else moe_config.num_experts
+        )
+        if num_experts > 2048:
             return False, (
                 "FlashInfer TRTLLM routing supports at most 2048 experts, "
-                f"but got {moe_config.num_experts}"
+                f"but got {num_experts}"
             )
         return True, None
 
@@ -393,7 +395,12 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
 class TrtLlmFp8ExpertsMonolithic(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsMonolithic):
     """Fp8 TRTLLM-Gen MoE kernels. Supports monolithic interface."""
 
-    def supports_routing_replay_capture(self) -> bool:
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        return True
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
         return True
 
     def __init__(

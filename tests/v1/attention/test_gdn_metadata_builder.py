@@ -16,6 +16,7 @@ from tests.v1.attention.utils import (
     create_vllm_config,
     register_mamba_layers,
 )
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
@@ -472,7 +473,10 @@ def test_cudagraph_capture_batch_stays_decode_only():
 
 
 def _create_checkpoint_builder_and_batch(
-    num_spec: int, prefix_match_unit: int | None = 16
+    num_spec: int,
+    prefix_match_unit: int | None = 16,
+    checkpoint_offset: int = 96,
+    checkpoint_block_id: int = 41,
 ) -> tuple[GDNAttentionMetadataBuilder, CommonAttentionMetadata, dict]:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
@@ -506,7 +510,10 @@ def _create_checkpoint_builder_and_batch(
     table = common.block_table_tensor + 1
     if num_spec:
         table = torch.cat([table, torch.zeros(3, num_spec, dtype=table.dtype)], dim=1)
-    common = common.replace(block_table_tensor=table)
+    common = common.replace(
+        block_table_tensor=table,
+        mamba_prefill_checkpoints={1: (checkpoint_offset, checkpoint_block_id)},
+    )
     kwargs = {}
     if num_spec:
         kwargs = dict(
@@ -523,16 +530,16 @@ def _create_checkpoint_builder_and_batch(
 def test_checkpoint_metadata_preserves_non_spec_order(
     num_spec, prefix_match_unit, expected_offset
 ):
-    """Only eligible non-spec rows get a checkpoint in their reserved page."""
+    """Only eligible non-spec rows get a checkpoint in their detached page."""
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
     builder, common, kwargs = _create_checkpoint_builder_and_batch(
-        num_spec, prefix_match_unit
+        num_spec, prefix_match_unit, checkpoint_offset=expected_offset
     )
     actual = builder.build(0, common, **kwargs)
     assert actual.checkpoint is not None
     offsets = [expected_offset, 0] if num_spec else [0, expected_offset, 0]
-    slots = [common.block_table_tensor[1, 0].item(), NULL_BLOCK_ID]
+    slots = [41, NULL_BLOCK_ID]
     if not num_spec:
         slots.insert(0, NULL_BLOCK_ID)
     torch.testing.assert_close(
@@ -541,6 +548,25 @@ def test_checkpoint_metadata_preserves_non_spec_order(
     torch.testing.assert_close(
         actual.checkpoint.state_indices, torch.tensor(slots, dtype=torch.int32)
     )
+
+
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_checkpoint_chunk_indices_for_aiter_flydsl(num_spec, monkeypatch):
+    """Each checkpoint row carries the 64-token chunk its checkpoint starts."""
+    monkeypatch.setattr(
+        rocm_aiter_ops, "build_gdn_flydsl_prefill_metadata", lambda *_, **__: None
+    )
+    builder, common, kwargs = _create_checkpoint_builder_and_batch(
+        num_spec, prefix_match_unit=None, checkpoint_offset=64
+    )
+    builder.gdn_prefill_backend = "triton"
+    assert builder.build(0, common, **kwargs).aiter_checkpoint_chunk_indices is None
+    builder.gdn_prefill_backend = "aiter_flydsl"
+
+    actual = builder.build(0, common, **kwargs).aiter_checkpoint_chunk_indices
+
+    assert actual is not None and actual.dtype == torch.int32
+    assert actual.tolist() == ([1, -1] if num_spec else [-1, 1, -1])
 
 
 def _create_replayssm_gdn_builder(
@@ -642,37 +668,24 @@ def test_replayssm_decode_plan_inputs(enable_prefix_caching: bool):
 
 
 @pytest.mark.parametrize("num_spec", [0, 3])
-def test_update_block_table_regathers_checkpoint(num_spec):
-    """Checkpoint pages come from the target group's block table, not the
-    source group's (otherwise the target group's checkpoint page is never
-    written while the prefix cache treats it as valid)."""
-    src, common, kwargs = _create_checkpoint_builder_and_batch(num_spec)
-    dst, _, _ = _create_checkpoint_builder_and_batch(num_spec)
-    ref, _, _ = _create_checkpoint_builder_and_batch(num_spec)
-    other_table = common.block_table_tensor + 100
-    other = common.replace(block_table_tensor=other_table)
-    dst.mamba_aligned_state_indices = mamba_get_block_table_tensor(
-        other_table,
-        other.seq_lens,
-        dst.kv_cache_spec,
-        True,
-        dst.num_speculative_blocks,
+def test_distinct_mamba_groups_use_own_checkpoint_block_ids(num_spec):
+    """Each Mamba group consumes its own scheduler-assigned checkpoint block."""
+    src, common_a, kwargs = _create_checkpoint_builder_and_batch(
+        num_spec, checkpoint_block_id=41
+    )
+    dst, common_b, _ = _create_checkpoint_builder_and_batch(
+        num_spec, checkpoint_block_id=141
     )
 
-    source = src.build(0, common, **kwargs)
-    expected = ref.build(0, other, **kwargs)
-    actual = dst.update_block_table(source, other_table, other.slot_mapping)
+    meta_a = src.build(0, common_a, **kwargs)
+    meta_b = dst.build(0, common_b, **kwargs)
 
-    assert source.checkpoint is not None and expected.checkpoint is not None
-    assert actual.checkpoint is not None
+    assert meta_a.checkpoint is not None and meta_b.checkpoint is not None
     torch.testing.assert_close(
-        actual.checkpoint.state_indices, expected.checkpoint.state_indices
-    )
-    torch.testing.assert_close(
-        actual.checkpoint.checkpoint_offsets, expected.checkpoint.checkpoint_offsets
+        meta_a.checkpoint.checkpoint_offsets, meta_b.checkpoint.checkpoint_offsets
     )
     assert not torch.equal(
-        actual.checkpoint.state_indices, source.checkpoint.state_indices
+        meta_a.checkpoint.state_indices, meta_b.checkpoint.state_indices
     )
 
 
@@ -727,7 +740,10 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
             ),
             num_accepted_tokens=torch.ones(4, dtype=torch.int32),
         )
-    common = common.replace(block_table_tensor=table)
+    common = common.replace(
+        block_table_tensor=table,
+        mamba_prefill_checkpoints={1: (3 * block_size, 41), 2: (4 * block_size, 42)},
+    )
 
     plan = builder.build(0, common, **kwargs).flashinfer_checkpoint_plan
 

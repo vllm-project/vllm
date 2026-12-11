@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.distributed as dist
 
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
@@ -25,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.forward_context import ForwardContext
+from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -48,6 +50,8 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 class UMBPStoreKVEvents(KVConnectorKVEvents):
@@ -98,6 +102,47 @@ class UMBPStoreKVEvents(KVConnectorKVEvents):
         self._num_workers = 1
 
 
+def _reject_stage_missing_groups(kv_cache_config: KVCacheConfig) -> None:
+    """Reject missing groups that participate in UMBP's prefix objects."""
+    missing = [
+        group_id
+        for group_id in kv_cache_config.prefix_cacheable_group_ids
+        if not kv_cache_config.kv_cache_groups[group_id].layer_names
+    ]
+    if missing:
+        raise NotImplementedError(
+            "UMBP with pipeline parallelism needs every transferable, "
+            "prefix-cacheable KV cache group on every stage, but this stage "
+            f"holds no layers of cache groups {missing}"
+        )
+
+
+def _gather_pp_stage_namespaces(local: UMBPNamespace) -> list[str]:
+    """All-gather the namespace each pipeline stage derived, in stage order."""
+    from vllm.distributed.parallel_state import get_pp_group
+
+    pp_group = get_pp_group()
+    gathered: list[str | None] = [None] * pp_group.world_size
+    dist.all_gather_object(gathered, local.value, group=pp_group.cpu_group)
+    return [str(value) for value in gathered]
+
+
+def _warn_if_pp_stages_span_nodes() -> None:
+    """Warn when pipeline stages run on several nodes; collective over PP."""
+    from vllm.distributed.parallel_state import get_pp_group, in_the_same_node_as
+
+    pp_group = get_pp_group()
+    same_node = in_the_same_node_as(pp_group.cpu_group, source_rank=0)
+    if pp_group.is_first_rank and not all(same_node):
+        logger.warning(
+            "UMBP: pipeline stages run on several nodes. Each node's "
+            "standalone server holds only the blocks of the stages on that "
+            "node and the scheduler queries its own node's server, so stored "
+            "prefixes are never hit; keep each pipeline-parallel engine on "
+            "one node."
+        )
+
+
 class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
     """vLLM connector lifecycle shared by every UMBP runtime mode."""
 
@@ -142,9 +187,10 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         runtime_config = UMBPRuntimeConfig.from_vllm(
             vllm_config
         ).resolve_for_rank_count(topology.rank_count)
-        if topology.pp_size > 1:
+        if topology.pp_size > 1 and runtime_config.mode != "standalone":
             raise NotImplementedError(
-                f"{runtime_config.mode} UMBP does not support pipeline parallelism"
+                f"{runtime_config.mode} UMBP does not support pipeline "
+                "parallelism; use mode='standalone'"
             )
         runtime = UMBPRuntimeFactory.build(runtime_config)
         self._runtime = runtime
@@ -171,6 +217,16 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._namespace = UMBPNamespace.from_vllm_config(
                 vllm_config, kv_cache_config
             )
+            if topology.pp_size > 1:
+                if UMBPNamespace.configured(vllm_config) is None:
+                    # Every stage must report, and key objects by, the same
+                    # namespace; collective across the PP group.
+                    self._namespace = UMBPNamespace.for_pipeline(
+                        _gather_pp_stage_namespaces(self._namespace)
+                    )
+                _warn_if_pp_stages_span_nodes()
+                # After the collectives, so that no stage is left waiting in them.
+                _reject_stage_missing_groups(kv_cache_config)
             layout = KVLayoutPlanner.from_kv_cache_config(kv_cache_config)
             if self._dedup_tp_replicated:
                 self._replicated_groups = tp_replicated_group_ids(
@@ -219,6 +275,13 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._namespace.value, tuple(sorted(self._replicated_groups))
         )
 
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        # Every PP stage reports the shared namespace (see for_pipeline), and
+        # only the reported values matter, not the rank they are keyed by.
+        self.set_xfer_handshake_metadata(dict(enumerate(metadata.values())))
+
     def set_xfer_handshake_metadata(
         self, metadata: dict[int, KVConnectorHandshakeMetadata]
     ) -> None:
@@ -242,8 +305,8 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if self.connector_scheduler.codec is not None:
                 self.connector_scheduler.codec = self._codec(self._namespace)
             return
-        # Reports are keyed by worker rank, but ranks may share a key (PCP
-        # without DCP), so require agreement rather than one per rank.
+        # Not every rank reports (PCP without DCP), so require agreement
+        # rather than one report per rank.
         namespaces = {report.namespace for report in reports}
         if len(namespaces) != 1:
             raise ValueError(
