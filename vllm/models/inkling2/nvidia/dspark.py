@@ -73,18 +73,13 @@ def all_reduce_add_rmsnorm(
 ) -> torch.Tensor:
     """In place: `residual += all_reduce(x); x = norm(residual)`.
 
-    Batches that the TP group's FlashInfer MNNVL all-reduce takes run its
-    fused all-reduce + residual add + RMSNorm on the same workspace (the
-    same rank-order fp32 sum, rounded once to bf16); the norm then reads the
-    bf16 residual. Others all-reduce, then add and normalize.
+    Use the fused path only for batches admitted by an MNNVL workspace.
+    Otherwise let the TP communicator select the standalone all-reduce,
+    then run the draft's usual fused residual add + RMSNorm.
     """
     fi_ar = getattr(get_tp_group().device_communicator, "fi_ar_comm", None)
     if fi_ar is None or not fi_ar.should_use_fi_ar(x):
         return norm(tensor_model_parallel_all_reduce(x), residual)
-    from vllm.compilation.passes.fusion.allreduce_rms_fusion import (
-        flashinfer_comm,
-        flashinfer_trtllm_fused_allreduce_norm,
-    )
     from vllm.distributed.device_communicators.flashinfer_all_reduce import (
         get_fi_ar_workspace,
     )
@@ -97,8 +92,17 @@ def all_reduce_add_rmsnorm(
         x.dtype,
         fi_ar.group,
     )
-    assert flashinfer_comm is not None and workspace is not None
-    assert workspace.backend == "mnnvl"
+    # Standalone FlashInfer admission isn't MNNVL admission: auto can
+    # select TRTLLM on a node with NVLink but no NVSwitch multicast.
+    if workspace is None or workspace.backend != "mnnvl":
+        return norm(tensor_model_parallel_all_reduce(x), residual)
+
+    from vllm.compilation.passes.fusion.allreduce_rms_fusion import (
+        flashinfer_comm,
+        flashinfer_trtllm_fused_allreduce_norm,
+    )
+
+    assert flashinfer_comm is not None
     assert x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16
     assert x.shape == residual.shape and residual.is_contiguous()
     flashinfer_trtllm_fused_allreduce_norm(
