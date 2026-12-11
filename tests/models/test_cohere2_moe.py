@@ -7,11 +7,17 @@ CustomOp activations are stubbed so the test only checks which activation
 and FusedMoEFactory kwargs the model definition constructs.
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 import torch.nn as nn
+from safetensors.torch import save_file
+from transformers import Cohere2Config, Cohere2MoeConfig, CohereConfig
 
+from vllm.config import DeviceConfig, LoadConfig, ModelConfig, VllmConfig
+from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.models import cohere2_moe as cohere
 
 
@@ -142,3 +148,85 @@ def test_sparse_decoder_layer_forwards_limit_to_fused_moe(stub_heavy_ops):
     )
     assert captured["swiglu_limit"] == 7.0
     assert isinstance(layer.mlp.shared_experts.act_fn, _ClampActivation)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.usefixtures("dist_init")
+@pytest.mark.parametrize(
+    ("arch", "config_cls"),
+    [
+        ("CohereForCausalLM", CohereConfig),
+        ("Cohere2ForCausalLM", Cohere2Config),
+        ("Cohere2MoeForCausalLM", Cohere2MoeConfig),
+    ],
+)
+@pytest.mark.parametrize(
+    ("tie_word_embeddings", "has_lm_head", "expected_scale"),
+    [
+        pytest.param(False, True, 2.0, id="untied"),
+        pytest.param(True, True, 2.0, id="checkpoint-overrides-tied"),
+        pytest.param(True, False, 1.0, id="tied"),
+    ],
+)
+def test_cohere_lm_head_loading_and_tying(
+    tmp_path: Path,
+    arch: str,
+    config_cls: type,
+    tie_word_embeddings: bool,
+    has_lm_head: bool,
+    expected_scale: float,
+) -> None:
+    """Cohere models must load an independent `lm_head` instead of dropping it."""
+    vocab_size = 16
+    hidden_size = 4
+    kwargs: dict = dict(
+        architectures=[arch],
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=8,
+        num_hidden_layers=0,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        tie_word_embeddings=tie_word_embeddings,
+        bos_token_id=None,
+        eos_token_id=None,
+        pad_token_id=None,
+    )
+    if config_cls is not CohereConfig:
+        kwargs["layer_types"] = []
+    if config_cls is Cohere2MoeConfig:
+        kwargs["mlp_layer_types"] = []
+
+    hf_config = config_cls(**kwargs)
+    hf_config.save_pretrained(tmp_path)
+
+    tensors = {
+        "model.embed_tokens.weight": torch.full((vocab_size, hidden_size), 1.0),
+        "model.norm.weight": torch.ones(hidden_size),
+    }
+    if has_lm_head:
+        tensors["lm_head.weight"] = torch.full((vocab_size, hidden_size), 2.0)
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="float32",
+    )
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        device_config=DeviceConfig(device="cpu"),
+        load_config=LoadConfig(),
+    )
+    model = get_model(vllm_config=vllm_config)
+
+    logits = model.compute_logits(torch.ones((1, hidden_size), dtype=torch.float32))
+    assert logits is not None
+    expected = torch.full(
+        (1, vocab_size),
+        expected_scale * hidden_size * hf_config.logit_scale,
+    )
+    assert torch.allclose(logits, expected)
+    assert (model.lm_head.weight is model.model.embed_tokens.weight) is (
+        not has_lm_head
+    )
