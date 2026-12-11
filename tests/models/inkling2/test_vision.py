@@ -12,12 +12,15 @@ import torch.nn.functional as F
 from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.platforms import current_platform
 
-# The platform's encoder and patch gather: under `amd/` on ROCm.
+# The platform's encoder and patch gather: under `amd/` on ROCm, `xpu/` on XPU.
 _vision: ModuleType
 _vision_ops: ModuleType
 if current_platform.is_rocm():
     import vllm.models.inkling2.amd.ops.vision as _vision_ops
     import vllm.models.inkling2.amd.vision as _vision
+elif current_platform.is_xpu():
+    import vllm.models.inkling2.xpu.ops.vision as _vision_ops
+    import vllm.models.inkling2.xpu.vision as _vision
 else:
     import vllm.models.inkling2.nvidia.ops.vision as _vision_ops
     import vllm.models.inkling2.nvidia.vision as _vision
@@ -28,11 +31,18 @@ _CLIP_STD = _vision._CLIP_STD
 _PROCESSOR_CLIP_STD = _vision._PROCESSOR_CLIP_STD
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability()[0] not in (9, 10, 12)
+    not (
+        current_platform.is_xpu()
+        or (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] in (9, 10, 12)
+        )
+    )
     or (current_platform.is_rocm() and not is_supported_rocm_arch()),
-    reason="needs a Hopper or Blackwell GPU, or gfx942 or gfx950",
+    reason="needs a Hopper or Blackwell GPU, gfx942, gfx950 or an Intel GPU",
 )
+
+DEVICE = current_platform.device_type
 
 CONFIG = {
     "temporal_patch_size": 2,
@@ -87,13 +97,13 @@ def _reference_image(enc, raw, h, w):
     cls = (emb.class_embedding + emb.cls_position_embedding)[None]
     hidden = enc.backbone.ln_pre(torch.cat((cls, hidden)))
     y, x_ = torch.meshgrid(
-        torch.arange(height, device="cuda"),
-        torch.arange(wide, device="cuda"),
+        torch.arange(height, device=DEVICE),
+        torch.arange(wide, device=DEVICE),
         indexing="ij",
     )
     positions = torch.cat(
         (
-            torch.zeros(1, 2, device="cuda"),
+            torch.zeros(1, 2, device=DEVICE),
             torch.stack((y.flatten(), x_.flatten()), -1) + 1,
         )
     )
@@ -121,7 +131,7 @@ def test_packed_images_match_per_image_reference():
     """Packed multi-image metadata (positions, pixel gather, CLS rows, 2x2
     pooling) must match encoding each image on its own."""
     torch.manual_seed(0)
-    enc = Inkling2VisionEncoder(CONFIG, text_hidden_size=192).cuda()
+    enc = Inkling2VisionEncoder(CONFIG, text_hidden_size=192).to(DEVICE)
     for param in enc.parameters():
         param.data.normal_(0, 0.05)
     for name, param in enc.named_parameters():
@@ -129,7 +139,7 @@ def test_packed_images_match_per_image_reference():
             param.data.fill_(1.0)
     grids = [(3, 5), (7, 2), (1, 1)]
     patches = torch.randint(-1, 256, (sum(h * w for h, w in grids), 40, 40, 3))
-    patches = patches.cuda().bfloat16()
+    patches = patches.to(DEVICE).bfloat16()
     grid_thw = torch.tensor([(1, h, w) for h, w in grids])
 
     out = enc(patches, grid_thw)
@@ -147,8 +157,8 @@ def test_gather_patches_matches_cpu_normalization():
     """Raw pixels (and -1 padding) normalize bitwise like the CPU processor's
     float32 CLIP step followed by the encoder's bf16 PE remap."""
     raw = torch.arange(-1, 256).repeat(75)[: 4 * 40 * 40 * 3]
-    raw = raw.reshape(4, 40, 40, 3).cuda().bfloat16()
-    offsets = torch.tensor([0, 60, 20 * 120, 3 * 4800 + 20 * 120 + 60], device="cuda")
+    raw = raw.reshape(4, 40, 40, 3).to(DEVICE).bfloat16()
+    offsets = torch.tensor([0, 60, 20 * 120, 3 * 4800 + 20 * 120 + 60], device=DEVICE)
     out = gather_patches(
         raw, offsets.int(), 20, _CLIP_MEAN, _PROCESSOR_CLIP_STD, _CLIP_STD
     )
@@ -157,6 +167,9 @@ def test_gather_patches_matches_cpu_normalization():
     assert torch.equal(out, torch.stack(expected).reshape(4, -1))
 
 
+@pytest.mark.skipif(
+    current_platform.is_xpu(), reason="EncoderCudaGraphManager is CUDA and ROCm only"
+)
 @torch.inference_mode()
 def test_cuda_graph_replay_matches_eager():
     """A graph captured on padded budget buffers (as EncoderCudaGraphManager

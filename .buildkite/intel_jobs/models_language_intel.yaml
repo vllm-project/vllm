@@ -26,6 +26,30 @@ steps:
       tests/models/qwen4_exp/test_ple_xpu.py
       tests/models/qwen4_exp/test_ple.py::test_fused_ngram_ids_correctness
 
+- label: ":intel: (BMG) Inkling 2"
+  key: inkling2-xpu
+  timeout_in_minutes: 45
+  optional: true
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/models/inkling2/
+  - vllm/models/inkling/
+  - vllm/v1/worker/xpu_model_runner.py
+  - vllm/v1/worker/gpu/spec_decode/dspark/
+  - requirements/xpu.txt
+  - tests/models/inkling2/
+  commands:
+    - pytest -v -s tests/models/inkling2
+    - >-
+      pytest -v -s
+      'tests/models/test_initialization.py::test_can_initialize_large_subset[Inkling2ForConditionalGeneration]'
+      'tests/models/test_initialization.py::test_can_initialize_large_subset[Inkling2DSparkModel]'
+
 - label: ":intel: (BMG) Language Models (Hybrid)"
   key: language-models-hybrid
   timeout_in_minutes: 40
