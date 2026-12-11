@@ -2048,12 +2048,14 @@ def test_cp_gather_despecialized_kernel_is_gfx950_only(monkeypatch):
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only dispatch")
 @pytest.mark.parametrize("layout", ["NORMAL", "SHUFFLE"])
 @torch.inference_mode()
-def test_cp_gather_compiles_once_across_chunk_shapes(monkeypatch, layout):
+def test_cp_gather_compiles_once_across_chunk_shapes(layout):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
 
-    # The gfx942 kernel is plain Triton, so it also runs on gfx950.
-    monkeypatch.setattr(mod, "_ON_GFX950", False)
-    kernel = mod._cp_gather_indexer_quant_cache_kernel
+    kernel = (
+        mod._cp_gather_indexer_quant_cache_gfx950_kernel
+        if mod._ON_GFX950
+        else mod._cp_gather_indexer_quant_cache_kernel
+    )
     kernel_cache = kernel.device_caches[torch.accelerator.current_device_index()][0]
     kernel_cache.clear()
 
@@ -2069,14 +2071,16 @@ def test_cp_gather_compiles_once_across_chunk_shapes(monkeypatch, layout):
     values = values.reshape(num_blocks, block_size, head_dim)
     scales = flat[:, block_size * head_dim :].reshape(num_blocks, block_size, 4)
 
-    # (num_tokens, num_batches) covering Triton's ==1 / %16 / other int classes.
-    for num_tokens, num_batches in [
-        (1, 1),
-        (16, 1),
-        (16, 16),
-        (17, 2),
-        (100, 17),
-        (257, 3),
+    # (num_tokens, num_batches) covering Triton's ==1 / %16 / other int classes,
+    # on the full cache and on a 61-block view, as the extensible KV cache
+    # re-binds it after warmup.
+    for num_tokens, num_batches, cache_blocks in [
+        (1, 1, 64),
+        (16, 1, 64),
+        (16, 16, 61),
+        (17, 2, 61),
+        (100, 17, 64),
+        (257, 3, 61),
     ]:
         lens = [num_tokens // num_batches] * num_batches
         lens[-1] += num_tokens - sum(lens)
@@ -2087,14 +2091,14 @@ def test_cp_gather_compiles_once_across_chunk_shapes(monkeypatch, layout):
             torch.arange(num_batches, dtype=torch.int32, device="cuda"), lens_t
         )
         block_table = torch.randint(
-            0, num_blocks, (num_batches, width), dtype=torch.int32, device="cuda"
+            0, cache_blocks, (num_batches, width), dtype=torch.int32, device="cuda"
         )
         k_fp8 = torch.empty(
             num_tokens, head_dim, dtype=current_platform.fp8_dtype(), device="cuda"
         )
         k_scale = torch.empty(num_tokens, 4, dtype=torch.uint8, device="cuda")
         mod.cp_gather_indexer_k_quant_cache_triton(
-            k_cache,
+            k_cache[:cache_blocks],
             k_fp8,
             k_scale,
             block_table,
@@ -2111,7 +2115,9 @@ def test_cp_gather_compiles_once_across_chunk_shapes(monkeypatch, layout):
         torch.testing.assert_close(
             k_scale, scales[blocks, pos % block_size], rtol=0, atol=0
         )
-        assert len(kernel_cache) == 1, f"recompiled at {num_tokens=} {num_batches=}"
+        assert len(kernel_cache) == 1, (
+            f"recompiled at {num_tokens=} {num_batches=} {cache_blocks=}"
+        )
 
 
 @pytest.mark.parametrize(
