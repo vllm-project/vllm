@@ -7,9 +7,31 @@ from contextvars import ContextVar
 from typing import Literal, NamedTuple
 
 from vllm import envs
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 PYNVVIDEOCODEC_VIDEO_BACKEND: Literal["pynvvideocodec"] = "pynvvideocodec"
 PYNVVIDEOCODEC_DEFAULT_HW_DECODERS = 2
+
+
+def warn_if_cuda_mps_inactive() -> None:
+    """Warn when this process's CUDA contexts are not shared through CUDA MPS.
+
+    GPU video decoding runs in the API-server process, which shares the GPU
+    with the engine process; without MPS the two time-slice the GPU.
+    """
+    from vllm.utils.platform_utils import cuda_mps_enabled
+
+    if cuda_mps_enabled() is False:
+        logger.warning_once(
+            "GPU video decoding is enabled but CUDA MPS is not active for this "
+            "process, so video decoding time-slices the GPU with the engine, "
+            "lowering video throughput and raising time to first token. Start "
+            "the CUDA MPS control daemon before starting vLLM. See "
+            "https://docs.vllm.ai/en/latest/features/multimodal_inputs/"
+            "#gpu-video-decoding-with-pynvvideocodec-nvdec"
+        )
 
 
 class VideoTargetMetadata(NamedTuple):

@@ -20,6 +20,7 @@ from .base import (
     VideoTargetMetadata,
     charge_sampled_frames,
     check_frame_pixel_limit,
+    warn_if_cuda_mps_inactive,
 )
 
 logger = init_logger(__name__)
@@ -342,7 +343,9 @@ class PyNvVideoCodecVideoBackendMixin:
     def _create_decoder_slot(cls) -> PyNvVideoCodecDecoderSlot:
         import torch
 
-        return PyNvVideoCodecDecoderSlot(torch.cuda.Stream(device=cls._DEVICE_INDEX))
+        slot = PyNvVideoCodecDecoderSlot(torch.cuda.Stream(device=cls._DEVICE_INDEX))
+        warn_if_cuda_mps_inactive()
+        return slot
 
     @classmethod
     def _configure_decoder_slots(cls, hw_decoders: object) -> None:

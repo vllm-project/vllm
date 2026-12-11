@@ -51,6 +51,36 @@ def cuda_get_device_properties(
         return executor.submit(cuda_get_device_properties, device, names, True).result()
 
 
+def cuda_mps_enabled(device: int = 0, init_cuda: bool = False) -> bool | None:
+    """Whether CUDA contexts this process creates on `device` are shared through
+    CUDA MPS, without initializing CUDA in the current process.
+
+    Returns `None` when the CUDA driver cannot be queried.
+    """
+    if init_cuda or cuda_is_initialized():
+        try:
+            from cuda.bindings import driver as cu
+        except ImportError:
+            return None
+        ok = cu.CUresult.CUDA_SUCCESS
+        if cu.cuInit(0)[0] != ok:
+            return None
+        err, dev = cu.cuDeviceGet(device)
+        if err != ok:
+            return None
+        attr = cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MPS_ENABLED
+        err, enabled = cu.cuDeviceGetAttribute(attr, dev)
+        return bool(enabled) if err == ok else None
+
+    # Run in subprocess to avoid initializing CUDA as a side effect.
+    mp_ctx = multiprocessing.get_context("fork")
+    try:
+        with ProcessPoolExecutor(max_workers=1, mp_context=mp_ctx) as executor:
+            return executor.submit(cuda_mps_enabled, device, True).result()
+    except Exception:
+        return None
+
+
 @cache
 def is_pin_memory_available() -> bool:
     from vllm.platforms import current_platform
