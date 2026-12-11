@@ -526,37 +526,6 @@ def _run_flashinfer_autotune_mm_encoder(runner: "GPUModelRunner") -> None:
         del outputs
 
 
-def _flashinfer_autotune_max_tokens(runner: "GPUModelRunner", num_tokens: int) -> int:
-    """The largest M of the dummy run of `num_tokens` tokens.
-
-    The drafter may use more tokens than this pass in the same dummy run.
-    """
-    max_tuning_tokens = num_tokens
-    speculator = runner.speculator
-    if speculator is not None:
-        num_query_per_req = speculator.num_query_per_req
-        num_draft_reqs = min(
-            num_tokens,
-            runner.max_num_reqs,
-            runner.max_num_tokens // num_query_per_req,
-        )
-        max_tuning_tokens = max(max_tuning_tokens, num_draft_reqs * num_query_per_req)
-    return max_tuning_tokens
-
-
-def flashinfer_gemm_tuning_buckets(runner: "GPUModelRunner") -> tuple[int, ...]:
-    """The M buckets the dummy runs tune FlashInfer GEMMs with:
-    get_hybrid_num_tokens_buckets() of the largest M over all passes (the
-    first pass and the deferred-MoE passes, drafter tokens included)."""
-    import vllm.utils.flashinfer as fi_utils
-
-    max_tokens = max(
-        _flashinfer_autotune_max_tokens(runner, n)
-        for n in _flashinfer_autotune_token_counts(runner)
-    )
-    return tuple(fi_utils.flashinfer_get_hybrid_num_tokens_buckets(max_tokens))
-
-
 def _run_flashinfer_autotune_dummy_runs(
     runner: "GPUModelRunner", *, skip_attn: bool = False
 ) -> None:
@@ -565,7 +534,21 @@ def _run_flashinfer_autotune_dummy_runs(
 
     dummy_run_kwargs = {"skip_attn": True} if skip_attn else {}
     for num_tokens in _flashinfer_autotune_token_counts(runner):
-        max_tuning_tokens = _flashinfer_autotune_max_tokens(runner, num_tokens)
+        # The drafter may use more tokens than this pass in the same dummy run.
+        # Include its max M when building the autotune buckets.
+        max_tuning_tokens = num_tokens
+        speculator = runner.speculator
+        if speculator is not None:
+            num_query_per_req = speculator.num_query_per_req
+            num_draft_reqs = min(
+                num_tokens,
+                runner.max_num_reqs,
+                runner.max_num_tokens // num_query_per_req,
+            )
+            max_tuning_tokens = max(
+                max_tuning_tokens, num_draft_reqs * num_query_per_req
+            )
+
         tuning_buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(
             max_tuning_tokens
         )
@@ -722,14 +705,6 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
             tuple(sorted(skip_ops)),
         )
         autotune_kwargs["skip_ops"] = skip_ops
-
-    # FP4 GEMM lookups use the buckets the dummy runs tune with, also after a
-    # cache hit, when the dummy runs are skipped.
-    try:
-        gemm_buckets: tuple[int, ...] | None = flashinfer_gemm_tuning_buckets(runner)
-    except RuntimeError:  # FlashInfer without get_hybrid_num_tokens_buckets
-        gemm_buckets = None
-    fi_utils.set_flashinfer_gemm_tuning_buckets(gemm_buckets)
 
     use_autotune_v2 = use_flashinfer_autotune_v2(runner)
     cache_hit = False

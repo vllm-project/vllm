@@ -181,7 +181,6 @@ def _make_moe(*, max_deferred_tokens: int = 128, enabled: bool = True):
 def _reset_cutedsl_bf16_buckets(monkeypatch):
     """The CuTe-DSL BF16 pass sets process-wide M buckets; undo it per test."""
     monkeypatch.setattr(fi_utils, "_cutedsl_bf16_buckets", None)
-    monkeypatch.setattr(fi_utils, "_gemm_tuning_buckets", None)
 
 
 def _make_runner(modules, *, max_tokens: int = 8192):
@@ -1005,13 +1004,10 @@ def test_cutedsl_bf16_pass_tunes_after_a_cache_hit_without_it(autotune_run, pp, 
     assert sorted(rank for rank, _, _ in run.saves) == list(range(world))
     assert all("cutedsl_bf16_gemm" in cache for _, _, cache in run.saves)
 
-    fi_utils.set_flashinfer_gemm_tuning_buckets(None)
     warm = autotune_run(pp=pp, tp=tp)
     warm.linear_backend = "auto"
     warm.execute()
     assert not warm.profile_groups and not warm.saves
-    # A cache hit skips the dummy runs; FP4 lookups still get their buckets.
-    assert fi_utils.get_flashinfer_gemm_tuning_buckets() == (1, 2, 4, 8, 16, 32)
 
 
 @pytest.mark.parametrize(

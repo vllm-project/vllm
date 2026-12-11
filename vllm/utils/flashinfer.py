@@ -86,78 +86,6 @@ def _cutedsl_bf16_bucket_context(backend: str, m: int):
     return fi_autotune(False, tuning_buckets=buckets, round_up=True)
 
 
-# The M buckets the FlashInfer autotune warmup tunes GEMMs with (FP4 included):
-# get_hybrid_num_tokens_buckets() of the largest M of its dummy runs. None
-# before the warmup sets them or without it.
-_gemm_tuning_buckets: tuple[int, ...] | None = None
-
-
-def set_flashinfer_gemm_tuning_buckets(buckets: tuple[int, ...] | None) -> None:
-    """Make `buckets` the M buckets of FlashInfer FP4 GEMM lookups up to the
-    largest of them, as the warmup tunes them."""
-    global _gemm_tuning_buckets
-    _gemm_tuning_buckets = buckets
-
-
-def get_flashinfer_gemm_tuning_buckets() -> tuple[int, ...] | None:
-    return _gemm_tuning_buckets
-
-
-def _gemm_tuning_bucket_context(m: int):
-    """The warmup's autotune() buckets around a FlashInfer GEMM call.
-
-    The warmup tunes with get_hybrid_num_tokens_buckets(max M), which ends at
-    that M; FlashInfer keys each tuned tactic by the listed bucket only while
-    the list is active. The op's own mapping outside it rounds an M above the
-    largest power of two up to the next power of two instead (e.g. 20000 to
-    32768, while the tuned key is 21504), so lookups enter the same list. M
-    above the list keeps the op's own buckets, as tuning does there. Like the
-    BF16 context, tune_mode=False keeps the enclosing tuning state.
-    """
-    buckets = _gemm_tuning_buckets
-    if buckets is None or m > buckets[-1]:
-        return contextlib.nullcontext()
-    from flashinfer.autotuner import autotune as fi_autotune
-
-    return fi_autotune(False, tuning_buckets=buckets, round_up=True)
-
-
-def flashinfer_moe_bucket_context(tune_max_num_tokens: int):
-    """FlashInfer TRT-LLM MoE's own M buckets, as an autotune() context.
-
-    The MoE's tuning config lists get_hybrid_num_tokens_buckets(T) and maps M
-    with make_hybrid_bucket_mapper(T), T = the call's tune_max_num_tokens;
-    with round_up=True that list maps every M exactly like the mapper. The
-    warmup tunes all ops under its own list (hybrid buckets of the dummy-run
-    size), and FlashInfer keys tuned tactics by the active list
-    (flashinfer-ai/flashinfer#10475): with max_num_batched_tokens=6144 and
-    T=8192 the MoE was keyed by 6144 while serving maps M=6000 to 8192. Entered
-    around the MoE call whenever tuning or a bucket list is active, the MoE is
-    tuned and looked up with its own buckets; otherwise its mapper already
-    applies. Like the GEMM contexts, tune_mode=False keeps the enclosing tuning
-    state and the enclosing settings are restored on exit.
-    """
-    from flashinfer.autotuner import AutoTuner
-    from flashinfer.autotuner import autotune as fi_autotune
-    from flashinfer.fused_moe.utils import get_hybrid_num_tokens_buckets
-
-    tuner = AutoTuner.get()
-    if not tuner.is_tuning_mode and tuner._override_tuning_buckets is None:
-        return contextlib.nullcontext()
-    return fi_autotune(
-        False,
-        tuning_buckets=tuple(get_hybrid_num_tokens_buckets(tune_max_num_tokens)),
-        round_up=True,
-    )
-
-
-def flashinfer_moe_call(fn, /, *args, tune_max_num_tokens: int = 8192, **kwargs):
-    """Call a FlashInfer TRT-LLM MoE function (whose tune_max_num_tokens default
-    is 8192) under its own M buckets; see flashinfer_moe_bucket_context."""
-    with flashinfer_moe_bucket_context(tune_max_num_tokens):
-        return fn(*args, tune_max_num_tokens=tune_max_num_tokens, **kwargs)
-
-
 def flashinfer_bf16_mm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -1206,19 +1134,18 @@ if has_flashinfer():
     ) -> torch.Tensor:
         from flashinfer import mm_fp4 as flashinfer_mm_fp4_
 
-        with _gemm_tuning_bucket_context(A.shape[0]):
-            return flashinfer_mm_fp4_(
-                A,
-                B,
-                A_scale,
-                B_scale,
-                g_scale,
-                dtype,
-                block_size=block_size,
-                use_8x4_sf_layout=use_8x4_sf_layout,
-                use_nvfp4=use_nvfp4,
-                backend=backend,
-            )
+        return flashinfer_mm_fp4_(
+            A,
+            B,
+            A_scale,
+            B_scale,
+            g_scale,
+            dtype,
+            block_size=block_size,
+            use_8x4_sf_layout=use_8x4_sf_layout,
+            use_nvfp4=use_nvfp4,
+            backend=backend,
+        )
 
     def flashinfer_mm_fp4_fake(
         A: torch.Tensor,
