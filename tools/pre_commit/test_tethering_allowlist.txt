@@ -42,6 +42,7 @@ tests/lora/test_deepseekv2_tp.py  # --ignore'd from sharded LoRA run; no dedicat
 tests/lora/test_qwen3moe_tp.py  # --ignore'd from sharded LoRA run; no dedicated *_tp job
 
 # tests/models/
+tests/models/deepseek_v41/amd/test_rocm_opus.py  # gfx1250 (MI455X) only; CI has no gfx1250 agent and it skips 100% on MI355
 tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_all_reduce.py  # SM80-only 8-GPU collective; CI has no 8xA100 agent and skips 100% on H100
 
 # tests/v1/ - the v1 subtree is otherwise covered by many `pytest v1/...` jobs.
