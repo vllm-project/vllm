@@ -167,10 +167,11 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
     @property
     def expects_unquantized_inputs(self) -> bool:
+        par = self.moe_config.moe_parallel_config
         lora_needs_gathered_input = (
             self._lora_context is not None
             and self.quant_dtype is not None
-            and self.moe_config.moe_parallel_config.use_all2all_kernels
+            and (par.use_all2all_kernels or par.dp_size > 1)
         )
         return lora_needs_gathered_input or self.activation_key == kInt8StaticTensorSym
 
