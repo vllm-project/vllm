@@ -8,7 +8,10 @@ import torch
 
 import vllm.envs as envs
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
+from vllm.utils.flashinfer import (
+    flashinfer_moe_call,
+    has_flashinfer_trtllm_fused_moe,
+)
 
 __all__ = [
     "prepare_static_weights_for_trtllm_mxint4_moe",
@@ -238,7 +241,8 @@ def flashinfer_trtllm_mxint4_moe(
     if routing_method_type == RoutingMethodType.DeepSeekV3:
         router_logits = router_logits.to(torch.float32)
 
-    out = trtllm_mxint4_block_scale_moe(
+    out = flashinfer_moe_call(
+        trtllm_mxint4_block_scale_moe,
         routing_logits=router_logits,
         routing_bias=routing_bias,
         hidden_states=x,

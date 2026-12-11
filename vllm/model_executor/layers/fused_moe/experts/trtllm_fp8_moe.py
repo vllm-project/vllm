@@ -35,7 +35,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Static,
 )
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
+from vllm.utils.flashinfer import (
+    flashinfer_moe_call,
+    has_flashinfer_trtllm_fused_moe,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -352,7 +355,8 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
 
         num_tokens = hidden_states.shape[0]
         defer = self.moe_config.should_defer_moe_finalize(num_tokens)
-        flashinfer_output = flashinfer.fused_moe.trtllm_fp8_block_scale_routed_moe(
+        flashinfer_output = flashinfer_moe_call(
+            flashinfer.fused_moe.trtllm_fp8_block_scale_routed_moe,
             topk_ids=(topk_ids, topk_weights),
             routing_bias=None,
             hidden_states=hidden_states,
@@ -504,7 +508,8 @@ class TrtLlmFp8ExpertsMonolithic(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsMonolit
 
         assert a1q_scale is not None
         kwargs = self._block_scale_kwargs(hidden_states, w1, w2, activation, a1q_scale)
-        return flashinfer.fused_moe.trtllm_fp8_block_scale_routed_moe(
+        return flashinfer_moe_call(
+            flashinfer.fused_moe.trtllm_fp8_block_scale_routed_moe,
             topk_ids=(topk_ids, topk_weights),
             routing_bias=None,
             num_experts=global_num_experts,
@@ -608,7 +613,9 @@ class TrtLlmFp8ExpertsMonolithic(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsMonolit
             routing_method_type=self.routing_method_type,
             routing_replay_out=routing_replay_out,
         )
-        result = flashinfer.fused_moe.trtllm_fp8_block_scale_moe(**kwargs)
+        result = flashinfer_moe_call(
+            flashinfer.fused_moe.trtllm_fp8_block_scale_moe, **kwargs
+        )
         return result
 
     def _apply_per_tensor(
@@ -643,7 +650,8 @@ class TrtLlmFp8ExpertsMonolithic(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsMonolit
         else:
             assert not apply_router_weight_on_input
 
-        out = flashinfer.fused_moe.trtllm_fp8_per_tensor_scale_moe(
+        out = flashinfer_moe_call(
+            flashinfer.fused_moe.trtllm_fp8_per_tensor_scale_moe,
             routing_logits=router_logits,
             routing_bias=e_score_correction_bias,
             hidden_states=hidden_states,

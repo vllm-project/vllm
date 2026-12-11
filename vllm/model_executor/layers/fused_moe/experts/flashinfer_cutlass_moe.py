@@ -32,6 +32,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_cutlass_fused_moe,
+    flashinfer_moe_call,
     has_flashinfer_cutlass_fused_moe,
 )
 
@@ -462,7 +463,8 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             fc1_expert_weights = w1
             fc2_expert_weights = w2
 
-        _ = flashinfer_cutlass_fused_moe(
+        _ = flashinfer_moe_call(
+            flashinfer_cutlass_fused_moe,
             input=hidden_states,
             token_selected_experts=topk_ids.to(torch.int),
             token_final_scales=topk_weights,

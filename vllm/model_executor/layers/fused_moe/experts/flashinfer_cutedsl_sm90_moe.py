@@ -25,10 +25,12 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.model_executor.layers.fused_moe.utils import fi_moe_max_num_tokens
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     flashinfer_cute_dsl_fused_moe_bf16,
+    flashinfer_uncapped_moe_call,
     has_flashinfer_cutedsl_moe_bf16,
 )
 
@@ -232,7 +234,10 @@ class FlashInferCuteDSLSm90Experts(mk.FusedMoEExpertsModular):
         else:
             token_final_scales = topk_weights.to(torch.float32)
 
-        flashinfer_cute_dsl_fused_moe_bf16(
+        flashinfer_uncapped_moe_call(
+            flashinfer_cute_dsl_fused_moe_bf16,
+            fi_moe_max_num_tokens(self.moe_config),
+            hidden_states.shape[0],
             x=hidden_states,
             token_selected_experts=topk_ids.to(torch.int32),
             token_final_scales=token_final_scales,

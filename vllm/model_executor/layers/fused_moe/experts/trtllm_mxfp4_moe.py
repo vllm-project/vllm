@@ -31,7 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
 )
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer
+from vllm.utils.flashinfer import flashinfer_moe_call, has_flashinfer
 
 
 class TrtLlmMxfp4ExpertsBase:
@@ -382,7 +382,8 @@ class TrtLlmMxfp4ExpertsMonolithic(
                 device=hidden_states.device,
             )
 
-        flashinfer_output = trtllm_fp4_block_scale_moe(
+        flashinfer_output = flashinfer_moe_call(
+            trtllm_fp4_block_scale_moe,
             routing_logits=router_logits,
             routing_bias=e_score_correction_bias,
             hidden_states=x_quant,
@@ -518,7 +519,8 @@ class TrtLlmMxfp4ExpertsModularBase(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsMo
         """Finalize into `output`, or stop after GEMM2 when it is None."""
         from flashinfer import trtllm_fp4_block_scale_routed_moe
 
-        flashinfer_output = trtllm_fp4_block_scale_routed_moe(
+        flashinfer_output = flashinfer_moe_call(
+            trtllm_fp4_block_scale_routed_moe,
             topk_ids=(topk_ids, topk_weights),
             routing_bias=None,
             hidden_states=x_quant,
