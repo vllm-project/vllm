@@ -1898,6 +1898,12 @@ _REOPEN_SEQUENCE: list[tuple[int, str]] = [
     ],
 ]
 
+# The reopened block closed implicitly by ``<|tool_call>``.
+_REOPEN_IMPLICIT_SEQUENCE: list[tuple[int, str]] = [
+    *_REOPEN_SEQUENCE[: len(REASONING_TOKENS) + 7],
+    *_REOPEN_SEQUENCE[len(REASONING_TOKENS) + 8 :],
+]
+
 _WEATHER_TOOL = {
     "type": "function",
     "function": {
@@ -1944,10 +1950,6 @@ def _stream_chunks(parser, tokenizer, request, chunks):
 
 class TestGemma4ReasoningReopenedInOneChunk:
     @pytest.fixture
-    def tokenizer(self):
-        return _make_tokenizer(_REOPEN_SEQUENCE)
-
-    @pytest.fixture
     def request_with_tools(self):
         return ChatCompletionRequest(
             model="test-model",
@@ -1955,9 +1957,15 @@ class TestGemma4ReasoningReopenedInOneChunk:
             tools=[_WEATHER_TOOL],
         )
 
-    @pytest.mark.parametrize("chunk_size", [2, 3])
-    def test_tool_call_extracted(self, tokenizer, request_with_tools, chunk_size):
-        ids = [tid for tid, _ in _REOPEN_SEQUENCE]
+    @pytest.mark.parametrize(
+        "sequence",
+        [_REOPEN_SEQUENCE, _REOPEN_IMPLICIT_SEQUENCE],
+        ids=["explicit_close", "implicit_close"],
+    )
+    @pytest.mark.parametrize("chunk_size", [2, 3, 5])
+    def test_tool_call_extracted(self, request_with_tools, sequence, chunk_size):
+        tokenizer = _make_tokenizer(sequence)
+        ids = [tid for tid, _ in sequence]
         close = ids.index(CHANNEL_END_ID)
         # The first multi-token chunk closes the reasoning and reopens it.
         chunks = [[tid] for tid in ids[:close]]
@@ -1968,7 +1976,8 @@ class TestGemma4ReasoningReopenedInOneChunk:
         reasoning, content, tool_calls = _collect_fields(results)
 
         assert content.strip() == ""
-        assert REASONING_TEXT in reasoning
+        # The reopened block's `thought\n` prefix is stripped too.
+        assert reasoning == REASONING_TEXT
         names = [tc.function.name for tc in tool_calls if tc.function.name]
         assert names == ["get_current_weather"]
         arguments = "".join(
