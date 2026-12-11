@@ -372,16 +372,17 @@ class SingleTypeKVCacheManager(ABC):
         # req_to_blocks is positional: a skipped external-load prefix is null
         # padding, so len() is not the number of blocks this request can recycle.
         blocks = self.req_to_blocks.get(request_id)
-        if (
-            apply_admission_cap
-            and self.max_admission_blocks_per_request is not None
-            and blocks
-        ):
-            # Live blocks are a suffix. The skipped prefix is null, so stop
-            # at the first null instead of scanning a long external-load prefix
-            # on every admission.
+        if apply_admission_cap and self.max_admission_blocks_per_request is not None:
+            # Also when the request holds nothing yet (`held == 0`). A long
+            # prefix hit is null-padded in `new_computed_blocks`; subtracting
+            # that length on the path below collapses the estimate to 0. Hit
+            # blocks are not taken off the cap: a shared hit is not returned
+            # to the pool when the window passes it, and an evictable hit is
+            # already counted in the uncapped need. Live blocks are a suffix,
+            # so stop at the first null instead of scanning a long external
+            # prefix on every admission.
             held = 0
-            for block in reversed(blocks):
+            for block in reversed(blocks or ()):
                 if block.is_null:
                     break
                 held += block.ref_cnt == 1

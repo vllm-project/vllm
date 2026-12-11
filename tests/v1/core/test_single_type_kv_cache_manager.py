@@ -1300,32 +1300,30 @@ def test_admission_cap_counts_recyclable_held_blocks(chunked_local, shared):
     """
     block_size = 16
     max_in_flight_tokens = 1024
-    if chunked_local:
-        spec = ChunkedLocalAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            attention_chunk_size=128,
-        )
-        manager_cls = ChunkedLocalAttentionManager
-    else:
-        spec = SlidingWindowSpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=128,
-        )
-        manager_cls = SlidingWindowManager
-    cap = spec.max_admission_blocks_per_request(
-        max_in_flight_tokens=max_in_flight_tokens, max_model_len=8192
+    attn = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
     )
+    if chunked_local:
+        manager_cls = ChunkedLocalAttentionManager
+        layer = manager_cls.layer_config(attn, attention_chunk_size=128)
+    else:
+        manager_cls = SlidingWindowManager
+        layer = manager_cls.layer_config(attn, sliding_window=128)
+    cap = manager_cls.max_admission_blocks(
+        layer.manager_config,
+        block_size,
+        max_in_flight_tokens=max_in_flight_tokens,
+        max_model_len=8192,
+    )
+    assert cap is not None
     block_pool = BlockPool(
         num_gpu_blocks=200, enable_caching=True, hash_block_size=block_size
     )
     manager = manager_cls(
-        spec,
+        new_kv_cache_group(["layer"], layer),
         block_pool=block_pool,
         enable_caching=True,
         kv_cache_group_id=0,
@@ -1368,6 +1366,71 @@ def test_admission_cap_counts_recyclable_held_blocks(chunked_local, shared):
     # Close to the end of the sequence the uncapped need is the tighter bound.
     tail_tokens = num_computed_tokens + 2 * block_size
     assert estimate(tail_tokens, True) == estimate(tail_tokens, False) == 2
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["shared", "evictable"])
+def test_admission_cap_bounds_first_prefix_hit(shared):
+    """A first admission with a long prefix hit is `min(uncapped, cap)`.
+
+    The request holds no blocks yet, so the hit must not be subtracted via
+    the null-padded length of `new_computed_blocks`. Shared hits stay
+    allocated when the window passes them; evictable hits are already in the
+    uncapped need.
+    """
+    block_size = 16
+    cap = 3
+    prefix_blocks = 66
+    tail_blocks = 6
+    layer = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        ),
+        sliding_window=2 * block_size,
+    )
+    block_pool = BlockPool(
+        num_gpu_blocks=23, enable_caching=True, hash_block_size=block_size
+    )
+    manager = SlidingWindowManager(
+        new_kv_cache_group(["layer"], layer),
+        block_pool=block_pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=block_size,
+        max_admission_blocks_per_request=cap,
+    )
+    prefix = prefix_blocks * block_size
+    total = (prefix_blocks + tail_blocks) * block_size
+    manager.add_local_computed_blocks("producer", [], 0, prefix)
+    manager.allocate_external_computed_blocks("producer", 0, prefix)
+    hits = list(manager.req_to_blocks["producer"])
+    if not shared:
+        manager.free("producer")
+
+    predicted = manager.get_num_blocks_to_allocate(
+        "consumer",
+        total,
+        hits,
+        prefix,
+        prefix,
+        total,
+        apply_admission_cap=True,
+    )
+    free_before = block_pool.get_num_free_blocks()
+    manager.add_local_computed_blocks("consumer", hits, prefix, 0)
+    peak = free_before - block_pool.get_num_free_blocks()
+    computed = prefix
+    while computed < total:
+        manager.remove_skipped_blocks("consumer", computed)
+        manager.allocate_new_blocks(
+            "consumer", computed + block_size, computed + block_size
+        )
+        computed += block_size
+        peak = max(peak, free_before - block_pool.get_num_free_blocks())
+
+    assert predicted == peak == cap
 
 
 def test_pop_blocks_for_free_trims_null_head():
