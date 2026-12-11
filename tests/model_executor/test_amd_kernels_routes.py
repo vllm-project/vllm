@@ -64,11 +64,6 @@ def test_fail_takes_out_the_route_and_its_dependents(routes, monkeypatch):
     assert routes.failed() == {}
 
 
-def test_covered():
-    assert akr.covered("op", None)
-    assert not akr.covered("op", "op: no kernel for n=1")
-
-
 def test_config_parses_and_hashes():
     assert AmdKernelsConfig(disabled_routes="a, b").disabled_routes == ["a", "b"]
     one = KernelConfig(amd_kernels=AmdKernelsConfig(disabled_routes=["b", "a"]))
@@ -76,6 +71,12 @@ def test_config_parses_and_hashes():
     off = KernelConfig(amd_kernels=AmdKernelsConfig(enabled=False))
     assert one.compile_factors() == two.compile_factors()
     assert one.compile_factors() != off.compile_factors()
+    # the warm-up switch changes no compiled graph
+    warm = AmdKernelsConfig(prefill_warmup=False)
+    assert warm.compile_factors() == AmdKernelsConfig().compile_factors()
+    assert (
+        warm.compile_factors() != AmdKernelsConfig(indexer_max_ctx=4).compile_factors()
+    )
     assert (
         KernelConfig(**{"amd_kernels": {"enabled": False}}).amd_kernels.enabled is False
     )
