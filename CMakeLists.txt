@@ -837,6 +837,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     DEFINES ENABLE_NVFP4_SM100=1 ENABLE_CUTLASS_MOE_SM100=1
   )
 
+  optional_cuda_sources(nvfp4_kv_cache_sm90
+    ARCHS 12.0: 9.0a
+    SRCS "csrc/nvfp4_kv_cache_kernels.cu"
+    DEFINES ENABLE_NVFP4_KV_CACHE_SM90=1
+  )
+
   optional_cuda_sources(w4a8
     ARCHS 12.0: 9.0a
     SRCS

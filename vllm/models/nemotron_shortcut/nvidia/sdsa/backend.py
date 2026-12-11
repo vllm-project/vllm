@@ -26,6 +26,8 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.dcp import (
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.flashinfer_ops import (
     has_nvfp4_kv_conversion,
+    has_sm90_fp8_kv,
+    has_sm90_kernels,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     GROUP_UNION_MASKS_KERNEL,
@@ -43,6 +45,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
     SdsaIndexerSpec,
     sdsa_core_cache_dtypes,
 )
+from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import (
@@ -586,11 +589,18 @@ class SdsaAttentionBackend(AttentionBackend):
         spec = SdsaCoreSpec.from_spec(spec)
         # NVFP4: 2 x 144 B per token; the core reads each kernel page as the K
         # of its tokens, then their V, each its values, then their block scales.
-        if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
-            return spec
-        return replace(
-            spec, state_content_bytes=2 * nvfp4_kv_cache_full_dim(spec.head_size)
-        )
+        if spec.state_content_bytes is None and spec.kv_quant_mode.is_nvfp4:
+            spec = replace(
+                spec, state_content_bytes=2 * nvfp4_kv_cache_full_dim(spec.head_size)
+            )
+        if cls.requires_compact_kernel_pages():
+            page_bytes = spec.copy_with_new_block_size(PAGE).page_size_bytes
+            spec = replace(spec, block_stride_alignment=page_bytes)
+        return spec
+
+    @classmethod
+    def requires_compact_kernel_pages(cls) -> bool:
+        return current_platform.is_device_capability(90)
 
     # Attention caches the K/V first, with SdsaAttentionImpl.do_kv_cache_update,
     # at SdsaPagesMetadata.slot_mapping.
@@ -624,7 +634,9 @@ class SdsaAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major == 10
+        return capability.major == 10 or (
+            capability.to_int() == 90 and has_sm90_kernels()
+        )
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -834,7 +846,15 @@ class SdsaAttentionImpl(AttentionImpl):
         # converted to FP8); nvfp4_kv adds the packed layout and the conversion.
         self.fp8_kv = is_quantized_kv_cache(kv_cache_dtype)
         self.nvfp4_kv = kv_cache_dtype == "nvfp4"
-        if self.nvfp4_kv and not has_nvfp4_kv_conversion():
+        self.sm90 = current_platform.is_device_capability(90)
+        if self.sm90:
+            if not self.fp8_kv or num_heads > 32:
+                raise NotImplementedError(
+                    "SDSA on SM90 needs FP8 or NVFP4 K/V and at most 32 query heads"
+                )
+            if not self.nvfp4_kv and not has_sm90_fp8_kv():
+                raise NotImplementedError("SDSA on SM90 needs core_attention_fp8")
+        elif self.nvfp4_kv and not has_nvfp4_kv_conversion():
             raise NotImplementedError(
                 "SDSA with NVFP4 K/V needs FlashInfer's conversion by key position "
                 "(flashinfer.sdsa.token_sparse.compact_nvfp4_kv_cache and "
@@ -938,6 +958,8 @@ class SdsaAttentionImpl(AttentionImpl):
     ) -> torch.Tensor:
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("SDSA does not support fused output quantization")
+        if self.sm90:
+            return self._forward_sm90(layer, query, kv_cache, attn_metadata, output)
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
         from flashinfer.token_sparse import token_sparse_kv_indices
 
@@ -1370,6 +1392,85 @@ class SdsaAttentionImpl(AttentionImpl):
                 bf16_prefill(round_.plan, first, first)
         elif prefill is not None:
             bf16_prefill(prefill, decode_tokens, 0)
+        return output[:num_tokens]
+
+    def _forward_sm90(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: SdsaPagesMetadata | None,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        from flashinfer.sdsa import core_attention_fp8, core_attention_nvfp4
+        from flashinfer.sdsa.core_attention import DEFAULT_WORKSPACE_BYTES
+
+        workspace = current_workspace_manager().get_persistent(
+            "sdsa_core_sm90_workspace",
+            (DEFAULT_WORKSPACE_BYTES,),
+            torch.uint8,
+            zero_init=True,
+        )
+        if attn_metadata is None:
+            return output.zero_()
+        num_tokens = attn_metadata.num_actual_tokens
+        metadata = get_forward_context().attn_metadata
+        assert isinstance(metadata, dict)
+        indexer = metadata[self.indexer_name]
+        assert isinstance(indexer, SdsaIndexerMetadata)
+        core_table = attn_metadata.block_table
+        decode_tokens = min(indexer.num_decodes * indexer.decode_rows, num_tokens)
+        q = query[:num_tokens].view(-1, self.num_heads, self.head_size)
+        out = output[:num_tokens].view_as(q)
+        if self.nvfp4_kv:
+            kv_cache = kv_cache.view(len(kv_cache), 2, PAGE, -1)
+            core = core_attention_nvfp4
+        else:
+            kv_cache = kv_cache.view(torch.float8_e4m3fn).view(
+                len(kv_cache), PAGE, 2 * self.head_size
+            )
+            core = core_attention_fp8
+
+        def attend(
+            rows: slice, positions: torch.Tensor, block_table: torch.Tensor
+        ) -> None:
+            core(
+                q[rows],
+                kv_cache,
+                positions,
+                block_table.contiguous(),
+                workspace,
+                bmm1_scale=self.scale * layer._q_scale_float * layer._k_scale_float,
+                bmm2_scale=layer._v_scale_float,
+                out=out[rows],
+            )
+
+        if decode_tokens:
+            requests = decode_tokens // indexer.decode_rows
+            attend(
+                slice(decode_tokens),
+                self.topk_indices_buffer[:decode_tokens],
+                core_table[indexer.table_rows][:requests],
+            )
+        if (prefill := indexer.prefill) is not None:
+            # Each token's row contains logical positions followed by padding.
+            unions = prefill.unions
+            counts = self.valid_counts_buffer[: len(unions)]
+            columns = torch.arange(unions.shape[1], device=unions.device)
+            positions = unions.masked_fill(columns >= counts[:, None], -1)
+            table = prefill.core_pages(core_table)
+            first = 0
+            for request, (rows, context) in enumerate(
+                zip(prefill.query_lens, prefill.context_lens)
+            ):
+                stop = first + rows
+                pages = (context + PAGE - 1) // PAGE
+                attend(
+                    slice(decode_tokens + first, decode_tokens + stop),
+                    positions[first:stop],
+                    table[request : request + 1, :pages],
+                )
+                first = stop
         return output[:num_tokens]
 
     def _dcp_resources(self, device: torch.device) -> "_DcpBuffers":

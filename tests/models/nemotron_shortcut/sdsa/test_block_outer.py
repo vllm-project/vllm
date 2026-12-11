@@ -17,6 +17,7 @@ from vllm.models.nemotron_shortcut.nvidia.model import (
     check_supported,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa import backend
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
@@ -26,7 +27,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     get_kv_quant_mode,
 )
-from vllm.v1.worker.utils import customize_attention_spec
+from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec
 
 from ..utils import make_config
 
@@ -142,6 +143,39 @@ def core_spec(block_size: int, cache_dtype: str) -> AttentionSpec:
         kv_quant_mode=get_kv_quant_mode(cache_dtype),
     )
     return customize_attention_spec(backend.SdsaAttentionBackend, spec, "core")
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8", "nvfp4"])
+@pytest.mark.parametrize("block_size", [64, 256])
+def test_hopper_compact_kernel_pages(cache_dtype, block_size, monkeypatch):
+    """Core pages alias their BLHNC storage, with a distinct physical table."""
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda cap: cap == 90)
+    spec = core_spec(block_size, cache_dtype)
+    kernel_size = 64
+    page_bytes = spec.copy_with_new_block_size(kernel_size).page_size_bytes
+    assert spec.get_block_stride_alignment() == page_bytes
+    width = spec.state_content_size_bytes
+    storage = torch.zeros(3, 3 * spec.page_size_bytes, dtype=torch.uint8)
+    manager = storage[:, spec.page_size_bytes : 2 * spec.page_size_bytes].view(
+        3, 1, block_size, width
+    )
+    pages_per_block = block_size // kernel_size
+    group = AttentionGroup(
+        backend.SdsaAttentionBackend,
+        ["core"],
+        spec,
+        0,
+        kernel_block_size=kernel_size,
+        kernel_block_table=torch.empty(1, 1, 2 * pages_per_block, dtype=torch.int32),
+        kernel_block_offsets=torch.arange(pages_per_block, dtype=torch.int32),
+    )
+    pages = group.map_kv_cache_to_kernel_blocks(manager)
+    table = group.map_to_kernel_block_table(torch.tensor([[2, 1]], dtype=torch.int32))
+    assert pages.is_contiguous() and group.kernel_block_stride == 3 * pages_per_block
+    pages[table[0], 0, 0, 0] = 31
+    assert manager[1:, 0, ::kernel_size, 0].eq(31).all()
+    assert torch.equal(group.map_kv_cache_to_manager_blocks(pages, 3), manager)
+    assert storage[:, : spec.page_size_bytes].eq(0).all()
 
 
 def layer_configs(block_size: int) -> dict:

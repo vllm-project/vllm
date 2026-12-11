@@ -59,8 +59,22 @@ def test_matches_a_per_expert_reference(dtype, top_k, shared_size, bias_space):
         # Otherwise this case would not tell the two spaces apart.
         score_ids = (scores + bias).topk(top_k).indices
         assert not torch.equal(ids.sort(-1).values, score_ids.sort(-1).values)
+    torch.testing.assert_close(
+        moe(routed, shared),
+        reference(
+            moe, config, routed, shared, ids, experts.w13_weight, experts.w2_weight
+        ),
+        atol=2e-3 if dtype == torch.bfloat16 else 2e-6,
+        rtol=2e-2 if dtype == torch.bfloat16 else 2e-5,
+    )
+
+
+def reference(moe, config, routed, shared, ids, w13, w2):
+    """The MoE output for the selected experts `ids`, one expert at a time."""
+    dtype = routed.dtype
+    scores = F.linear(routed.float(), moe.gate.weight.float()).sigmoid()
     weights = scores.gather(1, ids)
-    if top_k > 1:
+    if ids.shape[1] > 1:
         weights /= weights.sum(-1, keepdim=True) + 1e-20
     weights *= config.routed_scaling_factor
     clamp = config.activation_clamp_value
@@ -68,29 +82,23 @@ def test_matches_a_per_expert_reference(dtype, top_k, shared_size, bias_space):
     expected = torch.zeros_like(latent, dtype=torch.float32)
     for expert in range(config.n_routed_experts):
         token, slot = torch.where(ids == expert)
-        hidden = F.linear(latent[token], experts.w13_weight[expert])
+        hidden = F.linear(latent[token], w13[expert])
         hidden = (clamp * torch.tanh(hidden.float() / clamp)).to(dtype)
         hidden = (hidden.relu().square().float() * weights[token, slot, None]).to(dtype)
-        expected[token] += F.linear(hidden, experts.w2_weight[expert]).float()
+        expected[token] += F.linear(hidden, w2[expert]).float()
     expected = expected.to(dtype).float()
     expected *= torch.rsqrt(
         expected.square().mean(-1, keepdim=True) + config.rms_norm_eps
     )
     expected = expected.to(dtype) * moe.fc2_norm.weight
     expected = F.linear(expected, moe.fc2_latent_proj.weight)
-    if shared_size is not None:
+    if moe.shared_experts is not None:
         hidden = F.linear(shared, moe.shared_experts.up_proj.weight)
         hidden = (clamp * torch.tanh(hidden.float() / clamp)).to(dtype)
         expected += F.linear(
             hidden.relu().square(), moe.shared_experts.down_proj.weight
         )
-
-    torch.testing.assert_close(
-        moe(routed, shared),
-        expected,
-        atol=2e-3 if dtype == torch.bfloat16 else 2e-6,
-        rtol=2e-2 if dtype == torch.bfloat16 else 2e-5,
-    )
+    return expected
 
 
 @pytest.mark.parametrize("layerwise", [False, True], ids=["cold", "layerwise"])
@@ -126,6 +134,61 @@ def test_loads_packed_experts_and_router_bias(layerwise):
         finalize_layerwise_reload(experts, get_current_vllm_config().model_config)
     for name, param in moe.named_parameters():
         torch.testing.assert_close(param, weights[name], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    current_platform.is_device_capability_family(100),
+    reason="SM10x runs the NVFP4 experts on FlashInfer's CuTe-DSL MoE",
+)
+def test_nvfp4_marlin_experts_match_the_dequantized_reference():
+    """W4A16 NVFP4 experts below SM10x: the clamp, the routing weight before the
+    down projection, and no activation scale folded into the weights."""
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+
+    quant = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True,
+        exclude_modules=["*.fc1_latent_proj", "*.fc2_latent_proj"],
+    )
+    config = make_config(
+        hidden_size=256,
+        moe_latent_size=256,
+        moe_intermediate_size=512,
+        moe_shared_expert_intermediate_size=None,
+    )
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+        moe = NemotronShortcutMoE(config, quant_config=quant, prefix="moe")
+    torch.manual_seed(0)
+    for param in moe.parameters():
+        if param.dtype in (torch.bfloat16, torch.float32):
+            param.data.uniform_(-0.1, 0.1)
+    experts = moe.experts.routed_experts
+    # Global scales that put the up projection's output around the clamp.
+    for name, global_scale in (("w13", 0.02), ("w2", 0.01)):
+        getattr(experts, f"{name}_weight").random_(256)
+        weight_scale = getattr(experts, f"{name}_weight_scale")
+        weight_scale.copy_(
+            torch.empty_like(weight_scale, dtype=torch.float32).uniform_(0.5, 2)
+        )
+        getattr(experts, f"{name}_weight_scale_2").fill_(global_scale)
+        getattr(experts, f"{name}_input_scale").fill_(0.25)
+    w13, w2 = (
+        torch.cat(parts)
+        for parts in zip(
+            *(chunk[1:] for chunk in experts.quant_method.dequantize_weight(experts))
+        )
+    )
+    experts.quant_method.process_weights_after_loading(experts)
+    routed = torch.randn(7, config.hidden_size, device="cuda", dtype=torch.bfloat16) * 3
+    logits = F.linear(routed.float(), moe.gate.weight.float())
+    bias = moe.gate.e_score_correction_bias
+    ids = (logits.sigmoid() + bias).topk(config.num_experts_per_tok).indices
+
+    torch.testing.assert_close(
+        moe(routed, routed),
+        reference(moe, config, routed, routed, ids, w13, w2),
+        atol=2e-3,
+        rtol=2e-2,
+    )
 
 
 @pytest.mark.skipif(
