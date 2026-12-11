@@ -750,7 +750,15 @@ class HeadLayout(NamedTuple):
         ) or (self.token_stride == hb and self.head_stride == self.num_tokens * hb)
 
     def to_wire(self) -> list[int]:
-        return [*self[:6], *self.plane_offsets]
+        return [
+            self.num_heads,
+            self.num_tokens,
+            self.head_bytes,
+            self.block_stride,
+            self.head_stride,
+            self.token_stride,
+            *self.plane_offsets,
+        ]
 
     @classmethod
     def from_wire(cls, values: list[int]) -> "HeadLayout":
@@ -1021,7 +1029,12 @@ class MambaStateLayout(NamedTuple):
     conv_proj_bytes: tuple[int, ...]
 
     def to_wire(self) -> list[int]:
-        return [*self[:3], *self.conv_proj_bytes]
+        return [
+            self.conv_slot_stride,
+            self.ssm_slot_stride,
+            self.ssm_bytes,
+            *self.conv_proj_bytes,
+        ]
 
     @classmethod
     def from_wire(cls, values: list[int]) -> "MambaStateLayout":

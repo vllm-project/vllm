@@ -3362,12 +3362,10 @@ class NixlBaseConnectorWorker:
         self._has_agent = True
         engine_id = self.kv_transfer_config.engine_id
         assert engine_id is not None
-        local_state: tuple[dict[EngineId, Any], ...] = (
-            self.kv_caches_base_addr,
-            self.dst_num_blocks,
+        self.kv_caches_base_addr[engine_id] = self.kv_caches_base_addr.pop(
+            self.engine_id
         )
-        for state in local_state:
-            state[engine_id] = state.pop(self.engine_id)
+        self.dst_num_blocks[engine_id] = self.dst_num_blocks.pop(self.engine_id)
         if self.transfer_topo is not None:
             self.transfer_topo.engine_id = engine_id
         self.engine_id = engine_id

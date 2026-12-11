@@ -348,8 +348,8 @@ class MooncakeStoreScheduler:
         for request in scheduler_output.scheduled_new_reqs:
             load_spec = self.load_specs.pop(request.req_id, None)
             assert request.req_id in self._unfinished_requests
-            request_tuple = self._unfinished_requests.get(request.req_id)
-            request_real = request_tuple[0]  # type: ignore[index]
+            request_tuple = self._unfinished_requests[request.req_id]
+            request_real = request_tuple[0]
             # Scheduled spec-decode drafts are not tokens yet; count only real
             # tokens, as the cached branch does by slicing all_token_ids.
             num_tokens_to_compute = min(
