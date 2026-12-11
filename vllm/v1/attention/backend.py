@@ -850,6 +850,8 @@ class AttentionImplBase(ABC, Generic[T]):
     # TODO add support to more backends:
     # https://github.com/vllm-project/vllm/issues/25584
     supports_quant_query_input: bool = False
+    # Also pass the original query when this backend needs both representations.
+    requires_unquantized_query: bool = False
 
     dcp_world_size: int
     dcp_rank: int
@@ -1182,7 +1184,7 @@ def subclass_attention_backend_with_overrides(
     attention_backend_cls: type[AttentionBackend],
     overrides: dict[str, Any],
 ) -> type[AttentionBackend]:
-    name: str = name_prefix + attention_backend_cls.__name__  # type: ignore
+    name: str = name_prefix + attention_backend_cls.__name__
     # Keep the identity of the underlying class: attention groups are keyed by
     # `full_cls_name()`, so two backends of the same name from different
     # modules must not share one group.
