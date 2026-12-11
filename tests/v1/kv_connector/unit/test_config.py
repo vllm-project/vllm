@@ -234,6 +234,8 @@ def test_kv_connectors_opt_in_to_process_checkpoints(
         ("MoRIIOConnector", "kv_both", True),
         ("MooncakeConnector", "kv_consumer", False),
         ("MooncakeConnector", "kv_both", True),
+        ("NixlConnector", "kv_both", False),
+        ("NixlPushConnector", "kv_both", False),
     ],
 )
 def test_kv_connector_layerwise_hook_requirement(connector, role, expected):
@@ -243,7 +245,8 @@ def test_kv_connector_layerwise_hook_requirement(connector, role, expected):
 
 
 @pytest.mark.parametrize(
-    "connector", [None, "SimpleCPUOffloadConnector", "OffloadingConnector"]
+    "connector",
+    [None, "SimpleCPUOffloadConnector", "OffloadingConnector", "NixlConnector"],
 )
 def test_fused_decode_accepts_step_level_connectors(connector):
     config = _build_config(kv_connector=connector)
