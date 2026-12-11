@@ -191,6 +191,7 @@ from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
 )
+from vllm.v1.worker.gpu.spec_decode.vocab_sharded_verify import VocabShardedVerifier
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.gpu.ubatch_utils import (
@@ -366,6 +367,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.sampler: Sampler | None = None
         self.rejection_sampler: RejectionSampler | None = None
         self.batch_sharder: BatchSharder | None = None
+        self.vocab_sharded_verifier: VocabShardedVerifier | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
         self.cudagraph_manager: ModelCudaGraphManager | None = None
@@ -567,6 +569,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.vllm_config.watermark_config
                     ),
                 )
+            if (
+                self.speculative_config is not None
+                and self.speculative_config.vocab_sharded_verification
+            ):
+                with self.jit_warmup_registry.activate():
+                    self.vocab_sharded_verifier = VocabShardedVerifier.create(
+                        self.model,
+                        self.sampler,
+                        self.rejection_sampler,
+                        self.speculator,
+                        self.model_config.get_hidden_size(),
+                        self.vocab_size,
+                        self.dtype,
+                        self.device,
+                    )
             self.prompt_logprobs_worker = PromptLogprobsWorker(
                 self.max_num_reqs,
                 self.device,
@@ -1750,6 +1767,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        if self.vocab_sharded_verifier is not None:
+            assert self.speculator is not None
+            output = self.vocab_sharded_verifier(
+                hidden_states,
+                input_batch,
+                grammar_output,
+                self.speculator.draft_logits,
+            )
+            if output is not None:
+                return output, output.num_sampled, output.num_rejected
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:

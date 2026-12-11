@@ -131,6 +131,12 @@ class DraftLogitsCache:
             self.inverse_row_mapping = torch.full(
                 (num_rows,), -1, dtype=torch.int32, device=device
             )
+        # (start, end, shard width) when verification reads only this TP
+        # rank's vocabulary columns [start, end) (vocab-sharded verification).
+        # A drafter that then writes only those columns sets vocab_shard_only;
+        # steps verified on full rows first gather them (gather_draft_logits).
+        self.vocab_shard: tuple[int, int, int] | None = None
+        self.vocab_shard_only = False
         # [num_rows, num_steps, vocab_size]
         self.values = torch.full(
             (num_rows, num_steps, vocab_size), fill, dtype=dtype, device=device

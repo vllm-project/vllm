@@ -396,7 +396,11 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
         ):
             self.sample_sequential = fused_markov.sample_sequential  # type: ignore[assignment]
         if use_fused_markov_sampling(vllm_config):
-            fused = MuseSparkFusedMarkov(self)
+            # With --monokernel, these launches draft only on vocabulary shards;
+            # otherwise the monokernel's Markov hook drafts.
+            fused = MuseSparkFusedMarkov(
+                self, fallback=getattr(self, "sample_sequential", None)
+            )
             self.sample_sequential = fused.sample  # type: ignore[assignment]
 
     def forward(  # type: ignore[override]
@@ -424,6 +428,13 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
         # Identical full-vocabulary heads may be shared with an FP32 target head.
         return self.logits_processor(
             self.lm_head, hidden_states.to(self.lm_head.params_dtype)
+        )
+
+    def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This TP rank's vocabulary shard of compute_draft_logits, not
+        gathered."""
+        return self.logits_processor(
+            self.lm_head, hidden_states.to(self.lm_head.params_dtype), skip_gather=True
         )
 
     def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:

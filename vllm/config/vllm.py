@@ -2315,6 +2315,7 @@ class VllmConfig:
 
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
+        self._validate_vocab_sharded_verification()
         self._validate_adaptive_verification()
         self._validate_kv_checksum()
 
@@ -3712,6 +3713,38 @@ class VllmConfig:
                 "Batch-sharded sampling was explicitly enabled via "
                 "the --enable-batch-sharded-sampling flag, but is not supported "
                 "in this configuration for the following reason(s): "
+                f"{'; '.join(blockers)}."
+            )
+
+    def _validate_vocab_sharded_verification(self) -> None:
+        """Validate `vocab_sharded_verification` against the rest of the config."""
+        spec = self.speculative_config
+        if spec is None or not spec.vocab_sharded_verification:
+            return
+        parallel, model = self.parallel_config, self.model_config
+        assert model is not None
+        checks = {
+            "tensor_parallel_size is 1": parallel.tensor_parallel_size == 1,
+            "batch-sharded sampling is enabled": parallel.enable_batch_sharded_sampling,
+            "prefill context parallelism is enabled": (
+                parallel.prefill_context_parallel_size > 1
+            ),
+            "block verification is enabled": spec.rejection_sample_method == "block",
+            "FLy (or its synthetic cost overlay) is configured": (
+                spec.rejection_sample_method != "standard"
+                and spec.fly_window_size is not None
+            ),
+            "adaptive verification is enabled": spec.enable_adaptive_verification,
+            "watermarking is configured": self.watermark_config is not None,
+            "use_fp64_gumbel is set": model.use_fp64_gumbel,
+            "enable_trace_replay is set": model.enable_trace_replay,
+            "return_sampling_mask is set": model.return_sampling_mask,
+            "masked_token_ids is set": bool(model.masked_token_ids),
+            "VLLM_COMPUTE_NANS_IN_LOGITS is set": envs.VLLM_COMPUTE_NANS_IN_LOGITS,
+        }
+        if blockers := [reason for reason, blocked in checks.items() if blocked]:
+            raise ValueError(
+                "vocab_sharded_verification is not supported in this configuration: "
                 f"{'; '.join(blockers)}."
             )
 
