@@ -583,14 +583,20 @@ def _normalize_image_array(image: np.ndarray) -> np.ndarray:
 
 
 def _normalize_torch_image(image: torch.Tensor) -> torch.Tensor:
-    """Convert a CPU uint8 image tensor to RGB, matching PIL and ndarray.
+    """Convert a CPU uint8 HWC image tensor to RGB, matching PIL and ndarray.
 
     Device tensors are left alone: the parser does not move data between
-    devices, and converting them would require a D2H copy.
+    devices, and converting them would require a D2H copy. CHW tensors
+    (leading dimension in {1, 3, 4}) are also left alone so narrow CHW
+    images (width in {1, 2, 4}) are not misclassified as HWC channels.
     """
     if image.device.type != "cpu" or image.dtype != torch.uint8:
         return image
-    if image.ndim != 3 or image.shape[2] not in (1, 2, 4):
+    if (
+        image.ndim != 3
+        or image.shape[0] in (1, 3, 4)
+        or image.shape[2] not in (1, 2, 4)
+    ):
         return image
     return torch.from_numpy(_normalize_image_array(image.detach().numpy()))
 
