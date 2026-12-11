@@ -483,21 +483,13 @@ class KimiVLForConditionalGeneration(
             patch_size = (patch_size, patch_size)
 
         total_patches = sum(h * w for h, w in grid_hws_list)
-        pixel_shape = (total_patches, 3, *patch_size)
-        if self.vision_tower.patch_embed.input_norm.input_dtype == torch.uint8:
-            dummy_pixel_values = torch.randint(
-                0,
-                256,
-                pixel_shape,
-                device=device,
-                dtype=torch.uint8,
-            )
-        else:
-            dummy_pixel_values = torch.randn(
-                pixel_shape,
-                device=device,
-                dtype=dtype,
-            )
+        dummy_pixel_values = torch.zeros(
+            total_patches,
+            3,
+            *patch_size,
+            device=device,
+            dtype=self.vision_tower.patch_embed.input_norm.input_dtype or dtype,
+        )
 
         buffers = self.vision_tower.prepare_encoder_metadata(
             grid_hws_list,
