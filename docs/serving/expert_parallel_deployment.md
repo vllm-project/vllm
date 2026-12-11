@@ -590,6 +590,25 @@ report `unhealthy`. Include the original rank IDs in `removed_dp_ranks`. If the
 removed rank hosted the DP store, also provide a reachable surviving
 `dp_master_ip` and a free `dp_store_port`.
 
+Every entry in the `engines` list of the status response also reports the DP
+membership. `initial_dp_size` is the number of DP rank IDs (`0` to
+`initial_dp_size - 1`) that `removed_dp_ranks` refers to; `scale_down` never
+changes it. `removed_dp_ranks` lists, in ascending order, the DP rank IDs that
+successful `scale_down` rounds have removed so far. It is `[]` before the first
+one. These are DP rank IDs; the `mask` of an `unhealthy` entry is indexed by EP
+rank instead. An engine adds a round's ranks only after the round succeeds, so
+the list only grows, and the longest list that any engine reports is the current
+one. Removed, `dead`, or still recovering engines may report an older list. If
+two lists are not nested, or two entries report different `initial_dp_size`
+values, the engines disagree about membership. A rank missing from the list has
+not been removed so far; a queued or running `scale_down` may still remove it.
+An elastic EP resize does not update these fields. Older vLLM versions omit both
+fields. For example, after rank 0 of 4 is removed, rank 1 reports:
+
+```json
+{"id": 1, "status": "healthy", "removed_dp_ranks": [0], "initial_dp_size": 4}
+```
+
 If the orchestrator detects a failure before idle engines do, send `pause` to
 every surviving engine first, then wait for all of them to report `unhealthy`
 before sending `retry` or `scale_down`. Pause stops request admission and enters

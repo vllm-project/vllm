@@ -293,8 +293,13 @@ class EngineCoreSentinel:
                 self._push_status()
 
     def _push_status(self, mask: list[int] | None = None):
-        """Push current health to the client so it can refresh its cache."""
-        payload = {"id": self.engine_index, "status": self.status_type.name.lower()}
+        """Push current health and DP membership so the client can refresh its cache."""
+        payload = {
+            "id": self.engine_index,
+            "status": self.status_type.name.lower(),
+            "removed_dp_ranks": sorted(int(rank) for rank in self._dead_dp_ranks),
+            "initial_dp_size": self._initial_dp_size,
+        }
         if self.status_type == EngineStatusType.UNHEALTHY:
             payload["fault_info"] = self.fault_info
             if mask is not None:
@@ -390,7 +395,8 @@ class EngineCoreSentinel:
         self._prepare_round(ft_request, dead_ranks=new_dead)
         self._recover_and_vote(ft_request, terminal=True)
         # Commit the dead set only after the full recovery succeeded.
-        self._dead_dp_ranks = new_dead
+        with self._status_lock:
+            self._dead_dp_ranks = new_dead
         # Wake idle survivors without disturbing a generation pause.
         engine = cast("DPEngineCoreProc", self.engine)
         if not engine.ignore_start_dp_wave:

@@ -1235,8 +1235,14 @@ class AsyncMPClient(MPClient):
         # locally-cached engine status
         self._engine_status: dict[int, dict] = {}
         if self.vllm_config.parallel_config.enable_fault_tolerance:
+            dp_size = self.vllm_config.parallel_config.data_parallel_size
             self._engine_status = {
-                rank: {"id": rank, "status": "healthy"}
+                rank: {
+                    "id": rank,
+                    "status": "healthy",
+                    "removed_dp_ranks": [],
+                    "initial_dp_size": dp_size,
+                }
                 for rank in self.engine_ranks_managed
             }
         try:
