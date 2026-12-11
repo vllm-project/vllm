@@ -331,8 +331,11 @@ def test_vllm_packed_writer_to_qmul(dim, layout):
 
 @pytest.mark.parametrize("page_stride", [2 * 64 * 128, 2 * 64 * 200])
 def test_staged_mixed_batch_graph(page_stride):
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("requires SM103a")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires SM100a or SM103a")
     pytest.importorskip("flashinfer.attention.mixed_kv")
     from vllm.v1.attention.ops.flashinfer_mixed_kv_prefill import maybe_staged_prefill
 
@@ -393,8 +396,11 @@ def test_staged_mixed_batch_graph(page_stride):
 
 
 def test_wide_staged_prefill_uses_only_safe_host_bound():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
-        pytest.skip("requires SM103")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires SM100a or SM103a")
     from vllm.v1.attention.ops.flashinfer_mixed_kv_prefill import maybe_staged_prefill
 
     dev, fp8 = "cuda", torch.float8_e4m3fn
