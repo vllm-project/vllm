@@ -187,8 +187,8 @@ class ErgoGlobalAttnKernel:
         warp = cute.arch.warp_idx()
         lane = cute.arch.lane_idx()
 
-        multi = seq_lens.shape[0] > 1
-        if const_expr(multi):
+        MULTI_REQS = seq_lens.shape[0] > 1
+        if const_expr(MULTI_REQS):
             req, first_cta, num_ctas, seq_len = self._split(seq_lens, cta_idx)
         else:
             req, first_cta, num_ctas = Int32(0), Int32(0), Int32(self.num_ctas)
@@ -196,7 +196,7 @@ class ErgoGlobalAttnKernel:
         total_tiles = (seq_len + TILE - 1) // TILE
         cta = cta_idx - first_cta
         active = total_tiles
-        if const_expr(multi):
+        if const_expr(MULTI_REQS):
             active = cutlass.min(num_ctas, total_tiles)
         # Every active CTA has at least one tile; the rest exit (an exiting CTA
         # counts as a PDL trigger).
@@ -337,7 +337,7 @@ class ErgoGlobalAttnKernel:
             cute.arch.griddepcontrol_wait()
             # The merge's table entry, after the wait: the previous launch's
             # merge may still be reading the table.
-            if const_expr(multi):  # noqa: SIM102
+            if const_expr(MULTI_REQS):  # noqa: SIM102
                 if (cta == Int32(0)) & (thread_idx == Int32(0)):
                     meta = self._meta(workspace)
                     meta[0, req] = first_cta
@@ -448,8 +448,8 @@ class ErgoGlobalAttnKernel:
         # 0.4-0.9 us faster per layer than triggering after the wait or at the end.
         cute.arch.griddepcontrol_launch_dependents()
         cute.arch.griddepcontrol_wait()
-        multi = seq_lens.shape[0] > 1
-        if const_expr(multi):
+        MULTI_REQS = seq_lens.shape[0] > 1
+        if const_expr(MULTI_REQS):
             meta = self._meta(workspace)
             first_cta = meta[0, req]
             # An empty request has no CTA to write its entry.
@@ -514,7 +514,7 @@ class ErgoGlobalAttnKernel:
                 tot > Float32(0.0), cute.arch.rcp_approx(tot) * v_scale, Float32(0.0)
             )
             token = row // HEADS
-            if const_expr(multi):
+            if const_expr(MULTI_REQS):
                 token += req * Int32(self.q_tokens)
             head = row % HEADS
             dst = cute.local_tile(
