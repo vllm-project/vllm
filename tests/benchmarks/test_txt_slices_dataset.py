@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
@@ -66,3 +67,31 @@ def test_create_txt_slices_jsonl(
 
     assert len(samples) == 10
     assert all(sample.expected_output_len == 10 for sample in samples)
+
+
+@pytest.mark.benchmark
+def test_txt_slices_stops_at_write_error(
+    hf_tokenizer: PreTrainedTokenizerBase, tmp_path: Path
+) -> None:
+    txt_path = tmp_path / "input.txt"
+    jsonl_path = tmp_path / "output.jsonl"
+    txt_path.write_text(text_content)
+    jsonl_path.write_bytes(b"previous dataset\n")
+
+    # The second prompt cannot be written as UTF-8.
+    prompts = ["valid", "\ud800", AssertionError("Decoded past the write error")]
+    with (
+        patch.object(type(hf_tokenizer), "decode", side_effect=prompts),
+        pytest.raises(UnicodeEncodeError),
+    ):
+        create_txt_slices_jsonl(
+            input_path=str(txt_path),
+            output_path=str(jsonl_path),
+            tokenizer_name="openai-community/gpt2",
+            num_prompts=3,
+            input_len=10,
+            output_len=10,
+        )
+
+    assert jsonl_path.read_bytes() == b"previous dataset\n"
+    assert set(tmp_path.iterdir()) == {txt_path, jsonl_path}

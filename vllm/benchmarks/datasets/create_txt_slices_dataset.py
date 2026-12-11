@@ -39,6 +39,7 @@ from transformers import AutoTokenizer
 
 from vllm.benchmarks.datasets.utils import RangeRatio, get_sampling_params
 from vllm.utils.argparse_utils import FlexibleArgumentParser
+from vllm.utils.file_utils import atomic_writer
 
 logger = logging.getLogger(__name__)
 
@@ -92,30 +93,22 @@ def create_txt_slices_jsonl(
 
     num_available_tokens = len(token_ids)
 
-    records: list[dict[str, object]] = []
-    for i in range(num_prompts):
-        req_input_len = int(input_lens[i])
-        req_output_len = int(output_lens[i])
+    with atomic_writer(output_path, encoding="utf-8") as f:
+        for i in range(num_prompts):
+            req_input_len = int(input_lens[i])
+            req_output_len = int(output_lens[i])
 
-        # Randomly select a start position and slice with cycling
-        start_pos = rng_py.randint(0, num_available_tokens - 1)
-        prompt_token_ids = [
-            token_ids[(start_pos + j) % num_available_tokens]
-            for j in range(req_input_len)
-        ]
-        prompt = tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
-
-        records.append({"prompt": prompt, "output_tokens": req_output_len})
-
-    with open(output_path, "w", encoding="utf-8") as f:
-        for record in records:
+            # Randomly select a start position and slice with cycling
+            start_pos = rng_py.randint(0, num_available_tokens - 1)
+            prompt_token_ids = [
+                token_ids[(start_pos + j) % num_available_tokens]
+                for j in range(req_input_len)
+            ]
+            prompt = tokenizer.decode(prompt_token_ids, skip_special_tokens=False)
+            record = {"prompt": prompt, "output_tokens": req_output_len}
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    logger.info(
-        "Wrote %d prompts to %s",
-        len(records),
-        output_path,
-    )
+    logger.info("Wrote %d prompts to %s", num_prompts, output_path)
 
 
 def main(argv: list[str] | None = None) -> None:
