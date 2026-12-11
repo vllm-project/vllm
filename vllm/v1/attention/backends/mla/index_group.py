@@ -252,11 +252,14 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
             )
         host_block_table = cache.host_block_table
         assert host_block_table is not None
+        # The host table holds manager blocks, and the hot cache is laid out in
+        # them too, so resolve in the hot cache's block size. That is the metadata
+        # block size unless the kernel splits manager blocks into smaller pages.
         return cache.resolve_residency(
             req_id_per_token,
             block_table=host_block_table,
             logical_topk_indices=logical_topk_indices,
-            block_size=attn_metadata.block_size,
+            block_size=cache.runtime.hot.block_size,
             return_valid_counts=return_valid_counts,
             num_valid_rows=attn_metadata.query_start_loc[-1:],
         )

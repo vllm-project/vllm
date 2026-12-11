@@ -68,6 +68,7 @@ from .sdsa import (
 )
 from .sdsa.sdsa_cache import (
     SDSA_LAYER_TYPES,
+    hisparse_state_group_layers,
     packed_sdsa_block_size,
 )
 
@@ -650,8 +651,6 @@ def check_supported(vllm_config: VllmConfig) -> None:
             "ReplaySSM is not supported: the GDP verify kernel writes one state "
             "slot per draft token"
         )
-    if vllm_config.attention_config.hisparse_config is not None:
-        reasons.append("HiSparse is not supported yet")
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
         # `packed_sdsa_block_size` sizes the block for the whole model's row;
         # a stage's row holds only its own layers.
@@ -863,6 +862,12 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid):
         return packed_sdsa_block_size(
             vllm_config, attn_page_size_1_token, mamba_page_size, alignment
         )
+
+    @classmethod
+    def get_hisparse_state_group_layers(
+        cls, vllm_config: VllmConfig, num_sparse_layers: int
+    ) -> int:
+        return hisparse_state_group_layers(vllm_config, num_sparse_layers)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return load_nemotron_shortcut_weights(
