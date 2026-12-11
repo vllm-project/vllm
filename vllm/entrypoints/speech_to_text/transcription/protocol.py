@@ -175,6 +175,9 @@ class TranscriptionRequest(OpenAIBaseModel):
     frequency_penalty: float | None = 0.0
     """The frequency penalty to use for sampling."""
 
+    no_repeat_ngram_size: int | None = Field(default=None, ge=0, lt=2**31)
+    """Block repeated token n-grams during decoding. Zero disables blocking."""
+
     repetition_penalty: float | None = None
     """The repetition penalty to use for sampling."""
 
@@ -274,6 +277,12 @@ class TranscriptionRequest(OpenAIBaseModel):
                 self._DEFAULT_SAMPLING_PARAMS["repetition_penalty"],
             )
 
+        extra_args = self.vllm_xargs
+        if self.no_repeat_ngram_size is not None:
+            extra_args = (extra_args or {}) | {
+                "no_repeat_ngram_size": self.no_repeat_ngram_size
+            }
+
         return SamplingParams.from_optional(
             temperature=temperature,
             watermarking=self.watermarking,
@@ -289,7 +298,7 @@ class TranscriptionRequest(OpenAIBaseModel):
             output_kind=RequestOutputKind.DELTA
             if self.stream
             else RequestOutputKind.FINAL_ONLY,
-            extra_args=self.vllm_xargs,
+            extra_args=extra_args,
             skip_clone=True,  # Created fresh per request, safe to skip clone
         )
 
