@@ -63,6 +63,12 @@ Here, each item is appended to the query to form prompts like `"Is this city the
     }
     ```
 
+## Request priority
+
+With `--scheduling-policy priority`, use the `X-Vllm-Priority` header to
+override the JSON body's `priority` for every item in a request. The header
+accepts signed 32-bit integers. Lower values are scheduled first.
+
 ## Cache salting
 
 The optional `cache_salt` request field is applied to every item's prompt. With
