@@ -468,8 +468,8 @@ def _prefill_logits(
         k_cache.dtype == torch.float8_e4m3fn
         and q.shape[1:] == (4, 128)
         and k_cache.shape[1:3] == (400, 1)
-        and 1 <= num_queries <= 4096
-        and 1 <= page_table.shape[0] <= 2
+        and 1 <= num_queries <= 8192
+        and 1 <= page_table.shape[0] <= 8
         and _is_h20()
     )
     if h20_fp8:

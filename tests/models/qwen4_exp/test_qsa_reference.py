@@ -3091,13 +3091,14 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
 
 
 @requires_qsa_kernels
-@pytest.mark.parametrize("num_requests", [1, 2])
+@pytest.mark.parametrize("num_requests", [1, 2, 8])
 @pytest.mark.parametrize("query_offset", [0, 1])
 def test_qsa_fp8_indexer_h20_tiling_keeps_visible_tails(
     num_requests: int, query_offset: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The H20 scorer tiling stores every row's alignment tail and handles
-    offset windows. The H20 tiling is forced so CI covers it on other GPUs."""
+    offset windows and batches of up to eight requests. The H20 tiling is
+    forced so CI covers it on other GPUs."""
     if not current_platform.has_device_capability(89):
         pytest.skip("Native FP8 pointers require sm_89 or newer")
     monkeypatch.setattr(qsa_indexer_ops, "_is_h20", lambda: True)
@@ -3110,7 +3111,7 @@ def test_qsa_fp8_indexer_h20_tiling_keeps_visible_tails(
     table = torch.arange(num_requests * 2, device="cuda", dtype=torch.int32).view(
         num_requests, 2
     )
-    starts = [0, rows] if num_requests == 1 else [0, 5, rows]
+    starts = [min(i * 2, rows) for i in range(num_requests)] + [rows]
     query_start_loc = torch.tensor(starts, device="cuda", dtype=torch.int32)
     visible = torch.tensor(
         [0, 7, 8, 9, 17, 31, 32, 33, 399, 400, 401, 511, 512, 513, 798, 799, 800],
@@ -3133,7 +3134,7 @@ def test_qsa_fp8_indexer_h20_tiling_keeps_visible_tails(
     )
     expected = torch.full_like(actual, torch.nan)
     for row in range(query_offset, rows):
-        request = int(num_requests == 2 and row >= 5)
+        request = min(row // 2, num_requests - 1)
         keys = cache[table[request].long(), :, 0].reshape(width, 128).float()
         scores = (q[row].float() @ keys.T).clamp_min(0).sum(0)
         live = int(visible[row])
