@@ -294,3 +294,67 @@ def test_fa4_hd256_varlen_with_paged_kv(
         soft_cap=soft_cap,
     )
     torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(90),
+    reason="FA4 serves batch-invariant mode only on Hopper",
+)
+@pytest.mark.parametrize(
+    "head_size,num_heads,sliding_window",
+    [(256, (16, 8), 1024), (512, (16, 1), None)],
+)
+@pytest.mark.parametrize("target", [(1, 2000), (300, 1300)], ids=["decode", "chunk"])
+@torch.inference_mode()
+def test_fa4_sm90_batch_invariant(
+    head_size: int,
+    num_heads: tuple[int, int],
+    sliding_window: int | None,
+    target: tuple[int, int],
+) -> None:
+    """A request's rows must not change when other requests share its batch."""
+    if not is_fa_version_supported(4):
+        pytest.skip(f'FA4 unsupported: "{fa_version_unsupported_reason(4)}"')
+    torch.set_default_device("cuda")
+    set_random_seed(0)
+    block_size, num_blocks, dtype = 64, 1024, torch.bfloat16
+    num_query_heads, num_kv_heads = num_heads
+    window_size = (sliding_window - 1, 0) if sliding_window is not None else (-1, -1)
+    key_cache = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, dtype=dtype
+    )
+    value_cache = torch.randn_like(key_cache)
+    others = [(513, 513), (1, 37), (64, 4000)]
+    requests = {}
+    for i, (q_len, kv_len) in enumerate([target] + others):
+        q = torch.randn(q_len, num_query_heads, head_size, dtype=dtype)
+        pages = torch.arange(i * 70, i * 70 + 70, dtype=torch.int32)
+        requests[i] = (q, kv_len, pages)
+
+    def run(ids: list[int]) -> torch.Tensor:
+        qs = [requests[i][0] for i in ids]
+        q_lens = [q.shape[0] for q in qs]
+        kv_lens = [requests[i][1] for i in ids]
+        out = flash_attn_varlen_func(
+            q=torch.cat(qs),
+            k=key_cache,
+            v=value_cache,
+            cu_seqlens_q=torch.tensor([0] + q_lens, dtype=torch.int32).cumsum(
+                0, dtype=torch.int32
+            ),
+            seqused_k=torch.tensor(kv_lens, dtype=torch.int32),
+            max_seqlen_q=max(q_lens),
+            max_seqlen_k=max(kv_lens),
+            softmax_scale=head_size**-0.5,
+            causal=True,
+            window_size=list(window_size),
+            block_table=torch.stack([requests[i][2] for i in ids]),
+            num_splits=1,
+            fa_version=4,
+        )
+        start = sum(q_lens[: ids.index(0)])
+        return out[start : start + requests[0][0].shape[0]]
+
+    alone = run([0])
+    assert torch.equal(alone, run([0, 1, 2, 3]))
+    assert torch.equal(alone, run([3, 1, 0]))
