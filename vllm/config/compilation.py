@@ -174,15 +174,18 @@ class CUDAGraphMode(enum.Enum):
     FULL_AND_PIECEWISE = (FULL, PIECEWISE)
 
     def decode_mode(self) -> "CUDAGraphMode":
-        return CUDAGraphMode(self.value[0]) if self.separate_routine() else self
+        value = self.value
+        return CUDAGraphMode(value[0]) if isinstance(value, tuple) else self
 
     def mixed_mode(self) -> "CUDAGraphMode":
-        return CUDAGraphMode(self.value[1]) if self.separate_routine() else self
+        value = self.value
+        return CUDAGraphMode(value[1]) if isinstance(value, tuple) else self
 
     def has_mode(self, mode: "CUDAGraphMode") -> bool:
         assert not mode.separate_routine()
-        if self.separate_routine():
-            return mode.value in self.value
+        value = self.value
+        if isinstance(value, tuple):
+            return mode.value in value
         return self == mode
 
     def requires_piecewise_compilation(self) -> bool:
@@ -196,7 +199,8 @@ class CUDAGraphMode(enum.Enum):
         return self
 
     def max_cudagraph_mode(self) -> "CUDAGraphMode":
-        return CUDAGraphMode(max(self.value)) if self.separate_routine() else self
+        value = self.value
+        return CUDAGraphMode(max(value)) if isinstance(value, tuple) else self
 
     def has_full_cudagraphs(self) -> bool:
         return self.max_cudagraph_mode() == CUDAGraphMode.FULL
