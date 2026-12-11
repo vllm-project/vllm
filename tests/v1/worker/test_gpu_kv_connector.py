@@ -22,6 +22,7 @@ from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     KVConnectorOutput,
 )
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
@@ -206,27 +207,109 @@ def test_failed_output_keeps_kv_checksums(monkeypatch: pytest.MonkeyPatch):
     assert salvaged is not None and salvaged.kv_checksums == ["record"]
 
 
-def test_polling_disabled_when_kv_checksum_worker_active(
+def _checksum_connector(
+    monkeypatch: pytest.MonkeyPatch, *results: KVConnectorTransferResults
+) -> tuple[ActiveKVConnector, list[SimpleNamespace]]:
+    """A polling connector with a checksum worker that checksums finished loads,
+    and the fake copies of their checksums."""
+    worker = Mock(
+        post_forward=Mock(
+            side_effect=lambda results, _: Mock() if results.finished_recving else None
+        )
+    )
+    copies: list[SimpleNamespace] = []
+
+    def make_copy(*_args):
+        copies.append(SimpleNamespace(record=object(), copy_event=Mock()))
+        return copies[-1]
+
+    monkeypatch.setattr(kv_connector_module, "KVChecksumCopy", make_copy)
+    connector = _make_connector(monkeypatch, [], polls=True, checksum_worker=worker)
+    backend = connector.kv_connector
+    assert isinstance(backend, Mock)
+    backend.get_transfer_results.side_effect = [
+        *results,
+        *(KVConnectorTransferResults() for _ in range(8)),
+    ]
+    return connector, copies
+
+
+def test_polled_checksums_stay_with_their_loads(monkeypatch: pytest.MonkeyPatch):
+    """With KV checksums, polls pause while a step is bound, and a poll's
+    checksums are held with the loads it found for the latest step's output,
+    whose reader waits for their copy; an earlier pending output does not take
+    them."""
+    connector, copies = _checksum_connector(
+        monkeypatch,
+        KVConnectorTransferResults(),
+        KVConnectorTransferResults(finished_recving={"a"}),
+    )
+    earlier_take = connector.transfer_results_taker()
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    assert connector.next_poll_time() is None
+    take = connector.transfer_results_taker()
+    assert earlier_take is not None and take is not None
+    connector.post_forward(set())
+    assert connector.next_poll_time() is not None
+    connector.poll()
+
+    earlier = _empty_output()
+    earlier_take(earlier)
+    assert earlier.kv_connector_output == KVConnectorOutput()
+    output = _empty_output()
+    take(output)
+    assert output.kv_connector_output is not None
+    assert output.kv_connector_output.finished_recving == {"a"}
+    assert output.kv_connector_output.kv_checksums == [copies[0].record]
+    copies[0].copy_event.synchronize.assert_called_once()
+
+
+def test_failed_output_keeps_polled_checksums(monkeypatch: pytest.MonkeyPatch):
+    """The KV output salvaged from a step whose output fails carries the loads
+    held for it and their checksums, already copied to host memory."""
+    connector, copies = _checksum_connector(
+        monkeypatch,
+        KVConnectorTransferResults(finished_recving={"a"}),
+        KVConnectorTransferResults(finished_recving={"b"}),
+    )
+    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    failed_output = object.__new__(AsyncOutput)
+    failed_output.copy_event = Mock()
+    failed_output.copy_event.synchronize.side_effect = RuntimeError("bad step")
+    failed_output.take_kv_transfer_results = connector.transfer_results_taker()
+    failed_output.model_runner_output = _empty_output()
+    failed_output.model_runner_output.kv_connector_output = connector.post_forward(
+        set()
+    )
+    connector.poll()
+
+    with pytest.raises(RuntimeError, match="bad step"):
+        connector.add_kv_checksums(failed_output).get_output()
+    salvaged = failed_output.get_kv_connector_output()
+    assert salvaged is not None and salvaged.finished_recving == {"a", "b"}
+    assert salvaged.kv_checksums == [copy.record for copy in copies]
+    # Copies are ordered on one stream: the last covers the others.
+    copies[-1].copy_event.synchronize.assert_called_once_with()
+
+
+def test_no_forward_leaves_checksum_wait_to_output_reader(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Background transfer polling stays off when KV checksums are active so
-    finished loads are always checksummed on the main stream in post_forward."""
-    connector = _make_connector(
-        monkeypatch,
-        [],
-        polls=True,
-        checksum_worker=Mock(post_forward=Mock(return_value=None)),
+    """An output without GPU work, built on the model thread, takes its loads'
+    checksums without waiting for their copy: its reader waits instead."""
+    connector, copies = _checksum_connector(
+        monkeypatch, KVConnectorTransferResults(finished_recving={"a"})
     )
-    assert connector._polls is False
-    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-    assert connector.next_poll_time() is None
-    assert connector.transfer_results_taker() is None
-    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=False))
-    assert connector.next_poll_time() is None
-
-    connector = _make_connector(monkeypatch, [], polls=False)
-    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-    assert connector.next_poll_time() is None
+    output = connector.no_forward(
+        _scheduler_output(False, has_pending_kv_transfers=True)
+    )
+    copies[0].copy_event.synchronize.assert_not_called()
+    async_output = connector.add_kv_checksums(output)
+    assert isinstance(async_output, kv_connector_module.AsyncKVChecksumOutput)
+    kv_output = async_output.get_output().kv_connector_output
+    copies[0].copy_event.synchronize.assert_called_once()
+    assert kv_output is not None and kv_output.finished_recving == {"a"}
+    assert kv_output.kv_checksums == [copies[0].record]
 
 
 def test_held_results_go_to_next_output(monkeypatch: pytest.MonkeyPatch):
