@@ -608,9 +608,10 @@ def test_sparse_mla_v4_records(tokens, heads, splits, empty, window_only):
 
 
 def test_compressed_record_rope_rounding_boundary():
-    """Deterministic E2M1 midpoint regression: separate `mul.rn.f32` produces
-    exact 0.75 (byte 130), whereas contracting either RoPE multiply into FMA
-    produces 0.7499999403953552 (byte 129). Also checks sentinel preservation."""
+    """Deterministic E2M1 midpoint regression for `strict_rope=True` (used on
+    SM90 compact KV): separate `mul.rn.f32` produces exact 0.75 (byte 130),
+    whereas contracting either RoPE multiply into FMA produces
+    0.7499999403953552 (byte 129). Also checks sentinel preservation."""
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import quantize
 
     block_size, blocks, sentinel = 32, 2, 0xA5
@@ -642,6 +643,8 @@ def test_compressed_record_rope_rounding_boundary():
     assert int(expected[0, 230]) == 130
     want[37 // block_size, 37 % block_size] = expected
 
-    quantize.store_compressed_records(latent, positions, slots, cos_sin, 2, got)
+    quantize.store_compressed_records(
+        latent, positions, slots, cos_sin, 2, got, strict_rope=True
+    )
     assert int(got[37 // block_size, 37 % block_size, 230]) == 130
     torch.testing.assert_close(raw, want_raw, rtol=0, atol=0)

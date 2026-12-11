@@ -194,7 +194,7 @@ def test_sparse_mla_compact_records(heads):
     comp_pos = torch.arange(comp_tokens, device=DEVICE, dtype=torch.int64)
     comp_slots = torch.arange(comp_tokens, device=DEVICE, dtype=torch.int64)
     quantize.store_compressed_records(
-        comp_latent, comp_pos, comp_slots, cos_sin, 1, comp
+        comp_latent, comp_pos, comp_slots, cos_sin, 1, comp, strict_rope=True
     )
 
     swa_indices = torch.randint(
@@ -261,7 +261,9 @@ def test_dequantize_and_gather_k_cache_roundtrip(record_bytes):
         )
         decoded_all = reference.decode_mxfp8_record(cache.reshape(-1, 528))
     else:
-        quantize.store_compressed_records(kv, pos, slots, cos_sin, 1, cache)
+        quantize.store_compressed_records(
+            kv, pos, slots, cos_sin, 1, cache, strict_rope=True
+        )
         decoded_all = reference.decode_nvfp4_record(cache.reshape(-1, 288))
 
     seq_lens = torch.tensor([19, 77, 130], device=DEVICE, dtype=torch.int32)

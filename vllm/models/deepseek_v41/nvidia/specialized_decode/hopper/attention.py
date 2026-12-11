@@ -94,6 +94,8 @@ class HopperCompressor(AmpereCompressor):
     compact KV is active; delegates legacy 584-byte records to
     `DeepseekCompressor`. Shared by both decode and prefill."""
 
+    strict_rope: ClassVar[bool] = True
+
     def insert_cache(
         self,
         latent: torch.Tensor | None,
