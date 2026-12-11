@@ -55,9 +55,6 @@ impl SslArgs {
             || self.ssl_ca_certs.is_some()
             || self.ssl_cert_reqs != 0
             || self.ssl_ciphers.is_some();
-        if self.enable_ssl_refresh && !tls_requested {
-            tracing::warn!("--enable-ssl-refresh ignored: no TLS certificate configured");
-        }
         tls_requested.then(|| TlsConfig {
             cert_file: self.ssl_certfile.clone(),
             key_file: self.ssl_keyfile.clone(),
