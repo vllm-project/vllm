@@ -683,3 +683,93 @@ def test_streaming_multi_token_chunks_match_non_streaming(
         assert json.loads(streamed_args[index]) == json.loads(
             expected_call.function.arguments
         )
+
+
+def stream_delta_message_generator_text_chunks(
+    xlam_tool_parser: xLAMToolParser,
+    chunks: list[str],
+    request: ChatCompletionRequest | None = None,
+) -> Generator[DeltaMessage, None, None]:
+    """Feed the parser explicit text chunks, one per streaming invocation."""
+    previous_text = ""
+    for delta_text in chunks:
+        current_text = previous_text + delta_text
+        delta_message = xlam_tool_parser.extract_tool_calls_streaming(
+            previous_text,
+            current_text,
+            delta_text,
+            [],
+            [],
+            [],
+            request=request,
+        )
+        if delta_message:
+            yield delta_message
+        previous_text = current_text
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        # Chunking and payload from a PR #73628 review: the first call's
+        # arguments use compact JSON ({"a":1}).
+        [
+            '```json\n[{"name":"f","arguments":',
+            '{"a":1}',
+            "}",
+            ',{"name":"g","arguments":{"b":2}}]',
+            "\n",
+            "```",
+        ],
+        # Same shape, with a number whose raw text (1.50) also differs
+        # from its json.dumps serialization (1.5).
+        [
+            '```json\n[{"name":"f","arguments":',
+            '{"a":1.50}',
+            "}",
+            ',{"name":"g","arguments":{"b":2}}]',
+            "\n",
+            "```",
+        ],
+    ],
+)
+def test_streaming_parallel_raw_args_matching_parsed_values(xlam_tool_parser, chunks):
+    """Later tools must stream even if earlier arguments were sent raw.
+
+    Regression test: arguments first go out from the raw regex capture
+    (e.g. {"a":1}), but once the whole array parses, the parser compares
+    against json.dumps of the parsed arguments ({"a": 1}). The string
+    comparison never matched again, so the tool index stayed at 0 and
+    every later tool call was dropped.
+    """
+    request = ChatCompletionRequest(model=MODEL, messages=[])
+    model_output = "".join(chunks)
+
+    expected = xlam_tool_parser.extract_tool_calls(model_output, request)
+    assert expected.tools_called
+    assert len(expected.tool_calls) == 2
+
+    streamed_names: dict[int, str] = {}
+    streamed_args: dict[int, str] = {}
+    for delta in stream_delta_message_generator_text_chunks(
+        xlam_tool_parser, chunks, request
+    ):
+        if not delta.tool_calls:
+            continue
+        for tool_call in delta.tool_calls:
+            function = get_function_delta(tool_call)
+            if function.name:
+                streamed_names[tool_call.index] = function.name
+            if function.arguments:
+                streamed_args[tool_call.index] = (
+                    streamed_args.get(tool_call.index, "") + function.arguments
+                )
+
+    assert len(streamed_names) == len(expected.tool_calls)
+    for index, expected_call in enumerate(expected.tool_calls):
+        assert streamed_names[index] == expected_call.function.name
+        # The concatenated streamed arguments must parse to the same
+        # value as the non-streaming arguments
+        assert json.loads(streamed_args[index]) == json.loads(
+            expected_call.function.arguments
+        )

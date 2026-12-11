@@ -392,12 +392,29 @@ class xLAMToolParser(ToolParser):
                         pass
                 return tool_args
 
+            def args_values_equal(sent_args: str, tool_args: str) -> bool:
+                # The text already sent for a tool and the text extracted
+                # now can be two serializations of the same arguments:
+                # arguments first go out from the raw regex capture (e.g.
+                # {"a":1}), but once the whole array parses, args_text_for
+                # returns json.dumps of the parsed value ({"a": 1}).
+                # String equality and prefix checks then never match
+                # again, so compare the parsed values as well.
+                if sent_args == tool_args:
+                    return True
+                try:
+                    return json.loads(sent_args) == json.loads(tool_args)
+                except ValueError:
+                    return False
+
             def tool_complete(tool_idx: int) -> bool:
                 sent = self.streaming_state["sent_tools"][tool_idx]
                 if not sent["sent_name"] or not sent["sent_arguments"]:
                     return False
                 tool_args = args_text_for(tool_idx)
-                return tool_args is not None and sent["sent_arguments"] == tool_args
+                return tool_args is not None and args_values_equal(
+                    sent["sent_arguments"], tool_args
+                )
 
             def args_settled(tool_idx: int) -> bool:
                 # A tool's arguments can no longer grow once a later tool
@@ -541,6 +558,15 @@ class xLAMToolParser(ToolParser):
                             # invocation
                             break
                         continue
+                elif args_values_equal(sent_args, args_text):
+                    # This tool's arguments already went out in full,
+                    # just under the other serialization (raw capture vs
+                    # json.dumps of the parsed array), so there is no
+                    # text diff to send. Move on to the next tool instead
+                    # of stalling here; the loop head advances the index.
+                    if current_idx < tool_count - 1:
+                        continue
+                    break
 
                 # Nothing new to send for this tool right now
                 break
