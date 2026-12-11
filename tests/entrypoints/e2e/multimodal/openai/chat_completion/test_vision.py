@@ -96,6 +96,145 @@ def test_processor_only_cache_eviction_preserves_chat_logprobs():
         )
 
 
+def test_no_mm_input_chunking_oversized_request_returns_400_and_recovers():
+    """An oversized multimodal item under --disable-chunked-mm-input must return
+    HTTP 400 (BadRequestError) rather than deadlocking the engine, and subsequent
+    valid requests against the same server must succeed."""
+    model = "llava-hf/llava-1.5-7b-hf"
+    image = Image.new("RGB", (112, 112), "red")
+    url = encode_image_url(image)
+    args = [
+        "--disable-chunked-mm-input",
+        "--max-num-batched-tokens",
+        "2048",
+        "--max-num-scheduled-tokens",
+        "500",  # LLaVA image placeholder is 576 tokens > 500
+        "--max-model-len",
+        "2048",
+        "--enforce-eager",
+        "--limit-mm-per-prompt",
+        '{"image": 1}',
+    ]
+    with (
+        RemoteOpenAIServer(model, args) as server,
+        server.get_client(timeout=10.0) as client,
+    ):
+        # 1. Oversized image request must return HTTP 400 Bad Request
+        with pytest.raises(openai.BadRequestError) as exc_info:
+            client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Describe this image."},
+                            {"type": "image_url", "image_url": {"url": url}},
+                        ],
+                    }
+                ],
+                max_tokens=5,
+            )
+        assert exc_info.value.status_code == 400
+        assert "exceeds max_num_scheduled_tokens" in str(exc_info.value)
+
+        # 2. Subsequent valid text request against the same server must succeed
+        response = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Hello, how are you?"}],
+            max_tokens=5,
+        )
+        assert response.choices[0].message.content is not None
+        assert len(response.choices[0].message.content) > 0
+
+
+def test_no_mm_input_chunking_smolvlm2_placeholder_span_exceeds_batch_budget():
+    """SmolVLM2 image embeddings (1,088) fit max_num_batched_tokens (1,088),
+    allowing startup validation to pass. However, the full placeholder span
+    (1,127 tokens) exceeds max_num_batched_tokens.
+
+    Exercises the reported stream=True path (#70029) to verify the scheduler
+    error delivers as an SSE prompt error event with stream termination.
+    Then sends a smaller valid image control to verify the configuration still
+    serves valid multimodal requests, followed by a text request to check
+    general engine recovery."""
+    model = "HuggingFaceTB/SmolVLM2-256M-Instruct"
+    large_image = Image.new("RGB", (2048, 2048), "red")
+    large_url = encode_image_url(large_image)
+    args = [
+        "--disable-chunked-mm-input",
+        "--max-num-batched-tokens",
+        "1088",
+        "--max-model-len",
+        "2048",
+        "--enforce-eager",
+        "--limit-mm-per-prompt",
+        '{"image": 1}',
+        "--trust-request-mm-kwargs",
+    ]
+    with (
+        RemoteOpenAIServer(model, args) as server,
+        server.get_client(timeout=10.0) as client,
+    ):
+        # 1. Exercise stream=True as reported in #70029.
+        # Verify scheduler error delivers as an SSE event and terminates cleanly.
+        with (
+            httpx.Client(timeout=10.0) as http_client,
+            http_client.stream(
+                "POST",
+                f"{server.url_for('v1')}/chat/completions",
+                json={
+                    "model": model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "What color is this image?"},
+                                {"type": "image_url", "image_url": {"url": large_url}},
+                            ],
+                        }
+                    ],
+                    "max_tokens": 4,
+                    "stream": True,
+                },
+            ) as response,
+        ):
+            lines = [line.strip() for line in response.iter_lines() if line.strip()]
+            assert any(
+                "exceeds max_num_batched_tokens (1088)" in line for line in lines
+            )
+            assert lines[-1] == "data: [DONE]"
+
+        # 2. Valid-image control: smaller image fits within budget (1,088)
+        # to verify that the configuration still serves valid multimodal requests.
+        small_image = Image.new("RGB", (256, 256), "blue")
+        small_url = encode_image_url(small_image)
+        valid_mm_response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What color is this image?"},
+                        {"type": "image_url", "image_url": {"url": small_url}},
+                    ],
+                }
+            ],
+            max_tokens=4,
+            extra_body={"mm_processor_kwargs": {"do_image_splitting": False}},
+        )
+        assert valid_mm_response.choices[0].message.content is not None
+        assert len(valid_mm_response.choices[0].message.content) > 0
+
+        # 3. Text-only follow-up checks general engine recovery.
+        text_response = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Hello!"}],
+            max_tokens=5,
+        )
+        assert text_response.choices[0].message.content is not None
+        assert len(text_response.choices[0].message.content) > 0
+
+
 # Required terms for beam search validation
 # Each entry is a list of term groups - ALL groups must match
 # Each group is a list of alternatives - at least ONE term in the group must appear
