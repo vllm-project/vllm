@@ -553,6 +553,9 @@ def _test_async_transfer_layer_without_mtp_worker(
             total_physical_experts,
             new_redundancy_config,
         )
+        # Swap the first layer's rank assignments so a 2-rank setup with
+        # num_local_experts < num_logical_experts always triggers remote transfers.
+        new_indices[0] = old_indices[0].roll(num_local_experts)
 
         expert_weights = create_expert_weights(
             num_layers,
@@ -576,6 +579,7 @@ def _test_async_transfer_layer_without_mtp_worker(
         )
         expert_buffer = communicator.owned_expert_buffer or expert_buffer
         communicator.set_stream(stream)
+        stream.wait_stream(torch.accelerator.current_stream(device))
 
         for layer_idx in range(num_layers):
             transfer_metadata = transfer_layer(
@@ -588,6 +592,12 @@ def _test_async_transfer_layer_without_mtp_worker(
                 stream=stream,
                 layer_idx=layer_idx,
             )
+            if (
+                layer_idx == 0
+                and world_size == 2
+                and num_local_experts < num_logical_experts
+            ):
+                assert transfer_metadata.recv_count > 0
             stream.synchronize()
             move_from_buffer(
                 expert_weights=expert_weights[layer_idx],
@@ -880,7 +890,7 @@ def _test_rearrange_expert_weights_no_change(env, world_size) -> None:
     ],
 )
 @pytest.mark.parametrize(
-    "eplb_communicator", ["torch_gloo", "torch_xccl", "nixl", "symm_mem"]
+    "eplb_communicator", ["torch_gloo", "torch_xccl", "pynccl", "nixl", "symm_mem"]
 )
 def test_async_transfer_layer_without_mtp(
     world_size: int,
@@ -896,6 +906,8 @@ def test_async_transfer_layer_without_mtp(
         pytest.skip("NIXL does not support XPU")
     if eplb_communicator == "torch_xccl" and not current_platform.is_xpu():
         pytest.skip("torch_xccl requires XPU")
+    if eplb_communicator == "pynccl" and not current_platform.is_cuda_alike():
+        pytest.skip("pynccl requires CUDA or ROCm")
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs to run the test")
     if eplb_communicator == "symm_mem":

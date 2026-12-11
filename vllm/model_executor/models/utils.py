@@ -1124,8 +1124,12 @@ def make_empty_intermediate_tensors_factory(
     keys: list[str],
     hidden_size: int,
     buffers: Mapping[str, torch.Tensor] | None = None,
+    sequence_parallel: bool = False,
 ):
-    """`buffers` are token-major cross-layer state sent along with `keys`."""
+    """`buffers` are token-major cross-layer state sent along with `keys`.
+    `sequence_parallel` shards `keys` across tensor-parallel ranks, each holding
+    `cdiv(batch_size, tp_size)` rows; `PPHandler` reads the layout from the row
+    counts."""
     buffers = buffers or {}
 
     def make_empty_intermediate_tensors(
@@ -1133,9 +1137,12 @@ def make_empty_intermediate_tensors_factory(
         dtype: torch.dtype,
         device: torch.device,
     ) -> IntermediateTensors:
+        rows = batch_size
+        if sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         return IntermediateTensors(
             {
-                key: torch.zeros((batch_size, hidden_size), dtype=dtype, device=device)
+                key: torch.zeros((rows, hidden_size), dtype=dtype, device=device)
                 for key in keys
             }
             | {
