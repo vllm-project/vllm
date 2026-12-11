@@ -90,6 +90,7 @@ if current_platform.is_rocm():
         is_aiter_found_and_supported_on_rdna,
     )
 
+    BACKENDS_TO_TEST.append(AttentionBackendEnum.ROCM_ATTN)
     if is_aiter_found_and_supported():
         BACKENDS_TO_TEST += [
             AttentionBackendEnum.ROCM_AITER_FA,
@@ -729,16 +730,31 @@ def _test_backend_correctness(
             backend_layout = backend_supported[0]
             kv_cache_for_backend = _clone_kv_cache_in_layout(kv_cache, backend_layout)
 
-        if backend_name == AttentionBackendEnum.B12X:
+        if backend_name in (
+            AttentionBackendEnum.B12X,
+            AttentionBackendEnum.ROCM_ATTN,
+        ):
             cache_dtype = (
                 FP8_KV_CACHE_DTYPES[kv_cache_dtype]
                 if is_quantized_kv_cache(kv_cache_dtype)
                 else kv_cache.dtype
             )
             typed_cache = kv_cache.view(cache_dtype)
-            key_cache = typed_cache[..., :head_size].permute(0, 2, 1, 3)
-            value_cache = typed_cache[..., head_size:].permute(0, 2, 1, 3)
-            packed_cache = torch.stack((key_cache, value_cache), dim=1).flatten(-2)
+            if backend_name == AttentionBackendEnum.B12X:
+                key_cache = typed_cache[..., :head_size].permute(0, 2, 1, 3)
+                value_cache = typed_cache[..., head_size:].permute(0, 2, 1, 3)
+            else:
+                # Within a block, ROCM_ATTN stores K as [H, hs // x, N, x] and V
+                # as [H, hs, N] (see PagedAttention.split_kv_cache).
+                x = 16 // typed_cache.element_size()
+                key_cache = (
+                    typed_cache[..., :head_size].unflatten(-1, (-1, x)).transpose(2, 3)
+                )
+                value_cache = typed_cache[..., head_size:].transpose(2, 3)
+            slot_shape = (-1, block_size, num_kv_heads * head_size)
+            packed_cache = torch.stack(
+                (key_cache.reshape(slot_shape), value_cache.reshape(slot_shape)), dim=1
+            )
             if is_quantized_kv_cache(kv_cache_dtype):
                 packed_cache = packed_cache.view(torch.uint8)
             kv_cache_for_backend = _clone_kv_cache_in_layout(
