@@ -6,9 +6,13 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.utils.platform_utils import is_uva_available
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream, stream
+from vllm.v1.worker.gpu.buffer_utils import UvaBuffer
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -38,6 +42,37 @@ def get_drafter_hidden_states(
     return target_hidden_states[: hidden_states.shape[0]]
 
 
+@triton.jit(do_not_specialize=["num_spec_tokens"])
+def _commit_drafts_kernel(
+    drafts_ptr,
+    idx_mapping_ptr,
+    draft_state_ptr,
+    host_ptr,
+    num_spec_tokens,
+    DRAFT_ROW_STRIDE: tl.constexpr,
+    DRAFT_COL_STRIDE: tl.constexpr,
+    STATE_ROW_STRIDE: tl.constexpr,
+    HOST_ROW_STRIDE: tl.constexpr,
+    NUM_COLS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_COLS)
+    active = cols < num_spec_tokens
+    drafts = tl.load(
+        drafts_ptr + row * DRAFT_ROW_STRIDE + cols * DRAFT_COL_STRIDE,
+        mask=active,
+        other=-1,
+    )
+    state_row = tl.load(idx_mapping_ptr + row)
+    tl.store(
+        draft_state_ptr + state_row * STATE_ROW_STRIDE + cols,
+        drafts,
+        mask=cols < NUM_COLS,
+    )
+    tl.store(host_ptr + row * HOST_ROW_STRIDE + cols, drafts, mask=active)
+
+
 @dataclass(slots=True)
 class _PendingCopy:
     # Cleared once synchronized, to skip redundant driver calls.
@@ -49,18 +84,129 @@ class _PendingCopy:
             self.event = None
 
 
-class DraftTokensHandler:
-    def __init__(self, device: torch.device | None = None):
-        self.device = device
-        self.copy_stream = new_d2h_stream(device)
+@dataclass(slots=True)
+class _HostRows:
+    # One host row per request of the slot's current generation. Cleared once
+    # the rows are materialized as lists; replaced by a snapshot when the slot
+    # is recycled before the scheduler fetched them.
+    rows: np.ndarray | None
+    as_lists: list[list[int]] | None = None
 
-        # Latest drafts per live request: a row view into an async-copied
-        # pinned array with its copy's event (synced in get_draft_tokens), or
+
+@dataclass(slots=True)
+class _UvaDraftSlot:
+    buf: UvaBuffer
+    event: torch.Event
+    copy: _PendingCopy
+    rows: _HostRows | None = None
+
+
+class DraftTokensHandler:
+    def __init__(self, device: torch.device | None = None, num_uva_slots: int = 3):
+        self.device = device
+        self._use_uva = is_uva_available() and current_platform.is_cuda_alike()
+        self.copy_stream: torch.Stream | None = (
+            None if self._use_uva else new_d2h_stream(device)
+        )
+        self._num_uva_slots = max(2, num_uva_slots)
+        self._uva_slots: list[_UvaDraftSlot] = []
+        self._uva_idx = 0
+
+        # Latest drafts per live request: a row of a host buffer with its
+        # copy's event (synced in get_draft_tokens), a materialized list, or
         # just the draft width when the scheduler doesn't need the token ids.
-        self._draft_tokens_by_req: dict[str, tuple[np.ndarray, _PendingCopy] | int] = {}
+        self._draft_tokens_by_req: dict[
+            str, tuple[_HostRows, int, _PendingCopy] | list[int] | int
+        ] = {}
         # Requests whose drafts the scheduler will fetch for the latest step's
         # structured-output grammar bitmask; None means all requests.
         self._spec_decode_req_ids: Iterable[str] | None = None
+
+    def _next_uva_slot(self, num_reqs: int, num_cols: int) -> _UvaDraftSlot:
+        cap_reqs = 1 << (num_reqs - 1).bit_length()
+        # Keep the row width exact: power-of-two padding would make every
+        # [:, :num_cols] slice non-contiguous and prevent a vectorized copy.
+        cap_cols = num_cols
+        if not self._uva_slots:
+            self._uva_slots = [
+                _UvaDraftSlot(
+                    buf=UvaBuffer((cap_reqs, cap_cols), dtype=torch.int32),
+                    event=torch.Event(blocking=True, device=self.device),
+                    copy=_PendingCopy(None),
+                )
+                for _ in range(self._num_uva_slots)
+            ]
+
+        slot = self._uva_slots[self._uva_idx]
+        self._uva_idx = (self._uva_idx + 1) % len(self._uva_slots)
+        slot.copy.wait()
+        # Detach rows the scheduler never fetched (e.g. PP-paused) from the
+        # host buffer that is about to be overwritten. In the common case
+        # get_draft_tokens() already materialized them.
+        if slot.rows is not None and slot.rows.rows is not None:
+            slot.rows.rows = slot.rows.rows.copy()
+        slot.rows = None
+
+        cur_reqs, cur_cols = slot.buf.cpu.shape
+        if num_reqs > cur_reqs or num_cols > cur_cols:
+            slot.buf = UvaBuffer(
+                (max(cur_reqs, cap_reqs), max(cur_cols, cap_cols)),
+                dtype=torch.int32,
+            )
+        return slot
+
+    def _publish_uva_drafts(
+        self,
+        slot: _UvaDraftSlot,
+        req_ids: list[str],
+        num_reqs: int,
+        num_cols: int,
+    ) -> None:
+        slot.event.record(torch.accelerator.current_stream(self.device))
+        slot.copy = _PendingCopy(slot.event)
+        rows = _HostRows(slot.buf.np[:num_reqs, :num_cols])
+        slot.rows = rows
+        for idx, req_id in enumerate(req_ids):
+            self._draft_tokens_by_req[req_id] = (rows, idx, slot.copy)
+
+    def try_commit_drafts(
+        self,
+        input_batch: InputBatch,
+        draft_tokens: torch.Tensor,
+        draft_state: torch.Tensor,
+        num_spec_tokens: int,
+    ) -> bool:
+        """Commit a structured batch's full-width proposal to request state and UVA."""
+        num_reqs = input_batch.num_reqs
+        num_cols = draft_state.shape[1]
+        if (
+            not self._use_uva
+            or not HAS_TRITON
+            or draft_tokens.device.type == "cpu"
+            or num_reqs == 0
+            or not 0 < num_spec_tokens <= num_cols
+            or draft_tokens.shape != (num_reqs, num_cols)
+        ):
+            return False
+
+        slot = self._next_uva_slot(num_reqs, num_spec_tokens)
+        host = slot.buf.uva()
+        _commit_drafts_kernel[(num_reqs,)](
+            draft_tokens,
+            input_batch.idx_mapping,
+            draft_state,
+            host,
+            num_spec_tokens,
+            DRAFT_ROW_STRIDE=draft_tokens.stride(0),
+            DRAFT_COL_STRIDE=draft_tokens.stride(1),
+            STATE_ROW_STRIDE=draft_state.stride(0),
+            HOST_ROW_STRIDE=host.stride(0),
+            NUM_COLS=num_cols,
+            BLOCK_COLS=triton.next_power_of_2(num_cols),
+            num_warps=1,
+        )
+        self._publish_uva_drafts(slot, input_batch.req_ids, num_reqs, num_spec_tokens)
+        return True
 
     def begin_step(self, scheduler_output: SchedulerOutput) -> None:
         # get_draft_tokens is only called for the most recently executed
@@ -82,9 +228,25 @@ class DraftTokensHandler:
                 self._draft_tokens_by_req[req_id] = num_draft_tokens
             return
 
+        if self._use_uva and draft_tokens.device.type != "cpu":
+            num_reqs, num_cols = draft_tokens.shape
+            if num_reqs == 0 or num_cols == 0:
+                for req_id in input_batch.req_ids:
+                    self._draft_tokens_by_req[req_id] = []
+                return
+
+            slot = self._next_uva_slot(num_reqs, num_cols)
+            # Copy directly into the UVA-mapped pinned host buffer on the
+            # current stream, avoiding copy_stream and cross-stream waits.
+            slot.buf.uva()[:num_reqs, :num_cols].copy_(draft_tokens)
+            self._publish_uva_drafts(slot, input_batch.req_ids, num_reqs, num_cols)
+            return
+
         # For spec decoding + structured outputs, we must transfer the
         # draft tokens back to the scheduler for grammar validation.
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
+        if self.copy_stream is None:
+            self.copy_stream = new_d2h_stream(self.device)
         copy_event = torch.Event(blocking=True)
         current_stream = torch.accelerator.current_stream(self.device)
         self.copy_stream.wait_stream(current_stream)
@@ -97,8 +259,9 @@ class DraftTokensHandler:
             copy_event.record()
 
         copy = _PendingCopy(copy_event)
-        for req_id, row in zip(input_batch.req_ids, draft_tokens_np):
-            self._draft_tokens_by_req[req_id] = (row, copy)
+        rows = _HostRows(draft_tokens_np)
+        for idx, req_id in enumerate(input_batch.req_ids):
+            self._draft_tokens_by_req[req_id] = (rows, idx, copy)
 
     def discard(self, req_id: str) -> None:
         self._draft_tokens_by_req.pop(req_id, None)
@@ -119,11 +282,22 @@ class DraftTokensHandler:
             if isinstance(drafts, int):
                 # Construct placeholders from draft token width.
                 draft_token_ids.append([-1] * drafts)
+            elif isinstance(drafts, list):
+                # Return a fresh copy so in-place scheduler mutations (e.g.
+                # truncation or padding under single-process execution) cannot
+                # corrupt retained drafts.
+                draft_token_ids.append(drafts.copy())
             else:
-                ids, copy = drafts
+                rows, idx, copy = drafts
                 copy.wait()
-                # Convert numpy view to list.
-                draft_token_ids.append(ids.tolist())
+                if rows.as_lists is None:
+                    assert rows.rows is not None
+                    # Convert the whole batch in one C-level call, then drop
+                    # the reference to the live host buffer.
+                    rows.as_lists = rows.rows.tolist()
+                    rows.rows = None
+                # The scheduler mutates returned lists in place.
+                draft_token_ids.append(rows.as_lists[idx].copy())
 
         return DraftTokenIds(out_req_ids, draft_token_ids)
 
