@@ -14,7 +14,7 @@ import torch
 import vllm.utils.flashinfer as fi
 
 # The real check, before the autouse fixture below replaces it.
-_flashinfer_has_custom_bucket_mapper = fi._flashinfer_has_custom_bucket_mapper
+_flashinfer_keys_tuning_buckets = fi._flashinfer_keys_tuning_buckets
 
 
 def _make_exe(path: Path) -> None:
@@ -35,10 +35,10 @@ def default_cuda_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 
 
 @pytest.fixture(autouse=True)
-def flashinfer_with_custom_bucket_mapper(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Loading a tuning file needs autotune(use_custom_bucket_mapper=...); the
-    tests do not depend on whether the installed FlashInfer has it."""
-    monkeypatch.setattr(fi, "_flashinfer_has_custom_bucket_mapper", lambda: True)
+def flashinfer_keys_tuning_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Loading a tuning file needs FlashInfer to key every tuning bucket on its
+    own; the tests do not depend on whether the installed FlashInfer does."""
+    monkeypatch.setattr(fi, "_flashinfer_keys_tuning_buckets", lambda: True)
 
 
 @pytest.fixture(autouse=True)
@@ -459,12 +459,13 @@ def test_gemm_not_tuned_when_default_buckets_are_unavailable(
     assert not fi.is_flashinfer_bf16_gemm_tuned(16, 34816, 5120)
 
 
-def test_tuning_file_needs_custom_bucket_mapper(
+def test_tuning_file_needs_flashinfer_to_key_tuning_buckets(
     tuner_gpus: dict[str, str], tuning_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """Without autotune(use_custom_bucket_mapper=...) FlashInfer would look the M
-    buckets of a tuning file up under its own keys: the file is not used."""
-    monkeypatch.setattr(fi, "_flashinfer_has_custom_bucket_mapper", lambda: False)
+    """If FlashInfer keeps an op's own bucket mapping under
+    autotune(tuning_buckets=...), it would look the M buckets of a tuning file
+    up under other keys: the file is not used."""
+    monkeypatch.setattr(fi, "_flashinfer_keys_tuning_buckets", lambda: False)
     _write_tuning_files(tuning_dir, _FILES)
     _set_gpu(monkeypatch, "NVIDIA GB200", (10, 0))
     assert not fi.load_flashinfer_bf16_tuning(("Qwen/Qwen3.8-27B",), 1)
@@ -478,89 +479,134 @@ def test_tuning_file_needs_custom_bucket_mapper(
 _CAPTURE_SIZES = (1, 2, 4, *range(8, 257, 8), *range(272, 513, 16), 2048)
 
 
-def _fake_flashinfer(monkeypatch: pytest.MonkeyPatch, custom: bool) -> list[dict]:
-    """A flashinfer whose autotune() has use_custom_bucket_mapper or not, like
-    the versions with and without flashinfer-ai/flashinfer#10390."""
+def test_bf16_gemm_runs_in_the_tuning_bucket_context(monkeypatch: pytest.MonkeyPatch):
+    """A bf16 GEMM (flashinfer_cutedsl, flashinfer_cudnn or a tuning file) runs in
+    autotune(tuning_buckets=..., round_up=True), the context the tuning script
+    tunes in, with no other argument."""
     contexts: list[dict] = []
 
     @contextlib.contextmanager
-    def with_custom_mapper(
-        tune_mode=True,
-        tuning_buckets=None,
-        round_up=None,
-        use_custom_bucket_mapper=None,
-    ):
-        contexts.append({"buckets": tuning_buckets, "custom": use_custom_bucket_mapper})
+    def autotune(tune_mode=True, tuning_buckets=None, round_up=None):
+        contexts.append(
+            {"tune": tune_mode, "buckets": tuning_buckets, "round_up": round_up}
+        )
         yield
 
-    @contextlib.contextmanager
-    def without_custom_mapper(tune_mode=True, tuning_buckets=None, round_up=None):
-        contexts.append({"buckets": tuning_buckets})
-        yield
-
-    autotune = with_custom_mapper if custom else without_custom_mapper
     module = types.ModuleType("flashinfer")
     module.autotune = autotune  # type: ignore[attr-defined]
     module.mm_bf16 = lambda a, b, **kwargs: a @ b  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "flashinfer", module)
     monkeypatch.setattr(fi, "autotune", autotune)
-    # The real (uncached) check, against this module.
-    monkeypatch.setattr(
-        fi,
-        "_flashinfer_has_custom_bucket_mapper",
-        _flashinfer_has_custom_bucket_mapper.__wrapped__,
-    )
-    return contexts
-
-
-@pytest.mark.parametrize("custom", [True, False])
-def test_bf16_gemm_with_and_without_custom_bucket_mapper(
-    monkeypatch: pytest.MonkeyPatch, custom: bool
-):
-    """A bf16 GEMM (flashinfer_cutedsl, flashinfer_cudnn or a tuning file) asks
-    for the custom bucket mapper only if FlashInfer has it; an older FlashInfer
-    runs it with its own mapping instead of raising TypeError."""
-    contexts = _fake_flashinfer(monkeypatch, custom)
     monkeypatch.setattr(fi, "_bf16_gemm_tuning_buckets", (16, 32))
     a, b = torch.ones(3, 4), torch.ones(4, 5)
     out = fi._flashinfer_bf16_mm(a, b, None, False, "cudnn")
     assert torch.equal(out, a @ b)
-    expected = (
-        {"buckets": (16, 32), "custom": True} if custom else {"buckets": (16, 32)}
+    assert contexts == [{"tune": False, "buckets": (16, 32), "round_up": True}]
+
+
+def test_flashinfer_8545_bucket_semantics_is_not_supported(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """With flashinfer-ai/flashinfer#8545 an op keeps its own bucket mapper under
+    autotune(tuning_buckets=...), so the check refuses that FlashInfer."""
+    pytest.importorskip("flashinfer.autotuner")
+    from flashinfer.autotuner import AutoTuner
+
+    monkeypatch.setattr(
+        AutoTuner,
+        "get_effective_map_to_tuning_buckets",
+        lambda self, config, spec_idx=0: (
+            config.dynamic_tensor_specs[spec_idx].map_to_tuning_buckets
+        ),
     )
-    assert contexts == [expected]
+    assert not _flashinfer_keys_tuning_buckets.__wrapped__()
 
 
-def test_custom_bucket_mapper_check_is_cached(monkeypatch: pytest.MonkeyPatch):
-    """The check runs once, not in every bf16 GEMM call."""
-    _fake_flashinfer(monkeypatch, custom=True)
-    check = _flashinfer_has_custom_bucket_mapper
-    check.cache_clear()
+def test_tuning_buckets_are_tuned_saved_and_looked_up_on_their_own(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """On a FlashInfer that keys every tuning bucket on its own
+    (flashinfer-ai/flashinfer#10475), with no use_custom_bucket_mapper argument:
+    the tuning script's context measures 8, 16, 24 and 32 separately, vLLM's
+    lookup context finds the winner measured at 24 for M=24 and, rounding up,
+    for M=20, and a saved and reloaded file gives the same lookups. Only the
+    timing is replaced."""
+    pytest.importorskip("flashinfer.autotuner")
+    if not _flashinfer_keys_tuning_buckets.__wrapped__():
+        pytest.skip("needs FlashInfer with flashinfer-ai/flashinfer#10475")
+    from flashinfer import autotune
+    from flashinfer.autotuner import (
+        AutoTuner,
+        DynamicTensorSpec,
+        TunableRunner,
+        TuningConfig,
+    )
+
+    assert "use_custom_bucket_mapper" not in fi.inspect.signature(autotune).parameters
+
+    class Runner(TunableRunner):
+        def get_valid_tactics(self, inputs, profile):
+            return [0, 1]
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            return inputs[0]
+
+    measured: list[int] = []
+
+    def profile(self, runner, inputs, tactic, tuning_config=None, **kwargs):
+        m = inputs[0].shape[0]
+        measured.append(m)
+        winner = 1 if m == 24 else 0  # tactic 1 wins only at 24
+        return 1.0 if tactic == winner else 5.0
+
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", profile)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    buckets = (8, 16, 24, 32)
+    monkeypatch.setattr(fi, "_bf16_gemm_tuning_buckets", buckets)
+    # Power-of-two keys of its own, as FlashInfer's bf16 GEMM has.
+    config = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=(0,),
+                dim_idx=(0,),
+                gen_tuning_buckets=(8, 16, 32),
+                map_to_tuning_buckets=lambda m: 1 << max(m - 1, 0).bit_length(),
+            ),
+        )
+    )
+    runner = Runner()
+
+    def tactic(m: int) -> int:
+        inputs = [torch.empty(m, 4)]
+        with fi._bf16_autotune_context():
+            return tuner.choose_one("bf16_test", [runner], config, inputs)[1]
+
     try:
-        signature = fi.inspect.signature
-        calls = []
-
-        def counting_signature(*args, **kwargs):
-            calls.append(1)
-            return signature(*args, **kwargs)
-
-        monkeypatch.setattr(fi.inspect, "signature", counting_signature)
-        assert check() and check()
-        assert len(calls) == 1
+        with autotune(tune_mode=True, tuning_buckets=buckets, round_up=True):
+            tuner.choose_one("bf16_test", [runner], config, [torch.empty(32, 4)])
+        assert sorted(set(measured)) == [8, 16, 24, 32]
+        num_measured = len(measured)
+        lookups = {m: tactic(m) for m in (16, 20, 24, 32)}
+        assert lookups == {16: 0, 20: 1, 24: 1, 32: 0}
+        path = tmp_path / "tuned.json"
+        tuner.save_configs(str(path))
+        tuner.clear_cache()
+        assert tuner.load_configs(str(path))
+        assert {m: tactic(m) for m in lookups} == lookups
+        assert len(measured) == num_measured
     finally:
-        check.cache_clear()
+        tuner.clear_cache()
 
 
 def test_lookup_bucket_agrees_with_flashinfer(monkeypatch: pytest.MonkeyPatch):
     """_bf16_lookup_bucket() is the M key FlashInfer looks a bf16 GEMM up under
     in the context every bf16 GEMM runs in, for every M up to past the last
     bucket."""
-    try:
-        supported = _flashinfer_has_custom_bucket_mapper()
-    except ImportError:
-        supported = False
-    if not supported:
-        pytest.skip("needs FlashInfer with autotune(use_custom_bucket_mapper=...)")
+    pytest.importorskip("flashinfer.autotuner")
+    if not _flashinfer_keys_tuning_buckets.__wrapped__():
+        pytest.skip("needs FlashInfer with flashinfer-ai/flashinfer#10475")
     from flashinfer.autotuner import AutoTuner
     from flashinfer.gemm.gemm_base import _BF16_GEMM_SM100_TUNING_CONFIG
 

@@ -25,11 +25,7 @@ pytestmark = pytest.mark.skipif(
 N, K, BUCKETS = 256, 1024, (1, 8, 12)
 # As the script tunes and vLLM looks up: every bucket is its own key, so 12 is
 # not folded into FlashInfer's default bucket 16.
-BUCKET_KEYS = {
-    "tuning_buckets": BUCKETS,
-    "round_up": True,
-    "use_custom_bucket_mapper": True,
-}
+BUCKET_KEYS = {"tuning_buckets": BUCKETS, "round_up": True}
 
 
 @pytest.fixture

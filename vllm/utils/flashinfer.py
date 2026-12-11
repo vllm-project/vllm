@@ -253,11 +253,11 @@ def load_flashinfer_bf16_tuning(model_names: tuple[str, ...], tp_size: int) -> b
             _BF16_TUNING_DIR,
         )
         return False
-    if not _flashinfer_has_custom_bucket_mapper():
+    if not _flashinfer_keys_tuning_buckets():
         logger.warning(
-            "FlashInfer lacks autotune(use_custom_bucket_mapper=...) "
-            "(flashinfer-ai/flashinfer#10390), which the tuning file %s needs: "
-            "its M buckets would not be looked up.",
+            "FlashInfer's autotune(tuning_buckets=...) does not make every listed "
+            "size a cache key of its own (flashinfer-ai/flashinfer#10475), which "
+            "the tuning file %s needs: its M buckets would not be looked up.",
             file,
         )
         _bf16_unusable_tuning_file = file
@@ -391,41 +391,53 @@ def is_flashinfer_bf16_gemm_outside_cuda_graphs(m: int) -> bool:
 
 
 @functools.cache
-def _flashinfer_has_custom_bucket_mapper() -> bool:
-    """Whether FlashInfer's autotune() can key lookups by the tuning buckets.
+def _flashinfer_keys_tuning_buckets() -> bool:
+    """Whether FlashInfer's autotune(tuning_buckets=...) makes every listed size a
+    cache key of its own, as the tuning files need (flashinfer-ai/flashinfer#10475).
 
-    Cached: every bf16 GEMM call asks (see _bf16_autotune_context()).
+    With flashinfer-ai/flashinfer#8545 an op keeps its own bucket mapper inside
+    the context, so a listed size off its grid shares a key with a neighbour:
+    here 20 maps to 32 instead of 24. Checked once on a TuningConfig, without
+    running a kernel.
     """
-    from flashinfer import autotune as flashinfer_autotune
+    try:
+        from flashinfer.autotuner import AutoTuner, DynamicTensorSpec, TuningConfig
 
-    return (
-        "use_custom_bucket_mapper" in inspect.signature(flashinfer_autotune).parameters
-    )
+        config = TuningConfig(
+            dynamic_tensor_specs=(
+                DynamicTensorSpec(
+                    input_idx=(0,),
+                    dim_idx=(0,),
+                    gen_tuning_buckets=(16, 32),
+                    map_to_tuning_buckets=lambda m: 16 if m <= 16 else 32,
+                ),
+            )
+        )
+        with autotune(tune_mode=False, tuning_buckets=(16, 24, 32), round_up=True):
+            mapper = AutoTuner.get().get_effective_map_to_tuning_buckets(config)
+            return mapper(20) == 24 and mapper(24) == 24
+    except Exception as e:
+        logger.debug("FlashInfer tuning bucket check failed: %s", e)
+        return False
 
 
 def _bf16_autotune_context():
     """The FlashInfer autotune() context of a bf16 GEMM lookup.
 
-    The tuning buckets of init_flashinfer_bf16_tuning_buckets() are the cache keys
-    (use_custom_bucket_mapper=True), as in the tuning files written by
-    tools/tune_flashinfer_bf16_gemm.py; round_up=True maps an M that is not a
-    bucket to the next one. tune_mode=False does not end an enclosing
-    autotune(True): tuning mode is reference-counted.
+    The tuning buckets of init_flashinfer_bf16_tuning_buckets() are the cache keys,
+    as in the tuning files written by tools/tune_flashinfer_bf16_gemm.py;
+    round_up=True maps an M that is not a bucket to the next one. tune_mode=False
+    does not end an enclosing autotune(True): tuning mode is reference-counted.
 
-    A FlashInfer without the argument keeps its own bucket mapping, as before it
-    existed: the flashinfer_cutedsl and flashinfer_cudnn backends work as they
-    did, and no tuning file is loaded then (load_flashinfer_bf16_tuning()).
+    A FlashInfer that keeps the op's own bucket mapping in this context (see
+    _flashinfer_keys_tuning_buckets()) runs the flashinfer_cutedsl and
+    flashinfer_cudnn backends with that mapping, and no tuning file is loaded
+    then (load_flashinfer_bf16_tuning()).
     """
-    custom = (
-        {"use_custom_bucket_mapper": True}
-        if _flashinfer_has_custom_bucket_mapper()
-        else {}
-    )
     return autotune(
         tune_mode=False,
         tuning_buckets=_bf16_gemm_tuning_buckets,
         round_up=True,
-        **custom,
     )
 
 

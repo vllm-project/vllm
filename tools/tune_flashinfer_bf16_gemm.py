@@ -11,9 +11,10 @@ gate_up, in_proj_qkvz, in_proj_ba) are tuned as well as their parts.
 
 Every shape is tuned with `mm_bf16(pdl=True, backend="auto")` for the M buckets
 below (the sizes vLLM captures CUDA graphs for), each profiled and keyed on its
-own (`autotune(use_custom_bucket_mapper=True)`, flashinfer-ai/flashinfer#10390),
-and the winners are written to a FlashInfer autotune JSON file. Put
-the file into `vllm/model_executor/layers/gemmbf16_configs` and start vLLM with
+own (`autotune(tuning_buckets=..., round_up=True)`, as vLLM looks them up; this
+needs flashinfer-ai/flashinfer#10475), and the winners are written to a
+FlashInfer autotune JSON file. Put the file into
+`vllm/model_executor/layers/gemmbf16_configs` and start vLLM with
 `--linear-backend flashinfer`: matching shapes are then not tuned again at warmup.
 
 Usage:
@@ -763,12 +764,7 @@ def validation_context(buckets: tuple[int, ...]):
     """The lookup context of vLLM's bf16 GEMMs: tuning off, every bucket a key."""
     from flashinfer import autotune
 
-    return autotune(
-        tune_mode=False,
-        tuning_buckets=buckets,
-        round_up=True,
-        use_custom_bucket_mapper=True,
-    )
+    return autotune(tune_mode=False, tuning_buckets=buckets, round_up=True)
 
 
 def validate_point(
@@ -1042,12 +1038,7 @@ def tune(args: argparse.Namespace, shapes: list[tuple[int, int]]) -> None:
             torch.inference_mode(),
             throttle_aware_profiling(clock),
             # Every bucket is profiled and keyed on its own, as vLLM looks it up.
-            autotune(
-                tune_mode=True,
-                tuning_buckets=buckets,
-                round_up=True,
-                use_custom_bucket_mapper=True,
-            ),
+            autotune(tune_mode=True, tuning_buckets=buckets, round_up=True),
         ):
             for attempt in range(1, CLOCK_ATTEMPTS + 1):
                 try:
@@ -1304,6 +1295,14 @@ def main() -> None:
     parser.add_argument("--seed", default="", help=argparse.SUPPRESS)
     parser.add_argument("--buckets", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    from vllm.utils.flashinfer import _flashinfer_keys_tuning_buckets
+
+    if not _flashinfer_keys_tuning_buckets():
+        sys.exit(
+            "This FlashInfer's autotune(tuning_buckets=...) does not make every "
+            "listed size a cache key of its own (flashinfer-ai/flashinfer#10475): "
+            "M buckets would share winners."
+        )
     if args.validate_only:
         if not (args.model or args.shapes_json):
             parser.error(
