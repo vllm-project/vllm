@@ -368,11 +368,10 @@ def create_hisparse_layout(
     indexer_copies = host_pool_copies = 1
     hisparse_config = vllm_config.attention_config.hisparse_config
     assert hisparse_config is not None
-    kv_transfer_config = vllm_config.kv_transfer_config
     if (
         hisparse_config.auto_total_host_mem_gib is not None
-        and kv_transfer_config is not None
-        and kv_transfer_config.has_connector("OffloadingConnector")
+        and vllm_config.kv_transfer_config is not None
+        and vllm_config.kv_transfer_config.has_connector("OffloadingConnector")
     ):
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
             use_replicated_offload_layout,
