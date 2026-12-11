@@ -2023,16 +2023,14 @@ def _mxfp4_quant_keys_for_experts(
     experts_cls: type[mk.FusedMoEExperts],
     mxfp4_backend: Mxfp4MoeBackend,
 ) -> tuple[QuantKey | None, QuantKey | None]:
-    # Both backends use AiterMxfp4Experts but execute different precisions.
-    if mxfp4_backend in (
-        Mxfp4MoeBackend.AITER_MXFP4_BF16,
-        Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
-    ):
-        return kMxfp4Static, _backend_activation_key(mxfp4_backend)
-    for weight_key, activation_key in _MXFP4_SCHEME_CANDIDATES:
+    backend_key = _backend_activation_key(mxfp4_backend)
+    for weight_key, activation_key in [
+        (kMxfp4Static, backend_key),
+        *_MXFP4_SCHEME_CANDIDATES,
+    ]:
         if experts_cls._supports_quant_scheme(weight_key, activation_key):
             return weight_key, activation_key
-    return kMxfp4Static, _backend_activation_key(mxfp4_backend)
+    return kMxfp4Static, backend_key
 
 
 def _validate_mxfp4_experts_config(

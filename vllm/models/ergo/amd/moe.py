@@ -8,18 +8,22 @@ from collections.abc import Iterable
 import torch
 from torch import nn
 
+import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import VllmConfig
+from vllm.config.quantization import user_activation_override
 from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     MoERunner,
     RoutedScaleMode,
 )
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
@@ -36,14 +40,15 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
-from .ops.moe import pack_routes
+from .ops.moe import pack_routes, rocm_aiter_relu2_mxfp4_routes
+
+logger = init_logger(__name__)
 
 
 def non_expert_linear_quant_config(
@@ -90,6 +95,81 @@ class ErgoMLP(nn.Module):
         return output
 
 
+class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
+    """Produces the post-GEMM2 hook's per-route rows with split AITER ReLU²
+    stages, which avoid expanding the input top-k times."""
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ):
+        moe = self.moe_config
+        quant_config = self.quant_config
+        intermediate_is_unpadded = (
+            moe.intermediate_size_per_partition
+            == moe.intermediate_size_per_partition_unpadded
+            if moe.intermediate_pad is None
+            else moe.intermediate_pad == 0
+        )
+        if not (
+            self._uses_post_gemm2_hook(topk_ids.shape[0])
+            and not apply_router_weight_on_input
+            and activation == MoEActivation.RELU2_NO_MUL
+            and quant_config.use_mxfp4_w4a16
+            and quant_config.w1_bias is None
+            and quant_config.w2_bias is None
+            and a1q_scale is None
+            and expert_tokens_meta is None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[1] == moe.hidden_dim_unpadded
+            and intermediate_is_unpadded
+        ):
+            return super().apply(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                global_num_experts,
+                expert_map,
+                a1q_scale,
+                a2_scale,
+                workspace13,
+                workspace2,
+                expert_tokens_meta,
+                apply_router_weight_on_input,
+            )
+        logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")
+        assert quant_config.w1_scale is not None
+        assert quant_config.w2_scale is not None
+        routes = rocm_aiter_relu2_mxfp4_routes(
+            hidden_states,
+            w1,
+            w2,
+            quant_config.w1_scale,
+            quant_config.w2_scale,
+            topk_ids,
+            expert_map,
+        )
+        self._finalize_routes(routes, topk_weights, topk_ids, expert_map, output)
+
+
 class ErgoMoE(nn.Module):
     """Sigmoid-routed ReLU² experts plus a tensor-parallel shared expert.
     Each expert's output is RMS-normalized with its own scale before the
@@ -122,6 +202,10 @@ class ErgoMoE(nn.Module):
         self.n_physical_experts = num_experts + self.n_redundant_experts
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
+        if user_activation_override("moe", vllm_config)[0] is not None:
+            raise NotImplementedError(
+                "Ergo's ROCm experts only run on BF16 activations."
+            )
         is_prequant_experts = isinstance(
             vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
         )
@@ -154,13 +238,13 @@ class ErgoMoE(nn.Module):
             router_logits_dtype=torch.float32,
             enable_eplb=enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
-            # The reference runs its MXFP8 and MXFP4 experts on MXFP8
-            # activations.
-            qat_activation_key=kMxfp8Dynamic if is_prequant_experts else None,
             # Pre-quantized experts are stored `[E, out, in]`, others `[E, in, out]`.
             is_fused_checkpoint_transposed=not is_prequant_experts,
         )
         routed_experts = self.experts.routed_experts
+        quant_method = routed_experts.quant_method
+        if getattr(quant_method, "experts_cls", None) is AiterMxfp4Experts:
+            quant_method.experts_cls = ErgoAiterMxfp4Experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
         # Without EP the experts are TP-sharded and their rows partial: the
         # hook all-reduces them with the shared expert's before the norm.
