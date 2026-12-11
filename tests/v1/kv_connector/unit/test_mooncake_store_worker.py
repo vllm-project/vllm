@@ -3283,9 +3283,7 @@ def test_hybrid_gdn_workers_share_group_aware_store_tp_namespace(
                     ),
                 )
             )
-        store_worker = worker.MooncakeStoreWorker(
-            config, as_single_stage(kv_cache_config)
-        )
+        store_worker = worker.MooncakeStoreWorker(config, kv_cache_config)
         assert len(store_worker.token_dbs) == 2
         assert [group.layer_names for group in store_worker._kv_cache_groups] == [
             ["full"],
@@ -3338,7 +3336,7 @@ def test_hybrid_gdn_falls_back_from_incompatible_store_config(
         prefix_match_unit=prefix_match_unit,
     )
     kv_cache_config = _make_hybrid_gdn_kv_cache_config(tp_size=2)
-    store_worker = worker.MooncakeStoreWorker(config, as_single_stage(kv_cache_config))
+    store_worker = worker.MooncakeStoreWorker(config, kv_cache_config)
 
     assert store_worker.store_tp_size is None
     assert all(

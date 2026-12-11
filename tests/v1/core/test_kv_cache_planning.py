@@ -2548,6 +2548,15 @@ def test_kv_cache_groups_tp_replicas(specs, tp_size, dcp_size, expected):
     assert kv_cache_groups_tp_replicas(groups, tp_size, dcp_size) == expected
 
 
+def _single_stage_config(vllm_config, groups, num_blocks):
+    """The config of a model with one pipeline stage."""
+    return as_single_stage(
+        kv_cache_planning.get_kv_cache_config_from_groups(
+            vllm_config, groups, num_blocks
+        )
+    )
+
+
 def test_finalize_extensible_kv_cache_rejects_count_short_of_max_model_len():
     """A measured block count too small for `max_model_len` is rejected."""
     from vllm.v1.worker.worker_base import CompilationTimes
@@ -2558,11 +2567,7 @@ def test_finalize_extensible_kv_cache_rejects_count_short_of_max_model_len():
     )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
-    config = as_single_stage(
-        kv_cache_planning.get_kv_cache_config_from_groups(
-            vllm_config, groups, num_blocks=16
-        )
-    )
+    config = _single_stage_config(vllm_config, groups, 16)
 
     # 4 blocks are needed for max_model_len plus the null block.
     with pytest.raises(ValueError, match="max seq len"):
@@ -2587,11 +2592,7 @@ def test_finalize_extensible_kv_cache_keeps_measured_count():
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     capacity = 1000
-    config = as_single_stage(
-        kv_cache_planning.get_kv_cache_config_from_groups(
-            vllm_config, groups, num_blocks=capacity
-        )
-    )
+    config = _single_stage_config(vllm_config, groups, capacity)
 
     measured = [
         CompilationTimes(0.0, 0.0, num_kv_blocks=num_blocks)
@@ -2617,11 +2618,7 @@ def test_finalize_extensible_kv_cache_refits_auto_max_model_len():
     vllm_config = VllmConfig(model_config=model_config)
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
-    config = as_single_stage(
-        kv_cache_planning.get_kv_cache_config_from_groups(
-            vllm_config, groups, num_blocks=32
-        )
-    )
+    config = _single_stage_config(vllm_config, groups, 32)
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=9)]
     kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
     # 8 usable blocks besides the null block.
@@ -2649,11 +2646,7 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_warns_when_short(
     vllm_config = VllmConfig(model_config=model_config)
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
-    config = as_single_stage(
-        kv_cache_planning.get_kv_cache_config_from_groups(
-            vllm_config, groups, num_blocks=32
-        )
-    )
+    config = _single_stage_config(vllm_config, groups, 32)
     caplog_vllm.clear()
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=9)]
     kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
@@ -2683,11 +2676,7 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     vllm_config = VllmConfig(model_config=model_config)
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
-    config = as_single_stage(
-        kv_cache_planning.get_kv_cache_config_from_groups(
-            vllm_config, groups, num_blocks=32
-        )
-    )
+    config = _single_stage_config(vllm_config, groups, 32)
     # Only the null block fits.
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=1)]
     with pytest.raises(ValueError, match="gpu_memory_utilization"):

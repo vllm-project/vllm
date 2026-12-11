@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.utils.collection_utils import chunk_list
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import get_dtype_size
@@ -1300,6 +1301,27 @@ def _auto_fit_max_model_len(
     )
 
 
+def _fit_and_check_kv_cache_memory(
+    builder: KVCacheConfigBuilder,
+    vllm_config: VllmConfig,
+    groups_per_stage: list[list[KVCacheGroup]],
+    available_memory: list[int],
+    after_warmup: bool = False,
+) -> None:
+    """Fit max_model_len to `available_memory` of each pipeline stage when it
+    was set to -1, then check that every stage holds a request of that length.
+    """
+    if vllm_config.model_config.original_max_model_len == -1:
+        _auto_fit_max_model_len(
+            builder, vllm_config, groups_per_stage, available_memory, after_warmup
+        )
+    for groups, memory in zip(groups_per_stage, available_memory):
+        if groups:
+            _check_enough_kv_cache_memory(
+                builder, vllm_config, groups, memory, after_warmup
+            )
+
+
 def get_scheduler_kv_cache_config(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
@@ -1355,8 +1377,7 @@ def get_scheduler_kv_cache_config(
         for groups in groups_per_stage
     ]
     stage_memory = [
-        min(available_memory[i : i + workers_per_stage])
-        for i in range(0, len(available_memory), workers_per_stage)
+        min(chunk) for chunk in chunk_list(available_memory, workers_per_stage)
     ]
 
     # If `num_gpu_blocks_override` is set, the cache size that will actually
@@ -1364,21 +1385,14 @@ def get_scheduler_kv_cache_config(
     # that in `stage_memory` here so auto-fit, the admission check, and the
     # block count all plan against the same effective capacity.
     override = vllm_config.cache_config.num_gpu_blocks_override
-    if override is not None:
-        adjusted_memory: list[int] = []
-        for groups, block_bytes, memory in zip(
-            groups_per_stage, bytes_per_block, stage_memory
-        ):
-            if not groups:
-                adjusted_memory.append(memory)
-                continue
+    if override is not None and global_kv_cache_groups:
+        for block_bytes, memory in zip(bytes_per_block, stage_memory):
             logger.info(
                 "Overriding num_gpu_blocks=%d with num_gpu_blocks_override=%d",
                 memory // block_bytes,
                 override,
             )
-            adjusted_memory.append(override * block_bytes)
-        stage_memory = adjusted_memory
+        stage_memory = [override * block_bytes for block_bytes in bytes_per_block]
 
     # Reserve the null block BlockPool permanently holds back, so auto-fit and
     # the capacity check both plan against usable blocks. Allocation below
@@ -1388,25 +1402,15 @@ def get_scheduler_kv_cache_config(
         for block_bytes, memory in zip(bytes_per_block, stage_memory)
     ]
 
-    # If original_max_model_len was -1, automatically
-    # determine the maximum model length that fits in available GPU memory.
-    if vllm_config.model_config.original_max_model_len == -1:
-        _auto_fit_max_model_len(builder, vllm_config, groups_per_stage, check_memory)
+    _fit_and_check_kv_cache_memory(builder, vllm_config, groups_per_stage, check_memory)
 
-    # Check if the available memory is enough per stage.
-    for groups, memory in zip(groups_per_stage, check_memory):
-        if groups:
-            _check_enough_kv_cache_memory(builder, vllm_config, groups, memory)
-
-    num_blocks = min(
-        (
+    num_blocks = (
+        min(
             memory // block_bytes
-            for groups, block_bytes, memory in zip(
-                groups_per_stage, bytes_per_block, stage_memory
-            )
-            if groups
-        ),
-        default=1,
+            for block_bytes, memory in zip(bytes_per_block, stage_memory)
+        )
+        if global_kv_cache_groups
+        else 1
     )
     stage_configs: list[KVCacheConfig] = []
     for layers, groups in zip(stage_layers, groups_per_stage):
@@ -1621,17 +1625,11 @@ def finalize_extensible_kv_cache(
     # The null block is held back by the BlockPool, as in the capacity check of
     # `get_scheduler_kv_cache_config`.
     available_memory = [(num_blocks - 1) * stage.bytes_per_block for stage in stages]
-    if vllm_config.model_config.original_max_model_len == -1:
-        # The context length was fitted to the reserved capacity, before CUDA
-        # graphs and warmup took their share; fit it again to the measured one.
-        _auto_fit_max_model_len(
-            builder, vllm_config, groups_per_stage, available_memory, after_warmup=True
-        )
-    for groups, memory in zip(groups_per_stage, available_memory):
-        if groups:
-            _check_enough_kv_cache_memory(
-                builder, vllm_config, groups, memory, after_warmup=True
-            )
+    # A context length auto-fitted to the reserved capacity, before CUDA graphs
+    # and warmup took their share, is fitted again to the measured one.
+    _fit_and_check_kv_cache_memory(
+        builder, vllm_config, groups_per_stage, available_memory, after_warmup=True
+    )
     kv_cache_config.num_blocks = num_blocks
     vllm_config.cache_config.num_gpu_blocks = num_blocks
     if kv_cache_config.kv_cache_groups:
