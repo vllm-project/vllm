@@ -471,6 +471,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
+        if self.speculator is not None and self.speculator.supports_prompt_embeds:
+            self.model_state.defer_prompt_embeds_free = True
         if self.pp_handler is not None:
             self.pp_handler.relay_positions = (
                 self.model_state.positions_depend_on_encoder
@@ -2438,6 +2440,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch, draft_lookahead=1
             )
 
+        prompt_embeds_overlay = None
+        if self.speculator is not None and self.speculator.supports_prompt_embeds:
+            prompt_embeds_overlay = self.model_state.prepare_draft_prompt_embeds(
+                input_batch
+            )
+
         # Postprocess results and update request states.
         # NOTE: This is intentionally done after creating the AsyncOutput,
         # ensuring that `copy_event` is recorded before calling postprocess.
@@ -2453,30 +2461,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if self.speculator is not None:
             assert self.sampler is not None
-            if isinstance(self.speculator, DraftModelSpeculator):
-                self.speculator.prepare_propose(
-                    input_batch, num_sampled, num_rejected, self.sampler
+            try:
+                if isinstance(self.speculator, DraftModelSpeculator):
+                    self.speculator.prepare_propose(
+                        input_batch, num_sampled, num_rejected, self.sampler
+                    )
+                spec_hidden_states = get_drafter_hidden_states(
+                    self.model, draft_hidden_states
                 )
-            spec_hidden_states = get_drafter_hidden_states(
-                self.model, draft_hidden_states
-            )
-            with self.draft_context():
-                draft_tokens = self.speculator.propose(
-                    input_batch,
-                    attn_metadata,
-                    slot_mappings_by_layer,
-                    spec_hidden_states,
-                    aux_hidden_states,
-                    num_sampled,
-                    num_rejected,
-                    self.req_states.last_sampled_tokens,
-                    self.req_states.next_prefill_tokens,
-                    self.sampler.sampling_states.draft_temperature.gpu,
-                    self.sampler.sampling_states.seeds.gpu,
-                    num_speculative_tokens=num_spec_tokens,
-                    dp_sync_state=dp_sync_state,
-                    mm_inputs=mm_inputs,
-                )
+                with self.draft_context():
+                    draft_tokens = self.speculator.propose(
+                        input_batch,
+                        attn_metadata,
+                        slot_mappings_by_layer,
+                        spec_hidden_states,
+                        aux_hidden_states,
+                        num_sampled,
+                        num_rejected,
+                        self.req_states.last_sampled_tokens,
+                        self.req_states.next_prefill_tokens,
+                        self.sampler.sampling_states.draft_temperature.gpu,
+                        self.sampler.sampling_states.seeds.gpu,
+                        num_speculative_tokens=num_spec_tokens,
+                        dp_sync_state=dp_sync_state,
+                        mm_inputs=mm_inputs,
+                        prompt_embeds_overlay=prompt_embeds_overlay,
+                    )
+            finally:
+                if self.model_state.defer_prompt_embeds_free:
+                    self.model_state.finish_draft_prompt_embeds(input_batch)
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits

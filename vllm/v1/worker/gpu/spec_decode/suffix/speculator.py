@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
+    from vllm.v1.worker.gpu.model_states.interface import PromptEmbedsOverlay
     from vllm.v1.worker.gpu.states import RequestState
 
 logger = init_logger(__name__)
@@ -699,6 +700,7 @@ class SuffixSpeculator(BaseSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
+        prompt_embeds_overlay: PromptEmbedsOverlay | None = None,
     ) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
         if dummy_run:

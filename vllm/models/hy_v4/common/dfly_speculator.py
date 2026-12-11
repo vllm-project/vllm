@@ -24,7 +24,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.model_states.interface import ModelState, PromptEmbedsOverlay
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     get_target_lm_head,
     maybe_share_target_embed,
@@ -534,6 +534,7 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
+        prompt_embeds_overlay: PromptEmbedsOverlay | None = None,
     ) -> torch.Tensor:
         batch = input_batch.num_reqs
         query_width = self.num_query_per_req

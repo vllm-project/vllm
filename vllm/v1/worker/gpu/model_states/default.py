@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from functools import partial
 from typing import Any
 
 import torch
@@ -20,6 +21,7 @@ from vllm.v1.worker.gpu.mm.rope import get_rope_state
 from vllm.v1.worker.gpu.model_states.interface import (
     ModelSpecificAttnMetadata,
     ModelState,
+    PromptEmbedsOverlay,
 )
 from vllm.v1.worker.gpu.model_states.mm_pruning import (
     maybe_create_mm_pruner,
@@ -191,7 +193,7 @@ class DefaultModelState(ModelState):
 
         if self.prompt_embeds_state is not None:
             self.prompt_embeds_state.apply(
-                input_batch, req_states.num_computed_tokens.gpu, inputs_embeds
+                input_batch, inputs_embeds, defer_free=self.defer_prompt_embeds_free
             )
 
         return inputs_embeds[: input_batch.num_tokens_after_padding]
@@ -206,6 +208,18 @@ class DefaultModelState(ModelState):
             # EVS: strip the appended mrope-position channels.
             mm_embeds = self.mm_pruner.strip(mm_embeds)
         return mm_embeds, is_mm_embed
+
+    def prepare_draft_prompt_embeds(
+        self, input_batch: InputBatch
+    ) -> PromptEmbedsOverlay | None:
+        state = self.prompt_embeds_state
+        if state is not None and state.tensors and input_batch.has_prefill:
+            return partial(state.apply, draft_lookahead=1, defer_free=True)
+        return None
+
+    def finish_draft_prompt_embeds(self, input_batch: InputBatch) -> None:
+        if self.prompt_embeds_state is not None:
+            self.prompt_embeds_state.free_finished_prefills(input_batch)
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
