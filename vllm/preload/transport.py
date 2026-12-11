@@ -100,7 +100,7 @@ class SeedTransport:
         listen, source, token, _ = seed_config
         remote_source = source is not None and not isinstance(source, str)
         if (listen is not None or remote_source) and not token:
-            raise ValueError("A peer seed listener/source requires a token")
+            raise ValueError("A daemon-to-daemon listener/source requires a token")
         self._seedables = list(seedables)
         self._seed_config = seed_config
         self._server: socket.socket | None = None
