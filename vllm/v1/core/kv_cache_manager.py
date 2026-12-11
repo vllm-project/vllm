@@ -558,6 +558,10 @@ class KVCacheManager:
         num_local_computed_tokens = (
             request.num_computed_tokens + num_new_computed_tokens
         )
+        if num_new_computed_tokens > 0 and self.coordinator.has_unmaterialized_hit(
+            new_computed_block_list, num_local_computed_tokens
+        ):
+            return None
         total_computed_tokens = min(
             num_local_computed_tokens + num_external_computed_tokens,
             self.max_model_len,
@@ -591,6 +595,7 @@ class KVCacheManager:
                 num_tokens_main_model=full_num_tokens,
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
+                num_prompt_tokens=request.num_prompt_tokens,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
@@ -629,6 +634,7 @@ class KVCacheManager:
             num_local_computed_tokens=num_local_computed_tokens,
             num_tokens_main_model=num_tokens_main_model,
             prefill_end=prefill_end,
+            num_prompt_tokens=request.num_prompt_tokens,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
@@ -676,6 +682,17 @@ class KVCacheManager:
         # remote. Update state for locally cached blocks.
         if delay_cache_blocks:
             return self.create_kv_cache_blocks(new_blocks)
+
+        for mgr in self.coordinator.single_type_managers:
+            if isinstance(mgr, MambaManager):
+                mgr.prepare_prefill_checkpoint(
+                    request=request,
+                    total_computed_tokens=num_local_computed_tokens
+                    + num_external_computed_tokens,
+                    num_tokens_main_model=num_tokens_main_model,
+                    prefill_end=prefill_end,
+                    retention_interval=self.coordinator.retention_interval,
+                )
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
         # + num_external_computed_tokens + num_new_tokens, but must exclude
@@ -819,9 +836,9 @@ class KVCacheManager:
     def estimate_cached_tokens(self, request: Request) -> int:
         """Estimate the number of tokens cached by the request."""
         cached_tokens: int | None = None
-        for group, blocks in zip(
+        for group, manager in zip(
             self.kv_cache_config.kv_cache_groups,
-            self.get_blocks(request.request_id).blocks,
+            self.coordinator.single_type_managers,
         ):
             if not group.prefix_cacheable:
                 continue
@@ -829,13 +846,7 @@ class KVCacheManager:
                 # Cross-attention groups are not prefix cached.
                 continue
 
-            # Coverage grows along the block table: the last hashed block has the most.
-            group_cached_tokens = 0
-            for block in reversed(blocks):
-                if block.block_hash_num_tokens:
-                    group_cached_tokens = block.block_hash_num_tokens
-                    break
-
+            group_cached_tokens = manager.estimate_cached_tokens(request.request_id)
             cached_tokens = (
                 group_cached_tokens
                 if cached_tokens is None
@@ -946,6 +957,26 @@ class KVCacheManager:
             alignment_tokens=self.state_checkpoint_alignment,
         )
 
+    def take_mamba_prefill_checkpoints(
+        self,
+    ) -> tuple[dict[int, dict[str, tuple[int, int]]], list[KVCacheBlock]]:
+        """Drain pending detached prefill checkpoints and return their retained
+        blocks."""
+        checkpoints: dict[int, dict[str, tuple[int, int]]] = {}
+        retained_blocks: list[KVCacheBlock] = []
+        for group_id, mgr in enumerate(self.coordinator.single_type_managers):
+            if not isinstance(mgr, MambaManager):
+                continue
+            pending = mgr.take_pending_prefill_checkpoints()
+            if not pending:
+                continue
+            checkpoints[group_id] = {
+                req_id: (offset, block.block_id)
+                for req_id, (offset, block) in pending.items()
+            }
+            retained_blocks.extend(block for _, block in pending.values())
+        return checkpoints, retained_blocks
+
     def take_boundary_state_offloads(
         self,
     ) -> dict[str, list[tuple[int, int, int]]]:
@@ -998,3 +1029,7 @@ class KVCacheManager:
     def new_step_starts(self) -> None:
         """Notify the coordinator that a new step is starting."""
         self.coordinator.new_step_starts()
+
+    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
+        """Whether any group must wait a step to take this prefix-cache hit."""
+        return self.coordinator.defers_hit(new_computed_blocks.blocks)

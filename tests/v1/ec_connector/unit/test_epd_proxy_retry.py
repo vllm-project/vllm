@@ -20,10 +20,10 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from vllm.entrypoints.generate.base.protocol import validate_request_mm_kwargs
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.parse import MultiModalDataItems, VideoProcessorItems
 from vllm.multimodal.processing.inputs import ProcessorInputs
+from vllm.renderers.types import MultiModalRequestPolicy
 
 PROXY_REL = "examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py"
 
@@ -39,14 +39,6 @@ def proxy():
     return module
 
 
-class _Response:
-    def __init__(self, params):
-        self._params = params
-
-    async def read(self):
-        return msgspec.json.encode({"kv_transfer_params": self._params})
-
-
 def test_maybe_prefill_leaves_the_caller_body_untouched(proxy, monkeypatch):
     """A decode retry re-enters this function with the body it was given.
 
@@ -58,7 +50,7 @@ def test_maybe_prefill_leaves_the_caller_body_untouched(proxy, monkeypatch):
 
     async def _stage(req_data, p_url, req_id, dp_rank=None):
         assert "kv_transfer_params" not in req_data
-        return _Response(served.pop(0))
+        return served.pop(0)
 
     monkeypatch.setattr(proxy, "process_prefill_stage", _stage)
 
@@ -1061,16 +1053,16 @@ async def test_per_video_kwargs_http_validation(
         else "Per-request mm_processor_kwargs are disabled"
     )
     stream_finished = False
+    mm_request_policy = MultiModalRequestPolicy(trust_request_mm_kwargs=trust)
 
     async def backend(request):
         stage = request.match_info["stage"]
         payload = await request.json()
         seen[stage].append(payload)
         try:
-            validate_request_mm_kwargs(
+            mm_request_policy.validate(
                 mm_processor_kwargs=payload.get("mm_processor_kwargs"),
                 media_io_kwargs=payload.get("media_io_kwargs"),
-                trust_request_mm_kwargs=trust,
             )
         except VLLMValidationError as exc:
             return web.json_response({"error": str(exc)}, status=400)
