@@ -95,6 +95,7 @@ async def test_logprobs(client: openai.AsyncOpenAI):
     assert len(outputs[-1].content[-1].logprobs[0].top_logprobs) == 5
 
 
+@pytest.mark.skip_rust_frontend("rejects output logprobs")
 @pytest.mark.asyncio
 async def test_logprobs_exclude_reasoning(client: openai.AsyncOpenAI):
     """Non-streaming output_text logprobs cover the answer, not the reasoning."""
