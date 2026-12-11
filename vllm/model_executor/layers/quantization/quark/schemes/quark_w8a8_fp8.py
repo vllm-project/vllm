@@ -224,8 +224,10 @@ class QuarkW8A8Fp8PerBlock(QuarkScheme):
         self,
         weight_quant_key: QuantKey,
         activation_quant_key: QuantKey | None,
+        allow_weight_preshuffle: bool = False,
     ):
         super().__init__(weight_quant_key, activation_quant_key)
+        self.allow_weight_preshuffle = allow_weight_preshuffle
         self.weight_scale_dtype = weight_quant_key.scale.dtype
         if self.weight_quant_key == kFp8Static128BlockE8M0Sym:
             # TODO: oracle needs to support kFp8Static128BlockE8M0Sym.
@@ -305,6 +307,7 @@ class QuarkW8A8Fp8PerBlock(QuarkScheme):
             input_dtype=self.input_dtype,
             out_dtype=self.out_dtype,
             module_name=self.__class__.__name__,
+            allow_weight_preshuffle=self.allow_weight_preshuffle,
         )
         logger.debug_once(
             "Selected %s for QuarkW8A8Fp8PerBlock",

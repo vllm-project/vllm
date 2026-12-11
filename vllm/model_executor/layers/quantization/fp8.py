@@ -377,6 +377,7 @@ class Fp8LinearMethod(LinearMethodBase):
             # XPU only; on CUDA, DeepGEMM follows its own E8M0 setting.
             activation_scale_ue8m0=current_platform.is_xpu()
             and self.quant_config.scale_fmt == "ue8m0",
+            allow_weight_preshuffle=self.quant_config.allow_weight_preshuffle,
         )
 
         self.use_marlin = isinstance(self.fp8_linear, MarlinFp8LinearKernel)

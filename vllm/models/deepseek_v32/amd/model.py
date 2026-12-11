@@ -148,6 +148,10 @@ class DeepseekV32Model(torch.nn.Module):
 
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
+        if quant_config is not None:
+            # The weights of its FP8 linears are only read through their kernel or
+            # `get_and_maybe_dequant_weights`, so a kernel may shuffle them.
+            quant_config.allow_weight_preshuffle = True
         self.config = config
         from vllm.platforms import current_platform
 

@@ -27,6 +27,7 @@ from vllm.model_executor.kernels.linear.fp8.aiter import (
     AiterFp8BlockLinearKernel,
     AiterHipbMMPerTokenFp8LinearKernel,
     AiterPerTokenFp8LinearKernel,
+    AiterPreshuffledFp8BlockLinearKernel,
     AiterPreshuffledPerTokenFp8LinearKernel,
     AiterTritonPerTensorFp8LinearKernel,
 )
@@ -402,6 +403,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "aiter": {
         AiterInt8LinearKernel,
         AiterFp8BlockLinearKernel,
+        AiterPreshuffledFp8BlockLinearKernel,
         AiterPerTokenFp8LinearKernel,
         AiterPreshuffledPerTokenFp8LinearKernel,
         AiterTritonPerTensorFp8LinearKernel,
@@ -553,6 +555,7 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
         BlockWiseTorchFp8LinearKernel,
     ],
     PlatformEnum.ROCM: [
+        AiterPreshuffledFp8BlockLinearKernel,
         AiterFp8BlockLinearKernel,
         TritonFp8BlockLinearKernel,
     ],
@@ -885,6 +888,7 @@ def init_fp8_linear_kernel(
     force_kernel: type[Fp8LinearKernel] | None = None,
     module_name: str | None = None,
     activation_scale_ue8m0: bool = False,
+    allow_weight_preshuffle: bool = False,
 ) -> Fp8LinearKernel | Fp8BlockLinearKernel:
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
@@ -897,6 +901,7 @@ def init_fp8_linear_kernel(
         out_dtype=out_dtype,
         weight_shape=weight_shape,
         activation_scale_ue8m0=activation_scale_ue8m0,
+        allow_weight_preshuffle=allow_weight_preshuffle,
     )
 
     if activation_quant_key.scale.group_shape.is_per_group():
@@ -1538,6 +1543,7 @@ __all__ = [
     "Int8LinearLayerConfig",
     "AiterHipbMMPerTokenFp8LinearKernel",
     "AiterPreshuffledPerTokenFp8LinearKernel",
+    "AiterPreshuffledFp8BlockLinearKernel",
     "AiterPerTokenFp8LinearKernel",
     "AiterTritonPerTensorFp8LinearKernel",
     "NvFp4LinearKernel",
