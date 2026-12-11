@@ -20,7 +20,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor
 from vllm.v1.worker.gpu.input_batch import post_update
 from vllm.v1.worker.gpu.mm.rope import RopeState
-from vllm.v1.worker.gpu.sample.penalties import bincount
+from vllm.v1.worker.gpu.sample.penalties import bincount, bincount_output
 
 STRIDE = 1_000_000  # max_model_len
 ROW = 2559  # ROW * STRIDE > 2**31 (first overflowing row at 1M: 2148)
@@ -63,7 +63,8 @@ def test_staged_write_high_row():
 
 
 def test_bincount_high_row():
-    """penalties.bincount past the int32 offset limit must hit the right row."""
+    """penalties.bincount and bincount_output past the int32 offset limit must
+    hit the right row."""
     device = torch.device("cuda:0")
     tokens = torch.arange(PREFILL_LEN, dtype=torch.int32, device=device)
 
@@ -72,31 +73,36 @@ def test_bincount_high_row():
     all_token_ids[ROW, :PREFILL_LEN] = tokens
 
     prompt_len = torch.zeros(NUM_ROWS, dtype=torch.int32, device=device)
-    prefill_len = torch.zeros(NUM_ROWS, dtype=torch.int32, device=device)
+    total_len = torch.zeros(NUM_ROWS, dtype=torch.int32, device=device)
     prompt_len[[0, ROW]] = PROMPT_LEN
-    prefill_len[[0, ROW]] = PREFILL_LEN
+    total_len[[0, ROW]] = PREFILL_LEN
 
     idx_mapping = torch.tensor([0, ROW], dtype=torch.int64, device=device)
     prompt_bin_mask = torch.zeros(
         NUM_ROWS, cdiv(VOCAB_SIZE, 32), dtype=torch.int32, device=device
     )
-    output_bin_counts = torch.zeros(
-        NUM_ROWS, VOCAB_SIZE, dtype=torch.int32, device=device
-    )
+    output_bin_counts = torch.zeros(2, VOCAB_SIZE, dtype=torch.int32, device=device)
 
     bincount(
         idx_mapping,
         all_token_ids,
         prompt_len,
-        prefill_len,
         prompt_bin_mask,
+        max_prompt_len=PROMPT_LEN,
+    )
+    bincount_output(
+        idx_mapping,
+        all_token_ids,
+        prompt_len,
+        total_len,
         output_bin_counts,
-        max_prefill_len=PREFILL_LEN,
+        max_output_len=PREFILL_LEN - PROMPT_LEN,
+        vocab_size=VOCAB_SIZE,
     )
     torch.accelerator.synchronize()
 
     assert torch.equal(prompt_bin_mask[ROW], prompt_bin_mask[0])
-    assert torch.equal(output_bin_counts[ROW], output_bin_counts[0])
+    assert torch.equal(output_bin_counts[1], output_bin_counts[0])
     # Sanity: the control row got prompt bits and output counts.
     assert prompt_bin_mask[0, : cdiv(PROMPT_LEN, 32)].any().item()
     assert (
@@ -125,7 +131,6 @@ def test_post_update_high_row():
         idx_mapping,
         num_computed,
         last_sampled,
-        None,  # output_bin_counts: a second product of the same idx load
         sampled_tokens,
         num_sampled,
         num_rejected,
