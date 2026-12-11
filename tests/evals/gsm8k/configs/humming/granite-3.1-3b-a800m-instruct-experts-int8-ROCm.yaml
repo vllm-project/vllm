@@ -1,0 +1,8 @@
+model_name: "ibm-granite/granite-3.1-3b-a800m-instruct"
+accuracy_threshold: 0.54
+num_questions: 1319
+num_fewshot: 5
+server_args: >-
+  --enforce-eager
+  --max-model-len 4096
+  --quantization experts_int8
