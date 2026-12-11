@@ -420,7 +420,7 @@ class UBatchRunner:
             ubatch_block_tables = tuple(
                 block_table[ubatch_slice.request_slice] for block_table in block_tables
             )
-            # Builders that size work by SM count must see the microbatch's.
+            # Builders that plan DeepGEMM work must see the microbatch's SM count.
             with self.sm_control:
                 attn_metadata.append(
                     self.model_state.prepare_attn(
