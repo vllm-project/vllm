@@ -263,16 +263,12 @@ def parse_chat_message_content_mm_part(
             return "image_url", image_url
         if "image_pil" in part:
             # "image_pil" could be None if UUID is provided.
-            image_params = cast(  # type: ignore
-                CustomChatCompletionContentPILImageParam, part
-            )
+            image_params = cast(CustomChatCompletionContentPILImageParam, part)
             image_pil = image_params.get("image_pil", None)
             return "image_pil", image_pil
         if "image_embeds" in part:
             # "image_embeds" could be None if UUID is provided.
-            image_params = cast(  # type: ignore
-                ChatCompletionContentPartImageEmbedsParam, part
-            )
+            image_params = cast(ChatCompletionContentPartImageEmbedsParam, part)
             image_embeds = image_params.get("image_embeds", None)
             return "image_embeds", image_embeds
         if "audio_embeds" in part and part_type != "video_embeds":
@@ -405,7 +401,7 @@ def parse_chat_message_content_parts(
 
     if wrap_dicts:
         # Parsing wraps images and texts as interleaved dictionaries
-        return [ConversationMessage(role=role, content=content)]  # type: ignore
+        return [ConversationMessage(role=role, content=content)]
     texts = cast(list[str], content)
     mm_placeholder_storage = mm_parser.mm_placeholder_storage()
     if mm_placeholder_storage:
@@ -580,9 +576,9 @@ def _strip_claude_code_billing_header(
 ) -> list[ChatCompletionContentPartParam]:
     """Drop Claude Code's attribution header line from system text parts.
 
-    Its ``cch`` value changes on every request, so a prompt that keeps it
+    Its `cch` value changes on every request, so a prompt that keeps it
     misses the prefix cache from the header on. Gateways that translate
-    Anthropic requests to chat completions keep it; ``/v1/messages`` drops
+    Anthropic requests to chat completions keep it; `/v1/messages` drops
     the same block.
     """
     out: list[ChatCompletionContentPartParam] = []
@@ -613,6 +609,7 @@ def parse_chat_message_content(
     content_format: ChatTemplateContentFormat,
     interleave_strings: bool,
     mm_processor_kwargs: dict[str, Any] | None = None,
+    normalize_for_jinja: bool = True,
 ) -> list[ConversationMessage]:
     role = message["role"]
     content = message.get("content")
@@ -628,6 +625,18 @@ def parse_chat_message_content(
             mm_processor_kwargs=mm_processor_kwargs,
         )[0]["content"]
 
+    if role == "assistant":
+        refusal = message.get("refusal")
+        if isinstance(refusal, str) and refusal:
+            if content is not None and not isinstance(content, str):
+                content = list(content)
+            if not content:
+                content = [
+                    ChatCompletionContentPartRefusalParam(
+                        type="refusal", refusal=refusal
+                    )
+                ]
+
     if content is None:
         content = []
     elif isinstance(content, str):
@@ -636,7 +645,7 @@ def parse_chat_message_content(
         content = _strip_claude_code_billing_header(content)  # type: ignore[arg-type]
     result = parse_chat_message_content_parts(
         role,
-        content,  # type: ignore
+        content,
         mm_tracker,
         wrap_dicts=(content_format == "openai"),
         interleave_strings=interleave_strings,
@@ -669,7 +678,7 @@ def parse_chat_message_content(
             # However, tool_reference items must be preserved as structured
             # dicts for the chat template to expand them.
             msg_content = result_msg.get("content")
-            if isinstance(msg_content, list):
+            if normalize_for_jinja and isinstance(msg_content, list):
                 has_non_text = any(
                     isinstance(item, dict) and item.get("type") != "text"
                     for item in msg_content
@@ -777,6 +786,7 @@ def parse_chat_messages(
     content_format: ChatTemplateContentFormat,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
+    normalize_for_jinja: bool = True,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -799,6 +809,7 @@ def parse_chat_messages(
                 and model_config.multimodal_config.interleave_mm_strings
             ),
             mm_processor_kwargs=mm_processor_kwargs,
+            normalize_for_jinja=normalize_for_jinja,
         )
 
         conversation.extend(sub_messages)
@@ -816,6 +827,7 @@ async def parse_chat_messages_async(
     content_format: ChatTemplateContentFormat,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
+    normalize_for_jinja: bool = True,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -838,6 +850,7 @@ async def parse_chat_messages_async(
                 and model_config.multimodal_config.interleave_mm_strings
             ),
             mm_processor_kwargs=mm_processor_kwargs,
+            normalize_for_jinja=normalize_for_jinja,
         )
 
         conversation.extend(sub_messages)
