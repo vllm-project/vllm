@@ -2122,6 +2122,7 @@ def _hybrid_prefix_match_config(
     mamba_block_size: int | None = None,
     swa_block_size: int | None = None,
     full_tokens_per_state: int = 1,
+    mamba_checkpoint_alignment: int | None = None,
 ) -> KVCacheConfig:
     groups = [
         new_kv_cache_group(
@@ -2144,7 +2145,10 @@ def _hybrid_prefix_match_config(
                     shapes=((1, 1),),
                     dtypes=(torch.float32,),
                 ),
-                MambaManager.config(enable_prefix_caching=True),
+                MambaManager.config(
+                    enable_prefix_caching=True,
+                    prefill_checkpoint_alignment=mamba_checkpoint_alignment,
+                ),
             )
         )
     if swa_block_size is not None:
@@ -2184,6 +2188,37 @@ def test_explicit_prefix_match_unit_rejects_fallback_to_scheduler_block(
 
     with pytest.raises(ValueError, match=error_match):
         kv_cache_utils.resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+
+
+@pytest.mark.parametrize("unit", [16, 32])
+def test_prefix_match_unit_rejects_unaligned_mamba_checkpoints(unit: int):
+    kv_cache_config = _hybrid_prefix_match_config(
+        576, 576, mamba_checkpoint_alignment=64
+    )
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(enable_prefix_caching=True, prefix_match_unit=unit)
+    )
+
+    with pytest.raises(ValueError, match=r"prefill checkpoint alignment .*\(64\)"):
+        kv_cache_utils.resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("unit", "alignment"), [(64, 64), (192, 64), (None, 64), (16, 1), (16, None)]
+)
+def test_prefix_match_unit_allows_aligned_mamba_checkpoints(
+    unit: int | None, alignment: int | None
+):
+    kv_cache_config = _hybrid_prefix_match_config(
+        576, 576, mamba_checkpoint_alignment=alignment
+    )
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(enable_prefix_caching=True, prefix_match_unit=unit)
+    )
+
+    assert kv_cache_utils.resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    ) == (576, unit or 576)
 
 
 @pytest.mark.parametrize(

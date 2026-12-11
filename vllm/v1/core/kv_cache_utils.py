@@ -821,6 +821,28 @@ def _unsupported_fine_grained_managers(
     )
 
 
+def _check_mamba_checkpoint_alignment(
+    groups: Sequence[KVCacheGroup], prefix_match_unit: int
+) -> None:
+    """Reject a unit whose hits can end between the Mamba backends' prefill
+    checkpoints: every such prefill would be split into extra steps.
+    """
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+    for group in groups:
+        params = group.manager_config.params
+        if not isinstance(params, MambaManager.Params):
+            continue
+        alignment = params.prefill_checkpoint_alignment
+        if alignment is not None and prefix_match_unit % alignment != 0:
+            raise ValueError(
+                f"Invalid prefix_match_unit={prefix_match_unit}; it must be a "
+                "multiple of the prefill checkpoint alignment of the Mamba "
+                f"layers ({alignment}). Prefix-cache hits ending between "
+                "checkpoints would add prefill steps."
+            )
+
+
 def partial_hash_hits_enabled(
     kv_cache_groups: Sequence[KVCacheGroup],
     hash_block_size: int,
@@ -874,7 +896,8 @@ def resolve_kv_cache_block_sizes(
       `cache_config.prefix_match_unit` override if set, else the GCD of
       group block sizes; every group's block size must be divisible by it.
       An explicit override is also rejected if prefix-cache hits would fall
-      back to `scheduler_block_size` instead of landing on it.
+      back to `scheduler_block_size` instead of landing on it, or if it is not
+      a multiple of the Mamba prefill checkpoint alignment.
       Returns the scheduler block size (i.e. disables finer hashing) if block
       hashing is inactive, or prefix caching is off for a mamba group.
     """
@@ -968,6 +991,8 @@ def resolve_kv_cache_block_sizes(
                 f"({scheduler_block_size}). Unset it or set it to "
                 f"{scheduler_block_size}."
             )
+    if cache_config.enable_prefix_caching and requested is not None:
+        _check_mamba_checkpoint_alignment(groups, requested)
     prefix_alignments = {
         spec.tokens_per_state
         for group in groups
