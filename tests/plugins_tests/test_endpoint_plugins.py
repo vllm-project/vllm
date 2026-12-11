@@ -25,6 +25,7 @@ import time
 import warnings
 from argparse import Namespace
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -49,7 +50,12 @@ from vllm.entrypoints.launchers.launcher import (
     terminate_if_errored,
 )
 from vllm.logger import configure_logging_from_args
-from vllm.plugins import load_endpoint_plugins
+from vllm.plugins import (
+    DEFAULT_PLUGINS_GROUP,
+    ENDPOINT_PLUGINS_GROUP,
+    load_endpoint_plugins,
+    plugins_to_load,
+)
 from vllm.plugins.endpoint_plugins.interface import (
     EndpointPlugin,
     _PluginLifecycle,
@@ -133,6 +139,27 @@ def _fake_loader(factories: dict[str, Any]):
 
 def test_dummy_plugin_satisfies_protocol():
     assert isinstance(DummyAdminEndpointPlugin(), EndpointPlugin)
+
+
+@pytest.mark.parametrize(
+    ("group", "allowed", "expected"),
+    [
+        (DEFAULT_PLUGINS_GROUP, None, ["a", "b"]),
+        (DEFAULT_PLUGINS_GROUP, "b", ["b"]),
+        # Endpoint plugins load only when `VLLM_PLUGINS` names them.
+        (ENDPOINT_PLUGINS_GROUP, None, []),
+        (ENDPOINT_PLUGINS_GROUP, "b", ["b"]),
+    ],
+)
+def test_plugins_to_load(monkeypatch: pytest.MonkeyPatch, group, allowed, expected):
+    if allowed is None:
+        monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_PLUGINS", allowed)
+    discovered = [SimpleNamespace(name="a"), SimpleNamespace(name="b")]
+    monkeypatch.setattr("importlib.metadata.entry_points", lambda group: discovered)
+
+    assert [plugin.name for plugin in plugins_to_load(group)] == expected
 
 
 def test_no_plugins_loaded_when_allowlist_unset(monkeypatch: pytest.MonkeyPatch):
@@ -1364,7 +1391,7 @@ async def _serve_in_child(
                 handled.clear()
 
     class _BadSignature(_Blocking):
-        async def stop(self) -> None:  # type: ignore[override]
+        async def stop(self) -> None:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
             raise AssertionError("a stop without `state` cannot be called")
 
     blocking = _BadSignature if case == "stop_bad_signature" else _Blocking
@@ -2033,7 +2060,7 @@ _LIVE_ARGS = [
 @pytest.mark.parametrize("shutdown_source", ["sigterm", "callback"])
 async def test_live_engine_drains_accepted_owner(shutdown_source: str):
     """An accepted owner can submit real generation after host drain begins."""
-    from tests.entrypoints.launchers.test_shutdown import (
+    from tests.entrypoints.e2e.launchers.test_shutdown import (
         _assert_children_cleaned_up,
         _get_child_pids,
     )
