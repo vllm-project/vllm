@@ -3,7 +3,9 @@
 """Muse Spark ROCm decode MoE kernels."""
 
 from types import SimpleNamespace
+from typing import TypeVar
 
+import numpy as np
 import pytest
 import torch
 
@@ -12,6 +14,11 @@ from vllm.model_executor.layers.fused_moe.expert_map_manager import (
     determine_expert_map,
 )
 from vllm.models.muse_spark.amd import ulysses_sp as usp
+from vllm.models.muse_spark.amd.expert_replicas import (
+    ExpertTensors,
+    LayerExpertReplicas,
+    layer_replicas,
+)
 from vllm.models.muse_spark.amd.muse_moe_runner import (
     MuseSparkAiterFp8Experts,
     MuseSparkAiterMxfp4Experts,
@@ -30,6 +37,8 @@ from .moe.test_muse_spark_rocm_bf16_moe import (
     _rms_norm,
     _route_launcher,
 )
+
+T = TypeVar("T")
 
 NUM_EXPERTS = 256
 TOP_K = 8
@@ -402,6 +411,775 @@ def test_compact_experts_match_the_flydsl_stages(
     monkeypatch.setattr(decode_moe, "supports_compact_moe", lambda *args: False)
     flydsl = experts()
     assert rel_l2(compact, flydsl) < COMPACT_REL_L2
+
+
+# Expert-parallel layouts of the expert replicas: (ranks, copies per rank).
+REPLICA_LAYOUTS = [(4, 4), (4, 8), (8, 8)]
+# Decode also takes the "ring1" placement (every rank copies the next rank's
+# experts).
+DECODE_REPLICA_LAYOUTS = REPLICA_LAYOUTS + [(2, "ring1"), (4, "ring1"), (8, "ring1")]
+
+
+def _expert_load(ranks: int) -> np.ndarray:
+    return np.random.default_rng(ranks).pareto(1.0, NUM_EXPERTS) + 0.01
+
+
+def _skewed_routes(
+    num_tokens: int, load: np.ndarray, skewed: bool, device, strength: float = 3.0
+) -> torch.Tensor:
+    logits = torch.randn(num_tokens, NUM_EXPERTS, device=device)
+    if skewed:
+        logits += strength * torch.from_numpy(np.log(load)).float().to(device)
+    return torch.topk(logits, TOP_K, dim=-1).indices.to(torch.int32)
+
+
+def _random_mxfp4_experts(device: torch.device) -> tuple[torch.Tensor, ...]:
+    """Shuffled-layout MXFP4 weights and E8M0 scales of every expert at Muse
+    Spark's expert shapes (random codes, scales 2^-6..2^-3 so that outputs stay
+    well inside bf16), as bytes."""
+    gen = torch.Generator(device=device).manual_seed(0)
+
+    def rand(shape, lo=0, hi=256):
+        return torch.randint(
+            lo, hi, shape, dtype=torch.uint8, device=device, generator=gen
+        )
+
+    inter = HIDDEN
+    return (
+        rand((NUM_EXPERTS, 2 * inter, HIDDEN // 2)),
+        rand((NUM_EXPERTS, HIDDEN, inter // 2)),
+        rand((NUM_EXPERTS, 2 * inter, HIDDEN // 32), 121, 125),
+        rand((NUM_EXPERTS, HIDDEN, inter // 32), 121, 125),
+    )
+
+
+_EXPERT_DTYPES = (
+    torch.float4_e2m1fn_x2,
+    torch.float4_e2m1fn_x2,
+    torch.float8_e8m0fnu,
+    torch.float8_e8m0fnu,
+)
+
+
+# The "ring1" search only takes a busiest-rank cost within `RING1_CANDIDATES`
+# cost units of the mean, so its moves show on mildly skewed routing; heavily
+# skewed steps stay on the owners.
+RING1_SKEW = 0.5
+
+
+def _ring1_routes(num_tokens: int, ranks: int, device) -> torch.Tensor:
+    """Routes on distinct experts where rank 1 selects one expert more than an
+    even share and rank 0 one fewer, so that handing one expert down the ring
+    balances the step (needs `num_tokens * TOP_K + ranks <= NUM_EXPERTS`)."""
+    n = num_tokens * TOP_K
+    local = NUM_EXPERTS // ranks
+    counts = [n // ranks] * ranks
+    counts[0] -= 1
+    counts[1] += 1
+    ids = torch.cat([r * local + torch.arange(c) for r, c in enumerate(counts)])
+    g = torch.Generator().manual_seed(num_tokens + ranks)
+    ids = ids[torch.randperm(n, generator=g)]
+    return ids.view(num_tokens, TOP_K).to(torch.int32).to(device)
+
+
+def _plan(load: np.ndarray, ranks: int, replicas: int | str):
+    """`(plan, copies per rank, ring1)` of a layout."""
+    from vllm.models.muse_spark.amd import expert_replicas as er
+
+    if replicas == "ring1":
+        return er.plan_ring1(NUM_EXPERTS, ranks), NUM_EXPERTS // ranks, True
+    assert isinstance(replicas, int)
+    return er.plan_layer(load, ranks, replicas), replicas, False
+
+
+def _rank_replicas(
+    experts, plan, rank: int, ranks: int, replicas: int, ring1: bool = False
+) -> tuple[LayerExpertReplicas, ExpertTensors]:
+    """One rank's `[local + R]` storages (own experts, then its copies in slot
+    order; unused slots hold expert 0), its replica state and its own experts'
+    views, as attached at load time."""
+    local = NUM_EXPERTS // ranks
+    copies = [e for _, e in sorted((s, e) for e, c, s in plan if c == rank)]
+    rows = list(range(rank * local, (rank + 1) * local))
+    rows += copies + [0] * (replicas - len(copies))
+    idx = torch.tensor(rows, device=experts[0].device)
+    w13, w2, s13, s2 = (
+        t[idx].contiguous().view(dtype) for t, dtype in zip(experts, _EXPERT_DTYPES)
+    )
+    storages = (w13, w2, s13, s2)
+    own = (w13[:local], w2[:local], s13[:local], s2[:local])
+    for t in (w13, w2, *own[:2]):
+        t.is_shuffled = True
+    layer = layer_replicas(plan, rank, ranks, NUM_EXPERTS, replicas, storages, ring1)
+    return layer, own
+
+
+def _owner_index(rank: int, ranks: int, device) -> torch.Tensor:
+    local = NUM_EXPERTS // ranks
+    index = torch.full((NUM_EXPERTS,), -1, dtype=torch.int32, device=device)
+    index[rank * local : (rank + 1) * local] = torch.arange(local, device=device)
+    return index
+
+
+def _holders(step_indices: list[np.ndarray], plan, local: int) -> np.ndarray:
+    """The rank computing each expert's routes in one step, from the ranks'
+    `[E]` step indices after the call. Asserts that each expert is computed by
+    exactly one rank: its owner in its own slot, or a planned copy rank in the
+    planned replica slot."""
+    copies = {(e, c): local + s for e, c, s in plan}
+    held = np.stack(step_indices) >= 0
+    assert (held.sum(0) == 1).all(), "an expert has no holder or several"
+    holders = held.argmax(0)
+    for e, r in enumerate(holders):
+        idx = step_indices[r][e]
+        if r == e // local:
+            assert idx == e - r * local, (e, r, idx)
+        else:
+            assert copies.get((e, int(r))) == idx, (e, r, idx)
+    return holders
+
+
+def _busiest_rank_cost(counts, holders, ranks: int, block_m: int) -> int:
+    """The largest per-rank cost of a step, counted as expert weight reads by
+    blocks of routes."""
+    from vllm.models.muse_spark.amd.ops import compact_moe as cm
+
+    blocks = (counts + block_m - 1) // block_m
+    cost = np.where(
+        counts > 0,
+        cm.REPLICA_COST_UNIT + cm.REPLICA_COST_EXTRA_BLOCK * (blocks - 1),
+        0,
+    )
+    return int(np.bincount(holders, weights=cost, minlength=ranks).max())
+
+
+@pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
+@pytest.mark.parametrize("ranks,replicas", DECODE_REPLICA_LAYOUTS)
+@pytest.mark.parametrize("num_tokens", [8, 64, COMPACT_MAX_TOKENS])
+@pytest.mark.parametrize("routing", ["random", "skewed"])
+@torch.inference_mode()
+def test_compact_experts_with_replicas_compute_every_route_once(
+    ranks: int, replicas: int | str, num_tokens: int, routing: str
+) -> None:
+    """Over two steps on the same step indices: every expert's routes are
+    computed by exactly one rank (its owner, or a planned copy in the planned
+    slot) with the owner's output rows, the busiest rank's cost is no higher
+    than with owners only, and skewed routing moves some experts to copies."""
+    from vllm.models.muse_spark.amd.ops import compact_moe as cm
+
+    torch.manual_seed(num_tokens + ranks)
+    device = torch.device("cuda")
+    local = NUM_EXPERTS // ranks
+    experts = _random_mxfp4_experts(device)
+    load = _expert_load(ranks)
+    plan, replicas, ring1 = _plan(load, ranks, replicas)
+    owner = np.arange(NUM_EXPERTS) // local
+    rank_state = [
+        _rank_replicas(experts, plan, r, ranks, replicas, ring1) for r in range(ranks)
+    ]
+    for step in range(2):
+        topk_ids = _skewed_routes(
+            num_tokens,
+            load,
+            routing == "skewed" and step == 0,
+            device,
+            RING1_SKEW if ring1 else 3.0,
+        )
+        x = torch.randn(num_tokens, HIDDEN, dtype=torch.bfloat16, device=device)
+        counts = np.bincount(topk_ids.cpu().numpy().ravel(), minlength=NUM_EXPERTS)
+        owners_out = [
+            cm.compact_moe_experts(x, topk_ids, _owner_index(r, ranks, device), *own)
+            for r, (_, own) in enumerate(rank_state)
+        ]
+        computed = torch.zeros(num_tokens, TOP_K, dtype=torch.int32, device=device)
+        for layer, _ in rank_state:
+            out = cm.compact_moe_experts(
+                x, topk_ids, layer.step_index, *layer.storages, replicas=layer.table
+            )
+            mine = layer.step_index[topk_ids.long()] >= 0
+            computed += mine.int()
+            for o in range(ranks):
+                sel = mine & (topk_ids // local == o)
+                if sel.any():
+                    torch.testing.assert_close(out[sel], owners_out[o][sel])
+        assert bool((computed == 1).all())
+        holders = _holders(
+            [layer.step_index.cpu().numpy() for layer, _ in rank_state], plan, local
+        )
+        block_m = cm.tile_config(num_tokens).block_m
+        assert _busiest_rank_cost(counts, holders, ranks, block_m) <= (
+            _busiest_rank_cost(counts, owner, ranks, block_m)
+        )
+        if routing == "skewed" and step == 0 and num_tokens >= 64:
+            assert (holders != owner)[counts > 0].any(), "no expert moved"
+
+
+@pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
+@pytest.mark.parametrize("ranks,replicas", DECODE_REPLICA_LAYOUTS)
+@pytest.mark.parametrize(
+    "num_tokens,num_padding", [(8, 3), (64, 17), (192, 64), (24, 24)]
+)
+@torch.inference_mode()
+def test_compact_experts_with_replicas_ignore_padding_rows(
+    ranks: int, replicas: int | str, num_tokens: int, num_padding: int
+) -> None:
+    """Padding rows with arbitrary routes leave the replica assignment (every
+    rank's step index) and the real rows' outputs unchanged, and are still
+    computed: every route once, with its owner's output."""
+    from vllm.models.muse_spark.amd.ops import compact_moe as cm
+
+    torch.manual_seed(num_tokens + ranks)
+    device = torch.device("cuda")
+    local = NUM_EXPERTS // ranks
+    experts = _random_mxfp4_experts(device)
+    load = _expert_load(ranks)
+    plan, replicas, ring1 = _plan(load, ranks, replicas)
+    real = num_tokens - num_padding
+    topk_ids = _skewed_routes(
+        num_tokens, load, True, device, RING1_SKEW if ring1 else 3.0
+    )
+    padding = torch.zeros(num_tokens, dtype=torch.bool, device=device)
+    padding[real:] = True
+    x = torch.randn(num_tokens, HIDDEN, dtype=torch.bfloat16, device=device)
+    # Garbage routes: every padding row on rank 0's experts, then on the
+    # hottest replicated experts.
+    hot = torch.tensor([e for e, _, _ in plan[:TOP_K]], device=device)
+    slots = torch.arange(TOP_K, device=device)
+    garbage = [slots, hot[slots % len(hot)]]
+    owners = [
+        _rank_replicas(experts, plan, r, ranks, replicas, ring1) for r in range(ranks)
+    ]
+    results, indices = [], []
+    for g in garbage:
+        ids = topk_ids.clone()
+        ids[real:] = g.to(torch.int32).expand(num_padding, TOP_K)
+        owners_out = [
+            cm.compact_moe_experts(x, ids, _owner_index(o, ranks, device), *own)
+            for o, (_, own) in enumerate(owners)
+        ]
+        per_rank, step_indices = [], []
+        computed = torch.zeros(num_tokens, TOP_K, dtype=torch.int32, device=device)
+        for r in range(ranks):
+            layer, _ = _rank_replicas(experts, plan, r, ranks, replicas, ring1)
+            out = cm.compact_moe_experts(
+                x,
+                ids,
+                layer.step_index,
+                *layer.storages,
+                replicas=layer.table,
+                padding=padding,
+            )
+            step_indices.append(layer.step_index.cpu().numpy())
+            mine = layer.step_index[ids.long()] >= 0
+            computed += mine.int()
+            for o in range(ranks):
+                sel = mine & (ids // local == o)
+                if sel.any():
+                    torch.testing.assert_close(out[sel], owners_out[o][sel])
+            per_rank.append(torch.where(mine[:real, ..., None], out[:real], 0).float())
+        assert bool((computed == 1).all())
+        _holders(step_indices, plan, local)
+        results.append(torch.stack(per_rank))
+        indices.append(np.stack(step_indices))
+    np.testing.assert_array_equal(indices[0], indices[1])
+    torch.testing.assert_close(results[0], results[1])
+
+
+def test_ring1_lds_check_refuses_mixed_barrier_intervals() -> None:
+    """The once-per-kernel ring1 LDS check accepts raw and Triton LDS accesses
+    in separate barrier intervals and refuses them in one, or a shared size
+    below the assignment's words."""
+    from vllm.models.muse_spark.amd.ops import compact_moe as cm
+
+    raw = "store i32 %v, ptr addrspace(3) inttoptr (i64 4 to ptr addrspace(3))\n"
+    tri = (
+        "%p = getelementptr i8, ptr addrspace(3) @global_smem, i32 8\n"
+        "store i32 %w, ptr addrspace(3) %p\n"
+    )
+    barrier = "call void @llvm.amdgcn.s.barrier()\n"
+
+    def kernel(body: str, shared: int = 4096) -> SimpleNamespace:
+        return SimpleNamespace(
+            metadata=SimpleNamespace(shared=shared),
+            asm={"llir": "define void @k() {\n" + body + "}\n"},
+        )
+
+    assert cm.lds_window_kinds(kernel(tri + barrier + raw).asm["llir"]) == [
+        {"triton"},
+        {"raw"},
+    ]
+    cm._check_ring1_lds(kernel(tri + barrier + raw), 16)
+    with pytest.raises(RuntimeError, match="mixes"):
+        cm._check_ring1_lds(kernel(tri + raw), 16)
+    with pytest.raises(RuntimeError, match="shared size"):
+        cm._check_ring1_lds(kernel(raw, shared=32), 16)
+
+
+@pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
+@pytest.mark.parametrize("ranks", [2, 4, 8])
+# One call size per power-of-two route bucket of the routing kernel.
+@pytest.mark.parametrize("num_tokens", [1, 2, 3, 5, 9, 17, 33, 65, 129, 257])
+@pytest.mark.parametrize("padded", [False, True])
+@torch.inference_mode()
+def test_ring1_assignment_lds_stays_apart_from_tritons(
+    monkeypatch: pytest.MonkeyPatch, ranks: int, num_tokens: int, padded: bool
+) -> None:
+    """The "ring1" assignment keeps its rows in LDS words outside Triton's
+    allocator: in the compiled routing kernel no barrier interval mixes them
+    with Triton's own LDS accesses, and the kernel's shared size covers them."""
+    from vllm.models.muse_spark.amd.ops import compact_moe as cm
+
+    device = torch.device("cuda")
+    local = NUM_EXPERTS // ranks
+    experts = _random_mxfp4_experts(device)
+    plan, replicas, ring1 = _plan(_expert_load(ranks), ranks, "ring1")
+    layer, _ = _rank_replicas(experts, plan, 0, ranks, replicas, ring1)
+    compiled = []
+    launcher = cm._route_quant_replica_kernel
+
+    class _Compiled:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled.append(launcher[grid](*args, **kwargs))
+
+            return launch
+
+    monkeypatch.setattr(cm, "_route_quant_replica_kernel", _Compiled())
+    x = torch.randn(num_tokens, HIDDEN, dtype=torch.bfloat16, device=device)
+    topk_ids = _skewed_routes(num_tokens, _expert_load(ranks), True, device)
+    padding = torch.zeros(num_tokens, dtype=torch.bool, device=device)
+    padding[num_tokens // 2 :] = True
+    cm.compact_moe_experts(
+        x,
+        topk_ids,
+        layer.step_index,
+        *layer.storages,
+        replicas=layer.table,
+        padding=padding if padded else None,
+    )
+    (kernel,) = compiled
+    words = NUM_EXPERTS + 2 * ranks + local + 5
+    assert kernel.metadata.shared >= 4 * words
+    kinds = cm.lds_window_kinds(kernel.asm["llir"])
+    assert any("raw" in k for k in kinds)
+    assert all(k == {"raw"} for k in kinds if "raw" in k), kinds
+
+
+def _post_norm(device: torch.device):
+    from vllm.models.muse_spark.common.layers import MuseSparkRMSNormWithInputScale
+
+    norm = MuseSparkRMSNormWithInputScale(
+        hidden_size=HIDDEN,
+        eps=1e-8,
+        has_weight=True,
+        is_post_norm=True,
+        zero_centered_gamma=True,
+        post_norm_gain_center_type="one",
+        residual_id=None,
+        output_norm_gain_center_type="zero",
+    ).to(device)
+    norm.weight.copy_(torch.randn(HIDDEN, device=device) * 0.1)
+    return norm
+
+
+# Replicas change which rank's partial sum carries a route, and each partial is
+# rounded to bf16; one missing or repeated route is far above this.
+REPLICA_SUM_REL_L2 = 1e-2
+
+
+@pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
+@pytest.mark.parametrize("ranks,replicas", DECODE_REPLICA_LAYOUTS)
+@pytest.mark.parametrize("num_tokens", [8, 64, COMPACT_MAX_TOKENS])
+@torch.inference_mode()
+def test_decode_moe_with_replicas_matches_the_owners(
+    ranks: int, replicas: int | str, num_tokens: int
+) -> None:
+    """The ranks' finalized decode MoE outputs with replicas sum to the
+    owners-only sum."""
+    from vllm.models.muse_spark.amd import decode_moe
+
+    torch.manual_seed(num_tokens)
+    device = torch.device("cuda")
+    local = NUM_EXPERTS // ranks
+    experts = _random_mxfp4_experts(device)
+    load = _expert_load(ranks)
+    plan, replicas, ring1 = _plan(load, ranks, replicas)
+    post_norm = _post_norm(device)
+    # The compact experts take every call here; the stage kernels are unused.
+    kernels = decode_moe.StageKernels("", {}, 32)
+    x = torch.randn(num_tokens, HIDDEN, dtype=torch.bfloat16, device=device)
+    if ring1 and num_tokens * TOP_K + ranks <= NUM_EXPERTS:
+        topk_ids = _ring1_routes(num_tokens, ranks, device)
+    else:
+        topk_ids = _skewed_routes(
+            num_tokens, load, True, device, RING1_SKEW if ring1 else 3.0
+        )
+    topk_weights = torch.softmax(torch.randn(num_tokens, TOP_K, device=device), -1)
+    owners = torch.zeros(num_tokens, HIDDEN, dtype=torch.float32, device=device)
+    with_replicas = torch.zeros_like(owners)
+    moved = 0
+    for r in range(ranks):
+        layer, (w13, w2, s13, s2) = _rank_replicas(
+            experts, plan, r, ranks, replicas, ring1
+        )
+        quant_config = SimpleNamespace(w1_scale=s13, w2_scale=s2)
+        mask = torch.zeros(NUM_EXPERTS + 1, dtype=torch.int32, device=device)
+        mask[r * local : (r + 1) * local] = 1
+        args = (x, topk_weights, topk_ids, w13, w2, quant_config, mask)
+        index = _owner_index(r, ranks, device)
+        # With replicas first: rows a rank leaves unwritten must not alias the
+        # owners' output of the same call.
+        with_replicas += decode_moe.native_routes_moe(
+            *args, index, kernels, post_norm, layer
+        )
+        owners += decode_moe.native_routes_moe(*args, index, kernels, post_norm)
+        # Not vacuous: the routing is skewed toward the replicated experts.
+        moved += int((layer.step_index[topk_ids.long()] >= local).sum())
+    assert moved > 0, "no route was computed on a copy"
+    assert torch.isfinite(with_replicas).all()
+    rel = (with_replicas - owners).norm() / owners.norm().clamp_min(1e-30)
+    assert rel < REPLICA_SUM_REL_L2, f"relative L2 {rel:.2e}"
+
+
+def _hot(x: T | None) -> T:
+    """A prefill-split field, which only the hot placement builds."""
+    assert x is not None
+    return x
+
+
+def _prefill_split_tokens() -> list[int]:
+    from vllm.models.muse_spark.amd.expert_replicas import PREFILL_SPLIT_MIN_TOKENS
+
+    return [PREFILL_SPLIT_MIN_TOKENS, 2 * PREFILL_SPLIT_MIN_TOKENS]
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires a ROCm GPU")
+@pytest.mark.parametrize("ranks,replicas", REPLICA_LAYOUTS)
+@pytest.mark.parametrize("num_tokens", _prefill_split_tokens())
+@pytest.mark.parametrize("routing", ["random", "skewed"])
+@torch.inference_mode()
+def test_prefill_replica_split_computes_every_route_once(
+    ranks: int, replicas: int, num_tokens: int, routing: str
+) -> None:
+    """Every rank renumbers the step's routes identically; each route is held
+    by exactly one rank (its owner, or a planned copy of its expert in the
+    planned slot); the busiest rank's route count is no higher than with owners
+    only; and skewed routing moves routes to copies and lowers it."""
+    from vllm.models.muse_spark.amd import expert_replicas as er
+    from vllm.models.muse_spark.amd.ops.prefill_replicas import split_routes
+
+    torch.manual_seed(num_tokens + ranks)
+    device = torch.device("cuda")
+    local = NUM_EXPERTS // ranks
+    load = _expert_load(ranks)
+    plan = er.plan_layer(load, ranks, replicas)
+    storage = torch.empty((local + replicas, 1), dtype=torch.uint8, device=device)
+    layers = [
+        er.layer_replicas(plan, r, ranks, NUM_EXPERTS, replicas, (storage,) * 4)
+        for r in range(ranks)
+    ]
+    topk_ids = _skewed_routes(num_tokens, load, routing == "skewed", device)
+    split = [split_routes(_hot(layer.split), topk_ids) for layer in layers]
+    for other in split[1:]:
+        assert torch.equal(other, split[0])
+    phys = split[0].long()
+    held = torch.stack([_hot(layer.mask)[phys] for layer in layers])
+    assert bool((held.sum(0) == 1).all()), "a route has no holder or several"
+    # The logical expert of every physical id (-1: unused slot).
+    logical = torch.full(
+        (NUM_EXPERTS + ranks * replicas,), -1, dtype=torch.long, device=device
+    )
+    logical[:NUM_EXPERTS] = torch.arange(NUM_EXPERTS, device=device)
+    for e, c, s in plan:
+        logical[NUM_EXPERTS + c * replicas + s] = e
+    assert torch.equal(logical[phys], topk_ids.long())
+    holder = held.int().argmax(0).cpu().numpy().ravel()
+    before = np.bincount(topk_ids.cpu().numpy().ravel() // local, minlength=ranks)
+    after = np.bincount(holder, minlength=ranks)
+    assert after.max() <= before.max()
+    if routing == "skewed":
+        assert bool((phys >= NUM_EXPERTS).any()), "no route went to a copy"
+        assert after.max() < before.max()
+
+
+@pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
+@pytest.mark.parametrize("ranks,replicas", REPLICA_LAYOUTS)
+@pytest.mark.parametrize("stages", ["native", "declined"])
+@torch.inference_mode()
+def test_prefill_replica_split_matches_the_owners(
+    rocm_aiter_moe, monkeypatch, ranks: int, replicas: int, stages: str
+) -> None:
+    """Pre-quantized prefill rows through the experts and their finalize: the
+    ranks' outputs with the routes split as the layer decides
+    (`prequant_split_replicas`) sum to the owners-only sum, also when the
+    native-routes stages decline the call and the experts fall back to the
+    owners."""
+    from aiter.ops.quant import per_1x32_f4_quant_hip
+
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        make_mxfp4_moe_quant_config,
+    )
+    from vllm.models.muse_spark.amd import decode_moe
+    from vllm.models.muse_spark.amd import expert_replicas as er
+    from vllm.models.muse_spark.amd.ops.prefill_replicas import split_routes
+
+    num_tokens = _prefill_split_tokens()[0]
+    torch.manual_seed(num_tokens + ranks)
+    device = torch.device("cuda")
+    local = NUM_EXPERTS // ranks
+    if decode_moe._stage_kernels(num_tokens, TOP_K, local, HIDDEN, HIDDEN) is None:
+        pytest.skip("AITER lacks the native-routes stages for this shape")
+    if stages == "declined":
+        monkeypatch.setattr(decode_moe, "_stage_kernels", lambda *args: None)
+    experts = _random_mxfp4_experts(device)
+    load = _expert_load(ranks)
+    plan = er.plan_layer(load, ranks, replicas)
+    topk_ids = _skewed_routes(num_tokens, load, True, device)
+    topk_weights = torch.softmax(torch.randn(num_tokens, TOP_K, device=device), -1)
+    rows = torch.randn(num_tokens, HIDDEN, dtype=torch.bfloat16, device=device)
+    a1, a1_scale = per_1x32_f4_quant_hip(rows, shuffle=False)
+    config = _moe_config(
+        parallel_config=_parallel_config(ep_size=ranks),
+        num_experts=NUM_EXPERTS,
+        top_k=TOP_K,
+        hidden_size=HIDDEN,
+        intermediate_size=HIDDEN,
+        device="cuda",
+        routing_method=RoutingMethodType.Renormalize,
+    )
+
+    def rank_output(own, mask, ids, layer) -> torch.Tensor:
+        w13, w2, s13, s2 = own
+        base_config = make_mxfp4_moe_quant_config(
+            mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4, w1_scale=s13, w2_scale=s2
+        )
+        assert base_config is not None
+        quant_config = MuseSparkQuarkOCPMXMoEQuantConfig(
+            **vars(base_config), post_expert_norm_fn=_rms_norm
+        )
+        moe_experts = MuseSparkAiterMxfp4Experts(config, quant_config)
+        route_buffer, launch = _route_launcher(
+            moe_experts,
+            rows,
+            w13,
+            w2,
+            topk_weights,
+            ids,
+            intermediate_size=HIDDEN,
+            num_experts=NUM_EXPERTS,
+            num_local_experts=local,
+            expert_map=mask,
+        )
+        usp.attach_prequant(rows, a1, a1_scale, replicas=layer)
+        launch()
+        assert usp.take_prequant(rows) is None, "the experts did not take the rows"
+        out = torch.empty_like(rows)
+        return (
+            moe_experts.finalize_weight_and_reduce_impl()
+            .apply(out, route_buffer, topk_weights, ids, False)
+            .float()
+        )
+
+    owners = torch.zeros(num_tokens, HIDDEN, dtype=torch.float32, device=device)
+    with_split = torch.zeros_like(owners)
+    moved = 0
+    for r in range(ranks):
+        layer, own = _rank_replicas(experts, plan, r, ranks, replicas)
+        mask = torch.zeros(NUM_EXPERTS + 1, dtype=torch.int32, device=device)
+        mask[r * local : (r + 1) * local] = 1
+        owners += rank_output(own, mask, topk_ids, None)
+        split = decode_moe.prequant_split_replicas(
+            layer, num_tokens, TOP_K, own[0], HIDDEN, mask
+        )
+        ids = topk_ids if split is None else split_routes(_hot(split.split), topk_ids)
+        with_split += rank_output(own, mask, ids, split)
+        if split is not None:
+            moved += int((_hot(split.local_index)[ids.long()] >= local).sum())
+    # Not vacuous: the routing is skewed toward the replicated experts.
+    assert (moved > 0) == (stages == "native")
+    assert torch.isfinite(with_split).all()
+    rel = (with_split - owners).norm() / owners.norm().clamp_min(1e-30)
+    assert rel < REPLICA_SUM_REL_L2, f"relative L2 {rel:.2e}"
+
+
+def _replica_vllm_config(num_replicas: int, profile: str | None, **overrides):
+    from vllm.config import ExpertReplicaConfig
+
+    parallel = {
+        "tensor_parallel_size": 4,
+        "data_parallel_size": 1,
+        "use_ubatching": False,
+        **overrides,
+    }
+    monokernel = parallel.pop("monokernel", False)
+    parallel["expert_replica_config"] = ExpertReplicaConfig(
+        num_replicas=num_replicas, load_profile=profile
+    )
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(**parallel),
+        kernel_config=SimpleNamespace(monokernel=monokernel),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(num_hidden_layers=6, num_local_experts=32)
+        ),
+    )
+
+
+def _write_routed_experts_responses(path, routed: list[np.ndarray]) -> None:
+    import io
+    import json
+
+    import pybase64 as base64
+
+    with open(path, "w") as f:
+        for ids in routed:
+            buf = io.BytesIO()
+            np.save(buf, ids)
+            encoded = base64.b64encode(buf.getvalue()).decode()
+            f.write(json.dumps({"choices": [{"routed_experts": encoded}]}) + "\n")
+
+
+def test_expert_replicas_from_a_routed_experts_profile(tmp_path) -> None:
+    """A profile summed from returned routed experts loads through the config
+    and plans copies of the hottest experts only, each on a non-owner rank, at
+    most `num_replicas` per rank."""
+    from tools.expert_load_profile import expert_load_profile, routed_experts_of
+    from vllm.models.muse_spark.amd import expert_replicas as er
+
+    rng = np.random.default_rng(0)
+    hot = rng.pareto(1.0, 32) + 0.01
+    routed = [
+        np.stack(
+            [
+                np.stack([rng.choice(32, 4, replace=False, p=hot / hot.sum())])
+                for _ in range(6)
+            ],
+            axis=1,
+        ).repeat(n, axis=0)
+        for n in (3, 5)
+    ]
+    responses = tmp_path / "responses.jsonl"
+    _write_routed_experts_responses(responses, [r.astype(np.uint8) for r in routed])
+    profile = expert_load_profile(routed_experts_of([str(responses)]), 32)
+    want = np.zeros((6, 32))
+    for ids in routed:
+        for layer in range(6):
+            np.add.at(want[layer], ids[:, layer].ravel(), 1)
+    np.testing.assert_array_equal(profile, want)
+    path = tmp_path / "profile.npy"
+    np.save(path, profile)
+
+    plan = er.ExpertReplicaPlan.from_vllm_config(_replica_vllm_config(2, str(path)))
+    assert plan is not None and plan.replicas == 2
+    assert plan.profile is not None
+    np.testing.assert_array_equal(plan.profile, profile)
+    for load in plan.profile:
+        placed = er.plan_layer(load, 4, 2)
+        assert placed
+        assert all(load[e] > 0 for e, _, _ in placed)
+        assert all(e // 8 != c for e, c, _ in placed)
+        assert max(np.bincount([c for _, c, _ in placed])) <= 2
+    assert er.ExpertReplicaPlan.from_vllm_config(_replica_vllm_config(0, None)) is None
+
+
+@pytest.mark.parametrize("monokernel", [False, True])
+def test_expert_replica_plan_ring1(monokernel: bool) -> None:
+    """The "ring1" placement copies every expert of the next rank, needs no
+    profile and is allowed beside the monokernel; its plan's entries are in
+    expert order, each on its owner's lower ring neighbour at its own slot."""
+    from vllm.config import ExpertReplicaConfig
+    from vllm.models.muse_spark.amd import expert_replicas as er
+
+    config = _replica_vllm_config(0, None, monokernel=monokernel)
+    config.parallel_config.expert_replica_config = ExpertReplicaConfig(
+        placement="ring1"
+    )
+    plan = er.ExpertReplicaPlan.from_vllm_config(config)
+    assert plan is not None and plan.ring1 and plan.profile is None
+    assert plan.replicas == 8
+    # 4 experts a rank: fewer than one warp of ring1 candidates.
+    config.parallel_config.tensor_parallel_size = 8
+    config.model_config.hf_text_config.num_local_experts = 32
+    with pytest.raises(ValueError, match="power-of-two count"):
+        er.ExpertReplicaPlan.from_vllm_config(config)
+    entries = er.plan_ring1(32, 4)
+    assert [e for e, _, _ in entries] == list(range(32))
+    for e, c, s in entries:
+        assert c == (e // 8 - 1) % 4 and s == e % 8
+
+
+@pytest.mark.parametrize(
+    "num_replicas,profile,overrides,match",
+    [
+        (9, (6, 32), {}, "exceeds the 8 experts"),
+        (2, (6, 32), {"tensor_parallel_size": 16}, "2 to 8"),
+        (2, (6, 32), {"monokernel": True}, "monokernel"),
+        (2, (6, 32), {"use_ubatching": True}, "micro-batching"),
+        (2, (6, 32), {"data_parallel_size": 2}, "data_parallel_size 1"),
+        (2, (5, 32), {}, "has shape"),
+        (2, -1, {}, "non-negative"),
+        (2, 0, {}, "selects no expert"),
+        (2, "missing", {}, "cannot read"),
+    ],
+)
+def test_expert_replica_plan_rejects(
+    tmp_path, num_replicas: int, profile, overrides: dict, match: str
+) -> None:
+    from vllm.models.muse_spark.amd import expert_replicas as er
+
+    path = tmp_path / "profile.npy"
+    if profile != "missing":
+        shape = profile if isinstance(profile, tuple) else (6, 32)
+        np.save(path, np.full(shape, 1.0 if isinstance(profile, tuple) else profile))
+    with pytest.raises(ValueError, match=match):
+        er.ExpertReplicaPlan.from_vllm_config(
+            _replica_vllm_config(num_replicas, str(path), **overrides)
+        )
+
+
+@pytest.mark.parametrize(
+    "replica_config,parallel,match",
+    [
+        ({"num_replicas": 2}, {}, "needs a load_profile"),
+        ({"load_profile": "p.npy"}, {}, "num_replicas is 0"),
+        ({"placement": "ring1", "num_replicas": 2}, {}, "must be unset"),
+        ({"placement": "ring1", "load_profile": "p.npy"}, {}, "must be unset"),
+        (
+            {"placement": "ring1"},
+            {"enable_expert_parallel": False},
+            "needs enable_expert_parallel",
+        ),
+        (
+            {"num_replicas": 2, "load_profile": "p.npy"},
+            {"enable_expert_parallel": False},
+            "needs enable_expert_parallel",
+        ),
+        (
+            {"placement": "ring1"},
+            {"expert_placement_strategy": "round_robin"},
+            "linear expert placement",
+        ),
+        (
+            {"num_replicas": 2, "load_profile": "p.npy"},
+            {"enable_eplb": True, "data_parallel_size": 2},
+            "cannot be combined with EPLB",
+        ),
+    ],
+)
+def test_expert_replica_config_rejects(
+    replica_config: dict, parallel: dict, match: str
+) -> None:
+    from vllm.config import ExpertReplicaConfig, ParallelConfig
+
+    if parallel.get("enable_eplb") and not current_platform.supports_eplb():
+        pytest.skip("EPLB is not supported on this platform")
+    # Keep the world size small: a larger one would trip the available-GPU
+    # check first on small runners.
+    parallel = {"enable_expert_parallel": True, **parallel}
+    with pytest.raises(ValueError, match=match):
+        ParallelConfig(
+            expert_replica_config=ExpertReplicaConfig(**replica_config), **parallel
+        )
 
 
 LOCAL_EXPERTS = 64
