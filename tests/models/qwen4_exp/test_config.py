@@ -11,8 +11,15 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
-from vllm.config import CacheConfig, ModelConfig, ParallelConfig
+from vllm.config import (
+    CacheConfig,
+    CompilationConfig,
+    ModelConfig,
+    ParallelConfig,
+    VllmConfig,
+)
 from vllm.config.speculative import SpeculativeConfig
+from vllm.config.vllm import default_breakable_cudagraph_architectures
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
@@ -20,6 +27,7 @@ from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
     Qwen4ExpForConditionalGenerationConfig,
 )
+from vllm.model_executor.models.registry import ModelRegistry
 from vllm.models.qwen4_exp.amd.model_state import (
     Qwen4ExpModelState as AmdQwen4ExpModelState,
 )
@@ -27,12 +35,14 @@ from vllm.models.qwen4_exp.cpu.model import _pad_moe_checkpoint_weights
 from vllm.models.qwen4_exp.cpu.model_state import (
     Qwen4ExpModelState as CpuQwen4ExpModelState,
 )
+from vllm.models.qwen4_exp.cpu.ngram_embedding import Qwen4ExpNGramEmbedding
 from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
     Qwen4ExpForConditionalGeneration,
 )
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from ...utils import spawn_new_process_for_each_test
@@ -539,13 +549,21 @@ def test_cpu_model_state_ngram_views_and_zero_reqs() -> None:
 
 
 @pytest.mark.parametrize(
-    ("overrides", "has_amx", "expected_exc", "match"),
+    ("overrides", "has_amx", "has_triton", "expected_exc", "match"),
     [
-        ({}, False, NotImplementedError, "AMX"),
-        ({"dtype": torch.float16}, True, NotImplementedError, "BF16"),
-        ({"speculative_config": object()}, True, NotImplementedError, "speculative"),
+        ({}, False, True, NotImplementedError, "AMX"),
+        ({"dtype": torch.float16}, True, True, NotImplementedError, "BF16"),
+        (
+            {"speculative_config": object()},
+            True,
+            True,
+            NotImplementedError,
+            "speculative",
+        ),
+        ({}, True, False, ValueError, "Triton"),
         (
             {"language_model_only": False},
+            True,
             True,
             NotImplementedError,
             "--language-model-only",
@@ -556,20 +574,21 @@ def test_cpu_verify_config_rejects_unsupported_runtime(
     monkeypatch: pytest.MonkeyPatch,
     overrides: dict[str, object],
     has_amx: bool,
+    has_triton: bool,
     expected_exc: type[Exception],
     match: str,
 ) -> None:
-    from vllm.platforms import current_platform
     from vllm.platforms.interface import CpuArchEnum
 
     monkeypatch.setattr(
         current_platform, "get_cpu_architecture", lambda: CpuArchEnum.X86
     )
     monkeypatch.setattr(torch.cpu, "_is_amx_tile_supported", lambda: has_amx)
-    monkeypatch.setattr(
-        "vllm.models.qwen4_exp.cpu.runtime.has_active_triton_cpu_backend",
-        lambda: True,
-    )
+    if has_amx:
+        monkeypatch.setattr(
+            torch.ops._C, "qsa_sparse_attention_cpu", object(), raising=False
+        )
+    monkeypatch.setattr("vllm.models.qwen4_exp.cpu.runtime.HAS_TRITON", has_triton)
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_text_config=_text_config(),
@@ -585,6 +604,67 @@ def test_cpu_verify_config_rejects_unsupported_runtime(
     )
     with pytest.raises(expected_exc, match=match):
         verify_cpu_config(config)  # type: ignore[arg-type]
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cpu(),
+    reason="CPU breakable CUDA graph default check requires a CPU platform",
+)
+def test_cpu_breakable_cudagraph_disabled_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
+    default_breakable_cudagraph_architectures.cache_clear()
+    try:
+        assert default_breakable_cudagraph_architectures() == frozenset()
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                architectures=["Qwen4ExpForConditionalGeneration"]
+            ),
+            compilation_config=CompilationConfig(),
+        )
+        config._uses_breakable_cudagraph_by_default = lambda: (
+            VllmConfig._uses_breakable_cudagraph_by_default(config)
+        )
+        assert VllmConfig._maybe_enable_breakable_cudagraph(config) is False
+        assert config.compilation_config.use_breakable_cudagraph is False
+    finally:
+        default_breakable_cudagraph_architectures.cache_clear()
+
+
+def test_cpu_ple_rejects_nvfp4_embedding() -> None:
+    text_config = _text_config(
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=8,
+        ple_embed_dim=16,
+        ple_embedding_dtype="nvfp4",
+    )
+    with pytest.raises(NotImplementedError, match="NVFP4"):
+        Qwen4ExpNGramEmbedding(
+            text_config,
+            16,
+            0,
+            prefix="model.layers.0.ple.ple_embedding",
+            params_dtype=torch.bfloat16,
+        )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cpu(),
+    reason="CPU Qwen4Exp registry check requires a CPU platform",
+)
+@pytest.mark.parametrize(
+    "model_arch",
+    ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"],
+)
+def test_cpu_qwen4_exp_registry_and_hc_sp(model_arch: str) -> None:
+    assert ModelRegistry._try_load_model_cls(model_arch) is not None
+    model_info = ModelRegistry._try_inspect_model_cls(model_arch)
+    assert model_info is not None
+    assert model_info.supports_hc_sp is False
+    assert model_info.supports_replayssm is False
 
 
 def test_cpu_block_fp8_moe_checkpoint_padding_is_aligned_and_idempotent() -> None:

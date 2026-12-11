@@ -23,7 +23,6 @@
 #include <limits>
 #include <optional>
 #include <type_traits>
-#include <vector>
 
 #include "common.h"
 #include "vec.h"
@@ -86,15 +85,21 @@ inline void score_col_tile(const scalar_t* __restrict__ q_row,
     }
   }
 
+  auto page_block = [&](int64_t lp) -> const scalar_t* {
+    if (lp >= pages_per_req) {
+      return nullptr;
+    }
+    const int64_t phys_page = static_cast<int64_t>(pt_row[lp]);
+    return (phys_page >= 0 && phys_page < num_pages)
+               ? (cache_ptr + phys_page * page_stride)
+               : nullptr;
+  };
   int64_t logical_page = col_start / block_size;
   int64_t page_offset = col_start % block_size;
-  int64_t phys_page = logical_page < pages_per_req
-                          ? static_cast<int64_t>(pt_row[logical_page])
-                          : -1;
+  const scalar_t* block = page_block(logical_page);
 
   for (int64_t col = col_start; col < active_end; ++col) {
-    if (phys_page >= 0 && phys_page < num_pages) {
-      const scalar_t* block = cache_ptr + phys_page * page_stride;
+    if (block != nullptr) {
       __m512bh k[4];
       load_128_as_bf16(block + page_offset * kIndexHeadDim, k);
 
@@ -126,10 +131,7 @@ inline void score_col_tile(const scalar_t* __restrict__ q_row,
 
     if (++page_offset == block_size) {
       page_offset = 0;
-      ++logical_page;
-      phys_page = logical_page < pages_per_req
-                      ? static_cast<int64_t>(pt_row[logical_page])
-                      : -1;
+      block = page_block(++logical_page);
     }
   }
 }
@@ -155,29 +157,24 @@ void paged_mqa_logits_cpu_impl(
         data_index_init(begin, b, batch_size, tile, num_col_tiles);
         for (int64_t idx = begin; idx < end; ++idx) {
           const int64_t col_start = tile * kColTile;
-          const int64_t col_end = std::min(col_start + kColTile, max_seq_len);
-          const int64_t seq_len = std::max<int64_t>(
-              0,
-              std::min<int64_t>(static_cast<int64_t>(seq_ptr[b]), max_seq_len));
-          const int64_t req =
-              row_req_ptr != nullptr ? static_cast<int64_t>(row_req_ptr[b]) : b;
-          float* out_row = out_ptr + b * max_seq_len;
-
-          if (col_start >= seq_len || req < 0 || req >= num_reqs) {
-            if constexpr (!HasScale) {
-              std::fill(out_row + col_start, out_row + col_end, neg_inf);
-            }
-          } else {
-            const int64_t active_end = std::min(col_end, seq_len);
-            score_col_tile<scalar_t, page_t, HasWeight, HasScale>(
-                q_ptr + b * q_row_stride, q_head_stride, cache_ptr, page_stride,
-                HasWeight ? (weight_ptr + b * num_heads) : nullptr,
-                page_ptr + req * pt_req_stride, out_row, num_heads, num_pages,
-                pages_per_req, block_size, col_start, active_end, score_scale);
-            if constexpr (!HasScale) {
-              if (active_end < col_end) {
-                std::fill(out_row + active_end, out_row + col_end, neg_inf);
-              }
+          const int64_t seq_len = static_cast<int64_t>(seq_ptr[b]);
+          if (col_start < seq_len) {
+            const int64_t active_end =
+                std::min(std::min(col_start + kColTile, max_seq_len), seq_len);
+            const int64_t req = row_req_ptr != nullptr
+                                    ? static_cast<int64_t>(row_req_ptr[b])
+                                    : b;
+            float* out_row = out_ptr + b * max_seq_len;
+            if (req < 0 || req >= num_reqs) {
+              std::fill(out_row + col_start, out_row + active_end, neg_inf);
+            } else {
+              score_col_tile<scalar_t, page_t, HasWeight, HasScale>(
+                  q_ptr + b * q_row_stride, q_head_stride, cache_ptr,
+                  page_stride,
+                  HasWeight ? (weight_ptr + b * num_heads) : nullptr,
+                  page_ptr + req * pt_req_stride, out_row, num_heads, num_pages,
+                  pages_per_req, block_size, col_start, active_end,
+                  score_scale);
             }
           }
           data_index_step(b, batch_size, tile, num_col_tiles);
@@ -259,41 +256,22 @@ at::Tensor paged_mqa_logits_cpu(at::Tensor& q, at::Tensor& kvcache,
                                 bool has_k_scale, double score_scale,
                                 const std::optional<at::Tensor>& token_to_req) {
   const auto st = q.scalar_type();
-  TORCH_CHECK(q.dim() == 3 && (st == at::kFloat8_e4m3fn || st == at::kBFloat16),
+  const bool is_bf16 = (st == at::kBFloat16);
+  TORCH_CHECK(q.dim() == 3 && q.size(2) == kIndexHeadDim &&
+                  (st == at::kFloat8_e4m3fn || is_bf16) && q.stride(2) == 1,
               "paged_mqa_logits_cpu: q must be a 3D float8_e4m3fn or bfloat16 "
-              "tensor [batch, heads, 128]");
-  TORCH_CHECK(q.size(2) == kIndexHeadDim,
-              "paged_mqa_logits_cpu: q head_dim must be 128");
-  TORCH_CHECK(kvcache.dim() == 2,
-              "paged_mqa_logits_cpu: kvcache must be a 2D tensor "
-              "[num_pages, buf_numel_per_page]");
-  TORCH_CHECK(page_table.dim() == 2,
-              "paged_mqa_logits_cpu: page_table must be a 2D tensor "
-              "[reqs, pages]");
-
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);
-  CHECK_CPU(kvcache);
-  CHECK_INPUT(seq_lens);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(page_table);
-  if (st == at::kBFloat16) {
-    TORCH_CHECK(kvcache.scalar_type() == at::kBFloat16 && !has_k_scale,
-                "paged_mqa_logits_cpu: bfloat16 q requires bfloat16 "
-                "kvcache with has_k_scale=false");
-  } else {
-    TORCH_CHECK(kvcache.scalar_type() == at::kByte ||
-                    kvcache.scalar_type() == at::kFloat8_e4m3fn,
-                "paged_mqa_logits_cpu: float8 q requires uint8 or "
-                "float8_e4m3fn kvcache");
-  }
-  TORCH_CHECK(kvcache.stride(1) == 1 && kvcache.stride(0) >= kvcache.size(1),
-              "paged_mqa_logits_cpu: kvcache must be contiguous within a page");
-  TORCH_CHECK(block_size > 0,
-              "paged_mqa_logits_cpu: block_size must be positive");
+              "tensor [batch, heads, 128] contiguous in head_dim");
+  const bool valid_kv_dtype =
+      is_bf16 ? (kvcache.scalar_type() == at::kBFloat16 && !has_k_scale)
+              : (kvcache.scalar_type() == at::kByte ||
+                 kvcache.scalar_type() == at::kFloat8_e4m3fn);
   const int64_t min_width = has_k_scale
                                 ? block_size * kIndexHeadDimWithScaleBytes
                                 : block_size * kIndexHeadDim;
-  TORCH_CHECK(kvcache.size(1) >= min_width,
-              "paged_mqa_logits_cpu: kvcache page width too small for "
+  TORCH_CHECK(kvcache.dim() == 2 && valid_kv_dtype && kvcache.stride(1) == 1 &&
+                  kvcache.stride(0) >= kvcache.size(1) && block_size > 0 &&
+                  kvcache.size(1) >= min_width,
+              "paged_mqa_logits_cpu: invalid kvcache layout, dtype, or "
               "block_size");
 
   const int64_t batch_size = q.size(0);
@@ -301,44 +279,37 @@ at::Tensor paged_mqa_logits_cpu(at::Tensor& q, at::Tensor& kvcache,
   const float* weight_ptr = nullptr;
   if (weight.has_value()) {
     const at::Tensor& w = weight.value();
-    CHECK_INPUT(w);
-    TORCH_CHECK(w.dim() == 2 && w.scalar_type() == at::kFloat &&
-                    w.size(0) == batch_size && w.size(1) == num_heads,
-                "paged_mqa_logits_cpu: weight must be a 2D fp32 tensor "
-                "[batch, heads]");
+    TORCH_CHECK(w.is_contiguous() && w.dim() == 2 &&
+                    w.scalar_type() == at::kFloat && w.size(0) == batch_size &&
+                    w.size(1) == num_heads,
+                "paged_mqa_logits_cpu: weight must be a contiguous 2D fp32 "
+                "tensor [batch, heads]");
     weight_ptr = w.const_data_ptr<float>();
   }
-  TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.size(0) == batch_size,
-              "paged_mqa_logits_cpu: seq_lens must be a 1D tensor [batch]");
+  TORCH_CHECK(seq_lens.is_contiguous() && seq_lens.dim() == 1 &&
+                  seq_lens.size(0) == batch_size && max_seq_len >= 0,
+              "paged_mqa_logits_cpu: seq_lens must be a contiguous 1D tensor "
+              "[batch] and max_seq_len must be non-negative");
+  TORCH_CHECK(page_table.dim() == 2 && page_table.stride(1) == 1,
+              "paged_mqa_logits_cpu: page_table must be a 2D tensor [reqs, "
+              "pages] contiguous in pages");
 
-  std::vector<int32_t> row_req_buf;
   const int32_t* row_req_ptr = nullptr;
   if (token_to_req.has_value()) {
     const at::Tensor& t2r = token_to_req.value();
-    CHECK_INPUT(t2r);
-    TORCH_CHECK(t2r.dim() == 1 && t2r.size(0) == batch_size,
-                "paged_mqa_logits_cpu: token_to_req must match batch size");
-    if (t2r.scalar_type() == at::kInt) {
-      row_req_ptr = t2r.const_data_ptr<int32_t>();
-    } else if (t2r.scalar_type() == at::kLong) {
-      row_req_buf.resize(static_cast<size_t>(batch_size));
-      const auto* p = t2r.const_data_ptr<int64_t>();
-      for (int64_t i = 0; i < batch_size; ++i) {
-        row_req_buf[i] = static_cast<int32_t>(p[i]);
-      }
-      row_req_ptr = row_req_buf.data();
-    } else {
-      TORCH_CHECK(false, "token_to_req must be int32 or int64");
-    }
+    TORCH_CHECK(t2r.is_contiguous() && t2r.dim() == 1 &&
+                    t2r.size(0) == batch_size && t2r.scalar_type() == at::kInt,
+                "paged_mqa_logits_cpu: token_to_req must be a contiguous 1D "
+                "int32 tensor [batch]");
+    row_req_ptr = t2r.const_data_ptr<int32_t>();
   } else {
     TORCH_CHECK(page_table.size(0) == batch_size,
                 "paged_mqa_logits_cpu: page_table rows must match batch "
                 "when token_to_req is not provided");
   }
 
-  TORCH_CHECK(max_seq_len >= 0,
-              "paged_mqa_logits_cpu: max_seq_len must be non-negative");
-
+  // Positions with token >= seq_len are never written by the kernel and
+  // topk_transform_512_cpu never reads them.
   auto logits =
       at::empty({batch_size, max_seq_len}, q.options().dtype(at::kFloat));
   if (batch_size == 0 || max_seq_len == 0) {
