@@ -739,9 +739,9 @@ def _assert_real_template_checks_dropped_roles(model: str) -> None:
         else:
             assert isinstance(system_rendered, str)
             assert user_text in system_rendered
-            if system_text not in system_rendered:
-                assert system_warn.called
-                assert "system" in str(system_warn.call_args)
+            # Standard roles are not probed, so a dropped system turn is
+            # accepted without a warning render.
+            assert not system_warn.called
 
     function_text = "function result zebra"
     with patch("vllm.renderers.chat_utils.rendered_roles.logger.warning_once") as warn:
@@ -763,9 +763,7 @@ def _assert_real_template_checks_dropped_roles(model: str) -> None:
             return
     assert isinstance(function_rendered, str)
     assert user_text in function_rendered
-    if function_text not in function_rendered:
-        assert warn.called
-        assert "function" in str(warn.call_args)
+    assert not warn.called
 
 
 @pytest.mark.parametrize("model", _HF_DEFINED_CHAT_MODELS)
@@ -1299,29 +1297,25 @@ class TestChatTemplateDropsUnhandledRoles:
     def tokenizer(self):
         return get_tokenizer("facebook/opt-125m")
 
-    def test_ignored_function_role_warns(self, model_config, tokenizer):
-        with patch(
-            "vllm.renderers.chat_utils.rendered_roles.logger.warning_once"
-        ) as warn:
-            result = safe_apply_chat_template(
-                model_config,
-                tokenizer,
-                [
-                    {"role": "user", "content": "hello"},
-                    {
-                        "role": "function",
-                        "name": "lookup",
-                        "content": "result",
-                    },
-                ],
-                chat_template=_QWEN_ROLE_TEMPLATE,
-                tokenize=False,
-                add_generation_prompt=False,
-            )
+    def test_ignored_function_role_is_not_a_400(self, model_config, tokenizer):
+        result = safe_apply_chat_template(
+            model_config,
+            tokenizer,
+            [
+                {"role": "user", "content": "hello"},
+                {
+                    "role": "function",
+                    "name": "lookup",
+                    "content": "result",
+                },
+            ],
+            chat_template=_QWEN_ROLE_TEMPLATE,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
         assert "hello" in result
         assert "result" not in result
-        warn.assert_called_once()
-        assert "function" in str(warn.call_args)
+        assert "vllmprobe" not in result
 
     @pytest.mark.parametrize("role", ["system", "user", "assistant", "tool"])
     def test_known_roles_render(self, model_config, tokenizer, role):

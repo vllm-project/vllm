@@ -285,7 +285,6 @@ impl HfChatRenderer {
         // `apply` borrows the template kwargs, so it stays in this block and
         // the owned map can still move into the rendered prompt below.
         let prompt = {
-            let filters_by_role = effective_template.filters_by_role();
             let add_generation_prompt = request.chat_options.add_generation_prompt();
             let continue_final_message = request.chat_options.continue_final_message();
             let apply = |msgs: &[TemplateMessage<'_>]| {
@@ -314,18 +313,16 @@ impl HfChatRenderer {
             // Same post-render check as the Python frontend: a non-empty custom
             // role that the template never emits would otherwise vanish while the
             // request still returns 200. Standard roles are left alone.
-            if filters_by_role {
-                let mut render_text = |probed: &[TemplateMessage<'_>]| {
-                    let rendered = apply(probed).ok()?;
-                    match &final_message_text {
-                        Some(text) => {
-                            truncate_prompt_at_continue_final_message_tag(rendered, text).ok()
-                        }
-                        None => Some(rendered),
+            let mut render_text = |probed: &[TemplateMessage<'_>]| {
+                let rendered = apply(probed).ok()?;
+                match &final_message_text {
+                    Some(text) => {
+                        truncate_prompt_at_continue_final_message_tag(rendered, text).ok()
                     }
-                };
-                dropped_roles::reject_dropped_custom_roles(&messages, &prompt, &mut render_text)?;
-            }
+                    None => Some(rendered),
+                }
+            };
+            dropped_roles::reject_dropped_custom_roles(&messages, &prompt, &mut render_text)?;
             prompt
         };
 
@@ -1634,9 +1631,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_custom_role_and_unfiltered_template_are_kept() {
-        // Nothing to drop, and a template that does not filter on role is not
-        // checked: Python treats that as "every role is emitted".
+    fn empty_custom_role_is_kept_and_omitted_text_is_rejected() {
+        // Whitespace has nothing to drop. A template that never prints the
+        // text still rejects a non-empty custom role.
         let whitespace = render(
             Some(ZEPHYR_TEMPLATE),
             &sample_request(vec![ChatMessage::custom("my-custom-role", "   ")]),
@@ -1644,31 +1641,11 @@ mod tests {
         .unwrap();
         assert!(!whitespace.contains("   "));
 
-        let length = render(
-            Some("{{ messages|length }}"),
-            &sample_request(vec![ChatMessage::custom("my-custom-role", "what is 1+1?")]),
-        )
-        .unwrap();
-        assert_eq!(length, "1");
-    }
-
-    #[test]
-    fn role_mentions_outside_code_keep_custom_roles() {
-        // The role text never reaches the prompt. A substring hit in a
-        // comment, literal, or raw block must not turn that into a 400.
-        let request = sample_request(vec![ChatMessage::custom("my-custom-role", "what is 1+1?")]);
-        for template in [
-            "{# message.role == 'user' and message['role'] in roles #}{{ messages|length }}",
-            "{{ \"message.role == 'user' and selectattr('role')\" }}{{ messages|length }}",
-            "{% raw %}message.role == 'user'{% endraw %}{{ messages|length }}",
-        ] {
-            let rendered = render(Some(template), &request).unwrap();
-            assert!(rendered.ends_with('1'), "{template} -> {rendered}");
-            assert!(
-                !rendered.contains("what is 1+1?"),
-                "{template} -> {rendered}"
-            );
-        }
+        assert_dropped_custom_role(
+            "{{ messages|length }}",
+            vec![ChatMessage::custom("my-custom-role", "what is 1+1?")],
+            "my-custom-role",
+        );
     }
 
     #[test]

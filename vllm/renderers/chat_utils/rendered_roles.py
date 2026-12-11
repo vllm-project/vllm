@@ -3,12 +3,9 @@
 
 import copy
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from functools import lru_cache
 from types import UnionType
-from typing import Any, Literal, NamedTuple, Union, get_args, get_origin
+from typing import Any, Literal, Union, get_args, get_origin
 
-import jinja2.nodes
-import transformers.utils.chat_template_utils as hf_chat_utils
 from typing_extensions import get_type_hints
 
 from vllm.exceptions import VLLMValidationError
@@ -18,29 +15,9 @@ from vllm.utils import random_uuid
 
 logger = init_logger(__name__)
 
-_TEXT_PART_TYPES = frozenset(
-    {
-        "text",
-        "input_text",
-        "output_text",
-        "refusal",
-        "thinking",
-    }
-)
-
-
-def _parse_chat_template(chat_template: str) -> jinja2.nodes.Template:
-    """Parse with the Jinja environment Hugging Face renders templates with.
-
-    `transformers.utils.chat_template_utils._compile_jinja_template` is
-    private, but it is the only place that environment is built (the
-    `generation` tag, loop controls, and the `tojson` /
-    `raise_exception` / `strftime_now` helpers). The renderer already
-    parses through it for content-format detection, and the supported
-    transformers range (`>=5.16.1,<5.20`) keeps the helper.
-    """
-    compiled = hf_chat_utils._compile_jinja_template(chat_template)
-    return compiled.environment.parse(chat_template)
+# Extra conversation renders spent proving a drop. Past this, unresolved
+# turns are kept.
+_MAX_EXTRA_RENDERS = 8
 
 
 def _literal_strings(annotation: Any) -> set[str]:
@@ -88,372 +65,20 @@ def _roles_from_message_params(annotation: Any) -> frozenset[str]:
     return frozenset(roles)
 
 
-# Fixed roles on OpenAI's chat message union, which vLLM's request schema
-# accepts. A template may ignore these on purpose. A typo or a custom role
-# is outside this set and can still be a hard error.
+# Fixed roles on OpenAI's chat message union. A template may ignore these
+# on purpose, so they are not probed. A typo or a custom role is outside
+# this set and can still be a hard error.
 _STANDARD_CHAT_ROLES = _roles_from_message_params(OpenAIChatCompletionMessageParam)
 
-
-def _is_role_access(node: jinja2.nodes.Node) -> bool:
-    """Whether `node` reads `.role` or `['role']`."""
-    if isinstance(node, jinja2.nodes.Getattr):
-        return node.attr == "role"
-    if isinstance(node, jinja2.nodes.Getitem):
-        return isinstance(node.arg, jinja2.nodes.Const) and node.arg.value == "role"
-    return False
-
-
-def _stored_names(node: jinja2.nodes.Node) -> list[str]:
-    """Names a `{% set %}` or `{% for %}` target binds."""
-    if isinstance(node, jinja2.nodes.Name):
-        return [node.name]
-    if isinstance(node, (jinja2.nodes.Tuple, jinja2.nodes.List)):
-        names: list[str] = []
-        for item in node.items:
-            names.extend(_stored_names(item))
-        return names
-    return []
-
-
-def _expr_reads_role(node: jinja2.nodes.Node, aliases: set[str]) -> bool:
-    """Whether `node` reads `.role` or a name copied from one."""
-    if isinstance(node, jinja2.nodes.Name) and node.name in aliases:
-        return True
-    if _is_role_access(node):
-        return True
-    return any(_expr_reads_role(child, aliases) for child in node.iter_child_nodes())
-
-
-def _role_aliases(parsed: jinja2.nodes.Node) -> set[str]:
-    """Names assigned from a role read, including through another alias.
-
-    `{% set role = m.role %}` and `{% for role in [m.role] %}` both hide the
-    `.role` access from the comparison that follows. Treat those names as
-    role reads so the later `role == 'user'` still counts.
-    """
-    assigns = list(parsed.find_all(jinja2.nodes.Assign))
-    blocks = list(parsed.find_all(jinja2.nodes.AssignBlock))
-    loops = list(parsed.find_all(jinja2.nodes.For))
-    aliases: set[str] = set()
-    changed = True
-    while changed:
-        changed = False
-        for node in assigns:
-            if not _expr_reads_role(node.node, aliases):
-                continue
-            for name in _stored_names(node.target):
-                changed |= name not in aliases
-                aliases.add(name)
-        for node in blocks:
-            if not any(_expr_reads_role(child, aliases) for child in node.body):
-                continue
-            for name in _stored_names(node.target):
-                changed |= name not in aliases
-                aliases.add(name)
-        for node in loops:
-            if not _expr_reads_role(node.iter, aliases):
-                continue
-            for name in _stored_names(node.target):
-                changed |= name not in aliases
-                aliases.add(name)
-    return aliases
-
-
-def _literal_role_names(node: jinja2.nodes.Node) -> list[str] | None:
-    """String literal, or a list/tuple of them. `None` if not pure literals."""
-    if isinstance(node, jinja2.nodes.Const) and isinstance(node.value, str):
-        return [node.value]
-    if isinstance(node, (jinja2.nodes.List, jinja2.nodes.Tuple)):
-        names: list[str] = []
-        for item in node.items:
-            if not isinstance(item, jinja2.nodes.Const) or not isinstance(
-                item.value, str
-            ):
-                return None
-            names.append(item.value)
-        return names
-    return None
-
-
-# Inclusion tests passed to selectattr/rejectattr. A negated test (``ne``)
-# does not name roles the template keeps.
-_ROLE_INCLUDE_TESTS = frozenset({"equalto", "eq", "==", "sameas", "in"})
-_ROLE_NEGATED_TESTS = frozenset({"ne", "!=", "notin", "not in"})
-_ROLE_COMPARE_OPS = frozenset({"eq", "ne", "in", "notin"})
-
-
-# Extra conversation renders spent proving a drop. Past this, unresolved
-# turns are kept: a clipped marker or a rendered image must not walk the
-# whole conversation again.
-_MAX_EXTRA_RENDERS = 8
-
-_RoleFinding = Literal["ignore", "literal", "dynamic", "exclude"]
-
-
-class _TemplateRoles(NamedTuple):
-    """Literal roles named by one parsed template.
-
-    `handled is None` means the template does not filter on role.
-    `excluded` is roles an inclusion `rejectattr`, or a negated
-    `selectattr`, drops by name. Neither set proves the content was
-    omitted. A standard role in `excluded`, or outside a non-empty
-    `handled` set, is probed and warned only when that probe shows the
-    content is gone. `catch_all` means a `not (role == ...)` branch
-    still prints the message, so other standard roles are not probed.
-    """
-
-    handled: frozenset[str] | None
-    excluded: frozenset[str]
-    catch_all: bool = False
-
-
-def _roles_from_attr_filter(
-    node: jinja2.nodes.Filter,
-) -> tuple[_RoleFinding, set[str]]:
-    """Classify a `selectattr` / `rejectattr` call on `role`.
-
-    `selectattr('role', 'equalto', 'user')` keeps that literal role.
-    `rejectattr('role', 'equalto', 'tool')` names a role the template
-    drops. `selectattr('role', 'ne', 'wizard')` drops the named role, so
-    those names are exclusions and must not stay on an allow-list.
-    `rejectattr('role', 'ne', 'user')` keeps the named role and drops
-    every other one; that name is not an allow-list either. A non-literal
-    target still means the template filters by role.
-
-    Returns:
-        `("ignore", empty)` when the filter does not test `role`,
-        `("literal", names)` when `selectattr` names kept roles,
-        `("exclude", names)` when the filter names dropped roles,
-        or `("dynamic", empty)` when the filter is real but the kept
-        names are not a literal allow-list.
-
-    """
-    if node.name not in {"selectattr", "rejectattr"} or not node.args:
-        return "ignore", set()
-    attr = node.args[0]
-    if not isinstance(attr, jinja2.nodes.Const) or attr.value != "role":
-        return "ignore", set()
-    if len(node.args) < 3:
-        return "dynamic", set()
-    test = node.args[1]
-    if not isinstance(test, jinja2.nodes.Const):
-        return "dynamic", set()
-    negative = test.value in _ROLE_NEGATED_TESTS
-    if not negative and test.value not in _ROLE_INCLUDE_TESTS:
-        return "dynamic", set()
-    names = _literal_role_names(node.args[2])
-    if names is None or (negative and node.name == "rejectattr"):
-        return "dynamic", set()
-    if node.name == "rejectattr" or negative:
-        return "exclude", set(names)
-    return "literal", set(names)
-
-
-def _negated_compare_ids(parsed: jinja2.nodes.Node) -> set[int]:
-    """Compares and tests sitting under an odd number of `not` expressions."""
-    negated: set[int] = set()
-
-    def walk(node: jinja2.nodes.Node, depth: int) -> None:
-        if isinstance(node, jinja2.nodes.Not):
-            depth += 1
-        elif (
-            isinstance(node, (jinja2.nodes.Compare, jinja2.nodes.Test))
-            and depth % 2 == 1
-        ):
-            negated.add(id(node))
-        for child in node.iter_child_nodes():
-            walk(child, depth)
-
-    walk(parsed, 0)
-    return negated
-
-
-def _roles_from_test(
-    node: jinja2.nodes.Test,
-    *,
-    negated: bool = False,
-    aliases: set[str] | None = None,
-) -> tuple[_RoleFinding, set[str]]:
-    """Classify `m.role is equalto 'user'` and the `eq` / `sameas` aliases.
-
-    Jinja parses `is equalto` as a Test, not a Compare. `is ne` and
-    `is not equalto` are filters without an allow-list, same as `!=`.
-    """
-    subject = node.node
-    if subject is None or not _expr_reads_role(subject, aliases or set()):
-        return "ignore", set()
-    negative = negated or node.name in _ROLE_NEGATED_TESTS
-    if node.name not in _ROLE_INCLUDE_TESTS and node.name not in _ROLE_NEGATED_TESTS:
-        return "dynamic", set()
-    if negative or not node.args:
-        return "dynamic", set()
-    names = _literal_role_names(node.args[0])
-    if names is None:
-        return "dynamic", set()
-    return "literal", set(names)
-
-
-def _stmts_render_text(stmts: Sequence[jinja2.nodes.Node]) -> bool:
-    for stmt in stmts:
-        if isinstance(stmt, jinja2.nodes.Output):
-            return True
-        body = getattr(stmt, "body", None)
-        if isinstance(body, list) and _stmts_render_text(body):
-            return True
-        else_body = getattr(stmt, "else_", None)
-        if isinstance(else_body, list) and _stmts_render_text(else_body):
-            return True
-    return False
-
-
-def _catch_all_renders_other_roles(
-    parsed: jinja2.nodes.Node, aliases: set[str]
-) -> bool:
-    """A `not (role == ...)` branch that still prints the message.
-
-    Llama's tool template keeps user and assistant this way. They are not
-    on the literal allow-list, but probing them would re-render an ordinary
-    chat.
-    """
-    for node in parsed.find_all(jinja2.nodes.If):
-        test = node.test
-        if not isinstance(test, jinja2.nodes.Not):
-            continue
-        if _expr_reads_role(test.node, aliases) and _stmts_render_text(node.body):
-            return True
-    return False
-
-
-def _roles_from_compare(
-    node: jinja2.nodes.Compare,
-    *,
-    negated: bool = False,
-    aliases: set[str] | None = None,
-) -> tuple[_RoleFinding, set[str]]:
-    """Classify one comparison that might select rendered roles.
-
-    Positive `==` / `in` with string literals name roles the template
-    may keep. `!=`, `not in`, and `not (role == ...)` are possible
-    filters, but the literals are not an allow-list: a generation-prompt
-    guard (`messages[-1]['role'] != 'assistant'`) and a `continue` that
-    skips every other role look the same here. Those roles stay unresolved
-    until a render probe. A non-literal target, whether `message.role in
-    allowed_roles` or `message.role == some_var`, is dynamic too.
-
-    Returns:
-        `("ignore", empty)` when the node does not test a role,
-        `("literal", names)` when the accepted roles are string literals
-        (an empty list is a literal filter that names nothing), or
-        `("dynamic", empty)` when a filter exists but the kept names are
-        not literals.
-
-    """
-    if not node.ops:
-        return "ignore", set()
-    # Chained comparisons compare later operands with each other, not with
-    # the role expression.
-    operand = node.ops[0]
-    op = operand.op
-    if op not in _ROLE_COMPARE_OPS:
-        return "ignore", set()
-
-    known_aliases = aliases or set()
-    left_is_role = _expr_reads_role(node.expr, known_aliases)
-    right_is_role = _expr_reads_role(operand.expr, known_aliases)
-    if op in {"eq", "ne"}:
-        if not left_is_role and not right_is_role:
-            return "ignore", set()
-        if negated or op == "ne":
-            return "dynamic", set()
-        literal_node = operand.expr if left_is_role else node.expr
-        names = _literal_role_names(literal_node)
-        if names is None:
-            # ``message.role == some_var`` names no literal. Same as
-            # ``role in allowed_roles``: a filter may exist, so probe
-            # instead of skipping the check.
-            return "dynamic", set()
-        return "literal", set(names)
-
-    if not left_is_role:
-        return "ignore", set()
-    if negated or op == "notin":
-        return "dynamic", set()
-    names = _literal_role_names(operand.expr)
-    if names is None:
-        return "dynamic", set()
-    return "literal", set(names)
-
-
-@lru_cache(maxsize=32)
-def _template_roles(chat_template: str) -> _TemplateRoles:
-    """Parse `chat_template` once for literal role names and exclusions."""
-    try:
-        parsed = _parse_chat_template(chat_template)
-    except Exception:
-        logger.warning(
-            "Could not parse the chat template while checking message roles.",
-            exc_info=True,
-        )
-        return _TemplateRoles(None, frozenset())
-
-    included: set[str] = set()
-    excluded: set[str] = set()
-    saw_role_filter = False
-    negated = _negated_compare_ids(parsed)
-    aliases = _role_aliases(parsed)
-    findings = [
-        _roles_from_compare(node, negated=id(node) in negated, aliases=aliases)
-        for node in parsed.find_all(jinja2.nodes.Compare)
-    ]
-    findings.extend(
-        _roles_from_test(node, negated=id(node) in negated, aliases=aliases)
-        for node in parsed.find_all(jinja2.nodes.Test)
-    )
-    findings.extend(
-        _roles_from_attr_filter(node) for node in parsed.find_all(jinja2.nodes.Filter)
-    )
-    for kind, found in findings:
-        if kind == "ignore":
-            continue
-        saw_role_filter = True
-        if kind == "literal":
-            included.update(found)
-        elif kind == "exclude":
-            excluded.update(found)
-    if not saw_role_filter:
-        return _TemplateRoles(None, frozenset())
-    return _TemplateRoles(
-        frozenset(included),
-        frozenset(excluded),
-        catch_all=_catch_all_renders_other_roles(parsed, aliases),
-    )
-
-
-def roles_rendered_by_chat_template(chat_template: str) -> frozenset[str] | None:
-    """Return roles a template explicitly dispatches on.
-
-    The Jinja AST is walked once for comparisons that read `.role` or
-    `['role']`, for `is equalto` / `eq` / `sameas` tests on those reads,
-    and for `selectattr` / `rejectattr` on `role`.
-    `None` means the template does not filter by role, so every role is
-    emitted. A frozenset, possibly empty, means unknown roles can be
-    dropped and must be checked after render. A ChatML generation guard
-    (`messages[-1]['role'] != 'assistant'`) is one of those filters: it
-    does not name an allow-list, but it is not ignored.
-
-    Args:
-        chat_template: Resolved Jinja source.
-
-    Returns:
-        Roles named by positive `==` / `in` / `is equalto` tests or by
-        `selectattr` on `role`. An empty set means the template filters
-        on role, but the kept names are not a literal allow-list
-        (`not in`, `!=`, `not (role == ...)`, `message.role in
-        allowed_roles`, `message.role == some_var`, or `rejectattr`).
-        `None` means there is no role filter.
-
-    """
-    return _template_roles(chat_template).handled
+_TEXT_PART_TYPES = frozenset(
+    {
+        "text",
+        "input_text",
+        "output_text",
+        "refusal",
+        "thinking",
+    }
+)
 
 
 def _has_nonempty_text(value: Any) -> bool:
@@ -581,19 +206,6 @@ def _inject_probe_token(message: dict[str, Any], token: str) -> bool:
                 parts.append(part)
         message["content"] = parts
     return injected
-
-
-def _warn_ignored_standard_roles(roles: Sequence[str]) -> None:
-    """Log once when a template ignores a standard chat role."""
-    shown = tuple(_unique_roles(roles))
-    if not shown:
-        return
-    logger.warning_once(
-        "Chat template produced no prompt content for non-empty "
-        "standard message role(s) %s. The request is still accepted; "
-        "this template does not render that role.",
-        shown,
-    )
 
 
 def _unrendered_role_error(roles: list[str]) -> VLLMValidationError:
@@ -787,62 +399,28 @@ def _indexes_missing_text_marker(
     )
 
 
-def _standard_role_needs_probe(info: _TemplateRoles, role: str) -> bool:
-    """Whether the AST leaves this standard role unresolved.
-
-    Absence from a literal allow-list, or a name on an exclusion filter,
-    does not mean the content was dropped. A formatting check on
-    `assistant` still prints every other role. The caller probes, and
-    warns only when the rendered prompt loses the content. An empty
-    allow-list is a dynamic filter and does not put every standard role
-    on that list. A catch-all `not (role == ...)` that still prints the
-    message does not either: Llama renders user and assistant that way.
-    """
-    handled = info.handled
-    if role in info.excluded:
-        return True
-    if info.catch_all or not handled:
-        return False
-    return role not in handled
-
-
-def _named_by_template(info: _TemplateRoles, role: str) -> bool:
-    handled = info.handled
-    if not handled or role in info.excluded:
-        return False
-    return role in handled
-
-
 def assert_chat_template_rendered_messages(
     conversation: Sequence[Mapping[str, Any]],
     chat_template: str,
     render_text: Callable[[Sequence[Mapping[str, Any]]], str],
     rendered: str | None = None,
 ) -> None:
-    """Raise if a non-empty message contributed no prompt content.
+    """Raise if a non-empty custom role contributed no prompt content.
 
-    Standard roles named by the template are trusted. A custom role is
-    probed even when a comparison names it, because printing the role is
-    not the same as printing its content. One render appends a marker to
-    each suspect. The marker counts only when the original text is already
-    in the prompt; otherwise the text is cleared and the prompt must
-    change. Tool calls and multimodal parts are checked by stripping them
-    in place, so a neighbor lookup by index stays put. Each check stops after
-    `_MAX_EXTRA_RENDERS` extra renders and keeps whatever is still
-    unresolved.
-
-    Standard roles from the OpenAI message schema (`system`, `user`,
-    `assistant`, `tool`, `developer`, and legacy `function`) are
-    not rejected. When a non-empty literal set omits one, or an exclusion
-    filter names it, the turn is probed with the same budget as a custom
-    role. A warning is logged only when that probe shows the content is
-    absent. Dynamic filters do not probe every standard role. Empty and
-    whitespace-only messages are not an error.
+    Every non-empty role outside the OpenAI message schema (`system`,
+    `user`, `assistant`, `tool`, `developer`, and legacy `function`) is
+    probed. The template source is not inspected. One extra render appends
+    a marker to each suspect, and at most `_MAX_EXTRA_RENDERS` extra
+    renders are spent. A marker counts only when the original text is
+    already in the prompt; otherwise the text is cleared and the prompt
+    must change. Standard roles are not probed, so an ordinary chat does
+    not render again. Empty and whitespace-only messages are not an error.
 
     Args:
         conversation: Messages passed to the template, after rewrites such
-            as developer → system.
-        chat_template: Resolved Jinja source.
+            as developer to system.
+        chat_template: Resolved Jinja source. Kept so callers can pass the
+            template they rendered; the check does not parse it.
         render_text: Renders a conversation to prompt text with the same
             template options as the request.
         rendered: Prompt text already produced for `conversation`, when
@@ -855,27 +433,16 @@ def assert_chat_template_rendered_messages(
             HTTP 400.
 
     """
-    info = _template_roles(chat_template)
-    if info.handled is None:
-        return
-
+    del chat_template
     hard: list[tuple[int, str]] = []
-    soft: list[tuple[int, str]] = []
     for index, message in enumerate(conversation):
         role = message.get("role")
-        if not isinstance(role, str) or not message_has_nonempty_payload(message):
+        if not isinstance(role, str) or role in _STANDARD_CHAT_ROLES:
             continue
-        # Naming a custom role in a comparison does not mean its content
-        # was emitted. Probe it. Standard roles named by the template stay
-        # trusted.
-        if role in _STANDARD_CHAT_ROLES:
-            if _named_by_template(info, role):
-                continue
-            if _standard_role_needs_probe(info, role):
-                soft.append((index, role))
-        else:
-            hard.append((index, role))
-    if not hard and not soft:
+        if not message_has_nonempty_payload(message):
+            continue
+        hard.append((index, role))
+    if not hard:
         return
 
     budget = _RenderBudget()
@@ -887,16 +454,11 @@ def assert_chat_template_rendered_messages(
     if baseline is None:
         return
 
-    # One probe pass so a standard role and a custom role share the budget.
     dropped = _roles_with_no_prompt_contribution(
-        conversation, hard + soft, baseline, render_text, budget
+        conversation, hard, baseline, render_text, budget
     )
-    ignored = [role for role in dropped if role in _STANDARD_CHAT_ROLES]
-    rejected = [role for role in dropped if role not in _STANDARD_CHAT_ROLES]
-    if ignored:
-        _warn_ignored_standard_roles(ignored)
-    if rejected:
-        raise _unrendered_role_error(rejected)
+    if dropped:
+        raise _unrendered_role_error(dropped)
 
 
 def _roles_with_no_prompt_contribution(

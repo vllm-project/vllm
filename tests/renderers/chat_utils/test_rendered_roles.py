@@ -15,7 +15,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import (
     assert_chat_template_rendered_messages,
     message_has_nonempty_payload,
-    roles_rendered_by_chat_template,
 )
 from vllm.renderers.chat_utils.rendered_roles import _STANDARD_CHAT_ROLES
 from vllm.transformers_utils.chat_templates import get_chat_template_fallback_path
@@ -76,78 +75,6 @@ def _filtering_render(messages):
         if message.get("tool_calls"):
             parts.append(f"{role}:tool_calls")
     return "\n".join(parts)
-
-
-def test_role_filter_extracts_qwen_style_roles():
-    assert roles_rendered_by_chat_template(_FILTERING_TEMPLATE) == frozenset(
-        {"system", "user", "assistant", "tool"}
-    )
-
-
-def test_chatml_inequality_guard_is_not_an_allow_list():
-    """ChatML's `!= assistant` guard must not skip the drop check.
-
-    The template still prints every role. The guard is a possible filter
-    with no literal allow-list, not a reason to trust `assistant` only.
-    """
-    assert roles_rendered_by_chat_template(_CHATML_TEMPLATE) == frozenset()
-
-
-def test_negated_role_comparisons_are_filters_without_an_allow_list():
-    """`not in`, `!=`, and `not (role == ...)` do not name kept roles."""
-    not_in = "{% if message.role not in ['user', 'assistant'] %}skip{% endif %}"
-    unequal = (
-        "{% if message.role != 'user' and message.role != 'assistant' %}skip{% endif %}"
-    )
-    negated_eq = (
-        "{% if not (message.role == 'user' or message.role == 'assistant') %}"
-        "skip{% endif %}"
-    )
-    for template in (not_in, unequal, negated_eq):
-        assert roles_rendered_by_chat_template(template) == frozenset()
-
-
-def test_dynamic_role_allow_list_is_treated_as_a_filter():
-    template = "{% if message.role in allowed %}{{ message.content }}{% endif %}"
-    assert roles_rendered_by_chat_template(template) == frozenset()
-
-
-def test_dynamic_role_equality_is_treated_as_a_filter():
-    """`message.role == some_var` is a filter even though the name is hidden."""
-    template = "{% if message.role == allowed_role %}{{ message.content }}{% endif %}"
-    assert roles_rendered_by_chat_template(template) == frozenset()
-
-
-def test_selectattr_role_filter_extracts_literals():
-    template = (
-        "{% for message in messages | selectattr('role', 'equalto', 'user') %}"
-        "{{ message.content }}{% endfor %}"
-    )
-    assert roles_rendered_by_chat_template(template) == frozenset({"user"})
-    eq_template = "{{ messages | selectattr('role', 'eq', 'assistant') }}"
-    assert roles_rendered_by_chat_template(eq_template) == frozenset({"assistant"})
-
-
-def test_selectattr_on_a_non_role_attribute_is_not_a_role_filter():
-    template = "{{ messages | selectattr('type', 'equalto', 'text') }}"
-    assert roles_rendered_by_chat_template(template) is None
-
-
-def test_rejectattr_role_filter_does_not_allow_the_rejected_role():
-    """`rejectattr` drops the named role, so that name is not an allow-list."""
-    template = (
-        "{% for message in messages | rejectattr('role', 'equalto', 'tool') %}"
-        "{{ message.content }}{% endfor %}"
-    )
-    assert roles_rendered_by_chat_template(template) == frozenset()
-
-
-def test_selectattr_non_literal_role_is_a_filter():
-    template = (
-        "{% for message in messages | selectattr('role', 'equalto', allowed) %}"
-        "{{ message.content }}{% endfor %}"
-    )
-    assert roles_rendered_by_chat_template(template) == frozenset()
 
 
 @pytest.mark.parametrize(
@@ -323,7 +250,6 @@ def test_set_role_alias_still_rejects_a_dropped_turn():
     {% if role == 'user' %}{{ m.content }}{% endif %}
     {% endfor %}
     """
-    assert roles_rendered_by_chat_template(template) == frozenset({"user"})
 
     def render_text(messages):
         return _render_chat_template(template, messages)
@@ -350,7 +276,6 @@ def test_loop_role_alias_still_rejects_a_dropped_turn():
     {% endfor %}
     {% endfor %}
     """
-    assert roles_rendered_by_chat_template(template) == frozenset({"user"})
 
     def render_text(messages):
         return _render_chat_template(template, messages)
@@ -711,14 +636,12 @@ def test_rejectattr_keeps_a_role_it_does_not_name():
         template,
         render_text,
     )
-    with patch("vllm.renderers.chat_utils.rendered_roles.logger.warning_once") as warn:
-        assert_chat_template_rendered_messages(
-            [{"role": "tool", "content": "result", "tool_call_id": "call_1"}],
-            template,
-            render_text,
-        )
-    warn.assert_called_once()
-    assert "tool" in str(warn.call_args)
+    # `tool` is a standard role, so a template that drops it is not probed.
+    assert_chat_template_rendered_messages(
+        [{"role": "tool", "content": "result", "tool_call_id": "call_1"}],
+        template,
+        render_text,
+    )
 
 
 def _render_loop_template(template: str, messages) -> str:
@@ -804,7 +727,6 @@ def test_negated_equality_rejects_the_named_role_when_content_is_dropped():
     {% endif %}
     {% endfor %}
     """
-    assert roles_rendered_by_chat_template(template) == frozenset()
 
     def render_text(messages):
         return _render_chat_template(template, messages)
@@ -829,9 +751,6 @@ def test_selectattr_ne_rejects_a_role_also_named_by_equality():
     {{ message.content }}
     {% endfor %}
     """
-    # The ``==`` still records wizard. The ``ne`` filter has to win, or the
-    # allow-list would skip the probe and the dropped turn would pass.
-    assert roles_rendered_by_chat_template(template) == frozenset({"wizard"})
 
     def render_text(messages):
         return _render_chat_template(template, messages)
@@ -851,7 +770,6 @@ def test_rejectattr_ne_rejects_every_other_role():
     {{ message.content }}
     {% endfor %}
     """
-    assert roles_rendered_by_chat_template(template) == frozenset()
 
     def render_text(messages):
         return _render_chat_template(template, messages)
@@ -1099,7 +1017,6 @@ def test_role_is_test_rejects_a_dropped_turn(test_name):
         f"{{% if m.role is {test_name} 'user' %}}"
         "{{ m.content }}{% endif %}{% endfor %}"
     )
-    assert roles_rendered_by_chat_template(template) == frozenset({"user"})
 
     def render_text(messages):
         return _render_chat_template(template, messages)
@@ -1124,7 +1041,6 @@ def test_parenthesized_role_compare_rejects_a_dropped_turn():
     {% if (m.role) == 'user' %}{{ m.content }}{% endif %}
     {% endfor %}
     """
-    assert roles_rendered_by_chat_template(template) == frozenset({"user"})
 
     def render_text(messages):
         return _render_chat_template(template, messages)
@@ -1261,7 +1177,8 @@ _USER_ASSISTANT_TEMPLATES: list[str | tuple[str, ...]] = [
 
 
 @pytest.mark.parametrize("template_path", _USER_ASSISTANT_TEMPLATES)
-def test_ignored_system_prompt_warns_and_is_not_a_400(template_path):
+def test_ignored_system_prompt_is_not_a_400(template_path):
+    """A dropped standard role is accepted and does not cost a probe render."""
     template = _read_user_assistant_template(template_path)
     messages = [
         {"role": "system", "content": "You are a helpful assistant."},
@@ -1277,14 +1194,11 @@ def test_ignored_system_prompt_warns_and_is_not_a_400(template_path):
         calls += 1
         return _render_chat_template(template, rendered_messages)
 
-    with patch("vllm.renderers.chat_utils.rendered_roles.logger.warning_once") as warn:
-        assert_chat_template_rendered_messages(messages, template, render_text)
-    assert 0 < calls <= 8
-    warn.assert_called_once()
-    assert "system" in str(warn.call_args)
+    assert_chat_template_rendered_messages(messages, template, render_text)
+    assert calls == 0
 
 
-def test_ignored_developer_role_warns_and_is_not_a_400():
+def test_ignored_developer_role_is_not_a_400():
     template = _read_repo_template("examples", "template_falcon.jinja")
     messages = [
         {"role": "developer", "content": "Be concise."},
@@ -1297,11 +1211,8 @@ def test_ignored_developer_role_warns_and_is_not_a_400():
         calls += 1
         return _render_chat_template(template, rendered_messages)
 
-    with patch("vllm.renderers.chat_utils.rendered_roles.logger.warning_once") as warn:
-        assert_chat_template_rendered_messages(messages, template, render_text)
-    assert 0 < calls <= 8
-    warn.assert_called_once()
-    assert "developer" in str(warn.call_args)
+    assert_chat_template_rendered_messages(messages, template, render_text)
+    assert calls == 0
 
 
 def test_standard_roles_follow_the_openai_message_schema():
@@ -1312,8 +1223,8 @@ def test_standard_roles_follow_the_openai_message_schema():
     )
 
 
-def test_ignored_function_role_warns_and_is_not_a_400():
-    """A template that skips legacy function messages warns and still returns."""
+def test_ignored_function_role_is_not_a_400():
+    """A template that skips legacy function messages still returns."""
     messages = [
         {"role": "user", "content": "hello"},
         {"role": "function", "name": "lookup", "content": "result"},
@@ -1325,13 +1236,8 @@ def test_ignored_function_role_warns_and_is_not_a_400():
         calls += 1
         return _filtering_render(rendered_messages)
 
-    with patch("vllm.renderers.chat_utils.rendered_roles.logger.warning_once") as warn:
-        assert_chat_template_rendered_messages(
-            messages, _FILTERING_TEMPLATE, render_text
-        )
-    assert 0 < calls <= 8
-    warn.assert_called_once()
-    assert "function" in str(warn.call_args)
+    assert_chat_template_rendered_messages(messages, _FILTERING_TEMPLATE, render_text)
+    assert calls == 0
 
 
 def test_formatting_only_assistant_check_does_not_warn():
@@ -1359,23 +1265,8 @@ def test_formatting_only_assistant_check_does_not_warn():
         calls += 1
         return _render_chat_template(template, rendered_messages)
 
-    with patch("vllm.renderers.chat_utils.rendered_roles.logger.warning_once") as warn:
-        assert_chat_template_rendered_messages(messages, template, render_text)
-    warn.assert_not_called()
-    assert 0 < calls <= 8
-
-
-def test_loop_controls_and_generation_still_parse():
-    """HF's Jinja env accepts `{% break %}` and `{% generation %}`."""
-    template = """
-    {% for message in messages %}
-    {% if message['role'] == 'user' %}
-    {% generation %}{{ message['content'] }}{% endgeneration %}
-    {% endif %}
-    {% if loop.first %}{% break %}{% endif %}
-    {% endfor %}
-    """
-    assert roles_rendered_by_chat_template(template) == frozenset({"user"})
+    assert_chat_template_rendered_messages(messages, template, render_text)
+    assert calls == 0
 
 
 def test_role_header_without_content_path_rejects_typo():
