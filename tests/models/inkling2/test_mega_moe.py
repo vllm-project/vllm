@@ -22,7 +22,6 @@ if not current_platform.is_device_capability(90):
 from tests.models.inkling2.test_moe import dequant_nvfp4  # noqa: E402
 from vllm.config import (  # noqa: E402
     KernelConfig,
-    ParallelConfig,
     VllmConfig,
     set_current_vllm_config,
 )
@@ -30,7 +29,6 @@ from vllm.forward_context import set_forward_context  # noqa: E402
 from vllm.models.inkling2.nvidia.moe import Inkling2MoE  # noqa: E402
 from vllm.models.inkling2.nvidia.ops.moe_sm90 import select_experts  # noqa: E402
 from vllm.models.inkling2.nvidia.ops.moe_sm90_mega import (  # noqa: E402
-    Inkling2LocalMegaMoEExperts,
     Inkling2MegaMoEExperts,
 )
 from vllm.utils.deep_gemm import _import_deep_gemm  # noqa: E402
@@ -73,10 +71,10 @@ def checkpoint(checkpoint_path):
         yield checkpoint
 
 
-def _layer(checkpoint, backend: str, **kwargs) -> Inkling2MoE:
+def _layer(checkpoint, backend: str) -> Inkling2MoE:
     config, tensors = checkpoint
     prefix = "model.llm.layers.0.mlp"
-    vllm_config = VllmConfig(kernel_config=KernelConfig(moe_backend=backend), **kwargs)
+    vllm_config = VllmConfig(kernel_config=KernelConfig(moe_backend=backend))
     with set_current_vllm_config(vllm_config), torch.device("cuda"):
         moe = Inkling2MoE(config, "nvfp4", prefix=prefix)
         for name, param in moe.named_parameters():
@@ -125,41 +123,35 @@ def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a.float() - b.float()).norm() / b.float().norm()).item()
 
 
-def _assert_matches_humming(checkpoint, humming, x, *outs) -> torch.Tensor:
-    """Each of `outs` is within 0.1 % of Humming, or no more than 1 % further
-    from the FP32 reference than Humming is. Returns Humming's output."""
+def _assert_matches_humming(checkpoint, humming, x, out) -> None:
+    """`out` is within 0.1 % of Humming, or no more than 1 % further from the
+    FP32 reference than Humming is."""
     control, ref = humming(x), _reference(checkpoint, humming, x)
     humming_vs_ref = _rel_l2(control, ref)
-    for out in outs:
-        vs_humming, vs_ref = _rel_l2(out, control), _rel_l2(out, ref)
-        assert vs_humming <= 1e-3 or vs_ref <= 1.01 * humming_vs_ref, (
-            f"{len(x)} tokens: {vs_humming=:.2e} {vs_ref=:.2e} {humming_vs_ref=:.2e}"
-        )
-    return control
+    vs_humming, vs_ref = _rel_l2(out, control), _rel_l2(out, ref)
+    assert vs_humming <= 1e-3 or vs_ref <= 1.01 * humming_vs_ref, (
+        f"{len(x)} tokens: {vs_humming=:.2e} {vs_ref=:.2e} {humming_vs_ref=:.2e}"
+    )
 
 
-def _assert_graph_replays(checkpoint, layers, real: int, vllm_config, **context):
+def _assert_graph_replays(checkpoint, layer: Inkling2MoE, real: int) -> None:
     """Captured launches replay bitwise like eager on new inputs, and CUDA
     graph padding tokens (here NaN) come out as 0."""
     torch.manual_seed(0)
     x = _input(checkpoint, 8)
     x[real:] = float("nan")
     is_padding = torch.arange(8, device="cuda") >= real
-    with set_forward_context(
-        None, vllm_config, num_tokens=8, is_padding=is_padding, **context
-    ):
-        for layer in layers:
-            layer(x)
+    with set_forward_context(None, VllmConfig(), num_tokens=8, is_padding=is_padding):
+        layer(x)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = [layer(x) for layer in layers]
+            captured = layer(x)
         for _ in range(3):
             x[:real] = _input(checkpoint, real)
-            expected = [layer(x) for layer in layers]
+            expected = layer(x)
             graph.replay()
-            for out, eager in zip(captured, expected):
-                torch.testing.assert_close(out, eager, atol=0, rtol=0)
-                assert (out[real:] == 0).all()
+            torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+            assert (captured[real:] == 0).all()
 
 
 def test_mega_moe_matches_humming(dist_init, checkpoint):
@@ -174,53 +166,10 @@ def test_mega_moe_matches_humming(dist_init, checkpoint):
 
 def test_mega_moe_graph_replays_padded_batch(dist_init, checkpoint):
     mega = _layer(checkpoint, "deep_gemm_mega_moe")
-    _assert_graph_replays(checkpoint, [mega], 5, VllmConfig())
+    _assert_graph_replays(checkpoint, mega, 5)
 
 
-def _check_data_parallel(checkpoint, rank: int, world: int) -> None:
-    """The expert-parallel MegaMoE launch and gathered Humming, and each rank's
-    own launch over replicated experts, match one-rank Humming on each rank's
-    tokens."""
-
-    def dp(enable_expert_parallel: bool = True) -> ParallelConfig:
-        return ParallelConfig(
-            data_parallel_size=world,
-            data_parallel_rank=rank,
-            enable_expert_parallel=enable_expert_parallel,
-        )
-
-    humming = _layer(checkpoint, "auto")
-    ep_humming = _layer(checkpoint, "auto", parallel_config=dp())
-    ep_mega = _layer(checkpoint, "deep_gemm_mega_moe", parallel_config=dp())
-    dp_mega = _layer(checkpoint, "deep_gemm_mega_moe", parallel_config=dp(False))
-    assert type(ep_mega.experts.mega) is Inkling2MegaMoEExperts
-    assert type(dp_mega.experts.mega) is Inkling2LocalMegaMoEExperts
-    ep_config = VllmConfig(parallel_config=dp())
-    for counts in ([1, 8, 128, 1024], [8] * world):
-        torch.manual_seed(10 * rank + counts[0])
-        x = _input(checkpoint, counts[rank])
-        with set_forward_context(
-            None,
-            ep_config,
-            num_tokens=counts[rank],
-            num_tokens_across_dp=torch.tensor(counts, dtype=torch.int32),
-        ):
-            ours, ep_control = ep_mega(x), ep_humming(x)
-        control = _assert_matches_humming(checkpoint, humming, x, ours, dp_mega(x))
-        # Each rank's partial is rounded to bf16 (up to 2**-9 of it).
-        atol = world * 2**-9 * control.abs().max().item()
-        torch.testing.assert_close(ep_control, control, atol=atol, rtol=1e-2)
-    across_dp = torch.tensor([8] * world, dtype=torch.int32)
-    _assert_graph_replays(
-        checkpoint,
-        [ep_mega, ep_humming],
-        2 + rank,
-        ep_config,
-        num_tokens_across_dp=across_dp,
-    )
-
-
-def _check_tensor_parallel(checkpoint, rank: int, world: int) -> None:
+def _check_tensor_parallel(checkpoint) -> None:
     """Each rank's own MegaMoE launch, all-reduced, matches Humming, with
     every kernel compiled by the DeepGEMM warmup."""
     from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
@@ -229,18 +178,18 @@ def _check_tensor_parallel(checkpoint, rank: int, world: int) -> None:
         os.environ["DG_JIT_CACHE_DIR"] = jit_cache
         humming = _layer(checkpoint, "auto")
         mega = _layer(checkpoint, "deep_gemm_mega_moe")
-        assert type(mega.experts.mega) is Inkling2LocalMegaMoEExperts
+        assert type(mega.experts.mega) is Inkling2MegaMoEExperts
         deep_gemm_warmup(mega, mega.experts.mega.max_num_tokens)
         warmed = set(Path(jit_cache).rglob("*.cubin"))
         for tokens in (1, 8, 128, 1024):
             torch.manual_seed(tokens)
             x = _input(checkpoint, tokens)
             _assert_matches_humming(checkpoint, humming, x, mega(x))
-        _assert_graph_replays(checkpoint, [mega], 5, VllmConfig())
+        _assert_graph_replays(checkpoint, mega, 5)
         assert warmed and set(Path(jit_cache).rglob("*.cubin")) == warmed
 
 
-def _worker(rank: int, world: int, tp: int, port: int, path: str, check) -> None:
+def _worker(rank: int, world: int, port: int, path: str) -> None:
     from vllm.distributed import (
         cleanup_dist_env_and_memory,
         init_distributed_environment,
@@ -251,26 +200,15 @@ def _worker(rank: int, world: int, tp: int, port: int, path: str, check) -> None
     init_distributed_environment(
         world, rank, f"tcp://127.0.0.1:{port}", local_rank=rank, backend="nccl"
     )
-    parallel_config = ParallelConfig(
-        data_parallel_size=world // tp, data_parallel_rank=rank // tp
-    )
-    with set_current_vllm_config(VllmConfig(parallel_config=parallel_config)):
-        initialize_model_parallel(tp, 1)
+    with set_current_vllm_config(VllmConfig()):
+        initialize_model_parallel(world, 1)
     with _open_checkpoint(path) as checkpoint:
-        check(checkpoint, rank, world)
+        _check_tensor_parallel(checkpoint)
     cleanup_dist_env_and_memory()
 
 
-def _spawn(check, path: str, tp: int, world: int = 4) -> None:
+def test_tensor_parallel_matches_humming(checkpoint_path):
+    world = 4
     if torch.accelerator.device_count() < world:
         pytest.skip(f"needs {world} GPUs")
-    args = (world, tp, get_open_port(), path, check)
-    mp.spawn(_worker, args=args, nprocs=world)
-
-
-def test_data_parallel_matches_single_rank_humming(checkpoint_path):
-    _spawn(_check_data_parallel, checkpoint_path, tp=1)
-
-
-def test_tensor_parallel_matches_humming(checkpoint_path):
-    _spawn(_check_tensor_parallel, checkpoint_path, tp=4)
+    mp.spawn(_worker, args=(world, get_open_port(), checkpoint_path), nprocs=world)

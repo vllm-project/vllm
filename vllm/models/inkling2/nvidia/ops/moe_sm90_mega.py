@@ -22,10 +22,8 @@ from vllm.utils.deep_gemm import (
 from vllm.utils.math_utils import cdiv
 
 
-@functools.cache
-def mega_rank_group() -> GroupCoordinator:
-    """This rank alone, from one collective call on every rank."""
-    world = get_world_group()
+@functools.lru_cache(maxsize=1)
+def _singleton_group(world: GroupCoordinator) -> GroupCoordinator:
     return init_model_parallel_group(
         [[rank] for rank in range(world.world_size)],
         world.local_rank,
@@ -35,9 +33,14 @@ def mega_rank_group() -> GroupCoordinator:
     )
 
 
+def mega_rank_group() -> GroupCoordinator:
+    """This rank alone, from one collective call on every rank."""
+    world = get_world_group()
+    return world if world.world_size == 1 else _singleton_group(world)
+
+
 class Inkling2MegaMoEExperts(DeepGemmMegaMoEExperts):
-    """MegaMoE experts over checkpoint NVFP4 `w13` and `w2`, this rank's
-    contiguous slice of the experts of the launch group (`_group`)."""
+    """Single-rank MegaMoE experts over this TP rank's NVFP4 `w13` and `w2`."""
 
     # `Inkling2MoE` captures the routed experts of each layer visit itself.
     capture_fn = property(lambda self: None, lambda self, fn: None)
@@ -53,12 +56,11 @@ class Inkling2MegaMoEExperts(DeepGemmMegaMoEExperts):
         l1, l2 = transform_nvfp4_weights_for_sm90_mega_moe(l1, l2)
         self._kernel_layout_weights = {"w13": l1, "w2": l2}
         num_local_experts, gate_up_size, packed_hidden_size = l1[0].shape
-        group = self._group()
         super().__init__(
             vllm_config,
-            num_experts=num_local_experts * group.world_size,
+            num_experts=num_local_experts,
             num_local_experts=num_local_experts,
-            experts_start_idx=num_local_experts * group.rank_in_group,
+            experts_start_idx=0,
             top_k=config.num_experts_per_tok,
             hidden_size=2 * packed_hidden_size,
             intermediate_size=gate_up_size // 2,
@@ -69,6 +71,10 @@ class Inkling2MegaMoEExperts(DeepGemmMegaMoEExperts):
             prefix=prefix,
         )
 
+    @staticmethod
+    def _group() -> GroupCoordinator:
+        return mega_rank_group()
+
     def _create_weights(self) -> None:
         for name, tensors in self._kernel_layout_weights.items():
             suffixes = ("weight", "weight_scale", "weight_scale_2")
@@ -76,15 +82,6 @@ class Inkling2MegaMoEExperts(DeepGemmMegaMoEExperts):
                 param = nn.Parameter(tensor, requires_grad=False)
                 self.register_parameter(f"{name}_{suffix}", param)
         del self._kernel_layout_weights
-
-
-class Inkling2LocalMegaMoEExperts(Inkling2MegaMoEExperts):
-    """Each rank launches alone over its own experts (`Inkling2Experts`
-    shards them over the TP group) and returns its partial sum."""
-
-    @staticmethod
-    def _group() -> GroupCoordinator:
-        return mega_rank_group()
 
     def _mean_num_tokens(self, num_tokens: int) -> int:
         # About 1 / tp of the tokens' slots land on this rank's experts.

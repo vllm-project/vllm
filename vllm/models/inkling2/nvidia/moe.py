@@ -3,15 +3,13 @@
 """Inkling2 mixture-of-experts layer (routed experts only, NVFP4 or MXFP8).
 
 Experts are sharded contiguously over the TP group (EP size = TP size); each
-rank returns the full all-reduced bf16 output. With expert parallelism over
-data-parallel ranks (TP 1), they are sharded over the EP group and each rank
-gets the output of its own tokens. Checkpoint names under
+rank returns the full all-reduced bf16 output. Checkpoint names under
 `model.llm.layers.N.mlp` map 1:1 to parameters.
 """
 
 import functools
 from collections.abc import Callable, Sequence
-from typing import Literal, Protocol, cast
+from typing import Literal, Protocol
 
 import torch
 from torch import nn
@@ -19,7 +17,6 @@ from torch import nn
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
-    get_ep_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
@@ -39,11 +36,7 @@ from .ops.block_scales import shuffle_rows, swizzle_block_scales
 from .ops.moe import NUM_COUNTERS, combine, combine_push, route
 from .ops.moe_humming import HummingNVFP4Experts
 from .ops.moe_sm90 import HummingExperts, select_experts
-from .ops.moe_sm90_mega import (
-    Inkling2LocalMegaMoEExperts,
-    Inkling2MegaMoEExperts,
-    mega_rank_group,
-)
+from .ops.moe_sm90_mega import Inkling2MegaMoEExperts, mega_rank_group
 from .ops.moe_sm120 import bmm as bmm_sm120
 from .ops.seq_parallel import SeqParallel
 from .ops.trtllm_bmm import bmm, expert_plan, load_kernels
@@ -109,23 +102,8 @@ class Inkling2Experts(nn.Module):
 
     def __init__(self, config, quant_format: QuantFormat, prefix: str = "") -> None:
         super().__init__()
-        vllm_config = get_current_vllm_config_or_none()
-        parallel_config = None if vllm_config is None else vllm_config.parallel_config
-        self.dp_ep = (
-            parallel_config is not None
-            and parallel_config.enable_expert_parallel
-            and parallel_config.data_parallel_size > 1
-        )
-        if self.dp_ep:
-            if get_tensor_model_parallel_world_size() > 1:
-                raise NotImplementedError(
-                    "Inkling2 expert parallelism over data-parallel ranks needs TP 1"
-                )
-            ep_group = get_ep_group()
-            self.ep_rank, self.ep_size = ep_group.rank_in_group, ep_group.world_size
-        else:
-            self.ep_rank = get_tensor_model_parallel_rank()
-            self.ep_size = get_tensor_model_parallel_world_size()
+        self.ep_rank = get_tensor_model_parallel_rank()
+        self.ep_size = get_tensor_model_parallel_world_size()
         assert config.n_routed_experts % self.ep_size == 0
         self.num_experts = config.n_routed_experts // self.ep_size
         self.topk = config.num_experts_per_tok
@@ -163,30 +141,9 @@ class Inkling2Experts(nn.Module):
                 )
 
         start = self.ep_rank * self.num_experts
-        stop = start + self.num_experts
-        self.make_mega: Callable[..., Inkling2MegaMoEExperts] | None = None
-        if (
-            current_platform.is_device_capability(90)
-            and self.nvfp4
-            and vllm_config is not None
-            and vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
-        ):
-            if self.dp_ep or get_ep_group().world_size == 1:
-                mega_cls = Inkling2MegaMoEExperts
-                # The launch over the EP group takes global expert ids.
-                start, stop = 0, config.n_routed_experts
-            else:
-                mega_cls = Inkling2LocalMegaMoEExperts
-                # Collective: every rank builds the same layers.
-                mega_rank_group()
-            self.make_mega = functools.partial(
-                mega_cls, vllm_config, config, prefix=f"{prefix}.mega"
-            )
-        self.mega: Inkling2MegaMoEExperts | None = None
-        self.token_rows: torch.Tensor | None = None
         self.register_buffer(
             "expert_bounds",
-            torch.tensor([start, stop], dtype=torch.int32),
+            torch.tensor([start, start + self.num_experts], dtype=torch.int32),
             persistent=False,
         )
         # Rows per local expert of the routing kernels (reset by the kernels).
@@ -199,6 +156,21 @@ class Inkling2Experts(nn.Module):
         # Humming weights are repacked after loading.
         self.sm100 = use_sm100_kernels()
         self.sm120 = current_platform.is_device_capability_family(120)
+        vllm_config = get_current_vllm_config_or_none()
+        self.make_mega: Callable[..., Inkling2MegaMoEExperts] | None = None
+        if (
+            current_platform.is_device_capability(90)
+            and self.nvfp4
+            and vllm_config is not None
+            and vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        ):
+            # Collective: every rank builds the same layers.
+            mega_rank_group()
+            self.make_mega = functools.partial(
+                Inkling2MegaMoEExperts, vllm_config, config, prefix=f"{prefix}.mega"
+            )
+        self.mega: Inkling2MegaMoEExperts | None = None
+        self.token_rows: torch.Tensor | None = None
         self.humming_nvfp4 = (
             self.sm120
             and self.nvfp4
@@ -270,7 +242,7 @@ class Inkling2Experts(nn.Module):
             )
         if self.make_mega is not None:
             self.mega = self.make_mega(weights["w13"], weights["w2"])
-            if not self.dp_ep and self.ep_size > 1:
+            if self.ep_size > 1:
                 # The launch writes 0 to the rows of tokens with no local expert.
                 self.token_rows = torch.arange(
                     self.mega.max_num_tokens, dtype=torch.int32, device=self.ones.device
@@ -452,8 +424,7 @@ class Inkling2MoE(nn.Module):
         """bf16 [T, H] -> bf16 [T, H], reduced over the expert-parallel group;
         without `reduce`, the unreduced `(down, src2dst)` of
         `Inkling2Experts`, or (with `push`) pushes this rank's partial sums
-        to the token shard owners. With expert parallelism over data-parallel
-        ranks, `reduce` and `push` do not apply.
+        to the token shard owners.
         Padding tokens (`is_padding` of the forward context) are routed to
         no expert and come out as 0. `lora` (`Inkling2MoEWithLoRA`) adds
         per-expert LoRA deltas inside the expert GEMMs, before any reduce or
@@ -469,40 +440,10 @@ class Inkling2MoE(nn.Module):
                 "experts do not support it"
             )
         x = x.contiguous()
+        gate, experts = self.gate, self.experts
         is_padding = None
         if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
             is_padding = get_forward_context().is_padding
-        if self.experts.dp_ep and self.experts.mega is None:
-            return self._forward_gathered(x, is_padding)
-        return self._forward(x, is_padding, reduce, push)
-
-    def _forward_gathered(
-        self, x: torch.Tensor, is_padding: torch.Tensor | None
-    ) -> torch.Tensor:
-        """Runs this rank's experts on every DP rank's tokens and
-        reduce-scatters the partial sums back."""
-        ep_group = get_ep_group()
-        dp_metadata = get_forward_context().dp_metadata
-        assert dp_metadata is not None, "needs the token counts of every DP rank"
-        sizes = dp_metadata.num_tokens_across_dp_cpu.tolist()
-        if is_padding is None:
-            gathered = ep_group.all_gatherv(x, 0, sizes)
-        else:
-            gathered, is_padding = ep_group.all_gatherv(
-                [x, is_padding.view(torch.uint8)], 0, sizes
-            )
-            is_padding = is_padding.view(torch.bool)
-        out = cast(torch.Tensor, self._forward(gathered, is_padding))
-        return ep_group.reduce_scatterv(out, 0, sizes)
-
-    def _forward(
-        self,
-        x: torch.Tensor,
-        is_padding: torch.Tensor | None,
-        reduce: bool = True,
-        push: SeqParallel | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
-        gate, experts = self.gate, self.experts
         if not (experts.sm100 or experts.sm120):
             selected = select_experts(
                 x,
