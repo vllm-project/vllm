@@ -1657,6 +1657,46 @@ def test_verify_routing(md, width, q, reason):
     assert step_reason(md, "gdn", width, q) == reason
 
 
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_gdn_verify_core_gate(monkeypatch, interleaved):
+    """A verify step's gated norm takes z where vLLM's GDN core leaves it: in
+    qkvz on the flat [q, k, v, z] layout, in the z buffer the core fills on
+    the GQA-interleaved one."""
+    from types import SimpleNamespace
+
+    # registers torch.ops.vllm.qwen_gdn_attention_core
+    import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn  # noqa: F401
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import layers
+
+    n, heads, hk, hv = 4, 2, 3, 5
+    key_dim, value_dim = heads * hk, heads * hv
+    qkv_size = 2 * key_dim + value_dim
+    qkvz = torch.randn(n, qkv_size + value_dim)
+    z_core = torch.randn(n, heads, hv)
+
+    def core(qkvz_, ba, z_out, core_out, layer_name, use_aiter):
+        core_out.zero_()
+        if interleaved:
+            z_out.copy_(z_core)
+
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core", core)
+    a = SimpleNamespace(
+        in_proj_qkvz=lambda x: (qkvz, None),
+        in_proj_ba=lambda x: (torch.zeros(n, 2 * heads), None),
+        num_v_heads=heads,
+        tp_size=1,
+        head_v_dim=hv,
+        key_dim=key_dim,
+        value_dim=value_dim,
+        prefix="model.layers.0.linear_attn",
+        gqa_interleaved_layout=interleaved,
+        norm=lambda core_out, z: core_out + z,
+    )
+    out = layers.gdn_verify_core(a, torch.zeros(n, 8))
+    want = z_core if interleaved else qkvz[:, qkv_size:].view(n, heads, hv)
+    torch.testing.assert_close(out, want.reshape(n, -1), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("rows", [4, 16, 128])
 def test_verify_builds(rows):
     """gdn_front and gdn_back, a verify step's GDN launches, compile at
