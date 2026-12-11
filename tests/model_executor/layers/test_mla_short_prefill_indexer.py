@@ -670,6 +670,24 @@ def test_candidate_kernels_preserve_packed_bounds_and_padding(
         include_self=True,
     )
     reference = logits.masked_fill((keep == 0) | ~valid, -torch.inf)
+    end_bounded = logits.clone()
+    apply_candidate_mask(
+        end_bounded,
+        starts,
+        ends,
+        candidates,
+        block_size,
+        repeat,
+        mask_beyond_end=False,
+    )
+    in_bounds = cols < ke[:, None]
+    torch.testing.assert_close(
+        end_bounded.masked_fill(~in_bounds, 0.0),
+        reference.masked_fill(~in_bounds, 0.0),
+        rtol=0,
+        atol=0,
+        equal_nan=True,
+    )
     apply_candidate_mask(logits, starts, ends, candidates, block_size, repeat)
     torch.testing.assert_close(logits, reference, rtol=0, atol=0, equal_nan=True)
     graph = torch.cuda.CUDAGraph()
@@ -683,6 +701,34 @@ def test_candidate_kernels_preserve_packed_bounds_and_padding(
         keep = valid & (block >= 0) & ((cols - ks[:, None]) // block_size == block)
         reference = torch.where(keep, 3.0, -torch.inf)
         torch.testing.assert_close(logits, reference, rtol=0, atol=0)
+    graph_end = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_end):
+        apply_candidate_mask(
+            logits,
+            starts,
+            ends,
+            candidates,
+            block_size,
+            repeat,
+            mask_beyond_end=False,
+        )
+    for block, end_cap in ((1, width), (-1, max(1, width // 4))):
+        ends.clamp_(max=end_cap)
+        candidates.fill_(-1)
+        candidates[:, 0] = block
+        logits.fill_(3.0)
+        graph_end.replay()
+        ke_cur = ends.repeat_interleave(repeat)
+        valid_cur = (cols >= ks[:, None]) & (cols < ke_cur[:, None])
+        in_bounds_cur = cols < ke_cur[:, None]
+        keep = valid_cur & (block >= 0) & ((cols - ks[:, None]) // block_size == block)
+        reference = torch.where(keep, 3.0, -torch.inf)
+        torch.testing.assert_close(
+            logits.masked_fill(~in_bounds_cur, 0.0),
+            reference.masked_fill(~in_bounds_cur, 0.0),
+            rtol=0,
+            atol=0,
+        )
 
 
 # --- DeepGEMM sparse-MQA indexer path (V4.1 two-level candidate filtering) ---
