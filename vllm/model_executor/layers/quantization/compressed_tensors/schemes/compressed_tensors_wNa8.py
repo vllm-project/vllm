@@ -176,15 +176,18 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
                 raise
             mp_config = dataclasses.replace(mp_config, act_type=params_dtype)
             kernel_type = choose_mp_linear_kernel(mp_config)
-            if reason := check_activation_quant_fallback(
-                kernel_type.__name__, kInt8DynamicTokenSym, None
-            ):
-                raise ValueError(reason) from None
         if current_platform.is_xpu() and kernel_type is TritonW4A16LinearKernel:
             raise ValueError(
                 f"WNA8Int with {self.quant_type} weights is not supported on XPU: "
                 "TritonW4A16LinearKernel does not quantize activations."
             )
+        fell_back = self.input_quant is not None and mp_config.act_type != torch.int8
+        if fell_back and (
+            reason := check_activation_quant_fallback(
+                kernel_type.__name__, kInt8DynamicTokenSym, None
+            )
+        ):
+            raise ValueError(reason)
         if kernel_type.__name__ not in self._kernel_backends_being_used:
             logger.debug("Using %s for CompressedTensorsWNA8Int", kernel_type.__name__)
             self._kernel_backends_being_used.add(kernel_type.__name__)
