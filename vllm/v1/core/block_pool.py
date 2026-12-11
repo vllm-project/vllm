@@ -157,6 +157,8 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        self.prefix_cache_invalidation_count = 0
+
         # Physical blocks whose cached KV/state contents are populated by the
         # current step (via CoW or forward()) and therefore not yet materialized
         # on device before this step's forward pass starts.
@@ -286,7 +288,7 @@ class BlockPool:
                     and blk.block_hash_num_tokens < num_hash_tokens
                 )
                 removed_hashes = self._remove_cached_block_hashes(blk)
-                self._emit_block_removed_events(removed_hashes)
+                self._on_block_hashes_removed(removed_hashes)
             self._insert_block_hash(
                 block_hash_with_group_id,
                 blk,
@@ -541,7 +543,7 @@ class BlockPool:
             and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
         ):
             removed_hashes = self._remove_cached_block_hashes(block)
-            self._emit_block_removed_events(removed_hashes)
+            self._on_block_hashes_removed(removed_hashes)
         self._insert_block_hash(
             block_hash_with_group_id,
             block,
@@ -641,10 +643,13 @@ class BlockPool:
         block.reset_hash()
         return removed_hashes
 
-    def _emit_block_removed_events(
+    def _on_block_hashes_removed(
         self,
         block_hashes: list[BlockHashWithGroupId],
     ) -> None:
+        if not block_hashes:
+            return
+        self.prefix_cache_invalidation_count += 1
         if not self.enable_kv_cache_events:
             return
         for block_hash in block_hashes:
@@ -803,7 +808,7 @@ class BlockPool:
             # The block doesn't have hash, eviction is not needed
             return False
 
-        self._emit_block_removed_events(evicted_hashes)
+        self._on_block_hashes_removed(evicted_hashes)
         return True
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
@@ -915,6 +920,7 @@ class BlockPool:
         # Remove all hashes so that no new blocks will hit. Clear in place: a
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
+        self.prefix_cache_invalidation_count += 1
         self.cached_block_hashes_by_block.clear()
         self._unmaterialized_block_ids.clear()
         if self._reuse_watchers:
