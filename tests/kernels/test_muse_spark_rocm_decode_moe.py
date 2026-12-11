@@ -971,7 +971,7 @@ def test_prefill_replica_split_matches_the_owners(
             num_local_experts=local,
             expert_map=mask,
         )
-        usp.attach_prequant(rows, a1, a1_scale, layer)
+        usp.attach_prequant(rows, a1, a1_scale, replicas=layer)
         launch()
         assert usp.take_prequant(rows) is None, "the experts did not take the rows"
         out = torch.empty_like(rows)
