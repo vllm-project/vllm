@@ -971,10 +971,21 @@ def test_metadata_only_keeps_the_hf_result_for_saved_settings(
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     info = processor.info
     assert isinstance(info, Qwen2VLProcessingInfo)
-    monkeypatch.setattr(info.get_image_processor(), name, value)
+    image_processor = info.get_image_processor()
+    monkeypatch.setattr(image_processor, name, value)
+    seen_sizes: list[tuple[int, int]] = []
+    preprocess = image_processor.preprocess
+
+    def spy(images, *args, **kwargs):
+        image_list = images if isinstance(images, list) else [images]
+        seen_sizes.extend(image.size for image in image_list)
+        return preprocess(images, *args, **kwargs)
+
+    monkeypatch.setattr(image_processor, "preprocess", spy)
     images = [Image.new("RGB", (280, 280))]
 
     full, full_error = _process_outcome(processor, images, {}, metadata_only=False)
+    seen_sizes.clear()
     meta, meta_error = _process_outcome(processor, images, {}, metadata_only=True)
 
     # HF only normalizes, and so only checks these, without device normalization.
@@ -982,6 +993,9 @@ def test_metadata_only_keeps_the_hf_result_for_saved_settings(
     assert meta_error == full_error
     if full_error is None:
         assert _rendered_features(meta) == _rendered_features(full)
+        # The probe gets the device-normalization options, so it accepts the setting.
+        # Without them it fails, and the input image goes through the transform.
+        assert (280, 280) not in seen_sizes
 
 
 def test_metadata_only_keeps_the_hf_result_for_mixed_flat_and_scoped_options(
