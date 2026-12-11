@@ -3,6 +3,7 @@
 """Routing and registration behaviour of the EPD proxy."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -569,7 +570,8 @@ async def test_chat_preserves_upstream_error(
 
 @pytest.mark.cpu_test
 @pytest.mark.asyncio
-async def test_stream_releases_decode_if_sending_headers_fails(monkeypatch):
+@pytest.mark.parametrize("api", ["/v1/chat/completions", proxy_module.GENERATE_PATH])
+async def test_stream_releases_decode_if_sending_headers_fails(monkeypatch, api):
     decode_closed = asyncio.Event()
 
     async def decode(request):
@@ -582,17 +584,22 @@ async def test_stream_releases_decode_if_sending_headers_fails(monkeypatch):
             decode_closed.set()
 
     upstream_app = web.Application()
-    upstream_app.router.add_post("/v1/chat/completions", decode)
+    upstream_app.router.add_post(api, decode)
     async with TestServer(upstream_app) as upstream, ClientSession() as session:
         app = build_app()
         url = str(upstream.make_url("/")).rstrip("/")
         app.state.proxy.registry.register(InstanceRecord(PD, url))
         monkeypatch.setattr(proxy_module, "decode_session", session)
+        payload = (
+            {"token_ids": [1], "sampling_params": {}}
+            if api == proxy_module.GENERATE_PATH
+            else {"messages": []}
+        )
         messages = iter(
             [
                 {
                     "type": "http.request",
-                    "body": msgspec.json.encode({"messages": [], "stream": True}),
+                    "body": msgspec.json.encode({**payload, "stream": True}),
                 }
             ]
         )
@@ -612,7 +619,7 @@ async def test_stream_releases_decode_if_sending_headers_fails(monkeypatch):
             "type": "http",
             "asgi": {"version": "3.0", "spec_version": "2.4"},
             "method": "POST",
-            "path": "/v1/chat/completions",
+            "path": api,
             "query_string": b"",
             "headers": [],
         }
@@ -623,7 +630,10 @@ async def test_stream_releases_decode_if_sending_headers_fails(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dynamic", [False, True])
-async def test_stream_disconnect_cancels_initial_encoder_request(monkeypatch, dynamic):
+@pytest.mark.parametrize("api", ["/v1/chat/completions", proxy_module.GENERATE_PATH])
+async def test_stream_disconnect_cancels_initial_encoder_request(
+    monkeypatch, dynamic, api
+):
     if dynamic:
         app = build_app()
         registry = app.state.proxy.registry
@@ -636,6 +646,7 @@ async def test_stream_disconnect_cancels_initial_encoder_request(monkeypatch, dy
         monkeypatch.setattr(app.state, "d_urls", ["http://decode"], raising=False)
         monkeypatch.setattr(app.state, "d_ec_urls", [], raising=False)
         monkeypatch.setattr(app.state, "ec_consumer_dp_size", 1, raising=False)
+        monkeypatch.setattr(app.state, "media_fanout_token_ids", {}, raising=False)
         monkeypatch.setattr(
             app.state, "enable_per_video_kwargs_slicing", False, raising=False
         )
@@ -650,10 +661,22 @@ async def test_stream_disconnect_cancels_initial_encoder_request(monkeypatch, dy
         finally:
             encoder_cancelled.set()
 
-    monkeypatch.setattr(proxy_module, "encode_session", Mock(post=encode))
-    body = msgspec.json.encode(
-        {"stream": True, "messages": [{"role": "user", "content": [IMAGE_ITEM]}]}
+    @asynccontextmanager
+    async def slow_generate(*args, **kwargs):
+        yield await encode(*args, **kwargs)
+
+    pending = slow_generate if api == proxy_module.GENERATE_PATH else encode
+    monkeypatch.setattr(proxy_module, "encode_session", Mock(post=pending))
+    payload = (
+        {
+            "token_ids": [1],
+            "content_parts": [{"type": "image_url", "url": "http://img/0.png"}],
+            "sampling_params": {},
+        }
+        if api == proxy_module.GENERATE_PATH
+        else {"messages": [{"role": "user", "content": [IMAGE_ITEM]}]}
     )
+    body = msgspec.json.encode({**payload, "stream": True})
     received_body = False
 
     async def receive():
@@ -668,7 +691,7 @@ async def test_stream_disconnect_cancels_initial_encoder_request(monkeypatch, dy
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
         "method": "POST",
-        "path": "/v1/chat/completions",
+        "path": api,
         "query_string": b"",
         "headers": [],
     }

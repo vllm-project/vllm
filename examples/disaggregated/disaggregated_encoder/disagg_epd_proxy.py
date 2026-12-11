@@ -31,10 +31,10 @@ import random
 import secrets
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 import aiohttp
 import msgspec
@@ -1238,8 +1238,13 @@ async def forward_non_stream(
 
 
 class DecodeStreamingResponse(StreamingResponse):
-    def __init__(self, upstream: AsyncGenerator[bytes, None], first_chunk: bytes):
-        self.upstream = upstream
+    def __init__(
+        self,
+        upstream: AsyncIterator[bytes],
+        cleanup: AsyncExitStack,
+        first_chunk: bytes = b"",
+    ):
+        self._cleanup = cleanup
 
         async def replay() -> AsyncIterator[bytes]:
             if first_chunk:
@@ -1251,8 +1256,31 @@ class DecodeStreamingResponse(StreamingResponse):
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         # The upstream is already open, including if the first send fails.
-        async with aclosing(self.upstream):
+        async with self._cleanup:
             await super().__call__(scope, receive, send)
+
+
+_T = TypeVar("_T")
+
+
+async def _wait_for_upstream(request: Request, work: Awaitable[_T]) -> _T | None:
+    async def wait_for_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    upstream_task = asyncio.ensure_future(work)
+    disconnect_task = asyncio.create_task(wait_for_disconnect())
+    tasks = (upstream_task, disconnect_task)
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if disconnect_task.done():
+            disconnect_task.result()
+            return None
+        return upstream_task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def start_streaming(
@@ -1268,12 +1296,7 @@ async def start_streaming(
     *,
     enable_per_video_kwargs_slicing: bool = False,
 ) -> Response:
-    async def wait_for_disconnect() -> None:
-        while (await request.receive())["type"] != "http.disconnect":
-            pass
-
-    # Check for upstream failures before sending SSE headers. Keep listening
-    # for disconnects until StreamingResponse takes over.
+    # Check for upstream failures before sending SSE headers.
     async with AsyncExitStack() as stack:
         upstream = forward_stream(
             req_data,
@@ -1287,22 +1310,10 @@ async def start_streaming(
             enable_per_video_kwargs_slicing=enable_per_video_kwargs_slicing,
         )
         await stack.enter_async_context(aclosing(upstream))
-        first_chunk_task = asyncio.ensure_future(anext(upstream, b""))
-        disconnect_task = asyncio.create_task(wait_for_disconnect())
-        tasks = (first_chunk_task, disconnect_task)
-        try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            if disconnect_task.done():
-                disconnect_task.result()
-                return Response(status_code=499)
-            response = DecodeStreamingResponse(upstream, first_chunk_task.result())
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-        stack.pop_all()  # DecodeStreamingResponse now owns the upstream.
-        return response
+        first_chunk = await _wait_for_upstream(request, anext(upstream, b""))
+        if first_chunk is None:
+            return Response(status_code=499)
+        return DecodeStreamingResponse(upstream, stack.pop_all(), first_chunk)
 
 
 async def forward_stream(
@@ -1725,9 +1736,13 @@ async def _prepare_generate(
     return consumer_body
 
 
-async def _forward_generate(
-    body: dict, route: _Route, markers: dict[str, int], request_id: str
-) -> Response:
+async def _generate_upstream(
+    body: dict,
+    route: _Route,
+    markers: dict[str, int],
+    request_id: str,
+    stack: AsyncExitStack,
+) -> Response | aiohttp.ClientResponse:
     headers = {"X-Request-Id": request_id}
     consumer_headers = dict(headers)
     if route.dp_rank is not None:
@@ -1758,18 +1773,33 @@ async def _forward_generate(
             )
             continue
         if body.get("stream") and upstream.status == 200:
-
-            async def stream(response: aiohttp.ClientResponse) -> AsyncIterator[bytes]:
-                async with response:
-                    async for chunk in response.content.iter_any():
-                        yield chunk
-
-            return StreamingResponse(stream(upstream), media_type="text/event-stream")
+            return await stack.enter_async_context(upstream)
         async with upstream:
             return Response(
                 await upstream.read(), upstream.status, media_type="application/json"
             )
     raise AssertionError("Generate decode exhausted retries without a response")
+
+
+async def _forward_generate(
+    request: Request,
+    body: dict,
+    route: _Route,
+    markers: dict[str, int],
+    request_id: str,
+) -> Response:
+    async with AsyncExitStack() as stack:
+        work = _generate_upstream(body, route, markers, request_id, stack)
+        upstream = (
+            await _wait_for_upstream(request, work)
+            if body.get("stream")
+            else await work
+        )
+        if upstream is None:
+            return Response(status_code=499)
+        if isinstance(upstream, Response):
+            return upstream
+        return DecodeStreamingResponse(upstream.content.iter_any(), stack.pop_all())
 
 
 @app.post(GENERATE_PATH)
@@ -1789,7 +1819,7 @@ async def generate(request: Request):
         dp_rank=rank,
     )
     return await _forward_generate(
-        body, route, app.state.media_fanout_token_ids, req_id
+        request, body, route, app.state.media_fanout_token_ids, req_id
     )
 
 
@@ -2072,7 +2102,7 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
         req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
         route = proxy.route(len(body.get("content_parts") or ()))
         return await _forward_generate(
-            body, route, config.media_fanout_token_ids, req_id
+            request, body, route, config.media_fanout_token_ids, req_id
         )
 
     @app.get("/v1/models")
