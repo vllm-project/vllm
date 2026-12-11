@@ -18,9 +18,7 @@ if [[ "${1:-}" == "--dry-run" ]]; then
 fi
 
 # Export Python path
-# Remove VLLM_DISABLE_COMPILE_CACHE=1 once intel/intel-xpu-backend-for-triton#7682 is fixed
 export PYTHONPATH=".."
-export VLLM_DISABLE_COMPILE_CACHE=1
 
 if [[ "${BUILDKITE_PARALLEL_JOB_COUNT:-1}" -gt 1 ]]; then
   PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+${PYTEST_ADDOPTS} }--num-shards=${BUILDKITE_PARALLEL_JOB_COUNT} --shard-id=${BUILDKITE_PARALLEL_JOB:-0}"
@@ -349,7 +347,7 @@ if [[ -z "${ZE_AFFINITY_MASK:-}" ]]; then
 fi
 
 export CMDS="${commands}"
-export HF_TOKEN ZE_AFFINITY_MASK VLLM_DISABLE_COMPILE_CACHE
+export HF_TOKEN ZE_AFFINITY_MASK
 
 {
   flock 9
@@ -371,7 +369,6 @@ export HF_TOKEN ZE_AFFINITY_MASK VLLM_DISABLE_COMPILE_CACHE
     --entrypoint='' \
     -e HF_TOKEN \
     -e ZE_AFFINITY_MASK \
-    -e VLLM_DISABLE_COMPILE_CACHE \
     -e BUILDKITE_PARALLEL_JOB \
     -e BUILDKITE_PARALLEL_JOB_COUNT \
     -e PYTEST_ADDOPTS \

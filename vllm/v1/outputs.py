@@ -46,15 +46,44 @@ class LogprobsLists(NamedTuple):
     # different for each request.
     cu_num_generated_tokens: list[int] | None = None
 
-    def slice_request(self, req_idx: int, num_positions: int):
-        if self.cu_num_generated_tokens is not None:
-            req_idx = self.cu_num_generated_tokens[req_idx]
-        end_idx = req_idx + num_positions
+    def slice_request(self, req_idx: int, num_positions: int | None = None):
+        cu = self.cu_num_generated_tokens
+        start_idx = req_idx if cu is None else cu[req_idx]
+        if num_positions is not None:
+            end_idx = start_idx + num_positions
+        else:
+            assert cu is not None
+            end_idx = cu[req_idx + 1] if req_idx + 1 < len(cu) else len(self.logprobs)
         return LogprobsLists(
-            self.logprob_token_ids[req_idx:end_idx],
-            self.logprobs[req_idx:end_idx],
-            self.sampled_token_ranks[req_idx:end_idx],
+            self.logprob_token_ids[start_idx:end_idx],
+            self.logprobs[start_idx:end_idx],
+            self.sampled_token_ranks[start_idx:end_idx],
             None,
+        )
+
+    def gather_requests(
+        self, requests: list[tuple[int, int, int]], num_outputs: int
+    ) -> "LogprobsLists":
+        """Gather `requests`, `(output_idx, req_idx, num_positions)` in output
+        order, into one batch for `num_outputs` outputs, with each output's
+        first row in `cu_num_generated_tokens`; unlisted outputs get no rows."""
+        cu = self.cu_num_generated_tokens
+        rows: list[int] = []
+        starts: list[int] = []
+        for output_idx, req_idx, num_positions in requests:
+            starts.extend([len(rows)] * (output_idx + 1 - len(starts)))
+            start = req_idx if cu is None else cu[req_idx]
+            if num_positions == 1:
+                rows.append(start)
+            else:
+                rows.extend(range(start, start + num_positions))
+        starts.extend([len(rows)] * (num_outputs - len(starts)))
+        idx = np.array(rows, dtype=np.intp)
+        return LogprobsLists(
+            self.logprob_token_ids[idx],
+            self.logprobs[idx],
+            self.sampled_token_ranks[idx],
+            starts,
         )
 
 
@@ -277,22 +306,27 @@ class ActivationScores:
     # [num_reqs + 1] offset of each request's first logits row
     cu_num_logits: np.ndarray
 
-    def slice_request(
-        self, req_idx: int, num_tokens: int, num_outputs: int
-    ) -> np.ndarray | None:
-        """Return the request's first `num_tokens` score rows, or None unless
-        its logits rows hold that many finite rows of width `num_outputs`."""
-        if (
-            req_idx + 1 >= len(self.cu_num_logits)
-            or self.scores.ndim != 2
-            or self.scores.shape[1] != num_outputs
-        ):
+    def slice_request(self, req_idx: int, num_tokens: int) -> np.ndarray | None:
+        """Returns the first `num_tokens` score rows of one request.
+
+        Args:
+            req_idx: The request's index in the step.
+            num_tokens: The number of tokens the request sampled.
+
+        Returns:
+            A view of `num_tokens` rows, or None unless the request's logits
+            rows hold that many finite rows.
+
+        """
+        if not 0 <= req_idx < len(self.cu_num_logits) - 1:
             return None
         start, end = (int(i) for i in self.cu_num_logits[req_idx : req_idx + 2])
-        if not 0 <= start <= end - num_tokens or end > len(self.scores):
+        if start < 0 or start + num_tokens > end:
             return None
         rows = self.scores[start : start + num_tokens]
-        return rows if np.isfinite(rows).all() else None
+        if len(rows) != num_tokens or not np.isfinite(rows).all():
+            return None
+        return rows
 
 
 # ModelRunnerOutput is serialized and sent to the scheduler process.
@@ -346,6 +380,7 @@ class ModelRunnerOutput:
     num_verified_tokens_per_req: list[int] | None = None
 
     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
+    aux_dropped_objects: list[str] | None = None
 
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
@@ -353,7 +388,7 @@ class ModelRunnerOutput:
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 
-    # ``None`` when no activation monitor is configured.
+    # ``None`` on steps where no scheduled request asked for scores.
     activation_scores: ActivationScores | None = None
 
     @staticmethod

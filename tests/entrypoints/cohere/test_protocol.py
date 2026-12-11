@@ -269,12 +269,3 @@ class TestStreamingEventTypeField:
                 delta={"message": {"role": "assistant"}},
                 type="other",
             )
-
-
-def test_activation_scores_rejected():
-    """Cohere Chat rejects requests for activation scores."""
-    body = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
-    flag = "return_activation_scores"
-    CohereChatV2Request.model_validate(body | {flag: False})
-    with pytest.raises(VLLMValidationError, match=flag):
-        CohereChatV2Request.model_validate(body | {flag: True})

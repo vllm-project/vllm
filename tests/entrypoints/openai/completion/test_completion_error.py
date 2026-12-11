@@ -13,14 +13,9 @@ from starlette.requests import Request
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
-from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionResponseChoice,
-    ChatMessage,
-)
 from vllm.entrypoints.openai.completion.protocol import (
     CompletionRequest,
     CompletionResponse,
-    CompletionResponseChoice,
 )
 from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
@@ -118,8 +113,6 @@ def _build_serving_completion(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     return OpenAIServingCompletion(
         engine,
@@ -492,8 +485,6 @@ def _build_online_renderer_for_completion(
         model_config=model_config,
         renderer=renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
 
@@ -762,8 +753,6 @@ def _build_serving_render(
         model_config=engine.model_config,
         renderer=engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
 
     serving_render = ServingRender(models, online_renderer)
@@ -898,11 +887,8 @@ async def test_completion_logs_outputs_when_enabled(stream: bool):
         pytest.param({"echo": True}, id="echo"),
         pytest.param({"logprobs": 1}, id="logprobs"),
         pytest.param({"return_token_ids": True}, id="token-ids"),
-        pytest.param(
-            {"return_token_ids": True, "return_activation_scores": True},
-            id="activation-scores",
-        ),
         pytest.param({"return_weight_versions": True}, id="weight-versions"),
+        pytest.param({"return_activation_scores": True}, id="activation-scores"),
         pytest.param({"request_id": "987654321"}, id="ambiguous-template"),
     ],
 )
@@ -953,13 +939,11 @@ async def test_completion_stream_matches_model_serialization(
                             logprobs=logprobs,
                             finish_reason=finish_reason,
                             stop_reason=" end" if finish_reason else None,
-                            activation_scores=(
-                                np.array([[token_id - 100]], dtype=np.float32)
-                                if request.return_activation_scores
-                                else None
-                            ),
                             weight_versions=[WeightVersionSpan("v1", 0, 3)]
                             if finish_reason
+                            else None,
+                            activation_scores=np.full((1, 1), token_id, np.float32)
+                            if request.return_activation_scores
                             else None,
                         )
                         for i in range(2)
@@ -1028,15 +1012,17 @@ async def test_completion_stream_matches_model_serialization(
         assert [choice["token_ids"] for choice in choices] == [
             [token_id] for token_id in (100, 101, 102) for _ in range(4)
         ]
-    if request.return_activation_scores:
-        assert [choice["activation_scores"] for choice in choices] == [
-            [[score]] for score in (0.0, 1.0, 2.0) for _ in range(4)
-        ]
     if request.return_weight_versions:
         assert all(
             choice["weight_versions"] == [{"version": "v1", "start": 0, "end": 3}]
             for choice in choices[-4:]
         )
+    if request.return_activation_scores:
+        assert [choice["activation_scores"] for choice in choices] == [
+            [[token_id]] for token_id in (100, 101, 102) for _ in range(4)
+        ]
+    else:
+        assert all("activation_scores" not in choice for choice in choices)
     if request.logprobs is not None:
         assert choices[0]["logprobs"]["token_logprobs"] == [-0.1]
     if request.stream_options and request.stream_options.include_usage:
@@ -1494,85 +1480,36 @@ def test_non_integer_logprobs_rejected(field_name, value):
         )
 
 
-@pytest.mark.parametrize("max_tokens", [0, "0"])
-def test_activation_scores_reject_prompt_only(max_tokens: int | str) -> None:
-    """A prompt-only request has no generated token to pair with a score."""
-    with pytest.raises(VLLMValidationError, match="max_tokens=0"):
-        CompletionRequest.model_validate(
-            {
-                "model": "m",
-                "prompt": "hi",
-                "echo": True,
-                "max_tokens": max_tokens,
-                "return_activation_scores": True,
-                "return_token_ids": True,
-            }
-        )
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "expected_ids"),
+    [("Test prompt", ["xfer-1"]), (["A", "B"], ["xfer-1-0", "xfer-1-1"])],
+)
+async def test_completion_batch_gets_per_prompt_transfer_id(prompt, expected_ids):
+    """P must not pair prompt 1 of a batch with prompt 0 on D."""
+    mock_engine = MagicMock(spec=AsyncLLM)
+    mock_engine.errored = False
+    mock_engine.model_config = MockModelConfig()
+    mock_engine.input_processor = MagicMock()
+    mock_engine.renderer = _build_renderer(mock_engine.model_config)
+    serving_completion = _build_serving_completion(mock_engine)
 
+    async def mock_generate(*args, **kwargs):
+        yield _make_metrics_request_output()
 
-@pytest.mark.parametrize("return_token_ids", [False, "false"])
-def test_completion_activation_scores_require_token_ids(
-    return_token_ids: bool | str,
-) -> None:
-    with pytest.raises(VLLMValidationError, match="return_token_ids"):
-        CompletionRequest.model_validate(
-            {
-                "model": "m",
-                "prompt": "hi",
-                "return_activation_scores": True,
-                "return_token_ids": return_token_ids,
-            }
-        )
-
-
-def test_prompt_only_echo_accepts_activation_scores_opt_out() -> None:
-    request = CompletionRequest.model_validate(
-        {
-            "model": "m",
-            "prompt": "hi",
-            "echo": True,
-            "max_tokens": "0",
-            "return_activation_scores": "false",
-        }
-    )
-    assert request.max_tokens == 0
-    assert request.return_activation_scores is False
-
-
-def test_completion_pairs_scores_with_generated_ids_when_echoing() -> None:
-    serving = _build_minimal_metrics_serving_completion(
-        enable_per_request_metrics=False
-    )
+    mock_engine.generate = MagicMock(side_effect=mock_generate)
     request = CompletionRequest(
         model=MODEL_NAME,
-        prompt="Test prompt",
-        echo=True,
-        return_token_ids=True,
-        return_activation_scores=True,
+        prompt=prompt,
+        max_tokens=1,
+        kv_transfer_params={"transfer_id": "xfer-1"},
     )
-    output = _make_metrics_request_output()
-    scores = np.array([[0.25], [0.5]], dtype=np.float32)
-    output.outputs[0].activation_scores = scores
-    choice = _completion_response(serving, request, output).choices[0]
-    assert choice.prompt_token_ids == [1, 2, 3]
-    assert choice.token_ids == [100, 101]
-    assert choice.activation_scores == [[0.25], [0.5]]
 
+    await serving_completion.create_completion(request)
 
-@pytest.mark.parametrize(
-    ("model", "field"),
-    [
-        (CompletionResponseChoice(index=0, text="x"), "activation_scores"),
-        (
-            ChatCompletionResponseChoice(
-                index=0, message=ChatMessage(role="assistant", content="x")
-            ),
-            "activation_scores",
-        ),
-    ],
-)
-def test_activation_fields_omitted_when_absent(model, field):
-    """Clients that never use activation monitors keep their response shape."""
-    assert field not in json.loads(model.model_dump_json())
-    setattr(model, field, [[0.5]])
-    assert field in json.loads(model.model_dump_json())
+    transfer_ids = [
+        call.args[1].extra_args["kv_transfer_params"]["transfer_id"]
+        for call in mock_engine.generate.call_args_list
+    ]
+    assert transfer_ids == expected_ids
+    assert request.kv_transfer_params == {"transfer_id": "xfer-1"}

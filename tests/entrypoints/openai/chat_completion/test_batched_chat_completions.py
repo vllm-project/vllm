@@ -13,6 +13,8 @@ from tests.entrypoints.openai.chat_completion.test_serving_chat import (
     CHAT_TEMPLATE,
     MockHFConfig,
     MockModelConfig,
+    MockParallelConfig,
+    MockVllmConfig,
     _build_renderer,
 )
 from tests.entrypoints.openai.chat_completion.test_serving_chat import (
@@ -34,7 +36,9 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.reasoning import ReasoningParserManager
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.v1.engine.async_llm import AsyncLLM
 
 # any model with a chat template defined in tokenizer_config should work here
@@ -169,27 +173,6 @@ async def test_batched_chat_completions_rejects_too_many_conversations(
     error = response.json()["error"]
     assert error["param"] == "body.messages"
     assert f"at most {MAX_BATCH_CONVERSATIONS} items" in error["message"]
-
-
-@pytest.mark.asyncio
-async def test_batch_http_rejects_activation_scores(
-    server: RemoteOpenAIServer,
-) -> None:
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            server.url_for("v1/chat/completions/batch"),
-            json={
-                "model": MODEL_NAME,
-                "messages": [[{"role": "user", "content": "Hello"}]],
-                "return_token_ids": True,
-                "return_activation_scores": True,
-            },
-            timeout=60,
-        )
-    assert response.status_code == 400, response.text
-    error = response.json()["error"]
-    assert error["param"] == "return_activation_scores"
-    assert "Batch Chat Completions" in error["message"]
 
 
 @pytest.mark.asyncio
@@ -506,8 +489,6 @@ async def test_batched_harmony_response_format_uses_structural_tag() -> None:
         model_config=mock_engine.model_config,
         renderer=mock_engine.renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
         reasoning_parser="openai_gptoss",
     )
     serving = OpenAIServingChatBatch(
@@ -515,8 +496,6 @@ async def test_batched_harmony_response_format_uses_structural_tag() -> None:
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=None,
-        chat_template_content_format="auto",
         request_logger=None,
     )
 
@@ -554,12 +533,13 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
     )
 
     models = OpenAIServingModels(mock_engine, BASE_MODEL_PATHS)
+    mock_engine.renderer.set_chat_template_config(
+        ChatTemplateConfig(chat_template=CHAT_TEMPLATE)
+    )
     online_renderer = OnlineRenderer(
         model_config=mock_engine.model_config,
         renderer=mock_engine.renderer,
         request_logger=None,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
     )
     request_logger = MagicMock(spec=RequestLogger)
     serving = OpenAIServingChatBatch(
@@ -567,8 +547,6 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
         models,
         response_role="assistant",
         online_renderer=online_renderer,
-        chat_template=CHAT_TEMPLATE,
-        chat_template_content_format="auto",
         request_logger=request_logger,
         enable_log_outputs=True,
     )
@@ -601,33 +579,6 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
 
 
 @pytest.mark.skip_global_cleanup
-def test_batch_rejects_activation_scores() -> None:
-    with pytest.raises(VLLMValidationError, match="return_activation_scores"):
-        BatchChatCompletionRequest.model_validate(
-            {
-                "model": "test-model",
-                "messages": [[{"role": "user", "content": "Hello"}]],
-                "return_token_ids": True,
-                "return_activation_scores": True,
-            }
-        )
-
-
-@pytest.mark.skip_global_cleanup
-def test_batch_activation_scores_allow_explicit_opt_out() -> None:
-    messages = [{"role": "user", "content": "Hello"}]
-    batch = BatchChatCompletionRequest.model_validate(
-        {
-            "model": "test-model",
-            "messages": [messages],
-            "return_activation_scores": "false",
-        }
-    )
-    request = batch.to_chat_completion_request(messages)
-    assert request.return_activation_scores is False
-
-
-@pytest.mark.skip_global_cleanup
 def test_batch_rejects_kv_transfer_prompt_token_ids():
     """One pre-tokenized prompt cannot stand in for every conversation."""
     with pytest.raises(
@@ -641,6 +592,34 @@ def test_batch_rejects_kv_transfer_prompt_token_ids():
             ],
             kv_transfer_params={"prompt_token_ids": [10, 20, 30]},
         )
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("value", [True, "true"])
+def test_batch_rejects_activation_scores(value):
+    """Batch choices carry no activation scores, so the flag is rejected
+    instead of running the probe for nothing."""
+    with pytest.raises(
+        VLLMValidationError, match=r"parameter=return_activation_scores"
+    ):
+        BatchChatCompletionRequest(
+            model="test-model",
+            messages=[[{"role": "user", "content": "first"}]],
+            return_activation_scores=value,
+        )
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("value", [False, "false"])
+def test_batch_accepts_activation_scores_off(value):
+    """The rejection reads the parsed boolean, so an explicit off is fine."""
+    request = BatchChatCompletionRequest(
+        model="test-model",
+        messages=[[{"role": "user", "content": "first"}]],
+        return_activation_scores=value,
+    )
+    single = request.to_chat_completion_request(request.messages[0])
+    assert not single.return_activation_scores
 
 
 @pytest.mark.asyncio
@@ -668,10 +647,11 @@ async def test_batched_parser_receives_each_prompt_prefix() -> None:
     serving.enable_prompt_tokens_details = False
     serving._include_reasoning_tokens_details = False
     serving.enable_log_outputs = False
-    serving.chat_template = None
-    serving.chat_template_content_format = "auto"  # type: ignore[misc]  # Final attr
-    serving.default_chat_template_kwargs = {}
-    serving.online_renderer = MagicMock(reasoning_effort_map={})
+    serving.online_renderer = MagicMock()
+    serving.renderer = HfRenderer(
+        MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
+        tokenizer=None,
+    )
 
     request = BatchChatCompletionRequest(
         model="test-model",
@@ -728,12 +708,13 @@ async def test_batched_reasoning_wiring_matches_single_chat() -> None:
         mock_engine.generate.side_effect = lambda *args, **kwargs: _generator(0, "ok")
 
         models = OpenAIServingModels(mock_engine, BASE_MODEL_PATHS)
+        shared_renderer.set_chat_template_config(
+            ChatTemplateConfig(chat_template=CHAT_TEMPLATE)
+        )
         online_renderer = OnlineRenderer(
             model_config=mock_model_config,
             renderer=mock_engine.renderer,
             request_logger=None,
-            chat_template=CHAT_TEMPLATE,
-            chat_template_content_format="auto",
             reasoning_parser=REASONING_PARSER,
         )
         return mock_engine, cls(
@@ -741,8 +722,6 @@ async def test_batched_reasoning_wiring_matches_single_chat() -> None:
             models,
             response_role="assistant",
             online_renderer=online_renderer,
-            chat_template=CHAT_TEMPLATE,
-            chat_template_content_format="auto",
             request_logger=None,
             reasoning_parser=REASONING_PARSER,
         )

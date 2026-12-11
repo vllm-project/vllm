@@ -10,7 +10,6 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     Field,
-    TypeAdapter,
     model_serializer,
 )
 
@@ -18,12 +17,8 @@ import vllm.envs as envs
 from vllm.config.utils import replace
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
-from vllm.logger import init_logger
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.sampling_params import StructuredOutputsParams
-
-logger = init_logger(__name__)
-_ACTIVATION_SCORE_FLAG = TypeAdapter(bool | None)
 
 StopParam: TypeAlias = (
     str | Annotated[list[str], Field(max_length=envs.VLLM_MAX_STOP_STRINGS)] | None
@@ -73,6 +68,22 @@ def validate_cache_salt(cache_salt: object) -> None:
         )
 
 
+def validate_beam_search_request(data: dict) -> None:
+    """Reject logprob options that beam search does not compute."""
+    if not data.get("use_beam_search"):
+        return
+    if data.get("logprob_token_ids"):
+        raise VLLMValidationError(
+            "`logprob_token_ids` is not supported with beam search.",
+            parameter="logprob_token_ids",
+        )
+    if data.get("prompt_logprobs") is not None:
+        raise VLLMValidationError(
+            "`prompt_logprobs` is not supported with beam search.",
+            parameter="prompt_logprobs",
+        )
+
+
 def resolve_return_mm_kwargs_alias(data: Any) -> Any:
     """Map the deprecated `return_mm_kwargs=False` onto `mm_payload="none"`."""
     if (
@@ -82,46 +93,6 @@ def resolve_return_mm_kwargs_alias(data: Any) -> Any:
     ):
         data = {**data, "mm_payload": "none"}
     return data
-
-
-def reject_activation_scores(data: Any, api: str) -> Any:
-    """Reject score requests on APIs that cannot return activation scores."""
-    if isinstance(data, dict) and _ACTIVATION_SCORE_FLAG.validate_python(
-        data.get("return_activation_scores")
-    ):
-        raise VLLMValidationError(
-            f"`return_activation_scores` is not supported on the {api} API.",
-            parameter="return_activation_scores",
-        )
-    return data
-
-
-def validate_request_mm_kwargs(
-    *,
-    mm_processor_kwargs: dict[str, Any] | None,
-    media_io_kwargs: dict[str, dict[str, Any]] | None,
-    trust_request_mm_kwargs: bool,
-) -> None:
-    """Reject untrusted per-request multimodal kwarg overrides."""
-    if trust_request_mm_kwargs:
-        return
-
-    if mm_processor_kwargs:
-        raise VLLMValidationError(
-            "Per-request mm_processor_kwargs are disabled by default because "
-            "they can change multimodal preprocessing resource usage. Start "
-            "the server with --trust-request-mm-kwargs only when clients "
-            "are trusted.",
-            parameter="mm_processor_kwargs",
-        )
-    if media_io_kwargs:
-        raise VLLMValidationError(
-            "Per-request media_io_kwargs are disabled by default because "
-            "they can change multimodal media loading resource usage. Start "
-            "the server with --trust-request-mm-kwargs only when clients "
-            "are trusted.",
-            parameter="media_io_kwargs",
-        )
 
 
 class SpeculativeDecodingMetrics(OpenAIBaseModel):
@@ -249,7 +220,7 @@ def validate_structural_tag_response_format(
     Engine-side validation reports malformed structural tags as generation
     failures. OpenAI request parsing should classify them as bad requests.
     """
-    from pydantic import ValidationError
+    from pydantic import TypeAdapter, ValidationError
 
     if isinstance(response_format, dict):
         try:

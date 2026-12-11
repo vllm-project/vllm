@@ -20,7 +20,6 @@ from vllm.entrypoints.generate.base.protocol import (
 )
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
-    activation_scores_as_list,
     build_per_request_timing_metrics,
     build_spec_decoding_metrics,
     chat_top_logprobs_limit,
@@ -65,10 +64,7 @@ from vllm.logprobs import Logprob
 from vllm.outputs import RequestOutput
 from vllm.parser import ParserManager
 from vllm.parser.abstract_parser import Parser
-from vllm.renderers.chat_utils import (
-    ChatTemplateContentFormatOption,
-    ConversationMessage,
-)
+from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import TokenizeParams
 from vllm.sampling_params import BeamSearchParams, SamplingParams
@@ -134,9 +130,6 @@ class OpenAIServingChat(GenerateBaseServing):
         *,
         online_renderer: "OnlineRenderer",
         request_logger: RequestLogger | None,
-        chat_template: str | None,
-        chat_template_content_format: ChatTemplateContentFormatOption,
-        trust_request_chat_template: bool = False,
         return_tokens_as_token_ids: bool = False,
         reasoning_parser: str = "",
         enable_auto_tools: bool = False,
@@ -147,7 +140,6 @@ class OpenAIServingChat(GenerateBaseServing):
         enable_force_include_usage: bool = False,
         enable_log_outputs: bool = False,
         enable_log_deltas: bool = True,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
         enable_per_request_metrics: bool = False,
     ) -> None:
         super().__init__(
@@ -159,10 +151,6 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self.online_renderer = online_renderer
         self.response_role = response_role
-        self.chat_template = chat_template
-        self.chat_template_content_format: Final = chat_template_content_format
-        self.trust_request_chat_template = trust_request_chat_template
-        self.default_chat_template_kwargs = default_chat_template_kwargs or {}
         self.enable_log_outputs = enable_log_outputs
         self.enable_log_deltas = enable_log_deltas
 
@@ -202,15 +190,9 @@ class OpenAIServingChat(GenerateBaseServing):
     def _effective_chat_template_kwargs(
         self, request: ChatCompletionRequest
     ) -> dict[str, Any]:
-        return (
-            request.build_chat_params(
-                self.chat_template,
-                self.chat_template_content_format,
-                self.online_renderer.reasoning_effort_map,
-            )
-            .with_defaults(self.default_chat_template_kwargs)
-            .chat_template_kwargs
-        )
+        return self.renderer.resolve_chat_params(
+            request.build_chat_params()
+        ).chat_template_kwargs
 
     def _make_parser(
         self,
@@ -267,7 +249,11 @@ class OpenAIServingChat(GenerateBaseServing):
         }
 
     async def render_chat_request(
-        self, request: ChatCompletionRequest, tok_params: TokenizeParams | None = None
+        self,
+        request: ChatCompletionRequest,
+        tok_params: TokenizeParams | None = None,
+        *,
+        skip_mm_cache: bool = False,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         """Validate the model and preprocess a chat completion request.
 
@@ -286,7 +272,9 @@ class OpenAIServingChat(GenerateBaseServing):
 
         self._preflight(request.n or 1)
 
-        return await self.online_renderer.render_chat(request, tok_params=tok_params)
+        return await self.online_renderer.render_chat(
+            request, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
 
     async def create_chat_completion(
         self,
@@ -756,20 +744,28 @@ class OpenAIServingChat(GenerateBaseServing):
                                 )
                             )
 
+                    # if the message delta is None (e.g. because it was a
+                    # "control token" for tool calls or the parser otherwise
+                    # wasn't ready to send a token, then
+                    #   get the next token without streaming a chunk
                     hide_stream_metadata = processor.hide_metadata
-                    show_token_ids = (
-                        request.return_token_ids and not hide_stream_metadata
+                    activation_scores = (
+                        None
+                        if hide_stream_metadata or output.activation_scores is None
+                        else output.activation_scores.tolist()
                     )
                     if hide_stream_metadata:
                         logprobs = None
 
                     if delta_message is None:
-                        # The parser can consume a token without emitting text.
-                        # Still report metadata when requested.
+                        # The parser may hold this token's text back, yet its
+                        # token ids, logprobs or score rows belong to this step,
+                        # so they still go out in a chunk with an empty delta.
                         if (
                             output.finish_reason is None
                             and logprobs is None
-                            and not show_token_ids
+                            and activation_scores is None
+                            and (not request.return_token_ids or hide_stream_metadata)
                         ):
                             continue
                         delta_message = DeltaMessage()
@@ -802,46 +798,50 @@ class OpenAIServingChat(GenerateBaseServing):
                                 delta=True,
                             )
 
-                    ids = as_list(output.token_ids) if show_token_ids else None
+                    include_token_ids = (
+                        request.return_token_ids and not hide_stream_metadata
+                    )
+
                     if output.finish_reason is None:
                         # Send token-by-token response for each request.n
-                        choice = ChatCompletionResponseStreamChoice(
+                        choice_data = ChatCompletionResponseStreamChoice(
                             index=i,
                             delta=delta_message,
                             logprobs=logprobs,
                             finish_reason=None,
-                            token_ids=ids,
+                            token_ids=(
+                                as_list(output.token_ids) if include_token_ids else None
+                            ),
+                            activation_scores=activation_scores,
                         )
 
                     # if the model is finished generating
                     else:
                         # Send the finish response for each request.n only once
-                        choice = ChatCompletionResponseStreamChoice(
+                        choice_data = ChatCompletionResponseStreamChoice(
                             index=i,
                             delta=delta_message,
                             logprobs=logprobs,
                             finish_reason=finish_reason,
                             stop_reason=output.stop_reason,
-                            token_ids=ids,
+                            token_ids=(
+                                as_list(output.token_ids) if include_token_ids else None
+                            ),
                             weight_versions=(
                                 output.weight_versions
                                 if request.return_weight_versions
                                 else None
                             ),
+                            activation_scores=activation_scores,
                         )
 
                         finish_reason_sent[i] = True
-
-                    if show_token_ids:
-                        choice.activation_scores = activation_scores_as_list(
-                            output.activation_scores
-                        )
 
                     chunk = ChatCompletionStreamResponse(
                         id=request_id,
                         object=chunk_object_type,
                         created=created_time,
-                        choices=[choice],
+                        choices=[choice_data],
                         model=model_name,
                         kv_transfer_params=(
                             res.kv_transfer_params if finish_reason_sent[i] else None
@@ -1045,7 +1045,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     enable_auto_tools=self.enable_auto_tools,
                     model_output_token_ids=token_ids,
                 )
-                suppress_metadata = not request.include_reasoning
+                suppress_metadata = not request.include_reasoning and parser is not None
                 total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)
                 if suppress_metadata:
                     logprobs = None
@@ -1082,7 +1082,6 @@ class OpenAIServingChat(GenerateBaseServing):
                 if output.routed_experts is not None
                 else None
             )
-            show_token_ids = request.return_token_ids and not suppress_metadata
 
             choice_data = ChatCompletionResponseChoice(
                 index=output.index,
@@ -1092,10 +1091,16 @@ class OpenAIServingChat(GenerateBaseServing):
                     output.finish_reason, request, bool(message.tool_calls)
                 ),
                 stop_reason=output.stop_reason,
-                activation_scores=activation_scores_as_list(
-                    output.activation_scores if show_token_ids else None
+                activation_scores=(
+                    None
+                    if suppress_metadata or output.activation_scores is None
+                    else output.activation_scores.tolist()
                 ),
-                token_ids=as_list(output.token_ids) if show_token_ids else None,
+                token_ids=(
+                    as_list(output.token_ids)
+                    if request.return_token_ids and not suppress_metadata
+                    else None
+                ),
                 routed_experts=routed_experts_b64,
                 weight_versions=(
                     output.weight_versions if request.return_weight_versions else None
@@ -1180,8 +1185,8 @@ class OpenAIServingChat(GenerateBaseServing):
                 elif choice.message.tool_calls:
                     # For tool calls, log the function name and arguments
                     tool_call_descriptions = []
-                    for tc in choice.message.tool_calls:  # type: ignore
-                        function_call: FunctionCall = tc.function  # type: ignore
+                    for tc in choice.message.tool_calls:
+                        function_call: FunctionCall = tc.function
                         tool_call_descriptions.append(
                             f"{function_call.name}({function_call.arguments})"
                         )
