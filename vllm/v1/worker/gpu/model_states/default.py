@@ -32,6 +32,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 class DefaultModelState(ModelState):
     supports_prompt_embeds = True
+    supports_spec_tree_verify = True
 
     def __init__(
         self,
@@ -295,5 +296,6 @@ class DefaultModelState(ModelState):
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            spec_tree_ancestor_masks=input_batch.spec_tree_ancestor_masks,
         )
         return attn_metadata

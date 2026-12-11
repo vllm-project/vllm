@@ -47,6 +47,10 @@ class DPSyncState:
     # True when unpadded DP token counts differ by >2x across live ranks, so
     # barrier waits reflect peer latency rather than this rank's own work.
     peer_skewed: bool = False
+    # Agreed speculative tree-verification mode across active DP ranks, or None
+    # when active ranks disagreed (sharing a PIECEWISE graph if available, else
+    # falling back to eager with local attention semantics).
+    tree_verify: bool | None = None
 
 
 def sync_cudagraph_and_dp_padding(
@@ -63,13 +67,15 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    tree_verify: bool = False,
+    is_dp_idle: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    tensor = torch.zeros(8, dp_size, dtype=torch.int32, device="cpu")
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -77,6 +83,11 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
+    # Idle DP ranks (explicit dummy batch or num_tokens == 0) vote 0 (neutral);
+    # active ranks vote 1 (ordinary attention) or 2 (speculative tree verify).
+    tensor[7][dp_rank] = (
+        0 if (is_dp_idle or num_tokens == 0) else (2 if tree_verify else 1)
+    )
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
@@ -107,7 +118,16 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching_across_dp = tensor[4]
     num_reqs_across_dp = tensor[5]
     allow_skip_drafts_across_dp = tensor[6]
+    tree_verify_votes_across_dp = tensor[7]
     skip_drafts = bool(torch.all(allow_skip_drafts_across_dp == 1))
+
+    active_tree_votes = tree_verify_votes_across_dp[tree_verify_votes_across_dp > 0]
+    if active_tree_votes.numel() == 0 or bool(torch.all(active_tree_votes == 1)):
+        synced_tree_verify: bool | None = False
+    elif bool(torch.all(active_tree_votes == 2)):
+        synced_tree_verify = True
+    else:
+        synced_tree_verify = None
 
     # If ranks disagree on the uniform token count, or its 0 (means None) set to None
     synced_uniform_token_count: int | None = int(uniform_token_counts_across_dp[0])
@@ -196,35 +216,56 @@ def sync_cudagraph_and_dp_padding(
             "cudagraph_manager should only be None during profile run, "
             "where synced_cg_mode must be NONE across all DP ranks"
         )
-        # Every rank needs the same token padding for EP.
-        # PIECEWISE descriptors still have no request padding.
-        # num_active_loras is per-rank and doesn't need cross-rank agreement.
-        synced_desc = cudagraph_manager.dispatch(
-            synced_num_reqs,
-            int(num_tokens_across_dp.max()),
-            synced_uniform_token_count,
-            num_active_loras=num_active_loras,
-            max_query_len=synced_max_query_len,
-        )
-        if synced_desc.cg_mode != CUDAGraphMode.NONE:
-            num_tokens_across_dp_full[:] = synced_desc.num_tokens
-            return synced_desc, DPSyncState(
-                num_tokens_across_dp=num_tokens_across_dp_full,
-                uniform_token_count=synced_uniform_token_count,
-                max_query_len=synced_max_query_len,
-                eager=False,
-                num_reqs=synced_num_reqs,
-                skip_drafts=skip_drafts,
-                peer_skewed=peer_skewed,
+        tree_disagreed = synced_tree_verify is None
+        if (
+            not tree_disagreed
+            or getattr(
+                cudagraph_manager, "cudagraph_mode", CUDAGraphMode.NONE
+            ).has_piecewise_cudagraphs()
+        ):
+            eff_uniform = None if tree_disagreed else synced_uniform_token_count
+            eff_max_q = None if tree_disagreed else synced_max_query_len
+            synced_desc = cudagraph_manager.dispatch(
+                synced_num_reqs,
+                int(num_tokens_across_dp.max()),
+                eff_uniform,
+                num_active_loras=num_active_loras,
+                max_query_len=eff_max_q,
+                tree_verify=False if tree_disagreed else bool(synced_tree_verify),
             )
+            valid_mode = (
+                synced_desc.cg_mode == CUDAGraphMode.PIECEWISE
+                if tree_disagreed
+                else synced_desc.cg_mode != CUDAGraphMode.NONE
+            )
+            if valid_mode:
+                num_tokens_across_dp_full[:] = synced_desc.num_tokens
+                out_desc = (
+                    replace(synced_desc, tree_verify=tree_verify)
+                    if tree_disagreed
+                    else synced_desc
+                )
+                return out_desc, DPSyncState(
+                    num_tokens_across_dp=num_tokens_across_dp_full,
+                    uniform_token_count=eff_uniform,
+                    max_query_len=eff_max_q,
+                    eager=False,
+                    num_reqs=synced_num_reqs,
+                    skip_drafts=skip_drafts,
+                    peer_skewed=peer_skewed,
+                    tree_verify=synced_tree_verify,
+                )
 
-    # An eager vote or a missing shared graph leaves each rank's batch unpadded.
+    # An eager vote, tree/ordinary disagreement without a shared PIECEWISE
+    # graph, or a missing shared graph leaves each rank unpadded with local
+    # attention semantics.
     return (
         BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
             num_tokens=num_tokens,
             num_reqs=num_reqs,
             num_active_loras=desired_batch_desc.num_active_loras,
+            tree_verify=tree_verify,
         ),
         DPSyncState(
             num_tokens_across_dp=num_tokens_across_dp_full,
@@ -234,6 +275,7 @@ def sync_cudagraph_and_dp_padding(
             num_reqs=synced_num_reqs,
             skip_drafts=skip_drafts,
             peer_skewed=peer_skewed,
+            tree_verify=synced_tree_verify,
         ),
     )
 
@@ -253,6 +295,8 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    tree_verify: bool = False,
+    is_dp_idle: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -293,6 +337,10 @@ def dispatch_cg_and_sync_dp(
             same `uniform_token_count`; `num_reqs` may differ, as neither
             depends on it. Passing a sync from a different batch is a caller
             error and trips an assert.
+        tree_verify: Whether this rank executes a tree-verification decode step
+            requiring a tree-verify FULL cudagraph.
+        is_dp_idle: Whether this rank carries only DP-idle dummy tokens and
+            should cast a neutral vote on `tree_verify` agreement.
 
     Returns:
         (batch_desc, sync), where `sync` is this batch's agreement for a later
@@ -307,6 +355,7 @@ def dispatch_cg_and_sync_dp(
             num_tokens=num_tokens,
             num_reqs=num_reqs,
             num_active_loras=num_active_loras,
+            tree_verify=tree_verify,
         )
     else:
         assert cudagraph_manager is not None, (
@@ -321,7 +370,27 @@ def dispatch_cg_and_sync_dp(
             max_query_len=(
                 dp_sync_state.max_query_len if dp_sync_state else max_query_len
             ),
+            tree_verify=tree_verify,
         )
+        if (
+            is_dp_idle
+            and dp_size > 1
+            and dp_sync_state is None
+            and batch_desc.cg_mode == CUDAGraphMode.NONE
+            and not tree_verify
+            and getattr(cudagraph_manager, "enable_tree_verify", False)
+        ):
+            # An idle DP dummy rank carrying decode_query_len > 1 may only have
+            # tree FULL graphs at that query width; probe tree_verify=True so
+            # its capability vote does not prematurely force active ranks eager.
+            batch_desc = cudagraph_manager.dispatch(
+                num_reqs,
+                num_tokens,
+                uniform_token_count,
+                num_active_loras=num_active_loras,
+                max_query_len=max_query_len,
+                tree_verify=True,
+            )
 
     if dp_size == 1:
         # all-reduce-overlap: the split is a local decision; a split step runs eager.
@@ -375,4 +444,6 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        tree_verify=tree_verify,
+        is_dp_idle=is_dp_idle,
     )
