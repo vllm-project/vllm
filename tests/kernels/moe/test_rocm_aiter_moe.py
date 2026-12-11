@@ -1279,6 +1279,8 @@ def test_mxfp4_experts_check_accepts_aiter_deployments(
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
 def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
+    from dataclasses import replace
+
     from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -1286,7 +1288,10 @@ def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
         AiterMxfp4Experts,
         AiterMxfp4Mxfp8Experts,
     )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Static
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kMxfp4Dynamic,
+        kMxfp4Static,
+    )
 
     _assert_aiter_supported()
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
@@ -1305,11 +1310,22 @@ def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
         AiterMxfp4Experts, config, kMxfp4Static, None, config.activation_format
     )
     assert supported, reason
-    supported, reason = AiterMxfp4Mxfp8Experts.is_supported_config(
-        AiterMxfp4Mxfp8Experts, config, kMxfp4Static, None, config.activation_format
-    )
-    assert not supported
-    assert reason == "this model or layout keeps its AITER activation policy"
+    rejected = [
+        (AiterMxfp4Mxfp8Experts, config, None),
+        (AiterMxfp4Experts, config, kMxfp4Dynamic),
+        (AiterMxfp4Experts, replace(config, in_dtype=torch.float16), None),
+        (AiterMxfp4Experts, replace(config, has_bias=True), None),
+    ]
+    for experts_cls, moe_config, activation_key in rejected:
+        supported, reason = experts_cls.is_supported_config(
+            experts_cls,
+            moe_config,
+            kMxfp4Static,
+            activation_key,
+            moe_config.activation_format,
+        )
+        assert not supported
+        assert reason == "kernel supports ReLU² only with bf16 activations, no bias"
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")

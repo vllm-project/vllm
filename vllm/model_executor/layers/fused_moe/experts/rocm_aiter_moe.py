@@ -988,11 +988,13 @@ class AiterMxfp4Experts(AiterExperts):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        if (
-            moe_config.activation == MoEActivation.RELU2_NO_MUL
-            and rocm_aiter_ops.get_aiter_activation_type("relu2") is None
+        if moe_config.activation == MoEActivation.RELU2_NO_MUL and (
+            rocm_aiter_ops.get_aiter_activation_type("relu2") is None
+            or cls.executed_activation_key(weight_key, activation_key) is not None
+            or moe_config.in_dtype != torch.bfloat16
+            or moe_config.has_bias
         ):
-            return False, "the installed AITER does not provide ReLU²"
+            return False, "kernel supports ReLU² only with bf16 activations, no bias"
         supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
