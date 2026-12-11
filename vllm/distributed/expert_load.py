@@ -360,25 +360,6 @@ def finish_expert_load_iteration(
         tl.store(counts + offsets, 0, mask=mask)
 
 
-@triton.jit(do_not_specialize=["num_steps", "start_row"])
-def copy_expert_load_trace_window(
-    history,
-    trace,
-    num_steps,
-    start_row,
-    NUM_VALUES: tl.constexpr,
-    WINDOW_SIZE: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < num_steps * NUM_VALUES
-    rows = offsets // NUM_VALUES
-    values = offsets % NUM_VALUES
-    source_rows = (start_row + rows) % WINDOW_SIZE
-    counts = tl.load(history + source_rows * NUM_VALUES + values, mask=mask, other=0)
-    tl.store(trace + offsets, counts, mask=mask)
-
-
 def owned_token_span(
     num_rows: int,
     dp_rank: int,
@@ -446,7 +427,8 @@ class ExpertLoadLayer:
     recording_enabled: bool = True
     pcp_rank: int = 0
     pcp_size: int = 1
-    top_k: int = 1
+    warmup_sample: tuple[torch.Tensor, int, int, int] | None = None
+    warmup_pending: bool = True
 
     def token_span(self, topk_ids: torch.Tensor) -> tuple[int, int, int]:
         from vllm.forward_context import get_forward_context
@@ -495,16 +477,20 @@ class ExpertLoadLayer:
         )
 
     def warmup(self) -> None:
-        for dtype in (torch.int32, torch.int64):
-            topk_ids = torch.zeros(
-                (1, self.top_k), dtype=dtype, device=self.counts.device
-            )
-            self._record(topk_ids, 0, 1, 0)
+        sample, self.warmup_sample = self.warmup_sample, None
+        self.warmup_pending = False
+        if sample is not None:
+            topk_ids, start, end, offset = sample
+            self._record(topk_ids, start, end, offset)
 
     def record(self, topk_ids: torch.Tensor) -> None:
         if topk_ids.numel() == 0:
             return
         if not self.recording_enabled and not _is_capturing_or_compiling():
+            if self.warmup_pending and self.warmup_sample is None:
+                # Compile the real routing layout later with the device gate off.
+                start, end, offset = self.token_span(topk_ids)
+                self.warmup_sample = (topk_ids, start, end, offset)
             return
         start, end, offset = self.token_span(topk_ids)
         self._record(topk_ids, start, end, offset)

@@ -27,7 +27,6 @@ from vllm.distributed.expert_load import (
     ExpertLoadLayer,
     ExpertLoadState,
     _record_expert_load,
-    copy_expert_load_trace_window,
     finish_expert_load_iteration,
     owned_token_span,
 )
@@ -2743,19 +2742,18 @@ def test_warmup_copies_active_width_trace_history_into_capacity_buffer(tmp_path)
     stats.close()
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
-def test_trace_copy_kernel_handles_multi_step_wrapped_windows():
-    history = torch.arange(24, dtype=torch.int32, device="cuda").view(3, 1, 8)
-    trace = torch.empty((3, 1, 8), dtype=torch.int64, device="cuda")
+def test_trace_copy_handles_multi_step_wrapped_windows():
+    history = torch.arange(24, dtype=torch.int32).view(3, 1, 8)
+    trace = torch.empty((4, 1, 8), dtype=torch.int64)
 
-    copy_expert_load_trace_window[(1,)](history, trace, 2, 2, 8, 3, 256)
+    _copy_trace_rows(trace, history, [2, 0])
     torch.testing.assert_close(
-        trace[:2], torch.stack((history[2], history[0])).to(torch.int64)
+        trace[1:3], torch.stack((history[2], history[0])).to(torch.int64)
     )
 
-    copy_expert_load_trace_window[(1,)](history, trace, 3, 1, 8, 3, 256)
+    _copy_trace_rows(trace, history, [1, 2, 0])
     torch.testing.assert_close(
-        trace, torch.stack((history[1], history[2], history[0])).to(torch.int64)
+        trace[1:], torch.stack((history[1], history[2], history[0])).to(torch.int64)
     )
 
 
@@ -3173,18 +3171,15 @@ def test_overlapping_backpressure_counts_only_irrecoverable_trace_rows():
     assert pending_steps == set()
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
-def test_gpu_trace_window_copy_restores_chronological_order():
-
+def test_trace_window_copy_restores_chronological_order():
     history = torch.tensor(
         [[[10, 11]], [[20, 21]], [[30, 31]], [[40, 41]]],
         dtype=torch.int64,
-        device="cuda",
     )
-    output = torch.empty((4, 1, 2), dtype=torch.int64, device="cuda")
-    copy_expert_load_trace_window[(1,)](history, output, 4, 2, 2, 4, 256)
+    output = torch.empty((5, 1, 2), dtype=torch.int64)
+    _copy_trace_rows(output, history, [2, 3, 0, 1])
     torch.testing.assert_close(
-        output.cpu(), torch.tensor([[[30, 31]], [[40, 41]], [[10, 11]], [[20, 21]]])
+        output[1:], torch.tensor([[[30, 31]], [[40, 41]], [[10, 11]], [[20, 21]]])
     )
 
 
@@ -3302,6 +3297,43 @@ def test_eager_expert_load_record_skips_ineligible_kernel_launch(monkeypatch):
     torch.testing.assert_close(
         counts, torch.tensor([1, 1, 1, 1], dtype=torch.int32, device="cuda")
     )
+
+
+def test_expert_load_counter_warmup_uses_routed_ids(monkeypatch):
+    class RecordingKernel:
+        def __init__(self):
+            self.calls = []
+
+        def __getitem__(self, _grid):
+            def launch(ids, *_args, **kwargs):
+                self.calls.append((ids, kwargs["record_enabled"]))
+
+            return launch
+
+    kernel = RecordingKernel()
+    monkeypatch.setattr(expert_load_module, "_record_expert_load", kernel)
+    counts = torch.zeros(8, dtype=torch.int64)
+    valid_tokens = torch.zeros((), dtype=torch.int32)
+    enabled = torch.tensor(False)
+    layer = ExpertLoadLayer(
+        counts, valid_tokens, 0, 0, 1, False, record_enabled=enabled
+    )
+    ids = torch.zeros((4, 7), dtype=torch.int32)[:, :5]
+
+    layer.record(ids)
+    assert not kernel.calls
+    layer.warmup()
+
+    assert len(kernel.calls) == 1
+    warmup_ids, record_enabled = kernel.calls[0]
+    assert warmup_ids is ids
+    assert warmup_ids.shape == (4, 5)
+    assert warmup_ids.stride() == (7, 1)
+    assert record_enabled is enabled
+    assert not record_enabled.item()
+    assert layer.warmup_sample is None
+    layer.record(ids)
+    assert len(kernel.calls) == 1
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")

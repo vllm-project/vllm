@@ -188,6 +188,7 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
         ),
     )
     experts.capture_fn = None
+    experts.expert_load_sp_rank = 0
     experts.eplb_state = SimpleNamespace(
         logical_to_physical_map=torch.empty(1),
         expert_load_view=torch.empty(1),
@@ -198,9 +199,17 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
 
     topk_ids = torch.tensor([[1, 2], [3, 4]])
     captured: list[tuple[int, torch.Tensor]] = []
+    callback_order = []
+    experts.expert_load_stats_fn = lambda ids: callback_order.append(("stats", ids))
+
+    class Capturer:
+        def capture(self, layer_id, ids):
+            captured.append((layer_id, ids))
+            callback_order.append(("capture", ids))
+
     bind_routed_experts_capturer(
         SimpleNamespace(modules=lambda: [experts]),
-        SimpleNamespace(capture=lambda layer_id, ids: captured.append((layer_id, ids))),
+        Capturer(),
     )
 
     class StagingReached(Exception):
@@ -208,6 +217,7 @@ def test_deep_gemm_mega_moe_capture_precedes_eplb(monkeypatch):
 
     def stage(hidden_states, topk_weights, ids, *args, eplb_state, **kwargs):
         assert captured == [(3, topk_ids)]
+        assert callback_order == [("capture", topk_ids), ("stats", topk_ids)]
         assert ids is topk_ids
         assert eplb_state is experts.eplb_state
         raise StagingReached

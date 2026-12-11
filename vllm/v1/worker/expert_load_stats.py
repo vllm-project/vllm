@@ -29,7 +29,6 @@ from vllm.distributed import get_ep_group, get_pp_group, get_tp_group
 from vllm.distributed.expert_load import (
     ExpertLoadLayer,
     ExpertLoadState,
-    copy_expert_load_trace_window,
     finish_expert_load_iteration,
 )
 from vllm.distributed.parallel_state import GroupCoordinator
@@ -197,27 +196,15 @@ def _copy_trace_rows(
     if start_row is not None and all(
         row == (start_row + index) % history.shape[0] for index, row in enumerate(rows)
     ):
-        if destination[1].shape == history[0].shape:
-            num_values = history[0].numel()
-            copy_expert_load_trace_window[(triton.cdiv(len(rows) * num_values, 256),)](
-                history,
-                destination[1],
-                len(rows),
-                start_row,
-                num_values,
-                history.shape[0],
-                256,
+        first_rows = min(len(rows), history.shape[0] - start_row)
+        destination[1 : 1 + first_rows, :, : history.shape[2]].copy_(
+            history[start_row : start_row + first_rows], non_blocking=True
+        )
+        remaining_rows = len(rows) - first_rows
+        if remaining_rows:
+            destination[1 + first_rows : 1 + len(rows), :, : history.shape[2]].copy_(
+                history[:remaining_rows], non_blocking=True
             )
-        else:
-            first_rows = min(len(rows), history.shape[0] - start_row)
-            destination[1 : 1 + first_rows, :, : history.shape[2]].copy_(
-                history[start_row : start_row + first_rows], non_blocking=True
-            )
-            remaining_rows = len(rows) - first_rows
-            if remaining_rows:
-                destination[
-                    1 + first_rows : 1 + len(rows), :, : history.shape[2]
-                ].copy_(history[:remaining_rows], non_blocking=True)
         return
     for index, row in enumerate(rows):
         if row is not None:
@@ -1992,7 +1979,6 @@ class ExpertLoadStats:
                     physical_maps[index],
                     stats.record_enabled,
                     recording_enabled=stats.recording_enabled,
-                    top_k=module.top_k,
                 )
                 stats.record_layers.append(expert_load_stats)
 
@@ -2021,7 +2007,6 @@ class ExpertLoadStats:
                 recording_enabled=stats.recording_enabled,
                 pcp_rank=module.moe_config.pcp_rank,
                 pcp_size=module.moe_config.pcp_size,
-                top_k=module.moe_config.experts_per_token,
             )
             stats.record_layers.append(expert_load_stats)
             previous_stats = module.router.expert_load_stats
@@ -2558,18 +2543,10 @@ class ExpertLoadStats:
                         shared_trace_rows,
                     )
                 else:
-                    start_row = trace_rows[0]
-                    num_values = self.counts.numel()
-                    copy_expert_load_trace_window[
-                        (triton.cdiv(len(plan.trace_steps) * num_values, 256),)
-                    ](
+                    _copy_trace_rows(
+                        self.report_snapshot,
                         self.trace_history,
-                        self.report_snapshot[1],
-                        len(plan.trace_steps),
-                        start_row,
-                        num_values,
-                        history_size,
-                        256,
+                        trace_rows,
                     )
             _filter_unowned_shared_counts(
                 self.report_snapshot,
