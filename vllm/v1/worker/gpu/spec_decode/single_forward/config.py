@@ -156,12 +156,17 @@ class SingleForwardSpeculatorConfig(SpeculatorConfig):
         return target is not None and hasattr(target.hf_config, "single_forward")
 
     @property
-    def num_canvas_tokens_per_req(self) -> int:
-        # A canvas per request, after the scheduled rows or (double-forward
-        # drafting) in a forward of its own after the newest token
+    def _block_size(self) -> int:
         target = self.spec_config.target_model_config
         assert target is not None
         return target.hf_config.single_forward["block_size"]
+
+    def max_num_target_forward_tokens(
+        self, max_num_batched_tokens: int, max_num_seqs: int
+    ) -> int:
+        # A canvas per request after the scheduled rows; this also covers a
+        # step without one, which drafts in a forward of its own
+        return max_num_batched_tokens + max_num_seqs * self._block_size
 
     @classmethod
     def apply_defaults(cls, spec: "SpeculativeConfig") -> None:
@@ -209,6 +214,15 @@ class DoubleForwardSpeculatorConfig(SingleForwardSpeculatorConfig):
     # mask rows, default the block size, at least num_speculative_tokens)
     OPTIONS = frozenset({"ar_seed", "draft_canvas_rows", *_SCALE_KEYS})
     NUM_SPECULATIVE_TOKENS = 15
+
+    def max_num_target_forward_tokens(
+        self, max_num_batched_tokens: int, max_num_seqs: int
+    ) -> int:
+        # Verification runs no canvas; drafting runs each request's newest
+        # token and canvas in a forward of its own
+        options = self.spec_config.speculator_options or {}
+        rows = int(options.get("draft_canvas_rows", self._block_size))
+        return max(max_num_batched_tokens, max_num_seqs * (rows + 1))
 
     @classmethod
     def apply_defaults(cls, spec: "SpeculativeConfig") -> None:

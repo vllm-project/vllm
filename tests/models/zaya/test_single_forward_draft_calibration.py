@@ -175,3 +175,31 @@ def test_defaults(target, method, kwargs, num_speculative_tokens, options):
 def test_bad_options_are_refused(target, options, match):
     with pytest.raises(ValueError, match=match):
         _speculative_config(target, speculator_options=options)
+
+
+@pytest.mark.parametrize(
+    "method, kwargs, max_num_batched_tokens, tokens",
+    [
+        # The canvas runs after each request's scheduled rows
+        ("single_forward", {}, 2048, 2048 + 256 * 16),
+        # Drafting runs the newest token and the canvas in a forward of its own
+        ("double_forward", {}, 2048, 256 * (16 + 1)),
+        ("double_forward", {}, 8192, 8192),
+        (
+            "double_forward",
+            {
+                "num_speculative_tokens": 7,
+                "speculator_options": {"draft_canvas_rows": 8},
+            },
+            2048,
+            256 * (8 + 1),
+        ),
+    ],
+)
+def test_max_num_target_forward_tokens(
+    target, method, kwargs, max_num_batched_tokens, tokens
+):
+    speculator = _speculative_config(target, method, **kwargs).speculator_config
+    assert (
+        speculator.max_num_target_forward_tokens(max_num_batched_tokens, 256) == tokens
+    )

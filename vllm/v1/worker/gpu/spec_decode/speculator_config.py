@@ -148,12 +148,13 @@ class SpeculatorConfig:
         unlimited. A smaller limit lowers overall max_model_len."""
         return None
 
-    @property
-    def num_canvas_tokens_per_req(self) -> int:
-        """single_forward and double_forward only: canvas (draft) rows the target
-        model appends to each request in its own forward pass, beyond
-        max_num_batched_tokens."""
-        return 0
+    def max_num_target_forward_tokens(
+        self, max_num_batched_tokens: int, max_num_seqs: int
+    ) -> int:
+        """The most tokens one target model forward runs, which bounds the
+        compile ranges: more than max_num_batched_tokens when the speculator
+        runs rows of its own through the target."""
+        return max_num_batched_tokens
 
     @property
     def num_prefill_lookahead_tokens(self) -> int:

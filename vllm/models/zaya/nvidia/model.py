@@ -386,6 +386,7 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
             + max_reqs * rows
         )
         self.max_canvas_tokens = max_reqs * rows
+        self.max_draft_tokens = max_reqs * (self.draft_canvas_rows + 1)
         dtype = vllm_config.model_config.dtype
         buffers = {
             # Read by the speculator, by batch row
@@ -447,11 +448,15 @@ class ZayaForCausalLM(nn.Module, HasInnerState, IsHybrid):
             attn = attn_metadata.get(layer.attn.layer_name)  # ty: ignore[invalid-assignment]
         canvas.active = cca is not None and attn is not None
         if attn_metadata is None:
-            # Profile run: size activations and workspaces for full canvases
+            # Profile run: size activations and workspaces for the largest
+            # forward, the scheduled rows with full canvases or (double-forward)
+            # the larger of the scheduled rows and a draft forward
             num_tokens = input_ids.shape[0]
-            total = min(
-                num_tokens + self.max_canvas_tokens, self._canvas_input_ids.numel()
-            )
+            if self.double_forward:
+                total = max(num_tokens, self.max_draft_tokens)
+            else:
+                total = num_tokens + self.max_canvas_tokens
+            total = min(total, self._canvas_input_ids.numel())
             self._canvas_input_ids[num_tokens:total] = canvas.mask_token_id
             self._canvas_input_ids[:num_tokens] = input_ids
             self._canvas_positions[:total] = 0
