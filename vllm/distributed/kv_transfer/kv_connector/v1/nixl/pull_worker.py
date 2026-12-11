@@ -97,31 +97,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # which blocks are read from D. As P can now more easily lag behind D
         # while processing the next batch, we make sure to only set an
         # expiration for requests that have not been read from D yet.
-        for req_id in metadata.reqs_in_batch:
-            self._reqs_to_process.add(req_id)
-
-        # Remove all requests that are not to be processed (eg aborted).
-        for req_id in metadata.reqs_not_processed:
-            self._reqs_to_process.discard(req_id)
-            # We should never get an abort after setting an expiry timer
-            assert req_id not in self._reqs_to_send
-
-        # Add to requests that are waiting to be read and track expiration.
-        # Deadlines are stamped with the scheduler process's perf_counter,
-        # which is not comparable to ours when the worker runs in another
-        # process on another node (perf_counter epochs differ by boot time).
-        # Rebase the remaining TTL onto our clock; broadcast latency only
-        # lengthens the lease, which is the safe direction. A cross-node
-        # epoch gap larger than the TTL otherwise expires the lease on
-        # arrival and the blocks are freed before D reads them.
-        now_local = time.perf_counter()
-        for req_id, expiration_time in metadata.reqs_to_send.items():
-            if req_id in self._reqs_to_process:
-                if metadata.scheduler_clock:
-                    expiration_time = now_local + (
-                        expiration_time - metadata.scheduler_clock
-                    )
-                self._reqs_to_send[req_id] = expiration_time
+        self._consume_reqs_to_send(metadata)
 
         self._step_housekeeping()
 
@@ -661,6 +637,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     notified_req_ids.add(req_id)
                     del self.consumer_notification_counts_by_req[req_id]
                     del self.expected_consumer_notifications_by_req[req_id]
-                    self._reqs_to_process.remove(req_id)
-                    self._reqs_to_send.pop(req_id, None)
+                    with self._lease_context():
+                        self._reqs_to_process.remove(req_id)
+                        self._reqs_to_send.pop(req_id, None)
+                        self._drop_pending_heartbeat_expiry(req_id)
         return notified_req_ids
