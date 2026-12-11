@@ -550,6 +550,7 @@ def _attn_prologue_kernel(
     BLOCK_HQ: tl.constexpr,
     BLOCK_E: tl.constexpr,
     QR_TOKENS: tl.constexpr,
+    FOLD: tl.constexpr = False,
 ):
     # Programs (tile, head, 0 | 1) run the K | V conv of one KV head; programs
     # (tile, head, 2) clip q of QR_TOKENS of the tile's tokens and programs
@@ -585,6 +586,7 @@ def _attn_prologue_kernel(
                 HAS_TAU,
                 BLOCK_HQ,
                 BLOCK_E,
+                FOLD,
             )
     else:
         _kv_conv_tile(
@@ -772,6 +774,7 @@ def attention_prologue(
     rel_threshold: float,
     norm_eps: float,
     clip_eps: float = 1e-6,
+    fold: bool = False,
 ) -> None:
     """Attention input processing in one launch.
 
@@ -781,7 +784,9 @@ def attention_prologue(
     the `shift_rel_proj` table; the logits come out sheared as
     `rel_attention` reads them for a varlen launch over all tokens (`(T +
     128, HQ, extent + 256)`) from the per-request `cu_seqlens_q` and
-    `seq_lens`. Runs the
+    `seq_lens`; with `fold`, the clipped r `(T, HQ, D_rel)` instead, in
+    `rel_out`'s dtype after the `tau` scaling (an attention kernel computes
+    the logits). Runs the
     K/V short convolutions, clips K, RMS-normalizes V and inserts both into
     the KV cache (tokens with `kv_slot_mapping < 0` skip the write).
 
@@ -801,7 +806,10 @@ def attention_prologue(
     assert k_weight.stride() == v_weight.stride()
     assert q.shape[1:] == (num_q_heads, head_dim)
     assert q_out.shape == q.shape
-    assert rel_out.shape == (q.shape[0] + 128, num_q_heads, extent + 256)
+    if fold:
+        assert rel_out.shape == (q.shape[0], num_q_heads, d_rel)
+    else:
+        assert rel_out.shape == (q.shape[0] + 128, num_q_heads, extent + 256)
     assert q.stride(2) == 1 and q.stride(1) == head_dim
     assert r.stride(2) == 1 and r.stride(1) == d_rel
     assert q_out.is_contiguous() and rel_out.is_contiguous()
@@ -821,7 +829,8 @@ def attention_prologue(
         width = k_weight.shape[1]
         dyn_strides = (0, 0)
     block_t = 4
-    grid = (triton.cdiv(num_tokens, block_t), num_heads, 3 + (extent + 256) // block_e)
+    chunks = 1 if fold else (extent + 256) // block_e
+    grid = (triton.cdiv(num_tokens, block_t), num_heads, 3 + chunks)
     _attn_prologue_kernel[grid](
         k,
         v,
@@ -884,6 +893,7 @@ def attention_prologue(
         BLOCK_HQ=max(triton.next_power_of_2(num_q_heads), 16),
         BLOCK_E=block_e,
         QR_TOKENS=triton.cdiv(block_t, num_heads),
+        FOLD=fold,
         num_warps=4,
         enable_fp_fusion=False,
     )
