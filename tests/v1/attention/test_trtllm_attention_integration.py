@@ -3,6 +3,7 @@
 """Integration tests for TRTLLM gen-full attention through FlashInfer."""
 
 import dataclasses
+import math
 import unittest.mock
 from functools import partial
 
@@ -17,7 +18,7 @@ from tests.v1.attention.utils import (
     create_common_attn_metadata,
     create_vllm_config,
 )
-from vllm.config import set_current_vllm_config
+from vllm.config import AttentionConfig, VllmConfig, set_current_vllm_config
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     is_strictly_contiguous,
@@ -36,6 +37,7 @@ if not current_platform.is_device_capability_family(100):
 from vllm.v1.attention.backends.flashinfer import (  # noqa: E402
     FlashInferDecodeKernel,
     FlashInferImpl,
+    FlashInferMetadata,
     FlashInferMetadataBuilder,
     FlashInferTrtllmAPIDecode,
     TRTLLMPrefill,
@@ -43,10 +45,11 @@ from vllm.v1.attention.backends.flashinfer import (  # noqa: E402
 )
 
 
-class MockAttentionLayer:
+class MockAttentionLayer(torch.nn.Module):
     """Minimal mock of an attention layer for testing."""
 
     def __init__(self, device: torch.device):
+        super().__init__()
         self._q_scale = torch.tensor(2.0, device=device)
         self._k_scale = torch.tensor(3.0, device=device)
         self._v_scale = torch.tensor(4.0, device=device)
@@ -453,7 +456,7 @@ def _run_trtllm_integration(batch_spec, kv_cache_dtype="auto", model_name=MODEL)
             key_vllm,
             value_vllm,
             kv_cache,
-            attn_metadata.slot_mapping,
+            common_attn_metadata.slot_mapping,
         )
 
         # nvfp4 trtllm kernel requires FP8 queries. In the real
@@ -499,6 +502,52 @@ def test_trtllm_gen_full_attention_integration(batch_spec_name: str):
     MetadataBuilder.build() -> FlashInferImpl.forward() pipeline,
     with real TRTLLM kernels on Blackwell."""
     _run_trtllm_integration(BATCH_SPECS[batch_spec_name])
+
+
+@torch.inference_mode()
+def test_trtllm_gen_decode_uses_decode_query_scale() -> None:
+    """Decode restores the FP8 Q scale when prefill Q uses BF16 as in DCP."""
+    device = torch.device("cuda")
+    num_heads, head_size = 8, 128
+    scale = head_size**-0.5
+    query = torch.zeros((1, num_heads, head_size), dtype=torch.bfloat16, device=device)
+    query[..., 0] = 2.0
+    cache = torch.zeros((2, 1, BLOCK_SIZE, 2 * head_size), device=device)
+    cache[1, 0, 1, 0] = 2.0
+    cache[1, 0, 1, head_size:] = 1.0
+    cache = cache.to(torch.float8_e4m3fn)
+    metadata = FlashInferMetadata(
+        kv_cache_layout=KVCacheLayout.LBHNC,
+        num_actual_tokens=1,
+        q_data_type_prefill=torch.bfloat16,
+        q_data_type_decode=torch.float8_e4m3fn,
+        num_decodes=1,
+        num_decode_tokens=1,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        causal=True,
+        prefill=None,
+        decode=FlashInferTrtllmAPIDecode(
+            kernel=FlashInferDecodeKernel.TRTLLM_GEN,
+            block_tables=torch.tensor([[1]], dtype=torch.int32, device=device),
+            seq_lens=torch.tensor([2], dtype=torch.int32, device=device),
+            max_seq_len=2,
+        ),
+    )
+    config = VllmConfig(
+        attention_config=AttentionConfig(flashinfer_paged_backend="trtllm-gen"),
+    )
+    layer = MockAttentionLayer(device)
+    with set_current_vllm_config(config):
+        impl = FlashInferImpl(num_heads, head_size, scale, 1, None, None, "fp8")
+        output = impl.forward(
+            layer, query, None, None, cache, metadata, torch.empty_like(query)
+        )
+
+    # The two logits are 0 and (Q * dequantized K) * scale = 2 * (2 * 3) * scale.
+    # Only the second token contributes a nonzero value (1 * 4).
+    expected = torch.full_like(query, 4.0 / (1.0 + math.exp(-12.0 * scale)))
+    torch.testing.assert_close(output, expected, atol=0.015625, rtol=0)
 
 
 @pytest.mark.parametrize(
