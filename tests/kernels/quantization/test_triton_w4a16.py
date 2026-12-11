@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the ROCm Triton W4A16 GEMM kernel.
+"""Tests for the Triton W4A16 GEMM kernel (ROCm and XPU).
 
 Run `pytest tests/kernels/quantization/test_triton_w4a16.py`.
 """
@@ -16,16 +16,24 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
-# This test module is ROCm/Triton specific. Avoid import-time failures on
-# non-ROCm or environments without Triton by skipping early.
-if not current_platform.is_rocm():
-    pytest.skip("ROCm only", allow_module_level=True)
+# These cases (8-bit weights, group size 16) are reachable on ROCm and XPU
+# only; CUDA selects this kernel just for int4. Skip early elsewhere and in
+# environments without Triton.
+if not (current_platform.is_rocm() or current_platform.is_xpu()):
+    pytest.skip("ROCm/XPU only", allow_module_level=True)
 
 pytest.importorskip("triton")
 
-from vllm.platforms.rocm import on_gfx950  # noqa: E402
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx950
+else:
+    # vllm.platforms.rocm resolves the GCN arch at import time and fails
+    # without a ROCm device, so do not import it on XPU.
+    def on_gfx950() -> bool:
+        return False
 
-device = "cuda"
+
+device = current_platform.device_type
 
 triton_w4a16_module = importlib.import_module(
     "vllm.model_executor.kernels.linear.mixed_precision.triton_w4a16"
@@ -148,7 +156,6 @@ def test_triton_w4a16_gemm_fake_impl():
         )
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "M,K,N,G,has_zp,bits",
@@ -164,6 +171,11 @@ def test_triton_w4a16_gemm_fake_impl():
         (1, 256, 256, 16, False, 8),
         (33, 512, 512, 32, False, 8),
         (256, 1024, 512, 128, False, 8),
+        # Per-channel (group size = K), and K not a multiple of 32.
+        (1, 1024, 512, 1024, False, 8),
+        (17, 272, 256, 272, False, 4),
+        (17, 272, 256, 272, False, 8),
+        (17, 272, 256, 16, False, 4),
         # Channelwise (group_size == K) with K not a power of two.
         (1, 96, 256, 96, False, 4),
         # gfx950: decode split-K, prefill 256x128 tiles with a 2-way split, and
@@ -175,8 +187,6 @@ def test_triton_w4a16_gemm_fake_impl():
     ],
 )
 def test_triton_w4a16_gemm_matches_reference(dtype, M, K, N, G, has_zp, bits):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA/HIP device not available")
     if N % 8 != 0 or K % G != 0:
         pytest.skip("Invalid test shape")
 
@@ -277,11 +287,7 @@ def test_triton_w4a16_gemm_split_k_matches_reference(M, K, N, G, has_zp, bits):
         torch.testing.assert_close(run(), out, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
 def test_triton_w4a16_gemm_requires_contiguous_inputs():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA/HIP device not available")
-
     set_random_seed(0)
     M, K, N, G = 32, 256, 256, 32
     a = torch.randn((K, M), device=device, dtype=torch.float16).t()  # non-contiguous
@@ -300,11 +306,7 @@ def test_triton_w4a16_gemm_requires_contiguous_inputs():
         )
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
 def test_triton_w4a16_process_weights_after_loading_repacks_layout():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA/HIP device not available")
-
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed import (
         ensure_model_parallel_initialized,
@@ -419,12 +421,8 @@ def test_triton_w4a16_process_weights_after_loading_repacks_layout():
     torch.testing.assert_close(layer.weight_zero_point, expected_zeros_gn8)
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
 def test_triton_w4a16_process_weights_after_loading_keeps_gptq_qzeros_layout():
     """AutoGPTQ qzeros are already [K//G, N//8] (output_dim=1): no transpose."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA/HIP device not available")
-
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed import (
         ensure_model_parallel_initialized,
@@ -525,7 +523,6 @@ def test_triton_w4a16_process_weights_after_loading_keeps_gptq_qzeros_layout():
     torch.testing.assert_close(layer.qzeros, zeros_gptq_gn8)
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
 def test_triton_w4a16_symmetric_apply_ignores_qzeros(monkeypatch):
     """For symmetric (uint4b8) layers, apply_weights must pass qzeros=None."""
     from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
@@ -574,7 +571,6 @@ def test_triton_w4a16_symmetric_apply_ignores_qzeros(monkeypatch):
     assert captured["zp_bias"] == scalar_types.uint4b8.bias
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
 @pytest.mark.parametrize(
     "K,N",
     [
@@ -584,8 +580,6 @@ def test_triton_w4a16_symmetric_apply_ignores_qzeros(monkeypatch):
 )
 def test_triton_w4a16_gemm_rows_past_int32_offsets(K, N):
     """Rows whose element offset in A or C does not fit in int32."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA/HIP device not available")
     M = 2**31 // max(K, N) + 128
 
     set_random_seed(0)

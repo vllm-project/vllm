@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for W4A16 kernel selection logic (ROCm).
+"""Tests for W4A16 kernel selection logic (ROCm, XPU).
 
 Run `pytest tests/kernels/quantization/test_w4a16_kernel_selection.py`.
 """
@@ -68,3 +68,30 @@ def test_choose_mp_linear_kernel_uint4_asymmetric():
 
     kernel_type = choose_mp_linear_kernel(config)
     assert kernel_type.__name__ == _expected_rocm_kernel(scalar_types.uint4, 64)
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+@pytest.mark.parametrize(
+    "weight_type,K,group_size,expected",
+    [
+        # XPUwNa16 keeps priority for the int4 layers it implements.
+        (scalar_types.uint4b8, 2048, 32, "XPUwNa16LinearKernel"),
+        # e.g. an 8-bit lm_head in an otherwise W4A16 checkpoint.
+        (scalar_types.uint8b128, 2048, 32, "TritonW4A16LinearKernel"),
+        # int4 layers XPUwNa16 rejects: group size 16, K not a multiple of 32.
+        (scalar_types.uint4b8, 2048, 16, "TritonW4A16LinearKernel"),
+        (scalar_types.uint4b8, 272, -1, "TritonW4A16LinearKernel"),
+    ],
+)
+def test_choose_mp_linear_kernel_xpu(weight_type, K, group_size, expected):
+    N = 4096
+    config = MPLinearLayerConfig(
+        full_weight_shape=(K, N),
+        partition_weight_shape=(K, N),
+        weight_type=weight_type,
+        act_type=torch.bfloat16,
+        group_size=group_size,
+        zero_points=False,
+    )
+
+    assert choose_mp_linear_kernel(config).__name__ == expected
