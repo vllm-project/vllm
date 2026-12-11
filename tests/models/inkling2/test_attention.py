@@ -19,6 +19,10 @@ from vllm.models.inkling2.amd import is_supported_rocm_arch
 from vllm.platforms import current_platform
 
 _cap = current_platform.get_device_capability() if current_platform.is_cuda() else None
+_sm80 = _cap is not None and _cap.major >= 8
+requires_sm80 = pytest.mark.skipif(
+    not _sm80, reason="Inkling2 attention requires Ampere or newer"
+)
 _sm90 = _cap is not None and _cap.major in (9, 10, 11, 12)
 requires_sm90 = pytest.mark.skipif(
     not _sm90, reason="Inkling2 attention requires Hopper or Blackwell"
@@ -29,8 +33,8 @@ requires_rocm = pytest.mark.skipif(
     not _rocm_supported, reason="ROCm Triton attention requires gfx942 or gfx950"
 )
 requires_rel_attention = pytest.mark.skipif(
-    not (_sm90 or _rocm_supported),
-    reason="Inkling2 attention requires Hopper, Blackwell, gfx942 or gfx950",
+    not (_sm80 or _rocm_supported),
+    reason="Inkling2 attention requires Ampere or newer, gfx942 or gfx950",
 )
 
 HEAD_DIM = 128
@@ -912,4 +916,66 @@ def test_inkling2_mixed_batch_splits_leading_decodes(
     nt = batch.num_tokens
     expected = _gated_reference(batch, seqs, window_left)
     torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
+    assert (out[nt:] == 0).all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
+def test_plan_triton_prefill_splits(monkeypatch):
+    import vllm.envs as envs
+    from vllm.models.inkling2.nvidia.ops.attention import plan_triton_prefill_splits
+
+    monkeypatch.setattr(
+        "vllm.models.inkling2.nvidia.ops.attention.num_compute_units", lambda: 108
+    )
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    assert plan_triton_prefill_splits(True, 128, 128, 65536, 1, 24, 8, 128) == 1
+    assert plan_triton_prefill_splits(False, 128, 128, 1024, 1, 24, 8, 128) == 1
+    assert plan_triton_prefill_splits(False, 512, 512, 65536, 1, 24, 8, 128) == 1
+    assert plan_triton_prefill_splits(False, 128, 128, 65536, 1, 24, 8, 128) in (
+        4,
+        8,
+        16,
+    )
+    assert plan_triton_prefill_splits(
+        False, 128, 128, 65536, 1, 24, 8, 128, fp8_sw=True
+    ) in (4, 8, 16)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert plan_triton_prefill_splits(False, 128, 128, 65536, 1, 24, 8, 128) == 1
+
+
+@requires_sm80
+@pytest.mark.parametrize("is_local", [False, True])
+@pytest.mark.parametrize("num_splits", [1, 4, 16])
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@torch.inference_mode()
+def test_rel_prefill_split_kv(is_local, num_splits, cache_dtype):
+    from vllm.models.inkling2.nvidia.ops.attention import rel_decode_attention
+
+    torch.manual_seed(17)
+    seqs = [(135, 2235), (37, 37)]
+    batch = _paged_batch(seqs, 6, 2, 64, num_padding=11)
+    kc = batch.key_cache.to(cache_dtype)
+    vc = batch.value_cache.to(cache_dtype)
+    out = torch.full_like(batch.gate, float("nan"))
+    rel_decode_attention(
+        batch.q,
+        kc,
+        vc,
+        shear_rel_logits(batch.rel_logits, seqs, 128, is_local),
+        batch.gate,
+        batch.sinks,
+        out,
+        block_table=batch.block_table,
+        cache_seqlens=batch.seq_lens,
+        cu_seqlens_q=batch.cu_seqlens_q,
+        max_query_len=max(ql for ql, _ in seqs),
+        num_actual_tokens=batch.num_tokens,
+        softmax_scale=HEAD_DIM**-0.5,
+        is_local=is_local,
+        num_splits=num_splits,
+    )
+    nt = batch.num_tokens
+    batch.key_cache, batch.value_cache = kc.bfloat16(), vc.bfloat16()
+    expected = _gated_reference(batch, seqs, REL_EXTENT - 1 if is_local else None)
+    torch.testing.assert_close(out[:nt].float(), expected, atol=2e-3, rtol=1e-2)
     assert (out[nt:] == 0).all()
