@@ -153,7 +153,7 @@ def make_projection(
 
 def capture_graph(
     op: Callable[[], torch.Tensor],
-    stream: torch.cuda.Stream,
+    stream: torch.Stream,
     cpu_group: dist.ProcessGroup,
 ) -> torch.cuda.CUDAGraph:
     stream.wait_stream(torch.cuda.current_stream())
@@ -286,7 +286,7 @@ def benchmark_shape(
     candidate_graphs = {}
     keepalive: list[object] = []
     for name, ops in candidates.items():
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         candidate_graphs[name] = [capture_graph(op, stream, cpu_group) for op in ops]
         keepalive.append(stream)
 

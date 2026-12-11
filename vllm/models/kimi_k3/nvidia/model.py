@@ -563,7 +563,7 @@ class KimiMoE(nn.Module):
             # Auxiliary CUDA stream to overlap the router gate with the routed
             # down projection on decode-sized batches (gated by
             # _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD).
-            self._down_proj_stream: torch.cuda.Stream | None = aux_stream()
+            self._down_proj_stream: torch.Stream | None = aux_stream()
             self._down_proj_events = (torch.cuda.Event(), torch.cuda.Event())
         else:
             self.routed_expert_down_proj = None
@@ -751,7 +751,7 @@ class KimiMoE(nn.Module):
         )
         ep = None
         if eligible:
-            side = self._down_proj_stream or torch.cuda.Stream()
+            side = self._down_proj_stream or torch.Stream()
             ep = DepMoe(self, list(range(1, FRONT_MAX + 1)), side, front_gemm=True)
             logger.info_once(
                 "Kimi K3 hybrid decode: MegaMoE layers run the DEP EpMoeLayer schedule"
@@ -807,7 +807,7 @@ class KimiDecoderLayer(nn.Module):
         config: KimiLinearConfig,
         vllm_config: VllmConfig,
         prefix: str = "",
-        aux_stream: torch.cuda.Stream | None = None,
+        aux_stream: torch.Stream | None = None,
         run_gemm_rs_ar: bool = False,
         topk_indices_buffer: torch.Tensor | None = None,
         register_with_eplb: bool = False,
@@ -1127,7 +1127,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         # Aux stream for overlapping the MLA g_proj output-gate GEMM with the
         # attention front-end; created at the model level and threaded into
         # each attention layer.
-        aux_stream = torch.cuda.Stream()
+        aux_stream = torch.Stream()
 
         # Single model-level top-k buffer shared by all DSA layers.
         # [max_num_batched_tokens + dcp_kg_slack, index_topk] int32.

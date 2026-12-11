@@ -1411,7 +1411,7 @@ class Platform:
     @classmethod
     def enable_multi_stream_overlap(
         cls,
-        aux_stream_list: list[torch.cuda.Stream] | None,
+        aux_stream_list: list[torch.Stream] | None,
         attn_metadata: object,
     ) -> bool:
         """Whether the current platform should enable multi-stream overlap
@@ -1422,7 +1422,7 @@ class Platform:
     def prepare_ubatch_streams(
         cls,
         device: torch.device,
-        streams: tuple[torch.cuda.Stream, ...],
+        streams: tuple[torch.Stream, ...],
         num_threads: int,
     ) -> None:
         """Set up per-stream library state before dual batch overlap runs its

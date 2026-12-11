@@ -336,7 +336,7 @@ class FlashEngram(nn.Module):
         layout,
         layer_id,
         prefix,
-        prefetch_stream: torch.cuda.Stream | None = None,
+        prefetch_stream: torch.Stream | None = None,
     ):
         super().__init__()
         config = vllm_config.model_config.hf_text_config

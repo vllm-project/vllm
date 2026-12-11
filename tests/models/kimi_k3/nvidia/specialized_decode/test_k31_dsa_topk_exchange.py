@@ -297,7 +297,7 @@ def _check_requests(group, exchange, n, requests):
         )
     # Replayed from a CUDA graph (the epochs advance on the device).
     got = outputs(-5)
-    side = torch.cuda.Stream()
+    side = torch.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
         exchange_call(got)  # warm

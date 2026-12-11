@@ -226,7 +226,7 @@ def _run_mode(
     )
     graph_output = torch.empty_like(graph_expected)
 
-    capture_stream = torch.cuda.Stream()
+    capture_stream = torch.Stream()
     capture_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(capture_stream):
         for _ in range(3):

@@ -198,7 +198,7 @@ def time_eager(fn, warmup=20, iters=100) -> float:
 
 def time_graph(fn, warmup=10, iters=50, inner=32) -> float:
     """GPU time per call; `inner` calls per graph amortize the ~2 us replay."""
-    side = torch.cuda.Stream()
+    side = torch.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
         for _ in range(warmup):

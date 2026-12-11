@@ -937,7 +937,7 @@ class _SimulatedA2ARanks:
         # stream until all launches are queued.
         current = torch.cuda.current_stream()
         torch.cuda._sleep(_LAUNCH_GATE_CYCLES)
-        streams = [torch.cuda.Stream() for _ in range(self.world_size)]
+        streams = [torch.Stream() for _ in range(self.world_size)]
         for rank, stream in enumerate(streams):
             stream.wait_stream(current)
             with torch.cuda.stream(stream):

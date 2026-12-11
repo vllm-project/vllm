@@ -120,12 +120,12 @@ _cvcuda_scratch_reserved: set[int] = set()  # device indices
 # pageable memory first waits for its stream, so on the model's stream it would
 # hold the engine thread until the GPU finishes every step already queued.
 # Not aux_stream(): model layers queue their own work on that one.
-_upload_streams: dict[int, torch.cuda.Stream] = {}  # device index -> stream
+_upload_streams: dict[int, torch.Stream] = {}  # device index -> stream
 
 
-def _upload_stream(device_index: int) -> torch.cuda.Stream:
+def _upload_stream(device_index: int) -> torch.Stream:
     if device_index not in _upload_streams:
-        _upload_streams[device_index] = torch.cuda.Stream(device_index)
+        _upload_streams[device_index] = torch.Stream(device_index)
     return _upload_streams[device_index]
 
 
@@ -168,7 +168,7 @@ def cvcuda_bicubic_resize(
     torch_stream = torch.cuda.current_stream(device)
     stream = cvcuda.as_stream(torch_stream)
     # CUDA Array Interface v3 numbers the legacy default stream 1.
-    stream_id = torch_stream.cuda_stream or 1
+    stream_id = torch_stream.native_handle or 1
 
     def tvresize(dst: torch.Tensor, src: torch.Tensor) -> None:
         # The destination's shape sets the output size.

@@ -208,7 +208,7 @@ class LayerStages:
             self.route_order = torch.arange(
                 max(tokens) * top_k, dtype=torch.int32, device=device
             )
-            self.shared_stream = torch.cuda.Stream(device)
+            self.shared_stream = torch.Stream(device)
         logger.info("Specialized decode runs %d MoE layers as one kernel", len(mega))
         return mega
 

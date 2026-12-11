@@ -467,7 +467,7 @@ def _check_bits(host_layer, aux):
             assert eager[0][1][1], "the ring is re-armed"
             replays = []
             for arm in arms:
-                side = torch.cuda.Stream()
+                side = torch.Stream()
                 side.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(side):  # warm up outside the capture
                     arm.reset(b, variant, inputs)

@@ -29,7 +29,7 @@ def test_wait_for_stream_delays_output():
         ),
         num_sampled,
         main_stream=main_stream,
-        copy_stream=torch.cuda.Stream(),
+        copy_stream=torch.Stream(),
         check_ep_fault=False,
         pending_aux_output=None,
     )

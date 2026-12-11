@@ -102,7 +102,7 @@ class AttnMetadataCudaGraphs:
         self._vllm_config = vllm_config
         self._decode_query_len = decode_query_len
         self._graphs: dict[GraphKey, tuple[torch.cuda.CUDAGraph, dict[str, Any]]] = {}
-        self._side_streams: list[torch.cuda.Stream] = []
+        self._side_streams: list[torch.Stream] = []
         self._recordable: bool | None = None
 
     @staticmethod
@@ -246,7 +246,7 @@ class AttnMetadataCudaGraphs:
         # Reused, so a warm-up creates per-stream state (e.g. DeepGEMM's) on the
         # streams its capture records.
         while len(self._side_streams) < len(branches):
-            self._side_streams.append(torch.cuda.Stream())
+            self._side_streams.append(torch.Stream())
         main_stream = current_stream()
         built: dict[str, Any] = {}
         for stream, (branch, after) in zip(self._side_streams, branches):

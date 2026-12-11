@@ -164,7 +164,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         super().__init__(client=client, source=source, is_sender=is_sender, rank=rank)
         self._routes: tuple[M2NTransferRoute, ...] = ()
         self._route_communicators: dict[int, Any] = {}
-        self._route_streams: dict[int, torch.cuda.Stream] = {}
+        self._route_streams: dict[int, torch.Stream] = {}
         self._trainer_rank = rank
         self._m2n: Any = None
         self._handle: Any = None
@@ -244,7 +244,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
         metadata_group: StatelessProcessGroup | None = None
         handle = None
         route_communicators: dict[int, Any] = {}
-        route_streams: dict[int, torch.cuda.Stream] = {}
+        route_streams: dict[int, torch.Stream] = {}
         try:
             reservation = init_info.listen_socket
             try:
@@ -318,7 +318,7 @@ class M2NTrainerWeightTransferEngine(TrainerWeightTransferEngine[M2NTrainerInitI
                     )
                     if communicator is not None:
                         route_communicators[route_index] = communicator
-                        route_streams[route_index] = torch.cuda.Stream(device=device)
+                        route_streams[route_index] = torch.Stream(device=device)
                 except Exception as exc:
                     communicator_error = communicator_error or (
                         f"route {route_index}: {type(exc).__name__}: {exc}"

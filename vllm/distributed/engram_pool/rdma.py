@@ -580,7 +580,7 @@ class RdmaTransport:
         gpu = torch.device("cuda", torch.accelerator.current_device_index())
         self.failed = torch.zeros(1, dtype=torch.int64, device="cpu", pin_memory=True)
         self.failed_gpu = torch.zeros(1, dtype=torch.int64, device=gpu)
-        self._fail_stream = torch.cuda.Stream(gpu)
+        self._fail_stream = torch.Stream(gpu)
 
         def proxy_exited() -> None:
             self.proc.wait()

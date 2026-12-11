@@ -91,7 +91,7 @@ class _State:
         self.buf: torch.Tensor | None = None
         self.kind: torch.Tensor | None = None
         self.host: torch.Tensor | None = None
-        self.stream: torch.cuda.Stream | None = None
+        self.stream: torch.Stream | None = None
         self.copied: torch.Event | None = None
         self.steps = [0, 0]
         self.started = 0.0
@@ -113,7 +113,7 @@ def _alloc(device: torch.device) -> None:
     _S.buf = torch.zeros(2 * _KIND_STRIDE, dtype=torch.int64, device=device)
     _S.kind = torch.zeros(1, dtype=torch.int32, device=device)
     _S.host = torch.empty(2 * _KIND_STRIDE, dtype=torch.int64, pin_memory=True)
-    _S.stream = torch.cuda.Stream(device)
+    _S.stream = torch.Stream(device)
 
 
 def _register(prefix: str, n_experts: int, topk: int) -> tuple[int, int, int] | None:

@@ -16,12 +16,12 @@ class MoEScratch:
         self.tp, self.device, self.batches = tp, torch.device(device), tuple(batches)
         cap, h = max(batches), 6144 // tp
         with torch.accelerator.device_index(self.device.index):
-            self.stream = torch.cuda.Stream(device=self.device)
+            self.stream = torch.cuda.Stream(device=self.device)  # noqa: TID251
             # ``SharedFront.gated`` batches: their tail Lamport-polls the shared rows
             # instead of joining the side stream, so the shared expert runs at the
             # greatest priority (its CTAs take freed SMs first) and never trails.
-            top = torch.cuda.Stream.priority_range()[1]
-            self.urgent = torch.cuda.Stream(device=self.device, priority=top)
+            top = torch.cuda.Stream.priority_range()[1]  # noqa: TID251
+            self.urgent = torch.cuda.Stream(device=self.device, priority=top)  # noqa: TID251
             self.pending = False  # ``urgent`` work the main stream has not joined
             self.begin, self.shared_done = torch.cuda.Event(), torch.cuda.Event()
             self.gate_done = torch.cuda.Event()  # the split shared expert's front half

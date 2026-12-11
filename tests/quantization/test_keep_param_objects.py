@@ -437,7 +437,7 @@ def test_localized_nvfp4_shards_refilled_in_place():
     res = LocalizedResources(
         num_split=2,
         contexts=[None, None],
-        streams=[torch.cuda.Stream(), torch.cuda.Stream()],
+        streams=[torch.Stream(), torch.Stream()],
         pools=[torch.cuda.MemPool(), torch.cuda.MemPool()],
     )
     layer = torch.nn.Module()

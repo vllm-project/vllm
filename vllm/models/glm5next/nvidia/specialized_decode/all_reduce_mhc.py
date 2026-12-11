@@ -1186,7 +1186,7 @@ class AllReduceMhcBoundary:
             # Every slot starts as the Lamport sentinel, BF16 negative zero.
             self._mailbox.view(torch.int16).fill_(-32768)
             self._stage_state = torch.zeros(2, dtype=torch.int32, device=device)
-            self._side = torch.cuda.Stream(device)
+            self._side = torch.Stream(device)
             self._pending: torch.cuda.Event | None = None
             # The raw mixes the side stream reads: allocated on the current
             # stream, so they must outlive the side kernel.

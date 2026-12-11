@@ -1104,7 +1104,7 @@ def test_sparse_mqa_logits_prefill_matches_dense_masked(capture: bool, kv_dtype:
         )
 
     if capture:
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             run_sparse()  # warm up JIT + the DeepGEMM workspace pre-capture
@@ -1712,7 +1712,7 @@ def test_sparse_mqa_logits_paged_matches_dense_masked(
         )
 
     if capture:
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             run_sparse(out)

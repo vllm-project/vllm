@@ -205,7 +205,7 @@ def test_routing_padding_is_zero_with_nonfinite_logits(num_experts):
     def route():
         return fused_muse_spark_routing(logits, bias, 8, 1.0, is_padding=padding)
 
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):
@@ -343,7 +343,7 @@ def test_cuda_muse_routing_graph_replay():
             is_padding=padding,
         )
 
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):

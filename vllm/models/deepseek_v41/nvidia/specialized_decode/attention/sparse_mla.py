@@ -205,7 +205,7 @@ class SparseIndexTables:
         self.followers = {
             attn: tuple(run[i + 1 :]) for run in runs for i, attn in enumerate(run)
         }
-        self.stream = torch.cuda.Stream()
+        self.stream = torch.Stream()
         self._events = [
             torch.cuda.Event() for _ in range(max(map(len, runs), default=1) - 1)
         ]

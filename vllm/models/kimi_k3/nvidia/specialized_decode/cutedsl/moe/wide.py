@@ -347,9 +347,9 @@ class WideScratch:
         self.unused += (empty((cap, 2 * h), torch.float32), empty((cap, h)))
         self.empty = empty
         with torch.accelerator.device_index(self.device.index):
-            high = torch.cuda.Stream.priority_range()[1]
-            self.stream = torch.cuda.Stream(device=self.device)  # shared expert
-            self.front = torch.cuda.Stream(device=self.device, priority=high)
+            high = torch.cuda.Stream.priority_range()[1]  # noqa: TID251
+            self.stream = torch.cuda.Stream(device=self.device)  # noqa: TID251  # shared expert
+            self.front = torch.cuda.Stream(device=self.device, priority=high)  # noqa: TID251
             self.events = [torch.cuda.Event() for _ in range(4)]
 
     def reserve(self, batch):

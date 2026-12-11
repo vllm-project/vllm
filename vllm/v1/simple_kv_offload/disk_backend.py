@@ -61,8 +61,8 @@ class DiskBackend:
     def __init__(self) -> None:
         self._store_params: BatchMemcpyParams | None = None
         self._load_params: BatchMemcpyParams | None = None
-        self._load_stream: torch.cuda.Stream | None = None
-        self._store_stream: torch.cuda.Stream | None = None
+        self._load_stream: torch.Stream | None = None
+        self._store_stream: torch.Stream | None = None
         self._store_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._load_queue: queue.SimpleQueue = queue.SimpleQueue()
         self._store_thread: threading.Thread | None = None
@@ -82,8 +82,8 @@ class DiskBackend:
         self,
         gpu_caches: dict[str, torch.Tensor],
         device: torch.device,
-        load_stream: torch.cuda.Stream,
-        store_stream: torch.cuda.Stream,
+        load_stream: torch.Stream,
+        store_stream: torch.Stream,
         disk_path: str,
         num_disk_slots: int,
         total_block_bytes: int,
@@ -236,7 +236,7 @@ class DiskBackend:
     def _store_loop(
         self,
         device: torch.device,
-        stream: torch.cuda.Stream,
+        stream: torch.Stream,
     ) -> None:
         current_platform.set_device(device)
         while True:
@@ -270,7 +270,7 @@ class DiskBackend:
     def _load_loop(
         self,
         device: torch.device,
-        stream: torch.cuda.Stream,
+        stream: torch.Stream,
     ) -> None:
         current_platform.set_device(device)
         while True:
@@ -289,7 +289,7 @@ class DiskBackend:
         self,
         gpu_blocks: list[int],
         disk_slots: list[int],
-        stream: torch.cuda.Stream,
+        stream: torch.Stream,
     ) -> None:
         """GPU -> buffer (DMA) -> disk (pwritev), interleaved double-buffer."""
         assert self._store_params is not None
@@ -318,7 +318,7 @@ class DiskBackend:
         self,
         disk_slots: list[int],
         gpu_blocks: list[int],
-        stream: torch.cuda.Stream,
+        stream: torch.Stream,
     ) -> None:
         """Disk (preadv) -> buffer -> GPU (DMA), interleaved double-buffer."""
         assert self._load_params is not None

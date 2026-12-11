@@ -220,7 +220,7 @@ def test_dspark_context_kv_cuda_graph(kv_cache_dtype):
     writer = DSparkContextKVWriter(layers)
     writer._ensure_tables()  # build pointer tables outside the graph
 
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         writer(all_kv, k_norm_w, EPS, positions, cos_sin, ROTARY_DIM, slot_mapping)

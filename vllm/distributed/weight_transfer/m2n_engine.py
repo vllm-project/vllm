@@ -235,7 +235,7 @@ class M2NWeightTransferEngine(
     ) -> None:
         super().__init__(config, vllm_config, device, model)
         self._model_update_groups: dict[int, Any] = {}
-        self._route_streams: dict[int, torch.cuda.Stream] = {}
+        self._route_streams: dict[int, torch.Stream] = {}
         self._routes: tuple[M2NTransferRoute, ...] = ()
         self._ordered: frozenset[int] = frozenset()
         self._staging: dict[int, torch.Tensor] = {}
@@ -278,7 +278,7 @@ class M2NWeightTransferEngine(
         wire_params: tuple[M2NWireParam, ...] = ()
         handle = None
         groups: dict[int, Any] = {}
-        route_streams: dict[int, torch.cuda.Stream] = {}
+        route_streams: dict[int, torch.Stream] = {}
         try:
             source_error: str | None = None
             try:
@@ -358,7 +358,7 @@ class M2NWeightTransferEngine(
                     groups[route_index] = create_m2n_communicator(
                         nccl, metadata_group, route_uid, route.members
                     )
-                    route_streams[route_index] = torch.cuda.Stream(device=device)
+                    route_streams[route_index] = torch.Stream(device=device)
                 except Exception as exc:
                     communicator_error = communicator_error or (
                         f"route {route_index}: {type(exc).__name__}: {exc}"
@@ -653,7 +653,7 @@ class M2NWeightTransferEngine(
     def _reshard(
         self,
         comm: Any,
-        stream: torch.cuda.Stream,
+        stream: torch.Stream,
         destination_mesh: M2NMesh,
         src_meta: M2NParamMeta,
         dst_placements: Placements | None,

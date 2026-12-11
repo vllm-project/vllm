@@ -211,7 +211,7 @@ class EpMoeLayer:
         from ...gemm.projection import PreparedProjection
 
         self.w, self.act, self.routed = weights, act, routed
-        self.side = side_stream or torch.cuda.Stream()
+        self.side = side_stream or torch.cuda.Stream()  # noqa: TID251
         self.events = [torch.cuda.Event() for _ in range(4)]
         fronts = [b for b in batches if b <= FRONT_MAX]
         pol = {b: front_tactic(b) for b in fronts}

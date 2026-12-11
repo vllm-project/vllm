@@ -89,7 +89,7 @@ def stream_wrappers_worker_fn():
     try:
         for bind_generic, stream in (
             (False, torch.cuda.default_stream(device)),
-            (True, torch.cuda.Stream(device=device)),
+            (True, torch.cuda.Stream(device=device)),  # noqa: TID251
         ):
             with torch.cuda.stream(stream):
                 cuda_stream = torch.cuda.current_stream()

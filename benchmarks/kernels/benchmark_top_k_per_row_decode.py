@@ -80,7 +80,7 @@ def check(logits, indices, k):
 
 
 def capture(run):
-    side = torch.cuda.Stream()
+    side = torch.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
         for _ in range(3):

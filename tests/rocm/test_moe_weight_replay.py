@@ -217,7 +217,7 @@ def _capture_forward_graph(
     torch.accelerator.synchronize()
 
     graph = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     with torch.cuda.graph(graph, stream=stream):
         graph_output = _forward(layer, x, topk_weights, topk_ids)
     torch.accelerator.synchronize()

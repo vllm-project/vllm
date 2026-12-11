@@ -260,7 +260,7 @@ class DSparkShardedMarkovSampler:
         )
         self._peer_buffer, peer_pointers = self._allocate_peer_buffer(size)
         self.peers = torch.tensor(peer_pointers, dtype=torch.int64, device=device)
-        self._noise_stream = torch.cuda.Stream(device)
+        self._noise_stream = torch.Stream(device)
 
     def _allocate_peer_buffer(self, size: int) -> tuple[torch.Tensor, list[int]]:
         """The zeroed mailbox and staging buffer and every rank's mapping of it

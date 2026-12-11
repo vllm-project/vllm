@@ -83,7 +83,7 @@ def make_inputs(vocab_size, hidden_size, tp_size, num_tokens, dtype, tp_rank=0):
 
 def graph_replay(fn):
     """Capture fn into a CUDA graph and return its replay."""
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):

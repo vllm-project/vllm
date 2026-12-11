@@ -238,7 +238,7 @@ def _check_paged_decode_graph(dtype, backend, block_size, rswa, high_cache):
             cached_summaries=cached_summaries,
         )
 
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         decode()

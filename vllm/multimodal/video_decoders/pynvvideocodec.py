@@ -269,7 +269,7 @@ class PyNvVideoCodecDecoderSlot:
             use_device_memory=True,
             need_scanned_stream_metadata=True,
             gpu_id=device_index,
-            cuda_stream=self.stream.cuda_stream,
+            cuda_stream=self.stream.native_handle,
             decoder_cache_size=PYNVVIDEOCODEC_DECODER_CACHE_SIZE,
             max_width=max_width,
             max_height=max_height,
@@ -342,7 +342,7 @@ class PyNvVideoCodecVideoBackendMixin:
     def _create_decoder_slot(cls) -> PyNvVideoCodecDecoderSlot:
         import torch
 
-        return PyNvVideoCodecDecoderSlot(torch.cuda.Stream(device=cls._DEVICE_INDEX))
+        return PyNvVideoCodecDecoderSlot(torch.Stream(device=cls._DEVICE_INDEX))
 
     @classmethod
     def _configure_decoder_slots(cls, hw_decoders: object) -> None:

@@ -385,7 +385,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         vllm_config: VllmConfig,
         prefix: str,
         topk_indices_buffer: torch.Tensor | None = None,
-        aux_stream_list: list[torch.cuda.Stream] | None = None,
+        aux_stream_list: list[torch.Stream] | None = None,
         candidate_block_buffer: torch.Tensor | None = None,
     ) -> None:
         super().__init__()

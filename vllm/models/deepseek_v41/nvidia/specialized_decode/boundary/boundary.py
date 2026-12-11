@@ -80,7 +80,7 @@ class Boundaries:
     """
 
     def __init__(
-        self, all_reduce: "BoundaryAllReduce", mhc_stream: torch.cuda.Stream
+        self, all_reduce: "BoundaryAllReduce", mhc_stream: torch.Stream
     ) -> None:
         self.all_reduce = all_reduce
         self.mhc_stream = mhc_stream

@@ -657,7 +657,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.reset_mm_cache()
 
     @functools.cached_property
-    def main_stream(self) -> torch.cuda.Stream:
+    def main_stream(self) -> torch.Stream:
         # Cache the current CUDA stream to avoid lookup overhead.
         return torch.cuda.current_stream(self.device)
 

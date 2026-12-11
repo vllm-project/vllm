@@ -281,7 +281,7 @@ class SpecializedDecode:
             if kind in DEP_KINDS:
                 self.attention[layer.layer_idx] = providers[kind](layer, self)
             if layer.is_moe_layer and dep_moe_supported(layer.mlp):
-                side = side or torch.cuda.Stream()
+                side = side or torch.Stream()
                 moe = DepMoe(layer.mlp, self.wide, side)
                 self.wide_moe[layer.layer_idx] = moe
 

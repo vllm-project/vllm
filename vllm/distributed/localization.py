@@ -37,7 +37,7 @@ class LocalizedResources:
     num_split: int = field(repr=False)
     # Keep contexts alive: streams hold weak references and are destroyed with them.
     contexts: list[Any] = field(repr=False)
-    streams: list[torch.cuda.Stream] = field(repr=False)
+    streams: list[torch.Stream] = field(repr=False)
     pools: list[Any | None] = field(repr=False)  # None where no allocator is needed
     sm_per_resource: list[int] = field(default_factory=list, repr=False)
 
@@ -46,12 +46,12 @@ class LocalizedResources:
         return len(self.streams)
 
     @property
-    def split_streams(self) -> list[torch.cuda.Stream]:
+    def split_streams(self) -> list[torch.Stream]:
         """Compute streams in shard order, excluding the auxiliary memset stream."""
         return self.streams[: self.num_split]
 
     @property
-    def aux_stream(self) -> torch.cuda.Stream | None:
+    def aux_stream(self) -> torch.Stream | None:
         """The auxiliary stream, if present."""
         return (
             self.streams[self.num_split]
@@ -237,7 +237,7 @@ def maybe_init_localized_resources(
             remainder
         )
         if aux_stream is None:
-            aux_stream = torch.cuda.Stream(device=idx)
+            aux_stream = torch.Stream(device=idx)
             aux_ctx = None
             memset_reason = f"full-device memset stream ({memset_reason})"
             aux_sms = total_sm

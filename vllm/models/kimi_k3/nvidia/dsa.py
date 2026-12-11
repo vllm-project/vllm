@@ -445,7 +445,7 @@ class KimiK3DSAAttention(nn.Module):
         prefix: str = "",
         reduce_results: bool = True,
         topk_indices_buffer: torch.Tensor | None = None,
-        aux_stream: torch.cuda.Stream | None = None,
+        aux_stream: torch.Stream | None = None,
     ) -> None:
         super().__init__()
         if config.dsa_config is None:

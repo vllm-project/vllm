@@ -2313,9 +2313,7 @@ def test_compressor_projection_applies_lora_with_fp32_output(
                 delta = F.linear(F.linear(x, a[i]), b[i]).float()
                 expected[active, i * outputs : (i + 1) * outputs] += delta[active]
         attention = SimpleNamespace(
-            aux_stream_list=[torch.cuda.Stream(), torch.cuda.Stream()]
-            if aux_stream
-            else None,
+            aux_stream_list=[torch.Stream(), torch.Stream()] if aux_stream else None,
             ln_events=[torch.cuda.Event() for _ in range(3)],
             compressor=SimpleNamespace(fused_wkv_wgate=layer),
             indexer=None,

@@ -130,7 +130,7 @@ def worker(rank, world, tokens_list=(1, 5, 37)):
             dist.barrier()
 
         graph = torch.cuda.CUDAGraph()
-        s = torch.cuda.Stream()
+        s = torch.Stream()
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             step()

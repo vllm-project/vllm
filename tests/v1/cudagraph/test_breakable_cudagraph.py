@@ -114,7 +114,7 @@ def cuda_capture_stream():
     from vllm.utils.torch_utils import _current_stream_tls
 
     prev_stream = getattr(_current_stream_tls, "value", None)
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     with torch.cuda.stream(stream):
         yield stream
     torch.cuda.current_stream().wait_stream(stream)
@@ -576,7 +576,7 @@ def test_eager_attention_inside_multistream_overlap(cuda_capture_stream):
 
     x = torch.zeros(1024, device=DEVICE_TYPE)
     output = torch.empty_like(x)
-    aux_stream = torch.cuda.Stream()
+    aux_stream = torch.Stream()
     main_event = torch.cuda.Event()
     aux_event = torch.cuda.Event()
 

@@ -63,7 +63,7 @@ def get_memory_info(*args: Any, **kwargs: Any) -> tuple[int, int]:
 torch.Event = _EventPlaceholder
 torch.Stream = _StreamPlaceholder
 torch.cuda.Event = _EventPlaceholder
-torch.cuda.Stream = _StreamPlaceholder
+torch.cuda.Stream = _StreamPlaceholder  # noqa: TID251
 torch.cuda.set_stream = noop
 torch.cuda.current_stream = lambda *args, **kwargs: _StreamPlaceholder()
 torch.cuda.stream = lambda *args, **kwargs: _StreamPlaceholder()

@@ -377,7 +377,7 @@ def test_kda_skinny_gemms_sm90_cuda_graph(num_tokens: int) -> None:
     gemm.run_k(gemm.run_n(hidden_states, f_ab_weight), f_b_weight)
     torch.accelerator.synchronize()
 
-    capture_stream = torch.cuda.Stream()
+    capture_stream = torch.Stream()
     capture_stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=capture_stream):
@@ -1506,7 +1506,7 @@ def test_kda_projection_overlap_cuda_graph(num_tokens: int) -> None:
     hidden_states = torch.randn(num_tokens, 7168, dtype=torch.bfloat16, device="cuda")
     packed_weight = torch.randn(6288, 7168, dtype=torch.bfloat16, device="cuda")
     f_b_weight = torch.randn(1536, 128, dtype=torch.bfloat16, device="cuda")
-    aux_stream = torch.cuda.Stream()
+    aux_stream = torch.Stream()
     events = (torch.cuda.Event(), torch.cuda.Event())
 
     k3_gemm.run_kda_projection_overlap(
@@ -1518,7 +1518,7 @@ def test_kda_projection_overlap_cuda_graph(num_tokens: int) -> None:
     )
     torch.accelerator.synchronize()
 
-    capture_stream = torch.cuda.Stream()
+    capture_stream = torch.Stream()
     capture_stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=capture_stream):

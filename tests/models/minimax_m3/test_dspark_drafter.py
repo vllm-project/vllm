@@ -347,7 +347,7 @@ def _numerics_rank(rank: int, port: int, results) -> None:
         )  # fmt: skip
         if padded:
             # the padded 10-request step replayed from a CUDA graph
-            stream = torch.cuda.Stream()
+            stream = torch.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 kernel_step(embeds, pos, slots, bt, seq)

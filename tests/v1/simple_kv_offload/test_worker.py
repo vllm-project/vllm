@@ -105,14 +105,14 @@ def _make_backend() -> tuple[DmaCopyBackend, torch.Tensor, torch.Tensor]:
             (NUM_BLOCKS, BLOCK_BYTES), dtype=torch.int8, device="cpu", pin_memory=True
         )
     }
-    low_pri, _ = torch.cuda.Stream.priority_range()
+    low_pri, _ = torch.cuda.Stream.priority_range()  # noqa: TID251
     backend = DmaCopyBackend()
     backend.init(
         gpu,
         cpu,
         gpu["k"].device,
-        torch.cuda.Stream(priority=low_pri),
-        torch.cuda.Stream(priority=low_pri),
+        torch.cuda.Stream(priority=low_pri),  # noqa: TID251
+        torch.cuda.Stream(priority=low_pri),  # noqa: TID251
     )
     return backend, gpu["k"], cpu["k"]
 
@@ -148,9 +148,7 @@ def active_cpu_offload_connector(dist_init):
     worker = connector.worker_handler
     assert worker is not None
     try:
-        active = ActiveKVConnector(
-            config, cache_config, {"k": gpu}, torch.cuda.Stream()
-        )
+        active = ActiveKVConnector(config, cache_config, {"k": gpu}, torch.Stream())
         assert worker.cpu_kv_caches is not None
         yield active, connector, gpu, worker.cpu_kv_caches["k"]
     finally:
@@ -251,7 +249,7 @@ def _drive_store(
     happens-before edge.
     """
     block_ids = list(range(gpu.shape[0]))
-    compute_stream = torch.cuda.Stream()
+    compute_stream = torch.Stream()
     corrupt = 0
     for it in range(ITERS):
         val = (it % 126) + 1  # 1..126; distinct from the zero-initialized pool
@@ -367,7 +365,7 @@ def test_build_params_src_access_order():
     """build_params defaults to ANY and honors an explicit STREAM override."""
     gpu = {"k": torch.zeros((4, 64), dtype=torch.int8, device="cuda")}
     cpu = {"k": torch.zeros((4, 64), dtype=torch.int8, device="cpu")}
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
 
     default = build_params(gpu, cpu, stream)
     assert default.attrs.srcAccessOrder == CU_MEMCPY_SRC_ACCESS_ORDER_ANY
@@ -832,8 +830,8 @@ def test_disk_backend_alignment_only_required_for_direct_io(
         backend.init(
             gpu,
             gpu["k"].device,
-            torch.cuda.Stream(),
-            torch.cuda.Stream(),
+            torch.Stream(),
+            torch.Stream(),
             str(disk_path),
             num_blocks,
             block_bytes,

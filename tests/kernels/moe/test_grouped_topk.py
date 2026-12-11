@@ -189,7 +189,7 @@ def test_grouped_topk_padding_changes_on_graph_replay(
         )
 
     baseline_weights, baseline_ids = route(None)
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         route(padding)

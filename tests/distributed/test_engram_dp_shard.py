@@ -373,7 +373,7 @@ def _check_pool_tables(store_dir: str):
         expected = _reference(weight.cuda(), scale.cuda(), ids)
         torch.testing.assert_close(table(ids), expected, atol=0, rtol=0)
         # Replays carry no host state: each one fetches the ids now in `static`.
-        static, stream = ids.clone(), torch.cuda.Stream()
+        static, stream = ids.clone(), torch.Stream()
         with torch.cuda.stream(stream):
             table(static)
         graph = torch.cuda.CUDAGraph()
@@ -543,7 +543,7 @@ def _check_fp8_batch(vllm_config):
             batch.prepare_embeddings(ids)
             check(ids)
             for capture in ("full", "breakable") if len(set(counts)) == 1 else ():
-                warmup = torch.cuda.Stream()
+                warmup = torch.Stream()
                 warmup.wait_stream(torch.cuda.current_stream())
                 if capture == "full":
                     graph = torch.cuda.CUDAGraph()
@@ -1123,7 +1123,7 @@ def _check_prefetch_replay(
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(engram_ops, "engram_gathered_num_tokens", lambda: 8)
-        warmup = torch.cuda.Stream()
+        warmup = torch.Stream()
         warmup.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(warmup):
             step()

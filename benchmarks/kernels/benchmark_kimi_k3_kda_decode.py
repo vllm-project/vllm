@@ -40,7 +40,7 @@ def _bench(fn) -> float:
 
 def _bench_graph_layers(calls: list) -> float:
     """Per-layer milliseconds for a graph holding one call per KDA layer."""
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for call in calls[:3]:
@@ -65,7 +65,7 @@ def _bench_graph(fn, repeats: int = NUM_KDA_LAYERS) -> float:
     per KDA layer) because a one-call graph is swamped by the ~19 us HIP
     graph-launch overhead, which a real 93-layer graph amortises away.
     """
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):

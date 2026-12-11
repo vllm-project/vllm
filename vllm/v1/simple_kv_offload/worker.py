@@ -63,8 +63,8 @@ class SimpleCPUOffloadWorker:
         self.num_cpu_blocks: int = 0
 
         # CUDA streams for the async transfers
-        self.load_stream: torch.cuda.Stream | None = None
-        self.store_stream: torch.cuda.Stream | None = None
+        self.load_stream: torch.Stream | None = None
+        self.store_stream: torch.Stream | None = None
 
         self._backend: DmaCopyBackend | DiskBackend | None = None
         self._pinned_host_ranges: list[torch.Tensor] = []
@@ -180,9 +180,9 @@ class SimpleCPUOffloadWorker:
         )
 
         # Use lowest priority so KV cache I/O yields to compute streams.
-        low_pri, _ = torch.cuda.Stream.priority_range()
-        self.load_stream = torch.cuda.Stream(priority=low_pri)
-        self.store_stream = torch.cuda.Stream(priority=low_pri)
+        low_pri, _ = torch.cuda.Stream.priority_range()  # noqa: TID251
+        self.load_stream = torch.cuda.Stream(priority=low_pri)  # noqa: TID251
+        self.store_stream = torch.cuda.Stream(priority=low_pri)  # noqa: TID251
 
         self.gpu_kv_caches = unique_gpu_caches
 

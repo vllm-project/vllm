@@ -1308,7 +1308,7 @@ class RocmPlatform(Platform):
     @classmethod
     def enable_multi_stream_overlap(
         cls,
-        aux_stream_list: list[torch.cuda.Stream] | None,
+        aux_stream_list: list[torch.Stream] | None,
         attn_metadata: object,
     ) -> bool:
         """ROCm multi-stream gates: streams and capture region.
@@ -1330,7 +1330,7 @@ class RocmPlatform(Platform):
     def prepare_ubatch_streams(
         cls,
         device: torch.device,
-        streams: tuple[torch.cuda.Stream, ...],
+        streams: tuple[torch.Stream, ...],
         num_threads: int,
     ) -> None:
         """Fill torch's hipBLASLt handle pool for the microbatch threads.

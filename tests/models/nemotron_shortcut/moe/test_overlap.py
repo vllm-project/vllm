@@ -105,7 +105,7 @@ def _inputs(moe):
 
 
 def _warm_up(moe, routed, shared):
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         _forward(moe, routed, shared)

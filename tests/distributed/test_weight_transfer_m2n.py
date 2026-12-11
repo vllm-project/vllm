@@ -1886,7 +1886,7 @@ def _plan_worker(master_port, trainers, workers, rank, all_direct, partitioned):
     model = _PlanModel(workers, rank, device, all_direct, fallbacks)
     _record_model(model, _plan_weights(0, device, all_direct).items())
     value = torch.arange(4, device=device, dtype=torch.float32).view(4, 1)
-    stream = torch.cuda.Stream()
+    stream = torch.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         for _ in range(3):

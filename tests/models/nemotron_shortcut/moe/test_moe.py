@@ -211,7 +211,7 @@ def test_graph_replay_routes_the_new_inputs(compiled):
     # max_num_batched_tokens).
     routed = torch.randn(48, 32, device="cuda")
     shared = torch.randn_like(routed)
-    warmup = torch.cuda.Stream()
+    warmup = torch.Stream()
     warmup.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(warmup):
         for _ in range(3):

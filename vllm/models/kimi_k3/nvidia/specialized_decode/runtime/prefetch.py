@@ -158,7 +158,7 @@ class PrefetchController:
 
     def __init__(self, runtime, layers, packed):
         self.device, tp = runtime.device, runtime.tp
-        self.stream = torch.cuda.Stream(device=self.device)
+        self.stream = torch.cuda.Stream(device=self.device)  # noqa: TID251
         self.events, self.pending, self.tables = {}, False, {}
         self.ahead_tables: dict[tuple[int, int], torch.Tensor] = {}
         urgent = partial(PreparedWeightRanges, carveout=100, priority=True)

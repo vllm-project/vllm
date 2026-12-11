@@ -121,8 +121,8 @@ def test_copy_is_ordered_after_checksums_for_any_reader():
     thread does) reads complete values even while the main stream is busy."""
     logical = _logical_kv(heads=2)
     worker = _worker(_config(_group(_spec(2))), {_name(0): _cache(logical)})
-    main_stream = torch.cuda.Stream()
-    copy_stream = torch.cuda.Stream()
+    main_stream = torch.Stream()
+    copy_stream = torch.Stream()
     torch.cuda.set_stream(main_stream)
     try:
         torch.cuda._sleep(200_000_000)
@@ -156,8 +156,8 @@ def test_copy_survives_dropping_the_device_checksums():
     main-stream work must not reuse their memory before the copy reads it."""
     logical = _logical_kv(heads=2)
     worker = _worker(_config(_group(_spec(2))), {_name(0): _cache(logical)})
-    main_stream = torch.cuda.Stream()
-    copy_stream = torch.cuda.Stream()
+    main_stream = torch.Stream()
+    copy_stream = torch.Stream()
     torch.cuda.set_stream(main_stream)
     try:
         worker.bind(KVChecksumScheduled(reqs_to_send={"req": BLOCKS}))
@@ -187,8 +187,8 @@ def test_sampled_output_carries_kv_checksums():
     loads, queued after the sampled tokens' copy, reach the sampled output."""
     logical = _logical_kv(heads=2)
     worker = _worker(_config(_group(_spec(2))), {_name(0): _cache(logical)})
-    main_stream = torch.cuda.Stream()
-    copy_stream = torch.cuda.Stream()
+    main_stream = torch.Stream()
+    copy_stream = torch.Stream()
     torch.cuda.set_stream(main_stream)
     try:
         torch.cuda._sleep(200_000_000)

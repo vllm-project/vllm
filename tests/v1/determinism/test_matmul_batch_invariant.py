@@ -269,7 +269,7 @@ def test_bmm_graph_replay_preserves_tile_invariance(dtype):
         x = rows[:, :m].clone()
         x[:, -1] = needle
         out = torch.empty(16, m, 128, device=DEVICE_TYPE, dtype=dtype)
-        stream = torch.cuda.Stream()
+        stream = torch.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             for _ in range(3):

@@ -186,7 +186,7 @@ def test_fused_markov_cuda_graph():
     R, k, vocab = 6, 4, 32768
     spec, model, hh = _setup(R, k, vocab, 256, torch.bfloat16, True, False, max_reqs=8)
     assert markov.sample_sequential(spec, model, R, hh)  # warmup (eager)
-    s = torch.cuda.Stream()
+    s = torch.Stream()
     s.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(s), torch.cuda.graph(graph):
@@ -228,7 +228,7 @@ def test_fused_markov_precomputed_noise_bit_equal(R, k, monkeypatch):
         fused = next(iter(markov._FUSED.values()))
         assert (fused.noise is not None) == (rows > 0)
         eager = spec.draft_tokens.clone(), spec.draft_logits.values.clone()
-        s = torch.cuda.Stream()
+        s = torch.Stream()
         s.wait_stream(torch.cuda.current_stream())
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.stream(s), torch.cuda.graph(graph):
@@ -330,7 +330,7 @@ def test_draft_gemm_matches_reference(n, k, m):
     assert gemm.kind(m) == ("warp" if eligible else "cublas")
     # Graph replay with new activations.
     graph = torch.cuda.CUDAGraph()
-    s = torch.cuda.Stream()
+    s = torch.Stream()
     s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s), torch.cuda.graph(graph):
         gemm.run(x, out)

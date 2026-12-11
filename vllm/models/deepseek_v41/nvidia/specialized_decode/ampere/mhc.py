@@ -1585,7 +1585,7 @@ def mhc_coefficients(
     hc_post_mult_value: float,
     sinkhorn_repeat: int,
     *,
-    stream: torch.cuda.Stream | None = None,
+    stream: torch.Stream | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """`reference.mhc_coefficients` on the GPU: the post-, comb- and
     pre-mix `[rows, 4]`, `[rows, 4, 4]`, `[rows, 4]` (FP32).
@@ -1626,7 +1626,7 @@ def mhc_coefficients(
     cu_stream = current_cu_stream()
     if stream is not None:
         stream.wait_stream(torch.cuda.current_stream())
-        cu_stream = cuda.CUstream(stream.cuda_stream)
+        cu_stream = cuda.CUstream(stream.native_handle)
         # The caching allocator must not hand these to the current stream
         # before the side stream is done with them.
         for tensor in (x, residual, post_mix, comb_mix, partials):
@@ -1679,7 +1679,7 @@ def mhc_post_pre(
     norm_eps: float,
     capture_aux: bool = False,
     *,
-    stream: torch.cuda.Stream | None = None,
+    stream: torch.Stream | None = None,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
@@ -1733,7 +1733,7 @@ def mhc_pre(
     norm_weight: torch.Tensor,
     norm_eps: float,
     *,
-    stream: torch.cuda.Stream | None = None,
+    stream: torch.Stream | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """A boundary without a sublayer output to add: the coefficients of
     `residual` (or of the one-row projection input `x`) and its collapse

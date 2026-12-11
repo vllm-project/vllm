@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from vllm.models.deepseek_v41.amd.model import DeepseekV4DecoderLayer
 
 
-def _side_streams(attn) -> list[torch.cuda.Stream] | None:
+def _side_streams(attn) -> list[torch.Stream] | None:
     """The layer's side streams during a graph capture; only the MXFP4 indexer
     forks."""
     streams = getattr(attn, "aux_stream_list", None)

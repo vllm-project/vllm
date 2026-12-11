@@ -683,7 +683,7 @@ def test_save_survives_encoder_cache_free_before_copy_runs(make_worker):
         (len(block_ids), _HIDDEN_DIM), dtype=_DTYPE, device=DEVICE_TYPE
     )
     reused = overwrite.data_ptr() == saved_ptr
-    other_stream = torch.cuda.Stream()
+    other_stream = torch.Stream()
     with torch.cuda.stream(other_stream):
         overwrite.fill_(-1.0)
     other_stream.synchronize()

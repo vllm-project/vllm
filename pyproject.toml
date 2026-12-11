@@ -69,8 +69,9 @@ include = ["vllm*"]
 "vllm/distributed/weight_transfer/ipc_engine.py" = ["TID251"]
 "vllm/distributed/weight_transfer/sharded_rdt_engine.py" = ["TID251"]
 "tests/distributed/test_packed_tensor.py" = ["TID251"]
-# Wraps the torch.cuda synchronization APIs.
+# Wraps and tests the torch.cuda synchronization APIs.
 "vllm/v1/conf_compute_utils.py" = ["TID251"]
+"tests/v1/worker/test_conf_compute_streams.py" = ["TID251"]
 
 [tool.ruff.lint]
 select = [
@@ -114,6 +115,7 @@ ignore = [
 ignore-var-parameters = true
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
+"torch.cuda.Stream".msg = "Use torch.Stream()."
 "torch.cuda.current_device".msg = "Use torch.accelerator.current_device_index()."
 "torch.cuda.device".msg = "Use torch.accelerator.device_index()."
 "torch.cuda.device_count".msg = "Use torch.accelerator.device_count()."

@@ -373,12 +373,12 @@ class DeepseekV4DecoderLayer(nn.Module):
         vllm_config,
         prefix,
         topk_indices_buffer: torch.Tensor | None = None,
-        aux_stream_list: list[torch.cuda.Stream] | None = None,
+        aux_stream_list: list[torch.Stream] | None = None,
         candidate_block_buffer: torch.Tensor | None = None,
         engram_layout: EngramLayout | None = None,
-        engram_prefetch_stream: torch.cuda.Stream | None = None,
+        engram_prefetch_stream: torch.Stream | None = None,
         run_gemm_rs: bool = False,
-        mhc_stream: torch.cuda.Stream | None = None,
+        mhc_stream: torch.Stream | None = None,
         fuse_mhc_all_reduce: bool = False,
     ):
         super().__init__()
@@ -914,11 +914,15 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # DeepseekV4Attention._run_parallel_input_projections
         # (compressor kv_score, indexer.weights_proj). fused_wqa_wkv stays on
         # the default stream.
-        aux_stream_list = [torch.cuda.Stream() for _ in range(3)]
+        aux_stream_list = [torch.Stream() for _ in range(3)]
         # Keep mHC independent of the streams used inside attention.
         mhc_overlap = supports_mhc_overlap(vllm_config)
         ampere_mhc_overlap = supports_ampere_mhc_overlap(vllm_config)
-        mhc_stream = torch.cuda.Stream() if mhc_overlap or ampere_mhc_overlap else None
+        mhc_stream = (
+            torch.cuda.Stream()  # noqa: TID251
+            if mhc_overlap or ampere_mhc_overlap
+            else None
+        )
         # SM100's overlap path and SM90's SM80-kernel boundaries (which
         # supports_mhc_all_reduce tells apart) fuse the all-reduce; SM80's
         # boundaries take it with their own two-shot kernel.
@@ -983,7 +987,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         engram_config = vllm_config.engram_config
         self.vllm_config = vllm_config
         engram_prefetch_stream = (
-            torch.cuda.Stream()
+            torch.Stream()
             if self.engram_layout is not None
             and engram_config is not None
             and engram_config.cpu_offload

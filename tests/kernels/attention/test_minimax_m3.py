@@ -2537,7 +2537,7 @@ def test_decode_index_score_cutedsl_correctness(
         # Concurrent stores expose shared-memory reuse before ldmatrix reads finish.
         quiet = score.clone()
         noise = torch.zeros(1 << 26, device="cuda")
-        side = torch.cuda.Stream()
+        side = torch.Stream()
         side.wait_stream(torch.cuda.current_stream())
         try:
             for _ in range(20):

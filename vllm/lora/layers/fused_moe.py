@@ -124,7 +124,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         return unpadded
 
     def _init_lora_stream_context(self) -> None:
-        self._lora_stream: torch.cuda.Stream | None = None
+        self._lora_stream: torch.Stream | None = None
         self._events: tuple[torch.cuda.Event, ...] | None = None
         if not self._enable_aux_cuda_stream:
             return
