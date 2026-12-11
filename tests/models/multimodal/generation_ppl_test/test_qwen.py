@@ -6,7 +6,7 @@ import pytest
 from tests.models.utils import GenerateModelInfo
 from tests.utils import large_gpu_mark
 
-from .ppl_utils import vqa_ppl_test
+from .ppl_utils import PPL_TOL, vqa_ppl_test
 
 # <|vision_start|> and <|vision_end|> are image layout tokens.
 MODELS = [
@@ -105,6 +105,12 @@ MODELS = [
 ]
 
 
+# AITER RMSNorm normalizes the unrounded fp32 residual sum and rounds once after
+# the weight. Inductor does the same when it inlines the native op, but inside
+# an opaque custom op it drifts from HF, and this model drifts the furthest.
+AITER_ON_PPL_TOL = {"Qwen/Qwen2.5-VL-3B-Instruct": 0.0125}
+
+
 def _pixel_factor(factor: int):
     """`factor = patch_size * merge_size` for Qwen models"""
     return {"min_pixels": factor**2, "max_pixels": 1280 * factor**2}
@@ -121,9 +127,11 @@ def test_ppl(
     mm_device_do_normalize: bool,
     aiter_config: str,
 ):
+    tol = PPL_TOL
     if aiter_config == "aiter_on":
+        tol = AITER_ON_PPL_TOL.get(model_info.name, PPL_TOL)
         # AITER RMSNorm rounds once, unlike HF; keep Inductor's bf16 casts so
-        # the surrounding ops round like HF (see ROCm/aiter#2236).
+        # the surrounding ops round like HF.
         extra_kwargs = {
             **extra_kwargs,
             "compilation_config": {
@@ -139,4 +147,5 @@ def test_ppl(
             **extra_kwargs,
         },
         mm_processor_kwargs=_pixel_factor(factor),
+        tol=tol,
     )
