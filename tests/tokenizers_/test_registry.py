@@ -185,7 +185,7 @@ def test_tokenizer_only_dir_loads_without_config_parse_errors(
 
     tokenizer = get_tokenizer(tmp_path)
 
-    assert tokenizer.unk_token == "[UNK]"
+    assert tokenizer.get_vocab() == {"[UNK]": 0}
     assert [r for r in caplog_vllm.records if r.levelno >= logging.ERROR] == []
 
 
