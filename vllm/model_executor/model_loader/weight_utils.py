@@ -1324,6 +1324,20 @@ def runai_safetensors_weights_iterator(
             yield name, tensor if owned else tensor.clone()
 
 
+def _new_nccl_communicator_unsafe() -> bool:
+    """Whether creating an NCCL communicator now would fail to register
+    memory: the cumem allocator unmaps trimmed pool segments behind PyTorch's
+    caching allocator, which still lists them, and PyTorch's NCCL memory hook
+    registers every listed private-pool segment with each new communicator.
+    On PyTorch builds without pytorch/pytorch#208902 that failure aborts the
+    process inside the split instead of raising."""
+    try:
+        from vllm.device_allocator.cumem import CuMemAllocator
+    except Exception:  # cumem allocator unavailable on this platform
+        return False
+    return CuMemAllocator.released_behind_caching_allocator
+
+
 @contextmanager
 def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None]:
     # Single-rank loading needs no collectives. Other pipeline stages do not
@@ -1331,6 +1345,17 @@ def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None
     # would hang.
     if world_size == 1 or in_single_pp_stage():
         yield SingleGroup()
+        return
+
+    if _new_nccl_communicator_unsafe():
+        # Load through WORLD, as before #72573: it keeps NCCL's P2P buffers
+        # for the life of the process, but a new communicator cannot register
+        # the segments the cumem allocator has already unmapped.
+        logger.info_once(
+            "fastsafetensors: loading over WORLD because the cumem allocator "
+            "released memory that PyTorch's NCCL memory hook still lists."
+        )
+        yield torch.distributed.group.WORLD
         return
 
     pg = torch.distributed.new_group(

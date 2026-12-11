@@ -92,6 +92,12 @@ class CuMemAllocator:
     """
 
     instance: "CuMemAllocator | None" = None
+    # True once `_trim` has unmapped a segment that PyTorch's caching
+    # allocator still lists. PyTorch's NCCL memory hook registers every
+    # private-pool segment it lists with each new NCCL communicator, so after
+    # this a communicator created in this process fails to register the
+    # unmapped segment (CUDA_ERROR_NOT_FOUND).
+    released_behind_caching_allocator: bool = False
     default_tag: str = "default"
 
     @staticmethod
@@ -461,13 +467,19 @@ class CuMemAllocator:
                 set_alloc_conf(prev_conf)
 
     def _trim(self, pool: Any) -> None:
-        """Release free segments of a pool that is never allocated from again."""
+        """Release free segments of a pool that is never allocated from again.
+
+        The segments are unmapped behind the caching allocator's back
+        (pytorch/pytorch#145168), so PyTorch keeps listing them; see
+        `released_behind_caching_allocator`.
+        """
         for allocation in pool.snapshot():
             data = self.pointer_to_data.get(allocation["address"])
             if allocation["allocated_size"] == 0 and data and not data.is_asleep:
                 self._unmap_and_release(
                     self._python_free_callback(allocation["address"])
                 )
+                CuMemAllocator.released_behind_caching_allocator = True
 
     @contextmanager
     def cudagraph_pool(self) -> Generator[tuple[int, int]]:
