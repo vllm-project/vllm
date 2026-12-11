@@ -14,6 +14,9 @@ from vllm.multimodal.utils import encode_image_url
 MODEL = "kakaocorp/kanana-2-v-decide-3b-2611"
 REVISION = "12820d654ed9789a0f7f48daeee1703c3483c464"
 ATOL = 0.02
+pytestmark = pytest.mark.skip_rust_frontend(
+    "the Rust frontend has no pooling endpoints and only takes NextTokenStrategy"
+)
 TEXT = {
     "state": (
         "The order arrived damaged yesterday. The customer has a receipt and "
