@@ -250,26 +250,25 @@ class CPUOffloadingSpec(OffloadingSpec):
         """Return the label names CPUOffloadingManager.config_info() fills."""
         return CPUOffloadingInfo.config_info_keys()
 
+    def _cpu_manager_kwargs(self) -> dict[str, Any]:
+        """CPUOffloadingManager arguments derived from extra_config."""
+        return {
+            "cache_policy": self.eviction_policy,
+            "cache_policy_module_path": self.cache_policy_module_path,
+            "enable_events": self.kv_events_config.enable_kv_cache_events,
+            # How many times a chunk must be offered before it is eligible
+            # for offloading. Values < 2 disable filtering (0 is the default).
+            "store_threshold": int(self.extra_config.get("store_threshold", 0)),
+            # Maximum entries in the internal tracker's LRU table.
+            "max_tracker_size": int(self.extra_config.get("max_tracker_size", 64_000)),
+            "info": self.cpu_info,
+        }
+
     @override
     def get_manager(self) -> OffloadingManager:
         if not self._manager:
-            # store_threshold: how many times a chunk must be offered for
-            # storage before it is eligible for CPU offloading.  Values < 2
-            # disable filtering (a threshold of 1 equals no filter; 0 is the
-            # default).
-            store_threshold = int(self.extra_config.get("store_threshold", 0))
-
-            # Maximum entries in the internal tracker's LRU table.
-            max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
-
             self._manager = CPUOffloadingManager(
-                num_chunks=self.num_chunks,
-                cache_policy=self.eviction_policy,
-                cache_policy_module_path=self.cache_policy_module_path,
-                enable_events=self.kv_events_config.enable_kv_cache_events,
-                store_threshold=store_threshold,
-                max_tracker_size=max_tracker_size,
-                info=self.cpu_info,
+                num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
             )
         return self._manager
 
