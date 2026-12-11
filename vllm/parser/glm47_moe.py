@@ -292,6 +292,7 @@ def glm47_moe_config(thinking: bool = True) -> ParserEngineConfig:
         arg_converter=_glm47_arg_converter,
         arg_structural_chars=frozenset(">"),
         arg_value_extender=_glm47_arg_value_extender,
+        stream_json_arg_values=True,
         stream_arg_deltas=True,
         tool_args_json=False,
         validate_tool_names=True,

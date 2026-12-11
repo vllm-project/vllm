@@ -498,6 +498,11 @@ Supported models:
 
 Flags: `--tool-call-parser glm47`
 
+Object and array arguments stream as the model generates them. Once a container
+has started streaming, malformed or incomplete JSON ends the stream with an
+error. A repeated argument that changes an already streamed container also
+ends the stream with an error. Discard partial tool calls on a stream error.
+
 ### FunctionGemma Models (`functiongemma`)
 
 Google's FunctionGemma is a lightweight (270M parameter) model specifically designed for function calling.
