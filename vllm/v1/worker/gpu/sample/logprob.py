@@ -77,8 +77,9 @@ def _ranks_kernel(
     n = 0
     for i in range(0, vocab_size, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
-        logits = tl.load(row_ptr + block, mask=block < vocab_size, other=float("-inf"))
-        n += tl.sum((logits >= x).to(tl.int32))
+        mask = block < vocab_size
+        logits = tl.load(row_ptr + block, mask=mask, other=float("-inf"))
+        n += tl.sum(((logits >= x) & mask).to(tl.int32))
     tl.store(output_ptr + req_idx, n)
 
 
