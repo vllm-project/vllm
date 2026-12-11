@@ -135,15 +135,14 @@ def test_zen_cpu_moe_convert_emits_kernel_scales():
     E = 3
     codes = _random_codes(E, N)
     e8m0 = torch.randint(118, 136, (E, N, K // 32), dtype=torch.uint8)
-    _, _, w13_scale, _, _, _ = (
-        mxfp4_oracle.convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
-            mxfp4_backend=mxfp4_oracle.Mxfp4MoeBackend.ZEN_CPU,
-            layer=torch.nn.Module(),
-            w13_weight=codes,
-            w2_weight=codes,
-            w13_weight_scale=e8m0,
-            w2_weight_scale=e8m0,
-        )
+    _, _, w13_scale, _, _, _ = mxfp4_oracle.convert_weight_to_mxfp4_moe_kernel_format(
+        mxfp4_backend=mxfp4_oracle.Mxfp4MoeBackend.ZEN_CPU,
+        experts_cls=ZentorchExpertsMxfp4,
+        layer=torch.nn.Module(),
+        w13_weight=codes,
+        w2_weight=codes,
+        w13_weight_scale=e8m0,
+        w2_weight_scale=e8m0,
     )
     _check_e8m0_group_scale(w13_scale, e8m0, codes)
 

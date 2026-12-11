@@ -1669,21 +1669,6 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             w13_bias,
             w2_bias,
         )
-    elif mxfp4_backend == Mxfp4MoeBackend.ZEN_CPU:
-        from vllm.model_executor.kernels.linear.zentorch_utils import (
-            w4_group_scale_from_e8m0,
-        )
-
-        w13_bias_out = None if w13_bias is None else w13_bias.data.to(torch.bfloat16)
-        w2_bias_out = None if w2_bias is None else w2_bias.data.to(torch.bfloat16)
-        return (
-            w13_weight.data.contiguous(),
-            w2_weight.data.contiguous(),
-            w4_group_scale_from_e8m0(w13_weight_scale.data),
-            w4_group_scale_from_e8m0(w2_weight_scale.data),
-            w13_bias_out,
-            w2_bias_out,
-        )
     elif mxfp4_backend == Mxfp4MoeBackend.CPU:
         from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
             prepare_mxfp4_moe_layer_for_cpu,
@@ -1830,7 +1815,6 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
         Mxfp4MoeBackend.AITER_MXFP4_FP8,
-        Mxfp4MoeBackend.ZEN_CPU,
     ):
         return convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             mxfp4_backend=mxfp4_backend,

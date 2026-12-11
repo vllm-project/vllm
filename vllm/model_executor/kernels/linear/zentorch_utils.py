@@ -25,8 +25,8 @@ __all__ = [
     "_ZENTORCH_MOE_ACTIVATIONS",
 ]
 
-# Shape gates the W4A8 custom kernel enforces. ZenDNN serves a layer it refuses
-# from an int8 copy of the weight, so reject it at load to keep weights 4-bit.
+# Shape gates ZenDNN's E2M1 kernel enforces. No other ZenDNN backend reads E2M1,
+# so a refused layer would fail on its first forward; reject it at load instead.
 _W4_K_OCTET = 8
 _W4_MIN_PACK_NR = 32
 
@@ -92,7 +92,7 @@ def w4_group_linear(
     x: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run an E2M1 linear through zentorch's dynamic-quant (DA8W4) linear."""
+    """Run an E2M1 linear through zentorch's dynamic-quant linear."""
     # The kernel takes only bf16, and the layer config carries no activation
     # dtype to gate on, so an fp16 or f32 model is served through a cast.
     if bias is not None:

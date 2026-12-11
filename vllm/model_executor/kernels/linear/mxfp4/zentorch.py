@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MXFP4 linear backed by zentorch's W4A8 custom kernel on AMD Zen CPUs.
+"""MXFP4 linear backed by ZenDNN's E2M1 kernel, through zentorch, on AMD Zen CPUs.
 
 The CPU had no MXFP4 linear kernel at all, so a dense MXFP4 checkpoint used to
 fail kernel selection outright; only the MoE experts path was served.
@@ -22,7 +22,7 @@ from .base import MxFp4LinearKernel, MxFp4LinearLayerConfig
 
 
 class ZentorchMxFp4LinearKernel(MxFp4LinearKernel):
-    """MXFP4 linear served by zentorch's W4A8 kernel, weights left four-bit.
+    """MXFP4 linear served by ZenDNN's E2M1 kernel, weights left four-bit.
 
     E2M1 codes and E8M0 exponents both go through as the checkpoint stores
     them; only the scales are transposed to the kernel's {G, N}.

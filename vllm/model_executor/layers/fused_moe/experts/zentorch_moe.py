@@ -12,6 +12,7 @@ from vllm.model_executor.kernels.linear.zentorch_utils import (
     _moe_activation_to_str,
     has_zentorch_op,
     is_zentorch_e2m1_supported,
+    w4_group_scale_from_e8m0,
 )
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -233,13 +234,37 @@ class ZentorchExpertsWNA16(ZentorchExpertsBase):
 
 
 class ZentorchExpertsMxfp4(ZentorchExpertsBase):
-    """MXFP4 monolithic MoE experts, served through the same W4A8 kernel.
+    """MXFP4 monolithic MoE experts, served by ZenDNN's E2M1 kernel.
 
     The kernel takes the E2M1 codes with their E8M0 scales as the checkpoint
     stores them, so the weights stay four-bit and are never requantized. w13
     is passed through as gpt-oss ships it, gate and up already interleaved,
     which is what the kernel's swiglu_oai expects.
     """
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        if w13_bias is not None:
+            w13_bias = w13_bias.data.to(torch.bfloat16)
+        if w2_bias is not None:
+            w2_bias = w2_bias.data.to(torch.bfloat16)
+        return (
+            w13_weight.data.contiguous(),
+            w2_weight.data.contiguous(),
+            w4_group_scale_from_e8m0(w13_weight_scale.data),
+            w4_group_scale_from_e8m0(w2_weight_scale.data),
+            w13_bias,
+            w2_bias,
+        )
 
     @staticmethod
     def _supports_quant_scheme(
