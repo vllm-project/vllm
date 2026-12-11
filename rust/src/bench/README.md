@@ -462,7 +462,7 @@ Pooling backends are non-streaming and report E2EL (end-to-end latency) only. Us
 - **TPOT** (Time per Output Token) — average time between output tokens
 - **ITL** (Inter-Token Latency) — per-token latency distribution
 - **E2EL** (End-to-End Latency) — total request latency
-- **Throughput** — requests/sec, output tokens/sec, peak output tokens/sec, total tokens/sec
+- **Throughput** — requests/sec, output tokens/sec, peak output tokens/sec (busiest one-second bucket), total tokens/sec. Peak and steady-state output throughput place each request's tokens on its streamed chunks, an equal share per chunk, since the token count only arrives at the end of the stream.
 - **Concurrency** — peak concurrent requests
 - **Goodput** — requests/sec meeting all specified SLOs (with `--goodput`)
 

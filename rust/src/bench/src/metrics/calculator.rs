@@ -22,6 +22,19 @@ fn log_failed_requests(outputs: &[RequestFuncOutput]) {
     }
 }
 
+/// Output tokens of a successful generation request.
+pub(crate) fn output_len(output: &RequestFuncOutput) -> usize {
+    if output.output_tokens > 0 {
+        output.output_tokens
+    } else {
+        // Fallback: first token + ITL entries.
+        // Python re-encodes generated_text when tokenizer is available,
+        // but with vLLM's stream_options.include_usage=true,
+        // output_tokens is always set so this path is rarely hit.
+        1 + output.itl.len()
+    }
+}
+
 /// Calculate benchmark metrics from request outputs.
 ///
 /// Mirrors Python's `calculate_metrics()` from serve.py:392-599.
@@ -44,15 +57,7 @@ pub fn calculate_metrics(
 
     for output in outputs.iter() {
         if output.success {
-            let output_len = if output.output_tokens > 0 {
-                output.output_tokens
-            } else {
-                // Fallback: first token + ITL entries.
-                // Python re-encodes generated_text when tokenizer is available,
-                // but with vLLM's stream_options.include_usage=true,
-                // output_tokens is always set so this path is rarely hit.
-                1 + output.itl.len()
-            };
+            let output_len = output_len(output);
 
             actual_output_lens.push(output_len);
             total_input += output.prompt_len;
@@ -100,20 +105,24 @@ pub fn calculate_metrics(
         let mut tokens_per_second = vec![0.0_f64; duration_seconds];
         let mut concurrent_per_second = vec![0usize; duration_seconds];
 
-        for output in &successful_outputs {
-            // Calculate token generation timestamps
-            let mut token_times = vec![output.start_time + output.ttft];
-            let mut current_time = token_times[0];
+        for (output, &output_len) in
+            outputs.iter().zip(&actual_output_lens).filter(|(o, _)| o.success)
+        {
+            // Calculate chunk arrival timestamps
+            let mut chunk_times = vec![output.start_time + output.ttft];
+            let mut current_time = chunk_times[0];
             for itl_value in &output.itl {
                 current_time += itl_value;
-                token_times.push(current_time);
+                chunk_times.push(current_time);
             }
 
-            // Add tokens to second buckets
-            for token_time in &token_times {
-                let bucket = (token_time - min_start_time) as usize;
+            // A chunk can carry several tokens (speculative decoding,
+            // --stream-interval), so spread the request's tokens over its chunks.
+            let tokens_per_chunk = output_len as f64 / chunk_times.len() as f64;
+            for chunk_time in &chunk_times {
+                let bucket = (chunk_time - min_start_time) as usize;
                 if bucket < duration_seconds {
-                    tokens_per_second[bucket] += 1.0;
+                    tokens_per_second[bucket] += tokens_per_chunk;
                 }
             }
 
@@ -614,5 +623,27 @@ mod tests {
         assert_eq!(metrics.per_turn.len(), 2);
         assert_eq!(metrics.per_turn[0].total_input, 500);
         assert_eq!(metrics.per_turn[1].total_input, 1200);
+    }
+
+    #[test]
+    fn test_peak_output_throughput_counts_tokens_not_chunks() {
+        // 32 tokens streamed in 4 chunks within the first second, as with
+        // --stream-interval 8. Counting chunks would report a peak of 4. The
+        // run lasts 0.5s, so the average (64 tok/s) is above the per-second peak.
+        let outputs = vec![RequestFuncOutput {
+            success: true,
+            start_time: 0.0,
+            latency: 0.5,
+            ttft: 0.1,
+            itl: vec![0.1, 0.1, 0.1],
+            output_tokens: 32,
+            prompt_len: 8,
+            ..Default::default()
+        }];
+
+        let (metrics, _) =
+            calculate_metrics(&outputs, 0.5, &[99.0], false, &GoodputConfig::default());
+
+        assert!((metrics.max_output_tokens_per_s - 32.0).abs() < 1e-9);
     }
 }
