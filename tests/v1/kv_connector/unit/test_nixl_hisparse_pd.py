@@ -426,6 +426,24 @@ def test_prefill_export_decode_import_roundtrip(
             assert torch.equal(
                 scales.view(torch.uint8).reshape(-1), expected.reshape(-1)
             )
+        before = len(host.nixl_wrapper.dlists)
+        with pytest.raises(ValueError, match="kv_cache_layout"):
+            host.add_remote_agent(
+                replace(device.hisparse_pd.local, kv_cache_layout="LBNHC"),
+                remote_tp_size=2,
+            )
+        assert len(host.nixl_wrapper.dlists) == before
+        handshake_producer(host, device.hisparse_pd.local, monkeypatch)
+        host.start_load_kv(
+            incoming(
+                pages * 64 - 4,
+                local=([3], [1], [1]),
+                remote=([1], [1], [1]),
+                engine="decoder",
+            )
+        )
+        copy_reads(host)
+        assert torch.equal(hv["core"][3], source)
     else:
         assert torch.equal(dv["core"][1], source)
     assert torch.equal(hv["core"][2], source)
@@ -505,7 +523,7 @@ def test_exact_prefix_metadata(bridge_config, exported):
     )
 
 
-@pytest.mark.parametrize("failure", ["post", "poll"])
+@pytest.mark.parametrize("failure", ["post", "poll", "conversion"])
 def test_failed_reads_drain_before_retry(peers, monkeypatch, failure):
     from vllm.utils import torch_utils
 
@@ -548,7 +566,14 @@ def test_failed_reads_drain_before_retry(peers, monkeypatch, failure):
     assert not notifications
     for handle in handles:
         states[handle] = "DONE"
-    drained = worker.get_transfer_results()
+    with monkeypatch.context() as patch:
+        if failure == "conversion":
+
+            def fail(*args, **kwargs):
+                raise MemoryError("conversion buffer")
+
+            patch.setattr(torch, "empty_like", fail)
+        drained = worker.get_transfer_results()
     assert drained.finished_recving == drained.failed_recving == {"request"}
     assert not notifications
     worker.start_load_kv(incoming())
