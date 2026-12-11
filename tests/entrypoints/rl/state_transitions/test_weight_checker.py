@@ -27,10 +27,14 @@ from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 from vllm.platforms import current_platform
 
 
-def weight_checker(url: str, action: str, baseline=None) -> requests.Response:
+def weight_checker(
+    url: str, action: str, baseline=None, randomize: bool = False
+) -> requests.Response:
     body = {"action": action}
     if baseline is not None:
         body["baseline"] = baseline
+    if randomize:
+        body["randomize"] = True
     return requests.post(f"{url}/weight_checker", json=body, timeout=300)
 
 
@@ -96,6 +100,23 @@ class TestSingleGPU:
     def test_reset_changes_weights_and_reload_restores_them(self, server_url):
         reset_reload_and_compare(server_url)
         assert ok(gen(server_url))
+
+    def test_randomized_reset_changes_every_parameter(self, server_url):
+        baseline = checksums(server_url)
+        try:
+            weight_checker(server_url, "reset", randomize=True).raise_for_status()
+            comparison = weight_checker(server_url, "compare", baseline).json()
+            assert ranks(comparison["mismatches"]) == ranks(baseline)
+        finally:
+            requests.post(
+                f"{server_url}/collective_rpc",
+                json={"method": "reload_weights"},
+                timeout=300,
+            ).raise_for_status()
+        assert weight_checker(server_url, "compare", baseline).json() == {
+            "match": True,
+            "mismatches": [],
+        }
 
 
 @pytest.mark.skipif(

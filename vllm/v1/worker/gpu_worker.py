@@ -78,6 +78,7 @@ from vllm.model_executor.model_loader.base_loader import (
 )
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
+    randomize_weights,
     zero_weights,
 )
 from vllm.model_executor.model_loader.weight_utils import (
@@ -422,8 +423,11 @@ class Worker(WorkerBase):
         digests = compute_tensor_digests(self.model_runner.get_model())
         return {prefix + name: digest for name, digest in digests.items()}
 
-    def reset_weights(self) -> None:
-        zero_weights(self.model_runner.get_model())
+    def reset_weights(self, randomize: bool = False) -> None:
+        if randomize:
+            randomize_weights(self.model_runner.get_model())
+        else:
+            zero_weights(self.model_runner.get_model())
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if (

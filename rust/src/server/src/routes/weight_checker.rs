@@ -27,6 +27,8 @@ pub(crate) struct WeightCheckerRequest {
     action: WeightCheckerAction,
     #[serde(default)]
     baseline: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    randomize: bool,
 }
 
 #[derive(Serialize)]
@@ -52,13 +54,10 @@ pub async fn weight_checker(
 ) -> Result<Json<WeightCheckerResponse>, ApiError> {
     let client = state.engine_core_client();
     if body.action == WeightCheckerAction::Reset {
+        let mut kwargs = BTreeMap::<String, JsonValue>::new();
+        kwargs.insert("randomize".to_string(), JsonValue::Bool(body.randomize));
         client
-            .collective_rpc(
-                "reset_weights",
-                None,
-                Vec::<JsonValue>::new(),
-                BTreeMap::<String, JsonValue>::new(),
-            )
+            .collective_rpc("reset_weights", None, Vec::<JsonValue>::new(), kwargs)
             .await
             .map_err(|error| utility_call_error("reset_weights", error))?;
         return Ok(Json(WeightCheckerResponse::Reset { status: "reset" }));
