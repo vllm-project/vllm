@@ -67,12 +67,34 @@ def platform_supported() -> bool:
     """Whether this platform has a benchmarked bf16x3 router path.
 
     gfx942 has a different fp32:bf16 MFMA ratio and is not yet evaluated.
+    gfx1250 serves every token count with AITER's gemm_a16w32.
     """
     if not current_platform.is_rocm():
         return False
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import on_gfx950, on_gfx1250
 
-    return on_gfx950()
+    return on_gfx950() or on_gfx1250()
+
+
+def shape_supported(num_experts: int, hidden_size: int) -> bool:
+    """Whether this path is measured for a router of this shape.
+
+    gfx1250 takes it only for shapes that AITER's gemm_a16w32 has tuned
+    gfx1250 configs for (ROCm/aiter#9569 adds 6144 x 128). Other shapes keep
+    the native fp32 router kernel, which is faster at small M on the configs
+    copied from gfx950.
+    """
+    from vllm.platforms.rocm import on_gfx1250
+
+    if not on_gfx1250():
+        return True
+    try:
+        from aiter.ops.triton.gemm.basic.gemm_a16w32 import _get_config
+
+        _, is_tuned = _get_config(1, num_experts, hidden_size)
+    except (ImportError, FileNotFoundError):
+        return False
+    return is_tuned
 
 
 def is_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -81,8 +103,12 @@ def is_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
         return False
     n, k = weight.shape
     m = x.shape[0]
+    from vllm.platforms.rocm import on_gfx950
+
+    # The torch.mm path is measured on gfx950 only.
     return (
-        m >= MIN_TOKENS
+        on_gfx950()
+        and m >= MIN_TOKENS
         and x.dtype == torch.bfloat16
         and weight.dtype == torch.float32
         and x.shape[1] == k
