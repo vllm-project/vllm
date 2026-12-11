@@ -327,7 +327,8 @@ def test_already_stored_chunk_not_evicted_during_prepare_store(eviction_policy):
 
 def test_drain_store_does_not_evict_the_requests_own_prefix():
     """A drain extends the request's stored prefix, so it must not evict that
-    prefix to make room: without it the stored suffix cannot be hit."""
+    prefix to make room: without it the stored suffix cannot be hit. It stores
+    what fits and retries the rest."""
     manager = make_cpu_manager(num_chunks=3, cache_policy="lru")
     ctx = make_req_context("drain")
 
@@ -336,14 +337,16 @@ def test_drain_store_does_not_evict_the_requests_own_prefix():
     )
     manager.complete_store(to_keys([1, 2]), ctx, trigger=StoreTrigger.ON_COMPUTE)
 
-    # One chunk is free; storing two needs an eviction, and the only
-    # evictable chunks are this request's own prefix.
-    assert (
-        manager.prepare_store(
-            to_keys([3, 4]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
-        )
-        is None
+    # One chunk is free, and the only evictable chunks are this request's own
+    # prefix.
+    output = manager.prepare_store(
+        to_keys([3, 4]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
     )
+    assert output is not None
+    assert output.keys_to_store == to_keys([3])
+    assert output.keys_to_retry == to_keys([4])
+    assert output.evicted_keys == []
+    manager.complete_store(to_keys([3]), ctx, trigger=StoreTrigger.ON_COMPUTE)
     assert manager.lookup(to_key(1), ctx) is LookupResult.HIT
     assert manager.lookup(to_key(2), ctx) is LookupResult.HIT
 
