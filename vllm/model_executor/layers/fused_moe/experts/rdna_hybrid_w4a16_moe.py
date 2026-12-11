@@ -239,11 +239,6 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
         scattered = block_size_m == 1
         device = hidden_states.device
 
-        if apply_router_weight_on_input and not use_triton:
-            # top_k == 1 here, so weighting the input is exact. The Triton
-            # path applies the weight inside the kernel instead.
-            hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
-
         num_tokens_post_padded: torch.Tensor | None = None
         if scattered and expert_map is None:
             # Decode: one slot per (token, expert), no alignment needed.
@@ -289,11 +284,10 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
                 B=w1,
                 C=gemm1_out,
                 B_scale=self.w1_scale,
-                topk_weights=topk_weights if apply_router_weight_on_input else None,
+                topk_weights=None,
                 sorted_token_ids=sorted_token_ids,
                 expert_ids=expert_ids,
                 num_tokens_post_padded=num_tokens_post_padded,
-                mul_routed_weight=apply_router_weight_on_input,
                 top_k=top_k,
                 config=self._triton_config(K, N, P),
                 compute_type=compute_type,
@@ -312,7 +306,6 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
                 sorted_token_ids=sorted_token_ids,
                 expert_ids=expert_ids,
                 num_tokens_post_padded=num_tokens_post_padded,
-                mul_routed_weight=not apply_router_weight_on_input,
                 top_k=1,
                 config=self._triton_config(activation_out_dim, K, P),
                 compute_type=compute_type,

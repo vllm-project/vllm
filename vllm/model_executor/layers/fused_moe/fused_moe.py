@@ -937,7 +937,6 @@ def invoke_fused_moe_kernel_hybrid_triton(
     sorted_token_ids: torch.Tensor,
     expert_ids: torch.Tensor,
     num_tokens_post_padded: torch.Tensor,
-    mul_routed_weight: bool,
     top_k: int,
     config: dict[str, Any],
     compute_type: tl.dtype,
@@ -1005,7 +1004,7 @@ def invoke_fused_moe_kernel_hybrid_triton(
         0,  # stride_bzn
         block_k_diviable=K % BLOCK_SIZE_K == 0,
         group_size=group_size,
-        MUL_ROUTED_WEIGHT=mul_routed_weight,
+        MUL_ROUTED_WEIGHT=topk_weights is not None,
         top_k=top_k,
         compute_type=compute_type,
         has_zp=False,
