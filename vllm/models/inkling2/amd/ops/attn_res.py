@@ -62,6 +62,7 @@ def _attn_res_kernel(
     Out,
     stride_s,
     T,
+    Q,
     eps,
     norm_eps,
     D: tl.constexpr,
@@ -71,9 +72,11 @@ def _attn_res_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    # One program per (token, query).
-    t = tl.program_id(1).to(tl.int64)
-    q_off = tl.program_id(0) * D
+    # One program per (token, query); queries of a token stay adjacent in L2.
+    pid = tl.program_id(0).to(tl.int64)
+    q_idx = pid % Q
+    t = pid // Q
+    q_off = q_idx * D
     row_off = t * D
     n_idx = tl.arange(0, BLOCK_N)
     d_idx = tl.arange(0, BLOCK_D)
@@ -134,7 +137,7 @@ def _attn_res_kernel(
         )
         sum_sq += tl.sum(acc * acc)
     out_rstd = tl.rsqrt(tl.div_rn(sum_sq, D) + norm_eps)
-    out = Out + tl.program_id(0).to(tl.int64) * T * D + row_off
+    out = Out + q_idx * T * D + row_off
     for d0 in tl.range(0, D, BLOCK_D):
         offs = d0 + d_idx
         mask = offs < D
@@ -170,6 +173,7 @@ def _attn_res_row_kernel(
     Out,
     stride_s,
     T,
+    Q,
     eps,
     norm_eps,
     D: tl.constexpr,
@@ -183,8 +187,10 @@ def _attn_res_row_kernel(
     # Small batches: one program per (token, query) holds the row in registers
     # as a power-of-2 head [0, BLOCK_A) and a masked tail [BLOCK_A, D), so the
     # sources are read twice instead of three times.
-    t = tl.program_id(1).to(tl.int64)
-    q_off = tl.program_id(0) * D
+    pid = tl.program_id(0).to(tl.int64)
+    q_idx = pid % Q
+    t = pid // Q
+    q_off = q_idx * D
     row_off = t * D
     da = tl.arange(0, BLOCK_A)
     db = BLOCK_A + tl.arange(0, BLOCK_B)
@@ -222,7 +228,7 @@ def _attn_res_row_kernel(
     acc_b = acc_b * inv_sum
     sum_sq = tl.sum(acc_a * acc_a) + tl.sum(acc_b * acc_b)
     out_rstd = tl.rsqrt(tl.div_rn(sum_sq, D) + norm_eps)
-    out = Out + tl.program_id(0).to(tl.int64) * T * D + row_off
+    out = Out + q_idx * T * D + row_off
     wa = tl.load(NormW + q_off + da, mask_a, other=0).to(tl.float32)
     wb = tl.load(NormW + q_off + db, mask_b, other=0).to(tl.float32)
     tl.store(out + da, (acc_a * out_rstd * wa).to(Out.dtype.element_ty), mask_a)
@@ -264,6 +270,7 @@ def attn_res(
         out,
         stack.stride(0),
         num_tokens,
+        num_q,
         eps,
         norm_eps,
     )
@@ -275,8 +282,11 @@ def attn_res(
         BLOCK_N=triton.next_power_of_2(num_stack + 1),
         enable_fp_fusion=False,
     )
-    # The queries of a token run back to back and share its sources in L2.
-    grid = (num_q, num_tokens)
+    # Linearize (num_q, num_tokens) onto gridDim.x so queries of a token still
+    # run back to back in L2 without hitting the 65535 gridDim.y limit.
+    if num_tokens * num_q == 0:
+        return out
+    grid = (num_q * num_tokens,)
     if num_tokens * num_q <= 256:
         block_a = triton.next_power_of_2(d + 1) // 2
         block_b = max(triton.next_power_of_2(d - block_a), 16)

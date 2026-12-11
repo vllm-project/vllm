@@ -187,8 +187,8 @@ def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
 
 @triton.jit
 def _add_softcap_kernel(A, B, OUT, stride_a, stride_b, softcap, N, BLOCK: tl.constexpr):
-    row = tl.program_id(1).to(tl.int64)
-    cols = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < N
     a = tl.load(A + row * stride_a + cols, mask, other=0).to(tl.float32)
     b = tl.load(B + row * stride_b + cols, mask, other=0).to(tl.float32)
@@ -205,7 +205,7 @@ def add_softcap(a: torch.Tensor, b: torch.Tensor, softcap: float) -> torch.Tenso
     assert a.stride(1) == 1 and b.stride(1) == 1
     out = a.new_empty((rows, n))
     if rows:
-        _add_softcap_kernel[(triton.cdiv(n, 1024), rows)](
+        _add_softcap_kernel[(rows, triton.cdiv(n, 1024))](
             a, b, out, a.stride(0), b.stride(0), softcap, n, 1024
         )
     return out
