@@ -45,9 +45,11 @@ from .attention.plan import (
     WINDOW,
     Dims,
     back_scratch,
+    flag_copy,
     flag_stride,
     front_scratch,
     index_qx_bytes,
+    on_copy,
 )
 from .common.arch import GFX942, k2_ctas
 from .common.mx import clamp_fp8
@@ -67,6 +69,7 @@ from .sources import SOURCES
 from .stages import gemv as stages_gemv
 from .stages import moe, seam
 from .stages.dims import Dims as StageDims
+from .stages.ixp import ixp_prefetch, stage_ixp
 from .stages.moe_shape import EXPERTS, SORT_NETS, TOPK, MoeBuild, route_shape
 
 _STREAM = fx.Stream(None)
@@ -159,6 +162,11 @@ class MonoBuild:
     # K2's CTAs (K1 and the FFN launch run BLOCKS); 0: this GPU's
     # (`arch.k2_ctas`)
     ctas: int = 0
+    # an index source's indexer projections in K1 (`stages.ixp`, between the
+    # q / kv norms and wq_b): the compressor's kv_score rows and the indexer's
+    # weights_proj rows (0: none); gfx950, plain fp8 KV only
+    ixp_kv: int = 0
+    ixp_w: int = 0
 
     def __post_init__(self):
         if not self.ctas:
@@ -296,6 +304,8 @@ def _symbol_params(key: MonoBuild) -> dict:
         out["w"] = key.swa_width
     if key.plain_fp8_kv:
         out["kv"] = "fp8"
+    if key.ixp_kv or key.ixp_w:
+        out["x"] = f"{key.ixp_kv}w{key.ixp_w}"
     return out
 
 
@@ -846,8 +856,35 @@ def _k1_body(
     if const_expr(_late_gates(key)):
         c["after_wqkv_part"] = late_gates
 
+    ixp = None
+    ixp_pre = None
+    held = {}
+    if const_expr(key.ixp_kv or key.ixp_w):
+        assert key.index and key.plain_fp8_kv and not GFX942
+
+        def ixp_pre():
+            held["w"] = ixp_prefetch(c, key.ixp_kv, key.ixp_w, A["ixp"])
+
+        def ixp():
+            # every token's X8 published (normed stored before it)
+            xcopy = flag_copy(c, bid, flag_stride(2 * s))
+            mb_front.await_flags(c, c["xrdy"], s, lambda u: on_copy(xcopy, 2 * u))
+            stage_ixp(
+                c, s, key.ixp_kv, key.ixp_w, A["ixp"], A["normed_out"],
+                wvs0=held.get("w"),
+            )  # fmt: skip
+            gpu.barrier()
+            stamp(c, 5)
+
     mb_front.run_front(
-        c, fkey, bid, x8_given=True, before_wqkv=seam_slice, after_wqkv=seam_rest
+        c,
+        fkey,
+        bid,
+        x8_given=True,
+        before_wqkv=seam_slice,
+        after_wqkv=seam_rest,
+        before_wqb=ixp,
+        after_wqkv_stage=ixp_pre,
     )
 
 
@@ -915,6 +952,7 @@ def build_mono_k1(key: MonoBuild):
         qr_out: Int64,
         kv_scale: Int64,
         q_scale_inv: Int64,
+        ixp: Int64,
         scratch: Int64,
         epoch: Int64,
         tl: Int64,
@@ -961,6 +999,7 @@ def build_mono_k1(key: MonoBuild):
             qr_out=qr_out,
             kv_scale=kv_scale,
             q_scale_inv=q_scale_inv,
+            ixp=ixp,
             scratch=scratch,
             tl=tl,
         )
@@ -1013,6 +1052,7 @@ def build_mono_k1(key: MonoBuild):
         qr_out: Int64,
         kv_scale: Int64,
         q_scale_inv: Int64,
+        ixp: Int64,
         scratch: Int64,
         epoch: Int64,
         tl: Int64,
@@ -1059,6 +1099,7 @@ def build_mono_k1(key: MonoBuild):
             qr_out,
             kv_scale,
             q_scale_inv,
+            ixp,
             scratch,
             epoch,
             tl,
@@ -2226,6 +2267,7 @@ K2K1_ARGS = (
     "qr_out",
     "kv_scale",
     "q_scale_inv",
+    "ixp",
     "tl",
     "res_in",
     "pend",
@@ -2301,6 +2343,7 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
         i=key.index,
         j=nkey.index,
         **_symbol_params(key),
+        **({"nx": f"{nkey.ixp_kv}w{nkey.ixp_w}"} if nkey.ixp_kv or nkey.ixp_w else {}),
     )
     keyed = key_tuple(key, SOURCES) + key_tuple(nkey, SOURCES)
     ffn_off = moe.ffn_offset(s, tp)

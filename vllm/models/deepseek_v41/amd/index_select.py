@@ -63,9 +63,11 @@ def select(
     normed: torch.Tensor,
     qr: torch.Tensor,
     qx: tuple[torch.Tensor, torch.Tensor] | None = None,
+    proj: tuple[torch.Tensor | None, torch.Tensor] | None = None,
 ) -> None:
     """Compressor and top-k selection of an index layer from K1's `normed` and
-    `qr`. `qx` is K1's MXFP8 (data, scale) form of qr, used as wq_b's input."""
+    `qr`. `qx` is K1's MXFP8 (data, scale) form of qr, used as wq_b's input;
+    `proj`, K1's kv_score and indexer weights (`stages.ixp`), when K1 ran them."""
     attn = layer.attn
     comp, indexer = attn.compressor, attn.indexer
     assert indexer is not None
@@ -73,9 +75,12 @@ def select(
 
     def keys() -> None:
         assert comp is not None  # only index sources run it
-        kv_score = torch.mm(
-            normed, comp.fused_wkv_wgate.weight.T, out_dtype=torch.float32
-        )
+        if proj is not None and proj[0] is not None:
+            kv_score = proj[0]
+        else:
+            kv_score = torch.mm(
+                normed, comp.fused_wkv_wgate.weight.T, out_dtype=torch.float32
+            )
         latent = comp(kv_score, positions, attn.rotary_emb)
         indexer._produce_k(latent, positions, rotary)
 
@@ -84,7 +89,10 @@ def select(
         q_in = _mxfp8_qr(qr, *qx)
 
     def queries():
-        weights, _ = indexer.weights_proj(normed)
+        if proj is not None:
+            weights = proj[1]
+        else:
+            weights, _ = indexer.weights_proj(normed)
         return indexer.forward_q(q_in, None, weights, positions, rotary)
 
     if comp is None:
