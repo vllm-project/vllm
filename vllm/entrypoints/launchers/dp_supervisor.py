@@ -137,6 +137,10 @@ def _build_vllm_dp_server_args(
     args: argparse.Namespace, local_rank: int
 ) -> argparse.Namespace:
     child_args = copy.copy(args)
+    child_args.coordinate_dp_drain = (
+        args.data_parallel_size_local < args.data_parallel_size
+        and args.shutdown_timeout > 0
+    )
     child_args.port = args.port + local_rank
     child_args.data_parallel_rank = (
         infer_multi_port_external_lb_start_rank(args) + local_rank

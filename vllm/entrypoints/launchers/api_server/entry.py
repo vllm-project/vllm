@@ -21,6 +21,7 @@ from vllm.usage.usage_lib import UsageContext
 from vllm.utils.system_utils import decorate_logs
 
 from ..app import build_app
+from ..dp_drain import DPGroupDrain
 from ..launcher import serve_http, setup_server
 from ..utils.server_utils import get_uvicorn_log_config
 from .app_state import init_app_state
@@ -141,6 +142,11 @@ async def build_and_serve(
     return await serve_http(
         app,
         sock=sock,
+        dp_drain=(
+            DPGroupDrain.for_config(engine_client.vllm_config)
+            if getattr(args, "coordinate_dp_drain", False)
+            else None
+        ),
         enable_ssl_refresh=args.enable_ssl_refresh,
         peer_loads=peer_loads,
         host=args.host,

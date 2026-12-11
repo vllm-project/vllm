@@ -18,8 +18,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import multiprocessing
 import os
 import signal
+import socket
 import subprocess
 import tempfile
 import time
@@ -30,8 +32,10 @@ import aiohttp
 import pytest
 import uvicorn
 from fastapi import FastAPI, Response
+from starlette.responses import StreamingResponse
 
 import vllm.entrypoints.launchers.dp_supervisor as dp_sup
+from vllm.entrypoints.launchers.dp_drain import DPGroupDrain
 from vllm.entrypoints.launchers.dp_supervisor import (
     CHILD_EXIT_GRACE_S,
     DPSupervisor,
@@ -39,6 +43,7 @@ from vllm.entrypoints.launchers.dp_supervisor import (
     infer_multi_port_external_lb_start_rank,
     validate_multi_port_external_lb_args,
 )
+from vllm.entrypoints.launchers.launcher import serve_http
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -638,6 +643,117 @@ def launch_mock_vllm_with_drain(
         ssl_certfile=child_args.ssl_certfile,
     )
     asyncio.run(mock_vllm.start())
+
+
+def _serve_dp_drain_rank(rank, listener, store_port, ready, release):
+    """Run the HTTP launcher with a gated response in place of model inference."""
+    from vllm.distributed.utils import create_tcp_store
+
+    store = create_tcp_store(
+        "127.0.0.1", store_port, is_master=rank == 0, wait_for_workers=False
+    )
+    app = FastAPI()
+    app.state.engine_client = SimpleNamespace(
+        vllm_config=SimpleNamespace(shutdown_timeout=30),
+        errored=False,
+        is_running=True,
+        shutdown=lambda *, timeout: ready.send(timeout),
+    )
+    release.setblocking(False)
+
+    @app.get("/health")
+    async def health():
+        return Response(status_code=200)
+
+    @app.get("/stream")
+    async def stream():
+        async def body():
+            yield b"started\n"
+            await asyncio.get_running_loop().sock_recv(release, 1)
+            yield b"finished\n"
+
+        return StreamingResponse(body())
+
+    async def run():
+        ready.send(store.port)
+        shutdown = await serve_http(
+            app,
+            listener,
+            dp_drain=DPGroupDrain(store, rank, 2),
+            port=listener.getsockname()[1],
+            log_level="warning",
+        )
+        await shutdown
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lose_leader", [False, True])
+async def test_leader_sigterm_drains_stream_on_peer(lose_leader):
+    ctx = multiprocessing.get_context("spawn")
+    children = []
+    ports = []
+    with contextlib.ExitStack() as stack:
+        release, gate = socket.socketpair()
+        stack.enter_context(release)
+        stack.enter_context(gate)
+        store_port = 0
+        try:
+            for rank in range(2):
+                listener = stack.enter_context(socket.socket())
+                listener.bind(("127.0.0.1", 0))
+                ports.append(listener.getsockname()[1])
+                recv, send = ctx.Pipe(duplex=False)
+                stack.enter_context(recv)
+                stack.enter_context(send)
+                process = ctx.Process(
+                    target=_serve_dp_drain_rank,
+                    args=(rank, listener, store_port, send, gate),
+                )
+                process.start()
+                children.append((process, recv))
+                assert await asyncio.to_thread(recv.poll, 60)
+                store_port = recv.recv()
+                await _poll_until_api_server_running(ports[-1])
+
+            async with (
+                aiohttp.ClientSession() as client,
+                client.get(f"http://127.0.0.1:{ports[1]}/stream") as stream,
+            ):
+                assert await stream.content.readline() == b"started\n"
+                children[0][0].terminate()
+                async with asyncio.timeout(10):
+                    for port in reversed(ports):
+                        while True:
+                            async with client.get(
+                                f"http://127.0.0.1:{port}/health"
+                            ) as health:
+                                if health.status == 503:
+                                    break
+                            await asyncio.sleep(0.05)
+                assert not any(recv.poll() for _, recv in children)
+                if lose_leader:
+                    children[0][0].kill()
+                else:
+                    release.sendall(b"1")
+                    assert await stream.read() == b"finished\n"
+
+                for rank, (_, recv) in enumerate(children):
+                    if lose_leader and rank == 0:
+                        continue
+                    assert await asyncio.to_thread(recv.poll, 10)
+                    remaining = recv.recv()
+                    if lose_leader:
+                        assert remaining == 0
+                    else:
+                        assert remaining > 0
+        finally:
+            for proc, _ in children:
+                await asyncio.to_thread(proc.join, 5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join()
 
 
 # ---------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import signal
 import socket
+import time
 from collections.abc import Callable, Generator, MutableSequence
 from functools import partial
 from typing import Any
@@ -22,6 +23,7 @@ from vllm.entrypoints.common.startup import (
     log_non_default_args,
     log_version_and_model,
 )
+from vllm.entrypoints.launchers.dp_drain import DPGroupDrain
 from vllm.entrypoints.launchers.utils.ssl import SSLCertRefresher
 from vllm.logger import init_logger
 from vllm.plugins.endpoint_plugins.interface import cancel_endpoint_plugin_startup
@@ -201,6 +203,7 @@ async def serve_http(
     sock: socket.socket | None,
     enable_ssl_refresh: bool = False,
     peer_loads: tuple[MutableSequence[int], int] | None = None,
+    dp_drain: DPGroupDrain | None = None,
     **uvicorn_kwargs: Any,
 ):
     """Start a FastAPI app using Uvicorn, with support for custom Uvicorn config
@@ -247,7 +250,9 @@ async def serve_http(
     if h11_max_header_count is None:
         h11_max_header_count = H11_MAX_HEADER_COUNT_DEFAULT
 
-    config = uvicorn.Config(app, **uvicorn_kwargs)
+    config = uvicorn.Config(
+        dp_drain.guard_admission(app) if dp_drain else app, **uvicorn_kwargs
+    )
     # Set header limits
     config.h11_max_incomplete_event_size = h11_max_incomplete_event_size
     config.h11_max_header_count = h11_max_header_count
@@ -268,6 +273,18 @@ async def serve_http(
         shutdown_event.set()
 
     app.state.request_shutdown = request_shutdown
+    drain_timeout: asyncio.Timeout | None = None
+
+    def on_signal() -> None:
+        if dp_drain:
+            dp_drain.draining = True
+            if (
+                dp_drain.peer_failed.is_set()
+                and drain_timeout is not None
+                and not drain_timeout.expired()
+            ):
+                drain_timeout.reschedule(loop.time())
+        request_shutdown()
 
     engine_client = app.state.engine_client
     watchdog_task = (
@@ -292,16 +309,42 @@ async def serve_http(
         pass
 
     async def handle_shutdown() -> None:
+        nonlocal drain_timeout
         await shutdown_event.wait()
         app.state.draining = True
 
         if engine_client is not None:
             timeout = engine_client.vllm_config.shutdown_timeout
-            mode = "abort" if timeout == 0 else "drain"
+
+            if dp_drain and dp_drain.draining:
+                deadline = time.monotonic() + timeout
+                try:
+                    async with asyncio.timeout(timeout) as drain_timeout:
+                        if dp_drain.peer_failed.is_set():
+                            raise RuntimeError("Lost a DP frontend")
+                        await asyncio.to_thread(dp_drain.begin)
+                        # Uvicorn tracks the complete ASGI call, including the
+                        # final response body of a streaming request.
+                        active = tuple(server.server_state.tasks)
+                        if active:
+                            await asyncio.wait(active)
+                        await asyncio.to_thread(dp_drain.wait_for_peers, deadline)
+                    timeout = max(0, deadline - time.monotonic())
+                except (TimeoutError, RuntimeError) as exc:
+                    drain_timeout = None
+                    logger.warning("Ending the DP drain: %s", exc)
+                    timeout = 0
+                    await asyncio.to_thread(dp_drain.fail)
+                finally:
+                    drain_timeout = None
+                if timeout == 0:
+                    config.timeout_graceful_shutdown = 0
+            elif dp_drain:
+                dp_drain.stop_watching()
 
             logger.info(
                 "[shutdown] API server: stopping engine client mode=%s timeout=%ss",
-                mode,
+                "abort" if timeout == 0 else "drain",
                 timeout,
             )
 
@@ -322,9 +365,14 @@ async def serve_http(
 
     shutdown_task = None
     try:
-        loop.add_signal_handler(signal.SIGINT, request_shutdown)
-        loop.add_signal_handler(signal.SIGTERM, request_shutdown)
+        loop.add_signal_handler(signal.SIGINT, on_signal)
+        loop.add_signal_handler(signal.SIGTERM, on_signal)
         shutdown_task = loop.create_task(handle_shutdown())
+        if dp_drain:
+            dp_drain.watch(
+                partial(loop.call_soon_threadsafe, on_signal),
+                lambda: engine_client.errored,
+            )
 
         await server_task
         return dummy_shutdown()
@@ -341,6 +389,10 @@ async def serve_http(
         logger.info_once("[shutdown] API server: shutting down FastAPI HTTP server")
         return server.shutdown()
     finally:
+        if dp_drain:
+            dp_drain.stop_watching()
+            if not shutdown_event.is_set() and engine_client.errored:
+                await asyncio.to_thread(dp_drain.fail)
         if shutdown_task is not None:
             shutdown_task.cancel()
         if watchdog_task is not None:
