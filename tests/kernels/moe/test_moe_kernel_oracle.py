@@ -1216,6 +1216,20 @@ def test_nvfp4_uncalibrated_expert_ids_are_global_under_ep(
     assert "among this rank's experts" in warning
 
 
+def test_nvfp4_uncalibrated_activation_scales_refused_when_strict(
+    default_vllm_config, monkeypatch
+):
+    """VLLM_STRICT_QUANT_SCHEME refuses to fill an uncalibrated expert's
+    activation scale; the error names the layer and the experts."""
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    with pytest.raises(ValueError, match="VLLM_STRICT_QUANT_SCHEME") as excinfo:
+        _convert_nvfp4_activation_scales(
+            NvFp4MoeBackend.EMULATION, [[1.0, 2.0], [nan, nan]], [1.0, nan]
+        )
+    assert f"'{_NVFP4_LAYER}'" in str(excinfo.value)
+    assert "w13 of expert ids [1]; w2 of expert ids [1]" in str(excinfo.value)
+
+
 @pytest.mark.parametrize(
     "a13_scale,a2_scale,error",
     [

@@ -403,16 +403,23 @@ def _fill_uncalibrated_activation_scales(
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Fill activation scales of experts that calibration never routed to.
 
-    One warning per layer names the experts. A negative scale, or a tensor with
-    no calibrated entry, raises. Under expert parallelism without global input
-    scales the tensors hold this rank's experts only, so the fill is the largest
-    calibrated scale among this rank's experts.
+    One warning per layer names the experts; VLLM_STRICT_QUANT_SCHEME refuses the
+    fill instead. A negative scale, or a tensor with no calibrated entry, raises.
+    Under expert parallelism without global input scales the tensors hold this
+    rank's experts only, so the fill is the largest calibrated scale among this
+    rank's experts.
     """
     filled: list[str] = []
     if a13_scale is not None:
         a13_scale = _fill_uncalibrated_rows(layer, "w13", a13_scale, filled)
     if a2_scale is not None:
         a2_scale = _fill_uncalibrated_rows(layer, "w2", a2_scale, filled)
+    if filled and envs.VLLM_STRICT_QUANT_SCHEME:
+        raise ValueError(
+            f"NVFP4 MoE layer '{layer.layer_name}' has uncalibrated activation "
+            f"scales (NaN, zero or inf): {'; '.join(filled)}, which "
+            "VLLM_STRICT_QUANT_SCHEME=1 forbids filling."
+        )
     if filled:
         scale = a13_scale if a13_scale is not None else a2_scale
         assert scale is not None
@@ -424,7 +431,8 @@ def _fill_uncalibrated_activation_scales(
             "NVFP4 MoE layer '%s' has uncalibrated activation scales (NaN, zero "
             "or inf), likely experts that calibration never routed tokens to: %s. "
             "Each takes the largest calibrated scale of the same expert's w13 "
-            "row, else of the same tensor%s.",
+            "row, else of the same tensor%s. Set VLLM_STRICT_QUANT_SCHEME=1 to "
+            "refuse such checkpoints.",
             layer.layer_name,
             "; ".join(filled),
             " among this rank's experts" if rank_local else "",
