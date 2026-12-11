@@ -115,7 +115,7 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
         # Enable speculative decoding support
         self.speculative_config = vllm_config.speculative_config
         self.compilation_config = vllm_config.compilation_config
-        self.num_spec_tokens: int = vllm_config.num_speculative_tokens
+        self.num_spec_tokens: int = vllm_config.num_spec_tokens_for_verification
         self.use_spec_decode = self.num_spec_tokens > 0
         # Of the layers built on this builder only Mamba2 decodes through
         # ReplaySSM; e.g. Qwen4Exp's PLE short conv sits next to its GDN layers.
@@ -172,8 +172,8 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                 (bc_scratch_bs,), dtype=torch.int8, device=device
             )
             # B_cache shape = (ngroups, replayssm_buffer_len, dstate); the page
-            # layout is (conv_state, ssm_state, x_cache, dt_cache, B_cache).
-            bc_ngroups = kv_cache_spec.shapes[4][0]
+            # ends with (x_cache, B_cache, dt_cache, ring trackers).
+            bc_ngroups = kv_cache_spec.shapes[-3][0]
             self.decode_bc_pre_scratch = torch.empty(
                 (
                     bc_scratch_bs,
@@ -189,7 +189,7 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
                     allocate_checkpointing_ssu_scratch,
                 )
 
-                nheads = kv_cache_spec.shapes[2][0]
+                nheads = kv_cache_spec.shapes[-4][0]
                 self.decode_replayssm_scratch = allocate_checkpointing_ssu_scratch(
                     batch_size=scheduler_config.max_num_seqs,
                     num_heads=nheads,
