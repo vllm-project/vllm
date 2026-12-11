@@ -4,6 +4,7 @@
 output RMSNorm before the top-k sum, plus a shared expert."""
 
 from collections.abc import Iterable
+from dataclasses import replace
 
 import torch
 from torch import nn
@@ -28,7 +29,10 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
-from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.moe_output import (
+    UnfinalizedMoEOutput,
+    route_major_moe_output,
+)
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
@@ -96,8 +100,8 @@ class ErgoMLP(nn.Module):
 
 
 class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
-    """Produces the post-GEMM2 hook's per-route rows with split AITER ReLU²
-    stages, which avoid expanding the input top-k times."""
+    """AITER MXFP4 experts handing one unweighted GEMM2 row per route to the
+    post-GEMM2 hook."""
 
     def apply(
         self,
@@ -117,27 +121,8 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
-        moe = self.moe_config
-        quant_config = self.quant_config
-        intermediate_is_unpadded = (
-            moe.intermediate_size_per_partition
-            == moe.intermediate_size_per_partition_unpadded
-            if moe.intermediate_pad is None
-            else moe.intermediate_pad == 0
-        )
-        if not (
-            self._uses_post_gemm2_hook(topk_ids.shape[0])
-            and not apply_router_weight_on_input
-            and activation == MoEActivation.RELU2_NO_MUL
-            and quant_config.use_mxfp4_w4a16
-            and quant_config.w1_bias is None
-            and quant_config.w2_bias is None
-            and a1q_scale is None
-            and expert_tokens_meta is None
-            and hidden_states.dtype == torch.bfloat16
-            and hidden_states.shape[1] == moe.hidden_dim_unpadded
-            and intermediate_is_unpadded
-        ):
+        num_tokens, top_k = topk_ids.shape
+        if not self._uses_post_gemm2_hook(num_tokens):
             return super().apply(
                 output,
                 hidden_states,
@@ -155,19 +140,84 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
                 expert_tokens_meta,
                 apply_router_weight_on_input,
             )
-        logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")
-        assert quant_config.w1_scale is not None
-        assert quant_config.w2_scale is not None
-        routes = rocm_aiter_relu2_mxfp4_routes(
-            hidden_states,
-            w1,
-            w2,
-            quant_config.w1_scale,
-            quant_config.w2_scale,
-            topk_ids,
-            expert_map,
+        assert not apply_router_weight_on_input
+        if self._splits_routes(hidden_states, a1q_scale, expert_tokens_meta):
+            logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")
+            assert self.quant_config.w1_scale is not None
+            assert self.quant_config.w2_scale is not None
+            routes = rocm_aiter_relu2_mxfp4_routes(
+                hidden_states,
+                w1,
+                w2,
+                self.quant_config.w1_scale,
+                self.quant_config.w2_scale,
+                topk_ids,
+                expert_map,
+            )
+        else:
+            # AITER's stage 2 sums the top-k routes, so run every route as its
+            # own top-1 row with weight 1.
+            if (
+                expert_tokens_meta is not None
+                and expert_tokens_meta.expert_num_tokens is not None
+            ):
+                expert_tokens_meta = replace(
+                    expert_tokens_meta,
+                    expert_num_tokens=expert_tokens_meta.expert_num_tokens * top_k,
+                )
+            routes = output.new_empty(num_tokens * top_k, output.shape[-1])
+            super().apply(
+                routes,
+                hidden_states.repeat_interleave(top_k, dim=0),
+                w1,
+                w2,
+                torch.ones_like(topk_weights, dtype=torch.float32).view(-1, 1),
+                topk_ids.reshape(-1, 1),
+                activation,
+                global_num_experts,
+                expert_map,
+                a1q_scale,
+                a2_scale,
+                workspace13,
+                workspace2,
+                expert_tokens_meta,
+                False,
+            )
+        unfinalized = route_major_moe_output(
+            routes.view(num_tokens, top_k, -1), topk_weights, topk_ids, None
         )
-        self._finalize_routes(routes, topk_weights, topk_ids, expert_map, output)
+        if expert_map is not None:
+            # AITER takes the 0/1 expert mask, not the -1/local-slot map, so
+            # mark the routes to other ranks here. AITER leaves their rows zero.
+            remote = expert_map[topk_ids.clamp(min=0)] == 0
+            unfinalized.expanded_idx_to_permuted_idx.masked_fill_(remote, -1)
+        self._run_post_gemm2_hook(unfinalized, output)
+
+    def _splits_routes(
+        self,
+        hidden_states: torch.Tensor,
+        a1q_scale: torch.Tensor | None,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+    ) -> bool:
+        """Whether `rocm_aiter_relu2_mxfp4_routes` can produce the per-route
+        rows without expanding the input."""
+        moe = self.moe_config
+        quant_config = self.quant_config
+        intermediate_is_unpadded = (
+            moe.intermediate_size_per_partition
+            == moe.intermediate_size_per_partition_unpadded
+            if moe.intermediate_pad is None
+            else moe.intermediate_pad == 0
+        )
+        return (
+            quant_config.w1_bias is None
+            and quant_config.w2_bias is None
+            and a1q_scale is None
+            and expert_tokens_meta is None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[1] == moe.hidden_dim_unpadded
+            and intermediate_is_unpadded
+        )
 
 
 class ErgoMoE(nn.Module):
@@ -202,9 +252,10 @@ class ErgoMoE(nn.Module):
         self.n_physical_experts = num_experts + self.n_redundant_experts
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
-        if user_activation_override("moe", vllm_config)[0] is not None:
+        if user_activation_override("moe", vllm_config)[1]:
             raise NotImplementedError(
-                "Ergo's ROCm experts only run on BF16 activations."
+                "Ergo's ROCm experts always run on BF16 activations; "
+                "quantization_config.moe.activation is not supported."
             )
         is_prequant_experts = isinstance(
             vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
@@ -328,16 +379,21 @@ class ErgoMoE(nn.Module):
         quant_method = self.experts.routed_experts.quant_method
         moe_kernel = getattr(quant_method, "moe_kernel", None)
         experts = None if moe_kernel is None else moe_kernel.fused_experts
-        if not isinstance(experts, (AiterMxfp4Experts, TritonExperts)):
+        if not isinstance(experts, (ErgoAiterMxfp4Experts, TritonExperts)):
             raise NotImplementedError(
                 "Ergo needs an expert backend with unweighted GEMM2 rows; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
-        if isinstance(experts, AiterMxfp4Experts) and self.tp_experts:
-            raise NotImplementedError(
-                "Ergo's AITER MXFP4 experts must use expert parallelism "
-                "when serving on multiple ranks."
-            )
+        if isinstance(experts, ErgoAiterMxfp4Experts):
+            if self.tp_experts:
+                raise NotImplementedError(
+                    "Ergo's AITER MXFP4 experts must use expert parallelism "
+                    "when serving on multiple ranks."
+                )
+            if not experts.quant_config.use_mxfp4_w4a16:
+                raise NotImplementedError(
+                    "Ergo's AITER MXFP4 experts only run on BF16 activations."
+                )
         experts.post_gemm2_hook = self._finalize_routes
 
     @property

@@ -17,7 +17,6 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
-from vllm.model_executor.layers.fused_moe.moe_output import route_major_moe_output
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -660,37 +659,12 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         else:
             num_local_tokens = None
 
-        num_tokens, top_k = topk_ids.shape
-        hooked = self._uses_post_gemm2_hook(num_tokens)
-        if hooked and apply_router_weight_on_input:
-            raise NotImplementedError(
-                "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
-                "support router weights on the input."
-            )
-        if hooked:
-            # AITER's stage 2 sums the top-k routes. Run every route as its own
-            # top-1 row with weight 1 so that GEMM2 leaves one unweighted row
-            # per route, in route-major order, for the hook to reduce.
-            route_states = hidden_states.repeat_interleave(top_k, dim=0)
-            route_ids = topk_ids.reshape(-1, 1)
-            route_weights = torch.ones(
-                route_ids.shape, dtype=torch.float32, device=route_ids.device
-            )
-            if num_local_tokens is not None:
-                num_local_tokens = num_local_tokens * top_k
-        else:
-            route_states, route_ids, route_weights = (
-                hidden_states,
-                topk_ids,
-                topk_weights,
-            )
-
         result = rocm_aiter_fused_experts(
-            hidden_states=route_states,
+            hidden_states=hidden_states,
             w1=w1,
             w2=w2,
-            topk_weights=route_weights,
-            topk_ids=route_ids,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
             activation=activation,
             apply_router_weight_on_input=apply_router_weight_on_input,
             expert_mask=expert_map,
@@ -703,30 +677,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
             **self._extra_fused_moe_kwargs(),
         )
-        if not hooked:
-            _write_moe_output(output, result)
-            return
-        self._finalize_routes(result, topk_weights, topk_ids, expert_map, output)
-
-    def _finalize_routes(
-        self,
-        routes: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
-        expert_map: torch.Tensor | None,
-        output: torch.Tensor,
-    ) -> None:
-        """Hand one unweighted row per route to the post-GEMM2 hook."""
-        num_tokens, top_k = topk_ids.shape
-        unfinalized = route_major_moe_output(
-            routes.view(num_tokens, top_k, -1), topk_weights, topk_ids, None
-        )
-        if expert_map is not None:
-            # AITER takes the 0/1 expert mask, not the -1/local-slot map, so
-            # mark the routes to other ranks here. AITER leaves their rows zero.
-            remote = expert_map[topk_ids.clamp(min=0)] == 0
-            unfinalized.expanded_idx_to_permuted_idx.masked_fill_(remote, -1)
-        self._run_post_gemm2_hook(unfinalized, output)
+        _write_moe_output(output, result)
 
 
 class AiterUnquantizedExperts(AiterExperts):
@@ -1040,17 +991,17 @@ class AiterMxfp4Experts(AiterExperts):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
-        executed_key = cls.executed_activation_key(weight_key, activation_key)
-        if moe_config.activation == MoEActivation.RELU2_NO_MUL:
-            if executed_key is not None or moe_config.in_dtype != torch.bfloat16:
-                return False, "AITER ReLU² MXFP4 requires BF16 activations"
-            if rocm_aiter_ops.get_aiter_activation_type("relu2") is None:
-                return False, "the installed AITER does not provide ReLU²"
+        if (
+            moe_config.activation == MoEActivation.RELU2_NO_MUL
+            and rocm_aiter_ops.get_aiter_activation_type("relu2") is None
+        ):
+            return False, "the installed AITER does not provide ReLU²"
         supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
         if not supported:
             return supported, reason
+        executed_key = cls.executed_activation_key(weight_key, activation_key)
         # This class also implements the distinct MXFP4-activation backend.
         if executed_key != kMxfp4Dynamic:
             fixed_mxfp8 = cls._uses_fixed_mxfp8(moe_config)

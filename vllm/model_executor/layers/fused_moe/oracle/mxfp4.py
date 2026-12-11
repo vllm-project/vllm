@@ -568,8 +568,6 @@ def _aiter_deferred_activation_key(
         computed_key = {"a8w4": kMxfp8Dynamic, "a4w4": kMxfp4Dynamic}.get(
             rocm_aiter_ops.get_fused_moe_situv2_activation()
         )
-    elif config.activation == MoEActivation.RELU2_NO_MUL:
-        computed_key = None
     elif config.use_mxfp4_w4a4_dsv4:
         computed_key = kMxfp4Dynamic
     elif (
@@ -2023,14 +2021,10 @@ def _mxfp4_quant_keys_for_experts(
     experts_cls: type[mk.FusedMoEExperts],
     mxfp4_backend: Mxfp4MoeBackend,
 ) -> tuple[QuantKey | None, QuantKey | None]:
-    backend_key = _backend_activation_key(mxfp4_backend)
-    for weight_key, activation_key in [
-        (kMxfp4Static, backend_key),
-        *_MXFP4_SCHEME_CANDIDATES,
-    ]:
+    for weight_key, activation_key in _MXFP4_SCHEME_CANDIDATES:
         if experts_cls._supports_quant_scheme(weight_key, activation_key):
             return weight_key, activation_key
-    return kMxfp4Static, backend_key
+    return kMxfp4Static, _backend_activation_key(mxfp4_backend)
 
 
 def _validate_mxfp4_experts_config(

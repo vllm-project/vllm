@@ -1288,7 +1288,7 @@ def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
         AiterMxfp4Mxfp8Experts, config, kMxfp4Static, None, config.activation_format
     )
     assert not supported
-    assert reason == "AITER ReLU² MXFP4 requires BF16 activations"
+    assert reason == "this model or layout keeps its AITER activation policy"
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
