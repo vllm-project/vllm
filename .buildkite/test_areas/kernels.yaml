@@ -954,6 +954,9 @@ steps:
   source_file_dependencies:
   - csrc/quantization/fp4/
   - csrc/nvfp4_kv_cache_kernels.cu
+  - tests/kernels/attention/test_fp8_k_nvfp4_v_cache.py
+  - tests/kernels/attention/test_flashinfer_mixed_qmul.py
+  - vllm/v1/attention/ops/flashinfer_mixed_kv_prefill.py
   - csrc/quantization/w8a8/cutlass/
   - csrc/attention/mla/
   - csrc/quantization/w8a8/cutlass/moe/
@@ -1017,6 +1020,8 @@ steps:
     - python3 examples/basic/offline_inference/chat.py
     - pytest -v -s tests/kernels/attention/test_attention_selector.py
     - pytest -v -s tests/kernels/attention/test_cache.py -k nvfp4
+    - pytest -v -s tests/kernels/attention/test_fp8_k_nvfp4_v_cache.py
+    - pytest -v -s tests/kernels/attention/test_flashinfer_mixed_qmul.py
     - pytest -v -s tests/kernels/attention/test_flashinfer_trtllm_attention.py
     - pytest -v -s tests/kernels/attention/test_flashinfer_mla_decode.py
     - pytest -v -s tests/kernels/test_top_k_per_row.py

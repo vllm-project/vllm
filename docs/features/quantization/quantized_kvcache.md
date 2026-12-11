@@ -70,6 +70,39 @@ llm = LLM(
 
 ---
 
+## FP8 Keys and NVFP4 Values
+
+`--kv-cache-dtype fp8_k_nvfp4_v` stores each key in FP8 E4M3 and each
+value in NVFP4, including one FP8 scale per 16 value elements. This is a
+within-layer format, not a mapping of different formats to different layers.
+At the same head dimension it uses 21.875% fewer attention-cache bytes than
+FP8 K/V. The increase in usable token slots can be smaller, particularly
+when a hybrid model also allocates recurrent state.
+
+The default reader requires matching FlashInfer TRTLLM-Gen prefill **and** decode
+kernels on SM100 or SM103, BF16 model activations, FP8 queries, and 64-token
+kernel pages. Supported head dimensions are 128 and 256. The FlashInfer
+build must advertise both phases and size decode counters for its mixed
+kernels. A package containing only mixed prefill cubins is not sufficient.
+
+Alternatively, set `VLLM_FLASHINFER_MIXED_KV_QMUL=1` to use the direct
+[FlashInfer reader](https://github.com/flashinfer-ai/flashinfer/pull/10002)
+without mixed-KV cubins. It supports dense causal attention with head
+dimension 128 or 256 and requires a CUDA 13.4-capable assembler.
+`VLLM_FLASHINFER_MIXED_KV_QMUL_PREFILL=staged` additionally requires the
+ordinary FP8 context kernel, not a mixed-KV context kernel.
+
+If Triton reports `Unsupported .version 9.4`, set
+`TRITON_PTXAS_BLACKWELL_PATH` to the absolute path of a CUDA 13.4+ `ptxas`
+on every worker before starting vLLM. Changing `PATH` alone may leave
+Triton's bundled assembler selected.
+
+```bash
+VLLM_FLASHINFER_MIXED_KV_QMUL=1 vllm serve "$MODEL" \
+  --dtype bfloat16 --attention-backend FLASHINFER \
+  --block-size 64 --kv-cache-dtype fp8_k_nvfp4_v
+```
+
 ## Examples
 
 ### 1. No Calibration (`kv_cache_dtype="fp8"`)
