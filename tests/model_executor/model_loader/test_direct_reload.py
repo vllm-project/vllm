@@ -335,6 +335,29 @@ class TestReloadEqualsColdStart:
 
 
 class TestUnsent:
+    @pytest.mark.parametrize("name", ["alias.weight", "weight"])
+    def test_prepare_receives_delivered_alias(self, name):
+        class Packed(_Layer):
+            def prepare_direct_reload(self, loaded, first):
+                self.quant_method.fn = _pack if "weight" in loaded else lambda _: None
+
+        class Tied(torch.nn.ModuleDict):
+            def load_weights(self, weights):
+                loaded = set()
+                for key, weight in weights:
+                    self.alias.weight.data.copy_(weight)
+                    loaded.add(key)
+                return loaded
+
+        layer = Packed(lambda _: None)
+        layer.weight = torch.nn.Parameter(torch.ones(2, 2), requires_grad=False)
+        model = Tied({"canonical": layer, "alias": layer})
+        track_loaded_params(model)
+        model.load_weights([("canonical.weight", torch.ones_like(layer.weight))])
+        record_checkpoint_layout(model)
+        _reload(model, {name: torch.full_like(layer.weight, 3)})
+        assert torch.equal(layer.weight, torch.full_like(layer.weight, 6))
+
     def test_draft_update_only_requires_its_own_parameters(self):
         target = _cold_start(_checkpoint())
         draft = _cold_start(_checkpoint())
@@ -365,12 +388,22 @@ class TestUnsent:
         _reload(model, _checkpoint())  # a new full update repairs it
         _assert_same(_state(model), before)
 
-    def test_first_update_after_dummy_start_sets_what_is_required(self):
+    def test_first_successful_update_after_dummy_start_sets_what_is_required(
+        self, monkeypatch
+    ):
         with _DEVICE:
             model = _ToyModel()
         track_loaded_params(model)  # a dummy cold start loads nothing
         process_weights_after_loading(model, _MODEL_CONFIG, _DEVICE)
-        _reload(model, _checkpoint())  # the first update sets the record
+
+        def fail(layer):
+            raise ValueError("boom")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(model.proj.quant_method, "fn", fail)
+            with pytest.raises(ValueError, match="boom"):
+                _reload(model, {"proj.weight": _checkpoint()["proj.weight"]})
+        _reload(model, _checkpoint())
         _assert_same(_state(model), _state(_cold_start(_checkpoint())))
         begin_direct_reload(model)
         model.load_weights(list(_checkpoint().items())[1:])

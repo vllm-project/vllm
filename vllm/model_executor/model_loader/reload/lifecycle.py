@@ -7,10 +7,19 @@ import torch
 
 from vllm.config import ModelConfig
 
-from .direct import begin_direct_reload, finish_direct_reload, reloads_directly
-from .layerwise import finalize_layerwise_reload, initialize_layerwise_reload
+from .direct import (
+    begin_direct_reload,
+    end_direct_reload,
+    finish_direct_reload,
+    reloads_directly,
+)
+from .layerwise import (
+    abort_layerwise_reload,
+    finalize_layerwise_reload,
+    initialize_layerwise_reload,
+)
 
-__all__ = ["finish_reload", "start_reload", "weight_update_active"]
+__all__ = ["abort_reload", "finish_reload", "start_reload", "weight_update_active"]
 
 
 _weight_update_active = False
@@ -31,6 +40,16 @@ def start_reload(model: torch.nn.Module) -> None:
     else:
         initialize_layerwise_reload(model)
     _weight_update_active = True
+
+
+def abort_reload(model: torch.nn.Module) -> None:
+    """End a failed delivery without processing an incomplete checkpoint."""
+    global _weight_update_active
+    _weight_update_active = False
+    if reloads_directly(model):
+        end_direct_reload(model)
+    else:
+        abort_layerwise_reload(model)
 
 
 def finish_reload(

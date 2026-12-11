@@ -39,6 +39,7 @@ __all__ = [
     "get_layerwise_info",
     "record_metadata_for_reloading",
     "initialize_layerwise_reload",
+    "abort_layerwise_reload",
     "finalize_layerwise_processing",
     "finalize_layerwise_reload",
     "max_layer_reload_bytes",
@@ -328,8 +329,30 @@ def _check_requantization_source_fully_loaded(
     )
 
 
+def abort_layerwise_reload(model: torch.nn.Module) -> None:
+    """Discard buffered writes and restore the live tensors of pending layers."""
+    for layer in model.modules():
+        info = LAYERWISE_INFO.get(layer)
+        if info is None or info.kernel_tensors is None:
+            continue
+        _place_kernel_tensors(layer, info)
+        # Tensors kept live during reload (e.g. bias) were wrapped in place.
+        for tensor in get_layer_tensors(layer).values():
+            if _get_weight_loader(tensor).__name__ == "online_process_loader":
+                tensor.weight_loader = _get_original_loader(tensor)
+        method = getattr(layer, "quant_method", None)
+        if (abort := getattr(method, "abort_layerwise_reload", None)) is not None:
+            abort(layer)
+        info.reset()
+        LOADING_LAYERS.discard(layer)
+
+
 def finalize_layerwise_reload(model: torch.nn.Module, model_config: ModelConfig):
-    finalize_layerwise_processing(model, model_config)
+    try:
+        finalize_layerwise_processing(model, model_config)
+    except BaseException:
+        abort_layerwise_reload(model)
+        raise
     finalize_model_weights(model)
 
 

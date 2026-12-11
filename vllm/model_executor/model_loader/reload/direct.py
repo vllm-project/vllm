@@ -44,6 +44,7 @@ __all__ = [
     "direct_reload_active",
     "direct_reload_enabled",
     "direct_reload_refusal",
+    "end_direct_reload",
     "finish_direct_reload",
     "loadable_tensors",
     "mark_loaded",
@@ -182,24 +183,33 @@ def mark_loaded(model: torch.nn.Module, name: str) -> None:
         names.add(name)
 
 
-def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) -> None:
+def _check_update_complete(
+    model: torch.nn.Module, model_config: ModelConfig, loaded: set[str] | None
+) -> set[torch.nn.Parameter | str] | None:
     """Raise unless the update loaded every parameter cold start loaded, except
     tensors owned by another model and those level 2 sleep preserves.
     `load_weights` reports parameter names, whatever checkpoint names fed
     them (fused or per-expert); a tied parameter counts under either name."""
-    loaded = model.__dict__.pop("_loaded_params", None)
+    if loaded is None:
+        return None
     required = model.__dict__.get("_required_params")
-    if loaded is None or required is None:  # the model does not report loads
-        return
-    if not required:  # dummy start: the first update sets what is required
-        model._required_params = loaded
-        return
-    preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
     params = dict(model.named_parameters(remove_duplicate=False))
-    covered = {params.get(n, n) for n in loaded}
+    # Wrappers may return names relative to the wrapped model.
+    if relative := loaded.union(required or ()) - params.keys():
+        aliases: dict[str, torch.nn.Parameter] = {}
+        for name, param in params.items():
+            while "." in name:
+                name = name.partition(".")[2]
+                if name in relative and aliases.setdefault(name, param) is not param:
+                    raise RuntimeError(f"direct reload: ambiguous parameter {name}")
+        params.update(aliases)
+    delivered = {params.get(n, n) for n in loaded}
+    if not required:
+        return delivered
+    preserved = getattr(model_config, "sleep_preserve_parameter_names", ())
     # A drafter can adopt the target's embeddings and head after cold start.
     # Only a checkpoint tensor with a known, different owner is exempt.
-    covered.update(
+    covered = delivered.union(
         p
         for p in params.values()
         if (ckpt := getattr(p, "_ckpt", None)) is not None
@@ -217,6 +227,7 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
             f"cold start loaded (e.g. {missing[:8]}); every update must resend "
             "them, start a new full update"
         )
+    return delivered
 
 
 def _module_refusal(model: torch.nn.Module) -> str | None:
@@ -377,6 +388,17 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
     )
 
 
+def end_direct_reload(model: torch.nn.Module) -> set[str] | None:
+    """Stop tracking delivery, including when a failed update needs a full retry."""
+    if not model.__dict__.pop("_direct_reload_begun", False):
+        # e.g. a retry after a failed finish, which may have processed some
+        # modules already: only a new full update repairs the model
+        raise RuntimeError(
+            "direct reload: finish without a begin; start a new full update"
+        )
+    return model.__dict__.pop("_loaded_params", None)
+
+
 @torch.no_grad()
 def finish_direct_reload(
     model: torch.nn.Module, model_config: ModelConfig, device: torch.device
@@ -384,13 +406,9 @@ def finish_direct_reload(
     """Rerun cold-start post-load processing."""
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
-    if not model.__dict__.pop("_direct_reload_begun", False):
-        # e.g. a retry after a failed finish, which may have processed some
-        # modules already: only a new full update repairs the model
-        raise RuntimeError(
-            "direct reload: finish without a begin; start a new full update"
-        )
-    _check_update_complete(model, model_config)
+    loaded = end_direct_reload(model)
+    delivered = _check_update_complete(model, model_config, loaded)
+    first = model._required_params == set()
     if device.type != "cpu":
         torch.accelerator.synchronize()  # engines may write on other streams
 
@@ -400,5 +418,13 @@ def finish_direct_reload(
     for module in model.modules():
         if isinstance(getattr(module, "quant_method", None), QuantizeMethodBase):
             module.__dict__.pop("_already_called_process_weights_after_loading", None)
+            # A load plan bypasses weight loaders. Coupled transforms must know
+            # which checkpoint tensors arrived and which kept their runtime bytes.
+            prepare = getattr(module, "prepare_direct_reload", None)
+            if prepare is not None and delivered is not None:
+                params = module.named_parameters(recurse=False, remove_duplicate=False)
+                prepare({n for n, p in params if p in delivered}, first)
 
     process_weights_after_loading(model, model_config, device)
+    if first and loaded is not None:
+        model._required_params = loaded
