@@ -1024,7 +1024,9 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
                 start -= 1
             while end < len(token_ids) and token_ids[end] in added_ids:
                 end += 1
-            runs.add((start, end))
+            # Each side was encoded on its own, so only a run across the edge can merge
+            if start < edge < end:
+                runs.add((start, end))
         for start, end in sorted(runs, reverse=True):
             text = tokenizer.decode(token_ids[start:end])
             run = cached_encode(tokenizer, text, add_special_tokens=False)

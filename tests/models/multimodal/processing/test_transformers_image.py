@@ -281,6 +281,25 @@ def test_spliced_prompt_matches_hf_expansion(model_id, prompt):
     assert result["prompt_token_ids"] == hf_ids
 
 
+def test_placeholder_leaves_merged_newlines_to_the_text():
+    """Gemma 3 wraps an image in "\\n\\n", which merges with the "\\n" on either side of
+    it in the prompt, so the placeholder only keeps the image's own tokens."""
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(model="google/gemma-3-4b-it", model_impl="transformers")
+    )
+    info = mm_processor.info
+    image = ImageAsset("cherry_blossom").pil_image
+    result = mm_processor(
+        prompt="What is\n<start_of_image>\nthis?",
+        mm_items=info.parse_mm_data({"image": image}),
+        hf_processor_mm_kwargs={},
+    )
+    (placeholder,) = result["mm_placeholders"]["image"]
+    ids = result["prompt_token_ids"]
+    edges = [ids[placeholder.offset], ids[placeholder.offset + placeholder.length - 1]]
+    assert info.get_tokenizer().decode(edges) == "<start_of_image><end_of_image>"
+
+
 @pytest.mark.skipif(
     Version(transformers.__version__) < Version("5.23.0"),
     reason="Per-request image processor kwargs need Transformers 5.23",
