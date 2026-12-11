@@ -83,6 +83,7 @@ def _make_worker(engine: _RecordingEngine | None) -> Worker:
     worker.vllm_config = VllmConfig()
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
+    worker._weights_asleep = False
     worker._incomplete_weight_updates = set()
     worker._weight_update_is_draft = False
     worker._kv_cache_reclaimable = False
