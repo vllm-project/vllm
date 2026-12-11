@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures::Stream;
 use trait_set::trait_set;
 use uuid::Uuid;
-use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
+use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{PromptCacheUsage, RequestTimestamps, WeightVersionSpan};
@@ -45,6 +45,8 @@ pub(crate) enum AssistantEvent {
         token_count: Option<usize>,
     },
     /// Per-decoded-update sample metadata: logprobs and/or output token IDs.
+    /// Follows the content and tool-call deltas of its update, including
+    /// output a parser releases when the last update finishes the stream.
     LogprobsDelta {
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,
@@ -75,6 +77,8 @@ pub(crate) enum AssistantEvent {
         /// Routed-expert rows for the whole request, when the engine returned
         /// any.
         routed_experts: Option<Box<WireNdArray>>,
+        /// Auxiliary object listings written by the engine, if any.
+        aux_objects: Option<Vec<AuxObject>>,
     },
 }
 

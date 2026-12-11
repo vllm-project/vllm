@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 
 use futures::Stream;
 use trait_set::trait_set;
-use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
+use vllm_engine_core_client::protocol::output::{AuxObject, RequestSpecDecodeMetrics};
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{RequestTimestamps, WeightVersionSpan};
@@ -45,6 +45,8 @@ pub struct CollectedAssistantMessage {
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
     /// Routed-expert rows for the whole request, when the engine returned any.
     pub routed_experts: Option<WireNdArray>,
+    /// Auxiliary object listings written by the engine, if any.
+    pub aux_objects: Option<Vec<AuxObject>>,
 }
 
 /// Per-request stream of chat events.
@@ -155,6 +157,7 @@ impl ChatEventStream {
                     ec_transfer_params,
                     weight_versions,
                     routed_experts,
+                    aux_objects,
                 } => {
                     return Ok(CollectedAssistantMessage {
                         message: done,
@@ -173,6 +176,7 @@ impl ChatEventStream {
                         ec_transfer_params: ec_transfer_params.map(|value| *value),
                         weight_versions,
                         routed_experts: routed_experts.map(|rows| *rows),
+                        aux_objects,
                     });
                 }
                 ChatEvent::ToolCallEnd { call, .. } => {
@@ -304,6 +308,7 @@ mod tests {
                     ec_transfer_params: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                 }),
             ]),
         );
@@ -358,6 +363,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }
         );
     }

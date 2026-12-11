@@ -315,6 +315,7 @@ pub(crate) async fn structured_chat_event_stream(
                 ec_transfer_params,
                 weight_versions,
                 routed_experts,
+                aux_objects,
             } => {
                 for next in state.close_open_blocks() {
                     y.yield_ok(next).await;
@@ -330,6 +331,7 @@ pub(crate) async fn structured_chat_event_stream(
                     ec_transfer_params,
                     weight_versions,
                     routed_experts,
+                    aux_objects,
                 })
                 .await;
             }
@@ -372,6 +374,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -432,6 +435,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -490,6 +494,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -548,6 +553,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -621,6 +627,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 
@@ -678,6 +685,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             }),
         ]);
 

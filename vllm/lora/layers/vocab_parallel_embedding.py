@@ -87,9 +87,10 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
         # Dynamic Shape specialization in torch.compile
         num_tokens = x.numel()
         embeddings_indices = self.punica_wrapper._embeddings_indices[:num_tokens]
+        offsets = embeddings_indices.view_as(x) * self.base_layer.org_vocab_size
 
         full_lora_a_embeddings = F.embedding(
-            x + embeddings_indices.view_as(x),
+            x + offsets,
             self.lora_a_stacked_2d,
         )
         full_output = self.base_layer.forward(x)

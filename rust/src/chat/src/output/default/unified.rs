@@ -281,6 +281,12 @@ pub(crate) async fn unified_event_stream(
                     next.record_first_content_token(timestamp, &mut first_content_token_ts);
                     y.yield_ok(next).await;
                 }
+                if finished.is_some() {
+                    for next in state.finish()? {
+                        next.record_first_content_token(timestamp, &mut first_content_token_ts);
+                        y.yield_ok(next).await;
+                    }
+                }
                 if let Some(sampling_mask) = sampling_mask {
                     y.yield_ok(AssistantEvent::SamplingMask(sampling_mask)).await;
                 }
@@ -292,10 +298,6 @@ pub(crate) async fn unified_event_stream(
                     .await;
                 }
                 if let Some(finished) = finished {
-                    for next in state.finish()? {
-                        next.record_first_content_token(timestamp, &mut first_content_token_ts);
-                        y.yield_ok(next).await;
-                    }
                     y.yield_ok(AssistantEvent::Done {
                         usage: ChatTokenUsage {
                             engine: finished.usage,
@@ -309,6 +311,7 @@ pub(crate) async fn unified_event_stream(
                         ec_transfer_params: finished.ec_transfer_params,
                         weight_versions: finished.weight_versions,
                         routed_experts: finished.routed_experts,
+                        aux_objects: finished.aux_objects,
                     })
                     .await;
                 }
@@ -440,6 +443,7 @@ mod tests {
                 spec_decode_metrics: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
                 timestamps: Default::default(),
             })),
         }
@@ -776,6 +780,7 @@ mod tests {
                     ec_transfer_params: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                 },
             ]
         );
@@ -827,6 +832,7 @@ mod tests {
                     ec_transfer_params: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                 },
             ]
         );
@@ -864,6 +870,55 @@ mod tests {
                     ec_transfer_params: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unified_stream_emits_finish_output_before_the_last_logprobs_delta() {
+        let mut last = finished_delta("raw");
+        let vllm_text::output::DecodedTextEvent::TextDelta { sampled, .. } = &mut last else {
+            unreachable!()
+        };
+        sampled.token_ids = vec![7];
+        let events = collect(
+            ScriptedParser::new([ScriptedStep::Output(text("visible"))])
+                .with_finish_output(text("tail")),
+            vec![last],
+        )
+        .await;
+
+        // The released tail belongs to the last update, so its token IDs follow it.
+        assert_eq!(
+            events,
+            vec![
+                AssistantEvent::TextDelta {
+                    kind: AssistantBlockKind::Text,
+                    delta: "visible".to_string(),
+                    token_count: None,
+                },
+                AssistantEvent::TextDelta {
+                    kind: AssistantBlockKind::Text,
+                    delta: "tail".to_string(),
+                    token_count: None,
+                },
+                AssistantEvent::LogprobsDelta {
+                    logprobs: None,
+                    token_ids: vec![7],
+                },
+                AssistantEvent::Done {
+                    usage: done_usage(0),
+                    timestamps: Default::default(),
+                    first_content_token_ts: None,
+                    spec_decode_metrics: None,
+                    finish_reason: crate::FinishReason::Stop(None),
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                    aux_objects: None,
                 },
             ]
         );
@@ -921,6 +976,7 @@ mod tests {
                     ec_transfer_params: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                 },
             ]
         );
@@ -972,6 +1028,7 @@ mod tests {
                 ec_transfer_params: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
             };
             assert_eq!(
                 events,
