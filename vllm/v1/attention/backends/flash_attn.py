@@ -101,7 +101,7 @@ FA4_DENSE_LONG_SEQLEN_K = 16384
 
 
 class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"]):
-    """Warm paged FA4 on Blackwell and Hopper, causal or with segment masks."""
+    """Warm paged FA4 on Blackwell and Hopper."""
 
     @dataclass(frozen=True, slots=True)
     class CompileKey:
@@ -121,7 +121,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         use_batch_lookup: bool
         variant: str
         seqlen_k_capacity: int
-        # "causal", or "noncausal" or "dynamic" for document-range segments.
+        # "causal", "noncausal", or "dynamic" for per-sequence causal masks.
         mask: str = "causal"
 
     @staticmethod
@@ -204,7 +204,34 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         batch_lookups = WarmupChoices(False)
         masks = WarmupChoices("causal")
         seqlen_k_capacity = FA4_DENSE_MAX_SEQLEN_K
-        if major in (10, 11) and (8 <= head_dim <= 128 or head_dim == 256):
+        is_diffusion = bool(getattr(vllm_config.model_config, "is_diffusion", False))
+        if is_diffusion:
+            # CuTeDSL currently supports per-sequence causal masks only on SM90.
+            if major != 9 or not (8 <= head_dim <= 256 or head_dim == 512):
+                return []
+            window_size = _maybe_symmetrize_window(window_size, False)
+            masks = WarmupChoices("dynamic")
+            diffusion_tiles = [dict(q_stage=1, is_static_persistent=True, variant="")]
+            if head_dim == 512:
+                from vllm.vllm_flash_attn.cute import interface as fa4
+
+                if hasattr(fa4, "_hd512_combine_config"):
+                    # Newer FA4 can use clustered TMA loads for long, unsplit KV.
+                    diffusion_tiles.append(
+                        dict(q_stage=1, is_static_persistent=False, variant="long_kv")
+                    )
+                    seqlen_k_capacity = max(
+                        vllm_config.model_config.max_model_len, FA4_DENSE_LONG_SEQLEN_K
+                    )
+            q_tiles = zip_inputs(*diffusion_tiles)
+            # The combine specialization starts at 16 splits for small heads,
+            # and at 32 for larger heads. Cover the runtime split buckets.
+            split_counts = (
+                WarmupChoices(1, 16, 32, 64, 128, 256)
+                if head_dim <= 64
+                else WarmupChoices(1, 32, 64, 128, 256)
+            )
+        elif major in (10, 11) and (8 <= head_dim <= 128 or head_dim == 256):
             from vllm.vllm_flash_attn.cute.interface import BIN_BATCH_SEARCH_THRESH
 
             max_model_len = vllm_config.model_config.max_model_len
@@ -256,13 +283,12 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         else:
             return []
 
-        return self._trace_dispatch(self.dispatch)(
-            q_tiles,
-            is_single_batch=single_batches,
-            num_splits=split_counts,
-            use_batch_lookup=batch_lookups,
+        def should_warm_diffusion(*, num_splits, variant):
+            return variant != "long_kv" or num_splits == 1
+
+        def should_warm(*, num_splits, use_batch_lookup, variant, mask):
             # SplitKV schedules with a tile semaphore, not the batch lookup.
-            _when=lambda *, num_splits, use_batch_lookup, variant, mask: (
+            return (
                 (
                     (num_splits > 1) == (variant == "long_kv")
                     or variant in ("", "decode")
@@ -273,7 +299,14 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
                 )
                 # One split variant covers the forward kernel for each mask.
                 and (mask == "causal" or num_splits in (1, 32))
-            ),
+            )
+
+        return self._trace_dispatch(self.dispatch)(
+            q_tiles,
+            is_single_batch=single_batches,
+            num_splits=split_counts,
+            use_batch_lookup=batch_lookups,
+            _when=should_warm_diffusion if is_diffusion else should_warm,
             dtype=vllm_config.model_config.dtype,
             num_qo_heads=num_qo_heads,
             num_kv_heads=kv_cache_spec.num_kv_heads,
@@ -326,22 +359,30 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             batch_size = BIN_BATCH_SEARCH_THRESH
         else:
             batch_size = 1 if compile_key.is_single_batch else 2
+        is_dynamic = compile_key.mask == "dynamic"
+        kv_heads = 1
+        q_heads = compile_key.qhead_per_kvhead
+        if is_dynamic and compile_key.variant == "long_kv":
+            kv_heads = compile_key.num_qo_heads // compile_key.qhead_per_kvhead
+            q_heads = compile_key.num_qo_heads
+            max_seqlen_k = compile_key.seqlen_k_capacity
         kv_shape = (
             FA4_DENSE_NUM_BLOCKS,
             compile_key.page_size,
-            1,
+            kv_heads,
             compile_key.head_dim,
         )
+        head_stride = 2 * compile_key.page_size * compile_key.head_dim
         kv_stride = (
-            2 * compile_key.page_size * compile_key.head_dim,
+            kv_heads * head_stride,
             2 * compile_key.head_dim,
-            2 * compile_key.head_dim,
+            head_stride if kv_heads > 1 else 2 * compile_key.head_dim,
             1,
         )
         compile_flash_attn_varlen_func_from_specs(
             q_shape=(
                 batch_size * max_seqlen_q,
-                compile_key.qhead_per_kvhead,
+                q_heads,
                 compile_key.head_dim,
             ),
             k_shape=kv_shape,
@@ -357,10 +398,11 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             ),
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
-            causal=compile_key.mask != "noncausal",
-            dynamic_causal_shape=(
-                (batch_size,) if compile_key.mask == "dynamic" else None
+            causal=(
+                compile_key.mask != "noncausal"
+                and not (is_dynamic and compile_key.has_window_right)
             ),
+            dynamic_causal_shape=(batch_size,) if is_dynamic else None,
             window_size=[
                 (max_seqlen_k if compile_key.variant == "long_kv" else 1)
                 if compile_key.has_window_left
@@ -372,32 +414,51 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             fa_version=4,
             return_softmax_lse=False,
         )
-        if compile_key.head_dim == 512 and compile_key.num_splits > 1:
+        if (compile_key.head_dim == 512 or is_dynamic) and compile_key.num_splits > 1:
             from torch._subclasses.fake_tensor import FakeTensorMode
 
-            from vllm.vllm_flash_attn.cute.interface import _flash_attn_fwd_combine
+            from vllm.vllm_flash_attn.cute import interface as fa4
 
             # FA4's forward compile-only entry returns before its transitive
             # SplitKV combine. Call the native combine entry in FakeTensorMode:
             # it populates the native cache without launching the kernel. The
             # combine keys on the layer's query heads.
             num_heads = compile_key.num_qo_heads
+            combine_kwargs = {}
+            total_q = 2
+            if (
+                is_dynamic
+                and compile_key.head_dim == 512
+                and hasattr(fa4, "_hd512_combine_config")
+            ):
+                # Multi-token diffusion forwards use the standard HD512 PDL
+                # combine geometry. Give the heuristic enough query rows.
+                total_q = 512
+                combine_kwargs = dict(hd512_combine=True, max_seqlen_q=256)
             with FakeTensorMode():
-                _flash_attn_fwd_combine(
+                fa4._flash_attn_fwd_combine(
                     torch.empty(
-                        (compile_key.num_splits, 2, num_heads, 512),
+                        (
+                            compile_key.num_splits,
+                            total_q,
+                            num_heads,
+                            compile_key.head_dim,
+                        ),
                         dtype=torch.float32,
                         device="cuda",
                     ),
                     torch.empty(
-                        (compile_key.num_splits, 2, num_heads),
+                        (compile_key.num_splits, total_q, num_heads),
                         dtype=torch.float32,
                         device="cuda",
                     ),
                     torch.empty(
-                        (2, num_heads, 512), dtype=compile_key.dtype, device="cuda"
+                        (total_q, num_heads, compile_key.head_dim),
+                        dtype=compile_key.dtype,
+                        device="cuda",
                     ),
                     cu_seqlens=torch.empty((3,), dtype=torch.int32, device="cuda"),
+                    **combine_kwargs,
                 )
 
     def __call__(
