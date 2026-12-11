@@ -781,6 +781,34 @@ def test_encoder_cudagraph_config_respects_max_soft_tokens(mm_processor_kwargs):
     assert config.capture_axes == ((70, 140, 280, 560),)
 
 
+def test_gemma3n_embeds_hard_tokens_with_their_embedder():
+    """Tokens in the vision and audio vocabularies, such as <end_of_image>, are
+    embedded by embed_vision / embed_audio as in Transformers; other tokens
+    keep their text embedding."""
+
+    class FakeEmbedder(torch.nn.Module):
+        def __init__(self, vocab_offset: int, value: float):
+            super().__init__()
+            self.vocab_offset, self.vocab_size, self.value = vocab_offset, 4, value
+
+        def forward(self, input_ids):
+            local = (input_ids - self.vocab_offset).float().unsqueeze(-1)
+            return (local + self.value).expand(*input_ids.shape, 2)
+
+    model = object.__new__(Gemma3nForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.embed_vision = FakeEmbedder(vocab_offset=100, value=10.0)
+    model.embed_audio = FakeEmbedder(vocab_offset=104, value=20.0)
+
+    input_ids = torch.tensor([1, 100, 103, 104, 107, 108])
+    output = model._embed_text_input_ids(
+        input_ids, lambda ids: torch.zeros(len(ids), 2), is_multimodal=None
+    )
+
+    expected = torch.tensor([0.0, 10.0, 13.0, 20.0, 23.0, 0.0])
+    torch.testing.assert_close(output, expected.unsqueeze(-1).expand(-1, 2))
+
+
 @pytest.mark.parametrize(
     "model_cls", [Gemma4ForConditionalGeneration, Gemma3nForConditionalGeneration]
 )
