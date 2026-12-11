@@ -8,7 +8,18 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization import (
+    _CUSTOMIZED_METHOD_TO_QUANT_CONFIG,
+    get_quantization_config,
+    register_quantization_config,
+)
+from vllm.model_executor.layers.quantization.experts_int8 import ExpertsInt8Config
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+from vllm.model_executor.layers.quantization.online.fp8 import (
+    Fp8PtpcOnlineLinearMethod,
+)
 from vllm.model_executor.layers.quantization.online.lm_head import (
+    lm_head_quant_method,
     quantized_lm_head_copy,
     refresh_quantized_lm_heads,
 )
@@ -77,6 +88,95 @@ def test_tracks_bf16_head_through_logits_processor(
     top1 = (out.argmax(-1) == ref.argmax(-1)).float().mean().item()
     assert rel_err < max_rel_err
     assert top1 > min_top1
+
+
+@requires_cuda
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="FP8 W8A16 needs CUDA")
+def test_builtin_fp8_draft_head_keeps_activations_without_fp8_gemm(
+    default_vllm_config, dist_init, monkeypatch
+):
+    monkeypatch.setattr(current_platform, "supports_fp8", lambda: False)
+    head = _target_head(monkeypatch)
+
+    method = lm_head_quant_method("fp8")
+    assert isinstance(method, Fp8PtpcOnlineLinearMethod)
+    assert method.activation_quant_key is None
+    draft_head = quantized_lm_head_copy(head, "fp8")
+    assert isinstance(draft_head.quant_method, Fp8PtpcOnlineLinearMethod)
+    assert draft_head.quant_method.activation_quant_key is None
+    assert draft_head.weight.dtype != head.weight.dtype
+    with pytest.raises(ValueError, match="needs an unquantized fp16/bf16 lm_head"):
+        quantized_lm_head_copy(draft_head, "fp8")
+
+
+_FP8_FACTORY = (
+    "vllm.model_executor.layers.quantization.online.fp8.Fp8PtpcOnlineLinearMethod"
+)
+
+
+class _DraftFP8Config(OnlineQuantizationConfig):
+    _LM_HEAD_METHODS = {"custom-fp8": _FP8_FACTORY, "nvfp4": _FP8_FACTORY}
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("format_name", "checkpoint_quantized"),
+    [("custom-fp8", False), ("nvfp4", True)],
+)
+def test_quantized_lm_head_copy_uses_quantization_config(
+    default_vllm_config, dist_init, monkeypatch, format_name, checkpoint_quantized
+):
+    """An added or overridden format uses the selected config, including refresh."""
+    head = _target_head(monkeypatch)
+    expected = _tensors(quantized_lm_head_copy(head, "fp8"))
+    checkpoint_config = ExpertsInt8Config() if checkpoint_quantized else None
+    default_vllm_config.quant_config = checkpoint_config
+    with monkeypatch.context() as registry:
+        registry.setitem(
+            _CUSTOMIZED_METHOD_TO_QUANT_CONFIG,
+            "online",
+            get_quantization_config("online"),
+        )
+        register_quantization_config("online")(_DraftFP8Config)
+        draft_head = quantized_lm_head_copy(head, format_name)
+        assert default_vllm_config.quant_config is checkpoint_config
+    actual = _tensors(draft_head)
+    assert actual.keys() == expected.keys()
+    for name in actual.keys() - {"workspace"}:
+        assert torch.equal(actual[name], expected[name]), name
+
+    refresh_quantized_lm_heads(draft_head)
+    for name in actual.keys() - {"workspace"}:
+        assert torch.equal(_tensors(draft_head)[name], expected[name]), name
+
+
+@pytest.mark.parametrize(
+    ("methods", "format_name", "available"),
+    [
+        ({}, "bogus", "['fp8', 'nvfp4']"),
+        (
+            {"custom-fp8": _FP8_FACTORY, "custom-fp4": _FP8_FACTORY},
+            "bogus",
+            "['custom-fp4', 'custom-fp8']",
+        ),
+        ({"custom-fp8": _FP8_FACTORY}, "fp8", "['custom-fp8']"),
+        ({"custom-fp8": _FP8_FACTORY, "fp8": None}, "fp8", "['custom-fp8']"),
+        ({"custom-fp8": _FP8_FACTORY, "nvfp4": None}, "nvfp4", "['custom-fp8']"),
+        ({"fp8": None, "nvfp4": None}, "fp8", "none"),
+    ],
+)
+def test_draft_quantization_config_lists_only_supported_formats(
+    methods, format_name, available
+):
+    class DraftConfig(OnlineQuantizationConfig):
+        _LM_HEAD_METHODS = methods
+
+    with pytest.raises(ValueError) as exc_info:
+        DraftConfig.get_draft_lm_head_quantization_method(format_name)
+    assert str(exc_info.value) == (
+        f"Unsupported draft_lm_head_quantization {format_name!r}; "
+        f"supported formats on this platform: {available}"
+    )
 
 
 @requires_cuda
