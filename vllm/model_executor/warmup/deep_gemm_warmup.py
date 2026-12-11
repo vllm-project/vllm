@@ -44,13 +44,19 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
     from vllm.models.deepseek_v4.nvidia.model import DeepseekV4MoE
+    from vllm.models.ergo.nvidia.mega_moe import ErgoMegaMoE
     from vllm.models.glm5next.common.model import Glm5NextMoE
     from vllm.models.kimi_k3.nvidia.model import KimiMoE
     from vllm.models.minimax_m3.nvidia.model import MiniMaxM3MoE
     from vllm.models.qwen4_exp.nvidia.mega_moe import Qwen4ExpMegaMoeBlock
 
     MegaMoEModule: TypeAlias = (
-        DeepseekV4MoE | KimiMoE | MiniMaxM3MoE | Qwen4ExpMegaMoeBlock | Glm5NextMoE
+        DeepseekV4MoE
+        | KimiMoE
+        | MiniMaxM3MoE
+        | Qwen4ExpMegaMoeBlock
+        | Glm5NextMoE
+        | ErgoMegaMoE
     )
 
 
@@ -182,6 +188,9 @@ def _mega_moe_may_use_deep_gemm(
         return module.use_native_mega_moe
     qwen4_exp = sys.modules.get("vllm.models.qwen4_exp.nvidia.mega_moe")
     if qwen4_exp is not None and isinstance(module, qwen4_exp.Qwen4ExpMegaMoeBlock):
+        return True
+    ergo = sys.modules.get("vllm.models.ergo.nvidia.mega_moe")
+    if ergo is not None and isinstance(module, ergo.ErgoMegaMoE):
         return True
     kimi = sys.modules.get("vllm.models.kimi_k3.nvidia.model")
     minimax = sys.modules.get("vllm.models.minimax_m3.nvidia.model")
@@ -528,7 +537,13 @@ def _get_fp8_fp4_mega_moe_m_values(
     gate, experts = module.gate, module.experts
     uses_mega_gate = _mega_moe_uses_mega_gate(module) and module.use_mega_gate
     if module.use_sequence_parallel:
-        max_tokens = cdiv(max_tokens, module.tp_size)
+        per_rank = cdiv(max_tokens, module.tp_size)
+        if not getattr(module, "use_hybrid_moe", False):
+            max_experts_tokens = getattr(experts, "max_num_tokens", per_rank)
+            per_rank = max(
+                per_rank, min(max_tokens, max_experts_tokens, module.tp_size - 1)
+            )
+        max_tokens = per_rank
 
     m_values: dict[tuple, int] = {}
     for num_tokens in range(1, max_tokens + 1):
