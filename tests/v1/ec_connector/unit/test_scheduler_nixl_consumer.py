@@ -481,6 +481,7 @@ def test_in_flight_read_settles_without_requests_after_shutdown(monkeypatch):
     s.build_connector_meta(scheduler_output=None)
 
     # The request is aborted; the read is still in flight.
+    s.request_finished(req)
     s.request_shutdown()
     assert s.has_pending_push_work() is True
 
