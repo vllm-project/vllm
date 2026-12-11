@@ -39,6 +39,8 @@ from ..types import (
     RequestFactory,
     RequestGenerator,
     ScoringRenderParams,
+    input_to_seq,
+    is_conversations,
 )
 
 logger = init_logger(__name__)
@@ -163,21 +165,20 @@ class PoolingIOProcessor:
     ) -> tuple[RequestFactory, int]:
         assert isinstance(ctx, OfflineEncodeInputsContext)
 
-        prompts_seq = prompt_to_seq(ctx.prompts)
+        prompts_seq = input_to_seq(ctx.prompts)
         num_requests = len(prompts_seq)
         pooling_task = ctx.pooling_task
 
         parsed_prompts = [
             (
                 prompt
-                if isinstance(prompt, bytes)
+                if isinstance(prompt, bytes) or is_conversations(prompt)
                 else parse_model_prompt(self.model_config, prompt)
             )
             for prompt in prompts_seq
         ]
 
         cmpl_tok_params = ctx.build_tok_params(self.renderer.default_cmpl_tok_params)
-
         pooling_params: PoolingParams | Sequence[PoolingParams]
         if ctx.pooling_params is None:
             pooling_params = PoolingParams()
@@ -185,10 +186,10 @@ class PoolingIOProcessor:
             pooling_params = ctx.pooling_params
 
         if isinstance(pooling_params, Sequence):
-            logger.warning(
-                "Received a Sequence of PoolingParams; skipping prompt_extras"
-                "construction because per-item pooling params are not supported here."
-            )
+            if any(not is_conversations(prompt) for prompt in parsed_prompts):
+                logger.warning(
+                    "Per-item prompt extras are only supported for chat inputs."
+                )
             target_params = None
         else:
             target_params = pooling_params
@@ -213,10 +214,53 @@ class PoolingIOProcessor:
         seq_lora_requests = self._lora_request_to_seq(ctx.lora_request, num_requests)
         seq_priority = self._priority_to_seq(ctx.priorities, num_requests)
 
+        chat_options = {
+            i: (
+                ctx.build_chat_params(
+                    params,
+                    self.chat_template,
+                    self.template_kwargs,
+                    tokenize=(
+                        is_mistral_tokenizer(self.renderer.tokenizer)
+                        or self.model_config.enable_prompt_embeds
+                    ),
+                ),
+                ctx.build_prompt_extras(params)
+                if isinstance(pooling_params, Sequence)
+                else prompt_extras,
+            )
+            for i, (prompt, params) in enumerate(
+                zip(parsed_prompts, params_seq, strict=True)
+            )
+            if is_conversations(prompt)
+        }
+        chat_tok_params = (
+            ctx.build_tok_params(
+                self.renderer.default_chat_tok_params.with_kwargs(
+                    add_special_tokens=False
+                )
+            )
+            if chat_options
+            else None
+        )
+
         def request_factory() -> RequestGenerator:
-            for i in range(num_requests):
+            for i, prompt in enumerate(parsed_prompts):
+                if is_conversations(prompt):
+                    assert chat_tok_params is not None
+                    chat_params, chat_prompt_extras = chat_options[i]
+                    yield EncodeChatRenderParams(
+                        conversations=list(prompt),
+                        chat_params=chat_params,
+                        tok_params=chat_tok_params,
+                        prompt_extras=chat_prompt_extras,
+                        params=params_seq[i],
+                        lora_requests=seq_lora_requests[i],
+                        priorities=seq_priority[i],
+                    )
+                    continue
                 yield EncodeCMPLRenderParams(
-                    prompts=parsed_prompts[i],
+                    prompts=prompt,
                     tok_params=cmpl_tok_params,
                     prompt_extras=prompt_extras,
                     params=params_seq[i],

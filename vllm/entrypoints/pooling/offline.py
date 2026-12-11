@@ -7,7 +7,7 @@ from typing import Any
 from tqdm.auto import tqdm
 
 from vllm.entrypoints.common.offline import OfflineInferenceMixin
-from vllm.inputs import DataPrompt, PromptType
+from vllm.inputs import DataPrompt
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.outputs import (
@@ -28,11 +28,11 @@ from .factories import init_pooling_io_processors
 from .scoring.io_processor import ScoringIOProcessor
 from .scoring.types import ScoreInput
 from .types import (
-    AnyOfflineInputsContext,
     OfflineEncodeInputsContext,
     OfflineOutputsContext,
     OfflinePluginInputsContext,
     OfflineScoringInputsContext,
+    PoolingInput,
     RequestFactory,
 )
 
@@ -64,13 +64,19 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
 
     def encode(
         self,
-        prompts: PromptType | Sequence[PromptType] | DataPrompt,
+        prompts: PoolingInput | Sequence[PoolingInput] | DataPrompt,
         pooling_params: PoolingParams | Sequence[PoolingParams] | None = None,
         *,
         use_tqdm: bool | Callable[..., tqdm] = True,
         lora_request: list[LoRARequest] | LoRARequest | None = None,
         pooling_task: PoolingTask | None = None,
+        add_special_tokens: bool | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
+        chat_template: str | None = None,
+        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
         cache_salt: str | None = None,
         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
@@ -83,9 +89,9 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         into a single list and pass it to this method.
 
         Args:
-            prompts: The prompts to the LLM. You may pass a sequence of prompts
-                for batch inference. See [PromptType][vllm.inputs.PromptType]
-                for more details about the format of each prompt.
+            prompts: A prompt, a list of chat message dictionaries, or a batch
+                containing either input form.
+                See [PromptType][vllm.inputs.PromptType] for prompt formats.
             pooling_params: The pooling parameters for pooling. If None, we
                 use the default pooling parameters.
             use_tqdm: If `True`, shows a tqdm progress bar.
@@ -94,7 +100,21 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 If `False`, no progress bar is created.
             lora_request: LoRA request to use for generation, if any.
             pooling_task: Override the pooling task to use.
+            add_special_tokens: Whether to add special tokens (e.g. BOS).
+                `None` defaults to `True` for completion text and `False` for
+                rendered chat text. For templates that emit token IDs
+                directly, the template controls special tokens.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
+            chat_template: The chat template to apply to chat inputs. If None, use
+                the chat template passed to the LLM constructor.
+            chat_template_content_format: How to render chat message content.
+            add_generation_prompt: If true, add the generation prompt to the
+                chat template.
+            continue_final_message: If true, leave the final chat message
+                open-ended so the model continues it. Mutually exclusive with
+                `add_generation_prompt`.
+            chat_template_kwargs: Extra keyword args forwarded to the chat
+                template renderer.
             cache_salt: If set, the prefix cache is salted with this string to
                 prevent prompt guessing in multi-user environments.
             media_io_kwargs: Extra kwargs forwarded to media IO connectors,
@@ -107,7 +127,8 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
             pooled hidden states in the same order as the input prompts.
 
         """
-        if isinstance(prompts, dict) and "data" in prompts and pooling_task != "plugin":
+        is_plugin_input = isinstance(prompts, dict) and "data" in prompts
+        if is_plugin_input and pooling_task != "plugin":
             raise ValueError(
                 "The 'data' field is only supported for the 'plugin' pooling task."
             )
@@ -116,31 +137,27 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
 
         io_processor = self.pooling_io_processors[pooling_task]
 
-        ctx: AnyOfflineInputsContext
-        if isinstance(prompts, dict) and "data" in prompts:
-            ctx = OfflinePluginInputsContext(
-                pooling_task=pooling_task,
-                prompts=prompts,  # type: ignore[arg-type]
-                tokenization_kwargs=tokenization_kwargs,
-                pooling_params=pooling_params,
-                lora_request=lora_request,
-                priorities=None,
-                cache_salt=cache_salt,
-                media_io_kwargs=media_io_kwargs,
-                mm_processor_kwargs=mm_processor_kwargs,
-            )
-        else:
-            ctx = OfflineEncodeInputsContext(
-                pooling_task=pooling_task,
-                prompts=prompts,
-                tokenization_kwargs=tokenization_kwargs,
-                pooling_params=pooling_params,
-                lora_request=lora_request,
-                priorities=None,
-                cache_salt=cache_salt,
-                media_io_kwargs=media_io_kwargs,
-                mm_processor_kwargs=mm_processor_kwargs,
-            )
+        context_cls = (
+            OfflinePluginInputsContext
+            if is_plugin_input
+            else OfflineEncodeInputsContext
+        )
+        ctx = context_cls(
+            prompts=prompts,  # type: ignore[arg-type]
+            pooling_task=pooling_task,
+            pooling_params=pooling_params,
+            lora_request=lora_request,
+            add_special_tokens=add_special_tokens,
+            tokenization_kwargs=tokenization_kwargs,
+            chat_template=chat_template,
+            chat_template_content_format=chat_template_content_format,
+            add_generation_prompt=add_generation_prompt,
+            continue_final_message=continue_final_message,
+            chat_template_kwargs=chat_template_kwargs,
+            cache_salt=cache_salt,
+            media_io_kwargs=media_io_kwargs,
+            mm_processor_kwargs=mm_processor_kwargs,
+        )
 
         request_factory, num_requests = io_processor.get_request_factory_offline(ctx)
         outputs = self._run_tiling_engine(
@@ -214,12 +231,18 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
 
     def embed(
         self,
-        prompts: PromptType | Sequence[PromptType],
+        prompts: PoolingInput | Sequence[PoolingInput],
         *,
         use_tqdm: bool | Callable[..., tqdm] = True,
         pooling_params: PoolingParams | Sequence[PoolingParams] | None = None,
         lora_request: list[LoRARequest] | LoRARequest | None = None,
+        add_special_tokens: bool | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
+        chat_template: str | None = None,
+        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
         cache_salt: str | None = None,
         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
@@ -231,9 +254,9 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         into a single list and pass it to this method.
 
         Args:
-            prompts: The prompts to the LLM. You may pass a sequence of prompts
-                for batch inference. See [PromptType][vllm.inputs.PromptType]
-                for more details about the format of each prompt.
+            prompts: A prompt, a list of chat message dictionaries, or a batch
+                containing either input form.
+                See [PromptType][vllm.inputs.PromptType] for prompt formats.
             pooling_params: The pooling parameters for pooling. If None, we
                 use the default pooling parameters.
             use_tqdm: If `True`, shows a tqdm progress bar.
@@ -241,7 +264,21 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 it is used to create the progress bar.
                 If `False`, no progress bar is created.
             lora_request: LoRA request to use for generation, if any.
+            add_special_tokens: Whether to add special tokens (e.g. BOS).
+                `None` defaults to `True` for completion text and `False` for
+                rendered chat text. For templates that emit token IDs
+                directly, the template controls special tokens.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
+            chat_template: The chat template to apply to chat inputs. If None, use
+                the chat template passed to the LLM constructor.
+            chat_template_content_format: How to render chat message content.
+            add_generation_prompt: If true, add the generation prompt to the
+                chat template.
+            continue_final_message: If true, leave the final chat message
+                open-ended so the model continues it. Mutually exclusive with
+                `add_generation_prompt`.
+            chat_template_kwargs: Extra keyword args forwarded to the chat
+                template renderer.
             cache_salt: If set, the prefix cache is salted with this string to
                 prevent prompt guessing in multi-user environments.
             media_io_kwargs: Extra kwargs forwarded to media IO connectors,
@@ -265,7 +302,13 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
             pooling_task="token_embed"
             if self.pooling_task == "token_embed"
             else "embed",
+            add_special_tokens=add_special_tokens,
             tokenization_kwargs=tokenization_kwargs,
+            chat_template=chat_template,
+            chat_template_content_format=chat_template_content_format,
+            add_generation_prompt=add_generation_prompt,
+            continue_final_message=continue_final_message,
+            chat_template_kwargs=chat_template_kwargs,
             cache_salt=cache_salt,
             media_io_kwargs=media_io_kwargs,
             mm_processor_kwargs=mm_processor_kwargs,
@@ -277,12 +320,18 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
 
     def classify(
         self,
-        prompts: PromptType | Sequence[PromptType],
+        prompts: PoolingInput | Sequence[PoolingInput],
         *,
         pooling_params: PoolingParams | Sequence[PoolingParams] | None = None,
         use_tqdm: bool | Callable[..., tqdm] = True,
         lora_request: list[LoRARequest] | LoRARequest | None = None,
+        add_special_tokens: bool | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
+        chat_template: str | None = None,
+        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
         cache_salt: str | None = None,
         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
@@ -294,9 +343,9 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         into a single list and pass it to this method.
 
         Args:
-            prompts: The prompts to the LLM. You may pass a sequence of prompts
-                for batch inference. See [PromptType][vllm.inputs.PromptType]
-                for more details about the format of each prompt.
+            prompts: A prompt, a list of chat message dictionaries, or a batch
+                containing either input form.
+                See [PromptType][vllm.inputs.PromptType] for prompt formats.
             pooling_params: The pooling parameters for pooling. If None, we
                 use the default pooling parameters.
             use_tqdm: If `True`, shows a tqdm progress bar.
@@ -304,7 +353,21 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 it is used to create the progress bar.
                 If `False`, no progress bar is created.
             lora_request: LoRA request to use for generation, if any.
+            add_special_tokens: Whether to add special tokens (e.g. BOS).
+                `None` defaults to `True` for completion text and `False` for
+                rendered chat text. For templates that emit token IDs
+                directly, the template controls special tokens.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
+            chat_template: The chat template to apply to chat inputs. If None, use
+                the chat template passed to the LLM constructor.
+            chat_template_content_format: How to render chat message content.
+            add_generation_prompt: If true, add the generation prompt to the
+                chat template.
+            continue_final_message: If true, leave the final chat message
+                open-ended so the model continues it. Mutually exclusive with
+                `add_generation_prompt`.
+            chat_template_kwargs: Extra keyword args forwarded to the chat
+                template renderer.
             cache_salt: If set, the prefix cache is salted with this string to
                 prevent prompt guessing in multi-user environments.
             media_io_kwargs: Extra kwargs forwarded to media IO connectors,
@@ -323,7 +386,13 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
             pooling_params=pooling_params,
             lora_request=lora_request,
             pooling_task="classify",
+            add_special_tokens=add_special_tokens,
             tokenization_kwargs=tokenization_kwargs,
+            chat_template=chat_template,
+            chat_template_content_format=chat_template_content_format,
+            add_generation_prompt=add_generation_prompt,
+            continue_final_message=continue_final_message,
+            chat_template_kwargs=chat_template_kwargs,
             cache_salt=cache_salt,
             media_io_kwargs=media_io_kwargs,
             mm_processor_kwargs=mm_processor_kwargs,
