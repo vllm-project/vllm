@@ -3811,12 +3811,8 @@ class TestDisconnect:
 
         assert result.failed_stores == [7]
 
-    def test_drain_pending_aborts_returns_pending_store_results(self, monkeypatch):
-        """poll() must surface StoreResults queued by drain_pending_aborts()."""
-        # Advance monotonic clock by retry interval on drain_pending_aborts so
-        # collect_results() skips cancel and drain_pending_aborts() completes it.
-        times = iter([100.0, 100.0, 100.0 + 10.0])
-        monkeypatch.setattr(server_mod, "_CANCEL_RETRY_INTERVAL_S", 1.0)
+    def test_drain_pending_aborts_returns_pending_store_results(self):
+        """drain_pending_aborts() must return StoreResults finalized during drain."""
         session, conn, transport = _make_session()
         _activate(session, conn)
         session.add_stored_blocks("req-1", [OffloadKey(b"k1")], [0], job_id=1)
@@ -3835,23 +3831,14 @@ class TestDisconnect:
         session.poll()
 
         transport._cancel_still_inflight.discard(tid)
-        # Force last_cancel_at to 99.5 so collect_results(now=100.0) skips
-        # _cancel_due (elapsed=0.5 < 1.0), then drain_pending_aborts(now=110.0) fires.
         rnd = _srv_outbound(session, "req-1")
         assert rnd is not None
-        rnd.last_cancel_at = 99.5
-        orig_monotonic = time.monotonic
+        rnd.last_cancel_at = None
 
-        def fake_monotonic():
-            try:
-                return next(times)
-            except StopIteration:
-                return orig_monotonic()
+        stores = session._server.drain_pending_aborts()
 
-        with patch.object(server_mod.time, "monotonic", side_effect=fake_monotonic):
-            stores = session.poll().stores
-
-        assert StoreResult(job_id=1, success=False) in stores
+        assert stores == [StoreResult(job_id=1, success=False)]
+        assert session._server.drain_pending_aborts() == []
 
     def test_send_failure_marks_connection_dead(self):
         """A raising send must mark the connection dead, not silently drop

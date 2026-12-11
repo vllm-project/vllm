@@ -2837,7 +2837,7 @@ class TestConnectionDeathMidTransfer:
         )
 
         results = list(mgr_a.get_finished_jobs())
-        assert JobResult(job_id=77, success=False) in results
+        assert results.count(JobResult(job_id=77, success=False)) == 1
 
 
 # ---------------------------------------------------------------------------
