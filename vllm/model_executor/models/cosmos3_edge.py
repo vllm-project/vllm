@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable, Mapping
-from typing import Literal
+import functools
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import Any, Literal
 
+import numpy as np
 import torch
 import torch.nn as nn
 from transformers import (
@@ -19,7 +21,8 @@ from transformers.models.cosmos3_edge.image_processing_cosmos3_edge import (
 )
 
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.fusion.mm_input_norm import (
     IdentityInputNorm,
     build_mm_input_norm,
@@ -43,7 +46,14 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.parse import ImageSize
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphReplayBuffers,
+)
 
+from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin
 from .interfaces import (
     MultiModalEmbeddings,
     SupportsMRoPE,
@@ -242,6 +252,24 @@ class Cosmos3EdgePatchMerger(nn.Module):
         return x
 
 
+@functools.lru_cache(maxsize=128)
+def _get_frame_gather_idx(h: int, w: int, merge_size: int) -> torch.Tensor:
+    if h % merge_size != 0 or w % merge_size != 0:
+        raise ValueError(
+            "Grid height and width must be divisible by merge_size: "
+            f"got grid={(h, w)} and merge_size={merge_size}."
+        )
+    sub = torch.arange(merge_size, dtype=torch.int64)
+    dh_grid, dw_grid = torch.meshgrid(sub, sub, indexing="ij")
+    rows = torch.arange(h // merge_size, dtype=torch.int64)
+    cols = torch.arange(w // merge_size, dtype=torch.int64)
+    rr, cc = torch.meshgrid(rows, cols, indexing="ij")
+    return (
+        (rr.reshape(-1, 1) * merge_size + dh_grid.reshape(-1)) * w
+        + (cc.reshape(-1, 1) * merge_size + dw_grid.reshape(-1))
+    ).reshape(-1)
+
+
 class Cosmos3EdgeVisionModel(nn.Module):
     """Complete Cosmos vision tower returning language-model embeddings."""
 
@@ -256,8 +284,12 @@ class Cosmos3EdgeVisionModel(nn.Module):
         vision_config = config.vision_config
         self.spatial_merge_size = vision_config.spatial_merge_size
         self.num_channels = vision_config.num_channels
+        self.hidden_size = vision_config.hidden_size
         self.out_hidden_size = config.text_config.hidden_size
         self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
+        self.tp_size = (
+            1 if is_vit_use_data_parallel() else get_tensor_model_parallel_world_size()
+        )
 
         self.encoder = Cosmos3EdgeVisionEncoder(
             vision_config,
@@ -277,15 +309,143 @@ class Cosmos3EdgeVisionModel(nn.Module):
     def dtype(self) -> torch.dtype:
         return self.encoder.dtype
 
+    @property
+    def device(self) -> torch.device:
+        return self.encoder.embeddings.patch_embedding.weight.device
+
+    @property
+    def attn_backend(self) -> AttentionBackendEnum:
+        return self.encoder.encoder.layers[0].self_attn.attn.attn_backend
+
+    def prepare_encoder_metadata(
+        self,
+        grid_thw_list: Sequence[Sequence[int]],
+        *,
+        max_batch_size: int | None = None,
+        max_frames_per_batch: int | None = None,
+        max_seqlen_override: int | None = None,
+        device: torch.device | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        target_device = self.device if device is None else device
+        grid_thw_cpu = torch.tensor(grid_thw_list, dtype=torch.int64, device="cpu")
+        spatial_shapes = torch.repeat_interleave(
+            grid_thw_cpu[:, 1:],
+            grid_thw_cpu[:, 0],
+            dim=0,
+        )
+        lengths_list = (spatial_shapes[:, 0] * spatial_shapes[:, 1]).tolist()
+        pos_embeds = self.encoder.embeddings.get_packed_pos_embeds(
+            spatial_shapes,
+            lengths_list=lengths_list,
+            device=target_device,
+        )
+
+        cu_seqlens_np = np.concatenate(
+            [
+                np.zeros(1, dtype=np.int32),
+                np.asarray(lengths_list, dtype=np.int32).cumsum(dtype=np.int32),
+            ]
+        )
+        if max_batch_size is not None or max_frames_per_batch is not None:
+            pad_to = max(max_batch_size or 0, max_frames_per_batch or 0)
+            num_seqs = len(cu_seqlens_np) - 1
+            if num_seqs < pad_to:
+                cu_seqlens_np = np.concatenate(
+                    [
+                        cu_seqlens_np,
+                        np.full(
+                            pad_to - num_seqs,
+                            cu_seqlens_np[-1],
+                            dtype=np.int32,
+                        ),
+                    ]
+                )
+
+        sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
+            self.attn_backend, cu_seqlens_np, target_device
+        )
+        if max_seqlen_override is not None:
+            max_seqlen_val = MMEncoderAttention.compute_max_seqlen(
+                self.attn_backend,
+                np.array([0, max_seqlen_override], dtype=np.int32),
+            )
+        else:
+            max_seqlen_val = MMEncoderAttention.compute_max_seqlen(
+                self.attn_backend, cu_seqlens_np
+            )
+        max_seqlen = torch.tensor(max_seqlen_val, dtype=torch.int32)
+        cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
+            self.attn_backend,
+            cu_seqlens_np,
+            hidden_size=self.hidden_size,
+            tp_size=self.tp_size,
+            device=target_device,
+        )
+
+        merge_size = self.spatial_merge_size
+        if len(grid_thw_list) == 1 and grid_thw_list[0][0] == 1:
+            _, h, w = grid_thw_list[0]
+            gather_idx_cpu = _get_frame_gather_idx(int(h), int(w), merge_size)
+        else:
+            gather_parts: list[torch.Tensor] = []
+            offset = 0
+            for t, h, w in grid_thw_list:
+                frame_idx = _get_frame_gather_idx(int(h), int(w), merge_size)
+                if t == 1:
+                    gather_parts.append(
+                        frame_idx if offset == 0 else frame_idx + offset
+                    )
+                else:
+                    frame_offsets = (
+                        torch.arange(t, dtype=torch.int64) * (h * w) + offset
+                    )
+                    gather_parts.append(
+                        (frame_offsets[:, None] + frame_idx[None, :]).reshape(-1)
+                    )
+                offset += t * h * w
+            gather_idx_cpu = (
+                torch.cat(gather_parts)
+                if gather_parts
+                else torch.empty(0, dtype=torch.int64)
+            )
+        gather_idx = async_tensor_h2d(gather_idx_cpu, device=target_device)
+
+        return {
+            "pos_embeds": pos_embeds,
+            "cu_seqlens": cu_seqlens,
+            "max_seqlen": max_seqlen,
+            "sequence_lengths": sequence_lengths,
+            "gather_idx": gather_idx,
+        }
+
     def forward(
         self,
         pixel_values: torch.Tensor,
-        grid_thw: torch.Tensor | list[list[int]],
+        grid_thw: torch.Tensor | list[list[int]] | None = None,
+        encoder_metadata: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        # Patches are channel-last, so normalize per pixel.
+        # Patches are channel-last, so normalize per pixel. The norm is
+        # elementwise, so it also applies to the raster-ordered graph inputs.
         pixel_values = self.input_norm(
             pixel_values.reshape(-1, self.num_channels), self.dtype
         ).view(pixel_values.shape)
+        if encoder_metadata is not None:
+            image_embeds = self.encoder(
+                pixel_values_packed=pixel_values,
+                spatial_shapes=None,
+                cu_seqlens=encoder_metadata["cu_seqlens"],
+                max_seqlen=encoder_metadata["max_seqlen"],
+                pos_embeds=encoder_metadata["pos_embeds"],
+                sequence_lengths=encoder_metadata.get("sequence_lengths"),
+            )[0]
+            image_embeds = image_embeds[encoder_metadata["gather_idx"]].view(
+                -1,
+                self.spatial_merge_size**2,
+                self.projector.input_hidden_size,
+            )
+            return self.projector(image_embeds)
+
+        assert grid_thw is not None
         grid_thw = torch.as_tensor(grid_thw, dtype=torch.int64, device="cpu")
         pixel_values = _merge_windows_to_raster(
             pixel_values, grid_thw, self.spatial_merge_size
@@ -588,6 +748,7 @@ class Cosmos3EdgeForConditionalGeneration(
     SupportsMultiModal,
     SupportsPP,
     SupportsMRoPE,
+    Qwen2VLEncoderCudaGraphMixin,
 ):
     """Cosmos3 Edge model with a SigLIP2 vision encoder.
 
@@ -666,6 +827,7 @@ class Cosmos3EdgeForConditionalGeneration(
         assert multimodal_config is not None
 
         self.config = config
+        self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
 
@@ -686,6 +848,114 @@ class Cosmos3EdgeForConditionalGeneration(
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        attn_backend = self.visual.attn_backend
+        # TORCH_SDPA syncs cu_seqlens on host during forward.
+        modalities = (
+            []
+            if attn_backend == AttentionBackendEnum.TORCH_SDPA
+            else ["image", "video"]
+        )
+        max_frames = self.get_max_frames_per_video() if "video" in modalities else 1
+        padding_logics = MMEncoderAttention.get_cu_seqlens_padding_logics(
+            attn_backend, "cu_seqlens"
+        )
+        return EncoderCudaGraphConfig(
+            modalities=modalities,
+            buffer_keys=[
+                "pixel_values",
+                "pos_embeds",
+                "cu_seqlens",
+                "max_seqlen",
+                "sequence_lengths",
+                "gather_idx",
+            ],
+            padding_logics=padding_logics,
+            out_hidden_size=self.visual.out_hidden_size,
+            max_frames_per_video=max_frames,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        if self.multimodal_config.get_limit_per_prompt("video") == 0:
+            return 0
+        info = MULTIMODAL_REGISTRY.get_processing_info(self.model_config)
+        assert isinstance(info, Cosmos3EdgeProcessingInfo)
+        return info.get_num_frames_with_most_features(
+            seq_len=self.model_config.max_model_len,
+            num_videos=self.multimodal_config.get_limit_per_prompt("video"),
+        )
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        m = self.visual.spatial_merge_size
+        per_item_output = (token_budget + max_batch_size - 1) // max_batch_size
+        frames_per_item = max_frames_per_batch // max_batch_size
+        if frames_per_item > 1:
+            tokens_per_frame = (
+                per_item_output + frames_per_item - 1
+            ) // frames_per_item
+            grid_config = [
+                [frames_per_item, m, tokens_per_frame * m]
+                for _ in range(max_batch_size)
+            ]
+        else:
+            grid_config = [[1, m, per_item_output * m] for _ in range(max_batch_size)]
+
+        patch_dim = self.visual.encoder.embeddings.patch_embedding.input_size
+        # Overwritten on replay; uint8 when normalization is fused on-device.
+        dummy_pixel_values = torch.zeros(
+            sum(t * h * w for t, h, w in grid_config),
+            patch_dim,
+            device=device,
+            dtype=self.visual.input_norm.input_dtype or dtype,
+        )
+        metadata = self.visual.prepare_encoder_metadata(
+            grid_config,
+            max_batch_size=max_batch_size,
+            max_frames_per_batch=max_frames_per_batch,
+            max_seqlen_override=token_budget * m**2,
+            device=device,
+        )
+        values = {
+            k: v
+            for k, v in (metadata | {"pixel_values": dummy_pixel_values}).items()
+            if v is not None
+        }
+        return EncoderCudaGraphCaptureInputs(values=values)
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        grid_thw_list = self._get_grid_thw_by_modality(mm_kwargs)
+        grid_thw_cpu = torch.tensor(grid_thw_list, dtype=torch.int64, device="cpu")
+        pixel_values = self._get_pixel_values_by_modality(mm_kwargs)
+        if pixel_values.device != self.visual.device:
+            pixel_values = pixel_values.to(self.visual.device, non_blocking=True)
+        pixel_values_raster = _merge_windows_to_raster(
+            pixel_values, grid_thw_cpu, self.visual.spatial_merge_size
+        )
+        metadata = self.visual.prepare_encoder_metadata(
+            grid_thw_list,
+            device=self.visual.device,
+        )
+        metadata.pop("max_seqlen", None)
+        values: dict[str, torch.Tensor | None] = metadata | {
+            "pixel_values": pixel_values_raster,
+        }
+        return EncoderCudaGraphReplayBuffers(values=values)
 
     def _get_image_features(
         self,
