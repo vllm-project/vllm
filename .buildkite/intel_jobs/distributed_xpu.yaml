@@ -104,11 +104,11 @@ steps:
   _raw_old_commands:
   - export NCCL_CUMEM_HOST_ENABLE=0
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_async_llm_dp.py
-  - pytest -v -s tests/entrypoints/serve/instrumentator/readiness/test_ready_multi_gpu.py
+  - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/readiness/test_ready_multi_gpu.py
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_eagle_dp.py
   - pytest -v -s tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py::test_moe_mtp_dp_survives_idle_transitions
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_external_lb_dp.py
-  - DP_SIZE=2 pytest -v -s tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+  - DP_SIZE=2 pytest -v -s tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - pytest -v -s tests/v1/e2e/general/test_sharded_sampling.py
   - pytest -v -s tests/v1/e2e/spec_decode/test_sharded_sampling.py
   source_file_dependencies:
@@ -120,9 +120,9 @@ steps:
   - vllm/v1/engine/
   - vllm/v1/worker/
   - tests/v1/distributed
-  - tests/entrypoints/serve/instrumentator/readiness/
+  - tests/entrypoints/e2e/serve/instrumentator/readiness/
   - vllm/entrypoints/serve/instrumentator/health.py
-  - tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+  - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - tests/v1/e2e/general/test_sharded_sampling.py
   - tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py
   - tests/v1/e2e/spec_decode/test_sharded_sampling.py
@@ -132,11 +132,11 @@ steps:
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export NCCL_CUMEM_HOST_ENABLE=0 || true &&
     TP_SIZE=1 DP_SIZE=2 pytest --continue-on-collection-errors -v -s tests/v1/distributed/test_async_llm_dp.py || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/serve/instrumentator/readiness/test_ready_multi_gpu.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/serve/instrumentator/readiness/test_ready_multi_gpu.py || true &&
     TP_SIZE=1 DP_SIZE=2 pytest --continue-on-collection-errors -v -s tests/v1/distributed/test_eagle_dp.py || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py::test_moe_mtp_dp_survives_idle_transitions || true &&
     TP_SIZE=1 DP_SIZE=2 pytest --continue-on-collection-errors -v -s tests/v1/distributed/test_external_lb_dp.py || true &&
-    DP_SIZE=2 pytest --continue-on-collection-errors -v -s tests/entrypoints/launchers/api_server/test_multi_api_servers.py || true &&
+    DP_SIZE=2 pytest --continue-on-collection-errors -v -s tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/e2e/general/test_sharded_sampling.py || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/e2e/spec_decode/test_sharded_sampling.py || true'
 - label: ':nvidia: (L4) Distributed Compile + RPC'
@@ -158,7 +158,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export NCCL_CUMEM_HOST_ENABLE=0
-  - pytest -v -s tests/entrypoints/llm/test_collective_rpc.py
+  - pytest -v -s tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   - pytest -v -s tests/compile/test_wrapper.py
   - pytest -v -s tests/compile/test_aot_compile.py::test_load_on_another_device
   source_file_dependencies:
@@ -172,12 +172,12 @@ steps:
   - vllm/v1/worker/
   - tests/compile/test_wrapper.py
   - tests/compile/test_aot_compile.py
-  - tests/entrypoints/llm/test_collective_rpc.py
+  - tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export NCCL_CUMEM_HOST_ENABLE=0 || true &&
-    pytest --continue-on-collection-errors -v -s tests/entrypoints/llm/test_collective_rpc.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/entrypoints/unit_tests/llm/test_collective_rpc.py || true &&
     pytest --continue-on-collection-errors -v -s tests/compile/test_wrapper.py || true &&
     pytest --continue-on-collection-errors -v -s tests/compile/test_aot_compile.py::test_load_on_another_device || true'
 - label: ':nvidia: (L4) Distributed Torchrun + Shutdown'
@@ -201,6 +201,7 @@ steps:
   - export NCCL_CUMEM_HOST_ENABLE=0
   - VLLM_TEST_SAME_HOST=1 torchrun --nproc-per-node=4 tests/distributed/test_same_node.py | grep 'Same node test passed'
   - VLLM_TEST_SAME_HOST=1 VLLM_TEST_WITH_DEFAULT_DEVICE_SET=1 torchrun --nproc-per-node=4 tests/distributed/test_same_node.py | grep 'Same node test passed'
+  - TP_SIZE=2 torchrun --nproc-per-node=2 tests/distributed/test_torchrun_inproc_weight_transfer.py
   - CUDA_VISIBLE_DEVICES=0,1 pytest -v -s tests/v1/shutdown
   - pytest -v -s tests/v1/worker/test_worker_memory_snapshot.py
   source_file_dependencies:
@@ -214,12 +215,16 @@ steps:
   - tests/distributed/
   - tests/v1/shutdown
   - tests/v1/worker/test_worker_memory_snapshot.py
+  - vllm/entrypoints/rl/
+  - vllm/config/weight_transfer.py
+  - vllm/model_executor/model_loader/reload/
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export NCCL_CUMEM_HOST_ENABLE=0 || true &&
     VLLM_TEST_SAME_HOST=1 torchrun --nproc-per-node=4 tests/distributed/test_same_node.py | grep \"Same node test passed\" || true &&
     VLLM_TEST_SAME_HOST=1 VLLM_TEST_WITH_DEFAULT_DEVICE_SET=1 torchrun --nproc-per-node=4 tests/distributed/test_same_node.py | grep \"Same node test passed\" || true &&
+    TP_SIZE=2 torchrun --nproc-per-node=2 tests/distributed/test_torchrun_inproc_weight_transfer.py || true &&
     CUDA_VISIBLE_DEVICES=0,1 pytest --continue-on-collection-errors -v -s tests/v1/shutdown || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/worker/test_worker_memory_snapshot.py || true'
 - label: ':nvidia: (L4) [Nightly] Distributed Torchrun + Examples'
@@ -334,27 +339,56 @@ steps:
   _raw_old_commands:
   - export NCCL_CUMEM_HOST_ENABLE=0
   - pytest -v -s tests/distributed/test_pynccl.py
-  - pytest -v -s tests/distributed/test_pp_transport.py
   - pytest -v -s tests/distributed/test_events.py
-  - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
   - pytest -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node
   source_file_dependencies:
   - vllm/distributed/
   - '!vllm/distributed/kv_transfer/'
   - tests/distributed/test_pynccl
   - tests/distributed/test_events
-  - tests/distributed/test_symm_mem_allreduce.py
   - tests/distributed/test_multiproc_executor.py
-  - tests/distributed/test_pp_transport.py
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export NCCL_CUMEM_HOST_ENABLE=0 || true &&
     pytest --continue-on-collection-errors -v -s tests/distributed/test_pynccl.py || true &&
-    pytest --continue-on-collection-errors -v -s tests/distributed/test_pp_transport.py || true &&
     pytest --continue-on-collection-errors -v -s tests/distributed/test_events.py || true &&
-    pytest --continue-on-collection-errors -v -s tests/distributed/test_symm_mem_allreduce.py || true &&
     pytest --continue-on-collection-errors -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node || true'
+- label: ':nvidia: (H100) [Nightly] Distributed NVLink Comm'
+  key: distributed-nvlink-comm-4xh100
+  device: intel_gpu
+  timeout_in_minutes: 50
+  num_devices: 4
+  optional: true
+  working_dir: "."
+  no_plugin: true
+  env:
+    REGISTRY: public.ecr.aws/q9t5s3a7
+    REPO: vllm-ci-test-repo
+    VLLM_TEST_DEVICE: xpu
+  agent_tags:
+    label: production
+    gpu: 4+
+    mem: 16+
+  automatic_shard: true
+  _raw_old_commands:
+  - export NCCL_CUMEM_HOST_ENABLE=0
+  - pytest -v -s tests/distributed/test_pp_transport.py
+  - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
+  - pytest -v -s tests/distributed/test_eplb_execute.py -k symm_mem
+  source_file_dependencies:
+  - vllm/distributed/
+  - '!vllm/distributed/kv_transfer/'
+  - tests/distributed/test_pp_transport.py
+  - tests/distributed/test_symm_mem_allreduce.py
+  - tests/distributed/test_eplb_execute.py
+  commands:
+  - >-
+    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+    'export NCCL_CUMEM_HOST_ENABLE=0 || true &&
+    pytest --continue-on-collection-errors -v -s tests/distributed/test_pp_transport.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/distributed/test_symm_mem_allreduce.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/distributed/test_eplb_execute.py -k symm_mem || true'
 - label: ':nvidia: (H100) ShardQ Sequence Parallel'
   key: deepseek-shardq-sequence-parallel
   device: intel_gpu
@@ -420,22 +454,65 @@ steps:
   - pytest -v -s tests/distributed/test_context_parallel.py
   - pytest -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference
   - pytest -v -s tests/v1/attention/test_shardq.py
-  - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
   - pytest -v -s tests/v1/distributed/test_dbo.py
-  - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer.py
   - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer_m2n.py
-  - pytest -v -s tests/distributed/test_packed_tensor.py
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'pytest --continue-on-collection-errors -v -s tests/distributed/test_context_parallel.py || true &&
     pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/attention/test_shardq.py || true &&
-    pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/distributed/test_dbo.py || true &&
-    VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest --continue-on-collection-errors -v -s tests/distributed/test_weight_transfer.py --deselect="tests/distributed/test_weight_transfer.py::test_ipc_weight_transfer_between_processes[ray]" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_sparse_weight_transfer_between_processes" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_weight_transfer_between_processes" --deselect="tests/distributed/test_weight_transfer.py::test_ipc_weight_transfer_between_processes[http]" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_weight_transfer_from_multiple_sources[unpacked]" || true &&
-    VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest --continue-on-collection-errors -v -s tests/distributed/test_weight_transfer_m2n.py || true &&
-    pytest --continue-on-collection-errors -v -s tests/distributed/test_packed_tensor.py || true'
+    VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest --continue-on-collection-errors -v -s tests/distributed/test_weight_transfer_m2n.py || true'
+- label: ':nvidia: (L4) [Nightly] Distributed Features'
+  key: distributed-tests-2xl4
+  device: intel_gpu
+  timeout_in_minutes: 60
+  num_devices: 2
+  optional: true
+  working_dir: "."
+  no_plugin: true
+  env:
+    REGISTRY: public.ecr.aws/q9t5s3a7
+    REPO: vllm-ci-test-repo
+    VLLM_TEST_DEVICE: xpu
+  agent_tags:
+    label: production
+    gpu: 2+
+    mem: 16+
+  automatic_shard: true
+  _raw_old_commands:
+  - export NCCL_CUMEM_HOST_ENABLE=0
+  - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
+  - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer.py
+  commands:
+  - >-
+    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+    'export NCCL_CUMEM_HOST_ENABLE=0 || true &&
+    pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj || true &&
+    VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest --continue-on-collection-errors -v -s tests/distributed/test_weight_transfer.py --deselect="tests/distributed/test_weight_transfer.py::test_ipc_weight_transfer_between_processes[ray]" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_sparse_weight_transfer_between_processes" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_weight_transfer_between_processes" --deselect="tests/distributed/test_weight_transfer.py::test_ipc_weight_transfer_between_processes[http]" --deselect="tests/distributed/test_weight_transfer.py::test_nccl_weight_transfer_from_multiple_sources[unpacked]" || true'
+- label: ':nvidia: (H200 MIG 18GB) [Nightly] Packed Tensor'
+  key: distributed-packed-tensor-h200-18gb
+  device: intel_gpu
+  timeout_in_minutes: 30
+  optional: true
+  working_dir: "."
+  no_plugin: true
+  env:
+    REGISTRY: public.ecr.aws/q9t5s3a7
+    REPO: vllm-ci-test-repo
+    VLLM_TEST_DEVICE: xpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  automatic_shard: true
+  _raw_old_commands:
+  - pytest -v -s tests/distributed/test_packed_tensor.py
+  commands:
+  - >-
+    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+    'pytest --continue-on-collection-errors -v -s tests/distributed/test_packed_tensor.py || true'
 - label: ':nvidia: (B200) [Nightly] Distributed'
   key: distributed-tests-2xb200
   device: intel_gpu
@@ -598,7 +675,8 @@ steps:
   - VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s tests/model_executor/model_loader/test_weight_cache.py -m 'distributed(num_gpus=1) or distributed(num_gpus=2)'
   source_file_dependencies:
   - vllm/entrypoints/cli/preload.py
-  - vllm/model_executor/model_loader/weight_cache/
+  - vllm/preload/
+  - vllm/model_executor/model_loader/ipc_weight_cache_loader.py
   - vllm/model_executor/layers/fused_moe/expert_map_manager.py
   - tests/model_executor/model_loader/test_weight_cache.py
   commands:
@@ -631,7 +709,8 @@ steps:
   - tests/model_executor/model_loader/test_weight_cache.py
   - vllm/distributed/mooncake_store.py
   - vllm/entrypoints/cli/preload.py
-  - vllm/model_executor/model_loader/weight_cache/
+  - vllm/preload/
+  - vllm/model_executor/model_loader/ipc_weight_cache_loader.py
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh

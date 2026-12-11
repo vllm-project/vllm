@@ -2,10 +2,10 @@ group: Miscellaneous XPU
 depends_on:
   - image-build-xpu
 steps:
-- label: ':nvidia: (H200 MIG 18GB) V1 Sample'
+- label: ':nvidia: (H200 MIG 35GB) V1 Sample'
   key: v1-sample
   device: intel_gpu
-  timeout_in_minutes: 90
+  timeout_in_minutes: 120
   optional: true
   working_dir: "."
   no_plugin: true
@@ -20,7 +20,7 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/v1/sample
+  - pytest -v -s tests/v1/sample --ignore=tests/v1/sample/test_topk_topp_sampler.py
   source_file_dependencies: &v1-sample-logits-deps
   - vllm/config/
   - vllm/distributed/
@@ -43,7 +43,7 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
-    pytest --continue-on-collection-errors -v -s tests/v1/sample || true'
+    pytest --continue-on-collection-errors -v -s tests/v1/sample --ignore=tests/v1/sample/test_topk_topp_sampler.py || true'
 - label: ':nvidia: (H200 MIG 18GB) V1 Logits + Oracle'
   key: v1-logits-oracle
   device: intel_gpu
@@ -96,6 +96,7 @@ steps:
   - pytest -v -s -m 'not cpu_test' tests/v1/core
   source_file_dependencies: &v1-core-kv-metrics-deps
   - vllm/config/
+  - vllm/env_override.py
   - vllm/distributed/
   - '!vllm/distributed/kv_transfer/'
   - vllm/engine/
@@ -122,7 +123,7 @@ steps:
   - tests/v1/kv_connector/unit
   - tests/v1/ec_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
@@ -467,7 +468,7 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'pytest --continue-on-collection-errors -v -s tests/detokenizer || true &&
-    pytest --continue-on-collection-errors -v -s -m "not cpu_test" tests/multimodal || true &&
+    pytest --continue-on-collection-errors -v -s -m not cpu_test tests/multimodal || true &&
     pytest --continue-on-collection-errors -v -s tests/utils_ || true'
 - label: ':nvidia: (H100) [Nightly] Batch Invariance'
   key: batch-invariance-h100
@@ -489,6 +490,7 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/v1/determinism/test_batch_invariance.py
   - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
+  - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
   - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k vision_fa3
   - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
   - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN
@@ -498,6 +500,7 @@ steps:
   - vllm/lora/ops/triton_ops
   - vllm/model_executor/kernels/linear
   - vllm/model_executor/determinism
+  - vllm/v1/worker/gpu/sample
   - tests/v1/determinism/
   commands:
   - >-
@@ -505,6 +508,7 @@ steps:
     'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_batch_invariance.py || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_matmul_batch_invariant.py || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k vision_fa3 || true &&
     VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA || true &&
     VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN || true'
@@ -541,6 +545,7 @@ steps:
   - vllm/lora/ops/triton_ops
   - vllm/model_executor/kernels/linear
   - vllm/model_executor/determinism
+  - vllm/v1/worker/gpu/sample
   - tests/v1/determinism/
   commands:
   - >-
@@ -555,6 +560,39 @@ steps:
     pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_matmul_batch_invariant.py || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_cutlass_batch_invariance.py || true &&
     pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_online_batch_invariance.py || true'
+- label: ':nvidia: (H100) [Nightly] Batch Invariance (2-GPU AR+RMS)'
+  key: batch-invariance-distributed-2xh100
+  device: intel_gpu
+  timeout_in_minutes: 40
+  num_devices: 2
+  optional: true
+  working_dir: "."
+  no_plugin: true
+  env:
+    REGISTRY: public.ecr.aws/q9t5s3a7
+    REPO: vllm-ci-test-repo
+    VLLM_TEST_DEVICE: xpu
+  agent_tags:
+    label: production
+    gpu: 2+
+    mem: 16+
+  automatic_shard: true
+  _raw_old_commands:
+  - export VLLM_WORKER_MULTIPROC_METHOD=spawn
+  - export VLLM_TEST_CLEAN_GPU_MEMORY=1
+  - pytest -v -s tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
+  source_file_dependencies:
+  - vllm/distributed/device_communicators/
+  - vllm/model_executor/determinism
+  - vllm/model_executor/layers
+  - vllm/models/common/ops/fused_allreduce_rms_norm.py
+  - tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
+  commands:
+  - >-
+    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+    'export VLLM_WORKER_MULTIPROC_METHOD=spawn || true &&
+    export VLLM_TEST_CLEAN_GPU_MEMORY=1 || true &&
+    pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py || true'
 - label: ':nvidia: (H100) [Nightly] Batch Invariance (Distributed)'
   key: batch-invariance-distributed-4xh100
   device: intel_gpu
@@ -599,11 +637,11 @@ steps:
     VLLM_TP_SIZE=4 VLLM_NEEDLE_TRIALS=2 pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN || true &&
     VLLM_TEST_MODEL=allenai/OLMoE-1B-7B-0924 VLLM_TEST_SERVER_ARGS=--data-parallel-size\ 4\ --enable-expert-parallel\ --max-model-len\ 4096 pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_online_batch_invariance.py || true &&
     VLLM_TEST_MODEL=ibm-granite/granite-3.0-1b-a400m-base VLLM_TEST_SERVER_ARGS=--data-parallel-size\ 4\ --enable-expert-parallel\ --max-model-len\ 4096 pytest --continue-on-collection-errors -v -s tests/v1/determinism/test_online_batch_invariance.py || true'
-- label: ':nvidia: (H200 MIG 35GB) [Nightly] Acceptance Length (Large Models)'
+- label: ':nvidia: (H100) [Nightly] Acceptance Length'
   key: acceptance-length-test-large-models
   device: intel_gpu
-  timeout_in_minutes: 40
-  num_gpus: 1
+  timeout_in_minutes: 90
+  num_devices: 1
   optional: true
   working_dir: "."
   no_plugin: true
@@ -618,7 +656,9 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
-  - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -m slow_test
+  - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -k FLASH_ATTN
+  - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -k FLASHINFER
+  - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -k "not FLASH_ATTN and not FLASHINFER"
   source_file_dependencies:
   - vllm/v1/spec_decode/
   - tests/v1/spec_decode/test_acceptance_length.py
@@ -626,4 +666,6 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export VLLM_ALLOW_INSECURE_SERIALIZATION=1 || true &&
-    pytest --continue-on-collection-errors -v -s tests/v1/spec_decode/test_acceptance_length.py -m slow_test || true'
+    pytest --continue-on-collection-errors -v -s tests/v1/spec_decode/test_acceptance_length.py -k FLASH_ATTN || true &&
+    pytest --continue-on-collection-errors -v -s tests/v1/spec_decode/test_acceptance_length.py -k FLASHINFER || true &&
+    pytest --continue-on-collection-errors -v -s tests/v1/spec_decode/test_acceptance_length.py -k not FLASH_ATTN and not FLASHINFER || true'

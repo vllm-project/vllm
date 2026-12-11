@@ -26,6 +26,7 @@ steps:
   - vllm/model_executor/layers/dash_attention.py
   - vllm/model_executor/layers/attention
   - vllm/model_executor/layers/sparse_attn_indexer.py
+  - vllm/models/glm5next/
   - vllm/v1/attention
   - vllm/models/glm5next/nvidia/ops/kpool_compress.py
   - vllm/models/hy_v4/nvidia/flashmla_sparse.py
@@ -43,7 +44,7 @@ steps:
   key: shardq-metadata-b200
   device: intel_gpu
   timeout_in_minutes: 20
-  num_gpus: 2
+  num_devices: 2
   optional: true
   working_dir: "."
   no_plugin: true
@@ -53,17 +54,18 @@ steps:
     VLLM_TEST_DEVICE: xpu
   agent_tags:
     label: production
-    gpu: 1+
+    gpu: 2+
     mem: 16+
   automatic_shard: true
   _raw_old_commands:
-  - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects_mqa_after_shardq_split
+  - pytest -v -s tests/v1/attention/test_shardq.py -k builder_selects
   source_file_dependencies:
   - vllm/config/attention.py
   - vllm/model_executor/layers/attention/
   - vllm/v1/attention/
+  - vllm/v1/hisparse/
   - tests/v1/attention/test_shardq.py
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/v1/attention/test_shardq.py -k builder_selects_mqa_after_shardq_split || true'
+    'pytest --continue-on-collection-errors -v -s tests/v1/attention/test_shardq.py -k builder_selects || true'

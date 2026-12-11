@@ -77,10 +77,10 @@ steps:
     pytest --continue-on-collection-errors -v -s tests/compile/passes/test_silu_mul_quant_fusion.py || true &&
     pytest --continue-on-collection-errors -v -s tests/compile/passes/test_silu_mul_quant_manual_fusion.py || true &&
     pytest --continue-on-collection-errors -v -s tests/compile/passes/distributed/test_fusion_all_reduce.py || true'
-- label: ':nvidia: (H100) Fusion E2E Quick'
+- label: ':nvidia: (H200 MIG 35GB) Fusion E2E Quick'
   key: fusion-e2e-quick-h100
   device: intel_gpu
-  timeout_in_minutes: 50
+  timeout_in_minutes: 60
   num_devices: 1
   optional: true
   working_dir: "."
@@ -96,8 +96,8 @@ steps:
   automatic_shard: true
   _raw_old_commands:
   - nvidia-smi
-  - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and not +quant_fp8"
-  - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and +quant_fp8 and (qwen3 or deepseek)"
+  - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and not +quant_fp8 and not DeepSeek-V3"
+  - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and +quant_fp8 and (qwen3 or deepseek) and not DeepSeek-V3"
   source_file_dependencies:
   - csrc/quantization/
   - vllm/model_executor/
@@ -107,9 +107,39 @@ steps:
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    'pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k inductor_partition and not +rms_norm and not +quant_fp8 || true &&
-    pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k inductor_partition and not +rms_norm and +quant_fp8 and (qwen3 or deepseek) || true'
-- label: ':nvidia: (H100) [Nightly] Fusion E2E Config Sweep'
+    'pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k inductor_partition and not +rms_norm and not +quant_fp8 and not DeepSeek-V3 || true &&
+    pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k inductor_partition and not +rms_norm and +quant_fp8 and (qwen3 or deepseek) and not DeepSeek-V3 || true'
+- label: ':nvidia: (H100) Fusion E2E Quick (DeepSeek-V3)'
+  key: fusion-e2e-quick-deepseek-v3-h100
+  device: intel_gpu
+  timeout_in_minutes: 40
+  num_devices: 1
+  optional: true
+  working_dir: "."
+  no_plugin: true
+  env:
+    REGISTRY: public.ecr.aws/q9t5s3a7
+    REPO: vllm-ci-test-repo
+    VLLM_TEST_DEVICE: xpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  automatic_shard: true
+  _raw_old_commands:
+  - nvidia-smi
+  - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "inductor_partition and not +rms_norm and +quant_fp8 and DeepSeek-V3"
+  source_file_dependencies:
+  - csrc/quantization/
+  - vllm/model_executor/
+  - vllm/v1/attention/
+  - vllm/compilation/
+  - tests/compile/fusions_e2e/
+  commands:
+  - >-
+    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+    'pytest --continue-on-collection-errors -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k inductor_partition and not +rms_norm and +quant_fp8 and DeepSeek-V3 || true'
+- label: ':nvidia: (H200 MIG 18GB) [Nightly] Fusion E2E Config Sweep'
   key: fusion-e2e-config-sweep-h100
   device: intel_gpu
   timeout_in_minutes: 50

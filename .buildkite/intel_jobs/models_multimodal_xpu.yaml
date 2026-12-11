@@ -221,16 +221,21 @@ steps:
   _raw_old_commands:
   - pytest -v -s tests/models/multimodal/generation -m 'not core_model' --ignore tests/models/multimodal/generation/test_common.py
   - pytest -v -s tests/models/multimodal/test_mapping.py
+  - pytest -v -s tests/models/multimodal/test_cohere_asr.py tests/models/multimodal/test_conformer_encoder.py tests/models/multimodal/test_nano_nemotron_vl.py -m 'not core_model'
   source_file_dependencies:
   - vllm/
   - '!vllm/distributed/kv_transfer/'
   - tests/models/multimodal/generation
+  - tests/models/multimodal/test_cohere_asr.py
+  - tests/models/multimodal/test_conformer_encoder.py
   - tests/models/multimodal/test_mapping.py
+  - tests/models/multimodal/test_nano_nemotron_vl.py
   commands:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'pytest --continue-on-collection-errors -v -s tests/models/multimodal/generation -m not core_model --ignore tests/models/multimodal/generation/test_common.py || true &&
-    pytest --continue-on-collection-errors -v -s tests/models/multimodal/test_mapping.py || true'
+    pytest --continue-on-collection-errors -v -s tests/models/multimodal/test_mapping.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/models/multimodal/test_cohere_asr.py tests/models/multimodal/test_conformer_encoder.py tests/models/multimodal/test_nano_nemotron_vl.py -m not core_model || true'
 - label: ':nvidia: (H200 MIG 35GB) [Nightly] Multimodal Models (PPL)'
   key: multi-modal-models-extended-ppl
   device: intel_gpu
