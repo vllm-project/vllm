@@ -75,6 +75,20 @@ class CompiledMod(torch.nn.Module):
         return reference_fn(x)
 
 
+# Code from exec() has the pseudo-filename "<string>" as its co_filename.
+_generated: dict = {}
+exec("def generated_add_one(x):\n    return x + 1\n", _generated)
+
+
+@support_torch_compile
+class CompiledModWithGeneratedCode(torch.nn.Module):
+    def __init__(self, **kwargs):
+        super().__init__()
+
+    def forward(self, x: torch.Tensor):
+        return _generated["generated_add_one"](reference_fn(x))
+
+
 @support_torch_compile
 class CompiledModTuple(torch.nn.Module):
     """A compiled module that returns a tuple of tensors."""
@@ -191,6 +205,37 @@ def test_save_and_load(monkeypatch: pytest.MonkeyPatch):
                 "Expected was_aot_compile_fn_loaded_from_disk to be True"
             )
             assert torch.allclose(ret, expected)
+
+
+def test_save_and_load_with_generated_code(monkeypatch: pytest.MonkeyPatch):
+    """Inlined exec() code must not change the cache key between a fresh
+    compile and an AOT load, or the load misses its compiled graphs."""
+    with monkeypatch.context() as m, tempfile.TemporaryDirectory() as tmpdirname:
+        args = (torch.randn(10, 10),)
+        m.setenv("VLLM_CACHE_ROOT", tmpdirname)
+        m.setenv("VLLM_USE_AOT_COMPILE", "1")
+        m.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
+        m.setenv("VLLM_USE_STANDALONE_COMPILE", "1")
+        disable_envs_cache()
+        vllm_config = make_vllm_config()
+        with use_vllm_config(vllm_config):
+            expected = CompiledModWithGeneratedCode(vllm_config=vllm_config)(*args)
+
+        disable_envs_cache()
+        m.setenv("VLLM_FORCE_AOT_LOAD", "1")
+        vllm_config = make_vllm_config()
+        with (
+            use_vllm_config(vllm_config),
+            compilation_counter.expect(num_aot_compiles=0, num_aot_artifacts_loaded=1),
+        ):
+            cached_mod = CompiledModWithGeneratedCode(vllm_config=vllm_config)
+            ret = cached_mod(*args)
+        assert cached_mod.was_aot_compile_fn_loaded_from_disk
+        torch.testing.assert_close(ret, expected)
+        cache_dirs = {
+            p.name for p in (Path(tmpdirname) / "torch_compile_cache").iterdir()
+        }
+        assert len(cache_dirs - {"torch_aot_compile"}) == 1, cache_dirs
 
 
 @pytest.mark.skipif(
