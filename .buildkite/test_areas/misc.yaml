@@ -75,6 +75,7 @@ steps:
   timeout_in_minutes: 45
   source_file_dependencies: &v1-core-kv-metrics-deps
     - vllm/config/
+    - vllm/env_override.py
     - vllm/distributed/
     - "!vllm/distributed/kv_transfer/"
     - vllm/engine/
@@ -752,7 +753,6 @@ steps:
 #   - tests/test_embedded_commit.py
 #   - tests/test_envs.py
 #   - tests/test_force_first_config.py
-#   - tests/test_fxgraphcache_pickle_patch.py
 #   - tests/test_logprobs.py
 #   - tests/test_outputs.py
 #   - tests/test_pcp_dp.py
@@ -800,7 +800,6 @@ steps:
 #   - pytest -v -s test_embedded_commit.py
 #   - pytest -v -s test_envs.py
 #   - pytest -v -s test_force_first_config.py
-#   - pytest -v -s test_fxgraphcache_pickle_patch.py
 #   - pytest -v -s test_logprobs.py
 #   - pytest -v -s test_outputs.py
 #   - pytest -v -s test_pcp_dp.py
@@ -873,7 +872,6 @@ steps:
   - tests/test_embedded_commit.py
   - tests/test_envs.py
   - tests/test_force_first_config.py
-  - tests/test_fxgraphcache_pickle_patch.py
   - tests/test_logprobs.py
   - tests/test_outputs.py
   - tests/test_pcp_dp.py
@@ -973,6 +971,7 @@ steps:
   - vllm/model_executor/layers
   - vllm/model_executor/kernels/linear
   - vllm/model_executor/determinism
+  - vllm/v1/worker/gpu/sample
   - tests/v1/determinism/
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
@@ -995,12 +994,14 @@ steps:
     - vllm/lora/ops/triton_ops
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
+    - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - pytest -v -s tests/v1/determinism/test_batch_invariance.py
     - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
+    - pytest -v -s tests/v1/determinism/test_matmul_batch_invariant.py
     - pytest -v -s tests/v1/determinism/test_batch_invariance_vlm.py -k vision_fa3
     - VLLM_TEST_MODEL=deepseek-ai/DeepSeek-V2-Lite-Chat pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k TRITON_MLA
     - VLLM_TEST_MODEL=Qwen/Qwen3-30B-A3B-Thinking-2507-FP8 pytest -v -s tests/v1/determinism/test_batch_invariance.py::test_v1_generation_is_deterministic_across_batch_sizes_with_needle -k FLASH_ATTN
@@ -1021,6 +1022,7 @@ steps:
       - vllm/lora/ops/triton_ops
       - vllm/model_executor/kernels/linear
       - vllm/model_executor/determinism
+      - vllm/v1/worker/gpu/sample
       - tests/v1/determinism/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
@@ -1045,6 +1047,7 @@ steps:
     - vllm/lora/ops/triton_ops
     - vllm/model_executor/kernels/linear
     - vllm/model_executor/determinism
+    - vllm/v1/worker/gpu/sample
     - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
@@ -1073,6 +1076,7 @@ steps:
       - vllm/lora/ops/triton_ops
       - vllm/model_executor/kernels/linear
       - vllm/model_executor/determinism
+      - vllm/v1/worker/gpu/sample
       - tests/v1/determinism/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
