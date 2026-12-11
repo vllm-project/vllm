@@ -2806,6 +2806,7 @@ class KananaVDecideStrategy(ReadStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         if instructions:
             raise StructuredDecisionError(
