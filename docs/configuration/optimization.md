@@ -570,3 +570,21 @@ If you observe that GPU utilization is lower than expected, CPU contention may b
 vLLM supports multiple attention backends optimized for different hardware and use cases. The backend is automatically selected based on your GPU architecture, model type, and configuration, but you can also manually specify one for optimal performance.
 
 For detailed information on available backends, their feature support, and how to configure them, see the [Attention Backend Feature Support](../design/attention_backends.md) documentation.
+
+### Qwen4Exp QSA prefill
+
+On single-node SM89 TP4, enable
+`--attention-config.qsa-prefill-token-sharding true` to shard BF16 Triton
+attention rows within the ranks that share each KV head. This path requires two
+KV heads, at least 4,096 prefill rows, and a longest sequence of at least 65,536
+tokens. Mixed batches shard their prefill rows, and decode rows follow the
+standard decode path. HiSparse uses its own attention path.
+
+Enable `--attention-config.qsa-prefill-indexer-sharding true` to also shard BF16
+indexer scoring across the entire TP group. Both KV-head groups consume the
+gathered Top-K indices. This option uses the same long-prefill threshold and
+requires single-node multiprocessing with PyNccl. The sharded indexer uses four
+128-dimensional query heads, a 2,048-token selection budget, and compression
+ratio four. Replicated selection handles context parallelism, full mixed-batch
+graphs, batch-invariant execution, and configurations with disabled PyNccl or
+NCCL symmetric memory.
