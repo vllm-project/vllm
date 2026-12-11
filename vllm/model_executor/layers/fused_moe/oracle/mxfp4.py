@@ -807,7 +807,9 @@ def select_mxfp4_moe_backend(
         requested_backends = _get_requested_backends(
             oracle, runner_backend, requested_activation_key
         )
-        return _select_requested_backend(oracle, requested_backends)
+        selection = _select_requested_backend(oracle, requested_backends)
+        _reject_emulated_override(selection[0], activation_key, requested_activation_key)
+        return selection
 
     # Select kernels in order of backend.
     AVAILABLE_BACKENDS = oracle.filter_by_activation(
@@ -827,6 +829,7 @@ def select_mxfp4_moe_backend(
     for backend in AVAILABLE_BACKENDS:
         kernel_cls, rejected = oracle.try_backend(backend)
         if kernel_cls is not None:
+            _reject_emulated_override(backend, activation_key, requested_activation_key)
             logger.debug_once(oracle.make_log_backend(backend))
             return backend, kernel_cls
         unsupported_reasons.extend((backend, reason) for _, reason in rejected)
@@ -844,6 +847,29 @@ def select_mxfp4_moe_backend(
         f"{[backend.value for backend in AVAILABLE_BACKENDS]}. "
         f"Unsupported reasons: {unsupported_log}. "
     )
+
+
+def _reject_emulated_override(
+    backend: Mxfp4MoeBackend,
+    declared_key: QuantKey | None,
+    requested_key: QuantKey | None,
+) -> None:
+    """EMULATION quantize-dequantizes activations by the layer's OCP MX scheme,
+    built from the key the checkpoint or method declares: a request for another
+    key would silently run the declared one.
+
+    TODO: build the emulated scheme from the requested key (#66501).
+    """
+    if (
+        backend == Mxfp4MoeBackend.EMULATION
+        and moe_activation_override()[1]
+        and requested_key != declared_key
+    ):
+        raise NotImplementedError(
+            f"quantization_config.moe.activation={requested_key} is not yet "
+            "supported on MXFP4 EMULATION, which runs the declared activation "
+            f"{declared_key}. Omit the override or select another moe_backend."
+        )
 
 
 def select_deepseek_v4_mxfp4_moe_backend(

@@ -578,5 +578,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
         if isinstance(layer, LinearBase):
             return UnquantizedLinearMethod()
         if isinstance(layer, RoutedExperts):
-            return UnquantizedFusedMoEMethod(layer.moe_config)
+            # Only a request aimed at this layer applies (`moe` unless ignored, or
+            # its `targets` entry), which the unquantized oracle then rejects.
+            request = None
+            if not self.is_ignored_layer(prefix):
+                request = self.get_activation_override(type(layer), prefix)
+            with layer_target_spec_scope(request or QuantSpec()):
+                return UnquantizedFusedMoEMethod(layer.moe_config)
         return None

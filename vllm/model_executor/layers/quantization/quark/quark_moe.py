@@ -27,7 +27,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     ocp_mx_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
-from vllm.model_executor.layers.fused_moe.oracle.base import moe_activation_override
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    moe_activation_override,
+    resolve_moe_activation_key,
+)
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     convert_to_fp8_moe_kernel_format,
     make_fp8_moe_kernel,
@@ -643,6 +646,9 @@ class QuarkW8A8Fp8MoEMethod(QuarkMoEMethod):
         weight_quant_key: QuantKey,
         activation_quant_key: QuantKey | None,
     ):
+        # The activation scheme below and the `FusedMoEQuantConfig` follow the
+        # key the layer runs, `quantization_config.moe.activation` included.
+        activation_quant_key = resolve_moe_activation_key(activation_quant_key)
         super().__init__(moe, weight_quant_key, activation_quant_key)
         self.weight_dtype = "fp8"
         if weight_quant_key == kFp8StaticChannelSym:
@@ -661,8 +667,10 @@ class QuarkW8A8Fp8MoEMethod(QuarkMoEMethod):
         per_tensor = (
             self.weight_qscheme == "per_tensor" and self.input_qscheme == "per_tensor"
         )
-        per_channel = (
-            self.weight_qscheme == "per_channel" and self.input_qscheme == "per_channel"
+        # Per-token activations run with per-channel or per-tensor weights.
+        per_channel = self.input_qscheme == "per_channel" and self.weight_qscheme in (
+            "per_channel",
+            "per_tensor",
         )
         per_block = (
             self.weight_qscheme == "per_block" and self.input_qscheme == "per_group"
