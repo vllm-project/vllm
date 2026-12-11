@@ -87,23 +87,13 @@ def compute_load_gram_from_window(
         cost = win_log.float()
 
     step_tot = cost.sum(dim=-1)
-    active = step_tot > 0
-    med_st = torch.nanmedian(
-        torch.where(active, step_tot, float("nan")), dim=0
-    ).values.nan_to_num(nan=0.0)
-    step_wt = torch.where(
-        active,
-        step_tot.clamp_max(2.0 * med_st.clamp_min(1.0)),
-        torch.zeros_like(step_tot),
+    layer_cost_tot = step_tot.sum(dim=0)
+    active_steps = (step_tot > 0).sum(dim=0, dtype=torch.float32).clamp_min(1.0)
+    u_lwe = (
+        (cost * torch.rsqrt(step_tot.clamp_min(1.0)).unsqueeze(-1))
+        .transpose(0, 1)
+        .contiguous()
     )
-    layer_cost_tot = step_wt.sum(dim=0)
-    active_steps = active.sum(dim=0, dtype=torch.float32).clamp_min(1.0)
-    u_scale = torch.where(
-        active,
-        torch.sqrt(step_wt) / step_tot.clamp_min(1.0),
-        torch.zeros_like(step_tot),
-    )
-    u_lwe = (cost * u_scale.unsqueeze(-1)).transpose(0, 1).contiguous()
     gram_acc = torch.bmm(u_lwe.transpose(1, 2), u_lwe)
     scale = torch.where(
         layer_cost_tot > 0,
