@@ -475,3 +475,33 @@ def dense_kv_cache_views(
         tensor,
         kernel_block_size=kernel_block_size,
     )
+
+
+def create_local_vllm_config(
+    path: str | os.PathLike[str],
+    head_dim: int,
+    num_heads: int,
+    num_kv_heads: int,
+    partial_rotary_factor: float = 1.0,
+) -> VllmConfig:
+    """VllmConfig of a one-layer Llama config saved to `path` (no download),
+    for attention tests that only need the model's head geometry."""
+    from transformers import LlamaConfig
+
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=128,
+        intermediate_size=256,
+        head_dim=head_dim,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        num_hidden_layers=1,
+        max_position_embeddings=4096,
+        partial_rotary_factor=partial_rotary_factor,
+        vocab_size=128,
+    ).save_pretrained(path)
+    return VllmConfig(
+        model_config=ModelConfig(
+            model=str(path), skip_tokenizer_init=True, dtype="bfloat16"
+        )
+    )
