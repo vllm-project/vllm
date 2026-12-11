@@ -2543,7 +2543,7 @@ fn serve_args_reject_unknown_renderer_value() {
         .validate()
         .unwrap_err();
 
-    expect!["unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, ergo, glm5_next, harmony, inkling, kimi_k3, qwen4)"]
+    expect!["unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, ergo, glm5_next, harmony, hy_v4, inkling, kimi_k3, qwen4)"]
         .assert_eq(&format!("{error:#}"));
 }
 
