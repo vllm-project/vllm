@@ -12,6 +12,7 @@ steps:
     - vllm/model_executor/layers/dash_attention.py
     - vllm/model_executor/layers/attention
     - vllm/model_executor/layers/sparse_attn_indexer.py
+    - vllm/models/glm5next/
     - vllm/v1/attention
     - vllm/models/glm5next/nvidia/ops/kpool_compress.py
     - vllm/models/hy_v4/nvidia/flashmla_sparse.py
@@ -31,12 +32,17 @@ steps:
       automatic_shard: true
       device: mi300_1
       timeout_in_minutes: 125
+      # Earlier tests can initialize HIP outside torch, which a forked
+      # engine process can't use.
+      env:
+        VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       depends_on:
       - image-build-amd
       source_file_dependencies:
       - vllm/config/attention.py
       - vllm/model_executor/layers/attention
       - vllm/model_executor/layers/dash_attention.py
+      - vllm/models/glm5next/
       - vllm/v1/attention
       - vllm/models/glm5next/amd/ops/kpool_compress.py
       - tests/v1/attention
@@ -99,6 +105,10 @@ steps:
       automatic_shard: true
       device: mi355_dpx
       timeout_in_minutes: 125
+      # Earlier tests can initialize HIP outside torch, which a forked
+      # engine process can't use.
+      env:
+        VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       depends_on:
       - image-build-amd
       source_file_dependencies:

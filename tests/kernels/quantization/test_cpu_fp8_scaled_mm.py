@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for CPU FP8 scaled-mm GEMM kernels.
+"""Tests for CPU FP8 / MXFP4 scaled-mm GEMM kernels.
 
 Covers:
   * fp8_scaled_mm_cpu (W8A16)
   * fp8_scaled_mm_with_quant (W8A8)
+  * mxfp4_scaled_mm_cpu (W4A16)
 
 Run `pytest tests/kernels/quantization/test_cpu_fp8_scaled_mm.py -v`.
 """
@@ -13,17 +14,26 @@ import pytest
 import torch
 
 from vllm import _cpu_ops as ops
-from vllm.model_executor.kernels.linear.scaled_mm.cpu import (
-    CPUFp8ChannelWiseScaledMMLinearKernel,
-    CPUFp8PerTensorScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8.base import (
+    Fp8LinearLayerConfig,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    FP8ScaledMMLinearLayerConfig,
+from vllm.model_executor.kernels.linear.fp8.cpu import (
+    CPUFp8ChannelWiseLinearKernel,
+    CPUFp8PerTensorLinearKernel,
+    CPUFp8W8A16BlockLinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp4 import MxFp4LinearLayerConfig
+from vllm.model_executor.kernels.linear.mxfp4.cpu import CPUMxFp4LinearKernel
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
+    kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
+    kMxfp4Dynamic,
+)
+from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+    convert_to_channelwise,
 )
 from vllm.platforms import current_platform
 
@@ -195,6 +205,54 @@ def test_cpu_fp8_scaled_mm(M: int, N: int, K: int, use_bias: bool):
     torch.testing.assert_close(kernel_out, ref_out, rtol=0.02, atol=0.01)
 
 
+@requires_cpu_fp8_w8a16
+@pytest.mark.parametrize("M", [1, 64])
+@pytest.mark.parametrize("N,K", [(128, 256), (160, 320), (5120, 5120)])
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_cpu_fp8_block_scaled_mm_linear_kernel(
+    M: int, N: int, K: int, use_bias: bool, default_vllm_config
+):
+    """CPUFp8W8A16BlockLinearKernel on the [N, K] weight W8A16 schemes keep."""
+    torch.manual_seed(0)
+    out_dtype = torch.bfloat16
+    x = torch.randn(M, K, dtype=out_dtype) / (K**0.5)
+    w_f32 = torch.randn(N, K, dtype=torch.float32) / (K**0.5)
+    fp8_weight, scales = quantize_weight_block_fp8(w_f32, BLOCK_SIZE)
+    bias = torch.randn(N, dtype=out_dtype) * 0.1 if use_bias else None
+
+    ref_out = ref_fp8_block_scaled_mm(
+        x, fp8_weight, scales, BLOCK_SIZE, bias, out_dtype
+    )
+
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8Static128BlockSym,
+        activation_quant_key=kFp8DynamicTensorSym,
+        weight_shape=(N, K),
+        input_dtype=out_dtype,
+        out_dtype=out_dtype,
+    )
+    kernel = CPUFp8W8A16BlockLinearKernel(
+        config,
+        layer_param_names=["weight", "weight_scale", "input_scale", "input_scale_ub"],
+    )
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "weight", torch.nn.Parameter(fp8_weight, requires_grad=False)
+    )
+    layer.register_parameter(
+        "weight_scale", torch.nn.Parameter(scales, requires_grad=False)
+    )
+    layer.register_parameter(
+        "bias", None if bias is None else torch.nn.Parameter(bias, requires_grad=False)
+    )
+    kernel.process_weights_after_loading(layer)
+
+    kernel_out = kernel.apply_weights(layer, x, layer.bias)
+
+    assert kernel_out.dtype == out_dtype
+    torch.testing.assert_close(kernel_out, ref_out, rtol=0.02, atol=0.01)
+
+
 def quantize_weight_per_tensor_fp8(
     weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -303,7 +361,7 @@ NK_SIZES_PER_TENSOR = [
 def test_cpu_fp8_per_tensor_scaled_mm_kernel(
     M: int, N: int, K: int, use_bias: bool, default_vllm_config
 ):
-    """CPUFp8PerTensorScaledMMLinearKernel correctness against float reference.
+    """CPUFp8PerTensorLinearKernel correctness against float reference.
 
     Exercises the full kernel class (not just the raw op), including the
     weight-orientation fixup: Fp8LinearMethod stores `layer.weight` as
@@ -317,18 +375,18 @@ def test_cpu_fp8_per_tensor_scaled_mm_kernel(
     x = torch.randn(M, K, dtype=out_dtype) / (K**0.5)
     w_f32 = torch.randn(N, K, dtype=torch.float32) / (K**0.5)
     fp8_weight, scale = quantize_weight_per_tensor_fp8(w_f32)
-    bias = torch.randn(N, dtype=torch.float32) * 0.1 if use_bias else None
+    bias = torch.randn(N, dtype=out_dtype) * 0.1 if use_bias else None
 
     ref_out = ref_fp8_per_tensor_scaled_mm(x, fp8_weight, scale, bias, out_dtype)
 
-    config = FP8ScaledMMLinearLayerConfig(
+    config = Fp8LinearLayerConfig(
         weight_quant_key=kFp8StaticTensorSym,
         activation_quant_key=kFp8StaticTensorSym,
         weight_shape=(N, K),
         input_dtype=out_dtype,
         out_dtype=out_dtype,
     )
-    kernel = CPUFp8PerTensorScaledMMLinearKernel(
+    kernel = CPUFp8PerTensorLinearKernel(
         config,
         layer_param_names=["weight", "weight_scale", "input_scale", "input_scale_ub"],
     )
@@ -342,9 +400,12 @@ def test_cpu_fp8_per_tensor_scaled_mm_kernel(
     layer.register_parameter(
         "weight_scale", torch.nn.Parameter(scale.clone(), requires_grad=False)
     )
+    layer.register_parameter(
+        "bias", None if bias is None else torch.nn.Parameter(bias, requires_grad=False)
+    )
     kernel.process_weights_after_loading(layer)
 
-    kernel_out = kernel.apply_weights(layer, x, bias)
+    kernel_out = kernel.apply_weights(layer, x, layer.bias)
 
     assert kernel_out.dtype == out_dtype
     torch.testing.assert_close(kernel_out, ref_out, rtol=0.02, atol=0.01)
@@ -356,14 +417,14 @@ def test_cpu_fp8_per_tensor_kernel_rejects_non_multiple_of_32_n(n: int):
     remainder tile smaller than that, so can_implement must reject any N
     that isn't a multiple of 32 rather than let it crash the process.
     """
-    config = FP8ScaledMMLinearLayerConfig(
+    config = Fp8LinearLayerConfig(
         weight_quant_key=kFp8StaticTensorSym,
         activation_quant_key=kFp8StaticTensorSym,
         weight_shape=(n, 64),
         input_dtype=torch.bfloat16,
         out_dtype=torch.bfloat16,
     )
-    supported, _ = CPUFp8PerTensorScaledMMLinearKernel.can_implement(config)
+    supported, _ = CPUFp8PerTensorLinearKernel.can_implement(config)
     assert not supported
 
 
@@ -373,7 +434,7 @@ def test_cpu_fp8_per_tensor_kernel_rejects_non_multiple_of_32_n(n: int):
 def test_cpu_fp8_channelwise_scaled_mm_kernel(
     M: int, N: int, K: int, use_bias: bool, default_vllm_config
 ):
-    """CPUFp8ChannelWiseScaledMMLinearKernel against a dequantized reference."""
+    """CPUFp8ChannelWiseLinearKernel against a dequantized reference."""
     torch.manual_seed(0)
     out_dtype = torch.bfloat16
     x = torch.randn(M, K, dtype=out_dtype) / (K**0.5)
@@ -386,14 +447,14 @@ def test_cpu_fp8_channelwise_scaled_mm_kernel(
         x.float(), fp8_weight.float() * scale, None if bias is None else bias.float()
     ).to(out_dtype)
 
-    config = FP8ScaledMMLinearLayerConfig(
+    config = Fp8LinearLayerConfig(
         weight_quant_key=kFp8StaticChannelSym,
         activation_quant_key=kFp8DynamicTokenSym,
         weight_shape=(N, K),
         input_dtype=out_dtype,
         out_dtype=out_dtype,
     )
-    kernel = CPUFp8ChannelWiseScaledMMLinearKernel(
+    kernel = CPUFp8ChannelWiseLinearKernel(
         config,
         layer_param_names=["weight", "weight_scale", "input_scale", "input_scale_ub"],
     )
@@ -410,6 +471,75 @@ def test_cpu_fp8_channelwise_scaled_mm_kernel(
 
     assert kernel_out.dtype == out_dtype
     torch.testing.assert_close(kernel_out, ref_out, rtol=0.02, atol=0.01)
+
+
+@pytest.mark.parametrize("M", [1, 64])
+def test_cpu_fp8_channelwise_kernel_fused_per_tensor_scales(
+    M: int, default_vllm_config
+):
+    """Fused W8A16 layer with one per-tensor scale per shard: the scheme expands
+    the shard scales to per-channel, then runs the channel-wise kernel."""
+    torch.manual_seed(0)
+    out_dtype = torch.bfloat16
+    logical_widths = [64, 32, 32]
+    K = 256
+    x = torch.randn(M, K, dtype=out_dtype) / (K**0.5)
+    shards, shard_scales = [], []
+    for i, n in enumerate(logical_widths):
+        w = torch.randn(n, K, dtype=torch.float32) * (i + 1) / (K**0.5)
+        q, scale = quantize_weight_per_tensor_fp8(w)
+        shards.append(q)
+        shard_scales.append(scale)
+    fp8_weight = torch.cat(shards)
+    scales = torch.stack(shard_scales)
+    channel_scale = convert_to_channelwise(scales, logical_widths)
+
+    ref_out = torch.nn.functional.linear(
+        x.float(), fp8_weight.float() * channel_scale
+    ).to(out_dtype)
+
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8StaticTensorSym,
+        activation_quant_key=kFp8DynamicTensorSym,
+        weight_shape=(sum(logical_widths), K),
+        input_dtype=out_dtype,
+        out_dtype=out_dtype,
+    )
+    kernel = CPUFp8ChannelWiseLinearKernel(
+        config,
+        layer_param_names=["weight", "weight_scale", "input_scale", "input_scale_ub"],
+    )
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "weight", torch.nn.Parameter(fp8_weight.t().contiguous(), requires_grad=False)
+    )
+    layer.register_parameter(
+        "weight_scale", torch.nn.Parameter(channel_scale, requires_grad=False)
+    )
+    kernel.process_weights_after_loading(layer)
+
+    kernel_out = kernel.apply_weights(layer, x)
+
+    torch.testing.assert_close(kernel_out, ref_out, rtol=0.02, atol=0.01)
+
+
+@pytest.mark.parametrize(
+    "input_dtype,out_dtype",
+    [(torch.float32, torch.float32), (torch.bfloat16, torch.float32)],
+)
+def test_cpu_fp8_block_linear_kernel_rejects_unsupported_dtypes(
+    input_dtype: torch.dtype, out_dtype: torch.dtype
+):
+    """fp8_scaled_mm_cpu takes bf16/fp16 input and outputs the input dtype."""
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8Static128BlockSym,
+        activation_quant_key=kFp8DynamicTensorSym,
+        weight_shape=(128, 256),
+        input_dtype=input_dtype,
+        out_dtype=out_dtype,
+    )
+    supported, _ = CPUFp8W8A16BlockLinearKernel.can_implement(config)
+    assert not supported
 
 
 def reference_dynamic_fp8_linear(
@@ -450,7 +580,7 @@ W8A8_NK_SIZES = [(128, 256), (256, 512), (64, 128)]
 def test_cpu_fp8_w8a8_per_tensor(
     M: int, N: int, K: int, use_bias: bool, static_activation: bool
 ):
-    """CPUFP8W8A8ScaledMMLinearKernel with per-tensor weight scale."""
+    """CPUFp8W8A8LinearKernel with per-tensor weight scale."""
     torch.manual_seed(42)
     out_dtype = torch.bfloat16
 
@@ -489,7 +619,7 @@ def test_cpu_fp8_w8a8_per_tensor(
 def test_cpu_fp8_w8a8_per_channel(
     M: int, N: int, K: int, use_bias: bool, static_activation: bool
 ):
-    """CPUFP8W8A8ScaledMMLinearKernel with per-channel weight scale."""
+    """CPUFp8W8A8LinearKernel with per-channel weight scale."""
     torch.manual_seed(42)
     out_dtype = torch.bfloat16
 
@@ -525,7 +655,7 @@ def test_cpu_fp8_w8a8_per_channel(
 @pytest.mark.parametrize("N,K", W8A8_NK_SIZES)
 @pytest.mark.parametrize("use_bias", [False, True])
 def test_cpu_fp8_w8a8_per_group(M: int, N: int, K: int, use_bias: bool):
-    """CPUFp8W8A8BlockScaledMMKernel: per-group (128-block) weight scale +
+    """CPUFp8W8A8BlockLinearKernel: per-group (128-block) weight scale +
     dynamic per-token activation scale."""
     torch.manual_seed(42)
     out_dtype = torch.bfloat16
@@ -543,3 +673,82 @@ def test_cpu_fp8_w8a8_per_group(M: int, N: int, K: int, use_bias: bool):
 
     assert kernel_out.dtype == out_dtype
     torch.testing.assert_close(kernel_out, ref_out, rtol=0.05, atol=0.05)
+
+
+# ---------------------------------------------------------------------------
+# MXFP4 W4A16 tests: mxfp4_scaled_mm_cpu
+# ---------------------------------------------------------------------------
+E2M1_VALUES = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+
+
+def dequantize_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """[N, K // 2] packed E2M1 (low nibble first) x [N, K // 32] E8M0 -> fp32."""
+    nibbles = torch.stack([packed & 0x0F, packed >> 4], dim=-1).flatten(-2)
+    lut = torch.tensor(E2M1_VALUES + [-v for v in E2M1_VALUES])
+    w = lut[nibbles.long()]
+    group_scale = torch.exp2(scale.float() - 127).repeat_interleave(32, dim=-1)
+    return w * group_scale
+
+
+@pytest.mark.skipif(
+    not ops._supports_cpu_mxfp4_w4a16, reason="mxfp4_scaled_mm_cpu op not available"
+)
+@pytest.mark.parametrize("M", [1, 33, 128])
+@pytest.mark.parametrize("N,K", [(32, 64), (4096, 2560)])
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_cpu_mxfp4_linear_kernel(M: int, N: int, K: int, use_bias: bool):
+    """CPUMxFp4LinearKernel against a dequantized reference."""
+    torch.manual_seed(0)
+    out_dtype = torch.bfloat16
+    x = torch.randn(M, K, dtype=out_dtype)
+    packed = torch.randint(0, 256, (N, K // 2), dtype=torch.uint8)
+    scale = torch.randint(118, 124, (N, K // 32), dtype=torch.uint8)
+    bias = torch.randn(N, dtype=out_dtype) if use_bias else None
+
+    ref_out = torch.nn.functional.linear(
+        x.float(),
+        dequantize_mxfp4(packed, scale),
+        None if bias is None else bias.float(),
+    ).to(out_dtype)
+
+    kernel = CPUMxFp4LinearKernel(
+        MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic)
+    )
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "weight", torch.nn.Parameter(packed.clone(), requires_grad=False)
+    )
+    layer.register_parameter(
+        "weight_scale", torch.nn.Parameter(scale.clone(), requires_grad=False)
+    )
+    layer.register_parameter(
+        "bias", None if bias is None else torch.nn.Parameter(bias, requires_grad=False)
+    )
+    kernel.process_weights_after_loading(layer)
+
+    kernel_out = kernel.apply_weights(layer, x, layer.bias)
+
+    assert kernel_out.dtype == out_dtype
+    torch.testing.assert_close(kernel_out, ref_out, rtol=0.02, atol=0.05)
+
+
+@pytest.mark.skipif(
+    not ops._supports_cpu_mxfp4_w4a16, reason="mxfp4_scaled_mm_cpu op not available"
+)
+def test_cpu_mxfp4_linear_kernel_rejects_fp32():
+    """mxfp4_scaled_mm_cpu takes bf16/fp16 input only."""
+    kernel = CPUMxFp4LinearKernel(
+        MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic)
+    )
+    layer = torch.nn.Module()
+    layer.params_dtype = torch.float32
+    layer.register_parameter(
+        "weight",
+        torch.nn.Parameter(torch.zeros(32, 32, dtype=torch.uint8), requires_grad=False),
+    )
+    layer.register_parameter(
+        "weight_scale",
+        torch.nn.Parameter(torch.zeros(32, 2, dtype=torch.uint8), requires_grad=False),
+    )
+    with pytest.raises(ValueError, match="bfloat16/float16"):
+        kernel.process_weights_after_loading(layer)
