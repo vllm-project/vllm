@@ -28,8 +28,7 @@ def collect_finished_decode_states(
     """Select recurrent block states at the last common-grid decode boundary."""
     request = req_status.req
     if (
-        request.num_in_flight_tokens
-        or request.num_preemptions
+        request.num_preemptions
         or request.resumable
         or request.status
         not in (
@@ -40,7 +39,11 @@ def collect_finished_decode_states(
     ):
         return []
 
-    confirmed_tokens = request.num_computed_tokens
+    # Same processed-token basis as Core's `cache_blocks_on_free`: tokens that
+    # are still in flight have no finalized state yet.
+    confirmed_tokens = max(
+        0, request.num_computed_tokens - request.num_in_flight_tokens
+    )
     max_boundary = req_status.num_offloadable_tokens(confirmed_tokens)
     common_boundary = round_down(confirmed_tokens, config.scheduler_block_size)
 
@@ -51,13 +54,10 @@ def collect_finished_decode_states(
         boundary = common_boundary
         if boundary % group.tokens_per_block:
             continue
-        num_full_blocks = boundary // group.tokens_per_block
-        if num_full_blocks % config.blocks_per_chunk:
-            continue
         if not request.num_prompt_tokens < boundary <= max_boundary:
             continue
         group_blocks = block_ids[group.group_idx]
-        block_idx = num_full_blocks - 1
+        block_idx = boundary // group.tokens_per_block - 1
         if block_idx < len(group_blocks) and (block_id := group_blocks[block_idx]):
             states.append((group.group_idx, block_id, boundary))
     return states

@@ -201,7 +201,7 @@ def test_unregistered_request_finishes_without_prefix_keys():
     request = create_request(num_tokens=128, block_size=4)
     assert request.block_hashes
     request.num_computed_tokens = request.num_prompt_tokens
-    scheduler.request_finished(request)
+    scheduler.request_finished(request, ([],))
     ctx = _as_mock(scheduler.manager.on_request_finished).call_args.args[0]
     assert not ctx.get_prefix_keys(ctx.num_computed_tokens)
 
@@ -315,7 +315,9 @@ def test_swa_offload_window_covers_unaligned_hit(
                     ),
                 )
                 for i, group in enumerate(groups)
-            )
+            ),
+            # Common grid of the 256/64/8 block sizes above.
+            cache=SimpleNamespace(scheduler_block_size=256),
         ),
         tokens_per_block=(256, 64, 8),
         tokens_per_hash=8,
@@ -656,7 +658,7 @@ def _final_swa_tail_store_block_ids(
         request.append_output_token_ids(0)
 
     request.status = finish_status
-    scheduler.request_finished(request)
+    scheduler.request_finished(request, ([],))
     finish = SchedulerOutput.make_empty()
     finish.finished_req_ids = {request.request_id}
     if not reuse_while_running:
@@ -2679,7 +2681,7 @@ def test_partial_tail_round_trip_serves_mamba_checkpoint(cow_on_completion_step)
         producer.num_computed_tokens = 30
         run_step({"req": 1}, handoffs={"req": [(1, 99, 28)]})
     producer.is_finished.return_value = True
-    scheduler.request_finished(producer)
+    scheduler.request_finished(producer, ([],))
     run_step({}, finished={"req"})
 
     stored_positions = {
@@ -3088,7 +3090,7 @@ def _finish_drain_request(scheduler, num_chunks: int, blocks_per_chunk: int = 1)
     req_status.group_states[0].block_ids[:] = list(
         range(11, 11 + num_chunks * blocks_per_chunk)
     )
-    scheduler.request_finished(request)
+    scheduler.request_finished(request, ([],))
 
 
 def _drain_step(scheduler, output: SchedulerOutput):
@@ -3185,7 +3187,7 @@ def test_handoff_partial_tail_skips_a_zeroed_source():
     _as_mock(scheduler.manager.prepare_store).side_effect = (
         lambda keys, req_context, trigger, **_: generate_store_output(keys)
     )
-    scheduler.request_finished(request)
+    scheduler.request_finished(request, ([],))
 
     output = SchedulerOutput.make_empty()
     output.finished_req_ids = {"req"}
@@ -4318,7 +4320,7 @@ def test_req_context_counts_snapshot_per_call_and_freeze_at_finish(registered):
 
     req_id = request.request_id
     request.status = RequestStatus.FINISHED_STOPPED
-    scheduler.request_finished(request)
+    scheduler.request_finished(request, ([],))
     request.num_computed_tokens = 0
     request.num_in_flight_tokens = 0
     if registered:
@@ -6970,7 +6972,7 @@ def test_reset_cache_finalizes_finished_request_with_pending_store(
     # Finish the request while its store is still in flight. The manager hook
     # is deferred because the final store decision has not happened yet.
     req_status.req.status = RequestStatus.FINISHED_STOPPED
-    cs.request_finished(req_status.req)
+    cs.request_finished(req_status.req, ([],))
     assert finalized == []
     assert req_id in cs._req_status
 
@@ -8820,7 +8822,7 @@ class TestMambaHybridOffloadServing:
         req.num_computed_tokens = self.PROMPT_TOKENS
         req.num_tokens = self.PROMPT_TOKENS + 1
         req.is_finished.return_value = True
-        scheduler.request_finished(req)
+        scheduler.request_finished(req, ([],))
         out2 = SimpleNamespace(num_scheduled_tokens={}, finished_req_ids={"A"})
         _store_jobs(scheduler, out2)
         complete_all_jobs()
@@ -9267,8 +9269,12 @@ def test_sparse_mamba_decode_checkpoint_reset_flushes_store():
 
 
 @pytest.mark.cpu_test
-def test_sparse_mamba_decode_checkpoint_skips_in_flight_stop():
-    """An EOS with a later decode still in flight leaves only the prompt state."""
+def test_sparse_mamba_decode_checkpoint_stores_confirmed_boundary_in_flight_stop():
+    """An EOS with a later decode in flight still stores the confirmed state.
+
+    Processed tokens are 108, so Core keeps `state@96` for this request; the
+    connector must store the same block instead of skipping the request.
+    """
     engine = _make_sparse_mamba_offload_engine(async_scheduling=True)
     try:
         producer = create_request(num_tokens=52, block_size=16, max_tokens=64)
@@ -9317,6 +9323,6 @@ def test_sparse_mamba_decode_checkpoint_skips_in_flight_stop():
         prompt_key = make_offload_key(producer.block_hashes[2], 1)
         decode_key = make_offload_key(producer.block_hashes[5], 1)
         assert manager.lookup(prompt_key, context) is LookupResult.HIT
-        assert manager.lookup(decode_key, context) is LookupResult.MISS
+        assert manager.lookup(decode_key, context) is LookupResult.HIT
     finally:
         engine.shutdown()

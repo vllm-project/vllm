@@ -82,6 +82,9 @@ class OffloadingCacheConfig:
     tokens_per_hash: int
     # Blocks coalesced into one offload chunk.
     blocks_per_chunk: int
+    # Common-grid token alignment Core keeps for retained decode state. Only
+    # the scheduler side consumes it; 0 when the producer has no scheduler.
+    scheduler_block_size: int = 0
 
 
 @dataclass(frozen=True, slots=True)

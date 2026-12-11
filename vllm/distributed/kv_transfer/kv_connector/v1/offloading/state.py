@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, overload
@@ -13,10 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_utils import (
-    is_mamba_prefix_caching_group,
-    resolve_dcp_kv_block_size,
-)
+from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
     SlidingWindowManager,
@@ -109,24 +105,6 @@ def resolve_mamba_align_size(
     return mamba_align_size
 
 
-def _scheduler_block_size(
-    kv_cache_config: KVCacheConfig, vllm_config: VllmConfig
-) -> int:
-    """Common-grid alignment Core uses for the retained decode state.
-
-    One group uses the cache block size. Several groups use the LCM of
-    their DCP-adjusted block sizes, the same ruler as
-    `resolve_kv_cache_block_sizes`.
-    """
-    dcp = vllm_config.parallel_config.decode_context_parallel_size
-    groups = kv_cache_config.kv_cache_groups
-    if len(groups) <= 1:
-        if groups and not groups[0].dcp_sharded:
-            dcp = 1
-        return vllm_config.cache_config.block_size * dcp
-    return math.lcm(*(resolve_dcp_kv_block_size(group, dcp) for group in groups))
-
-
 class SchedulerOffloadConfig(NamedTuple):
     kv_group_configs: tuple[GroupOffloadConfig, ...]
     blocks_per_chunk: int
@@ -193,7 +171,10 @@ class SchedulerOffloadConfig(NamedTuple):
                 alignment_tokens = max(all_tokens_per_chunk)
 
         retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
-        scheduler_block_size = _scheduler_block_size(kv_cache_config, vllm_config)
+        # Same common grid Core rounds the retained decode state to; resolved
+        # once by `build_offloading_config`.
+        scheduler_block_size = spec.config.cache.scheduler_block_size
+        assert scheduler_block_size > 0, "scheduler block size not resolved"
 
         kv_group_configs_list: list[GroupOffloadConfig] = []
         for group in spec.config.groups:
