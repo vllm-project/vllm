@@ -1025,7 +1025,15 @@ def copy_kv_cache_blocks_inplace(
     if not kv_cache_block_copies:
         return
 
-    indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
+    # Index only the block ids. KVCacheBlockCopy also carries the owning cache
+    # group, which must not become a third column of this array.
+    indices_np = np.array(
+        [
+            (block_copy.src_block_id, block_copy.dst_block_id)
+            for block_copy in kv_cache_block_copies
+        ],
+        dtype=np.int64,
+    )
     block_views: list[torch.Tensor] = []
     seen: set[tuple[Any, ...]] = set()
     copied_storages: set[tuple[torch.device, int]] = set()
@@ -1098,6 +1106,33 @@ def copy_kv_cache_blocks_inplace(
     src, dst = async_tensor_h2d(indices_np, device=device).unbind(dim=1)
     for blocks in block_views:
         blocks[dst] = blocks[src]
+
+
+def copy_kv_cache_blocks_by_group(
+    kv_caches_by_layer: Mapping[str, torch.Tensor],
+    kv_cache_groups: Sequence[KVCacheGroup],
+    num_blocks: int,
+    kv_cache_block_copies: Sequence[KVCacheBlockCopy],
+) -> None:
+    """Copy each CoW pair only through the cache group that owns it.
+
+    Groups share one block pool, but each group has its own tensors, so the
+    same block id indexes a different page in every other group. Applying one
+    group's copy to every KV tensor overwrites unrelated pages.
+    """
+    if not kv_cache_block_copies:
+        return
+    copies_by_group: dict[int, list[KVCacheBlockCopy]] = defaultdict(list)
+    for block_copy in kv_cache_block_copies:
+        copies_by_group[block_copy.kv_cache_group_id].append(block_copy)
+    for group_id, group_copies in copies_by_group.items():
+        group = kv_cache_groups[group_id]
+        group_caches = [
+            kv_caches_by_layer[layer_name]
+            for layer_name in group.layer_names
+            if layer_name in kv_caches_by_layer
+        ]
+        copy_kv_cache_blocks_inplace(group_caches, num_blocks, group_copies)
 
 
 def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:

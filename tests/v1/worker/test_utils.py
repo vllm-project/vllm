@@ -35,11 +35,17 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend, HiSparseBackend
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheLayout,
     MambaSpec,
 )
@@ -51,6 +57,7 @@ from vllm.v1.worker.utils import (
     bind_kv_cache,
     bind_kv_cache_to_layers,
     clear_layer_kv_caches,
+    copy_kv_cache_blocks_by_group,
     copy_kv_cache_blocks_inplace,
     request_memory,
 )
@@ -576,6 +583,67 @@ def test_copy_cpu_kv_cache_logical_blocks_ignores_storage_padding():
     torch.testing.assert_close(cache[4:6], torch.full_like(cache[4:6], 11))
     assert (backing[0] == -1).all()
     assert (backing[9] == -1).all()
+
+
+def test_copy_kv_cache_blocks_by_group_does_not_touch_other_groups():
+    """A CoW recorded for one cache group must not write another group's pages.
+
+    Hybrid groups share one block pool, so the same block id indexes a
+    different page in each group's tensors.
+    """
+    num_blocks = 4
+    attn = torch.arange(num_blocks * 2, dtype=torch.float32).reshape(num_blocks, 2)
+    mamba = torch.arange(100, 100 + num_blocks * 2, dtype=torch.float32).reshape(
+        num_blocks, 2
+    )
+    attn_before = attn.clone()
+    caches = {"layers.0.attn": attn, "layers.0.mamba": mamba}
+    groups = [
+        KVCacheGroup(
+            {
+                "layers.0.attn": AttentionSpec(
+                    block_size=2,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                )
+            },
+            FullAttentionManager.config(),
+            2,
+        ),
+        KVCacheGroup(
+            {
+                "layers.0.mamba": MambaSpec(
+                    block_size=2,
+                    shapes=((2,),),
+                    dtypes=(torch.float32,),
+                )
+            },
+            MambaManager.config(),
+            2,
+        ),
+    ]
+
+    copy_kv_cache_blocks_by_group(
+        caches,
+        groups,
+        num_blocks,
+        [KVCacheBlockCopy(0, 2, kv_cache_group_id=1)],
+    )
+
+    torch.testing.assert_close(attn, attn_before)
+    torch.testing.assert_close(mamba[2], torch.tensor([100.0, 101.0]))
+    assert not torch.equal(mamba[2], mamba[1])
+
+    mamba_before = mamba.clone()
+    copy_kv_cache_blocks_by_group(
+        caches,
+        groups,
+        num_blocks,
+        [KVCacheBlockCopy(1, 3)],
+    )
+    torch.testing.assert_close(mamba, mamba_before)
+    torch.testing.assert_close(attn[3], attn[1])
 
 
 def test_bind_kv_cache_keeps_scheduler_block_views_for_runner():
