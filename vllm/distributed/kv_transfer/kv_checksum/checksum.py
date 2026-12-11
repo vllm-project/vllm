@@ -40,6 +40,12 @@ of their TP sizes, PP sizes or KV cache layouts.
 Replicated KV (MLA, or GQA with more TP ranks than KV heads) is tracked per
 replica: a partial checksum is keyed by `(replicas, replica_index)` of the
 layers it covers, so each consumer replica can be checked on its own.
+
+Mamba state is not per token: a group's block is the request's state slot, at
+position 0. Each global head of each of a layer's `MambaSpec.components` is one
+slice, with unsigned 2- or 4-byte elements as pieces. A state that the layer
+does not declare how to split counts as one head per TP shard, so only equal TP
+sizes can compare it.
 """
 
 from dataclasses import dataclass, field
