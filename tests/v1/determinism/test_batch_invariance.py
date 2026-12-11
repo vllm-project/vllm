@@ -719,7 +719,7 @@ def test_logprobs_without_batch_invariance_should_fail(
     "backend",
     ["TRITON_ATTN"]
     if current_platform.is_rocm() or current_platform.is_xpu()
-    else ["FLASH_ATTN"],
+    else ["FLASH_ATTN", "TRITON_ATTN"],
 )
 def test_decode_logprobs_match_prefill_logprobs(
     backend,
