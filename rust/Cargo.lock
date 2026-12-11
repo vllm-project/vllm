@@ -5357,6 +5357,7 @@ dependencies = [
  "hex",
  "itertools 0.14.0",
  "libc",
+ "openssl",
  "parking_lot",
  "rmp-serde",
  "rmpv",

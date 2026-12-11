@@ -15,6 +15,9 @@
 //! - `sha256` and `sha256_cbor`:
 //!   <https://github.com/vllm-project/vllm/blob/main/vllm/utils/hashing.py>
 
+#[cfg(feature = "openssl-crypto")]
+use openssl::hash::{MessageDigest, hash};
+#[cfg(not(feature = "openssl-crypto"))]
 use sha2::{Digest, Sha256};
 
 use crate::protocol::handshake::PrefixHashConfig;
@@ -104,7 +107,7 @@ impl PromptBlockHasher {
     }
 
     /// Return the request's prompt block hashes, or `None` if the engine has to
-    /// compute them because they need inputs this frontend doesn't encode.
+    /// compute them because this frontend cannot encode or hash the keys.
     pub(crate) fn hash_request(&self, request: &EngineCoreRequest) -> Option<Vec<BlockHash>> {
         // TODO: encode multimodal extra keys, `("mm", identifier, offset)` per
         // item overlapping the block, and the prompt-embeds keys of mixed-mode
@@ -140,7 +143,7 @@ impl PromptBlockHasher {
 
     /// Hash each full block of `token_ids` whose lookahead tokens are also in
     /// the prompt, chained from the engine's `NONE_HASH`. Returns `None` for a
-    /// key this frontend can't encode exactly.
+    /// key this frontend cannot encode or hash exactly.
     fn hash_prompt(
         &self,
         token_ids: &[u32],
@@ -170,7 +173,13 @@ impl PromptBlockHasher {
                         encode_cbor_key(&mut key, &parent, &token_ids[start..end], &extra_keys)
                     }
                 }
-                parent = Sha256::digest(&key).to_vec();
+                // A provider error discards the entire chain so the engine can
+                // compute it without retrying with RustCrypto.
+                #[cfg(feature = "openssl-crypto")]
+                let digest = hash(MessageDigest::sha256(), &key).ok()?;
+                #[cfg(not(feature = "openssl-crypto"))]
+                let digest = Sha256::digest(&key);
+                parent = digest.to_vec();
                 Some(BlockHash(parent.clone()))
             })
             .collect()
@@ -362,6 +371,43 @@ mod tests {
         "066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d71198";
     const SHA256_CBOR_NONE_HASH: &str =
         "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0";
+
+    #[cfg(feature = "openssl-crypto")]
+    #[test]
+    fn unavailable_sha256_leaves_hashing_to_the_engine() {
+        if openssl::version::number() < 0x3000_0000 {
+            return; // Provider properties require OpenSSL 3.
+        }
+        const CHILD: &str = "VLLM_TEST_UNAVAILABLE_SHA256";
+        if std::env::var_os(CHILD).is_some() {
+            for algo in ["sha256", "sha256_cbor"] {
+                assert_eq!(
+                    hasher(algo, 2, 0).hash_request(&request(vec![1, 2, 3, 4])),
+                    None
+                );
+            }
+            return;
+        }
+
+        // OpenSSL reads its provider configuration once per process.
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            config.path(),
+            "openssl_conf = init\n[init]\nalg_section = alg\n[alg]\ndefault_properties = provider=missing\n",
+        )
+        .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "prompt_block_hasher::tests::unavailable_sha256_leaves_hashing_to_the_engine",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OPENSSL_CONF", config.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 
     fn hasher(hash_algo: &str, block_size: u64, lookahead: u64) -> PromptBlockHasher {
         let none_hash = match hash_algo {

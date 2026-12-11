@@ -526,10 +526,11 @@ Operators running vLLM on FIPS-enabled hosts should select FIPS-approved algorit
 - **Prefix-cache hashing** — set `--prefix-caching-hash-algo` (config field `prefix_caching_hash_algo`) to `sha256` or `sha256_cbor`. The `xxhash` and `xxhash_cbor` options are not FIPS-approved.
 - **TLS ciphers** — use `--ssl-ciphers` to restrict the API server's TLS handshake to FIPS-approved cipher suites that match your environment's policy.
 
-### Rust shared-memory authentication
+### Rust shared-memory authentication and prompt-block hashing
 
 Install the system OpenSSL development package and build the Rust frontend
-from source to use OpenSSL for shared-memory handle authentication.
+from source to use OpenSSL for shared-memory handle authentication and
+frontend SHA-256 prompt-block hashing.
 
 ```bash
 OPENSSL_NO_VENDOR=1 VLLM_RUST_OPENSSL_CRYPTO=1 ./tools/build_rust.sh
