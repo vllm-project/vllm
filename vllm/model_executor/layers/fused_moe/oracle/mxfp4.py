@@ -914,7 +914,13 @@ def select_deepseek_v4_mxfp4_moe_backend(
     # The activation this model runs: its QAT key, replaced by a
     # `quantization_config.moe.activation` request.
     requested_activation_key = resolve_moe_activation_key(config.qat_activation_key)
-    oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
+    # Without a request, the QAT key only orders an explicit alias below, as
+    # each backend runs its own activation.
+    oracle = Mxfp4MoEKernelOracle(
+        config,
+        kMxfp4Static,
+        requested_activation_key if moe_activation_override()[1] else None,
+    )
 
     # Honor explicit moe_backend (e.g. "marlin", "triton_unfused") before
     # falling back to the auto priority list.
