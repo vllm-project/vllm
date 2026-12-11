@@ -9558,6 +9558,7 @@ def _create_hybrid_mamba_connector_scheduler(
     block_size: int = 16,
     num_blocks: int = 100,
     supports_divergent_hits: bool = True,
+    hash_block_size: int | None = None,
 ) -> Scheduler:
     """FA + Mamba ("align" cache mode) scheduler with a MockKVConnector."""
     model_config = ModelConfig(
@@ -9576,6 +9577,7 @@ def _create_hybrid_mamba_connector_scheduler(
         cache_config=CacheConfig(
             block_size=block_size,
             enable_prefix_caching=True,
+            prefix_match_unit=hash_block_size,
         ),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MockKVConnector",
@@ -9617,7 +9619,7 @@ def _create_hybrid_mamba_connector_scheduler(
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,
-        hash_block_size=block_size,
+        hash_block_size=hash_block_size or block_size,
         collect_stats=True,
     )
 
@@ -9647,6 +9649,35 @@ def _seed_hybrid_prefix(
         mamba_ids.append(group_mamba_ids[i])
     manager.free(fill)
     return fa_ids, mamba_ids
+
+
+@pytest.mark.parametrize("matched_tokens", [0, 64])
+def test_external_hit_rejected_by_replay_preserves_local_mamba_state(matched_tokens):
+    scheduler = _create_hybrid_mamba_connector_scheduler(
+        matched_tokens, block_size=64, hash_block_size=16, supports_divergent_hits=False
+    )
+    manager = scheduler.kv_cache_manager
+    scheduler.aux_output_connector = InlineAuxOutputSchedulerConnector(manager, 128)
+
+    [seed] = create_requests(num_requests=1, num_tokens=150, same_prompt=True)
+    for end in (144, 150):
+        assert manager.allocate_slots(seed, end - seed.num_computed_tokens) is not None
+        seed.num_computed_tokens = end
+    manager.free(seed)
+
+    [reader] = create_requests(num_requests=1, num_tokens=230, same_prompt=True)
+    assert reader.sampling_params is not None
+    reader.sampling_params.routed_experts_prompt_start = 144
+    scheduler.add_request(reader)
+    [scheduled] = scheduler.schedule().scheduled_new_reqs
+
+    # The local tail has a checkpoint at 144. A host offer from 128 through
+    # 192 needs routing rows beyond 144 and cannot replace that checkpoint.
+    assert scheduled.num_computed_tokens == 144
+    assert (
+        scheduled.block_ids[1][(144 - 1) // 64]
+        != manager.block_pool.null_block.block_id
+    )
 
 
 @pytest.mark.parametrize(

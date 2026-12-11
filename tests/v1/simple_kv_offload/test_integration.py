@@ -195,6 +195,63 @@ def test_hybrid_cpu_hit_is_requeued_after_it_finishes(vllm_runner, tmp_path):
         assert cached_tokens(prompt(0, 8), params(1)) == [128]
 
 
+def test_rejected_cpu_hit_preserves_local_replay_checkpoint(vllm_runner, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    block, unit = 576, 64
+    local, host = block + unit, 2 * block
+    tokens = [3 + i % 2000 for i in range(host + 1)]
+    params = SamplingParams(temperature=0, max_tokens=1, detokenize=False)
+    with vllm_runner(
+        "Qwen/Qwen3-Next-80B-A3B-Instruct",
+        load_format="dummy",
+        hf_overrides={"num_hidden_layers": 4, "num_experts": 16},
+        skip_tokenizer_init=True,
+        additional_config={"gdn_prefill_backend": "triton"},
+        enable_flashinfer_autotune=False,
+        enforce_eager=True,
+        async_scheduling=False,
+        max_model_len=2048,
+        max_num_seqs=1,
+        kv_cache_memory_bytes=256 << 20,
+        block_size=block,
+        prefix_match_unit=unit,
+        enable_prefix_caching=True,
+        enable_return_routed_experts=True,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"cpu_bytes_to_use": 512 << 20},
+        ),
+    ) as runner:
+        llm = runner.get_llm()
+        prompt = TokensPrompt(prompt_token_ids=tokens)
+
+        def reset_gpu():
+            deadline = time.monotonic() + 30
+            while not llm.reset_prefix_cache(reset_connector=False):
+                assert time.monotonic() < deadline, "CPU stores did not finish"
+                llm.llm_engine.step()
+
+        [cold] = llm.generate(prompt, params)
+        reset_gpu()
+        # Verify the longer CPU hit is available when its rows aren't requested.
+        host_params = params.clone()
+        host_params.routed_experts_prompt_start = host
+        [host_result] = llm.generate(prompt, host_params)
+        assert host_result.num_cached_tokens == host
+        reset_gpu()
+        short_params = params.clone()
+        short_params.skip_reading_prefix_cache = True
+        llm.generate(TokensPrompt(prompt_token_ids=tokens[: local + 1]), short_params)
+        local_params = params.clone()
+        local_params.routed_experts_prompt_start = local
+        [warm] = llm.generate(prompt, local_params)
+
+    assert warm.num_cached_tokens == local
+    assert warm.outputs[0].token_ids == cold.outputs[0].token_ids
+
+
 def test_lazy_offload_restores_hybrid_prompt_tail(vllm_runner, monkeypatch):
     """Lazy offload reuses a CPU prompt tail that ends inside a Mamba block."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
