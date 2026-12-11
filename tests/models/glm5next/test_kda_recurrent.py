@@ -517,9 +517,14 @@ def test_aiter_flashkda_prefill_matches_triton(
     layer.local_num_heads = heads
     layer.head_dim = D
     layer.local_projection_size = heads * D
+    layer.conv_size = 4
     layer.kda_safe_gate = True
     layer.kda_lower_bound = LOWER_BOUND
+    layer.kda_decode_backend = "triton"
+    layer.kda_prefill_conv = "causal_conv1d"
     layer._conv_state_dim_first = False
+    layer._triton_checkpoint_spec = ((len(lengths), heads, D, D), torch.float32)
+    layer._checkpoint_exporter = None
     layer.conv1d = SimpleNamespace(
         weight=0.5 * torch.randn(width, 1, 4, device=device), bias=None
     )
@@ -582,7 +587,7 @@ def test_aiter_flashkda_prefill_matches_triton(
         out = torch.full(
             (1, num_tokens, heads, D), float("nan"), device=device, dtype=torch.bfloat16
         )
-        layer._forward(raw_qkv, gate, beta, out)
+        layer._forward(raw_qkv, gate, beta, out, gate[0])
         return out, recurrent
 
     triton_out, triton_recurrent = run("triton")
