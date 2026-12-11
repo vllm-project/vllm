@@ -23,7 +23,7 @@ from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -89,6 +89,7 @@ from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patc
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import (
+    AsyncModelRunnerOutput,
     DraftTokenIds,
     ECConnectorOutput,
     ModelRunnerOutput,
@@ -106,6 +107,10 @@ from vllm.v1.worker.extensible_kv_cache import (
     kv_cache_export_handle_types,
 )
 from vllm.v1.worker.gpu import pcp_manager as pcp
+from vllm.v1.worker.gpu.activation_monitor import (
+    ActivationMonitorRunner,
+    init_activation_monitor,
+)
 from vllm.v1.worker.gpu.async_utils import (
     AsyncOutput,
     AsyncPoolingOutput,
@@ -205,9 +210,6 @@ from vllm.v1.worker.utils import (
     get_uniform_decode_token_count,
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.activation_monitor import ActivationMonitorRunner
 
 logger = init_logger(__name__)
 
@@ -439,22 +441,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.model, self.vllm_config, self.device
                 )
 
-            if self.use_aux_hidden_state_outputs:
+            if self.vllm_config.activation_monitor_config is not None:
+                self.activation_monitor = init_activation_monitor(
+                    self.model, self.vllm_config, self.device
+                )
+                self.use_aux_hidden_state_outputs = True
+            elif self.use_aux_hidden_state_outputs:
                 assert self.speculative_config is not None
                 set_eagle3_aux_hidden_state_layers(
                     self.model, self.speculative_config, self.use_pp
                 )
                 if self.pp_handler is not None:
                     self.pp_handler.configure_aux_hidden_state_relay(self.model)
-            if self.vllm_config.activation_monitor_config is not None:
-                from vllm.v1.worker.gpu.activation_monitor import (
-                    init_activation_monitor,
-                )
-
-                self.activation_monitor = init_activation_monitor(
-                    self.model, self.vllm_config, self.device
-                )
-                self.use_aux_hidden_state_outputs = True
             if isinstance(self.speculator, DraftModelSpeculator):
                 with self.draft_context(), self.jit_warmup_registry.activate():
                     self.speculator.load_model(self.model)
@@ -890,7 +888,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_caches_by_layer = kv_caches_dict
-            self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+            self.kv_connector = get_kv_connector(
+                self.vllm_config,
+                self.kv_cache_config,
+                kv_caches_dict,
+                self.output_copy_stream,
+            )
 
             # AuxOutput connector requires resolved kv_cache_config.
             if self.vllm_config.aux_output_config.enabled:
@@ -1025,6 +1028,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.step_timing.forward_end()
 
+        if self.activation_monitor is not None:
+            self.activation_monitor.check_aux_hidden_states(aux_hidden_states)
+            if is_profile:
+                assert aux_hidden_states is not None
+                self.activation_monitor.profile(aux_hidden_states, input_batch)
+
         # dummy run the eagle speculator's propose to ensure DP/EP sync.
         if self.speculator is not None:
             assert self.sampler is not None
@@ -1047,7 +1056,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attn_metadata=attn_metadata,
                     slot_mappings=slot_mappings_by_layer,
                     last_hidden_states=spec_hidden_states,
-                    aux_hidden_states=aux_hidden_states,
+                    aux_hidden_states=self.drafter_aux_hidden_states(aux_hidden_states),
                     num_sampled=torch.ones(
                         input_batch.num_reqs, dtype=torch.int32, device=self.device
                     ),
@@ -1892,7 +1901,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         context_len: int = 0,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
-    ) -> ModelRunnerOutput | IntermediateTensors | None:
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
         if not dummy_run:
@@ -1917,9 +1926,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
-                return self._merge_ec_connector_no_forward(
+                output = self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
                 )
+                return self.kv_connector.add_kv_checksums(output)
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
@@ -1974,7 +1984,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
-            return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+            output = self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+            return self.kv_connector.add_kv_checksums(output)
 
         cudagraph_stats = None
         if not dummy_run:
@@ -2310,11 +2321,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )[: input_batch.num_tokens]
         return None
 
+    def drafter_aux_hidden_states(
+        self, aux_hidden_states: list[torch.Tensor] | None
+    ) -> list[torch.Tensor] | None:
+        """Returns the aux hidden states the speculator reads.
+
+        With a monitor, they belong to the monitor, so the speculator gets none.
+        """
+        if self.activation_monitor is not None:
+            return None
+        return aux_hidden_states
+
     @torch.inference_mode()
     @step_eplb_after()
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
-    ) -> AsyncOutput | ModelRunnerOutput | None:
+    ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
@@ -2353,7 +2375,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
             # The first PP rank holds the encoder cache, so pass its EC output on.
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
-            return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+            output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+            return self.kv_connector.add_kv_checksums(output)
 
         # Last rank: sample tokens
         assert hidden_states is not None
@@ -2366,16 +2389,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
-        activation_scores = activation_cu_num_logits = None
+        activation_scores = None
         if self.activation_monitor is not None:
             assert aux_hidden_states is not None
-            scored = self.activation_monitor.score(
-                aux_hidden_states, input_batch, num_sampled
+            activation_scores = self.activation_monitor.score(
+                aux_hidden_states, input_batch
             )
-            if scored is not None:
-                activation_scores, activation_cu_num_logits = scored
-            # The aux hidden states belong to the monitor, not the speculator.
-            aux_hidden_states = None
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2432,7 +2451,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
             activation_scores=activation_scores,
-            activation_cu_num_logits=activation_cu_num_logits,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
@@ -2487,7 +2505,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attn_metadata,
                     slot_mappings_by_layer,
                     spec_hidden_states,
-                    aux_hidden_states,
+                    self.drafter_aux_hidden_states(aux_hidden_states),
                     num_sampled,
                     num_rejected,
                     self.req_states.last_sampled_tokens,
@@ -2529,7 +2547,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The output copy was enqueued before the drafter's KV writes.
             async_output.wait_for_stream(self.main_stream)
 
-        return async_output
+        return self.kv_connector.add_kv_checksums(async_output)
 
     def _get_num_drafted_and_verified(
         self, input_batch: InputBatch
@@ -2553,7 +2571,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after()
-    def pool(self) -> AsyncPoolingOutput | ModelRunnerOutput | None:
+    def pool(self) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
@@ -2570,7 +2588,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not self.is_last_pp_rank:
             self.postprocess_num_computed_tokens(input_batch)
             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
-            return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+            output = ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+            return self.kv_connector.add_kv_checksums(output)
 
         assert self.pooling_runner is not None
         pooler_output, finished_mask = self.pooling_runner.pool(
@@ -2592,7 +2611,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         self.postprocess_num_computed_tokens(input_batch)
-        return async_output
+        return self.kv_connector.add_kv_checksums(async_output)
 
     def postprocess_num_computed_tokens(self, input_batch: InputBatch) -> None:
         # Update the number of computed tokens.

@@ -5,7 +5,6 @@ import torch
 
 from tests.v1.kv_connector.unit.utils import MockKVConfig
 from vllm.config import (
-    ActivationMonitorConfig,
     CacheConfig,
     DiffusionConfig,
     ECTransferConfig,
@@ -104,7 +103,6 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
-    activation_monitor_config: ActivationMonitorConfig | None = None,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -140,6 +138,12 @@ def create_scheduler(
         model_config.multimodal_config = MultiModalConfig()
     if max_model_len is None:
         max_model_len = max_num_batched_tokens
+        if not enable_chunked_prefill:
+            # Without chunked prefill a prompt has to fit one step, and the
+            # config rejects a context longer than the step budget.
+            model_config.max_model_len = min(
+                model_config.max_model_len, max_num_batched_tokens
+            )
     scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
         max_num_active_seqs=max_num_active_seqs,
@@ -236,7 +240,6 @@ def create_scheduler(
         diffusion_config=diffusion_config,
         ec_transfer_config=ec_transfer_config,
         lora_config=lora_config,
-        activation_monitor_config=activation_monitor_config,
         observability_config=ObservabilityConfig(
             per_request_spec_decode_metrics=per_request_spec_decode_metrics,
             enable_logging_iteration_details=enable_logging_iteration_details,

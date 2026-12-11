@@ -271,7 +271,7 @@ pub enum ResponseToolChoiceObject {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponsesRequest {
     /// Fields echoed back unchanged; see [`ResponseEchoFields`].
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
     pub echo: ResponseEchoFields,
     /// The model ID served by this frontend. Optional; defaults to the
     /// served model when omitted.
@@ -383,9 +383,6 @@ pub struct ResponsesRequest {
     /// Return the model's input and output messages on the response.
     #[serde(default)]
     pub enable_response_messages: bool,
-    /// Accepted only to reject it: this API cannot return activation scores.
-    #[serde(default)]
-    pub return_activation_scores: bool,
     #[serde(default)]
     pub structured_outputs: Option<Value>,
     #[serde(default)]

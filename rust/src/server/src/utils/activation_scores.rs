@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use thiserror_ext::AsReport as _;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 
 use crate::error::{ApiError, server_error};
@@ -11,13 +12,8 @@ pub(crate) fn activation_scores_json(
 ) -> Result<Option<Vec<Vec<f32>>>, ApiError> {
     scores
         .map(|scores| {
-            scores.f32_rows().ok_or_else(|| {
-                server_error!(
-                    "activation scores must be a float32 matrix, got {:?} {:?}",
-                    scores.dtype,
-                    scores.shape
-                )
-            })
+            (scores.f32_rows())
+                .map_err(|error| server_error!("invalid activation scores: {}", error.as_report()))
         })
         .transpose()
 }

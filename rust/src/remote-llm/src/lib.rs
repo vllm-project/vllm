@@ -327,8 +327,8 @@ async fn generate_outputs_from_proto(
             sampling_mask: None,
             spec_decode_metrics: None,
             routed_experts: Default::default(),
-            activation_scores: Default::default(),
             aux_objects: None,
+            activation_scores: Default::default(),
             timestamps: Default::default(),
         })
         .await;

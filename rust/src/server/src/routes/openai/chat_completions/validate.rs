@@ -4,7 +4,7 @@
 use super::types::ChatCompletionRequest;
 use crate::error::{ApiError, bail_invalid_request};
 use crate::routes::openai::utils::structured_outputs::ResponseFormat;
-use crate::routes::openai::utils::{validate_activation_score_token_ids, validate_beam_search};
+use crate::routes::openai::utils::validate_beam_search;
 
 /// Validate OpenAI chat-completions protocol invariants and reject
 /// unimplemented request fields.
@@ -42,10 +42,6 @@ pub(super) fn validate_request(request: &ChatCompletionRequest) -> Result<(), Ap
         );
     }
 
-    validate_activation_score_token_ids(
-        request.return_activation_scores,
-        request.return_token_ids,
-    )?;
     reject_unsupported_fields(request)?;
 
     Ok(())

@@ -314,8 +314,7 @@ impl EngineCoreLlm {
     ) -> Result<Vec<GenerateOutputStream>> {
         self.check_prompt_logprobs_supported(&req.sampling_params)?;
         self.check_mm_embeds_fit(req.mm_features.as_ref())?;
-        // Like Python's input processor; the engine itself would just return
-        // no score rows.
+        // Like Python's input processor; the engine would otherwise fail the request.
         if req.sampling_params.return_activation_scores && !self.client.supports_activation_scores()
         {
             return Err(Error::ActivationMonitorMissing);

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorWorkerMetadata
     from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
     from vllm.distributed.kv_events import KVConnectorKVEvents
+    from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
     from vllm.distributed.kv_transfer.kv_connector.v1.base import (
         KVConnectorWorkerMetadata,
     )
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     from vllm.v1.metrics.stats import SchedulerIterationDetails
 else:
     AuxRequestOutput = object
+    KVChecksumRecord = object
     KVConnectorStats = object
     KVConnectorWorkerMetadata = object
     KVConnectorKVEvents = object
@@ -266,6 +268,8 @@ class KVConnectorOutput:
     # It captures a static setup info and should almost always remain constant
     # for a given connector after discovery. Default value entails no change.
     expected_finished_count: int = 0
+    # KV checksum records produced this step, concatenated across workers.
+    kv_checksums: list[KVChecksumRecord] | None = None
 
     def is_empty(self):
         return (
@@ -277,6 +281,7 @@ class KVConnectorOutput:
             and not self.failed_recving
             and not self.kv_connector_worker_meta
             and not self.mrope_position_deltas
+            and not self.kv_checksums
         )
 
 
@@ -306,22 +311,27 @@ class ActivationScores:
     # [num_reqs + 1] offset of each request's first logits row
     cu_num_logits: np.ndarray
 
-    def slice_request(
-        self, req_idx: int, num_tokens: int, num_outputs: int
-    ) -> np.ndarray | None:
-        """Return the request's first `num_tokens` score rows, or None unless
-        its logits rows hold that many finite rows of width `num_outputs`."""
-        if (
-            req_idx + 1 >= len(self.cu_num_logits)
-            or self.scores.ndim != 2
-            or self.scores.shape[1] != num_outputs
-        ):
+    def slice_request(self, req_idx: int, num_tokens: int) -> np.ndarray | None:
+        """Returns the first `num_tokens` score rows of one request.
+
+        Args:
+            req_idx: The request's index in the step.
+            num_tokens: The number of tokens the request sampled.
+
+        Returns:
+            A view of `num_tokens` rows, or None unless the request's logits
+            rows hold that many finite rows.
+
+        """
+        if not 0 <= req_idx < len(self.cu_num_logits) - 1:
             return None
         start, end = (int(i) for i in self.cu_num_logits[req_idx : req_idx + 2])
-        if not 0 <= start <= end - num_tokens or end > len(self.scores):
+        if start < 0 or start + num_tokens > end:
             return None
         rows = self.scores[start : start + num_tokens]
-        return rows if np.isfinite(rows).all() else None
+        if len(rows) != num_tokens or not np.isfinite(rows).all():
+            return None
+        return rows
 
 
 # ModelRunnerOutput is serialized and sent to the scheduler process.
@@ -383,7 +393,7 @@ class ModelRunnerOutput:
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 
-    # ``None`` when no activation monitor is configured.
+    # ``None`` on steps where no scheduled request asked for scores.
     activation_scores: ActivationScores | None = None
 
     @staticmethod
@@ -424,6 +434,9 @@ class ModelRunnerOutput:
             output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
         output.ec_connector_output = ec_connector_output
         return output
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.kv_connector_output
 
 
 # ModelRunnerOutput wrapper for async scheduling.

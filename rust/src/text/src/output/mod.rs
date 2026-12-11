@@ -51,11 +51,11 @@ pub struct CollectedTextOutput {
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
     /// Routed-expert rows for the whole request, when the engine returned any.
     pub routed_experts: Option<WireNdArray>,
-    /// Activation monitor scores aligned with `token_ids`, when requested.
-    pub activation_scores: Option<WireNdArray>,
     /// Listing of the request's auxiliary outputs in the object store, when
     /// the engine writes them there.
     pub aux_objects: Option<Vec<AuxObject>>,
+    /// Activation monitor scores aligned with `token_ids`, when requested.
+    pub activation_scores: Option<WireNdArray>,
 }
 
 #[allow(clippy::manual_async_fn, reason = "specify `Send` bound")]
@@ -131,8 +131,8 @@ impl<T: TextOutputStream> T {
                                 spec_decode_metrics: None,
                                 weight_versions: None,
                                 routed_experts: None,
-                                activation_scores: None,
                                 aux_objects: None,
+                                activation_scores: None,
                             })
                         };
 
@@ -148,8 +148,9 @@ impl<T: TextOutputStream> T {
                             collected.spec_decode_metrics = finished.spec_decode_metrics;
                             collected.weight_versions = finished.weight_versions;
                             collected.routed_experts = finished.routed_experts.map(|rows| *rows);
-                            collected.activation_scores = activation_scores.concat()?;
                             collected.aux_objects = finished.aux_objects;
+                            collected.activation_scores =
+                                std::mem::take(&mut activation_scores).concat()?;
                             return Ok(collected);
                         }
                     }

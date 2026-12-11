@@ -1020,6 +1020,210 @@ async fn chat_completions_with_tools_returns_400_without_tool_parser() {
     }
 }
 
+/// A malformed field is located in FastAPI's `loc` form (`body.<path>`) on
+/// every route, including fields Serde reads through a `#[serde(flatten)]`
+/// member. The location names the field Rust's reader rejected: where Rust
+/// accepts a value Python rejects (an integer `role`, a `mode` object), it
+/// names the next malformed field rather than Python's. `/v1/messages` answers
+/// in the Anthropic error shape, which has no `param`, so its path shows in the
+/// message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn malformed_fields_are_located_through_flattened_members() {
+    let (mut app, _engine_task) = test_app().await;
+    let messages = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let responses = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "input": "hi"});
+    let with = |base: &serde_json::Value, pointer: &str, value: serde_json::Value| {
+        let (parent, key) = pointer.rsplit_once('/').expect("pointer");
+        let mut body = base.clone();
+        body.pointer_mut(parent).expect("field parent")[key] = value;
+        body
+    };
+    let cases = [
+        ("/v1/messages", with(&messages, "/system", json!(1))),
+        ("/v1/messages", with(&messages, "/max_tokens", json!("bad"))),
+        (
+            "/v1/messages",
+            with(&messages, "/tool_choice", json!({"type": "oops"})),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            with(&messages, "/tool_choice", json!({"type": "oops"})),
+        ),
+        (
+            "/v1/messages/render",
+            with(&messages, "/messages", json!("bad")),
+        ),
+        (
+            "/v1/messages/render",
+            with(&messages, "/tool_choice", json!({"type": "oops"})),
+        ),
+        (
+            "/v1/messages/render",
+            with(&messages, "/max_tokens", json!("bad")),
+        ),
+        (
+            "/v1/messages/render",
+            with(&messages, "/mm_payload", json!("all")),
+        ),
+        ("/v1/responses", with(&responses, "/user", json!(1))),
+        (
+            "/v1/responses",
+            with(&responses, "/max_output_tokens", json!("bad")),
+        ),
+        (
+            "/v1/responses/render",
+            with(&responses, "/metadata", json!([])),
+        ),
+        ("/v1/responses/render", with(&responses, "/input", json!(1))),
+        (
+            "/v1/responses/render",
+            with(&responses, "/return_mm_kwargs", json!({})),
+        ),
+        // An error Serde already located is kept, and a non-object where a
+        // member is flattened is not read as the member's fields.
+        (
+            "/v1/responses",
+            with(
+                &with(&responses, "/max_output_tokens", json!("bad")),
+                "/user",
+                json!(1),
+            ),
+        ),
+        ("/v1/responses", json!([responses])),
+        // Options are read before the request, so their error comes first.
+        ("/v1/responses/render", json!({"return_mm_kwargs": {}})),
+        // Errors Serde's buffer words differently from a direct read.
+        (
+            "/v1/messages/render",
+            with(&messages, "/tool_choice", json!({"type": 4})),
+        ),
+        (
+            "/v1/responses",
+            with(&responses, "/prompt_cache_retention", json!(1)),
+        ),
+        (
+            "/v1/responses/render",
+            with(&responses, "/prompt_cache_retention", json!(1)),
+        ),
+        (
+            "/v1/responses",
+            with(&responses, "/prompt_cache_options", json!({"mode": []})),
+        ),
+        // A body that is not an object is not read as the render options.
+        ("/v1/responses/render", json!(["bogus"])),
+        ("/v1/messages/render", json!([null, {}])),
+    ]
+    .map(|(route, body)| (route, body.to_string()));
+    let mut cases = cases.to_vec();
+    cases.extend([
+        // Root-level errors no flattened member causes stay as Serde reports
+        // them.
+        ("/v1/responses", json!({"user": 1}).to_string()),
+        (
+            "/v1/responses",
+            r#"{"input": "hi", "user": "ok", "user": 1}"#.to_string(),
+        ),
+        // The member's buffered read fails at the first duplicate.
+        (
+            "/v1/responses",
+            r#"{"input": "hi", "user": 1, "user": "ok", "safety_identifier": 1}"#.to_string(),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            r#"{"model": "m", "messages": [], "tool_choice": {"type": "oops"}, "tool_choice": {"type": "none"}}"#
+                .to_string(),
+        ),
+        // The path comes from Serde's buffered read itself, which accepts
+        // some values a direct read rejects (an integer `role`, `{}` for a
+        // unit variant) and stops at the first of two malformed fields.
+        (
+            "/v1/messages/render",
+            with(
+                &with(&messages, "/messages", json!([{"role": 1, "content": "hi"}])),
+                "/system",
+                json!(1),
+            )
+            .to_string(),
+        ),
+        (
+            "/v1/responses/render",
+            with(&responses, "/prompt_cache_options", json!({"mode": [], "ttl": []})).to_string(),
+        ),
+        (
+            "/v1/responses/render",
+            r#"{"input": "hi", "prompt_cache_options": {"mode": {"implicit": {}}}, "user": 1}"#.to_string(),
+        ),
+        (
+            "/v1/responses",
+            r#"{"input": "hi", "prompt_cache_options": {"mode": {"implicit": {}}, "comparison_response_id": 1}}"#.to_string(),
+        ),
+    ]);
+    let mut located = Vec::new();
+    for (route, body) in cases {
+        let (status, json) = post_json_text(&mut app, route, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {body}: {json}");
+        let error = &json["error"];
+        let location = match error.get("param") {
+            Some(param) => param.to_string(),
+            None => {
+                let message = error["message"].as_str().expect("message");
+                let detail = message.split_once("target type: ").expect("JSON body error").1;
+                format!(
+                    "message {:?}",
+                    detail.split_once(':').map_or(".", |(path, _)| path)
+                )
+            }
+        };
+        located.push(format!("{route}: {location}"));
+    }
+    expect_test::expect![[r#"
+        /v1/messages: message "system"
+        /v1/messages: message "max_tokens"
+        /v1/messages: message "tool_choice.type"
+        /v1/messages/count_tokens: message "tool_choice.type"
+        /v1/messages/render: "body.messages"
+        /v1/messages/render: "body.tool_choice.type"
+        /v1/messages/render: "body.max_tokens"
+        /v1/messages/render: "body.mm_payload"
+        /v1/responses: "body.user"
+        /v1/responses: "body.max_output_tokens"
+        /v1/responses/render: "body.metadata"
+        /v1/responses/render: "body.input"
+        /v1/responses/render: "body.return_mm_kwargs"
+        /v1/responses: "body.max_output_tokens"
+        /v1/responses: null
+        /v1/responses/render: "body.return_mm_kwargs"
+        /v1/messages/render: "body.tool_choice.type"
+        /v1/responses: "body.prompt_cache_retention"
+        /v1/responses/render: "body.prompt_cache_retention"
+        /v1/responses: "body.prompt_cache_options.mode"
+        /v1/responses/render: null
+        /v1/messages/render: null
+        /v1/responses: null
+        /v1/responses: null
+        /v1/responses: "body.user"
+        /v1/messages/count_tokens: message "tool_choice.type"
+        /v1/messages/render: "body.system"
+        /v1/responses/render: "body.prompt_cache_options.mode"
+        /v1/responses/render: "body.user"
+        /v1/responses: "body.prompt_cache_options.comparison_response_id""#]]
+    .assert_eq(&located.join("\n"));
+
+    for body in [
+        r#"{"input": "hi", "prompt_cache_options": {"mode": "implicit"}, "user": "ok"}"#,
+        r#"{"input": "hi", "prompt_cache_options": {"mode": "implicit", "comparison_response_id": "ok"}}"#,
+    ] {
+        let (status, json) =
+            post_json_text(&mut app, "/v1/responses/render", body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {json}");
+    }
+}
+
 /// Like Python and OpenAI, a function tool's `parameters` must be a JSON
 /// object (or `null`) on chat and Responses, for every model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2063,9 +2267,31 @@ async fn test_admin_state_with_backend_and_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
+    test_admin_state_on_engine(
+        b"engine-openai-admin".to_vec(),
+        ready,
+        backend,
+        configure,
+        script,
+    )
+    .await
+}
+
+/// [`test_admin_state_with_backend_and_engine_script`] with the engine's
+/// identity, such as a data parallel rank.
+async fn test_admin_state_on_engine<F>(
+    engine_id: impl Into<EngineId>,
+    ready: EngineCoreReadyResponse,
+    backend: Arc<FakeChatBackend>,
+    configure: impl FnOnce(AppState) -> AppState,
+    script: F,
+) -> (Arc<AppState>, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
-    let engine_id = b"engine-openai-admin".to_vec();
+    let engine_id = engine_id.into();
 
     let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
         handshake_address.clone(),
@@ -5096,6 +5322,29 @@ async fn request_metrics_use_served_model_name_label() {
         .await
         .expect("call app");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    // Nor is a prompt over the context window, which the rendered prompt's
+    // length check rejects.
+    let response = app
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "served-model-alias",
+                        "messages": [{
+                            "role": "user",
+                            "content": "x".repeat(DEFAULT_MOCK_MAX_MODEL_LEN as usize),
+                        }],
+                    })
+                    .to_string(),
+                ))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     let response = app
         .call(
@@ -5828,6 +6077,51 @@ async fn chat_rejects_unsupported_json_schema_composed_into_output_grammar() {
         }"#]].assert_eq(&serde_json::to_string_pretty(&errors[0]).unwrap());
 }
 
+/// An answer constraint that must sit next to tool calls is a 400 when the
+/// tool parser builds no tool-call grammar, instead of a grammar that admits
+/// the answer alone and so excludes every call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn chat_rejects_answer_with_calls_without_tool_grammar() {
+    let mut results = Vec::new();
+    for tool_choice in [json!("auto"), json!("required")] {
+        // A fresh app per case: the mock engine answers one request, so an
+        // accepted request would leave the next one hanging.
+        let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+            b"engine-answer-without-tool-grammar",
+            default_stream_output_specs(),
+            Arc::new(FakeChatBackend::new().with_parser_selections(
+                ParserSelection::Explicit("internlm".to_string()),
+                ParserSelection::Auto,
+            )),
+        )
+        .await;
+        let mut app = build_router(Arc::new(AppState::new(
+            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+            chat,
+        )));
+        let body = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+            "tools": [{
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}},
+            }],
+            "tool_choice": tool_choice,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "answer", "schema": {"type": "object"}},
+            },
+        });
+        let (status, json) = post_json(&mut app, "/v1/chat/completions", body).await;
+        results.push(format!("{tool_choice} -> {status} {json}"));
+    }
+    expect_test::expect![[r#"
+        "auto" -> 400 Bad Request {"error":{"message":"failed to build output grammar: the tool parser builds no tool-call grammar, so `response_format` or `structured_outputs` cannot be combined with tool calls; set `tool_choice` to \"none\" or drop the constraint","type":"BadRequestError","param":null,"code":400}}
+        "required" -> 400 Bad Request {"error":{"message":"failed to build output grammar: the tool parser builds no tool-call grammar, so `response_format` or `structured_outputs` cannot be combined with tool calls; set `tool_choice` to \"none\" or drop the constraint","type":"BadRequestError","param":null,"code":400}}"#]].assert_eq(&results.join("\n"));
+}
+
 /// `allowed_tools` restricts the calls the grammar admits to the allowed
 /// subset, in both modes, while plain `required` admits every tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6130,7 +6424,6 @@ async fn openai_non_stream_returns_routed_experts_cut_at_stop_string() {
     }
 }
 
-/// A ready response from an engine that runs a two-column activation monitor.
 fn activation_monitor_ready_response() -> EngineCoreReadyResponse {
     EngineCoreReadyResponse {
         supports_activation_scores: true,
@@ -6208,6 +6501,17 @@ where
     (status, choices)
 }
 
+/// An OpenAI request body for `endpoint`: `fields` plus a `hi` prompt, as a
+/// user message on chat completions.
+fn openai_request_body(endpoint: &str, mut fields: serde_json::Value) -> serde_json::Value {
+    if endpoint == "/v1/chat/completions" {
+        fields["messages"] = json!([{"role": "user", "content": "hi"}]);
+    } else {
+        fields["prompt"] = json!("hi");
+    }
+    fields
+}
+
 /// Engine output of `token_ids` with one `[0.5, 0.5]` score row per token.
 fn scored_output(
     request_id: &str,
@@ -6227,47 +6531,23 @@ fn scored_output(
 async fn activation_scores_request(
     endpoint: &str,
     stream: bool,
-    return_token_ids: Option<bool>,
-    ready_response: EngineCoreReadyResponse,
+    return_token_ids: bool,
 ) -> (StatusCode, Vec<serde_json::Value>) {
-    let expect_engine_request =
-        ready_response.supports_activation_scores && return_token_ids == Some(true);
-    let mut body = json!({
+    let body = json!({
         "max_tokens": 8,
         "stop": ["!"],
         "stream": stream,
+        "return_token_ids": return_token_ids,
         "return_activation_scores": true,
     });
-    if let Some(return_token_ids) = return_token_ids {
-        body["return_token_ids"] = json!(return_token_ids);
-    }
-    if endpoint == "/v1/chat/completions" {
-        body["messages"] = json!([{"role": "user", "content": "hi"}]);
-    } else {
-        body["prompt"] = json!("hi");
-    }
     openai_choices_from_engine_script(
         endpoint,
-        body,
-        ready_response,
+        openai_request_body(endpoint, body),
+        activation_monitor_ready_response(),
         FakeChatBackend::new(),
-        move |dealer, push| {
+        |dealer, push| {
             boxed_test_future(async move {
-                // If a rejected request reaches the engine, answer it so the
-                // test fails on the response status instead of hanging.
-                let add = if expect_engine_request {
-                    recv_engine_message(dealer).await
-                } else {
-                    match tokio::time::timeout(
-                        Duration::from_millis(500),
-                        recv_engine_message(dealer),
-                    )
-                    .await
-                    {
-                        Ok(add) => add,
-                        Err(_) => return,
-                    }
-                };
+                let add = recv_engine_message(dealer).await;
                 let request: EngineCoreRequest =
                     rmp_serde::from_slice(&add[1]).expect("decode request");
                 let params = request.sampling_params.as_ref().expect("sampling params");
@@ -6308,22 +6588,17 @@ async fn activation_scores_request(
 /// never use activation monitors get the response shape they had before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn openai_responses_omit_activation_fields_when_absent() {
+async fn openai_omits_activation_fields_when_absent() {
     for (endpoint, stream) in [
         ("/v1/completions", false),
         ("/v1/completions", true),
         ("/v1/chat/completions", false),
         ("/v1/chat/completions", true),
     ] {
-        let mut body = json!({"max_tokens": 4, "stream": stream});
-        if endpoint == "/v1/chat/completions" {
-            body["messages"] = json!([{"role": "user", "content": "hi"}]);
-        } else {
-            body["prompt"] = json!("hi");
-        }
+        let body = json!({"max_tokens": 4, "stream": stream});
         let (status, choices) = openai_choices_from_engine_script(
             endpoint,
-            body,
+            openai_request_body(endpoint, body),
             default_ready_response(),
             FakeChatBackend::new(),
             |dealer, push| {
@@ -6369,13 +6644,7 @@ async fn openai_returns_activation_scores_cut_at_stop_string() {
         ("/v1/chat/completions", false),
         ("/v1/chat/completions", true),
     ] {
-        let (status, choices) = activation_scores_request(
-            endpoint,
-            stream,
-            Some(true),
-            activation_monitor_ready_response(),
-        )
-        .await;
+        let (status, choices) = activation_scores_request(endpoint, stream, true).await;
         assert_eq!(status, StatusCode::OK, "{endpoint} stream={stream}");
         let mut token_ids = Vec::new();
         let mut scores = Vec::new();
@@ -6402,27 +6671,37 @@ async fn openai_returns_activation_scores_cut_at_stop_string() {
     }
 }
 
+/// Streamed chat chunks carry each update's score rows on the same choice as
+/// its content and token IDs. Without token IDs or logprobs, the chunks are
+/// framed the same, minus the IDs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn openai_rejects_activation_scores_without_token_ids() {
-    for endpoint in ["/v1/completions", "/v1/chat/completions"] {
-        for stream in [false, true] {
-            for return_token_ids in [None, Some(false)] {
-                let (status, _) = activation_scores_request(
-                    endpoint,
-                    stream,
-                    return_token_ids,
-                    activation_monitor_ready_response(),
-                )
-                .await;
-                assert_eq!(
-                    status,
-                    StatusCode::BAD_REQUEST,
-                    "{endpoint} stream={stream} return_token_ids={return_token_ids:?}"
-                );
-            }
-        }
-    }
+async fn openai_chat_stream_attaches_activation_scores_to_content() {
+    let endpoint = "/v1/chat/completions";
+    let (_, with_ids) = activation_scores_request(endpoint, true, true).await;
+    let (status, without_ids) = activation_scores_request(endpoint, true, false).await;
+    assert_eq!(status, StatusCode::OK);
+    let without_token_ids = |choices: &[serde_json::Value]| {
+        choices
+            .iter()
+            .map(|choice| {
+                let mut choice = choice.clone();
+                choice.as_object_mut().unwrap().remove("token_ids");
+                choice
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        without_token_ids(&without_ids),
+        without_token_ids(&with_ids)
+    );
+    let frames: Vec<String> = with_ids.iter().map(ToString::to_string).collect();
+    expect_test::expect![[r#"
+        {"index":0,"delta":{"role":"assistant"},"finish_reason":null}
+        {"index":0,"delta":{"content":"h"},"finish_reason":null,"token_ids":[104],"activation_scores":[[0.25,0.3]]}
+        {"index":0,"delta":{"content":"i"},"finish_reason":null,"token_ids":[105],"activation_scores":[[-1.5,2.0]]}
+        {"index":0,"delta":{},"finish_reason":null,"token_ids":[33],"activation_scores":[[0.5,0.75]]}
+        {"index":0,"delta":{},"finish_reason":"stop","stop_reason":"!"}"#]].assert_eq(&frames.join("\n"));
 }
 
 /// An output whose tokens lack score rows (too few rows, or none at all) fails
@@ -6435,20 +6714,15 @@ async fn openai_fails_request_with_missing_activation_score_rows() {
         for endpoint in ["/v1/completions", "/v1/chat/completions"] {
             for stream in [false, true] {
                 let case = format!("{endpoint} stream={stream} rows={row_count:?}");
-                let mut body = json!({
+                let body = json!({
                     "max_tokens": 8,
                     "stream": stream,
                     "return_token_ids": true,
                     "return_activation_scores": true,
                 });
-                if endpoint == "/v1/chat/completions" {
-                    body["messages"] = json!([{"role": "user", "content": "hi"}]);
-                } else {
-                    body["prompt"] = json!("hi");
-                }
                 let (status, text) = openai_response_from_engine_script(
                     endpoint,
-                    body,
+                    openai_request_body(endpoint, body),
                     activation_monitor_ready_response(),
                     FakeChatBackend::new(),
                     move |dealer, push| {
@@ -6511,22 +6785,113 @@ async fn openai_fails_request_with_missing_activation_score_rows() {
 }
 
 /// Like Python, a score request fails when the engine runs no activation
-/// monitor, rather than succeeding with no scores.
+/// monitor, rather than succeeding with no scores: it is a 400 naming the
+/// parameter, and other requests still run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn openai_rejects_activation_scores_without_monitor() {
+    let (mut app, engine_task) = test_app().await;
     for endpoint in ["/v1/completions", "/v1/chat/completions"] {
         for stream in [false, true] {
-            let (status, _) =
-                activation_scores_request(endpoint, stream, Some(true), default_ready_response())
-                    .await;
-            assert_eq!(
-                status,
-                StatusCode::BAD_REQUEST,
-                "{endpoint} stream={stream}"
-            );
+            let body = json!({"stream": stream, "return_activation_scores": true});
+            let (status, json) =
+                post_json(&mut app, endpoint, openai_request_body(endpoint, body)).await;
+            let case = format!("{endpoint} stream={stream}: {json}");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+            assert_eq!(json["error"]["param"], "return_activation_scores", "{case}");
+            let message = json["error"]["message"].as_str().expect("error message");
+            assert!(message.contains("--activation-monitor-config"), "{case}");
         }
     }
+
+    let (status, json) = post_json(&mut app, "/v1/completions", json!({"prompt": "hi"})).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+}
+
+/// Like Python, which types the field `bool`, an omitted or `false`
+/// `return_activation_scores` asks for no scores, and an explicit `null` is a
+/// 400 rather than meaning `false`. The engine does not answer a `null` body,
+/// so one that gets past the check times out instead of hanging the test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn openai_rejects_null_return_activation_scores() {
+    let mut results = Vec::new();
+    for endpoint in ["/v1/completions", "/v1/chat/completions"] {
+        for value in [None, Some(json!(false)), Some(serde_json::Value::Null)] {
+            let mut body = json!({"max_tokens": 4});
+            if let Some(value) = &value {
+                body["return_activation_scores"] = value.clone();
+            }
+            let reaches_engine = value != Some(serde_json::Value::Null);
+            let response = openai_response_from_engine_script(
+                endpoint,
+                openai_request_body(endpoint, body),
+                default_ready_response(),
+                FakeChatBackend::new(),
+                move |dealer, push| {
+                    boxed_test_future(async move {
+                        if !reaches_engine {
+                            return;
+                        }
+                        let add = recv_engine_message(dealer).await;
+                        let request = decode_add_request(&add);
+                        let params = request.sampling_params.as_ref().expect("sampling params");
+                        assert!(!params.return_activation_scores);
+                        send_outputs(
+                            push,
+                            RequestBatchOutputs {
+                                outputs: vec![request_output(
+                                    &request.request_id,
+                                    bytes_to_token_ids(b"ok"),
+                                    Some(EngineCoreFinishReason::Length),
+                                )],
+                                ..Default::default()
+                            }
+                            .into(),
+                        )
+                        .await;
+                    })
+                },
+            );
+            let (status, text) = tokio::time::timeout(Duration::from_secs(10), response)
+                .await
+                .expect("a rejected body never reaches the engine");
+            let json: serde_json::Value = serde_json::from_str(&text).expect("json body");
+            let value = value.map_or("omitted".to_string(), |value| value.to_string());
+            results.push(format!(
+                "{endpoint} {value}: {status} {}",
+                json["error"]["param"]
+            ));
+        }
+    }
+    expect_test::expect![[r#"
+        /v1/completions omitted: 200 OK null
+        /v1/completions false: 200 OK null
+        /v1/completions null: 400 Bad Request "body.return_activation_scores"
+        /v1/chat/completions omitted: 200 OK null
+        /v1/chat/completions false: 200 OK null
+        /v1/chat/completions null: 400 Bad Request "body.return_activation_scores""#]]
+    .assert_eq(&results.join("\n"));
+}
+
+/// Render, which cannot return scores, keeps the sampling parameters it
+/// rendered before activation monitors existed: no `return_activation_scores`.
+#[tokio::test]
+async fn render_omits_return_activation_scores() {
+    let mut app = test_render_app();
+    let mut rendered = Vec::new();
+    for endpoint in ["/v1/completions", "/v1/chat/completions"] {
+        let body = openai_request_body(endpoint, json!({"max_tokens": 8}));
+        let (status, json) = post_json(&mut app, &format!("{endpoint}/render"), body).await;
+        assert_eq!(status, StatusCode::OK, "{endpoint}: {json}");
+        let generate = if json.is_array() { &json[0] } else { &json };
+        rendered.push(format!("{endpoint}: {}", generate["sampling_params"]));
+    }
+    expect_test::expect![[r#"
+        /v1/completions: {"max_tokens":8,"ignore_eos":false}
+        /v1/chat/completions: {"max_tokens":8,"ignore_eos":false}"#]]
+    .assert_eq(&rendered.join("\n"));
 }
 
 /// Activation scores follow the metadata gating of `token_ids`: with hidden
@@ -9772,6 +10137,110 @@ async fn render_server_metrics_count_render_requests_by_status() {
     );
     // Like Python, scrapes are not counted.
     assert_eq!(delta("http_requests_total", "handler=\"/metrics\""), 0.0);
+}
+
+/// Like Python's `OnlineRenderer`, every successful chat, Messages and
+/// completions render records `vllm:request_render_duration_seconds` once, on
+/// the render server and on the engine-backed server alike; a batched
+/// completions render counts once, and a Responses render or a failed render,
+/// including a prompt over the context window, records nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_routes_record_render_duration() {
+    let render_app = build_render_router(Arc::new(RenderState {
+        served_model_names: ServedModelNames::new(vec!["render-duration-model".to_string()]),
+        ..test_render_state(Some(128))
+    }));
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-render-duration",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let serve_app = build_router_with_gates(
+        Arc::new(AppState::new(
+            vec!["render-duration-serve".to_string()],
+            chat.with_served_model_name("render-duration-serve"),
+        )),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let messages = json!([{"role": "user", "content": "hello"}]);
+    // Over both context windows: 128 on the render server, the mock engine's
+    // on the engine-backed server.
+    let too_long = json!([{
+        "role": "user",
+        "content": "x".repeat(DEFAULT_MOCK_MAX_MODEL_LEN as usize),
+    }]);
+    for (mut app, model) in [
+        (render_app, "render-duration-model"),
+        (serve_app, "render-duration-serve"),
+    ] {
+        for (uri, body, expected_status, expected) in [
+            (
+                "/v1/chat/completions/render",
+                json!({"model": model, "messages": messages}),
+                StatusCode::OK,
+                [1.0, 0.0],
+            ),
+            (
+                "/v1/messages/render",
+                json!({"model": model, "messages": messages, "max_tokens": 8}),
+                StatusCode::OK,
+                [1.0, 0.0],
+            ),
+            (
+                "/v1/completions/render",
+                json!({"model": model, "prompt": ["hello", "world"]}),
+                StatusCode::OK,
+                [0.0, 1.0],
+            ),
+            (
+                "/v1/responses/render",
+                json!({"model": model, "input": "hello"}),
+                StatusCode::OK,
+                [0.0, 0.0],
+            ),
+            // The fake renderer cannot render a request chat template.
+            (
+                "/v1/chat/completions/render",
+                json!({"model": model, "messages": messages, "chat_template": "{{ messages }}"}),
+                StatusCode::BAD_REQUEST,
+                [0.0, 0.0],
+            ),
+            (
+                "/v1/chat/completions/render",
+                json!({"model": model, "messages": too_long}),
+                StatusCode::BAD_REQUEST,
+                [0.0, 0.0],
+            ),
+            (
+                "/v1/messages/render",
+                json!({"model": model, "messages": too_long, "max_tokens": 8}),
+                StatusCode::BAD_REQUEST,
+                [0.0, 0.0],
+            ),
+        ] {
+            let before = METRICS.render().unwrap();
+            let (status, json) = post_json(&mut app, uri, body).await;
+            assert_eq!(status, expected_status, "{model} {uri}: {json}");
+            let after = METRICS.render().unwrap();
+            let recorded = ["chat", "completion"].map(|request_type| {
+                metric_delta(
+                    &before,
+                    &after,
+                    "vllm:request_render_duration_seconds_count",
+                    Some(&format!(
+                        "model_name=\"{model}\",request_type=\"{request_type}\""
+                    )),
+                )
+            });
+            assert_eq!(recorded, expected, "{model} {uri} {expected_status}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15987,13 +16456,23 @@ async fn post_json(
     uri: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
+    post_json_text(app, uri, body.to_string()).await
+}
+
+/// Like [`post_json`], for a body a `serde_json::Value` cannot hold, such as
+/// one with a duplicate key.
+async fn post_json_text(
+    app: &mut axum::Router,
+    uri: &str,
+    body: String,
+) -> (StatusCode, serde_json::Value) {
     let response = app
         .call(
             Request::builder()
                 .method("POST")
                 .uri(uri)
                 .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
+                .body(Body::from(body))
                 .expect("build request"),
         )
         .await
@@ -17454,13 +17933,20 @@ where
 }
 
 /// Send one request to a fresh app whose engine replies with `output_specs`,
-/// and return the logged outputs.
-async fn output_logs_for_request(
+/// and return the successful response with the output log capture started
+/// before it. The app is returned too: dropping it can end the response
+/// stream early.
+async fn output_log_response(
     api_server_options: ApiServerOptions,
     output_specs: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
     uri: &str,
     body: serde_json::Value,
-) -> String {
+) -> (
+    axum::Router,
+    axum::response::Response,
+    MockEngineTask,
+    OutputLogCapture,
+) {
     let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-log-outputs",
         output_specs,
@@ -17489,6 +17975,19 @@ async fn output_logs_for_request(
         .await
         .expect("call app");
     assert_eq!(response.status(), StatusCode::OK);
+    (app, response, engine_task, capture)
+}
+
+/// Send one request to a fresh app whose engine replies with `output_specs`,
+/// and return the logged outputs.
+async fn output_logs_for_request(
+    api_server_options: ApiServerOptions,
+    output_specs: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
+    uri: &str,
+    body: serde_json::Value,
+) -> String {
+    let (_app, response, engine_task, capture) =
+        output_log_response(api_server_options, output_specs, uri, body).await;
     to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     engine_task.await.expect("mock engine task");
     capture.lines()
@@ -17570,6 +18069,32 @@ async fn log_outputs_logs_chat_text_released_at_finish_with_its_update() {
         INFO message=generated response stream="complete" output="Hello<tool_ca" finish_reason="length""#]].assert_eq(&logs);
 }
 
+/// Output a parser releases when the last update finishes belongs to that
+/// update, also when the engine fails the request instead of finishing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn log_outputs_logs_chat_text_released_at_a_stream_error_with_its_update() {
+    let mut body = chat_body(true);
+    body["tools"] = json!([{
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object"}}
+    }]);
+    let logs = output_logs_for_request(
+        log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+        vec![(
+            token_ids("Hello<tool_ca"),
+            Some(EngineCoreFinishReason::Error),
+        )],
+        "/v1/chat/completions",
+        body,
+    )
+    .await;
+
+    expect_test::expect![[r#"
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111, 60, 116, 111, 111, 108, 95, 99, 97]
+        INFO message=generated response stream="delta" output="Hello<tool_ca""#]].assert_eq(&logs);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn log_outputs_logs_chat_deltas_sent_before_a_stream_error() {
@@ -17590,6 +18115,65 @@ async fn log_outputs_logs_chat_deltas_sent_before_a_stream_error() {
         DEBUG message=generated response details stream="delta" token_ids=[33]
         INFO message=generated response stream="delta" output="!""#]]
     .assert_eq(&logs);
+}
+
+/// A client that disconnects mid-stream drops the stream outside the request
+/// span. Each update already sent is still logged on its own, under the
+/// request: the ended one with its token IDs, the one in progress without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn log_outputs_logs_stream_deltas_sent_before_a_client_disconnect() {
+    use http_body_util::BodyExt as _;
+
+    let mut messages_body = chat_body(true);
+    messages_body["max_tokens"] = json!(128);
+    let mut logs = Vec::new();
+    for (uri, body) in [
+        ("/v1/chat/completions", chat_body(true)),
+        ("/v1/messages", messages_body),
+        ("/v1/responses", json!({"input": "hello", "stream": true})),
+    ] {
+        let (_app, response, engine_task, capture) = output_log_response(
+            log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+            vec![
+                (token_ids("Hello"), None),
+                (token_ids(" world"), None),
+                (token_ids("."), Some(EngineCoreFinishReason::Length)),
+            ],
+            uri,
+            body,
+        )
+        .await;
+        // Read until the second update's text is sent, then disconnect.
+        let mut body = response.into_body();
+        loop {
+            let frame = body.frame().await.expect("stream frame").expect("frame");
+            if frame
+                .data_ref()
+                .is_some_and(|data| String::from_utf8_lossy(data).contains("world"))
+            {
+                break;
+            }
+        }
+        drop(body);
+        engine_task.await.expect("mock engine task");
+        logs.push(format!("{uri}\n{}", capture.lines()));
+    }
+
+    expect_test::expect![[r#"
+        /v1/chat/completions
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111]
+        INFO message=generated response stream="delta" output="Hello"
+        INFO message=generated response stream="delta" output=" world"
+        /v1/messages
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111]
+        INFO message=generated response stream="delta" output="Hello"
+        INFO message=generated response stream="delta" output=" world"
+        /v1/responses
+        DEBUG message=generated response details stream="delta" token_ids=[72, 101, 108, 108, 111]
+        INFO message=generated response stream="delta" output="Hello"
+        INFO message=generated response stream="delta" output=" world""#]]
+    .assert_eq(&logs.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

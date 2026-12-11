@@ -728,8 +728,8 @@ impl TextLlm {
             spec_decode_metrics: None,
             weight_versions: Default::default(),
             routed_experts: Default::default(),
-            activation_scores: Default::default(),
             aux_objects: None,
+            activation_scores: Default::default(),
             timestamps: Default::default(),
         };
         let decode_options = TextDecodeOptions {
@@ -1097,19 +1097,17 @@ mod tests {
         expect!["`top_p` is not supported with beam search."].assert_eq(&error.to_string());
 
         let mut request = TextRequest::for_test();
-        request.sampling_params.return_activation_scores = true;
-        assert!(matches!(
-            validate_beam_search_request(&request.sampling_params, &request.decode_options),
-            Err(Error::UnsupportedWithBeamSearch {
-                param: "return_activation_scores"
-            })
-        ));
-
-        let mut request = TextRequest::for_test();
         request.decode_options.stop_strings = Some(vec!["x".to_string()]);
         assert!(matches!(
             validate_beam_search_request(&request.sampling_params, &request.decode_options),
             Err(Error::UnsupportedWithBeamSearch { param: "stop" })
         ));
+
+        let mut request = TextRequest::for_test();
+        request.sampling_params.return_activation_scores = true;
+        let error = validate_beam_search_request(&request.sampling_params, &request.decode_options)
+            .unwrap_err();
+        expect!["`return_activation_scores` is not supported with beam search."]
+            .assert_eq(&error.to_string());
     }
 }

@@ -9,16 +9,13 @@ use std::result::Result;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::{StreamExt as _, future};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
-use tracing::{debug, error, info};
-use tracing_futures::Instrument as _;
+use tracing::{Instrument as _, debug, error, info};
 use vllm_chat::{
     AssistantBlockKind, AssistantMessageExt as _, ChatEvent, ChatEventStream, ChatEventStreamTrait,
     ChatRequest, CollectedAssistantMessage, FinishReason,
@@ -57,8 +54,8 @@ use crate::routes::output_log::{
 };
 use crate::state::AppState;
 use crate::utils::{
-    ResolvedRequestContext, openai_sse_stream, resolve_request_context, sse_response,
-    unix_timestamp,
+    InstrumentStreamExt as _, Json, ResolvedRequestContext, openai_sse_stream,
+    resolve_request_context, sse_response, unix_timestamp,
 };
 use crate::utils::{activation_scores_json, npy_base64};
 
@@ -85,9 +82,8 @@ pub(crate) fn lower_chat_request(
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<ChatCompletionRequest>, JsonRejection>,
+    Json(body): Json<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body?;
     let stream = body.stream;
     let request_context =
         resolve_request_context(&headers, "chatcmpl-", body.request_id.as_deref())?;
@@ -147,8 +143,8 @@ pub async fn chat_completions(
                 )
             })
             .collect();
-        let sse_stream =
-            openai_sse_stream(merge_choice_chunk_streams(chunk_streams)).instrument(request_span);
+        let sse_stream = openai_sse_stream(merge_choice_chunk_streams(chunk_streams))
+            .instrument_stream(request_span);
 
         Ok(sse_response(
             sse_stream,
@@ -239,6 +235,8 @@ async fn collect_chat_completion(
         return_tokens_as_token_ids,
         return_weight_versions,
         is_named_tool_choice,
+        // Ignored: the engine returns rows only when the request asked.
+        return_activation_scores: _,
     }: ResponseOptions,
 ) -> Result<ChatCompletionResponse, ApiError> {
     let return_tokens_as_token_ids =
@@ -272,7 +270,6 @@ async fn collect_chat_completion(
     // When reasoning is hidden, omit them rather than leaking hidden reasoning
     // tokens through per-token metadata.
     let include_output_metadata = include_reasoning || reasoning.is_none();
-    let include_token_ids = return_token_ids && include_output_metadata;
     let finish_reason =
         chat_finish_reason_to_openai(&finish_reason, saw_tool_calls && !is_named_tool_choice)?
             .to_string();
@@ -379,9 +376,9 @@ async fn collect_chat_completion(
             logprobs,
             finish_reason: Some(finish_reason),
             stop_reason,
-            token_ids: include_token_ids.then_some(token_ids),
+            token_ids: (return_token_ids && include_output_metadata).then_some(token_ids),
             activation_scores: activation_scores_json(
-                activation_scores.as_ref().filter(|_| include_token_ids),
+                activation_scores.as_ref().filter(|_| include_output_metadata),
             )?,
             routed_experts,
             weight_versions: weight_versions.filter(|_| return_weight_versions),
@@ -429,6 +426,7 @@ async fn chat_completion_chunk_stream(
         return_token_ids,
         return_tokens_as_token_ids,
         return_weight_versions,
+        return_activation_scores,
         is_named_tool_choice,
     }: ResponseOptions,
     mut y: TryYielder<ChatCompletionStreamResponse, ApiError>,
@@ -463,10 +461,15 @@ async fn chat_completion_chunk_stream(
         }};
     }
 
-    // If the client requested logprobs or token IDs, buffer chunks until the
-    // separate `LogprobsDelta` event to emit the semantic delta and its metadata
-    // together. Continuous usage also buffers to attach the matching token count.
-    let mut pending_chunk = (requested_logprobs || return_token_ids || include_continuous_usage)
+    // If the client requested logprobs, token_ids or activation scores, we need
+    // to buffer chunks until we receive the separate `LogprobsDelta` event, so
+    // that we can emit one combined chunk with both the semantic delta and its
+    // per-update metadata. Continuous usage also buffers so the token count
+    // from `LogprobsDelta` can be attached to the matching semantic chunk.
+    let mut pending_chunk = (requested_logprobs
+        || return_token_ids
+        || return_activation_scores
+        || include_continuous_usage)
         .then(PendingChatChunk::default);
 
     while let Some(next) = stream.next().await {
@@ -550,12 +553,13 @@ async fn chat_completion_chunk_stream(
                     .then_some(token_ids)
                     .and_then(|token_ids| return_token_ids.then_some(token_ids))
                     .filter(|t| !t.is_empty());
+                let openai_activation_scores = activation_scores_json(
+                    activation_scores.as_ref().filter(|_| include_metadata),
+                )?;
                 if let Some(pending_chunk) = pending_chunk.as_mut() {
                     pending_chunk.logprobs = openai_logprobs;
-                    pending_chunk.activation_scores = activation_scores_json(
-                        activation_scores.as_ref().filter(|_| openai_token_ids.is_some()),
-                    )?;
                     pending_chunk.token_ids = openai_token_ids;
+                    pending_chunk.activation_scores = openai_activation_scores;
                     if let Some(chunk) = pending_chunk.take_chunk(&envelope) {
                         yield_chunk!(chunk);
                     }

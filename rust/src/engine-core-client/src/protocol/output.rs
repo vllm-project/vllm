@@ -789,12 +789,16 @@ mod tests {
             cu_num_generated_tokens: None,
             cu_num_generated_tokens_tensor: None,
         };
+        // The token's 16 activation scores, 16 * 4 bytes, go in an auxiliary
+        // frame too.
+        let scores = WireNdArray::from_f32(vec![1, 16], vec![0.5; 16]).unwrap();
         let outputs = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
             engine_index: 1,
             outputs: vec![EngineCoreOutput {
                 request_id: "req-1".into(),
                 new_token_ids: vec![100],
                 new_logprobs: Some(MaybeWireLogprobs::Wire(Box::new(wire))),
+                new_activation_scores: Some(Box::new(scores.clone())),
                 ..Default::default()
             }],
             timestamp: 2.5,
@@ -803,7 +807,7 @@ mod tests {
         });
 
         let frames = outputs.into_frames(THRESHOLD).unwrap();
-        assert_eq!(frames.len(), 3);
+        assert_eq!(frames.len(), 4);
         let decoded = EngineCoreOutputs::from_frames(&frames).unwrap();
         let batch = decoded.as_request_batch().unwrap();
         assert_eq!((batch.engine_index, batch.timestamp), (1, 2.5));
@@ -813,6 +817,10 @@ mod tests {
             Logprobs {
                 positions: vec![PositionLogprobs { entries }]
             }
+        );
+        assert_eq!(
+            batch.outputs[0].new_activation_scores.as_deref(),
+            Some(&scores)
         );
     }
 

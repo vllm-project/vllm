@@ -622,6 +622,11 @@ impl EngineCoreClient {
         (self.engines.iter()).all(|engine| engine.ready_response.supports_prompt_logprobs)
     }
 
+    /// Whether every engine returns activation scores.
+    pub fn supports_activation_scores(&self) -> bool {
+        (self.engines.iter()).all(|engine| engine.ready_response.supports_activation_scores)
+    }
+
     /// The tightest engine-reported limit on the encoder cache tokens a
     /// request's multimodal items may need together, if any engine has one.
     pub fn max_mm_embeds_per_request(&self) -> Option<u64> {
@@ -629,12 +634,6 @@ impl EngineCoreClient {
             .iter()
             .filter_map(|engine| engine.ready_response.max_mm_embeds_per_request)
             .min()
-    }
-
-    /// Whether every engine runs an activation monitor, so it can return
-    /// activation scores.
-    pub fn supports_activation_scores(&self) -> bool {
-        (self.engines.iter()).all(|engine| engine.ready_response.supports_activation_scores)
     }
 
     /// Return the engine-reported effective model dtype.

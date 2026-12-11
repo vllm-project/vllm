@@ -14,20 +14,6 @@ use vllm_text::{BeamSearchParams, PromptTruncation, TruncationSide};
 
 use crate::error::{ApiError, bail_invalid_request};
 
-/// Activation scores are returned alongside their output token IDs.
-pub(super) fn validate_activation_score_token_ids(
-    return_activation_scores: Option<bool>,
-    return_token_ids: Option<bool>,
-) -> Result<(), ApiError> {
-    if return_activation_scores == Some(true) && return_token_ids != Some(true) {
-        bail_invalid_request!(
-            param = "return_activation_scores",
-            "`return_activation_scores` requires `return_token_ids=true`."
-        );
-    }
-    Ok(())
-}
-
 /// Resolve the number of choices to generate, checked like Python's
 /// `SamplingParams` checks `n`.
 pub(crate) fn resolve_n(n: Option<u32>) -> Result<NonZeroU32, ApiError> {

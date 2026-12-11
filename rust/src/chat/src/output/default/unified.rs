@@ -276,6 +276,12 @@ pub(crate) async fn unified_event_stream(
                     next.record_first_content_token(timestamp, &mut first_content_token_ts);
                     y.yield_ok(next).await;
                 }
+                if finished.is_some() {
+                    for next in state.finish()? {
+                        next.record_first_content_token(timestamp, &mut first_content_token_ts);
+                        y.yield_ok(next).await;
+                    }
+                }
                 if logprobs.is_some() || !token_ids.is_empty() {
                     y.yield_ok(AssistantEvent::LogprobsDelta {
                         logprobs,
@@ -285,10 +291,6 @@ pub(crate) async fn unified_event_stream(
                     .await;
                 }
                 if let Some(finished) = finished {
-                    for next in state.finish()? {
-                        next.record_first_content_token(timestamp, &mut first_content_token_ts);
-                        y.yield_ok(next).await;
-                    }
                     y.yield_ok(AssistantEvent::Done {
                         usage: ChatTokenUsage {
                             engine: finished.usage,
@@ -850,6 +852,58 @@ mod tests {
                 },
                 AssistantEvent::Done {
                     usage: done_usage(2),
+                    timestamps: Default::default(),
+                    first_content_token_ts: None,
+                    spec_decode_metrics: None,
+                    finish_reason: crate::FinishReason::Stop(None),
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unified_stream_emits_finish_output_before_the_last_logprobs_delta() {
+        use vllm_engine_core_client::protocol::tensor::WireNdArray;
+
+        let mut last = finished_delta("raw");
+        let vllm_text::output::DecodedTextEvent::TextDelta { sampled, .. } = &mut last else {
+            unreachable!()
+        };
+        let scores = WireNdArray::from_f32(vec![1, 1], vec![0.25]).unwrap();
+        sampled.token_ids = vec![7];
+        sampled.activation_scores = Some(scores.clone());
+        let events = collect(
+            ScriptedParser::new([ScriptedStep::Output(text("visible"))])
+                .with_finish_output(text("tail")),
+            vec![last],
+        )
+        .await;
+
+        // The released tail belongs to the last update, so its token IDs follow it.
+        assert_eq!(
+            events,
+            vec![
+                AssistantEvent::TextDelta {
+                    kind: AssistantBlockKind::Text,
+                    delta: "visible".to_string(),
+                    token_count: None,
+                },
+                AssistantEvent::TextDelta {
+                    kind: AssistantBlockKind::Text,
+                    delta: "tail".to_string(),
+                    token_count: None,
+                },
+                AssistantEvent::LogprobsDelta {
+                    logprobs: None,
+                    token_ids: vec![7],
+                    activation_scores: Some(scores),
+                },
+                AssistantEvent::Done {
+                    usage: done_usage(0),
                     timestamps: Default::default(),
                     first_content_token_ts: None,
                     spec_decode_metrics: None,

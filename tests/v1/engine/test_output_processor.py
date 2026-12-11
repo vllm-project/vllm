@@ -57,6 +57,7 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
@@ -2074,9 +2075,9 @@ def test_activation_scores_follow_output_kind(output_kind):
                 )
             ]
         )
-        request_output = processed.request_outputs[0]
-        assert isinstance(request_output, RequestOutput)
-        completions.append(request_output.outputs[0])
+        output = processed.request_outputs[0]
+        assert isinstance(output, RequestOutput)
+        completions.append(output.outputs[0])
 
     if output_kind == RequestOutputKind.DELTA:
         for completion, (token_ids, scores) in zip(completions, steps):
@@ -2088,6 +2089,114 @@ def test_activation_scores_follow_output_kind(output_kind):
             completions[-1].activation_scores,
             np.concatenate([scores for _, scores in steps]),
         )
+
+
+def test_cumulative_activation_scores_are_read_only_snapshots():
+    """The output processor extends the rows it last published, so a published
+    array must not change, nor be changed into a later output's rows."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(
+            detokenize=False, output_kind=RequestOutputKind.CUMULATIVE
+        ),
+        prompt=None,
+    )
+    steps = [
+        ([10], np.array([[0.1, 0.2]], dtype=np.float32)),
+        ([11], np.array([[0.3, 0.4]], dtype=np.float32)),
+    ]
+    published = []
+    completions = []
+    for token_ids, scores in steps:
+        processed = output_processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=token_ids,
+                    new_activation_scores=scores,
+                )
+            ]
+        )
+        output = processed.request_outputs[0]
+        assert isinstance(output, RequestOutput)
+        completion = output.outputs[0]
+        assert len(completion.activation_scores) == len(completion.token_ids)
+        published.append(completion.activation_scores)
+        completions.append(completion)
+        with pytest.raises(ValueError, match="read-only"):
+            completion.activation_scores[0, 0] = 9.0
+        with pytest.raises(ValueError):
+            completion.activation_scores.flags.writeable = True
+
+    first, second = published
+    np.testing.assert_array_equal(first, steps[0][1])
+    # A kept output keeps the tokens its rows were published with.
+    assert [c.token_ids for c in completions] == [[10], [10, 11]]
+    np.testing.assert_array_equal(
+        second, np.concatenate([scores for _, scores in steps])
+    )
+
+
+@pytest.mark.parametrize(
+    "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY]
+)
+def test_unretained_activation_scores_stay_writable(output_kind):
+    """Only cumulative outputs are extended after they are published, so delta
+    and final-only outputs (the `LLM.generate` default) keep writable arrays."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(detokenize=False, output_kind=output_kind),
+        prompt=None,
+    )
+    processed = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="request-0-int",
+                new_token_ids=[10],
+                new_activation_scores=np.array([[0.5, 0.25]], dtype=np.float32),
+                finish_reason=FinishReason.LENGTH,
+            )
+        ]
+    )
+
+    output = processed.request_outputs[0]
+    assert isinstance(output, RequestOutput)
+    scores = output.outputs[0].activation_scores
+    scores[0, 0] = 9.0
+    np.testing.assert_array_equal(scores, [[9.0, 0.25]])
+
+
+def test_final_only_activation_scores_do_not_keep_received_messages():
+    """Decoded score rows are views of the whole received message, which a
+    FINAL_ONLY request would otherwise keep alive until it finishes."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(
+            detokenize=False, output_kind=RequestOutputKind.FINAL_ONLY
+        ),
+        prompt=None,
+    )
+    state = output_processor.request_states["request-0-int"]
+    scores = np.array([[0.1, 0.2]], dtype=np.float32)
+    message = MsgpackEncoder().encode(
+        EngineCoreOutputs(
+            outputs=[
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=[10],
+                    new_activation_scores=scores,
+                )
+            ]
+        )
+    )
+
+    output_processor.process_outputs(
+        MsgpackDecoder(EngineCoreOutputs).decode(message).outputs
+    )
+
+    [chunk] = state.activation_score_chunks
+    assert chunk.base is None
+    np.testing.assert_array_equal(chunk, scores)
 
 
 def test_stop_string_trims_activation_scores(dummy_test_vectors):
@@ -2111,9 +2220,9 @@ def test_stop_string_trims_activation_scores(dummy_test_vectors):
         ]
     )
 
-    request_output = processed.request_outputs[0]
-    assert isinstance(request_output, RequestOutput)
-    completion = request_output.outputs[0]
+    output = processed.request_outputs[0]
+    assert isinstance(output, RequestOutput)
+    completion = output.outputs[0]
     assert completion.finish_reason == "stop"
     assert 0 < len(completion.token_ids) < len(token_ids)
     np.testing.assert_array_equal(

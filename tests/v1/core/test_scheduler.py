@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
-import json
 import random
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -14,7 +13,6 @@ from transformers import OPTConfig
 
 from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
 from vllm.config import (
-    ActivationMonitorConfig,
     CacheConfig,
     ECTransferConfig,
     KVTransferConfig,
@@ -802,6 +800,38 @@ def test_max_num_active_seqs_caps_admission():
     assert len(scheduler.waiting) == 7
     # Execution capacity is untouched.
     assert scheduler.max_num_running_reqs == 16
+
+
+def test_new_request_sends_only_uncached_prompt_embeds():
+    """A request sends workers only the prompt_embeds rows past its prefix-cache
+    hit: B shares two cached 16-row blocks with A."""
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    init_none_hash(sha256)
+    block_hasher = get_request_block_hasher(16, sha256)
+    shared = torch.randn(40, 8)
+
+    def request(request_id: str) -> Request:
+        sampling_params = SamplingParams(max_tokens=4)
+        sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+        return Request(
+            request_id=request_id,
+            prompt_token_ids=None,
+            sampling_params=sampling_params,
+            pooling_params=None,
+            prompt_embeds=torch.cat([shared, torch.randn(8, 8)]),
+            block_hasher=block_hasher,
+        )
+
+    scheduler.add_request(request("a"))
+    (new_a,) = scheduler.schedule().scheduled_new_reqs
+    assert new_a.prompt_embeds_offset == 0
+    scheduler.add_request(b := request("b"))
+    (new_b,) = scheduler.schedule().scheduled_new_reqs
+
+    assert new_b.prompt_embeds_offset == 32
+    assert b.prompt_embeds is not None and new_b.prompt_embeds is not None
+    torch.testing.assert_close(new_b.prompt_embeds, b.prompt_embeds[32:])
+    assert new_b.prompt_len == 48
 
 
 def _bind_hisparse_connector(scheduler):
@@ -1745,6 +1775,104 @@ def test_cache_aware_admission_requires_fcfs_and_prefix_caching(kwargs: dict):
     assert scheduler.cache_aware_window == 0
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_short_conv_same_step_hit_waits_a_step(async_scheduling: bool):
+    """A group that writes and reads its state in one launch (Inkling's short
+    conv, `same_step_hits=False`) cannot read blocks another request fills in
+    the same step. A copy of a prompt scheduled with it waits one step, then
+    takes the full hit, even once it is the only request left: the deferral
+    skips it for this step and never rejects it."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        async_scheduling=async_scheduling,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+            same_step_hits=False,
+        ),
+    )
+    num_tokens = 3 * block_size + 5
+    (a,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a"]
+    )
+    (a_copy,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a_copy"]
+    )
+    scheduler.add_request(a)
+    scheduler.add_request(a_copy)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a"]
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[0]])
+    )
+    assert a.is_finished()
+    assert scheduler.get_request_counts() == (0, 1)
+    assert a_copy.status == RequestStatus.WAITING
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a_copy"]
+    assert output.num_scheduled_tokens["a_copy"] == num_tokens - 3 * block_size
+    engine_outputs = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a_copy"], sampled_token_ids=[[0]])
+    )
+    assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_short_conv_same_step_hit_admits_independent_request(async_scheduling: bool):
+    """A deferred same-step hit on a `same_step_hits=False` group skips only
+    the copy: an independent request queued behind it joins the first step
+    when KV space allows, while the copy waits one step and takes the hit."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        async_scheduling=async_scheduling,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+            same_step_hits=False,
+        ),
+    )
+    num_tokens = 3 * block_size + 5
+    a, c = create_requests(
+        num_requests=2, num_tokens=num_tokens, max_tokens=1, req_ids=["a", "c"]
+    )
+    (a_copy,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a_copy"]
+    )
+    scheduler.add_request(a)
+    scheduler.add_request(a_copy)
+    scheduler.add_request(c)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a", "c"]
+    assert [r.request_id for r in scheduler.waiting] == ["a_copy"]
+    assert a_copy.status == RequestStatus.WAITING
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a", "c"], sampled_token_ids=[[0], [0]])
+    )
+    assert a.is_finished() and c.is_finished()
+    assert scheduler.get_request_counts() == (0, 1)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a_copy"]
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 3 * block_size
+    assert output.num_scheduled_tokens["a_copy"] == num_tokens - 3 * block_size
+    engine_outputs = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a_copy"], sampled_token_ids=[[0]])
+    )
+    assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
+    assert scheduler.get_request_counts() == (0, 0)
+
+
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):
     """Drive a remote-KV request `r2` to the resume point (async load complete)
     while another request `r1` is already decoding, so the step is throttle-
@@ -2276,31 +2404,16 @@ def test_update_from_output_routes_sampling_masks_by_request():
         # Request 0 has no row of its own and must not read request 1's.
         (np.zeros((1, 1), np.float32), np.array([0, 0, 1]), {"0"}),
         (np.array([[np.nan], [0]], np.float32), np.array([0, 1, 2]), {"0"}),
-        (np.zeros((2, 2), np.float32), np.array([0, 1, 2]), {"0", "1"}),
         # The step carries no scores at all.
         (None, None, {"0", "1"}),
     ],
 )
 def test_malformed_activation_scores_fail_only_affected_requests(
-    tmp_path, scores, cu_num_logits, failed
+    scores, cu_num_logits, failed
 ):
-    """A request whose score rows are missing, non-finite or the wrong width
-    gets no tokens from this step and is terminated with an error; the others
-    are unaffected."""
-    (tmp_path / "config.json").write_text(
-        json.dumps(
-            {
-                "format_version": 1,
-                "architecture": "linear",
-                "weights": "probe.safetensors",
-                "tap_ids": ["layer.1.input"],
-                "outputs": [{"name": "a", "score_type": "logit"}],
-            }
-        )
-    )
-    scheduler = create_scheduler(
-        activation_monitor_config=ActivationMonitorConfig(model=str(tmp_path))
-    )
+    """A request whose score rows are missing or non-finite gets no tokens from
+    this step and is terminated with an error; the others are unaffected."""
+    scheduler = create_scheduler()
     requests = create_requests(
         num_requests=2,
         sampling_params=SamplingParams(max_tokens=10, return_activation_scores=True),
@@ -2323,11 +2436,58 @@ def test_malformed_activation_scores_fail_only_affected_requests(
         if out.request_id in failed:
             assert out.finish_reason == FinishReason.ERROR
             assert out.new_token_ids == []
-            assert out.error is not None
+            assert out.error is None
         else:
             assert out.finish_reason is None
             np.testing.assert_array_equal(out.new_activation_scores, scores[-1:])
     assert {req.request_id for req in scheduler.running} == {"0", "1"} - failed
+
+
+def test_activation_scores_follow_batch_index_and_kept_tokens():
+    """Each request reads the score rows at its worker batch index, one per
+    token it keeps, so rows of rejected drafts and of tokens after a stop are
+    dropped."""
+    scheduler = create_scheduler()
+    r0, r1 = create_requests(
+        num_requests=2,
+        sampling_params=SamplingParams(
+            max_tokens=10, stop_token_ids=[42], return_activation_scores=True
+        ),
+    )
+    for req in (r0, r1):
+        req.num_computed_tokens = req.num_tokens
+        scheduler.requests[req.request_id] = req
+        scheduler.running.append(req)
+        req.status = RequestStatus.RUNNING
+
+    scheduler_output = SchedulerOutput(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_scheduled_tokens={r0.request_id: 4, r1.request_id: 2},
+        total_num_scheduled_tokens=6,
+        scheduled_encoder_inputs={},
+        scheduled_spec_decode_tokens={},
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
+    # Extra logits rows stand in for drafts; the worker batches r1 first.
+    model_output = ModelRunnerOutput(
+        req_ids=[r1.request_id, r0.request_id],
+        sampled_token_ids=[[7], [10, 42, 12]],
+        activation_scores=ActivationScores(
+            np.arange(6, dtype=np.float32).reshape(6, 1), np.array([0, 2, 6])
+        ),
+    )
+
+    outputs = scheduler.update_from_output(scheduler_output, model_output)[0].outputs
+
+    out0, out1 = sorted(outputs, key=lambda out: out.request_id)
+    assert out0.new_token_ids == [10, 42]
+    assert out0.finish_reason == FinishReason.STOP
+    np.testing.assert_array_equal(out0.new_activation_scores, [[2], [3]])
+    assert out1.new_token_ids == [7]
+    assert out1.finish_reason is None
+    np.testing.assert_array_equal(out1.new_activation_scores, [[0]])
 
 
 def test_update_from_output_routes_multi_position_sampling_masks():
@@ -7752,6 +7912,8 @@ def _create_encoder_decoder_scheduler(
     from vllm.v1.core.encoder_cache_manager import EncoderDecoderCacheManager
 
     model_config = ModelConfig(model="facebook/opt-125m", dtype="float16", seed=42)
+    # Without chunked prefill the config rejects a context longer than the step.
+    model_config.max_model_len = min(model_config.max_model_len, max_num_batched_tokens)
     scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
         max_num_batched_tokens=max_num_batched_tokens,

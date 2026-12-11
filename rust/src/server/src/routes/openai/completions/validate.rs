@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::types::{CompletionPrompt, CompletionRequest};
 use crate::error::{ApiError, bail_invalid_request};
-use crate::routes::openai::utils::{validate_activation_score_token_ids, validate_beam_search};
+use crate::routes::openai::utils::validate_beam_search;
 
 /// Validate OpenAI completions protocol invariants and reject unimplemented
 /// request fields.
@@ -29,12 +29,7 @@ pub(super) fn validate_request(request: &CompletionRequest) -> Result<(), ApiErr
         );
     }
 
-    // The engine samples one token to finish a prompt-only request; its score
-    // would describe a token that is never returned.
-    if request.return_activation_scores == Some(true)
-        && request.echo
-        && request.max_tokens == Some(0)
-    {
+    if request.return_activation_scores && request.echo && request.max_tokens == Some(0) {
         bail_invalid_request!(
             param = "return_activation_scores",
             "`return_activation_scores` is not supported when `echo=True` and \
@@ -65,10 +60,6 @@ pub(super) fn validate_request(request: &CompletionRequest) -> Result<(), ApiErr
         }
     }
 
-    validate_activation_score_token_ids(
-        request.return_activation_scores,
-        request.return_token_ids,
-    )?;
     reject_unsupported_fields(request)?;
 
     Ok(())
@@ -306,7 +297,6 @@ mod tests {
                 "echo": true,
                 "max_tokens": max_tokens,
                 "return_activation_scores": true,
-                "return_token_ids": true,
             }))
             .expect("parse request");
             assert_eq!(validate_request(&request).is_ok(), accepted, "{max_tokens}");

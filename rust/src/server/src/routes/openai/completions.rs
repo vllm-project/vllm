@@ -9,17 +9,14 @@ use std::result::Result;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::future::Either;
 use futures::{StreamExt as _, future, pin_mut};
 use serde_json::Value;
 use thiserror_ext::AsReport as _;
-use tracing::{debug, error, info};
-use tracing_futures::Instrument as _;
+use tracing::{Instrument as _, debug, error, info};
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
@@ -56,8 +53,8 @@ use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit}
 use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
 use crate::utils::{
-    ResolvedRequestContext, openai_sse_stream, resolve_request_context, sse_response,
-    unix_timestamp,
+    InstrumentStreamExt as _, Json, ResolvedRequestContext, openai_sse_stream,
+    resolve_request_context, sse_response, unix_timestamp,
 };
 use crate::utils::{activation_scores_json, npy_base64};
 
@@ -86,9 +83,8 @@ pub(crate) fn lower_completion_request(
 pub async fn completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<CompletionRequest>, JsonRejection>,
+    Json(body): Json<CompletionRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body?;
     let stream = body.stream;
     let request_context = resolve_request_context(&headers, "cmpl-", body.request_id.as_deref())?;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
@@ -207,7 +203,7 @@ pub async fn completions(
             })
             .collect();
         let sse_stream = openai_sse_stream(merge_batch_choice_chunk_streams(chunk_streams))
-            .instrument(request_span);
+            .instrument_stream(request_span);
 
         Ok(sse_response(
             sse_stream,
@@ -388,9 +384,7 @@ async fn collect_completion(
             stop_reason,
             prompt_logprobs,
             token_ids: return_token_ids.then(|| collected.token_ids.clone()),
-            activation_scores: activation_scores_json(
-                collected.activation_scores.as_ref().filter(|_| return_token_ids),
-            )?,
+            activation_scores: activation_scores_json(collected.activation_scores.as_ref())?,
             prompt_token_ids: return_token_ids.then(|| collected.prompt_token_ids.to_vec()),
             routed_experts: collected.routed_experts.as_ref().map(npy_base64).transpose()?,
             weight_versions: collected.weight_versions.filter(|_| return_weight_versions),
@@ -653,9 +647,11 @@ async fn completion_chunk_stream(
                 let mut chunk = delta_chunk(&envelope, delta, logprobs);
                 let delta_token_count = token_ids.len();
                 continuous_usage.add_output_tokens(delta_token_count);
-                if return_token_ids && let Some(choice) = chunk.choices.first_mut() {
-                    choice.token_ids = Some(token_ids);
+                if let Some(choice) = chunk.choices.first_mut() {
                     choice.activation_scores = activation_scores_json(activation_scores.as_ref())?;
+                    if return_token_ids {
+                        choice.token_ids = Some(token_ids);
+                    }
                 }
                 yield_chunk!(chunk);
 

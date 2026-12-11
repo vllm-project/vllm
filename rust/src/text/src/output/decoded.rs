@@ -131,7 +131,7 @@ pub struct Finished {
 
 /// Sample metadata emitted by one engine output update.
 ///
-/// Token IDs, logprobs, sampling-mask rows, and activation scores share the
+/// Token IDs, logprobs, sampling-mask rows and activation-score rows share the
 /// engine-update clock and align by generated token position. They may arrive
 /// before the corresponding decoded text is visible or alongside decoded text
 /// attributed to earlier updates.
@@ -342,10 +342,11 @@ pub async fn decoded_text_event_stream(
 
         // Trim tokens and logprobs if we matched stop string.
         if let Some(num_tokens) = truncate_tokens_to {
-            new_activation_scores.drop_trailing(new_token_ids.len() - num_tokens)?;
-            // Like Python's `_trim_surplus_tokens`, drop the routed-expert
-            // rows of the cut tokens from the end of this output's rows.
+            // Like Python's `_trim_surplus_tokens`, drop the routed-expert and
+            // activation-score rows of the cut tokens from the end of this
+            // output's rows.
             new_routed_experts.drop_trailing(new_token_ids.len() - num_tokens)?;
+            new_activation_scores.drop_trailing(new_token_ids.len() - num_tokens)?;
             new_weight_versions.drop_trailing(new_token_ids.len() - num_tokens);
             new_token_ids.truncate(num_tokens);
             if let Some(logprobs) = &mut new_logprobs {
@@ -381,7 +382,6 @@ pub async fn decoded_text_event_stream(
             }
             sampled_activation_scores.append(std::mem::take(&mut new_activation_scores));
         }
-        let new_activation_scores = new_activation_scores.concat()?;
 
         if let Some(reason) = finish_reason {
             if let Some(row_count) = sampling_mask_row_count
@@ -407,14 +407,10 @@ pub async fn decoded_text_event_stream(
                 sampled_token_ids = new_token_ids;
                 sampled_logprobs = decoded_logprobs;
                 sampled_sampling_mask = new_sampling_mask;
+                sampled_activation_scores = new_activation_scores;
                 decoded
             } else {
                 full_decoded
-            };
-            let sampled_activation_scores = if intermediate {
-                new_activation_scores
-            } else {
-                std::mem::take(&mut sampled_activation_scores).concat()?
             };
 
             debug!(
@@ -441,7 +437,7 @@ pub async fn decoded_text_event_stream(
                     token_ids: sampled_token_ids,
                     logprobs: sampled_logprobs,
                     sampling_mask: sampled_sampling_mask,
-                    activation_scores: sampled_activation_scores,
+                    activation_scores: sampled_activation_scores.concat()?,
                 },
                 finished: Some(Box::new(Finished {
                     usage: TokenUsage {
@@ -471,7 +467,7 @@ pub async fn decoded_text_event_stream(
                     token_ids: new_token_ids,
                     logprobs: decoded_logprobs,
                     sampling_mask: new_sampling_mask,
-                    activation_scores: new_activation_scores,
+                    activation_scores: new_activation_scores.concat()?,
                 },
                 finished: None,
             })

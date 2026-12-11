@@ -16,6 +16,9 @@ vllm serve MODEL_ID \
     --activation-monitor-config '{"model": "PROBE_ID", "revision": "PROBE_REVISION"}'
 ```
 
+A Hugging Face `revision` is resolved to a commit at startup; the probe's
+`config.json` and weights both come from that commit.
+
 Offline:
 
 ```python
@@ -39,8 +42,14 @@ where at least one request asked for them. Set
 carries `activation_scores`, a `[num_tokens, num_outputs]` numpy array aligned
 with `token_ids`.
 
-The column names and score types are available as
-`llm.llm_engine.vllm_config.activation_monitor_config.outputs`.
+With `RequestOutputKind.CUMULATIVE`, each output's array is a read-only
+snapshot of the rows so far; copy it to change it. In a streaming input
+session, the sampling params passed to `generate()` set the opt-in for the
+whole session, and a chunk whose own sampling params change
+`return_activation_scores` fails the session.
+
+The columns are the `outputs` listed in the probe's `config.json`, in order;
+each entry gives its column's name and score type.
 
 Row `i` scores the position that predicted token `i`, so the first row comes
 from the last prompt position. Scores are the probe's raw outputs; logits are
@@ -62,61 +71,81 @@ A probe directory contains a `config.json` and a safetensors file:
 }
 ```
 
-- `weights`: a relative path inside the probe directory.
+- `weights`: a relative path inside the probe directory, holding exactly the
+  tensors listed below for the probe's architecture.
 - `weights_sha256` (optional): the SHA-256 of the weights file, checked at
-  load time. Weights must be finite, also after casting to `compute_dtype`
-  and folding normalization.
+  load time. Weights must be finite, also after casting to the dtypes the
+  probe computes in: `float32`, and `compute_dtype` for an MLP's feature
+  layer.
+- `weights_dtype` (optional): the dtype of every tensor in the weights file
+  (`float32`, `float16` or `bfloat16`), checked at load time.
 - `base_model.id` (optional): the model the probe was trained on. Startup fails
-  if the served model is a different one.
+  if the served model is a different one. The served model matches if its
+  `--model` value equals `base_model.id` exactly, as a string, or if its path
+  has the Hugging Face cache folder of `base_model.id` (`models--org--name`) as
+  one of its components, as a cache snapshot does. A local directory therefore
+  matches only under its exact path or inside such a cache folder. Set
+  `base_model.id` to `null` to skip the check.
 - `base_model.revision` (optional): the commit of that model. Startup fails if
   the served model resolves to another commit, or if its commit cannot be
-  determined (for example, a plain local directory). Set it to `null` to skip
-  the check.
+  determined. vLLM ignores `--revision` for a local directory, so a local
+  model's commit comes only from its path: the `snapshots/<commit>` folder of
+  a Hugging Face cache snapshot. A plain local directory has no known commit.
+  Set it to `null` to skip the check.
 - `tap_ids`: `layer.N.input` is the residual entering decoder layer `N`, for `N`
   below the model's layer count (`layer.0.input` is the embeddings);
   `model.final_residual` is the residual before the final norm.
 - `architecture: "linear"`: tensors `layers.N.weight` (`[num_outputs, hidden]`)
   per tap and an optional `bias`. `N` is the tap's layer, or the model's layer
   count for `model.final_residual`. Normalization may be `none`, `rms_norm`
-  (`layers.N.gain`; `epsilon`, `input_dtype` and `output_dtype` are required) or `per_tap_standardization` (`layers.N.mean`,
-  `layers.N.scale`). `null` means no normalization.
+  (`layers.N.gain`; `epsilon`, `input_dtype` and `output_dtype` are required)
+  or `per_tap_standardization` (`layers.N.mean`, `layers.N.scale`). `null`
+  means no normalization.
 - `architecture: "mlp"`: a single tap with `feature.{weight,bias}`,
-  `readout.{weight,bias}`, an optional `input_norm.weight`, and
-  `hidden_size`, `feature_size` and `compute_dtype`.
+  `readout.{weight,bias}` and, exactly when normalization is `rms_norm`,
+  `input_norm.weight`. Normalization may only be `none` or `rms_norm`. The
+  feature layer and its GELU run in `compute_dtype` (default `float32`); the
+  readout runs in `float32`. The optional `hidden_size` and `feature_size` are
+  checked against the model and the weights.
+
+Unknown keys are rejected, so a typo in an optional key cannot skip its check.
 
 ## How it works
 
 The probe reads the decoder's aux hidden states, the same per-layer residual
-outputs that EAGLE-3 uses, so it works with CUDA graphs and `torch.compile` and
-on any model that implements `EagleModelMixin`. After sampling, the model runner
-gathers those residuals at the logits rows, which include speculative candidates
-that may be rejected, and runs the probe on just those rows. The scores then
-travel with the sampled tokens, following the same path
-as logprobs, so speculative-decoding rejection and stop-string trimming apply to
-them automatically.
-If a step's scores for a request are missing, non-finite or the wrong width,
-that step returns no tokens for the request and the request ends with an error.
-Tokens from earlier steps may already have been streamed.
+outputs that EAGLE-3 uses, so CUDA graphs and `torch.compile` need no changes.
+After sampling, the model runner scores the logits rows. The scores follow the
+same path as logprobs, so speculative-decoding rejection and stop-string
+trimming apply to them too.
 
-A Hugging Face `revision` is resolved to a commit at startup, and the
-manifest and weights are both downloaded from that commit. Startup fails if the
-revision cannot be resolved, for example offline with nothing cached.
+A loaded monitor still costs memory and time when no request asks for scores:
+the decoder returns each tapped layer's residual for every scheduled token on
+every step. Each tap adds activation memory, which grows with
+`max_num_batched_tokens` and leaves less KV cache, and the monitor lowers
+throughput slightly. Memory profiling at startup also scores a full batch, so
+the KV cache leaves room for scoring every request at once.
+
+If a step's scores for a request are missing or malformed, the request ends
+with an error and that step's tokens are not returned.
 
 ## Limitations
 
 Startup fails for:
 
 - pipeline parallelism
-- speculative methods that also use aux hidden states, including EAGLE-3 and
-  DFlash
-- KV transfer (disaggregated prefill), since the prefill instance samples the
-  first token. Local KV offloading through `--kv-offloading-size` is supported.
+- speculative methods that use aux hidden states, such as EAGLE-3 and DFlash
+- adaptive verification (`enable_adaptive_verification`)
+- KV transfer (disaggregated prefill), which is not validated with a monitor
+  yet. The prefill instance samples one token, which vLLM's example proxies
+  discard; the decode instance recomputes the last prompt position and samples
+  every token it returns, the first included. Local KV offloading through
+  `--kv-offloading-size` is supported.
 - `--kv-sharing-fast-prefill`, whose forward pass returns no aux hidden states
 - models without the EAGLE-3 aux hidden state interface
 - platforms other than CUDA and ROCm
 
 Requests fail for `return_activation_scores` when the engine has no
-activation monitor.
+activation monitor, and on the token-in/token-out generate API.
 
 Tensor parallelism, chunked prefill, prefix caching, async scheduling, and
 speculative methods without aux hidden states (such as MTP and n-gram) are

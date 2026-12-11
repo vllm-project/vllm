@@ -7,9 +7,12 @@
 /vllm/distributed/kv_transfer @NickLucche @ApostaC @orozery @xuechendi @ivanium @wzhao18
 /vllm/distributed/kv_transfer/kv_connector/v1/hisparse @MatthewBonanni @LucasWilkinson
 /vllm/distributed/kv_transfer/kv_connector/v1/mooncake @wangxiyuan
+/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store @NickLucche @ApostaC @orozery @xuechendi @ivanium @wzhao18 @gcanlin
 /vllm/lora @jeejeelee
 /vllm/model_executor/layers/attention @LucasWilkinson @MatthewBonanni
 /vllm/model_executor/layers/fused_moe @mgoin @pavanimajety @zyongye @wzhao18 @bnellnm
+/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py @mgoin @pavanimajety @zyongye @wzhao18 @bnellnm @gcanlin
+/vllm/model_executor/layers/fused_moe/prepare_megamoe.py @mgoin @pavanimajety @zyongye @wzhao18 @bnellnm @gcanlin
 /vllm/model_executor/layers/quantization @mgoin @robertgshaw2-redhat @tlrmchlsmth @yewentao256 @pavanimajety @zyongye
 /vllm/model_executor/layers/mamba @tdoublep @tomeras91 @ZJY0516
 /vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py @tdoublep @ZJY0516 @vadiklyutiy
@@ -209,6 +212,7 @@ mkdocs.yaml @hmellor
 
 # Nemotron-specific files
 /vllm/model_executor/models/*nemotron* @tomeras91
+/vllm/models/nemotron_h @tomeras91
 /vllm/transformers_utils/configs/*nemotron* @tomeras91
 /tests/**/*nemotron* @tomeras91
 
@@ -220,6 +224,9 @@ mkdocs.yaml @hmellor
 # DeepseekV4-specific files
 /vllm/models/deepseek_v4 @zyongye
 /vllm/model_executor/layers/sparse_attn_indexer.py @zyongye @LopezCastroRoberto
+
+# GLM-5-specific files
+/vllm/models/glm5next @gcanlin
 
 # Kimi-K3-specific files
 /vllm/models/kimi_k3/nvidia/kda.py @gau-nernst
