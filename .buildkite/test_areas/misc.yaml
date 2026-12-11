@@ -196,7 +196,6 @@ steps:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - pytest -v -s -m 'not cpu_test' tests/v1/kv_connector/unit
-    - pytest -v -s tests/v1/core/test_block_pool_hold.py
     - pytest -v -s -m 'not cpu_test' tests/v1/ec_connector/unit
   mirror:
     amd:

@@ -1013,9 +1013,16 @@ class BlockPool:
             The number of free blocks.
 
         """
-        # Held blocks are queued but must not be advertised: callers allocate
-        # from this count, and a held block cannot be handed out.
-        return self.free_block_queue.num_free_blocks - len(self._reuse_holds)
+        # A held block is queued but cannot be handed out, so it is not
+        # advertised free. Only holds that are live right now count: the
+        # allocator skips a block only while its predicate returns true.
+        held = sum(
+            1
+            for block_id in self._reuse_holds
+            if self.blocks[block_id].ref_cnt == 0
+            and self._is_held(self.blocks[block_id])
+        )
+        return self.free_block_queue.num_free_blocks - held
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that
