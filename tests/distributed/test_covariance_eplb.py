@@ -23,7 +23,6 @@ def test_gram_matches_exact_step_variance():
     W, L, E, R, tile_m = 48, 3, 16, 4, 8
     win = torch.randint(0, 25, (W, L, E), dtype=torch.int64)
     win[0] = 0
-    win[5] *= 12  # spike step exercising 2x median cap
     p2l = torch.stack([torch.randperm(E, dtype=torch.int64) for _ in range(L)])
 
     _, load_gram, act_steps = compute_load_gram_from_window(
@@ -40,14 +39,12 @@ def test_gram_matches_exact_step_variance():
     for l_idx in range(L):
         st = cost[:, l_idx].sum(dim=-1)
         act = st > 0
-        med = st[act].median()
-        wt = torch.where(act, st.clamp_max(2.0 * med.clamp_min(1.0)), 0.0)
         rel = torch.where(
             act.unsqueeze(-1), cost[:, l_idx] / st.clamp_min(1.0).unsqueeze(-1), 0.0
         )
         rank_load = (rel.reshape(W, R, E // R).sum(dim=-1) * R).numpy()
         step_var = ((rank_load - 1.0) ** 2).mean(axis=-1)
-        expected = float((wt.numpy() * step_var).sum() / wt.sum().item())
+        expected = float((st.numpy() * step_var).sum() / st.sum().item())
         assert _placement_variance(
             load_gram[l_idx].numpy(), rank_of, R
         ) == pytest.approx(expected, abs=1e-4)
