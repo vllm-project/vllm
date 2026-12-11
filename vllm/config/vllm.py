@@ -1647,6 +1647,12 @@ class VllmConfig:
             self.num_hash_lookahead_tokens = self._resolve_num_hash_lookahead_tokens()
             return
 
+        # Kimi K3 P/D deployments: fill in the per-role serving defaults before
+        # any check below or any spawned engine / worker process reads them.
+        from vllm.k31_served_defaults import apply as _k3_served_defaults
+
+        _k3_served_defaults(self)
+
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
 

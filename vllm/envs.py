@@ -228,9 +228,20 @@ if TYPE_CHECKING:
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
+    VLLM_PD_ROLE: str = ""
+    VLLM_K31_SERVED_DEFAULTS: bool = True
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
+    VLLM_KIMI_K3_FRONT_SITU_GEMM: bool = False
+    VLLM_KIMI_K3_PREFILL_SHARED_GU: bool = False
+    VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT: bool = False
+    VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ: bool = False
+    VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL: bool = False
+    VLLM_KIMI_K3_FLASHINFER_KDA_PERSISTENT: bool = True
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
+    VLLM_MLA_FUSED_Q_QUANT_PAD: bool = False
+    VLLM_MLA_FUSED_OUTPUT_GATE: bool = False
+    VLLM_MLA_FUSED_Q_ABSORB: bool = False
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -1122,7 +1133,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Maximum size (in MB) for logits tensor in sparse MLA indexer prefill chunks.
     # Bounds the [M, N] float32 logits tensor to prevent CUDA OOM.
-    # Default: 512 MB
+    # Default: 512 MB; 2048 for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     ),
@@ -1774,6 +1786,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_HYBRID_EP_MOE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_HYBRID_EP_MOE", "0"))
     ),
+    # Role of this engine in a P/D disaggregated deployment: "prefill" or
+    # "decode". Keys the role-dependent serving defaults of Kimi K3 P/D
+    # deployments (vllm/k31_served_defaults.py). Empty (default): taken from
+    # --kv-transfer-config (kv_producer -> prefill, kv_consumer -> decode). Set it
+    # when the connectors are kv_both on both sides.
+    "VLLM_PD_ROLE": env_with_choices("VLLM_PD_ROLE", "", ["", "prefill", "decode"]),
+    # Kimi K3 P/D deployments: before the engine starts, fill in the per-role
+    # serving defaults of vllm/k31_served_defaults.py for the role in VLLM_PD_ROLE
+    # (or the KV roles). A variable the user sets keeps its value. 0 = off.
+    "VLLM_K31_SERVED_DEFAULTS": lambda: (
+        os.getenv("VLLM_K31_SERVED_DEFAULTS", "1") == "1"
+    ),
     # Kimi K3 specialized decode: the opt-in options for low-latency TP8 x DCP8
     # verify steps (DSpark k = 4, one to eight requests): the tensor-core sparse
     # decode, the DCP8 value spread, top-k digits and local split, the scorer
@@ -1782,6 +1806,53 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # reduction order. Validated on GB300 only.
     "VLLM_KIMI_K3_LOW_LATENCY_DECODE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_LOW_LATENCY_DECODE", "0"))
+    ),
+    # Kimi K3 MegaMoE layers, prefill-sized batches: compute the shared expert's
+    # gate_up GEMM with its SiTU-and-mul epilogue and the latent down projection
+    # in one SM100 GEMM launch (bitwise equal to the stock cuBLAS GEMMs +
+    # situ_and_mul at the token counts it serves). On for Kimi K3 P/D prefill
+    # engines (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_FRONT_SITU_GEMM": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_FRONT_SITU_GEMM", "0"))
+    ),
+    # Kimi K3 MegaMoE layers with an MXFP8 shared expert: run its gate_up GEMM,
+    # SiTU-and-mul and the down projection's MXFP8 activation quantization as one
+    # SM100 GEMM launch (bitwise equal to the stock module; enabled only after an
+    # init probe matches it). On for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_PREFILL_SHARED_GU": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_PREFILL_SHARED_GU", "0"))
+    ),
+    # Kimi K3 KDA layers with an MXFP8 o_proj: run the gated o_norm and the
+    # o_proj's MXFP8 activation quantization as one kernel (bitwise equal to the
+    # stock pair; enabled per layer only after a probe matches it). On for Kimi
+    # K3 P/D prefill engines (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_PREFILL_KDA_NORM_QUANT", "0"))
+    ),
+    # Kimi K3 KDA layers on FlashInfer's persistent FP32 prefill route: run the
+    # causal conv1d in the MXFP8 in_proj GEMM epilogue on pure-prefill steps of at
+    # least 6656 tokens (bitwise equal to the stock in_proj + conv; enabled per
+    # layer only after a probe matches it). On for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_PREFILL_KDA_CONV_IN_PROJ", "0"))
+    ),
+    # Kimi K3 KDA layers with the FlashKDA prefill backend: run eager prefill
+    # through FlashInfer's CuTe DSL KDA prefill kernel, which keeps the FP32
+    # recurrent state, instead of FlashKDA. Same recurrence; the outputs and
+    # states are not bitwise equal to FlashKDA. Graph capture and checkpoint
+    # offsets that are not multiples of 32 keep FlashKDA. On for Kimi K3 P/D
+    # prefill engines (vllm/k31_served_defaults.py).
+    "VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL", "0"))
+    ),
+    # With VLLM_KIMI_K3_FLASHINFER_FP32_KDA_PREFILL: batches without prefix
+    # checkpoints use FlashInfer's persistent KDA prefill kernel, launched with
+    # a schedule built from host offsets once per step. 0 keeps the CuTe DSL
+    # chunked kernel for every batch.
+    "VLLM_KIMI_K3_FLASHINFER_KDA_PERSISTENT": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_FLASHINFER_KDA_PERSISTENT", "1"))
     ),
     # Kimi K3 only, and unrelated to the MoE flags above. Tap the pre-norm
     # AttnRes mixture, rather than the post-mixture sum, as the auxiliary
@@ -1793,6 +1864,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use the SM100 BF16 GEMM-AR kernel for eligible Kimi-K3 row-parallel
     # attention projections. All TP ranks must belong to one NVLink domain.
     "VLLM_KIMI_K3_GEMM_AR": lambda: bool(int(os.getenv("VLLM_KIMI_K3_GEMM_AR", "1"))),
+    # MLA fp8-query MQA path (FlashInfer sparse MLA on trtllm-gen, no DCP):
+    # build the padded fp8 query in one kernel instead of a RoPE copy, the
+    # static fp8 quant and a head-padding copy. Bitwise identical. Off by
+    # default; on for Kimi K3 P/D prefill engines (vllm/k31_served_defaults.py).
+    "VLLM_MLA_FUSED_Q_QUANT_PAD": lambda: bool(
+        int(os.getenv("VLLM_MLA_FUSED_Q_QUANT_PAD", "0"))
+    ),
+    # MLA output gate (Kimi-K3 g_proj): apply `attn_out * gate.sigmoid()` in
+    # one kernel instead of two. Bitwise identical. Off by default; on for
+    # Kimi K3 P/D prefill engines (vllm/k31_served_defaults.py).
+    "VLLM_MLA_FUSED_OUTPUT_GATE": lambda: bool(
+        int(os.getenv("VLLM_MLA_FUSED_OUTPUT_GATE", "0"))
+    ),
+    # With the fused fp8 query (as VLLM_MLA_FUSED_Q_QUANT_PAD, which it
+    # implies), also absorb the NoPE query (the W_UK_T bmm) in the same kernel.
+    # Bitwise identical. Off by default; on for Kimi K3 P/D prefill engines
+    # (vllm/k31_served_defaults.py).
+    "VLLM_MLA_FUSED_Q_ABSORB": lambda: bool(
+        int(os.getenv("VLLM_MLA_FUSED_Q_ABSORB", "0"))
+    ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``). All TP

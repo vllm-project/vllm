@@ -42,6 +42,7 @@ from .model import (
     KimiDecoderLayer,
     KimiMoE,
     get_spec_layer_idx_from_weight_name,
+    kimi_k3_mega_moe_load_flags,
     make_kimi_k3_mega_moe_expert_params_mapping,
 )
 
@@ -290,8 +291,9 @@ class KimiK3MTP(nn.Module):
             if isinstance(module, KimiMoE)
         )
         if self.config.is_moe and use_mega_moe:
+            mega_nvfp4, mega_ckpt_scales = kimi_k3_mega_moe_load_flags(self)
             expert_params_mapping = make_kimi_k3_mega_moe_expert_params_mapping(
-                self.config.num_experts
+                self.config.num_experts, nvfp4=mega_nvfp4, ckpt_scales=mega_ckpt_scales
             )
         elif self.config.is_moe:
             expert_params_mapping = fused_moe_make_expert_params_mapping(

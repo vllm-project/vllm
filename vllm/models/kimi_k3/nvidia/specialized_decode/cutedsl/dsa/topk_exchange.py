@@ -60,7 +60,8 @@ from cutlass.cute.runtime import make_fake_stream
 import vllm.envs as envs
 from vllm.cute_utils import recast_val
 from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
-    LOCAL_INDEX_BITS,
+    index_planes,
+    local_index_bits,
     packed_row_words,
     rescue_slots,
 )
@@ -130,6 +131,7 @@ def merge_select(rows, topk, local_topk, world, emit_ids) -> str:
         kind = "digits"
     fits = (
         (world == TB // _WARP or half)
+        and index_planes() == 1  # the digits round decodes one bit plane
         and local_topk % 64 == 0
         and local_topk <= TB
         and local_topk < topk < world * local_topk
@@ -279,8 +281,9 @@ def reserve(group, device, world, rank, rows, local_topk):
 
 @functools.cache
 def build_merge(
-    rows, topk, local_topk, world, block_size, emit_ids, digits=False, settle_all=False
-):
+    rows, topk, local_topk, world, block_size, emit_ids, digits=False, settle_all=False,
+    planes=1,
+):  # fmt: skip
     """`ExchangeMerge` of `rows` rows (see the module docstring); `digits`:
     its "digits" first round (`merge_select`); `settle_all`: that round re-polls a
     lane's pairs together (`merge_settle_all`)."""
@@ -290,6 +293,7 @@ def build_merge(
 
     assert world <= 16 and local_topk < topk and block_size > 0
     assert stock._TB_SIZE == TB
+    assert not digits or planes == 1
     assert not digits or (
         (world == TB // _WARP or 2 * world == TB // _WARP)
         and local_topk % 64 == 0
@@ -305,12 +309,14 @@ def build_merge(
     num_r1 = world * n
     kpt = -(-num_r1 // tb)
     num_slots = rescue_slots(topk, n)
-    recv_words = packed_row_words(topk)
+    recv_words = packed_row_words(topk, planes)
     num_keys2 = num_r1 + num_slots * topk
     kpt2 = -(-num_keys2 // tb)
-    gid_bits = stock._gid_bits(world)
+    gid_bits = stock._gid_bits(world, planes)
+    index_bits = local_index_bits(planes)
     select_args = dict(topk=topk, world_size=world, emit_ids=emit_ids)
     select_args["block_size"] = block_size
+    select_args["planes"] = planes
     select = stock._make_radix_select(keys_per_thread=kpt, **select_args)
     rescue = stock._make_radix_select(keys_per_thread=kpt2, **select_args)
 
@@ -435,8 +441,8 @@ def build_merge(
         of `logits[row]` in the B' layout -> every rank's
         `recv[row, slot]`; then the flag."""
         end = Int32(logits.shape[1])
-        if end > Int32(1 << LOCAL_INDEX_BITS):
-            end = Int32(1 << LOCAL_INDEX_BITS)
+        if end > Int32(1 << index_bits):
+            end = Int32(1 << index_bits)
         if row_ends[row] < end:
             end = row_ends[row]
         hist[tid] = Int32(0)
@@ -526,13 +532,15 @@ def build_merge(
                     (o << Uint32(16)) | (Uint32(0xFFFF) - (l_u & Uint32(0xFFFF))),
                     Int32,
                 )
-                if (l_u >> Uint32(16)) != Uint32(0):
-                    cute.arch.atomic_or(
-                        buf.iterator + (Int32(topk) + (pos >> Int32(5))),
-                        Int32(1) << (pos & Int32(31)),
-                        sem="relaxed",
-                        scope="cta",
-                    )
+                for p in cutlass.range_constexpr(planes):
+                    if ((l_u >> Uint32(16 + p)) & Uint32(1)) != Uint32(0):
+                        plane = Int32(topk + p * (topk // _WARP))
+                        cute.arch.atomic_or(
+                            buf.iterator + (plane + (pos >> Int32(5))),
+                            Int32(1) << (pos & Int32(31)),
+                            sem="relaxed",
+                            scope="cta",
+                        )
             eq_run += scalars[6] & Int32(0xFFFF)
             gt_run += scalars[6] >> Int32(16)
             cute.arch.sync_threads()
@@ -633,9 +641,17 @@ def build_merge(
                         base = row_base + Int64(s) * Int64(recv_words * 4)
                         key = stock._decode_key(
                             stock._ld_u32(base + Int64(j) * Int64(4)),
-                            stock._ld_u32(
-                                base + Int64(Int32(topk) + (j >> Int32(5))) * Int64(4)
-                            ),
+                            [
+                                stock._ld_u32(
+                                    base
+                                    + Int64(
+                                        Int32(topk + p * (topk // _WARP))
+                                        + (j >> Int32(5))
+                                    )
+                                    * Int64(4)
+                                )
+                                for p in range(planes)
+                            ],
                             j,
                             recast_val(owner[s], Uint32),
                             world,
@@ -699,7 +715,13 @@ def build_merge(
                 slot = (part * Int64(world) + Int64(rank)) * Int64(xrows) + Int64(row)
                 base = recv + slot * Int64(pairs * 16)
                 word = ll_word(base + ll_offset(j), tag)
-                high = ll_word(base + ll_offset(Int32(n) + (j >> Int32(5))), tag)
+                high = [
+                    ll_word(
+                        base + ll_offset(Int32(n + p * (n // _WARP)) + (j >> Int32(5))),
+                        tag,
+                    )
+                    for p in range(planes)
+                ]
                 key = stock._decode_key(
                     word, high, j, recast_val(rank, Uint32), world, gid_bits
                 )
@@ -1189,7 +1211,7 @@ def compile_merge(
 ):  # fmt: skip
     """The compiled `ExchangeMerge` of `rows` rows (shared by every layer)."""
     args = rows, topk, local_topk, world, block_size, emit_ids
-    entry = build_merge(*args, digits, settle_all)
+    entry = build_merge(*args, digits, settle_all, index_planes())
     i32 = torch.int32
     vec, mat = dynamic_fake(1, i32), dynamic_fake(2, i32)
     with torch.accelerator.device_index(device):

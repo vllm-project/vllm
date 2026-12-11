@@ -3,6 +3,7 @@
 """Kimi-K3 multimodal model implementation for vLLM."""
 
 import math
+import os
 from collections.abc import Hashable, Iterable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -25,8 +26,12 @@ from vllm.model_executor.layers.fused_moe import (
 )
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP4,
+    MEGA_MOE_NVFP4,
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
+)
+from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
+    kimi_k3_megamoe_enabled,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
@@ -143,6 +148,11 @@ _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD = 256
 
 # KimiMoE._hybrid_ep before the layer's first forward has built it (or not).
 _HYBRID_EP_UNBUILT = object()
+
+# Token counts served by the fused shared gate_up + SiTU + latent down GEMM
+# (VLLM_KIMI_K3_FRONT_SITU_GEMM). Below it cuBLAS picks split-K kernels for these
+# shapes, so the stock path keeps its exact results there.
+_FRONT_SITU_MIN_TOKENS = 256
 
 
 def shard_sequence_parallel_mlp(
@@ -299,8 +309,10 @@ class KimiMLP(nn.Module):
             # which sums across TP and restores the sequence sharding.
             x = sp_all_gather(x)
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        return self.down(self.act_fn(gate_up))
 
+    def down(self, x):
+        """The down projection of the activated intermediate (forward's tail)."""
         if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(x):
             return self.gemm_rs_ar.apply(x, self.down_proj)
 
@@ -348,6 +360,9 @@ class KimiRoutedOutputTransform(nn.Module):
 
 def make_kimi_k3_mega_moe_expert_params_mapping(
     num_experts: int,
+    *,
+    nvfp4: bool = False,
+    ckpt_scales: bool = False,
 ) -> list[tuple[str, str, int, str]]:
     mapping = []
     for expert_id in range(num_experts):
@@ -363,7 +378,65 @@ def make_kimi_k3_mega_moe_expert_params_mapping(
                         shard_id,
                     )
                 )
+    if nvfp4:
+        # NVFP4 MegaMoE: ModelOpt NVFP4 names. `.weight` also prefixes `.weight_scale_2`
+        # (substring replacement keeps the suffix); w2 `input_scale` is the static L2
+        # activation scale; w1/w3 `input_scale` are skipped in load_weights (the
+        # NVFP4 MegaMoE dispatch uses per-token scales).
+        for expert_id in range(num_experts):
+            for shard_id in ("w1", "w2", "w3"):
+                param_prefix = "w13" if shard_id in ("w1", "w3") else "w2"
+                mapping.append(
+                    (
+                        f"experts.{param_prefix}_weight",
+                        f"experts.{expert_id}.{shard_id}.weight",
+                        expert_id,
+                        shard_id,
+                    )
+                )
+            mapping.append(
+                (
+                    "experts.w2_input_scale",
+                    f"experts.{expert_id}.w2.input_scale",
+                    expert_id,
+                    "w2",
+                )
+            )
+            if ckpt_scales:
+                # Checkpoint scales: the static dispatch scale comes from w1/w3 `input_scale`.
+                for shard_id in ("w1", "w3"):
+                    mapping.append(
+                        (
+                            "experts.w13_input_scale",
+                            f"experts.{expert_id}.{shard_id}.input_scale",
+                            expert_id,
+                            shard_id,
+                        )
+                    )
     return mapping
+
+
+def _mega_moe_experts_nvfp4(
+    quant_config: QuantizationConfig | None, prefix: str
+) -> bool:
+    """Whether the routed experts at `prefix` run on the NVFP4 MegaMoE: the checkpoint's quant config
+    lists them as NVFP4 (ModelOpt mixed precision). K31_NVFP4_MEGAMOE=1 / =0 overrides it."""
+    env = os.environ.get("K31_NVFP4_MEGAMOE")
+    if env is not None:
+        return env == "1"
+    resolve = getattr(quant_config, "_resolve_quant_algo", None)
+    return resolve is not None and resolve(prefix) == "NVFP4"
+
+
+def kimi_k3_mega_moe_load_flags(model: nn.Module) -> tuple[bool, bool]:
+    """(NVFP4 routed experts, checkpoint input scales) of the model's MegaMoE layers."""
+    experts = [
+        m.experts for m in model.modules() if isinstance(m, KimiMoE) and m.use_mega_moe
+    ]
+    return (
+        any(e.weight_format.uses_nvfp4_api for e in experts),
+        any(e.ckpt_scales for e in experts),
+    )
 
 
 class KimiMoE(nn.Module):
@@ -529,12 +602,28 @@ class KimiMoE(nn.Module):
             ep_group = get_ep_group()
             ep_size = ep_group.world_size
             ep_rank = ep_group.rank_in_group
-            if num_experts % ep_size != 0:
+            # EPLB: `num_redundant_experts` physical replicas beyond the logical
+            # experts. The router keeps choosing logical experts; MegaMoE maps them
+            # to replicas through its EPLB state (identity without EPLB).
+            parallel_config = vllm_config.parallel_config
+            self.n_routed_experts = num_experts
+            self.n_logical_experts = num_experts
+            self.n_shared_experts = self.num_shared_experts or 0
+            self.n_redundant_experts = (
+                parallel_config.eplb_config.num_redundant_experts or 0
+                if parallel_config.enable_eplb
+                else 0
+            )
+            self.n_physical_experts = num_experts + self.n_redundant_experts
+            if self.n_physical_experts % ep_size != 0:
                 raise ValueError(
-                    f"Kimi K3 num_experts={num_experts} must be divisible by "
-                    f"EP size {ep_size}."
+                    f"Kimi K3 physical experts {self.n_physical_experts} "
+                    f"(num_experts={num_experts} + num_redundant_experts="
+                    f"{self.n_redundant_experts}) must be divisible by EP size "
+                    f"{ep_size}."
                 )
-            num_local_experts = num_experts // ep_size
+            num_local_experts = self.n_physical_experts // ep_size
+            self.n_local_physical_experts = num_local_experts
             max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             if use_sequence_parallel:
                 # The layer only sees this rank's shard of the batch.
@@ -542,9 +631,10 @@ class KimiMoE(nn.Module):
             self.experts = DeepGemmMegaMoEExperts(
                 vllm_config,
                 max_num_tokens=max_num_tokens,
-                num_experts=num_experts,
+                num_experts=self.n_physical_experts,
                 num_local_experts=num_local_experts,
                 experts_start_idx=ep_rank * num_local_experts,
+                num_logical_experts=num_experts,
                 top_k=num_experts_per_token,
                 hidden_size=self.moe_hidden_size,
                 intermediate_size=self.padded_moe_intermediate_size,
@@ -553,11 +643,39 @@ class KimiMoE(nn.Module):
                     alpha=activation_situ_beta or 1.0,
                     beta=activation_situ_linear_beta or 0.0,
                 ),
-                weight_format=MEGA_MOE_MXFP4,
+                weight_format=(
+                    MEGA_MOE_NVFP4
+                    if _mega_moe_experts_nvfp4(quant_config, f"{prefix}.experts")
+                    else MEGA_MOE_MXFP4
+                ),
                 prefix=f"{prefix}.experts",
             )
         else:
+            # With `--enable-eplb`, register the stock MoE runner (e.g. the
+            # FlashInfer MoE-EP backends) with EPLB too, so the rebalancer covers
+            # these layers (K31_EPLB_FI=0 leaves them unregistered).
+            parallel_config = vllm_config.parallel_config
+            self.eplb_fi = (
+                parallel_config.enable_eplb
+                and os.environ.get("K31_EPLB_FI", "1") == "1"
+            )
+            n_redundant = (
+                parallel_config.eplb_config.num_redundant_experts or 0
+                if self.eplb_fi
+                else 0
+            )
+            if self.eplb_fi:
+                self.n_routed_experts = num_experts
+                self.n_logical_experts = num_experts
+                self.n_shared_experts = self.num_shared_experts or 0
+                self.n_redundant_experts = n_redundant
+                self.n_physical_experts = num_experts + n_redundant
+                self.n_local_physical_experts = (
+                    self.n_physical_experts // get_ep_group().world_size
+                )
             self.experts = FusedMoEFactory(
+                enable_eplb=self.eplb_fi,
+                num_redundant_experts=n_redundant,
                 shared_experts=self.shared_experts,
                 num_experts=num_experts,
                 top_k=num_experts_per_token,
@@ -593,6 +711,25 @@ class KimiMoE(nn.Module):
                 if getattr(param, "fill_on_reload", False):
                     param.data.zero_()
 
+    def _route(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Router logits, or for MegaMoE the grouped top-k (weights, ids)."""
+        router_logits, _ = self.gate(hidden_states)
+        if not self.use_mega_moe:
+            return router_logits, None
+        return fused_grouped_topk(
+            hidden_states=hidden_states,
+            gating_output=router_logits,
+            topk=self.experts.top_k,
+            renormalize=self.moe_renormalize,
+            e_score_correction_bias=self.gate.e_score_correction_bias.data,
+            num_expert_group=self.num_expert_group,
+            topk_group=self.topk_group,
+            scoring_func=self.moe_router_activation_func,
+            routed_scaling_factor=self.routed_scaling_factor,
+        )
+
     def _maybe_overlap_router_and_down_proj(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -614,24 +751,7 @@ class KimiMoE(nn.Module):
             logits and `topk_ids` is `None`.
 
         """
-
-        def _router(
-            hidden_states: torch.Tensor,
-        ) -> tuple[torch.Tensor, torch.Tensor | None]:
-            router_logits, _ = self.gate(hidden_states)
-            if not self.use_mega_moe:
-                return router_logits, None
-            return fused_grouped_topk(
-                hidden_states=hidden_states,
-                gating_output=router_logits,
-                topk=self.experts.top_k,
-                renormalize=self.moe_renormalize,
-                e_score_correction_bias=self.gate.e_score_correction_bias.data,
-                num_expert_group=self.num_expert_group,
-                topk_group=self.topk_group,
-                scoring_func=self.moe_router_activation_func,
-                routed_scaling_factor=self.routed_scaling_factor,
-            )
+        _router = self._route
 
         down_proj = self.routed_expert_down_proj
         if down_proj is None:
@@ -668,10 +788,11 @@ class KimiMoE(nn.Module):
             and se is not None
             and self.use_sequence_parallel
             and self.tp_size > 1
+            # Before dep_moe_supported, which reads the latent down weight's dtype.
+            and self.routed_expert_down_proj is not None
             and dep_moe_supported(self)
             and not se.shard_sequence_parallel
             and se.gemm_rs_ar is None
-            and self.routed_expert_down_proj is not None
             # Every weight DepMoe reads directly must be unquantized BF16.
             and all(
                 isinstance(w := getattr(linear, "weight", None), torch.Tensor)
@@ -695,12 +816,105 @@ class KimiMoE(nn.Module):
         self._hybrid_ep = ep
         return ep
 
+    def _front_situ_gemm(self):
+        """One SM100 GEMM for the shared expert's gate_up with its SiTU-and-mul
+        epilogue and the latent down projection (VLLM_KIMI_K3_FRONT_SITU_GEMM), for
+        a MegaMoE layer whose BF16 shared expert runs on this rank's tokens. Returns
+        `x -> (act, latent)`, or None if not eligible. Built on first use."""
+        front = self.__dict__.get("_front_situ", 0)
+        if front != 0:
+            return front
+        se = self.shared_experts
+        down = self.routed_expert_down_proj
+        front = None
+        if (
+            self.use_mega_moe
+            and se is not None
+            and down is not None
+            and not se.shard_sequence_parallel
+            and isinstance(se.act_fn, SituAndMul)
+            and current_platform.is_device_capability_family(100)
+            and all(
+                isinstance(m.quant_method, UnquantizedLinearMethod)
+                and m.weight.dtype == torch.bfloat16
+                and m.weight.is_contiguous()
+                for m in (se.gate_up_proj, down)
+            )
+        ):
+            from .ops.cute_dsl.front_situ_gemm import compile_front_situ_gemm
+
+            w_gu, w_lat = se.gate_up_proj.weight, down.weight
+            inter, latent = w_gu.shape[0] // 2, w_lat.shape[0]
+            kernel = compile_front_situ_gemm(
+                inter,
+                w_gu.shape[1],
+                latent,
+                beta=se.act_fn.beta,
+                linear_beta=se.act_fn.linear_beta,
+            )
+
+            def front(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                act = x.new_empty(x.shape[0], inter)
+                latent_x = x.new_empty(x.shape[0], latent)
+                kernel(x, w_gu, w_lat, act, latent_x)
+                return act, latent_x
+
+            logger.info_once(
+                "Kimi K3 MegaMoE layers: fused shared gate_up SiTU + latent down "
+                "GEMM from %d tokens",
+                _FRONT_SITU_MIN_TOKENS,
+            )
+        self.__dict__["_front_situ"] = front
+        return front
+
+    def _mega_moe_shared_forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Shared expert of the MegaMoE path. With VLLM_KIMI_K3_PREFILL_SHARED_GU,
+        the MXFP8 gate_up GEMM, SiTU-and-mul and the down projection's activation
+        quantization run as one kernel (k31_gu_situ), switched on by the first eager
+        call once its probe is bitwise equal to the stock module. It interleaves the
+        gate_up weight in place, so a graph captured first keeps the stock path."""
+        se = self.shared_experts
+        fused = self.__dict__.get("_shared_gu", 0)
+        if fused == 0:
+            if (
+                not envs.VLLM_KIMI_K3_PREFILL_SHARED_GU
+                or torch.cuda.is_current_stream_capturing()
+            ):
+                fused = None
+            else:
+                from vllm.model_executor.layers.fused_moe import k31_gu_situ
+
+                fused = k31_gu_situ.shared_forward if k31_gu_situ.enable(se) else None
+            self.__dict__["_shared_gu"] = fused
+        return se(x) if fused is None else fused(se, x)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
         ep = self._hybrid_ep_layer() if self.use_mega_moe else None
         if ep is not None and ep.serves(num_tokens):
             return ep.run(hidden_states)
+        front = (
+            self._front_situ_gemm()
+            if self.use_mega_moe
+            and num_tokens >= _FRONT_SITU_MIN_TOKENS
+            and envs.VLLM_KIMI_K3_FRONT_SITU_GEMM
+            else None
+        )
+        if front is not None:
+            assert self.routed_output_transform is not None
+            # Router, then one GEMM for the shared gate_up (SiTU-and-mul epilogue)
+            # and the latent down projection; the shared down projection follows
+            # the routed experts as in the stock order.
+            router_output, topk_ids = self._route(hidden_states)
+            act, routed_hidden_states = front(hidden_states.contiguous())
+            final_hidden_states = self.experts(
+                routed_hidden_states, router_output, topk_ids
+            )
+            final_hidden_states = self.routed_output_transform(
+                final_hidden_states, residual=self.shared_experts.down(act)
+            )
+            return final_hidden_states.view(num_tokens, hidden_size)
         # Overlap the gate with the routed down projection; the returned hidden
         # states are already down-projected. Keep the original ``hidden_states``
         # for the shared experts.
@@ -718,7 +932,7 @@ class KimiMoE(nn.Module):
             # The shared output is folded into the up-projection GEMM's beta-add
             # epilogue, so combining the two branches costs no extra kernel.
             shared_output = (
-                self.shared_experts(hidden_states)
+                self._mega_moe_shared_forward(hidden_states)
                 if self.shared_experts is not None
                 else None
             )
@@ -763,7 +977,15 @@ class KimiDecoderLayer(nn.Module):
             and layer_idx % config.moe_layer_freq == 0
         )
 
-        use_mega_moe = vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        # The FlashInfer Kimi K3 MegaMoE (CuTeDSL backend, see kimi_k3_megamoe_enabled)
+        # also takes sequence-parallel MoE inputs, like DeepGEMM MegaMoE.
+        use_mega_moe = (
+            vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+            or (
+                vllm_config.kernel_config.moe_backend == "flashinfer_moe_ep_cutedsl"
+                and kimi_k3_megamoe_enabled()
+            )
+        )
         self.use_sequence_parallel = (
             parallel_config.pipeline_parallel_size == 1
             and parallel_config.enable_expert_parallel
@@ -1041,7 +1263,15 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         self.attn_res_block_size: int | None = config.attn_res_block_size
         self.use_attn_res = self.attn_res_block_size is not None
         parallel_config = vllm_config.parallel_config
-        use_mega_moe = vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        # The FlashInfer Kimi K3 MegaMoE (CuTeDSL backend, see kimi_k3_megamoe_enabled)
+        # also takes sequence-parallel MoE inputs, like DeepGEMM MegaMoE.
+        use_mega_moe = (
+            vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+            or (
+                vllm_config.kernel_config.moe_backend == "flashinfer_moe_ep_cutedsl"
+                and kimi_k3_megamoe_enabled()
+            )
+        )
         self.use_sequence_parallel = (
             parallel_config.pipeline_parallel_size == 1
             and parallel_config.enable_expert_parallel
@@ -1426,19 +1656,33 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             for module in self.modules()
             if isinstance(module, KimiMoE)
         )
+        mega_nvfp4, mega_ckpt_scales = kimi_k3_mega_moe_load_flags(self)
         if self.config.is_moe and use_mega_moe:
             expert_params_mapping = make_kimi_k3_mega_moe_expert_params_mapping(
-                self.config.num_experts
+                self.config.num_experts, nvfp4=mega_nvfp4, ckpt_scales=mega_ckpt_scales
             )
         elif self.config.is_moe:
             # Params for weights, fp8 weight scales, fp8 activation scales
             # (param_name, weight_name, expert_id, shard_id)
+            # With EPLB on these layers (eplb_fi), physical replicas load their
+            # logical expert's weights.
+            fi_moe = next(
+                (
+                    m
+                    for m in self.modules()
+                    if isinstance(m, KimiMoE) and getattr(m, "eplb_fi", False)
+                ),
+                None,
+            )
             expert_params_mapping = fused_moe_make_expert_params_mapping(
                 self,
                 ckpt_gate_proj_name="w1",
                 ckpt_down_proj_name="w2",
                 ckpt_up_proj_name="w3",
                 num_experts=self.config.num_experts,
+                num_redundant_experts=(
+                    fi_moe.n_redundant_experts if fi_moe is not None else 0
+                ),
             )
         else:
             expert_params_mapping = []
@@ -1457,6 +1701,15 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             kwargs: dict[str, Any] = args[2] if len(args) > 2 else {}
             if "rotary_emb.inv_freq" in name:
                 continue
+            if (
+                mega_nvfp4
+                and not mega_ckpt_scales
+                and ".experts." in name
+                and (
+                    name.endswith(".w1.input_scale") or name.endswith(".w3.input_scale")
+                )
+            ):
+                continue  # not used by the NVFP4 MegaMoE (per-token dispatch scales)
             if experts_unpacked and name.endswith(".weight_packed"):
                 name = name.replace(".weight_packed", ".weight")
 
@@ -1586,6 +1839,57 @@ class KimiLinearForCausalLM(
         # The final norm is applied in compute_logits unless the specialized decode
         # applies it in forward.
         self.needs_norm_in_logits = True
+        self.set_moe_parameters(vllm_config)
+
+    def set_moe_parameters(self, vllm_config: VllmConfig) -> None:
+        """Register the MegaMoE layers with EPLB (`MixtureOfExperts`).
+
+        Only with `--enable-eplb`: without it the model reports no MoE layers, as
+        before, so nothing else treats it as an EPLB model.
+        """
+        self.num_expert_groups = 1
+        self.moe_layers = []
+        self.moe_mlp_layers = []
+        example: KimiMoE | None = None
+        if vllm_config.parallel_config.enable_eplb:
+            for layer in self.model.layers:
+                mlp = getattr(layer, "mlp", None)
+                if isinstance(mlp, KimiMoE) and (
+                    mlp.use_mega_moe or getattr(mlp, "eplb_fi", False)
+                ):
+                    example = mlp
+                    self.moe_mlp_layers.append(mlp)
+                    self.moe_layers.append(mlp.experts)
+        self.num_moe_layers = len(self.moe_layers)
+        if example is None:
+            self.num_logical_experts = 0
+            self.num_physical_experts = 0
+            self.num_local_physical_experts = 0
+            self.num_routed_experts = 0
+            self.num_shared_experts = 0
+            self.num_redundant_experts = 0
+            return
+        self.num_logical_experts = example.n_logical_experts
+        self.num_physical_experts = example.n_physical_experts
+        self.num_local_physical_experts = example.n_local_physical_experts
+        self.num_routed_experts = example.n_routed_experts
+        self.num_shared_experts = example.n_shared_experts
+        self.num_redundant_experts = example.n_redundant_experts
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        assert self.num_local_physical_experts == num_local_physical_experts
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
+        for moe in self.moe_mlp_layers:
+            moe.n_local_physical_experts = num_local_physical_experts
+            moe.n_physical_experts = num_physical_experts
+            moe.n_redundant_experts = self.num_redundant_experts
+            moe.experts.update_expert_map()
 
     def build_specialized_decode(self) -> None:
         from .specialized_decode.runtime.decode import SpecializedDecode

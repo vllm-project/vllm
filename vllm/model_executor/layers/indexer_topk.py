@@ -296,10 +296,9 @@ class SparseIndexerTopk(torch.nn.Module):
             )
         if self._backend == "cooperative":
             return not self._cooperative_constraints(logits, topk_tokens, num_rows)
-        if (
-            self._backend == "auto"
-            and self._resolve_auto(logits, topk_tokens, num_rows) == "cooperative"
-        ):
+        if self._backend == "auto" and self._resolve_auto(
+            logits, topk_tokens, num_rows
+        ) in ("cooperative", "deep_select"):
             return True
         return (
             self._backend in ("auto", "persistent")
@@ -337,6 +336,17 @@ class SparseIndexerTopk(torch.nn.Module):
         """
         if not self._cooperative_constraints(logits, topk_tokens, num_rows):
             return "cooperative"
+        # Past the cooperative row limit, DeepSelect where it applies (BF16
+        # logits, no FP32 copy). Both select an exact top-K; ties at the K-th
+        # score may resolve to other indices.
+        if (
+            self._has_deep_select
+            and _HAS_DEEP_SELECT_C
+            and logits.dtype == torch.bfloat16
+            and logits.stride(-1) == 1
+            and is_deep_select_supported(logits, topk_tokens)
+        ):
+            return "deep_select"
         if self._is_cuda and topk_tokens in (512, 1024, 2048):
             return "persistent"
         return "per_row"

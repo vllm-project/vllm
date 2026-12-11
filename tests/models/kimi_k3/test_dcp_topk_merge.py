@@ -79,17 +79,35 @@ def test_local_topk_sizing():
         (1, 1, "auto", 262_144, 0),  # no DCP
         (8, 2, "auto", 262_144, 0),  # PCP keeps the generic merge
         (8, 1, "persistent", 262_144, 0),  # explicit top-k backend
-        (8, 1, "auto", (1 << 20) + 8, 0),  # local index past 17 bits
+        (8, 1, "auto", (1 << 20) + 8, 384),  # local index past 17 bits: 2 planes
+        (4, 1, "auto", 1 << 20, 768),  # DCP4 at 1M: 2 planes
+        (2, 1, "auto", 1 << 20, 1536),  # DCP2 at 1M: 3 planes
+        (4, 1, "auto", (1 << 21) + 8, 0),  # past the 3 planes' 19 bits
         (16, 1, "auto", 1 << 20, 192),
         (32, 1, "auto", 1 << 20, 0),  # the saturation mask holds 16 ranks
     ],
 )
 def test_local_topk_config_gating(dcp, pcp, backend, max_model_len, expected):
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+        index_planes,
+        planes_for_local_len,
+        set_index_planes,
+    )
+
+    planes = index_planes()
+    try:
+        _check_gating(dcp, pcp, backend, max_model_len, expected)
+        if expected:
+            local = -(-max_model_len // dcp)
+            assert index_planes() == planes_for_local_len(local)
+    finally:
+        set_index_planes(planes)
+
+
+def _check_gating(dcp, pcp, backend, max_model_len, expected):
     from types import SimpleNamespace
 
-    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
-        dcp_topk_merge_local_topk,
-    )
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import dcp_topk_merge_local_topk
 
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
@@ -165,26 +183,43 @@ def test_init_fails_closed(monkeypatch):
 # --- Packed layout ---------------------------------------------------------
 
 
-def test_pack_layout_bit_exact():
-    """The B' word layout, bit for bit, from a hand-computed reference."""
+@pytest.mark.parametrize("planes", [1, 2, 3])
+def test_pack_layout_bit_exact(planes):
+    """The B' word layout, bit for bit, from a hand-computed reference (with
+    `planes` bit planes: local ids up to 2**(16 + planes) - 1)."""
+    from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import (
+        index_planes,
+        packed_row_words,
+        set_index_planes,
+    )
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge.kernels import (
         dcp_topk_pack_indices,
     )
 
     n = 64
-    width = 140_000
+    width = 140_000 if planes == 1 else 1 << (16 + planes)
     scores = torch.tensor(
         [1.5, -1.5, 0.0, -0.0, float("inf"), float("-inf"), 3.0e-39, -2.0],
         dtype=torch.bfloat16,
     )
-    local = torch.tensor([0, 1, 65535, 65536, 70000, 131071, 5, 98304])
+    local = [0, 1, 65535, 65536, 70000, 131071, 5, 98304]
+    if planes > 1:
+        local[4], local[7] = 131072, width - 1  # bits 17 (and 18) set
+    local = torch.tensor(local)
     logits = torch.zeros((1, width), dtype=torch.bfloat16)
     logits[0, local] = scores
     idx = torch.full((1, n), -1, dtype=torch.int32)
     idx[0, : len(local)] = local.int()
     idx[0, 40] = 7  # a candidate after a gap; logits[7] = 0
-    out = torch.full((1, n + n // 32), 123, dtype=torch.int32, device="cuda")
-    dcp_topk_pack_indices(logits.cuda(), idx.cuda(), out)
+    old = index_planes()
+    set_index_planes(planes)
+    try:
+        words = packed_row_words(n)
+        assert words == n + planes * (n // 32)
+        out = torch.full((1, words), 123, dtype=torch.int32, device="cuda")
+        dcp_topk_pack_indices(logits.cuda(), idx.cuda(), out)
+    finally:
+        set_index_planes(old)
 
     def word(score_bits: int, loc: int) -> int:
         ordered = (
@@ -193,12 +228,13 @@ def test_pack_layout_bit_exact():
         return ((ordered << 16) | (0xFFFF - (loc & 0xFFFF))) & 0xFFFFFFFF
 
     bits = logits.view(torch.int16).int() & 0xFFFF
-    expected = [0] * (n + n // 32)
+    expected = [0] * words
     for j, loc in enumerate(idx[0].tolist()):
         if loc >= 0:
             expected[j] = word(int(bits[0, loc]), loc)
-            if loc >> 16:
-                expected[n + j // 32] |= 1 << (j % 32)
+            for p in range(planes):
+                if (loc >> (16 + p)) & 1:
+                    expected[n + p * (n // 32) + j // 32] |= 1 << (j % 32)
     got = [v & 0xFFFFFFFF for v in out[0].tolist()]
     assert got == expected
 

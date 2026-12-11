@@ -17,9 +17,27 @@ back-to-back launches over weights larger than L2, us:
 
 so up to 16 rows the warp split-K (many small co-resident CTAs keep the weight stream
 at HBM speed), up to 64 the cluster split-K and past it cuBLAS (the split-K tiles stop
-at 64 columns and re-read the weight per column tile)."""
+at 64 columns and re-read the weight per column tile).
+
+With VLLM_KIMI_K3_LOW_LATENCY_DECODE the TP8 KDA projection takes K7 (`WIDE_K7`) at
+the rows past SPLIT_K_ROWS where the decode step gains: 64-row weight tiles, every row
+in one token tile, no K split, the deepest ring, the weight TMA (L2 evict_first)
+issued before the PDL wait. One FP32 pass over K per output, rounded once: bitwise
+equal to cuBLAS in our checks. B300, back-to-back over weights larger than L2, us,
+cuBLAS / K7:
+
+  rows   66           72           84           96           102-112
+  KDA    19.2 / 17.2  20.5 / 16.8  19.3 / 17.7  19.3 / 17.9  17.6 / 18.4-18.8
+
+B300 TP8 x DCP8 K3.1 decode step (K5 verify, 120K context, same node), K7 vs cuBLAS:
+-1.5 / -0.9 / -0.8 / +0.3 % at 72 / 78 / 84 / 96 rows. In the layer the projection
+is ~3 us shorter at every row count, but from ~90 rows on the routed experts that
+follow take about as much longer (with evict_normal weight loads neither changes), so
+the table stops below 90 rows."""
 
 import torch
+
+import vllm.envs as envs
 
 from .projection import PreparedProjection
 from .warp_splitk import (
@@ -33,6 +51,16 @@ from .warp_splitk import (
 
 WARP_ROWS = 16  # warp split-K up to here
 SPLIT_K_ROWS = 64  # cluster split-K up to here; cuBLAS past it
+# [N, K] weight -> the rows past SPLIT_K_ROWS that take K7 (`k7_wide_tactic`).
+WIDE_K7 = {(6288, 7168): range(SPLIT_K_ROWS + 1, 89)}
+
+
+def k7_wide_tactic(m):
+    """K7 for `m` rows: 64-row weight tiles, one token tile, no K split, K tile 64."""
+    from .k7_bf import K7Tactic, k7_stages
+
+    n = -(-m // 8) * 8
+    return K7Tactic(64, n, 1, k7_stages(64, n, 1, 64, cap=16), 64)
 
 
 def warp_tactic(m, n, k, sms):
@@ -62,8 +90,9 @@ def warp_eligible(n, k):
 class DecodeProjection:
     """`out[M, N] = x[M, K] @ weight[N, K]^T` for each prepared M: warp split-K up
     to `WARP_ROWS`, the cluster split-K `policies` (M -> tactic) up to
-    `SPLIT_K_ROWS`, cuBLAS past it. `skinny`: an optional engine for the rows it
-    prepares (`run(x, out)` with `configs`)."""
+    `SPLIT_K_ROWS`, past it K7 at the `WIDE_K7` rows (low-latency decode), else
+    cuBLAS. `skinny`: an optional engine for the rows it prepares (`run(x, out)`
+    with `configs`)."""
 
     def __init__(self, weight, batches, policies, skinny=None):
         n, k = weight.shape
@@ -78,8 +107,15 @@ class DecodeProjection:
             for b in batches
             if b not in warp and b <= SPLIT_K_ROWS and b in policies
         }
+        wide = {}
+        if envs.VLLM_KIMI_K3_LOW_LATENCY_DECODE and packed:
+            rows = WIDE_K7.get((n, k), ())
+            wide = {b: k7_wide_tactic(b) for b in batches if b in rows}
         self.warp = PreparedWarpSplitK(weight, warp) if warp else None
         self.split = PreparedProjection(weight, split).prepare() if split else None
+        self.wide = None
+        if wide:
+            self.wide = PreparedProjection(weight, {}, k7_tactics=wide).prepare()
         self.kinds = {}
         for b in batches:
             if skinny is not None and b in skinny.configs:
@@ -90,6 +126,9 @@ class DecodeProjection:
             elif b in split:
                 assert self.split is not None
                 self.kinds[b], self.engines[b] = "split_k", self.split.run
+            elif b in wide:
+                assert self.wide is not None
+                self.kinds[b], self.engines[b] = "k7", self.wide.run
             else:
                 self.kinds[b], self.engines[b] = "cublas", self.cublas
 

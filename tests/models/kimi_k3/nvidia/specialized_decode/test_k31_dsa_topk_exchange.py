@@ -37,10 +37,16 @@ pytestmark = pytest.mark.skipif(
 TOPK, UNIT, ROW, Q = 2048, 64, 68, 5
 WORLD = 4
 REQUESTS = (1, 4, 12, 28, 62)
+# Long contexts (DCP4 at a 1M-token max_model_len): local indices past 2^17
+# need two B' bit planes (dcp_topk_merge.index_planes() == 2).
+LONG = {"on": False}
+LONG_REQUESTS = (1, 4, 12, 31)  # 155 rows: past the SM count (DeepSelect + pack)
 
 
 def _contexts(requests, world, n):
     base = [136_505, 32_773, 100, world * (n + 7), 2_050, 120_000]
+    if LONG["on"]:
+        base = [900_001, 600_017, 136_505, 32_773, 1_040_000, world * (n + 7)]
     return [base[r % len(base)] + 997 * (r // len(base)) for r in range(requests)]
 
 
@@ -132,7 +138,7 @@ def _check(group):
     device = torch.device("cuda", torch.accelerator.current_device_index())
     exchange = reserve(group.device_group, device, world, rank, 64 * Q, n)
     saturated = 0
-    for requests in REQUESTS:
+    for requests in LONG_REQUESTS if LONG["on"] else REQUESTS:
         saturated += _check_requests(group, exchange, n, requests)
         torch.distributed.barrier(group=group.cpu_group)
     assert saturated > 0, "no saturated row: the rescue round never ran"
@@ -277,6 +283,10 @@ def _check_requests(group, exchange, n, requests):
         _merge_local_select(fused, rows, logits, row_ends, merge_args(ref))
         torch.accelerator.synchronize()
         _same_logits(group, logits, row_ends, stock, ref, rows, max_local_len)
+    elif LONG["on"]:
+        # Long contexts: both paths against the exact top-K logits of the
+        # gathered local logits (independent of the B' encoding).
+        _same_logits(group, logits, row_ends, ref, ref, rows, max_local_len)
     assert fused.workspace is not None
     sat = (fused.workspace.sat_word[:rows] >> 16).ne(0)
 
@@ -338,7 +348,7 @@ def _check_requests(group, exchange, n, requests):
     return int(sat.sum())
 
 
-def run_worker(rank, world, init_method):
+def run_worker(rank, world, init_method, long=False):
     from types import SimpleNamespace
 
     from vllm.config import VllmConfig, set_current_vllm_config
@@ -351,6 +361,7 @@ def run_worker(rank, world, init_method):
     from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import init_dcp_topk_merge
 
     torch.accelerator.set_device_index(rank)
+    LONG["on"] = long
     config = VllmConfig()
     config.parallel_config.tensor_parallel_size = world
     config.parallel_config.decode_context_parallel_size = world
@@ -372,29 +383,39 @@ def run_worker(rank, world, init_method):
                 kernel_config=SimpleNamespace(
                     sparse_indexer_topk_backend="auto", enable_jit_warmup=False
                 ),
-                model_config=SimpleNamespace(max_model_len=world << 17),
+                model_config=SimpleNamespace(
+                    max_model_len=world << (18 if long else 17)
+                ),
                 scheduler_config=config.scheduler_config,
                 compilation_config=config.compilation_config,
-                speculative_config=SimpleNamespace(num_speculative_tokens=Q - 1),
+                speculative_config=SimpleNamespace(
+                    num_speculative_tokens=Q - 1, max_num_new_slots_for_drafting=0
+                ),
                 num_speculative_tokens=Q - 1,
             )
             assert init_dcp_topk_merge(gate, TOPK), "merge disabled"
+            from vllm.models.kimi_k3.nvidia.ops.dcp_topk_merge import index_planes
+
+            assert index_planes() == (2 if long else 1), index_planes()
             _check(get_dcp_group())
         finally:
             cleanup_dist_env_and_memory()
 
 
+@pytest.mark.parametrize("long", [False, True])
 @pytest.mark.skipif(torch.accelerator.device_count() < WORLD, reason="Need 4 GPUs.")
-def test_k31_dsa_topk_exchange_matches_stock():
+def test_k31_dsa_topk_exchange_matches_stock(long):
+    """`long`: contexts up to ~1.04M (DCP4 local indices past 2^17: two B' bit
+    planes), also checked against the exact top-K logits."""
     init_method = f"tcp://127.0.0.1:{get_open_port()}"
     ctx = mp.get_context("spawn")
     procs = [
-        ctx.Process(target=run_worker, args=(r, WORLD, init_method))
+        ctx.Process(target=run_worker, args=(r, WORLD, init_method, long))
         for r in range(WORLD)
     ]
     for p in procs:
         p.start()
-    deadline = time.monotonic() + 600
+    deadline = time.monotonic() + (1500 if long else 600)
     for p in procs:
         p.join(timeout=max(0.0, deadline - time.monotonic()))
     for p in procs:

@@ -828,6 +828,9 @@ FUSED_INDEXER_CASES = {
     "split_q8": ([524288], 8),
     "split_mixed": ([300000, 250000, 170000, 20000], 8),
     "split_1m": ([1040000], 5),
+    # q = 6 (DSpark k = 5 verify) runs the 2 x 2 epilogue (score_epilogue).
+    "q6_mixed": ([5000, 300, 90000, 33000, 260000], 6),
+    "q6_ties": ([50000, 30000, 4000], 6),
     # The step's last request is CUDA-graph padding: no metadata rows.
     "padded": ([40000, 3000, 0], 5),
     # Past 64 rows (the attention cores serve up to 320): R48 / R64 at q5.

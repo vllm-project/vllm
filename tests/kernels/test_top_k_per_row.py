@@ -2899,13 +2899,20 @@ def test_sparse_indexer_topk_backend_resolution() -> None:
             resolve("auto", k=512, num_rows=AUTO_COOPERATIVE_MAX_ROWS) == "cooperative"
         )
         assert resolve("auto", k=512, num_rows=8) == "cooperative"
-        # ...persistent past the row limit, even where DeepSelect would be
-        # applicable.
-        assert (
-            resolve("auto", k=512, num_rows=AUTO_COOPERATIVE_MAX_ROWS + 1)
-            == "persistent"
+        # ...past the row limit DeepSelect where it applies (BF16 logits), else
+        # persistent.
+        from vllm.model_executor.layers import indexer_topk as _itk
+
+        past = (
+            "deep_select"
+            if is_sm100
+            and _itk._HAS_DEEP_SELECT_C
+            and logits.dtype == torch.bfloat16
+            and _itk.is_deep_select_supported(logits, 512)
+            else "persistent"
         )
-        assert resolve("auto", k=512, num_rows=128) == "persistent"
+        assert resolve("auto", k=512, num_rows=AUTO_COOPERATIVE_MAX_ROWS + 1) == past
+        assert resolve("auto", k=512, num_rows=128) == past
         # 16B-aligned (cooperative TMA ok) but not DeepSelect-aligned: the
         # same row-limit logic applies.
         assert (
@@ -3175,17 +3182,29 @@ def test_sparse_indexer_resolved_persistent_bf16(
     ends = torch.full((rows, 1), width, dtype=torch.int32, device="cuda")
     output = torch.empty((rows, k), dtype=torch.int32, device="cuda")
     reference = torch.empty_like(output)
+    from vllm.model_executor.layers import indexer_topk as _itk
+
     selector = _make_topk(backend)
     resolved = selector.resolve_backend(logits, k, rows)
+    # "auto" past the cooperative row limit takes DeepSelect on BF16 logits
+    # where it applies, else persistent.
+    deep = (
+        backend == "auto"
+        and current_platform.is_device_capability_family(100)
+        and _itk._HAS_DEEP_SELECT_C
+        and _itk.is_deep_select_supported(logits, k)
+    )
     assert resolved == (
         "cooperative"
         if backend == "auto" and rows <= 64 and _has_cooperative_topk()
-        else "persistent"
+        else ("deep_select" if deep else "persistent")
     )
-    assert selector.resolve_backend(fp32, k, rows) == resolved
+    if resolved != "deep_select":
+        assert selector.resolve_backend(fp32, k, rows) == resolved
     takes_bf16 = selector.takes_bf16_logits(logits, k, rows)
     assert takes_bf16 == (
-        resolved == "cooperative" or current_platform.is_device_capability_family(100)
+        resolved in ("cooperative", "deep_select")
+        or current_platform.is_device_capability_family(100)
     )
     assert not selector.takes_bf16_logits(fp32, k, rows)
     assert not selector.takes_bf16_logits(logits[:, ::2], k, rows)

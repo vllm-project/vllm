@@ -159,31 +159,6 @@ class LatentMoERunner(MoERunner):
                     op.contract.max_num_tokens,
                 )
 
-    def _get_zero_residual(
-        self,
-        hidden_states: torch.Tensor,
-        max_token_num: int,
-    ) -> torch.Tensor:
-        """Read-only zero `residual_in` for the fused AR+RMSNorm kernel.
-
-        flashinfer requires a residual buffer even when there is no residual to
-        add.
-        """
-        buf = getattr(self, "_zero_residual", None)
-        if buf is None:
-            buf = torch.zeros(
-                max_token_num * hidden_states.shape[-1],
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
-            )
-            self._zero_residual = buf
-
-        assert buf.dtype == hidden_states.dtype
-        assert buf.device == hidden_states.device
-        assert hidden_states.numel() <= buf.numel()
-
-        return buf[: hidden_states.numel()].view_as(hidden_states)
-
     def _use_fused_path(self) -> bool:
         # The fused path merges the latent and shared reductions into one
         # all-reduce, so it needs actual TP parallelism, a shared expert (to
@@ -406,6 +381,7 @@ class LatentMoERunner(MoERunner):
             _can_use_flashinfer,
             flashinfer_trtllm_fused_allreduce_norm,
         )
+        from vllm.models.common.ops.fused_allreduce_rms_norm import _zero_residual
 
         if self.moe_config.tp_size == 1:
             return norm(hidden_states)
@@ -418,10 +394,15 @@ class LatentMoERunner(MoERunner):
                 norm_out = torch.empty_like(hidden_states)
                 # With norm_out provided, the kernel writes the new residual
                 # (all_reduce(hidden_states) + residual) into the hidden_states
-                # buffer and the normalized result into norm_out.
+                # buffer and the normalized result into norm_out. The kernel
+                # needs a residual even with none to add: a read-only zero
+                # buffer shared by all layers (not one per layer). Its key has
+                # no TP size, so check it covers this batch.
+                zero_residual = _zero_residual(hidden_states, max_token_num)
+                assert zero_residual.shape == hidden_states.shape
                 flashinfer_trtllm_fused_allreduce_norm(
                     allreduce_in=hidden_states,
-                    residual=self._get_zero_residual(hidden_states, max_token_num),
+                    residual=zero_residual,
                     rms_gamma=norm.weight,
                     rms_eps=norm.variance_epsilon,
                     world_size=self.moe_config.tp_size,
