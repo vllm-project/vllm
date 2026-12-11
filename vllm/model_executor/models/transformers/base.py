@@ -1239,7 +1239,8 @@ class Base(
 
     def _record_layer_output(self, module, args, output) -> None:
         hidden_states = output[0] if isinstance(output, tuple) else output
-        self._aux_hidden_states.append(hidden_states)
+        # Later fused layers can update the same storage in place.
+        self._aux_hidden_states.append(hidden_states.clone())
 
     def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
         num_layers = self.text_config.num_hidden_layers
