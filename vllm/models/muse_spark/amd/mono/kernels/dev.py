@@ -297,12 +297,13 @@ TIMEOUT_TICKS = 2 * 100_000_000  # 2 s at 100 MHz
 
 
 @traced
-def _spin_bounded(load_all, pending, health, region_id, index, tag):
+def _spin_bounded(load_all, pending, health, region_id, index, tag, v0=None):
     """Re-load until `pending` clears or TIMEOUT_TICKS pass; on a timeout the
     CTA's first record goes to `health` (word 0 = sticky FAILED, words
-    8 + 8 bid .. = record) and later waits of this launch exit at once."""
+    8 + 8 bid .. = record) and later waits of this launch exit at once.
+    `v0`: words already loaded (mb_issue), checked before the first re-load."""
     t0 = memrealtime()
-    v = load_all()
+    v = load_all() if v0 is None else v0
     late = fx.Int32(0)
     failed = ld_i32(health, 0, CM_DEV)
     while pending(v) & (late == 0) & (failed == 0):
@@ -359,38 +360,49 @@ def mb_put2(tag, base, i, w0, w1):
     )
 
 
-def mb_poll(tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV):
+def _mb_load(specs, oks, cm):
+    """One load of every spec's pairs (see mb_poll)."""
+    words = []
+    for si, (b, i, n) in enumerate(specs):
+        idx = fx.Int32(i) * 2
+        if oks is not None:
+            idx = oks[si].select(idx, fx.Int32(OOB_DW))
+        w = fx.Vector(
+            bo.buffer_load(
+                rsrc(b, OOB_BOUND),
+                idx,
+                vec_width=2 * n,
+                dtype=T.i32,
+                cache_modifier=cm,
+            )
+        )
+        words += [w[e] for e in range(2 * n)]
+    return fx.Vector.from_elements(words, fx.Int32)
+
+
+def mb_issue(specs, oks=None, cm=CM_DEV):
+    """Issue mb_poll's first load of `specs` (at most one batch) without
+    waiting; pass the result to mb_poll(pre=...) with the same specs and
+    `oks`, so the round trip overlaps the work issued in between."""
+    assert len(specs) <= 16, len(specs)
+    return _mb_load(specs, oks, cm)
+
+
+def mb_poll(tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV, pre=None):
     """[(base, pair index, npairs in {1, 2})] -> value words, all re-loaded
     together until every tag matches (one round trip after the last lands).
     `oks` (optional, one traced bool a spec): a false spec is not loaded (an
     out-of-range buffer offset, no memory access), returns zeros, and is not
-    waited for."""
+    waited for. `pre`: the words of an earlier mb_issue of the same specs."""
     if len(specs) == 0:
         return []
     if len(specs) > batch:
+        assert pre is None
         o1 = None if oks is None else oks[:batch]
         o2 = None if oks is None else oks[batch:]
         return mb_poll(tag, health, specs[:batch], region_id, batch, o1, cm) + mb_poll(
             tag, health, specs[batch:], region_id, batch, o2, cm
         )
-
-    def load_all():
-        words = []
-        for si, (b, i, n) in enumerate(specs):
-            idx = fx.Int32(i) * 2
-            if oks is not None:
-                idx = oks[si].select(idx, fx.Int32(OOB_DW))
-            w = fx.Vector(
-                bo.buffer_load(
-                    rsrc(b, OOB_BOUND),
-                    idx,
-                    vec_width=2 * n,
-                    dtype=T.i32,
-                    cache_modifier=cm,
-                )
-            )
-            words += [w[e] for e in range(2 * n)]
-        return fx.Vector.from_elements(words, fx.Int32)
 
     def pending(v):
         bad = None
@@ -404,7 +416,15 @@ def mb_poll(tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV):
             e += 2 * n
         return bad
 
-    v = _spin_bounded(load_all, pending, health, region_id, specs[0][1], tag)
+    v = _spin_bounded(
+        lambda: _mb_load(specs, oks, cm),
+        pending,
+        health,
+        region_id,
+        specs[0][1],
+        tag,
+        pre,
+    )
     outs, e = [], 0
     for _, _, n in specs:
         outs.append([v[e + 2 * q] for q in range(n)])
