@@ -347,6 +347,54 @@ def test_chat_template_validation_for_happy_paths(serve_parser):
     validate_parsed_serve_args(args)
 
 
+def test_engine_snapshot_cli_args(serve_parser, monkeypatch):
+    assert serve_parser.parse_args(args=[]).engine_snapshot_dir is None
+
+    monkeypatch.setattr("vllm.envs.VLLM_SERVER_DEV_MODE", False)
+    args = serve_parser.parse_args(args=["--engine-snapshot-dir", "/tmp/snaps"])
+    args.subparser = "serve"
+    with pytest.raises(ValueError, match="VLLM_SERVER_DEV_MODE=1"):
+        validate_parsed_serve_args(args)
+
+    monkeypatch.setattr("vllm.envs.VLLM_SERVER_DEV_MODE", True)
+    monkeypatch.setattr("vllm.envs.VLLM_USE_RUST_FRONTEND", False)
+    validate_parsed_serve_args(args)
+
+    # `auto` (None) is resolved to Python by frontend_selection.py.
+    monkeypatch.setattr("vllm.envs.VLLM_USE_RUST_FRONTEND", None)
+    validate_parsed_serve_args(args)
+
+    monkeypatch.setattr("vllm.envs.VLLM_USE_RUST_FRONTEND", True)
+    with pytest.raises(ValueError, match="Python frontend"):
+        validate_parsed_serve_args(args)
+    monkeypatch.setattr("vllm.envs.VLLM_USE_RUST_FRONTEND", False)
+
+    empty = serve_parser.parse_args(args=["--engine-snapshot-dir", "   "])
+    empty.subparser = "serve"
+    with pytest.raises(ValueError, match="must not be empty"):
+        validate_parsed_serve_args(empty)
+
+    args.subparser = None
+    validate_parsed_serve_args(args)
+
+    args.subparser = "launch"
+    with pytest.raises(ValueError, match="vllm serve"):
+        validate_parsed_serve_args(args)
+
+    for bad_flag in (
+        ["--headless"],
+        ["--data-parallel-size", "2"],
+        ["--api-server-count", "0"],
+        ["--api-server-count", "2"],
+    ):
+        bad = serve_parser.parse_args(
+            args=["--engine-snapshot-dir", "/tmp/snaps", *bad_flag]
+        )
+        bad.subparser = "serve"
+        with pytest.raises(ValueError, match="single Python API server"):
+            validate_parsed_serve_args(bad)
+
+
 def test_chat_template_validation_for_sad_paths(serve_parser):
     """Ensure validation fails if the chat template doesn't exist."""
     args = serve_parser.parse_args(args=["--chat-template", "does/not/exist"])

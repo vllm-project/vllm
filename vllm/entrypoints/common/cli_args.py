@@ -248,6 +248,9 @@ class BaseFrontendArgs:
     disable the limit.
     Currently enforced on standard template rendering paths
     in the Python frontend (GPT-OSS Harmony rendering is not yet covered)."""
+    engine_snapshot_dir: str | None = None
+    """Enable launcher-managed EngineCore snapshots for Sleep Mode level 3
+    and store active snapshot state in this directory."""
 
     @classmethod
     def _customize_cli_kwargs(
@@ -577,6 +580,31 @@ def validate_parsed_serve_args(args: argparse.Namespace):
     # LaunchSubcommandBase.add_cli_args), so its args are serve args as well.
     if hasattr(args, "subparser") and args.subparser not in ("serve", "launch"):
         return
+
+    if (snapshot_dir := getattr(args, "engine_snapshot_dir", None)) is not None:
+        if not snapshot_dir.strip():
+            raise ValueError("--engine-snapshot-dir must not be empty")
+        if not envs.VLLM_SERVER_DEV_MODE:
+            raise ValueError("--engine-snapshot-dir requires VLLM_SERVER_DEV_MODE=1")
+        if getattr(args, "subparser", None) not in (None, "serve"):
+            raise ValueError("--engine-snapshot-dir is only supported by vllm serve")
+        if envs.VLLM_USE_RUST_FRONTEND is True:
+            raise ValueError("--engine-snapshot-dir requires the Python frontend")
+        if (
+            getattr(args, "headless", False)
+            or getattr(args, "grpc", False)
+            or getattr(args, "data_parallel_multi_port_external_lb", False)
+            or getattr(args, "data_parallel_size", 1) != 1
+            or (
+                getattr(args, "api_server_count", None) is not None
+                and args.api_server_count != 1
+            )
+        ):
+            raise ValueError(
+                "--engine-snapshot-dir requires a single Python API server and "
+                "does not support --headless, --grpc, --data-parallel-size > 1, "
+                "or --data-parallel-multi-port-external-lb"
+            )
 
     # Ensure that the chat template is valid; raises if it likely isn't
     validate_chat_template(args.chat_template)

@@ -38,6 +38,8 @@ from vllm.v1.utils import _SubprocessWrapper, get_engine_client_zmq_addr, shutdo
 if TYPE_CHECKING:
     from ray.util.placement_group import PlacementGroup
 
+    from vllm.v1.engine.snapshot_io import SnapshotProcessHandoff
+
 logger = init_logger(__name__)
 
 STARTUP_POLL_PERIOD_MS = 10000
@@ -276,6 +278,7 @@ class CoreEngineProcManager:
         collect_stats: bool,
         client_handshake_address: str | None = None,
         tensor_queue: Queue | None = None,
+        enable_engine_snapshot: bool = False,
     ):
         self._request_shutdown_timeout = vllm_config.shutdown_timeout
         context = get_mp_context()
@@ -290,6 +293,8 @@ class CoreEngineProcManager:
 
         if client_handshake_address:
             common_kwargs["client_handshake_address"] = client_handshake_address
+        if enable_engine_snapshot:
+            common_kwargs["enable_engine_snapshot"] = True
 
         is_dp = vllm_config.parallel_config.data_parallel_size > 1
 
@@ -316,6 +321,11 @@ class CoreEngineProcManager:
         self.manager_stopped = threading.Event()
         self.failed_proc_name: str | None = None
         self._coord_store: object | None = None
+        self.snapshot_handoff: SnapshotProcessHandoff | None = None
+        if enable_engine_snapshot:
+            from vllm.v1.engine import snapshot_io
+
+            self.snapshot_handoff = snapshot_io.SnapshotProcessHandoff(self)
 
         # All ranks share this config object: capture the user-provided
         # --device-ids list before the per-rank shard overwrites it. Mutating
@@ -339,20 +349,27 @@ class CoreEngineProcManager:
                             vllm_config, local_dp_rank, user_assigned_gpu_ids
                         )
 
-                    with numa_utils.configure_subprocess(
-                        # EngineCore itself does not have a TP/PP-local rank.
-                        # set_assigned_physical_gpu_ids_for_dp_rank() populates
-                        # the logical-to-physical mapping for this DP
-                        # shard, so local_rank=0 means "the first local GPU in
-                        # this shard". The actual TP/PP worker processes spawned
-                        # by the executor are bound separately with their own
-                        # local_rank values.
-                        vllm_config,
-                        local_rank=0,
-                        dp_local_rank=local_dp_rank,
-                        process_kind="EngineCore",
+                    with (
+                        numa_utils.configure_subprocess(
+                            # EngineCore itself does not have a TP/PP-local rank.
+                            # set_assigned_physical_gpu_ids_for_dp_rank() populates
+                            # the logical-to-physical mapping for this DP
+                            # shard, so local_rank=0 means "the first local GPU in
+                            # this shard". The actual TP/PP worker processes spawned
+                            # by the executor are bound separately with their own
+                            # local_rank values.
+                            vllm_config,
+                            local_rank=0,
+                            dp_local_rank=local_dp_rank,
+                            process_kind="EngineCore",
+                        ),
+                        snapshot_io.block_snapshot_signal()
+                        if enable_engine_snapshot
+                        else contextlib.nullcontext(),
                     ):
                         proc.start()
+            if self.snapshot_handoff is not None:
+                self.snapshot_handoff.adopt_initial_processes()
         finally:
             # Kill other procs if not all are running.
             if self.finished_procs():
@@ -361,6 +378,8 @@ class CoreEngineProcManager:
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown engine core processes with configurable timeout."""
         self.manager_stopped.set()
+        if self.snapshot_handoff is not None:
+            self.snapshot_handoff.notify_stop()
         if self._finalizer.detach() is not None:
             process_timeout = get_engine_process_shutdown_timeout(
                 self._request_shutdown_timeout, timeout
@@ -371,10 +390,20 @@ class CoreEngineProcManager:
                     "cleanup grace after immediate request abort",
                     process_timeout,
                 )
-            shutdown(self.processes, timeout=process_timeout)
+            procs = (
+                self.snapshot_handoff.processes_snapshot()
+                if self.snapshot_handoff is not None
+                else self.processes
+            )
+            shutdown(procs, timeout=process_timeout)
+            if self.snapshot_handoff is not None:
+                self.snapshot_handoff.mark_shutdown_complete()
 
     def monitor_engine_liveness(self) -> None:
         """Monitor engine core process liveness."""
+        if self.snapshot_handoff is not None:
+            self.snapshot_handoff.monitor_liveness()
+            return
         sentinel_to_proc = {proc.sentinel: proc for proc in self.processes}
         sentinels = set(sentinel_to_proc.keys())
 
@@ -391,10 +420,14 @@ class CoreEngineProcManager:
         self.shutdown()
 
     def sentinels(self) -> list:
+        if self.snapshot_handoff is not None:
+            return self.snapshot_handoff.sentinels()
         return [proc.sentinel for proc in self.processes]
 
     def finished_procs(self) -> dict[str, int]:
         """Returns dict of proc name -> exit code for any finished procs."""
+        if self.snapshot_handoff is not None:
+            return self.snapshot_handoff.finished_procs()
         return {
             proc.name: proc.exitcode
             for proc in self.processes
@@ -1231,6 +1264,7 @@ def launch_core_engines(
     executor_class: type[Executor],
     collect_stats: bool,
     addresses: EngineZmqAddresses,
+    enable_engine_snapshot: bool = False,
 ) -> Generator[CoreEngineLaunch]:
     """Launch engine and DP coordinator processes as needed."""
     parallel_config = vllm_config.parallel_config
@@ -1402,6 +1436,7 @@ def launch_core_engines(
                 start_index=dp_rank,
                 local_start_index=local_start_index or 0,
                 tensor_queue=tensor_queue,
+                enable_engine_snapshot=enable_engine_snapshot,
             )
         else:
             local_engine_manager = None

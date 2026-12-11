@@ -124,6 +124,13 @@ def stub(monkeypatch):
         ),
         (
             "auto",
+            ["--engine-snapshot-dir", "/tmp/snaps"],
+            TEXT,
+            "unreached",
+            FrontendDecision("python", "auto", "engine-snapshot"),
+        ),
+        (
+            "auto",
             [],
             POOLING,
             "unreached",

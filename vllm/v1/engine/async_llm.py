@@ -121,6 +121,7 @@ class AsyncLLM(EngineClient):
         client_count: int = 1,
         client_index: int = 0,
         profiler: TorchProfilerWrapper | None = None,
+        enable_engine_snapshot: bool = False,
     ) -> None:
         """Create an AsyncLLM.
 
@@ -143,6 +144,8 @@ class AsyncLLM(EngineClient):
                 PLEASE BE AWARE THAT STAT LOGGER IS NOT STABLE
                 IN V1, AND ITS BASE CLASS INTERFACE MIGHT CHANGE.
             profiler: Torch profiler wrapper used to trace the frontend.
+            enable_engine_snapshot: Whether to enable level-3 EngineCore
+                snapshot I/O and process handoff hooks.
 
         Returns:
             None
@@ -213,7 +216,9 @@ class AsyncLLM(EngineClient):
             client_count=client_count,
             client_index=client_index,
             renderer=renderer,
+            enable_engine_snapshot=enable_engine_snapshot,
         )
+        self._snapshot_controller: Any = None
         self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
 
         # Loggers.
@@ -279,6 +284,7 @@ class AsyncLLM(EngineClient):
         client_addresses: dict[str, Any] | None = None,
         client_count: int = 1,
         client_index: int = 0,
+        enable_engine_snapshot: bool = False,
     ) -> "AsyncLLM":
         # Create the LLMEngine.
         return cls(
@@ -293,6 +299,7 @@ class AsyncLLM(EngineClient):
             client_addresses=client_addresses,
             client_count=client_count,
             client_index=client_index,
+            enable_engine_snapshot=enable_engine_snapshot,
         )
 
     @classmethod
@@ -324,6 +331,9 @@ class AsyncLLM(EngineClient):
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown, cleaning up the background proc and IPC."""
+        if controller := getattr(self, "_snapshot_controller", None):
+            controller.close()
+
         shutdown_prometheus()
 
         if renderer := getattr(self, "renderer", None):

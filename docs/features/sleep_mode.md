@@ -18,7 +18,7 @@ Key benefits:
 
 ## Sleep levels
 
-Level 1 sleep will offload the model weights and discard the KV cache. The content of KV cache is forgotten. Level 1 sleep is good for sleeping and waking up the engine to run the same model again. The model weights are backed up in CPU memory. Please make sure there's enough CPU memory to store the model weights. Level 2 sleep will discard the model parameters and the KV cache, and back up the rest of what the model allocated on the GPU while loading, like rope scaling tensors, in CPU memory. The content of the parameters and KV cache is forgotten. Level 2 sleep is good for sleeping and waking up the engine to update the model's weights, where the previous weights are not needed, e.g. RLHF weight update. Level 2 sleep is also useful when there is not enough CPU memory to back up the model weights, e.g. when a colocated trainer already uses CPU memory for offloading its own state; since the parameters are not backed up, restore them after waking up with `collective_rpc("reload_weights")`.
+Level 1 sleep will offload the model weights and discard the KV cache. The content of KV cache is forgotten. Level 1 sleep is good for sleeping and waking up the engine to run the same model again. The model weights are backed up in CPU memory. Please make sure there's enough CPU memory to store the model weights. Level 2 sleep will discard the model parameters and the KV cache, and back up the rest of what the model allocated on the GPU while loading, like rope scaling tensors, in CPU memory. The content of the parameters and KV cache is forgotten. Level 2 sleep is good for sleeping and waking up the engine to update the model's weights, where the previous weights are not needed, e.g. RLHF weight update. Level 2 sleep is also useful when there is not enough CPU memory to back up the model weights, e.g. when a colocated trainer already uses CPU memory for offloading its own state; since the parameters are not backed up, restore them after waking up with `collective_rpc("reload_weights")`. For experimental CRIU/CUDA EngineCore hibernation that releases host and GPU process state while keeping the API server running, see [Engine snapshots (level 3)](#engine-snapshots-level-3).
 
 ### What level 2 keeps
 
@@ -293,13 +293,68 @@ curl -X POST 'http://localhost:8000/release_kv_cache_memory'
 curl -X POST 'http://localhost:8000/wake_up?tags=kv_cache'
 ```
 
+#### Engine snapshots (level 3)
+
+Level 3 uses an in-process controller in the API server to checkpoint and
+restore the EngineCore subprocess without a cold restart. Pass
+`--engine-snapshot-dir` to `vllm serve` to enable it. This is an experimental,
+development-only path (`VLLM_SERVER_DEV_MODE=1`) on Linux x86\_64 with
+`pidfd_open`/`pidfd_send_signal` and CUDA, and requires:
+
+- the Python frontend with one API server (no `--headless`, `--grpc`,
+  `--data-parallel-size > 1`, or `--data-parallel-multi-port-external-lb`),
+- `--enable-sleep-mode`, `VLLM_WORKER_MULTIPROC_METHOD=spawn`,
+  `VLLM_ENABLE_V1_MULTIPROCESSING=1`, a single-node `UniProcExecutor`, and all
+  parallel sizes set to 1,
+- none of `--checkpoint-prepare-on-startup`, `--kv-transfer-config`,
+  `--kv-events-config`, `--otlp-traces-endpoint`, `--enable-fault-tolerance`,
+  `--enable-elastic-ep`, `--data-parallel-backend=ray`, or
+  `mm_tensor_ipc="torch_shm"`,
+- `criu`, `cuda-checkpoint`, and `nvidia-smi` on `PATH`, `CRIU_CUDA_PLUGIN_DIR`
+  containing `cuda_plugin.so`, and root or passwordless `sudo` permissions for
+  CRIU,
+- an empty, private (non-symlink) `--engine-snapshot-dir`, and pre-downloaded
+  model weights (`HF_HUB_OFFLINE=1`) so the engine does not keep established
+  HTTPS connections open during CRIU dump. `NCCL_IB_DISABLE=1` is defaulted in
+  the EngineCore subprocess to avoid open InfiniBand devices.
+
+```bash
+VLLM_SERVER_DEV_MODE=1 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+HF_HUB_OFFLINE=1 \
+CRIU_CUDA_PLUGIN_DIR=/usr/lib/criu \
+  vllm serve Qwen/Qwen3-0.6B \
+  --enable-sleep-mode \
+  --engine-snapshot-dir=/snapshots \
+  --port 8000
+```
+
+Level 3 uses the checkpoint prepare/restore path to release weights, KV cache,
+and communicator state before CRIU capture, and reloads weights and KV cache on
+wake. Consumed snapshot directories are removed after wake or launcher
+shutdown. Before capture the engine redirects stdout/stderr to `/dev/null` so
+CRIU does not encounter external log sockets; post-wake EngineCore logs are not
+reattached to the launcher.
+
+Use `POST /sleep?level=3&mode=wait` (or `mode=abort`) on an idle engine to
+hibernate the EngineCore (returns `409` if requests are active), and
+`POST /wake_up` to restore it. `/health` stays `200` as a liveness probe while
+hibernated and returns `503` if the snapshot enters `FAILED`; use
+`GET /snapshot/ready` for serving readiness and `GET /snapshot/status` to
+inspect the snapshot state. Keep the snapshot directory on a local,
+access-controlled filesystem and do not expose these development endpoints on a
+production network.
+
 #### HTTP endpoints
 
-- `POST /sleep?level=1` — Put the model to sleep (`level=1`). `reset_connector=false` keeps the KV connector's cache.
+- `POST /sleep?level=1` — Put the model to sleep (`level=1`). `reset_connector=false` keeps the KV connector's cache.
+- `POST /sleep?level=3&mode=wait` — Capture an EngineCore snapshot (experimental, requires `--engine-snapshot-dir`).
 - `POST /release_kv_cache_memory` — Discard KV cache memory after a completed pause, while all executor memory is resident. `reset_connector=false` keeps the KV connector's cache.
-- `POST /wake_up` — Wake up the model. Supports optional `tags` query parameters for partial wake-up (e.g., `?tags=weights`).
+- `POST /wake_up` — Wake up the model. Supports optional `tags` query parameters for partial wake-up (e.g., `?tags=weights`; not supported when waking from level 3).
 - `POST /collective_rpc` — Perform a collective remote procedure call (RPC).
-- `GET /is_sleeping` — Check if the model is sleeping.
+- `GET /is_sleeping` — Check if the model is sleeping.
+- `GET /snapshot/status` — Report the EngineCore snapshot state (registered when `--engine-snapshot-dir` is set).
+- `GET /snapshot/ready` — Serving readiness for the snapshot path: 200 only when accepting traffic, snapshot state is `READY`, and the engine is healthy; 503 otherwise (registered when `--engine-snapshot-dir` is set).
 
 !!! note
     These endpoints are only available when passing `VLLM_SERVER_DEV_MODE=1`.
