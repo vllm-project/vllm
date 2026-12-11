@@ -84,13 +84,9 @@ from vllm.logger import init_logger
 from vllm.renderers import (
     ChatParams,
     TokenizeParams,
-    map_reasoning_effort,
     merge_kwargs,
 )
-from vllm.renderers.chat_utils import (
-    ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
-)
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.sampling_params import (
     RequestOutputKind,
     SamplingParams,
@@ -742,46 +738,27 @@ class ResponsesRequest(OpenAIBaseModel):
     def _validate_top_logprobs(cls, value: object) -> object:
         return validate_integer_input(value, "top_logprobs")
 
-    def build_chat_params(
-        self,
-        default_template: str | None,
-        default_template_content_format: ChatTemplateContentFormatOption,
-        reasoning_effort_map: dict[str, str] | None = None,
-    ) -> ChatParams:
+    def build_chat_params(self) -> ChatParams:
         from .utils import should_continue_final_message
 
         # Check if we should continue the final message (partial completion)
         # This enables Anthropic-style partial message completion where the
         # user provides an incomplete assistant message to continue from.
         continue_final = should_continue_final_message(self.input)
-
         reasoning = self.reasoning
-        reasoning_effort = map_reasoning_effort(
-            None if reasoning is None else reasoning.effort, reasoning_effort_map
-        )
 
         extra_kwargs: dict[str, Any] = dict(
             add_generation_prompt=not continue_final,
             continue_final_message=continue_final,
-            reasoning_effort=reasoning_effort,
         )
 
-        # When reasoning is requested, activate thinking for models whose
-        # chat templates require explicit opt-in (e.g., Gemma4 defaults
-        # enable_thinking to false). For templates that don't declare the
-        # variable, resolve_chat_template_kwargs filters it out harmlessly.
-        user_kwargs = self.chat_template_kwargs or {}
-        if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
-
         return ChatParams(
-            chat_template=default_template,
-            chat_template_content_format=default_template_content_format,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
             media_io_kwargs=self.media_io_kwargs,
+            reasoning_effort=reasoning.effort if reasoning is not None else None,
             tool_choice=self.tool_choice if self.tools else None,
             parallel_tool_calls=self.parallel_tool_calls is not False,
         )
