@@ -106,6 +106,11 @@ the proxy forwards the layout and P's KV parameters to D without EC
 parameters. D only needs a KV connector. Use dynamic registration to
 advertise P's control address when using Mooncake EC with separate P and D.
 
+With a KV-only decoder, end the prompt with a token that does not need a
+media embedding. Decode recomputes the last prompt token even after a full KV
+hit. For prompt logprobs or requests that skip prefix-cache reads, use E+PD so
+the worker recomputing the prompt can load the embeddings.
+
 To distribute media in one request across multiple E instances, set the
 corresponding `--image-fanout-token-id`, `--audio-fanout-token-id`, or
 `--video-fanout-token-id` to the model's unexpanded marker ID. For example,

@@ -327,16 +327,42 @@ class GenerateRequest(BaseModel):
     def _require_transfer_for_metadata_only(self) -> "GenerateRequest":
         features = self.features
         if (
-            self._metadata_only_requires_transfer
-            and features is not None
-            and not self.ec_transfer_params
-            and (self.kv_transfer_params or {}).get("do_remote_prefill") is not True
-            and features.metadata_only_indices()
+            not self._metadata_only_requires_transfer
+            or features is None
+            or self.ec_transfer_params
         ):
+            return self
+        metadata_only = features.metadata_only_indices()
+        if not metadata_only:
+            return self
+        if (self.kv_transfer_params or {}).get("do_remote_prefill") is not True:
             raise ValueError(
                 "metadata-only multimodal items require ec_transfer_params "
                 "or kv_transfer_params with do_remote_prefill=true"
             )
+        sampling = self.sampling_params
+        if (
+            sampling.prompt_logprobs is not None
+            or sampling.prompt_logprob_token_ids is not None
+            or sampling.skip_reading_prefix_cache
+        ):
+            raise ValueError(
+                "Metadata-only remote prefill requires reading transferred KV. "
+                "Prompt scoring and skip_reading_prefix_cache require media "
+                "inputs or an EC consumer."
+            )
+        # Decode recomputes the last prompt token even with a full KV hit.
+        for modality, indices in metadata_only.items():
+            for index in indices:
+                span = features.mm_placeholders[modality][index]
+                if span.offset + span.length == len(self.token_ids) and (
+                    span.is_embed is None or span.is_embed[-1]
+                ):
+                    raise ValueError(
+                        "Metadata-only remote prefill cannot end on a media "
+                        "embedding token. Decode needs media inputs or an EC "
+                        "consumer to recompute that token."
+                    )
         return self
 
     sampling_params: SamplingParams

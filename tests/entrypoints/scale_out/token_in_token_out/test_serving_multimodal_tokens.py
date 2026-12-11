@@ -150,7 +150,15 @@ async def test_generate_rejects_untrusted_raw_media_options(client, field, value
 
 
 @pytest.mark.asyncio
-async def test_metadata_only_remote_prefill_requires_kv_consumer(client, test_image):
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("default", "KV consumer"),
+        ("prompt-logprobs", "requires reading transferred KV"),
+        ("terminal-embedding", "cannot end on a media embedding token"),
+    ],
+)
+async def test_metadata_only_remote_prefill_validation(client, test_image, case, error):
     render_resp = await client.post(
         RENDER_ENDPOINT,
         json={
@@ -172,15 +180,21 @@ async def test_metadata_only_remote_prefill_requires_kv_consumer(client, test_im
         },
     )
     render_resp.raise_for_status()
+    payload = render_resp.json()
+    if case == "prompt-logprobs":
+        payload["sampling_params"]["prompt_logprobs"] = 1
+    elif case == "terminal-embedding":
+        (image,) = payload["features"]["mm_placeholders"]["image"]
+        payload["token_ids"] = payload["token_ids"][: image["offset"] + image["length"]]
     response = await client.post(
         GEN_ENDPOINT,
         json={
-            **render_resp.json(),
+            **payload,
             "kv_transfer_params": {"do_remote_prefill": True},
         },
     )
     assert response.status_code == 400
-    assert "KV consumer" in response.json()["error"]["message"]
+    assert error in response.json()["error"]["message"]
 
 
 @pytest.mark.asyncio

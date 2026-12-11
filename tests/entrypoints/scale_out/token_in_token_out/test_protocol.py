@@ -208,6 +208,49 @@ def test_tensor_reference_with_metadata_does_not_require_ec():
 
 
 @pytest.mark.parametrize(
+    ("is_embed", "sampling", "error"),
+    [
+        ([True, False], {}, None),
+        (None, {}, "cannot end on a media embedding token"),
+        ([True, True], {}, "cannot end on a media embedding token"),
+        ([True, False], {"prompt_logprobs": 0}, "requires reading transferred KV"),
+        (
+            [True, False],
+            {"prompt_logprob_token_ids": [[1]], "skip_reading_prefix_cache": False},
+            "requires reading transferred KV",
+        ),
+        (
+            [True, False],
+            {"skip_reading_prefix_cache": True},
+            "requires reading transferred KV",
+        ),
+    ],
+)
+def test_kv_only_metadata_rejects_recomputing_media_embeddings(
+    is_embed, sampling, error
+):
+    payload = {
+        "token_ids": [1, 2, 3],
+        "features": {
+            "mm_hashes": {"image": ["image-0"]},
+            "mm_placeholders": {
+                "image": [{"offset": 1, "length": 2, "is_embed": is_embed}],
+            },
+            "mm_metadata": {"image": ["encoded-metadata"]},
+        },
+        "sampling_params": sampling,
+        "kv_transfer_params": {"do_remote_prefill": True},
+    }
+    if error is not None:
+        with pytest.raises(ValidationError, match=error):
+            GenerateRequest.model_validate(payload)
+    else:
+        request = GenerateRequest.model_validate(payload)
+        assert request.features is not None
+        assert request.features.mm_placeholders["image"][0].is_embed == [True, False]
+
+
+@pytest.mark.parametrize(
     ("features", "match"),
     [
         ({"kwargs_refs": {"video": [_s3_ref()]}}, "same modalities"),
