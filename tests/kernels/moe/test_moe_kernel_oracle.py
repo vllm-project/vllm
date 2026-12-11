@@ -1228,6 +1228,10 @@ def test_nvfp4_uncalibrated_activation_scales_refused_when_strict(
         )
     assert f"'{_NVFP4_LAYER}'" in str(excinfo.value)
     assert "w13 of expert ids [1]; w2 of expert ids [1]" in str(excinfo.value)
+    # A fully calibrated layer still converts under strict mode.
+    _convert_nvfp4_activation_scales(
+        NvFp4MoeBackend.EMULATION, [[1.0, 2.0], [3.0, 4.0]], [1.0, 2.0]
+    )
 
 
 @pytest.mark.parametrize(
