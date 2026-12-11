@@ -337,6 +337,22 @@ mod tests {
     }
 
     #[test]
+    fn ec_transfer_params_do_not_require_kv_transfer_params() {
+        let ec = json!({"do_remote_encode": true});
+        let mut request = base_request();
+        request.sampling_params.extra_args = Some(HashMap::from([(
+            "ec_transfer_params".to_owned(),
+            ec.clone(),
+        )]));
+
+        let grpc = to_grpc_request(Uuid::nil(), request).unwrap();
+        assert_eq!(
+            grpc.kv.unwrap().ec_transfer_params_encoding,
+            Some(EcTransferParamsJson(ec.to_string()))
+        );
+    }
+
+    #[test]
     fn template_kwargs_keep_exact_numbers() {
         let kwargs = json!({"nested": [u64::MAX, -9_007_199_254_740_993i64, 1.0]});
         let request = GenerateRequest {
