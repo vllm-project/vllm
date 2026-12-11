@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from enum import IntEnum
-from functools import lru_cache
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -515,7 +515,7 @@ def _relu2_routes_block_m(num_routes: int) -> int:
     return 16 if num_routes < 2048 else 32 if num_routes < 8192 else 64
 
 
-@lru_cache(maxsize=None)
+@cache
 def _ones(numel: int, device: torch.device) -> torch.Tensor:
     return torch.ones(numel, dtype=torch.float32, device=device)
 
