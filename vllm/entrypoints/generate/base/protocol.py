@@ -68,20 +68,35 @@ def validate_cache_salt(cache_salt: object) -> None:
         )
 
 
+#: Request fields that beam search does not apply, mapped to the values that
+#: leave them unset. Any other value is rejected instead of dropped silently.
+_BEAM_SEARCH_UNSUPPORTED_PARAMS: dict[str, tuple[Any, ...]] = {
+    "logprob_token_ids": (None, []),
+    "prompt_logprobs": (None,),
+    "top_p": (None, 1.0),
+    "top_k": (None, 0, -1),
+    "min_p": (None, 0.0),
+    "seed": (None,),
+    "min_tokens": (None, 0),
+    "frequency_penalty": (None, 0.0),
+    "presence_penalty": (None, 0.0),
+    "repetition_penalty": (None, 1.0),
+    "logit_bias": (None, {}),
+    "bad_words": (None, []),
+    "stop_token_ids": (None, []),
+    "thinking_token_budget": (None, -1),
+}
+
+
 def validate_beam_search_request(data: dict) -> None:
-    """Reject logprob options that beam search does not compute."""
+    """Reject request options that beam search does not apply."""
     if not data.get("use_beam_search"):
         return
-    if data.get("logprob_token_ids"):
-        raise VLLMValidationError(
-            "`logprob_token_ids` is not supported with beam search.",
-            parameter="logprob_token_ids",
-        )
-    if data.get("prompt_logprobs") is not None:
-        raise VLLMValidationError(
-            "`prompt_logprobs` is not supported with beam search.",
-            parameter="prompt_logprobs",
-        )
+    for param, unset in _BEAM_SEARCH_UNSUPPORTED_PARAMS.items():
+        if data.get(param) not in unset:
+            raise VLLMValidationError(
+                f"`{param}` is not supported with beam search.", parameter=param
+            )
 
 
 def resolve_return_mm_kwargs_alias(data: Any) -> Any:

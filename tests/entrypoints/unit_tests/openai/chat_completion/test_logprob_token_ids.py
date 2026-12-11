@@ -83,3 +83,45 @@ def test_requests_reject_explicit_token_ids_with_beam_search():
             logprob_token_ids=[5000],
             use_beam_search=True,
         )
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("top_p", 0.5),
+        ("top_k", 5),
+        ("min_p", 0.1),
+        ("seed", 0),
+        ("min_tokens", 2),
+        ("frequency_penalty", 0.5),
+        ("presence_penalty", 0.5),
+        ("repetition_penalty", 1.2),
+        ("logit_bias", {"5000": 1.0}),
+        ("bad_words", ["Hello"]),
+        ("stop_token_ids", [5000]),
+        ("thinking_token_budget", 64),
+    ],
+)
+def test_requests_reject_sampling_params_beam_search_ignores(name, value):
+    """Beam search does not apply these options, so they must fail instead of
+    being dropped silently."""
+    beam = {"use_beam_search": True, name: value}
+    for request_cls, prompt in (
+        (ChatCompletionRequest, {"messages": [{"role": "user", "content": "Hi"}]}),
+        (CompletionRequest, {"prompt": "Hi"}),
+    ):
+        with pytest.raises(VLLMValidationError, match=f"`{name}` is not supported"):
+            request_cls(model=MODEL_NAME, **prompt, **beam)
+
+
+def test_requests_accept_default_sampling_params_with_beam_search():
+    defaults = dict(
+        top_p=1.0, top_k=-1, min_p=0.0, repetition_penalty=1.0, thinking_token_budget=-1
+    )
+    ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Hi"}],
+        use_beam_search=True,
+        **defaults,
+    )
+    CompletionRequest(model=MODEL_NAME, prompt="Hi", use_beam_search=True, **defaults)
