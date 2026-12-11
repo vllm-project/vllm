@@ -113,8 +113,6 @@ class RequestState:
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
-    # Device prefix length whose chunks on_local_prefix_hit() already probed.
-    probed_prefix_tokens: int = 0
     # Provenance of secondary-tier promotions not yet adopted by commit_hits().
     promotion_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
     # Committed plan's key -> source map, populated only by commit_hits().
@@ -1497,28 +1495,6 @@ class TieringOffloadingManager(OffloadingManager):
         ):
             return []
         return tiers
-
-    @override
-    def on_local_prefix_hit(self, req_context: ReqContext, num_tokens: int) -> None:
-        """Start the secondary tier lookups a store of the device prefix may need.
-
-        Those chunks are offered for storing too, but never looked up for a
-        load. Looking them up alongside the request's load lookups lets them
-        resolve while those do, so a store that does not fit need not wait a
-        step for them.
-        """
-        state = self._req_state.get(req_context.req_id)
-        if state is None or num_tokens <= state.probed_prefix_tokens:
-            return
-        tiers = self._held_check_tiers(req_context)
-        if not tiers:
-            return
-        state.probed_prefix_tokens = num_tokens
-        for key in req_context.get_prefix_keys(num_tokens):
-            if self.primary_tier.lookup(key, req_context) is not LookupResult.MISS:
-                continue
-            for tier in tiers:
-                tier.lookup(key, req_context)
 
     def _cascade_existing_chunks_to_request_level_tiers(
         self,

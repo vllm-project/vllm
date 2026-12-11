@@ -1768,14 +1768,11 @@ class TestTieringOffloadingManager:
         self._start_request(ctx)
         return ctx
 
-    @pytest.mark.parametrize("probed", [True, False])
     def test_store_waits_a_step_for_unresolved_lookups_of_held_chunks(
-        self, manager_setup, probed: bool
+        self, manager_setup
     ):
         """A store that does not fit offers a group again from its first chunk
-        the secondary tiers may hold but have not answered for yet. Probing the
-        device prefix on the hit resolves those lookups by the first store, so
-        it need not wait."""
+        the secondary tiers may hold but have not answered for yet."""
         from contextlib import ExitStack
 
         self._hold_only_in_secondary_tiers(range(4))
@@ -1787,8 +1784,6 @@ class TestTieringOffloadingManager:
             for key in offer[4:]:
                 for tier in (self.secondary_tier1, self.secondary_tier2):
                     tier.lookup(key, ctx)
-            if probed:
-                self.manager.on_local_prefix_hit(ctx, 4 * 16)
             next_step()
 
             first = self.manager.prepare_store(
@@ -1800,14 +1795,10 @@ class TestTieringOffloadingManager:
             )
 
         assert first is not None and second is not None
-        if probed:
-            assert first.keys_to_store == to_keys(range(4, 8))
-            assert not first.keys_to_retry
-        else:
-            assert first.keys_to_store == []
-            assert first.keys_to_retry == offer
-            assert second.keys_to_store == to_keys(range(4, 8))
-            assert not second.keys_to_retry
+        assert first.keys_to_store == []
+        assert first.keys_to_retry == offer
+        assert second.keys_to_store == to_keys(range(4, 8))
+        assert not second.keys_to_retry
 
     def test_drain_does_not_wait_for_unresolved_lookups(self, manager_setup):
         """A drain stores what fits instead of waiting a step for lookups, since

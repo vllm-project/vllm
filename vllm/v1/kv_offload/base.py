@@ -481,20 +481,6 @@ class OffloadingManager(ABC):
         """
         pass
 
-    def on_local_prefix_hit(self, req_context: ReqContext, num_tokens: int) -> None:
-        """Called when the request's first `num_tokens` tokens hit the device
-        prefix cache, so they are not looked up here.
-
-        Their chunks are still offered for storing. A manager may start
-        resolving where they are already stored, ahead of that offer.
-
-        Args:
-            req_context: per-request context.
-            num_tokens: number of locally computed tokens.
-
-        """
-        return
-
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.
 

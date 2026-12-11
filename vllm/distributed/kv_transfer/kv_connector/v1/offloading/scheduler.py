@@ -1015,10 +1015,6 @@ class OffloadingConnectorScheduler:
             return None, False
 
         req_status.num_locally_computed_tokens = num_computed_tokens
-        if num_computed_tokens and self._offloading_enabled:
-            self.manager.on_local_prefix_hit(
-                req_status.make_req_context(), num_computed_tokens
-            )
 
         num_hit_tokens: int | None
         probe = _LookupProbe()
