@@ -26,8 +26,11 @@ Every layer takes the whole-layer path (K1 + K2); the five hold each variant:
 """
 
 import functools
+import math
 import os
+import statistics
 import zlib
+from itertools import combinations
 from typing import Any
 from unittest.mock import patch
 
@@ -59,6 +62,7 @@ TRUNCATED = {
 WHOLE, FFN = (0, 1, 2, 3, 4), ()
 STEPS = 5  # decode steps after the prefill's token
 MERGE_AB = "DSV41_MONO_MERGE_AB"
+MAX_ROUTINGS = 64  # the most routings of a tie band that a row replays
 
 
 def _decodes(tp: int, arch: str) -> int:
@@ -242,17 +246,28 @@ class MonoProbe:
             if isinstance(m, DeepseekV4DecoderLayer)
         }
 
-    def capture_steps(self, lens: list[int]) -> None:
+    def capture_steps(
+        self, lens: list[int], pin: bool = True, tie: float = 5e-3
+    ) -> None:
         """Keep each decoder layer's outputs (x, residual) for every decode
         token taken in a decode-only step (the steps the mono path takes),
         keyed by (layer, prompt length, position): a request's step and row
         can differ between engines (requests reach the engine core while it
         runs), its prompt length and position cannot. `lens`: the prompt
         lengths, all distinct; a row's request is the longest prompt not past
-        its position."""
+        its position.
+
+        With `pin` (vLLM's path) it also keeps each row's FFN output under
+        every routing of its tie band (the experts whose biased score is within
+        `tie`, 2.5e-3 at layer 0, of the 6th / 7th midpoint), set by pushing
+        the band's biases by +-100; bands of over MAX_ROUTINGS are skipped."""
+        from vllm.distributed import get_tp_group
         from vllm.forward_context import get_forward_context
 
         self._captured: dict = {}
+        self._pinned: dict = {}
+        self._pin, self._pinning = pin, False
+        self._positions: torch.Tensor | None = None
         lens = sorted(lens)
 
         def hook(layer_id):
@@ -271,50 +286,70 @@ class MonoProbe:
 
             return keep
 
-        def gap_hook(layer_id, layer):
-            def keep(ffn, args, kwargs):
-                # vLLM's path only (the mono kernels route inside): each row's
-                # top-6 margin, sqrt(softplus(logits)) + bias as vLLM routes
+        def pin_hook(layer_id, layer):
+            width = 2.5e-3 if layer_id == 0 else tie
+
+            def pin(ffn, args, kwargs):
+                # vLLM's path only (the mono kernels route inside)
                 md = get_forward_context().attn_metadata
-                if not isinstance(md, dict):
+                if not self._pin or self._pinning or not isinstance(md, dict):
                     return
                 swa = md.get(layer.attn.swa_cache_layer.prefix)
                 if swa is None or swa.num_prefills != 0:  # type: ignore[attr-defined]
                     return
                 h = args[0] if args else kwargs["hidden_states"]
+                ids = args[1] if len(args) > 1 else kwargs.get("input_ids")
+                bias, k = ffn.gate.e_score_correction_bias, ffn.n_activated_experts
+                # sqrt(softplus(logits)) + bias as vLLM routes, rank 0's on
+                # every rank: the replays are collective
                 logits = h.float() @ ffn.gate.weight.float().T
-                score = torch.nn.functional.softplus(logits).sqrt()
-                score = score + ffn.gate.e_score_correction_bias.float()
-                top = score.topk(7, dim=-1).values
-                gap = (top[:, 5] - top[:, 6]).tolist()
-                pos = self._positions
-                for row, p in enumerate(pos.tolist()):
-                    n = max(n for n in lens if n <= p)
-                    self._gaps.setdefault((layer_id, n, p), gap[row])
+                score = torch.nn.functional.softplus(logits).sqrt() + bias.float()
+                score, order = get_tp_group().broadcast(score).sort(descending=True)
+                mid = score[:, k - 1 : k + 1].mean(-1, keepdim=True)
+                near, order = ((score - mid).abs() < width).cpu(), order.cpu()
+                saved = bias.data.clone()
+                assert self._positions is not None
+                self._pinning = True
+                try:
+                    for row, p in enumerate(self._positions.tolist()):
+                        band = order[row][near[row]].tolist()
+                        taken = int(near[row, :k].sum())
+                        if not 1 < math.comb(len(band), taken) <= MAX_ROUTINGS:
+                            continue
+                        alts = []
+                        for chosen in combinations(band, taken):
+                            bias.data.copy_(saved)
+                            bias.data[band] -= 100
+                            bias.data[list(chosen)] += 200
+                            alts.append(ffn(h.clone(), ids)[row].float().cpu())
+                        n = max(n for n in lens if n <= p)
+                        self._pinned.setdefault((layer_id, n, p), alts)
+                finally:
+                    bias.data.copy_(saved)
+                    self._pinning = False
 
-            return keep
+            return pin
 
         def pos_hook(module, args, kwargs):
             self._positions = kwargs.get(
                 "positions", args[1] if len(args) > 1 else None
             )
 
-        self._gaps: dict = {}
         for i, layer in self._decoder_layers().items():
             layer.register_forward_hook(_host_reads(hook(i)), with_kwargs=True)
             layer.register_forward_pre_hook(pos_hook, with_kwargs=True)
-            gap = gap_hook(i, layer)
-            layer.ffn.register_forward_pre_hook(_host_reads(gap), with_kwargs=True)
+            pin = _host_reads(pin_hook(i, layer))
+            layer.ffn.register_forward_pre_hook(pin, with_kwargs=True)
 
     def reset_capture(self) -> None:
         """Drop the last decode's capture, keeping the hooks registered: a
         second `capture_steps` would register a second set of them."""
         self._captured = {}
-        self._gaps = {}
+        self._pinned = {}
 
     def save_capture(self, path: str) -> None:
         rank = self.rank  # type: ignore[attr-defined]
-        torch.save((self._captured, self._gaps), f"{path}.rank{rank}")
+        torch.save((self._captured, self._pinned), f"{path}.rank{rank}")
 
     def mono_layers(self) -> dict:
         from vllm.models.deepseek_v41.amd import mono_decode
@@ -374,6 +409,7 @@ class MonoProbe:
             }.values()
         )
         self._merge_ab: dict[str, list] = {"target": [], "draft": []}
+        self._merge_ab_tokens: dict[str, list] = {"target": [], "draft": []}
 
         def both(kind, mgr, outputs):
             replay = mgr.run_fullgraph
@@ -397,6 +433,7 @@ class MonoProbe:
                         )
                     ]
                 )
+                self._merge_ab_tokens[kind].append(desc.num_tokens)
                 return out
 
             mgr.run_fullgraph = _host_reads(merged_then_unmerged)
@@ -419,14 +456,21 @@ class MonoProbe:
 
         runners = (mono_decode._runner, mono_decode._draft_runner)
         merged = [len(r._captured_blocks) for r in runners]  # type: ignore[attr-defined]
-        return {**self._merge_ab, "merged": merged}
+        return {
+            **self._merge_ab,
+            "tokens": self._merge_ab_tokens,
+            "merged": merged,
+            "forked": sum(_forked),
+        }
 
 
 _draft_out: dict = {}
+_forked: list[bool] = []
 
 
 def _patch_merge_ab() -> None:
     from vllm.config import CUDAGraphMode
+    from vllm.models.deepseek_v41.amd import index_select
     from vllm.models.deepseek_v41.amd import mono_decode as md
     from vllm.models.deepseek_v41.amd.mono.runner import DSV41MonoLayer
     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
@@ -439,6 +483,7 @@ def _patch_merge_ab() -> None:
         md._select,
     )
     capture, run_model = CudaGraphManager.capture, DFlashSpeculator._run_model
+    side_streams = index_select._side_streams
 
     def merges_unless_off(self, tokens):
         return not off[0] and merges(self, tokens)
@@ -447,14 +492,19 @@ def _patch_merge_ab() -> None:
         unlinked = self.next_layer is None and runner.merges(rows)
         return unlinked or defers(self, layer, runner, rows)
 
-    def reproducible_select(layer, positions, normed, qr):
+    def serial_unless_on(attn):
+        streams = None if off[0] else side_streams(attn)
+        _forked.append(streams is not None)
+        return streams
+
+    def reproducible_select(layer, positions, normed, qr, qx=None):
         proj = layer.attn.indexer.weights_proj
         w = proj.weight
         proj.forward = lambda x: (
             (x.float().unsqueeze(1) * w.float()).sum(-1).to(x.dtype),
             None,
         )
-        select(layer, positions, normed, qr)
+        select(layer, positions, normed, qr, qx)
         del proj.forward
         topk = layer.attn.topk_indices_buffer[: normed.shape[0]]
         big = torch.iinfo(topk.dtype).max
@@ -479,6 +529,7 @@ def _patch_merge_ab() -> None:
     DSV41MonoLayer.merges = merges_unless_off  # type: ignore[method-assign]
     md.MonoDecodeLayer._defers = defers_or_flushes  # type: ignore[method-assign]
     md._select = reproducible_select
+    index_select._side_streams = serial_unless_on
     CudaGraphManager.capture = capture_twice  # type: ignore[method-assign]
     DFlashSpeculator._run_model = keep_draft_out  # type: ignore[method-assign]
 
@@ -495,21 +546,24 @@ def _decode(
     prompts,
     path: str,
     arch: str,
+    kv: str = "auto",
     graph_sizes: list[int] | None = None,
 ):
     """`_decodes(tp, arch)` greedy decodes of `prompts` on one engine with the
     mono path on or off: (each decode's outputs, the workers' mono layers); each
     decoder layer's outputs for the decode tokens of decode-only steps, and
-    vLLM's routing margins, saved under `path.d<decode>`. With `graph_sizes`,
-    the run captures FULL_DECODE_ONLY CUDA graphs of those sizes instead of
-    running eagerly, and keeps only the outputs and the block's call counts (a
-    probe cannot read the GPU inside a replay). Outputs carry the chosen
-    token's log-probability."""
+    vLLM's MoE outputs under the routings of their tie bands, saved under
+    `path.d<decode>`. With `graph_sizes`, the run captures
+    FULL_DECODE_ONLY CUDA graphs of those sizes instead of running eagerly, and
+    keeps only the outputs and the block's call counts (a probe cannot read the
+    GPU inside a replay). Outputs carry the chosen token's log-probability."""
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    # fp8_e4m3 KV rows go through aiter's sparse MLA on vLLM's path
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
     # CDNA4 has the MXFP4 indexer cache with 128-token blocks. gfx942 keeps
     # vLLM's FP8 indexer, which needs 64-token blocks.
     indexer: dict = dict(block_size=64)
@@ -529,6 +583,7 @@ def _decode(
         worker_extension_cls=f"{__name__}.MonoProbe",
         moe_backend="aiter",
         monokernel=mono,
+        kv_cache_dtype=kv,
         language_model_only=True,
         tokenizer_mode="deepseek_v41",
         **indexer,
@@ -552,8 +607,10 @@ def _decode(
     ) as runner:
         eager = graph_sizes is None
         if eager:
+            # a wider tie band where the inputs differ more
+            tie = 1e-2 if arch == "gfx942" or kv == "fp8_e4m3" else 5e-3
             runner.llm.collective_rpc(
-                "capture_steps", args=([len(p) for p in prompts],)
+                "capture_steps", args=([len(p) for p in prompts], not mono, tie)
             )
         params = SamplingParams(temperature=0.0, max_tokens=STEPS + 1, logprobs=0)
         decodes = []
@@ -570,11 +627,52 @@ def _decode(
     return decodes, probe
 
 
+# The upper quartile by layer of the compared tokens' errors (x, then the
+# residual) on CDNA4 by (TP size, rows, KV cache dtype): the largest of
+# several MI355X runs.
+CLEAN_UPPER_QUARTILES: dict[tuple[int, int, str], tuple[tuple[float, ...], ...]] = {
+    (2, 8, "auto"): (
+        (0.0153, 0.0307, 0.0353, 0.0377, 0.0409),
+        (0.00054, 0.0015, 0.00228, 0.00295, 0.00342),
+    ),
+    (2, 8, "fp8_e4m3"): (
+        (0.0185, 0.0302, 0.0367, 0.0388, 0.0408),
+        (0.00079, 0.00163, 0.00238, 0.00293, 0.00345),
+    ),
+    (4, 8, "auto"): (
+        (0.0203, 0.0348, 0.0376, 0.0413, 0.0413),
+        (0.00066, 0.00194, 0.00292, 0.0035, 0.00424),
+    ),
+    (4, 8, "fp8_e4m3"): (
+        (0.0232, 0.0337, 0.0391, 0.0424, 0.0414),
+        (0.00095, 0.00208, 0.00301, 0.00363, 0.0043),
+    ),
+    (8, 8, "auto"): (
+        (0.0163, 0.0348, 0.0395, 0.0416, 0.0429),
+        (0.00082, 0.00213, 0.00339, 0.00432, 0.00511),
+    ),
+    (8, 8, "fp8_e4m3"): (
+        (0.0214, 0.0357, 0.0408, 0.0421, 0.0439),
+        (0.00118, 0.00246, 0.00367, 0.00454, 0.00522),
+    ),
+    (8, 28, "auto"): (
+        (0.0175, 0.0328, 0.0387, 0.0415, 0.0431),
+        (0.00078, 0.00213, 0.00328, 0.00433, 0.00515),
+    ),
+    (8, 28, "fp8_e4m3"): (
+        (0.0222, 0.0351, 0.0396, 0.0424, 0.0437),
+        (0.00115, 0.00241, 0.00359, 0.00449, 0.0053),
+    ),
+}
+
+
 def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a - b).norm() / b.norm()).item()
 
 
-def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
+def _merged_matches_two_launches(
+    vllm_runner, monkeypatch, tp: int, kv: str, drafts: int
+) -> None:
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -588,9 +686,11 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
     # The workers must import this module with MERGE_AB set: forked ones keep
     # the pytest process's import, made without it, and skip the patches.
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    # fp8_e4m3 KV rows go through aiter's sparse MLA on vLLM's path
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
     g = torch.Generator().manual_seed(0)
-    # one request, then (TP4 only, which also merges the two-request widths)
-    # two at once: 7 then 14 target rows, 6 then 12 draft rows
+    # one request, then two at once: 1 + drafts then twice that target rows,
+    # drafts then twice that draft rows
     prompts = [
         torch.randint(1000, 60000, (n,), generator=g).tolist()
         for n in (1000, 1300, 1700)
@@ -615,7 +715,8 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
         max_num_batched_tokens=8192,
         enable_prefix_caching=False,
         kv_cache_memory_bytes=2 << 30,
-        speculative_config={"method": "dspark", "num_speculative_tokens": 6},
+        kv_cache_dtype=kv,
+        speculative_config={"method": "dspark", "num_speculative_tokens": drafts},
         compilation_config={
             "cudagraph_mode": "FULL_AND_PIECEWISE",
             "max_cudagraph_capture_size": 16,
@@ -625,22 +726,24 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
         params = SamplingParams(temperature=0.0, max_tokens=14, ignore_eos=True)
         runner.llm.generate([TokensPrompt(prompt_token_ids=prompts[0])], params)
         one = runner.llm.collective_rpc("merged_replays")
-        ranks = one
-        if tp == 4:
-            runner.llm.generate(
-                [TokensPrompt(prompt_token_ids=p) for p in prompts[1:]], params
-            )
-            ranks = runner.llm.collective_rpc("merged_replays")
-    # 34 target boundaries and 2 draft ones a merge width: one width at TP8,
-    # two at TP4
-    widths = 2 if tp == 4 else 1
+        runner.llm.generate(
+            [TokensPrompt(prompt_token_ids=p) for p in prompts[1:]], params
+        )
+        ranks = runner.llm.collective_rpc("merged_replays")
+    # 34 target boundaries and 2 draft ones a merge width, two widths
     for a, r in zip(one, ranks):
-        assert r["merged"] == [34 * widths, 2 * widths], r["merged"]
+        assert r["merged"] == [68, 4], r["merged"]
+        assert r["forked"], "no index source forked"
         assert min(len(a["target"]), len(a["draft"])) >= STEPS, a
-        if tp == 4:
-            # the two-request steps replayed too
-            assert len(r["target"]) - len(a["target"]) >= STEPS, (a, r)
-        assert not any(r["target"] + r["draft"]), r
+        # the two-request steps replayed too
+        assert len(r["target"]) - len(a["target"]) >= STEPS, (a, r)
+        # each replay whose outputs differ: (replay, its tokens, which outputs);
+        # the first len(a[kind]) replays are the one-request steps'
+        bad = {
+            kind: [(j, r["tokens"][kind][j], d) for j, d in enumerate(r[kind]) if d]
+            for kind in ("target", "draft")
+        }
+        assert not any(bad.values()), (bad, len(a["target"]), len(a["draft"]))
 
 
 @pytest.mark.parametrize(
@@ -650,14 +753,17 @@ def _merged_matches_two_launches(vllm_runner, monkeypatch, tp: int = 8) -> None:
         (8, 8), (8, 28), (8, 42), (8, 48), (8, 96),
     ],
 )  # fmt: skip
+@pytest.mark.parametrize("kv", ["auto", "fp8_e4m3"])
 def test_mono_decode_matches_the_model(
-    vllm_runner, monkeypatch, tmp_path, tp, rows, requantized=False
+    vllm_runner, monkeypatch, tmp_path, tp, rows, kv, requantized=False
 ):
     arch = _arch()
     if not arch:
         pytest.skip("the mono kernels target CDNA4 and gfx942")
     if (tp, rows) not in CASES[arch]:
         pytest.skip(f"not a case of {arch}")
+    if kv == "fp8_e4m3" and arch != "cdna4":
+        pytest.skip("per-tensor fp8 KV needs gfx950")
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
@@ -677,10 +783,10 @@ def test_mono_decode_matches_the_model(
 
     decodes = _decodes(tp, arch)
     on, probe_on = _decode(
-        vllm_runner, monkeypatch, tp, True, prompts, f"{tmp_path}/on", arch
+        vllm_runner, monkeypatch, tp, True, prompts, f"{tmp_path}/on", arch, kv
     )
     off, probe_off = _decode(
-        vllm_runner, monkeypatch, tp, False, prompts, f"{tmp_path}/off", arch
+        vllm_runner, monkeypatch, tp, False, prompts, f"{tmp_path}/off", arch, kv
     )
 
     # both layer kinds took the mono path on every rank, at every decode step,
@@ -721,75 +827,96 @@ def test_mono_decode_matches_the_model(
                 same.add((len(prompt), len(prompt) + step))
         return same
 
-    # each layer's outputs for those tokens, mono against vLLM's path, token by
-    # token. Layer 0 sees the same inputs on both paths, but its FFN input
-    # differs by up to test_dsv41_mono_numerics' 1.2%, which random weights
-    # amplify through the MoE: 3%. Each later layer takes the previous one's
-    # slightly different output, which random weights amplify (2-4% by layer
-    # 4): 8%. A token whose top-6 routing is a near-tie on vLLM's path may pick
-    # another expert: a 0.4% input difference moves scores near 0.8 by about
-    # 3e-3, so 6th / 7th scores within 5e-3 at layer 0 and, past it, where the
-    # input carries the earlier layers' differences (0.4-0.7%), within 1e-2.
-    # Once it has, its residual stream differs and the later layers are exempt
-    # for it. The residual stream: 3% (0.5% seen). A layer the kernels no
-    # longer follow is off by far more, on every token.
-    # On gfx942 vLLM's path runs the MoE with bf16 activations, while the
-    # kernels quantize them to MXFP8 before both expert GEMMs, as on CDNA4.
-    # With these random weights that alone moves the FFN output by 4.65%
-    # (5.0% at most over 256 tokens), so layer 0 gets 6% there (5.3% seen).
-    # The later layers' 8% holds on gfx942 too (5.6% seen). The residual
-    # stream then differs by 1.0% after layer 1 and by up to 2.5% after layer
-    # 4, still under its 3%. That moves scores near 0.8 by up to about 2e-2,
-    # so past layer 0 a near-tie is a gap within 2e-2 there (1.1e-2 seen).
-    # And 22% of the tokens flip an expert at some layer, at 8 and at 42 rows
-    # alike, so up to a third may flip there instead of a quarter.
-    first_bound = 0.06 if arch == "gfx942" else 0.03
-    later_tie = 2e-2 if arch == "gfx942" else 1e-2
-    flip_divisor = 3 if arch == "gfx942" else 4
+    # Each layer's outputs for those tokens, mono against vLLM's path, token by
+    # token. x is the layer's MoE output, whose activations the kernels quantize
+    # to MXFP8 by their own convention: 3% at layer 0 (3.75% with fp8_e4m3 KV,
+    # whose input differs the most), 8% past it (random weights amplify the
+    # previous layer's difference). The residual stream: 1%.
+    # A small error shows in the spread instead: the errors' upper quartile by
+    # layer is close to the same every run (CLEAN_UPPER_QUARTILES) and must
+    # stay under 1.3x that.
+    # A token whose top-6 routing is a near-tie may take other experts on one
+    # path: its x must then match vLLM's MoE under one of the routings of the
+    # tie band (`capture_steps`), the later layers are exempt for it, and at
+    # most a quarter of the tokens may flip.
+    # On gfx942 vLLM's path runs the MoE with bf16 activations while the
+    # kernels quantize them to MXFP8, which alone moves the FFN output by about
+    # 5%: layer 0 gets 6% there, the residual stream 3%, and up to a third of
+    # the tokens may flip; its quartiles are not bounded.
+    gfx942 = arch == "gfx942"
+    res_bound = 0.03 if gfx942 else 0.01
+    first_bound = 0.06 if gfx942 else 0.0375 if kv == "fp8_e4m3" else 0.03
+    clean = None if gfx942 else CLEAN_UPPER_QUARTILES.get((tp, rows, kv))
+    flip_divisor = 3 if gfx942 else 4
     for rank in range(tp):
         ref = [torch.load(f"{tmp_path}/off.d{b}.rank{rank}") for b in range(decodes)]
         pooled_flips = pooled_keys = 0
         per_pair: list = []
+        # the unflipped tokens' x and residual errors, by layer
+        errs: dict[int, list[float]] = {i: [] for i in WHOLE + FFN}
+        res_errs: dict[int, list[float]] = {i: [] for i in WHOLE + FFN}
         for a in range(decodes):
             got, _ = torch.load(f"{tmp_path}/on.d{a}.rank{rank}")
-            for b, (want, gaps) in enumerate(ref):
+            for b, (want, pinned) in enumerate(ref):
                 same = matching(on[a], off[b])
                 keys: list[tuple[int, int]] = sorted(
                     same & {k[1:] for k in got} & {k[1:] for k in want}
                 )
                 assert len(keys) >= len(prompts), (rank, a, b, keys)
-                flipped: set = set()
+                flipped: dict = {}
                 for i in sorted(WHOLE + FFN):
+                    bound = first_bound if i == 0 else 0.08
                     for k in keys:
                         if k in flipped:
                             continue
                         (x, res), (x_ref, res_ref) = got[(i, *k)], want[(i, *k)]
-                        err = _rel(res, res_ref)
-                        assert err < 0.03, (rank, a, b, i, k, "residual", err)
-                        bound = first_bound if i == 0 else 0.08
+                        where = (rank, a, b, i, k)
+                        res_err = _rel(res, res_ref)
+                        assert res_err < res_bound, f"{where} residual {res_err:.4f}"
                         err = _rel(x, x_ref)
-                        if err >= bound:
-                            tie = 5e-3 if i == 0 else later_tie
-                            assert gaps[(i, *k)] < tie, (rank, a, b, i, k, "x", err)
-                            flipped.add(k)
+                        if err < bound:
+                            errs[i].append(err)
+                            res_errs[i].append(res_err)
+                            continue
+                        alts = [_rel(x, alt) for alt in pinned.get((i, *k), [])]
+                        assert min(alts, default=1.0) < bound, (
+                            f"{where} x {err:.4f}, against the tie band's routings "
+                            f"{[round(e, 4) for e in alts]}"
+                        )
+                        flipped[k] = (i, round(min(alts), 4))
                 # the pooled rate, not the union over the pairs: a token that
                 # flips against one vLLM decode and not another is one flip of
                 # the two, and the union would only ever grow
                 pooled_flips += len(flipped)
                 pooled_keys += len(keys)
-                per_pair.append((a, b, sorted(flipped), len(keys)))
-        # every pair's (flipped, compared), on passing runs too
-        counts = [(len(flips), n) for _, _, flips, n in per_pair]
-        print(f"rank {rank}: {pooled_flips}/{pooled_keys} flipped, per pair {counts}")
-        # a string, so that pytest prints every pair: which flipped what
-        assert pooled_flips <= pooled_keys // flip_divisor, (
-            f"rank {rank}: {pooled_flips}/{pooled_keys} flipped, {per_pair}"
+                per_pair.append((a, b, sorted(flipped.items()), len(keys)))
+        # every pair's flips, on passing runs too: each token's layer and its
+        # error against the replay that it matches
+        print(f"rank {rank}: {pooled_flips}/{pooled_keys} flipped, {per_pair}")
+        assert pooled_flips <= pooled_keys // flip_divisor, rank
+        quartiles = tuple(
+            tuple(round(statistics.quantiles(e[i], n=4)[2], 5) for i in sorted(e))
+            for e in (errs, res_errs)
         )
+        print(
+            f"rank {rank}: x error median / max, residual max, by layer: "
+            + ", ".join(
+                f"{statistics.median(e):.4f} / {max(e):.4f}, {max(res_errs[i]):.4f}"
+                for i, e in errs.items()
+            )
+            + f"; upper quartiles (x, residual): {quartiles}"
+        )
+        if clean is not None:
+            for what, got_q, clean_q in zip(("x", "residual"), quartiles, clean):
+                for i, (q, c) in enumerate(zip(got_q, clean_q)):
+                    assert q < 1.3 * c, f"rank {rank} layer {i} {what} {q} vs {c}"
 
     # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`), at TP4 and TP8
-    # (`mono_decode.MERGE_WIDTHS`).
+    # (`mono_decode.MERGE_WIDTHS`): the widths of 6 drafts on the default KV
+    # layout, those of 5 drafts (the CI recipe) on both.
     if (tp, rows) in ((4, 8), (8, 8)) and arch == "cdna4":
-        _merged_matches_two_launches(vllm_runner, monkeypatch, tp)
+        for drafts in (6, 5) if kv == "auto" else (5,):
+            _merged_matches_two_launches(vllm_runner, monkeypatch, tp, kv, drafts)
 
 
 def test_mono_decode_matches_the_model_fp8_per_channel(
@@ -804,7 +931,9 @@ def test_mono_decode_matches_the_model_fp8_per_channel(
         pytest.skip("online quantization is supported on CDNA3 only")
     quant = {"linear": "fp8_per_channel"}
     runner = functools.partial(vllm_runner, quantization_config=quant)
-    test_mono_decode_matches_the_model(runner, monkeypatch, tmp_path, 4, 8, True)
+    test_mono_decode_matches_the_model(
+        runner, monkeypatch, tmp_path, 4, 8, "auto", True
+    )
 
 
 # The largest difference of the chosen token's log-probability between the
@@ -849,7 +978,14 @@ def test_largestep_in_padded_cuda_graphs(
         vllm_runner, monkeypatch, tp, True, prompts, f"{tmp_path}/eager", "gfx942"
     )
     (graphs,), probe = _decode(
-        vllm_runner, monkeypatch, tp, True, prompts, f"{tmp_path}/g", "gfx942", [graph]
+        vllm_runner,
+        monkeypatch,
+        tp,
+        True,
+        prompts,
+        f"{tmp_path}/g",
+        "gfx942",
+        graph_sizes=[graph],
     )
     for rank in probe:
         captured = [n for n in rank["large_captured"].values() if n is not None]

@@ -53,12 +53,13 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer, log_tracing_disabled_warning
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.usage.usage_lib import UsageContext
-from vllm.utils.async_utils import cancel_task_threadsafe
+from vllm.utils.async_utils import cancel_task_threadsafe, run_in_loop
 from vllm.utils.collection_utils import as_list
 from vllm.v1.engine import (
     CheckpointState,
     EngineCoreRequest,
     EngineHealthState,
+    KVCacheGroupMetadata,
     PauseMode,
 )
 from vllm.v1.engine.admission_control import SharedAdmissionStats
@@ -333,6 +334,13 @@ class AsyncLLM(EngineClient):
 
         handler = getattr(self, "output_handler", None)
         if handler is not None:
+            # The cancel can land before the handler reads the client's
+            # EngineDeadError, so fail in-flight requests here or they hang.
+            run_in_loop(
+                handler.get_loop(),
+                self.output_processor.propagate_error,
+                EngineDeadError(),
+            )
             cancel_task_threadsafe(handler)
 
     def get_num_unfinished_requests(self) -> int:
@@ -425,6 +433,9 @@ class AsyncLLM(EngineClient):
             self._supported_tasks = await self.engine_core.get_supported_tasks_async()
 
         return self._supported_tasks
+
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        return self.engine_core.get_kv_cache_group_metadata()
 
     async def add_request(
         self,
@@ -1349,8 +1360,10 @@ class AsyncLLM(EngineClient):
 
         return fully_awake
 
-    async def checkpoint_prepare(self, mode: PauseMode = "wait") -> str | None:
-        refusal = await self.engine_core.checkpoint_prepare_async(mode)
+    async def checkpoint_prepare(
+        self, mode: PauseMode = "wait", release_weights: bool = False
+    ) -> str | None:
+        refusal = await self.engine_core.checkpoint_prepare_async(mode, release_weights)
         if refusal is None:
             # Preparing resets the engine's multimodal cache.
             await self.renderer.clear_mm_cache_async()
