@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import pytest
 
-from vllm.distributed import cleanup_dist_env_and_memory
+from vllm.distributed import cleanup_dist_env_and_memory, parallel_state
 from vllm.v1.worker.workspace import reset_workspace_manager
 
 NEEDS_CLEAN_ENTRY = frozenset(
@@ -103,7 +103,13 @@ def pytest_runtest_setup(item):
         new_file
         or (item.path.name in NEEDS_CLEAN_ENTRY and not _skipped_itself)
         or "dist_init" in item.fixturenames
-        or getattr(item.obj, "_uses_single_rank_groups", False)
+        # A single-rank-group test brings its own groups, so only a real mesh a
+        # previous test left initialized is worth the `gc.collect()` in
+        # `cleanup_dist_env_and_memory`.
+        or (
+            getattr(item.obj, "_uses_single_rank_groups", False)
+            and parallel_state.model_parallel_is_initialized()
+        )
     ):
         reset_workspace_manager()
         cleanup_dist_env_and_memory()
