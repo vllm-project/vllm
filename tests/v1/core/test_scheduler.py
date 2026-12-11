@@ -11137,7 +11137,8 @@ def test_cpu_encoder_input_updates_restore_after_kv_load_failure(prefix_hit):
     assert scheduler.schedule().encoder_input_updates == {request.request_id: {0: None}}
 
 
-def test_cpu_encoder_input_updates_preserve_shm_handles():
+@pytest.mark.parametrize("reuse_shm", [False, True])
+def test_cpu_encoder_input_updates_preserve_shm_handles(reuse_shm):
     """Only tensor payloads participate; SHM ACK descriptors are untouched."""
     scheduler = create_scheduler(model="llava-hf/llava-1.5-7b-hf")
     (request,) = create_requests(
@@ -11161,6 +11162,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
         }
     )
     request.mm_features[0].data = handle
+    if reuse_shm:
+        request.mm_features[1].shm_encoder_input_source = 0
     scheduler.add_request(request)
     first = scheduler.schedule()
     scheduler.update_from_output(
@@ -11173,7 +11176,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
             pooler_output=[],
         ),
     )
-    assert scheduler.schedule().encoder_input_updates == {request.request_id: {1: None}}
+    expected = {} if reuse_shm else {request.request_id: {1: None}}
+    assert scheduler.schedule().encoder_input_updates == expected
     assert request.mm_features[0].data is handle
 
 
