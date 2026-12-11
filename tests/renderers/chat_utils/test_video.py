@@ -297,6 +297,43 @@ def test_parse_chat_messages_video_embeds_disabled_modality(count):
         )
 
 
+@pytest.fixture(scope="function")
+def qwen25omni_model_config_all_embeds():
+    return ModelConfig(
+        QWEN25OMNI_MODEL_ID,
+        runner="generate",
+        limit_mm_per_prompt={"image": 1, "video": 1, "audio": 1},
+        enable_mm_embeds=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "part_type,field",
+    [
+        ("image_embeds", "image_embeds"),
+        ("video_embeds", "video_embeds"),
+        ("audio_embeds", "audio_embeds"),
+        ("video_embeds", "audio_embeds"),
+    ],
+)
+@pytest.mark.parametrize("as_list", [False, True])
+def test_parse_chat_messages_embeds_rejects_unencoded_payload(
+    qwen25omni_model_config_all_embeds, part_type, field, as_list
+):
+    payload = torch.randn(4, 8)
+    part = {
+        "type": part_type,
+        part_type: None,
+        field: payload.tolist() if as_list else payload,
+    }
+    messages = [{"role": "user", "content": [part]}]
+
+    with pytest.raises(VLLMValidationError, match=f"`{field}` must be"):
+        parse_chat_messages(
+            messages, qwen25omni_model_config_all_embeds, content_format="string"
+        )
+
+
 @pytest.mark.parametrize("json_metadata", [False, True])
 def test_parse_chat_messages_multiple_dict_image_embeds(
     qwen25omni_model_config_image_embeds,
