@@ -285,6 +285,18 @@ class LoggingStatLogger(StatLoggerBase):
         now = time.monotonic()
         self._calc_throughput(now)
         self.aggregate_scheduler_stats()
+        # The engine is idle only when no tokens were produced in this or
+        # the previous interval and no requests are running, waiting,
+        # deferred, or fetching KV. Otherwise the stats line must stay at
+        # INFO so a stalled engine is not hidden at the default log level.
+        if self.engine_is_idle:
+            stats = self.last_scheduler_stats
+            self.engine_is_idle = not (
+                stats.num_running_reqs
+                or stats.num_waiting_reqs
+                or stats.num_skipped_waiting_reqs
+                or any(stats.num_kv_fetch_reqs_by_stage.values())
+            )
         # Avoid log noise on an idle production system
         log_fn = logger.debug if self.engine_is_idle else logger.info
         # Format and print output.

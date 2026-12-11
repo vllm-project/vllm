@@ -233,11 +233,31 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
         let generation_throughput =
             curr.generation_tokens.wrapping_sub(prev.generation_tokens) as f64 / elapsed;
 
-        // Idle = both current and previous throughputs are zero.
-        let is_idle = prompt_throughput == 0.0
-            && generation_throughput == 0.0
-            && last_prompt_throughput == 0.0
-            && last_generation_throughput == 0.0;
+        // Read scheduler gauges (aggregate across engines).
+        let (num_running, num_waiting, kv_cache_usage) = read_scheduler_gauges(&engines);
+        let num_deferred = read_deferred_waiting(&engines);
+        let [
+            kv_fetch_waiting_to_start,
+            kv_fetch_in_progress,
+            kv_fetch_completed_waiting,
+        ] = read_kv_fetch_by_stage(&engines);
+
+        // Idle = both current and previous throughputs are zero and no
+        // requests are running, waiting, deferred, or fetching KV.
+        let is_idle = is_engine_idle(
+            prompt_throughput,
+            generation_throughput,
+            last_prompt_throughput,
+            last_generation_throughput,
+            num_running,
+            num_waiting,
+            num_deferred,
+            [
+                kv_fetch_waiting_to_start,
+                kv_fetch_in_progress,
+                kv_fetch_completed_waiting,
+            ],
+        );
 
         /// Emit one stats line at DEBUG while idle and INFO while active.
         macro_rules! log_stats_line {
@@ -250,14 +270,6 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
             };
         }
 
-        // Read scheduler gauges (aggregate across engines).
-        let (num_running, num_waiting, kv_cache_usage) = read_scheduler_gauges(&engines);
-        let num_deferred = read_deferred_waiting(&engines);
-        let [
-            kv_fetch_waiting_to_start,
-            kv_fetch_in_progress,
-            kv_fetch_completed_waiting,
-        ] = read_kv_fetch_by_stage(&engines);
         let delta_preemptions = curr.num_preemptions.wrapping_sub(prev.num_preemptions);
         let delta_finished_reqs = curr.num_finished_reqs.wrapping_sub(prev.num_finished_reqs);
 
@@ -431,6 +443,29 @@ fn read_kv_fetch_by_stage(engines: &[EngineMetrics]) -> [u64; 3] {
     counts
 }
 
+/// Whether the periodic stats line may drop to DEBUG: no tokens were
+/// produced in this or the previous interval and no requests are running,
+/// waiting, deferred, or fetching KV.
+fn is_engine_idle(
+    prompt_throughput: f64,
+    generation_throughput: f64,
+    last_prompt_throughput: f64,
+    last_generation_throughput: f64,
+    num_running: u64,
+    num_waiting: u64,
+    num_deferred: u64,
+    kv_fetch_by_stage: [u64; 3],
+) -> bool {
+    prompt_throughput == 0.0
+        && generation_throughput == 0.0
+        && last_prompt_throughput == 0.0
+        && last_generation_throughput == 0.0
+        && num_running == 0
+        && num_waiting == 0
+        && num_deferred == 0
+        && kv_fetch_by_stage.iter().all(|&count| count == 0)
+}
+
 /// Return the cache hit rate as a percentage for a counter delta.
 fn cache_hit_rate(hits: u64, queries: u64) -> f64 {
     if queries > 0 {
@@ -587,6 +622,17 @@ mod tests {
 
         let curr = read_counters(&engines);
         assert_eq!(curr.num_finished_reqs - prev.num_finished_reqs, 3);
+    }
+
+    #[test]
+    fn engine_is_idle_only_when_fully_drained() {
+        // Zero throughput with requests in flight is not idle.
+        assert!(!is_engine_idle(0.0, 0.0, 0.0, 0.0, 4, 50, 0, [0, 8, 0]));
+        assert!(!is_engine_idle(0.0, 0.0, 0.0, 0.0, 0, 0, 3, [0, 0, 0]));
+        // Zero throughput with nothing in flight is idle...
+        assert!(is_engine_idle(0.0, 0.0, 0.0, 0.0, 0, 0, 0, [0, 0, 0]));
+        // ...but not if the previous interval produced tokens.
+        assert!(!is_engine_idle(0.0, 0.0, 0.0, 25.0, 0, 0, 0, [0, 0, 0]));
     }
 
     #[test]
