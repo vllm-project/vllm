@@ -313,5 +313,6 @@ mm_parity_tests! {
     nemotron_super_vl => "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16" [Images],
     phi3_v => "microsoft/Phi-3.5-vision-instruct" [Images, Alpha],
     step3_vl => "stepfun-ai/Step3-VL-10B" [Images, Wide],
+    step3p7 => "stepfun-ai/Step-3.7-Flash" [Images, Wide],
     hy_v4_vl => "tencent/Hy4" [Images, Alpha],
 }

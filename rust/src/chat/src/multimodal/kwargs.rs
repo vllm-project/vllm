@@ -83,6 +83,7 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
         ProcessorSpec::Llava(_) => (Arc::new(llava), image_only),
         ProcessorSpec::LlavaNext(_) => (Arc::new(llava_next), image_only),
         ProcessorSpec::Phi3V(_) => (Arc::new(phi3_v), image_only),
+        ProcessorSpec::Step3Vl(_) => (Arc::new(step3_vl), image_only),
         ProcessorSpec::MuseSpark(_) => (Arc::new(muse_spark), image_only),
         ProcessorSpec::MuseSparkOmni(spec) => (
             Arc::new(muse_spark),
@@ -293,7 +294,11 @@ pub(super) fn step3_vl(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> 
     let newlines =
         WireTensor::from_u32(vec![newlines.len()], newlines).map_err(Error::Multimodal)?;
     Ok(Kwargs::default()
-        .batched("num_patches", false, int(aux(item, "num_patches")?)?)
+        .batched(
+            "num_patches",
+            false,
+            unbatch(int(aux(item, "num_patches")?)?),
+        )
         .flat("patch_newline_mask", false, newlines)
         .flat(
             "patch_pixel_values",
@@ -303,7 +308,7 @@ pub(super) fn step3_vl(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> 
         .batched(
             "pixel_values",
             false,
-            float(&mut item.feature, batch.dtype)?,
+            unbatch(float(&mut item.feature, batch.dtype)?),
         )
         .0)
 }

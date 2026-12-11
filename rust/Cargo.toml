@@ -50,7 +50,7 @@ chrono = "0.4.42"
 clap = { version = "4.5.38", features = ["derive", "env"] }
 criterion = "0.5.1"
 dirs = "6.0.0"
-dynamo-multimodal = { git = "https://github.com/ai-dynamo/frontend-crates", rev = "729d9c11fe9dbbe96d843ca145f2da1a2537e665", default-features = false, features = ["parallel", "fetch-native-tls", "video-decode", "audio-decode"] }
+dynamo-multimodal = { version = "0.2.50", default-features = false, features = ["parallel", "fetch-native-tls", "video-decode", "audio-decode"] }
 easy-ext = "1.0.3"
 educe = "0.6.0"
 enum-as-inner = "0.7.0"
