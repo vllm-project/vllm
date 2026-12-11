@@ -3847,9 +3847,10 @@ class VllmConfig:
         )
         if limit is None:
             return
-        # Generation admits at most max_model_len - 1 input tokens.
+        # Generation (including draft models) admits at most max_model_len - 1
+        # input tokens.
         model = self.model_config
-        output_slots = 1 if model.runner_type == "generate" else 0
+        output_slots = 1 if model.runner_type in ("generate", "draft") else 0
         if limit >= model.max_model_len - output_slots:
             return
         if not no_kv_cache or limit <= 0:
