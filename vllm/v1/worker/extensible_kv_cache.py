@@ -199,6 +199,20 @@ class ExtensibleKVCache:
         start inside block 0 and read past it (see `pad_kv_cache_segments`)."""
         return 2 if self._is_block_outermost else 1
 
+    @property
+    def num_addressable_blocks(self) -> int:
+        """Committed blocks safe for dummy context to address.
+
+        At `min_committed_blocks` under a block-outermost layout, block 1 is
+        guard padding for block 0's views rather than an addressable block.
+        """
+        if (
+            self._is_block_outermost
+            and self.num_committed_blocks == self.min_committed_blocks
+        ):
+            return 1
+        return self.num_committed_blocks
+
     def allocate(self, size: int) -> torch.Tensor:
         """Allocator hook for allocate_kv_cache; commits the minimum."""
         assert size == self.size, f"Expected {self.size} bytes, got {size}."
