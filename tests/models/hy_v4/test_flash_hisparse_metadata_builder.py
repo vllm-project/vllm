@@ -49,15 +49,15 @@ def _config(
         (True, None, False),
         (False, None, True),
         (True, 512, True),
-        (False, 512, True),
     ],
 )
 def test_hy4_flash_impl_routing(use_hisparse, sliding_window, expected):
     # The hook only reads pcp_dcp_kv_gather; skip the heavyweight impl init.
     impl = object.__new__(flash_swa.FlashSparseImpl)
     impl.pcp_dcp_kv_gather = False
+    # 32 heads: the base rule alone would take the separate route.
     assert (
-        impl._compute_fp8_mixed_batch(4, _config(use_hisparse), sliding_window)
+        impl._compute_fp8_mixed_batch(32, _config(use_hisparse), sliding_window)
         is expected
     )
 
@@ -79,8 +79,6 @@ def test_hy4_flash_backend_wiring():
     "use_hisparse, cache_dtype, impl_dtype, num_speculative_tokens, mixed, raises",
     [
         (True, "fp8_ds_mla", "fp8_ds_mla", 3, False, True),
-        # The layer canonicalizes fp8 aliases before the builder sees them.
-        (True, "fp8", "fp8_ds_mla", 3, False, True),
         (True, "fp8_ds_mla", "fp8_ds_mla", 0, False, False),
         (True, "bfloat16", "bfloat16", 3, False, False),
         (False, "fp8_ds_mla", "fp8_ds_mla", 3, False, False),

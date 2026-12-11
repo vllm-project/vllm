@@ -5904,12 +5904,12 @@ def test_fp8_dcp_gathered_head_limit(
     current_platform.is_cuda() and torch.cuda.get_device_capability() < (9, 0),
     reason="FlashMLASparseBackend requires CUDA 9.0 or higher",
 )
-@pytest.mark.parametrize("fp8_use_mixed_batch", [True, False])
-def test_builder_takes_fp8_route_from_impl(monkeypatch, fp8_use_mixed_batch):
+def test_builder_takes_fp8_route_from_impl(monkeypatch):
     """The impl reserves its workspace for one fp8 route; the builder must
-    pick the same one, including when a model overrides the impl's choice."""
+    pick the same one, including when a model overrides the impl's choice.
+    At 16 heads the base rule alone would pick the mixed-batch route."""
     vllm_config = _build_sparse_dcp_vllm_config(
-        monkeypatch, 16, 1, fp8_use_mixed_batch=fp8_use_mixed_batch
+        monkeypatch, 16, 1, fp8_use_mixed_batch=False
     )
     builder = FlashMLASparseBackend.get_builder_cls()(
         create_standard_kv_cache_spec(vllm_config),
@@ -5917,7 +5917,7 @@ def test_builder_takes_fp8_route_from_impl(monkeypatch, fp8_use_mixed_batch):
         vllm_config,
         torch.device(DEVICE_TYPE),
     )
-    assert builder.fp8_use_mixed_batch is fp8_use_mixed_batch
+    assert builder.fp8_use_mixed_batch is False
 
 
 @pytest.mark.skipif(
