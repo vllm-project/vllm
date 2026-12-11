@@ -312,6 +312,9 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): newly finished request blocks to be matched
         # against pending D registrations on the P worker.
         self.push_finished_blocks: dict[ReqId, BlockIds] = {}
+        # Push mode (P side): requests whose earlier `push_finished_blocks`
+        # entry is withdrawn (e.g. preempted after an early announcement).
+        self.push_revoked_blocks: set[ReqId] = set()
 
     def _add_new_req(
         self,

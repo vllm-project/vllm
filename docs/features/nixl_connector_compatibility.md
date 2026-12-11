@@ -118,8 +118,15 @@ holds only some of the layers, so KV moves layer by layer: with the pull
 push `NixlPushConnector`, each P stage writes its layers to D. See
 [NIXL push-mode KV transfer](../design/nixl_kv_push_connector.md).
 
-For both connectors, `PP>1` requires `kv_role="kv_producer"` and
-`bidirectional_kv_xfer=false`. Decode-side PP, including `kv_both`, is unsupported: completion notifications count consumer TP ranks, not PP stages. Bidirectional transfer would also make the PP producer receive KV on later turns.
+With `NixlPushConnector`, D can also use PP when P runs the same PP size and
+splits the layers alike (e.g. the same `VLLM_PP_LAYER_PARTITION`): each P stage
+then writes its layers to the D stage of the same rank only.
+
+`PP>1` requires `bidirectional_kv_xfer=false` and `kv_role="kv_producer"`, or
+`kv_role="kv_consumer"` with `NixlPushConnector`. Pull decode-side PP and
+`kv_both` are unsupported: pull completion notifications count consumer TP
+ranks, not PP stages. Bidirectional transfer would also make the PP producer
+receive KV on later turns.
 
 Current pull PP limitations:
 
@@ -131,7 +138,8 @@ Current pull PP limitations:
 
 Current push PP + HMA limitations:
 
-- Only the prefiller (producer) may be PP-sharded; decode-side PP is not supported.
+- A PP decode (consumer) needs a prefiller with the same PP size and layer
+  split; a PP=1 decode takes KV from a prefiller of any PP size.
 - Hybrid SSM/Mamba layouts are not supported under PP.
 - HMA requires the same block size on P and D.
 - Non-MLA attention under HMA requires decode TP to be no greater than prefill TP.

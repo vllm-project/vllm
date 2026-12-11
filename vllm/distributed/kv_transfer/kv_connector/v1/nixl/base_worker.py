@@ -40,6 +40,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_gather import (
+    DcpGather,
+    DcpGatherConfig,
+    GatherRemoteGeometry,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HB_NOTIF_PREFIX,
@@ -80,6 +85,7 @@ from vllm.distributed.nixl_utils import (
 )
 from vllm.distributed.parallel_state import (
     get_pcp_group,
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
@@ -118,6 +124,21 @@ _SHARED_REGION_GROUP_ID = -1
 _INVALID_PEER_MIN_BACKOFF_S = 1.0
 _INVALID_PEER_MAX_BACKOFF_S = 60.0
 _MAX_HYBRID_BLOCK_SPLIT = 128
+# Failed requests from a pull peer, with no completed read in between, before
+# it is released and re-handshaked. A failed connection fails every later read,
+# so the next read reaches the threshold, while an isolated error keeps the peer.
+_PEER_FAILED_REQS_BEFORE_RELEASE = 2
+# Local release above (default on, VLLM_NIXL_RELEASE_FAILED_PEER=0 off), beside
+# the lost-connection release; confirmed missing metadata still releases the
+# peer either way.
+_RELEASE_FAILED_PEERS = os.environ.get("VLLM_NIXL_RELEASE_FAILED_PEER", "1") == "1"
+
+
+def _is_remote_disconnect(error: BaseException | None) -> bool:
+    """Whether NIXL failed a transfer because the remote's connection was lost."""
+    return nixlRemoteDisconnectError is not None and isinstance(
+        error, nixlRemoteDisconnectError
+    )
 
 
 def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
@@ -237,6 +258,9 @@ class NixlBaseConnectorWorker:
     # Push additionally supports MLA HMA and packed PP; attention-only HMA
     # pull uses the shared layer pairing without these paths.
     _supports_pp_hma = False
+
+    # Non-DCP prefill -> token-interleaved DCP decode, when `dcp_gather` is set.
+    _dcp_gather: DcpGather | None = None
 
     def _compute_desc_ids(
         self,
@@ -956,6 +980,9 @@ class NixlBaseConnectorWorker:
         # Failed reads that NIXL reported as a lost connection. Their metadata
         # can still be loaded, so they are invalidated without the probe.
         self._disconnected_remote_engines: set[EngineId] = set()
+        # Engine -> requests whose reads from it failed since its last completed
+        # read. Enough of them invalidate the peer even with metadata loaded.
+        self._failed_reqs_by_engine: dict[EngineId, set[ReqId]] = defaultdict(set)
         self._invalid_remote_engines: set[EngineId] = set()
         # Invalid engine -> (backoff, earliest release time). Kept across release
         # so that repeat invalidations back off.
@@ -1062,9 +1089,12 @@ class NixlBaseConnectorWorker:
         self._dram_src_handles_by_block_size: dict[int, int | None] = {}
 
         # PP>1: this worker holds a contiguous layer slice. Push transfers it
-        # into the PP=1 remote's regions that hold its layers; a PP=1 puller
-        # reads each stage's regions into the local ones holding its layers.
+        # into the PP=1 remote's regions that hold its layers, or into the
+        # remote stage of the same rank when both sides run the same PP size;
+        # a PP=1 puller reads each stage's regions into the local ones holding
+        # its layers.
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
+        self.pp_rank = get_pp_group().rank_in_group if self.pp_size > 1 else 0
         if self.pp_size > 1:
             if (
                 self._is_hma_required
@@ -1126,6 +1156,19 @@ class NixlBaseConnectorWorker:
         self._failed_recv_reqs: queue.Queue[ReqId] = queue.Queue()
         self._recv_failures: set[ReqId] = set()
         self._pending_recv_notifs: dict[ReqId, list[tuple[str, bytes]]] = {}
+
+        gather_config = DcpGatherConfig.from_kv_transfer_config(
+            vllm_config.kv_transfer_config
+        )
+        # Unset: on where nothing else pairs, a hybrid (Mamba) DCP decode that
+        # pulls (other hybrid transfers need matching DCP sizes).
+        gather_enabled = (
+            gather_config.enabled
+            if gather_config.enabled is not None
+            else self._has_mamba and self.dcp_size > 1 and self._TRANSFER_MODE == "pull"
+        )
+        if gather_enabled:
+            self._dcp_gather = DcpGather(self, gather_config)
 
         # Handshake metadata of this worker for NIXL transfers.
         self.xfer_handshake_metadata: NixlHandshakePayload | None = None
@@ -1345,6 +1388,7 @@ class NixlBaseConnectorWorker:
         p_remote_ranks = self.transfer_topo.handshake_target_ranks(
             remote_tp_size, remote_dcp_size
         )
+        remote_pp_ranks, remote_pp_size = self._remote_pp_stages(remote_pp_size)
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
         path = make_zmq_path("tcp", host, port)
         # Clock offset to the peer, estimated from the handshake round-trip.
@@ -1355,7 +1399,7 @@ class NixlBaseConnectorWorker:
 
         with zmq_ctx(zmq.REQ, path) as sock:
             for remote_pp_rank, remote_rank in itertools.product(
-                range(remote_pp_size), p_remote_ranks
+                remote_pp_ranks, p_remote_ranks
             ):
                 logger.debug(
                     "Querying metadata on path: %s at remote pp rank %s, tp rank %s",
@@ -1470,6 +1514,16 @@ class NixlBaseConnectorWorker:
 
         assert best_offset is not None
         return remote_rank_to_agent_name, best_offset
+
+    def _remote_pp_stages(self, remote_pp_size: int) -> tuple[Sequence[int], int]:
+        """The remote PP ranks to handshake with, and the PP size they act as.
+
+        Equal PP sizes pair stage to stage: the remote stage of this rank holds
+        the same layers and acts as a PP=1 peer.
+        """
+        if remote_pp_size == self.pp_size > 1:
+            return [self.pp_rank], 1
+        return range(remote_pp_size), remote_pp_size
 
     def _add_notif_only_remote_agent(
         self, metadata: NixlAgentMetadata, remote_tp_size: int, remote_dcp_size: int = 1
@@ -2164,6 +2218,8 @@ class NixlBaseConnectorWorker:
             compatibility_hash=self.compat_hash,
             agent_metadata_bytes=encoder.encode(agent_metadata),
         )
+        if self._dcp_gather is not None:
+            self._dcp_gather.setup_local()
 
     def _ple_page_len(self) -> int:
         """Transfer length of one PLE state page.
@@ -2715,8 +2771,20 @@ class NixlBaseConnectorWorker:
             )
         # Keep the peer's regions that pair; descriptor ids index them.
         self._select_remote_regions(nixl_agent_meta, pairs.remote_regions)
+        gather_geometry = None
+        if self._dcp_gather is not None and self._dcp_gather.pairs_with(
+            nixl_agent_meta, remote_tp_size, remote_dcp_size, remote_pp_size
+        ):
+            # Attention pages are read whole through the staging buffer, at
+            # the prefill's page geometry (`gather_geometry`). The engine is
+            # registered with the local block size: the regular path (state
+            # pages) pairs prefill block j with local block j, and skips the
+            # block-size checks of DCP and hybrid pulls.
+            gather_geometry = GatherRemoteGeometry.of(nixl_agent_meta)
+            nixl_agent_meta.block_size = self.block_size
+            self._dcp_gather.add_engine(engine_id)
         # The push WRITE path is not validated with split remote blocks.
-        if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
+        elif self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
             self._split_remote_blocks(nixl_agent_meta)
         stage = self._add_remote_stage(
             nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
@@ -2878,9 +2946,14 @@ class NixlBaseConnectorWorker:
             raise NotImplementedError(
                 "NIXL pull does not yet support a mixed-memory producer"
             )
+        remote_mem_type = remote_mem_types.pop()
         stage.xfer_side_handles[remote_tp_rank] = self.nixl_wrapper.prep_xfer_dlist(
-            remote_agent_name, blocks_data, mem_type=remote_mem_types.pop()
+            remote_agent_name, blocks_data, mem_type=remote_mem_type
         )
+        if gather_geometry is not None and self._dcp_gather is not None:
+            self._dcp_gather.setup_remote(
+                engine_id, remote_agent_name, gather_geometry, pairs, remote_mem_type
+            )
 
         return remote_agent_name
 
@@ -2996,7 +3069,12 @@ class NixlBaseConnectorWorker:
             f"DCP sizes must divide one another: local={self.dcp_size}, "
             f"remote={remote_dcp_size} (engine {remote_engine_id})."
         )
-        if self._has_mamba and self.dcp_size != remote_dcp_size:
+        # Gather pairs (dcp_gather.py) read whole prefill pages through the
+        # staging buffer; their state pages pair 1:1 by logical block.
+        gather = self._dcp_gather is not None and self._dcp_gather.has_engine(
+            remote_engine_id
+        )
+        if self._has_mamba and self.dcp_size != remote_dcp_size and not gather:
             raise RuntimeError(
                 "Hybrid MLA+Mamba NIXL transfers require matching DCP sizes, "
                 f"got local={self.dcp_size}, remote={remote_dcp_size}."
@@ -3059,6 +3137,7 @@ class NixlBaseConnectorWorker:
             )
         if (
             (self.dcp_size > 1 or remote_dcp_size > 1)
+            and not gather
             and not all(
                 stage.pairs.groups_match
                 for stage in self._remote_stages[remote_engine_id].values()
@@ -3073,9 +3152,13 @@ class NixlBaseConnectorWorker:
             )
         # DCP shards tokens across ranks at the logical block size, and reads
         # pair blocks by logical position.
-        if (self.dcp_size > 1 or remote_dcp_size > 1) and (
-            self.block_size * self._physical_blocks_per_logical_kv_block
-            != nixl_agent_meta.block_size * remote_physical_per_logical
+        if (
+            (self.dcp_size > 1 or remote_dcp_size > 1)
+            and not gather
+            and (
+                self.block_size * self._physical_blocks_per_logical_kv_block
+                != nixl_agent_meta.block_size * remote_physical_per_logical
+            )
         ):
             raise NotImplementedError("DCP requires matching P/D logical block sizes")
         if (
@@ -3201,7 +3284,11 @@ class NixlBaseConnectorWorker:
         # replication caps per-rank heads at 1 when tp > total_kv_heads
         # (issue #45330). Mamba uses the ssm_sizes counterpart, so skip here.
         local_regions = local_region_ids or range(len(self.block_len_per_layer))
-        if self._has_mamba and self.use_mla:
+        if gather:
+            # The prefill's pages hold DCP x our tokens (checked per region by
+            # DcpGather.setup_remote); state pages go by ssm_sizes as usual.
+            pass
+        elif self._has_mamba and self.use_mla:
             # Hybrid MLA+SSM (e.g. KimiLinear's KDA+MLA): regions are
             # kernel-granularity views of the mamba-unified page. The MLA
             # per-token page is TP-independent, so the block lengths must
@@ -3519,6 +3606,8 @@ class NixlBaseConnectorWorker:
         done_recving, newly_failed = self._pop_done_transfers(self._recving_transfers)
         if newly_failed:
             self._recv_failures.update(newly_failed)
+        if self._dcp_gather is not None:
+            self._dcp_gather.advance(done_recving, newly_failed)
 
         done_sending.update(self._replicated_pcp_done_sending)
         self._replicated_pcp_done_sending.clear()
@@ -3583,6 +3672,8 @@ class NixlBaseConnectorWorker:
 
             self._send_pending_recv_notifs(req_id)
             assert meta.remote is not None
+            # A completed read shows the connection to the peer works.
+            self._failed_reqs_by_engine.pop(meta.remote.engine_id, None)
             if self.use_host_buffer:
                 self.sync_recved_kv_to_device(req_id, meta)
 
@@ -3783,11 +3874,14 @@ class NixlBaseConnectorWorker:
                         req_id=req_id,
                         error=e,
                     )
-                    if not self._handle_failed_transfer(
-                        req_id, handle, failed_req_ids, error=e
-                    ):
+                    if not self._handle_failed_transfer(req_id, handle, error=e):
                         in_progress.append(handle)
+                    elif len(handles) == 1 and self._hold_for_reread(req_id, e):
+                        continue
+                    failed_req_ids.add(req_id)
 
+            if req_id not in transfers:
+                continue  # Held for a re-read, which posts its own transfers.
             if not in_progress:
                 done_req_ids.add(req_id)
                 del transfers[req_id]
@@ -3841,13 +3935,17 @@ class NixlBaseConnectorWorker:
                 and meta.remote is not None
             ):
                 self._failed_remote_engines.add(meta.remote.engine_id)
-                if nixlRemoteDisconnectError is not None and isinstance(
-                    error, nixlRemoteDisconnectError
-                ):
+                if _is_remote_disconnect(error):
                     self._disconnected_remote_engines.add(meta.remote.engine_id)
+                self._failed_reqs_by_engine[meta.remote.engine_id].add(req_id)
         if failed_req_ids is not None:
             failed_req_ids.add(req_id)
         return handle is None or self._try_release_xfer_handle(req_id, handle)
+
+    def _hold_for_reread(self, req_id: str, error: BaseException) -> bool:
+        """Hold a receive whose only read failed with `error`, to read it again
+        instead of failing it. The failed handle is already released."""
+        return False
 
     def _send_pending_recv_notifs(self, req_id: str) -> None:
         """Send notifications deferred by split DRAM/VRAM reads."""
@@ -4398,13 +4496,17 @@ class NixlBaseConnectorWorker:
                     logger.warning(
                         "NIXL lost the connection to remote engine %s.", engine_id
                     )
-                    self._mark_remote_engine_invalid(engine_id, now)
+                    self._mark_remote_engine_invalid(
+                        engine_id, now, "NIXL reported a lost connection"
+                    )
                 continue
             agents = self._remote_agents.get(engine_id, {}).values()
             try:
                 # No descriptors: query local existence, not peer health.
                 if not all(map(self.nixl_wrapper.check_remote_metadata, agents)):
-                    self._mark_remote_engine_invalid(engine_id, now)
+                    self._mark_remote_engine_invalid(
+                        engine_id, now, "local NIXL metadata was invalidated"
+                    )
             except Exception:
                 logger.warning(
                     "Could not check local NIXL metadata for engine %s.",
@@ -4413,6 +4515,18 @@ class NixlBaseConnectorWorker:
                 )
         self._failed_remote_engines.clear()
         self._disconnected_remote_engines.clear()
+        # A failed read can leave the backend connection to the peer failed
+        # while its metadata stays loaded, so only a fresh handshake recovers.
+        for engine_id, req_ids in list(self._failed_reqs_by_engine.items()):
+            if engine_id not in self._remote_agents:
+                del self._failed_reqs_by_engine[engine_id]
+            elif (
+                _RELEASE_FAILED_PEERS
+                and engine_id not in self._invalid_remote_engines
+                and len(req_ids) >= _PEER_FAILED_REQS_BEFORE_RELEASE
+            ):
+                del self._failed_reqs_by_engine[engine_id]
+                self._mark_remote_engine_invalid(engine_id, now, "reads keep failing")
         # Invalid peers keep rejecting new reads until their backoff has elapsed.
         invalid = {
             engine_id
@@ -4437,8 +4551,11 @@ class NixlBaseConnectorWorker:
                 engine_id,
             )
 
-    def _mark_remote_engine_invalid(self, engine_id: EngineId, now: float) -> None:
-        """Schedule release of an engine whose local NIXL metadata is gone.
+    def _mark_remote_engine_invalid(
+        self, engine_id: EngineId, now: float, reason: str
+    ) -> None:
+        """Schedule release of an engine whose local NIXL metadata is gone or
+        whose reads keep failing.
 
         The first invalidation is released as soon as reads drain. Repeats
         before the peer has stayed healthy for the max backoff double the
@@ -4458,9 +4575,9 @@ class NixlBaseConnectorWorker:
         self._invalid_engine_backoff[engine_id] = (backoff, now + backoff)
         self._invalid_remote_engines.add(engine_id)
         logger.warning(
-            "Local NIXL metadata for remote engine %s was invalidated; "
-            "re-handshaking after reads drain%s.",
+            "Remote engine %s: %s; re-handshaking after reads drain%s.",
             engine_id,
+            reason,
             f" and a {backoff:.0f}s backoff" if backoff else "",
         )
 
@@ -4479,6 +4596,8 @@ class NixlBaseConnectorWorker:
         for stage in self._remote_stages.pop(engine_id, {}).values():
             for handle in stage.xfer_side_handles.values():
                 self.nixl_wrapper.release_dlist_handle(handle)
+        if self._dcp_gather is not None:
+            self._dcp_gather.release(engine_id)
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
             agents = self._remote_agents.pop(engine_id)
@@ -4490,6 +4609,7 @@ class NixlBaseConnectorWorker:
 
         self._failed_remote_engines.discard(engine_id)
         self._disconnected_remote_engines.discard(engine_id)
+        self._failed_reqs_by_engine.pop(engine_id, None)
         self._invalid_remote_engines.discard(engine_id)
 
         self.kv_caches_base_addr.pop(engine_id, None)

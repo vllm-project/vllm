@@ -4,15 +4,21 @@
 
 import math
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+from vllm.distributed.kv_transfer.kv_connector.v1 import step_fence
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorTransferResults,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
+    _is_remote_disconnect,
     _RegionPairs,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_gather import GatherJob
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
     NixlConnectorMetadata,
@@ -21,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
     ReadSpec,
+    TPMapping,
     _is_attention_spec,
 )
 from vllm.logger import init_logger
@@ -45,6 +52,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
+        # READs waiting for their step fence: (req_id, meta, event), in order.
+        self._fenced_reads: list[tuple[str, ReqMeta, Any]] = []
+        # Read a request again once, after its remote re-handshakes, when its read
+        # failed because the connection was lost (kv_reread_on_disconnect).
+        self._reread_on_disconnect = bool(
+            self.kv_transfer_config.get_from_extra_config(
+                "kv_reread_on_disconnect", False
+            )
+        )
+        # Requests held for that re-read, and every request that has had one.
+        self._reread_pending: dict[ReqId, ReqMeta] = {}
+        self._reread_reqs: set[ReqId] = set()
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Start loading by triggering non-blocking nixl_xfer.
@@ -54,6 +73,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # replicated-PCP ranks > 0 (which return early) and this step's reads see
         # this round's renewals.
         self._send_heartbeats(metadata)
+        # READs deferred by earlier steps go first (their fences are older).
+        self._post_fenced_reads()
+        fence = step_fence.current_event()
 
         for req_id, meta in metadata.reqs_to_recv.items():
             meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
@@ -79,11 +101,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Aborted cleanup requests have already been removed from the scheduler.
             if meta.awaiting_kvs or any(meta.local_block_ids):
                 self._recving_metadata[req_id] = meta
-            self._read_blocks_for_req(req_id, meta)
+            self._read_blocks_when_fenced(req_id, meta, fence)
 
         # Start transfers for requests whose handshakes have now finished.
         while not self._ready_requests.empty():
-            self._read_blocks_for_req(*self._ready_requests.get_nowait())
+            self._read_blocks_when_fenced(*self._ready_requests.get_nowait(), fence)
 
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
             # Replicated-KV PCP: only PCP rank 0 serves the KV, so this rank
@@ -127,6 +149,117 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._reqs_to_send[req_id] = expiration_time
 
         self._step_housekeeping()
+
+    def _read_blocks_when_fenced(self, req_id: str, meta: ReqMeta, fence) -> None:
+        # A READ into newly allocated blocks waits for the GPU work of the steps
+        # before the one that allocated them (step_fence); it is posted by a
+        # later start_load_kv or get_transfer_results.
+        if any(meta.local_block_ids) and not step_fence.done(fence):
+            self._fenced_reads.append((req_id, meta, fence))
+        else:
+            self._read_blocks_for_req(req_id, meta)
+
+    def _post_fenced_reads(self) -> None:
+        pending: list[tuple[str, ReqMeta, Any]] = []
+        for req_id, meta, fence in self._fenced_reads:
+            if req_id not in self._recving_metadata:
+                continue  # Already failed or cleaned up: its blocks are not ours.
+            if pending or not step_fence.done(fence):
+                pending.append((req_id, meta, fence))
+            else:
+                self._read_blocks_for_req(req_id, meta)
+        self._fenced_reads = pending
+
+    def get_transfer_results(self) -> KVConnectorTransferResults:
+        self._post_fenced_reads()
+        results = super().get_transfer_results()
+        if self._reread_reqs:
+            self._reread_reqs &= self._recving_metadata.keys()
+        return results
+
+    def _step_housekeeping(self) -> None:
+        super()._step_housekeeping()
+        if self._reread_pending:
+            self._post_rereads()
+
+    def _hold_for_reread(self, req_id: str, error: BaseException) -> bool:
+        meta = self._recving_metadata.get(req_id)
+        if (
+            not self._reread_on_disconnect
+            or not _is_remote_disconnect(error)
+            or req_id in self._reread_reqs
+            or meta is None
+            or meta.remote is None
+            # Without an exported deadline the re-read could not be checked.
+            or meta.remote.blocks_expiry_time is None
+            or (
+                self._dcp_gather is not None
+                and meta.remote.engine_id in self._dcp_gather.regions
+            )
+        ):
+            return False
+        engine_id = meta.remote.engine_id
+        self._reread_reqs.add(req_id)
+        self._reread_pending[req_id] = meta
+        # Its failed read was its only one: drop it, so the request is not
+        # reported received, and the notification it would have sent.
+        self._recving_transfers.pop(req_id, None)
+        self._pending_recv_notifs.pop(req_id, None)
+        # Heartbeats sent before the loss was seen may not have reached the
+        # remote, so reads from it are checked against the exported deadlines.
+        for key in [key for key in self._remote_leases if key[0] == engine_id]:
+            del self._remote_leases[key]
+        logger.warning(
+            "Lost the connection to remote engine %s while reading request %s; "
+            "reading it again once the engine re-handshakes.",
+            engine_id,
+            req_id,
+        )
+        return True
+
+    def _post_rereads(self) -> None:
+        """Read held requests again once their remote's NIXL state is released,
+        which makes the read re-handshake, or replaced."""
+        for req_id, meta in list(self._reread_pending.items()):
+            assert meta.remote is not None
+            engine_id = meta.remote.engine_id
+            if req_id not in self._recving_metadata:
+                del self._reread_pending[req_id]  # Aborted.
+                continue
+            if engine_id in (
+                self._failed_remote_engines | self._disconnected_remote_engines
+            ):
+                continue  # Not invalidated yet.
+            if engine_id in self._invalid_remote_engines:
+                if not self._is_remote_read_expired(meta):
+                    continue  # Released once its reads drain and any backoff ends.
+                del self._reread_pending[req_id]
+                logger.warning(
+                    "Not reading request %s again: remote engine %s was not "
+                    "released before the blocks' lease ran out.",
+                    req_id,
+                    engine_id,
+                )
+                self._handle_failed_transfer(
+                    req_id, None, self._recv_failures, record_failed_transfer=False
+                )
+                continue
+            del self._reread_pending[req_id]
+            logger.info(
+                "Reading request %s again from remote engine %s.", req_id, engine_id
+            )
+            self._read_blocks_for_req(req_id, meta)
+
+    def _record_heartbeat_sent(
+        self, key: tuple[EngineId, str], now: float, deadline: float, extension: int
+    ) -> None:
+        # Nor may heartbeats over a connection already seen lost.
+        if self._reread_on_disconnect and (
+            key[0] in self._disconnected_remote_engines
+            or key[0] in self._invalid_remote_engines
+        ):
+            return
+        super()._record_heartbeat_sent(key, now, deadline, extension)
 
     def _is_remote_read_expired(self, meta: ReqMeta) -> bool:
         """Whether the remote's lease on the blocks has (nearly) run out, after
@@ -217,6 +350,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         plan = self.tp_mappings[engine_id]
         remote_info = self.transfer_topo.get_engine_info(engine_id)
         tp_ratio = self.transfer_topo.tp_ratio(remote_info.remote_tp_size)
+
+        if self._dcp_gather is not None and engine_id in self._dcp_gather.regions:
+            self._read_blocks_for_req_gather(req_id, meta, plan)
+            return
 
         dcp_active = self.dcp_size > 1 or remote_info.remote_dcp_size > 1
         different_block_sizes = (
@@ -537,6 +674,136 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         )
                         self.xfer_stats.record_failed_notification()
 
+    def _read_blocks_for_req_gather(
+        self, req_id: str, meta: ReqMeta, plan: TPMapping
+    ) -> None:
+        """Read a request from a non-DCP prefill into this DCP rank.
+
+        Attention pages go through the gather staging (dcp_gather.py), state
+        pages through the regular hetero-TP read. The prefill is notified
+        once every read and scatter is done.
+        """
+        assert meta.remote is not None
+        gather = self._dcp_gather
+        assert gather is not None
+        engine_id = meta.remote.engine_id
+        remote_rank = plan.all_source_ranks[0]
+        local_ids = [list(group) for group in meta.local_block_ids]
+        remote_ids = [list(group) for group in meta.remote.block_ids]
+        computed = meta.local_num_computed_blocks
+        pairs_by_group: dict[int, list[tuple[int, int]]] = {}
+        direct_by_group: dict[int, list[tuple[int, int, int]]] = {}
+        for g in range(len(local_ids)):
+            if not _is_attention_spec(self._group_spec_types[g]):
+                continue
+            # `local_ids` already skips locally cached blocks, the remote list
+            # does not: local block i is remote block start + i.
+            start = computed[g] if computed else 0
+            if not self.kv_cache_config.transfer_groups[g].dcp_sharded:
+                # A prefill block holds DCP local blocks of this group.
+                direct = []
+                for i, local_block in enumerate(local_ids[g]):
+                    prefill_index, sub_block = divmod(start + i, self.dcp_size)
+                    if prefill_index >= len(remote_ids[g]):
+                        break
+                    if local_block != 0:
+                        direct.append(
+                            (local_block, sub_block, remote_ids[g][prefill_index])
+                        )
+                direct_by_group[g] = direct
+                local_ids[g] = []
+                remote_ids[g] = []
+                continue
+            remote_group = remote_ids[g][start:]
+            pairs_by_group[g] = [
+                (local_block, remote_block)
+                for local_block, remote_block in zip(local_ids[g], remote_group)
+                # The null block of a sliding window group holds nothing.
+                if local_block != 0
+            ]
+            if len(local_ids[g]) > len(remote_group):
+                logger.warning_once(
+                    "DCP gather: decode allocated %d blocks of group %d, the "
+                    "prefill sent %d; the rest stays unwritten.",
+                    len(local_ids[g]),
+                    g,
+                    len(remote_group),
+                )
+            local_ids[g] = []
+            remote_ids[g] = []
+        items = [
+            [
+                pair
+                for g in gather.local_region_groups[region.local_region]
+                for pair in pairs_by_group.get(g, ())
+            ]
+            for region in gather.regions[engine_id]
+        ]
+        direct_items = [
+            [
+                item
+                for g in gather.local_region_groups[region.local_region]
+                for item in direct_by_group.get(g, ())
+            ]
+            for region in gather.direct.get(engine_id, ())
+        ]
+
+        # The gather path requires a PP=1 prefill (DcpGather.pairs_with).
+        stage = self._single_remote_stage(engine_id)
+        remote_agent = self._remote_agents[engine_id][(stage.pp_rank, remote_rank)]
+        remote_request_id = meta.remote.request_id
+
+        def read(defer_notif: bool) -> bool:
+            return self._read_blocks(
+                read_spec=ReadSpec(remote_rank, local_ids, remote_ids),
+                dst_engine_id=engine_id,
+                request_id=req_id,
+                remote_request_id=remote_request_id,
+                local_xfer_side_handle=self.src_xfer_handles_by_block_size[
+                    self.block_size
+                ],
+                local_dram_handle=None,
+                remote_xfer_side_handle=stage.xfer_side_handles[remote_rank],
+                expected_consumers=plan.local_consumers,
+                awaiting_kvs=meta.awaiting_kvs,
+                region_pairs=stage.pairs,
+                remote_region_num_blocks=stage.region_num_blocks,
+                remote_agent=remote_agent,
+                defer_notif=defer_notif,
+            )
+
+        if not any(items) and not any(direct_items):
+            # Nothing staged: the regular read, or a full-hit notification.
+            read(defer_notif=False)
+            return
+
+        self._recving_transfers.setdefault(req_id, [])
+        if any(local_ids):
+            # The state read leaves the notification for the end of the gather.
+            if not read(defer_notif=True):
+                return
+        else:
+            notif_id = f"{meta.remote.request_id}:{plan.local_consumers}".encode()
+            self._pending_recv_notifs.setdefault(req_id, []).append(
+                (remote_agent, notif_id)
+            )
+        if any(direct_items) and not gather.post_direct(
+            req_id, engine_id, remote_rank, direct_items
+        ):
+            return
+        if any(items):
+            job = GatherJob(
+                req_id=req_id,
+                engine_id=engine_id,
+                remote_rank=remote_rank,
+                items=items,
+            )
+            gather.jobs[req_id] = job
+            if gather.owner:
+                gather.start_owner_job(job)
+            else:
+                gather.post_round(job)
+
     def _read_blocks(
         self,
         read_spec: ReadSpec,
@@ -551,6 +818,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         region_pairs: _RegionPairs,
         remote_region_num_blocks: list[int],
         remote_agent: str,
+        defer_notif: bool = False,
     ) -> bool:
         """Post a READ point-to-point xfer request from a single local worker to
         a single remote worker.
@@ -679,14 +947,27 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     notif_id=notif_id,
                 )
                 return True
-            handle = self.nixl_wrapper.make_prepped_xfer(
-                "READ",
-                local_xfer_side_handle,
-                local_block_descs_ids,
-                remote_xfer_side_handle,
-                remote_block_descs_ids,
-                notif_msg=notif_id,
-            )
+            if defer_notif:
+                # Sent by get_transfer_results once the request is done.
+                handle = self.nixl_wrapper.make_prepped_xfer(
+                    "READ",
+                    local_xfer_side_handle,
+                    local_block_descs_ids,
+                    remote_xfer_side_handle,
+                    remote_block_descs_ids,
+                )
+                self._pending_recv_notifs.setdefault(request_id, []).append(
+                    (remote_agent, notif_id)
+                )
+            else:
+                handle = self.nixl_wrapper.make_prepped_xfer(
+                    "READ",
+                    local_xfer_side_handle,
+                    local_block_descs_ids,
+                    remote_xfer_side_handle,
+                    remote_block_descs_ids,
+                    notif_msg=notif_id,
+                )
 
             # Begin async xfer.
             self.nixl_wrapper.transfer(handle)
@@ -703,11 +984,17 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 dst_engine_id=dst_engine_id,
                 remote_rank=remote_rank,
             )
-            if not self._handle_failed_transfer(
-                request_id, handle, self._recv_failures, error=e
-            ):
+            released = self._handle_failed_transfer(request_id, handle, error=e)
+            if not released:
                 assert handle is not None
                 self._recving_transfers[request_id].append(handle)
+            # Only a request with no other read outstanding can be read again.
+            if not (
+                released
+                and not self._recving_transfers.get(request_id)
+                and self._hold_for_reread(request_id, e)
+            ):
+                self._recv_failures.add(request_id)
             return False
 
     def _read_blocks_mixed(
@@ -785,9 +1072,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         """
         assert self.transfer_topo is not None
         notified_req_ids: set[str] = set()
-        for notifs in self.nixl_wrapper.get_new_notifs().values():
+        for agent_name, notifs in self.nixl_wrapper.get_new_notifs().items():
             for notif in notifs:
                 msg = notif.decode("utf-8")
+
+                # DCP gather owner mode: a peer rank's pages landed / failed.
+                if self._dcp_gather is not None and self._dcp_gather.on_peer_notif(
+                    agent_name, msg
+                ):
+                    continue
 
                 # Handle heartbeat messages from D-side.
                 if msg.startswith(HB_NOTIF_PREFIX):

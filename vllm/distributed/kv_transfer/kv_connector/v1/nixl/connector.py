@@ -80,6 +80,8 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     """Base connector with common logic shared by pull and push modes."""
 
     _cache_hit_source = CacheHitSource.P2P
+    # KV roles that may run with pipeline_parallel_size > 1.
+    _pp_kv_roles: tuple[str, ...] = ("kv_producer",)
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
@@ -144,11 +146,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             )
 
         if parallel_config.pipeline_parallel_size > 1:
-            if kv_role != "kv_producer":
+            if kv_role not in self._pp_kv_roles:
                 raise NotImplementedError(
-                    "NIXL connectors support pipeline_parallel_size > 1 only for "
-                    "kv_producer. Use pipeline_parallel_size=1 for kv_consumer "
-                    "or kv_both."
+                    f"{type(self).__name__} supports pipeline_parallel_size > 1 "
+                    f"only for {' and '.join(self._pp_kv_roles)}."
                 )
             if vllm_config.kv_transfer_config.get_from_extra_config(
                 "bidirectional_kv_xfer", False
@@ -423,6 +424,10 @@ class NixlPullConnector(NixlBaseConnector):
 
 class NixlPushConnector(NixlBaseConnector):
     """Push-based (WRITE) NIXL KV transfer connector."""
+
+    # A pipeline-parallel consumer takes each stage's KV from the producer
+    # stage of the same rank.
+    _pp_kv_roles = ("kv_producer", "kv_consumer")
 
     def __init__(
         self,

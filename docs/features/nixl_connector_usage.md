@@ -158,6 +158,18 @@ python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
 
 NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. Explicit values are preserved and must divide the cache block size without exceeding it. For a block size of 16, explicit values of 1 and 8 are valid; 3 and 32 are rejected under either connector name.
 
+A decoder with `--cp-kv-cache-interleave-size 1` holds every DCP-size-th token, so it cannot read whole blocks from a prefiller without DCP. Set `"kv_connector_extra_config": {"dcp_gather": true}` on the decoder to pull from a TP=1 (data-parallel) prefiller anyway: each prefiller block is read once per DCP group, and each rank copies its own tokens out of it. The prefiller's `--block-size` must equal the decoder's block size times its DCP size. Optional decoder keys:
+
+| Key | Default | Description |
+| --- | ------- | ----------- |
+| `dcp_gather_owner` | `true` | Read each prefiller block on one rank of the DCP group, which writes the other ranks' tokens into their KV caches. With `false`, every rank reads every block. |
+| `dcp_gather_slots` | `8` | Blocks in flight per rank (staging buffer size). |
+| `dcp_gather_scatter_stream` | `"model"` | Run the token copy on the model's stream between steps (`"model"`) or on a side stream (`"side"`). |
+| `dcp_gather_ctas` | `264` (`132` on a side stream) | Thread blocks of the token copy kernel. |
+| `dcp_gather_peer_timeout_s` | `300` | With `dcp_gather_owner`, fail a request when none of the blocks it still misses lands from the other ranks for this many seconds. |
+
+With `dcp_gather` set, the decoder reserves, when it registers its KV caches, a staging buffer of `dcp_gather_slots` prefiller blocks of every attention layer (`dcp_gather_slots` × DCP size × the per-block KV bytes of those layers), and as much again for the writes of `dcp_gather_owner`. This memory comes on top of what `--gpu-memory-utilization` budgets: if the decoder runs out of memory at startup, lower either. Unset (the path is then on for a hybrid model's DCP decoder that pulls), the decoder reserves these buffers when the first TP=1 prefiller pairs through this path, and holds none while its prefillers pair through the regular path. Each engine step moves a request by at most `dcp_gather_slots` blocks per rank. With `dcp_gather` set, a TP=1 prefiller that misses a requirement is rejected at the handshake instead of being paired through the regular path.
+
 ## Environment Variables
 
 - `VLLM_NIXL_SIDE_CHANNEL_PORT`: Port for NIXL handshake communication
@@ -176,6 +188,12 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - Default: 30
     - When a prefill request finishes, its KV blocks are held for this duration waiting for the decoder to read them. While the request is queued on the decoder, periodic heartbeats automatically extend the lease. If neither a heartbeat nor a read notification arrives before the lease expires, the blocks are freed. The heartbeat interval and extension amount are derived automatically from this value.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"kv_lease_duration": 60}}'`
+
+- `kv_reread_on_disconnect` (via `kv_connector_extra_config`, decoder side): Read a request's KV again after NIXL loses the connection to its prefiller, instead of failing the load. (Optional)
+    - Default: `false`
+    - Off, a read that fails with `NIXL_ERR_REMOTE_DISCONNECT` fails the load, which `kv_load_failure_policy` then handles (with `recompute`, the decoder prefills the whole prompt itself).
+    - On, the decoder re-handshakes with the prefiller and reads the same blocks once more, if the read was the request's only one and the prefiller's lease on the blocks has not run out. A second failure or a lease that runs out first (including while a repeatedly lost prefiller waits out its re-handshake backoff) fails the load as before. Heartbeats sent before the lost connection was seen do not count toward the lease, since they may not have arrived, so the re-read must start within `kv_lease_duration` of the prefill unless later heartbeats renew it.
+    - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"kv_reread_on_disconnect": true}}'`
 
 - `decoder_kv_blocks_ttl` (via `kv_connector_extra_config`): TTL (in seconds) for KV blocks cached on the decoder in bidirectional transfer mode. (Optional)
     - Default: 480

@@ -675,6 +675,7 @@ def make_nixl_push_scheduler(
     push_registration_timeout: float | None = None,
     is_bidirectional_kv_xfer_enabled: bool = False,
     has_mamba: bool = False,
+    early_announce: bool = False,
 ):
     """Create a NixlPushConnectorScheduler via __new__ (skipping __init__).
 
@@ -734,6 +735,11 @@ def make_nixl_push_scheduler(
     sched._push_registration_deadlines = {}
     sched._finished_request_blocks = {}
     sched._newly_finished_push_blocks = {}
+    sched._early_announce = early_announce
+    sched._early_candidates = {}
+    sched._early_pending = {}
+    sched._early_announced = {}
+    sched._early_revoked = set()
     sched._push_registration_timeout = (
         push_registration_timeout
         if push_registration_timeout is not None

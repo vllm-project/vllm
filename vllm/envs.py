@@ -228,6 +228,7 @@ if TYPE_CHECKING:
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
+    VLLM_KV_TRANSFER_STEP_FENCE: bool = True
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
@@ -1773,6 +1774,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (EpMoeLayer) up to its FRONT_MAX tokens per rank.
     "VLLM_KIMI_K3_HYBRID_EP_MOE": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_HYBRID_EP_MOE", "0"))
+    ),
+    # KV transfers into newly allocated blocks, and pushes out of a finished
+    # request's blocks, wait for the GPU work enqueued before the step that handed
+    # them over (vllm/distributed/kv_transfer/kv_connector/v1/step_fence.py).
+    # 0 = off.
+    "VLLM_KV_TRANSFER_STEP_FENCE": lambda: (
+        os.getenv("VLLM_KV_TRANSFER_STEP_FENCE", "1") == "1"
     ),
     # Kimi K3 specialized decode: the opt-in options for low-latency TP8 x DCP8
     # verify steps (DSpark k = 4, one to eight requests): the tensor-core sparse

@@ -2597,6 +2597,9 @@ def recv_worker():
     worker._engine_clock_offset = {}
     worker._remote_leases = {}
     worker._recving_transfers = defaultdict(list)
+    worker._reread_on_disconnect = False
+    worker._reread_pending = {}
+    worker._reread_reqs = set()
     worker._failed_recv_reqs = queue.Queue()
     worker._recv_failures = set()
     worker._handshake_lock = threading.RLock()
@@ -3934,6 +3937,161 @@ class TestPeerReplacement:
         self.transport.make_prepped_xfer.assert_not_called()
         self.transport.send_notif.assert_not_called()
         self.transport.remove_remote_agent.assert_not_called()
+
+    def _disconnect(self, monkeypatch):
+        """Make NIXL's lost-connection error type one the tests can raise."""
+
+        class RemoteDisconnectError(RuntimeError):
+            pass
+
+        monkeypatch.setattr(
+            "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker."
+            "nixlRemoteDisconnectError",
+            RemoteDisconnectError,
+        )
+        return RemoteDisconnectError("NIXL_ERR_REMOTE_DISCONNECT")
+
+    def _lose_read(self, monkeypatch, where, reread=True, deadline=1e12):
+        """Fail old-req's only read with a lost connection, posted or polled."""
+        error = self._disconnect(monkeypatch)
+        self.worker._reread_on_disconnect = reread
+        self.worker._engine_clock_offset["old"] = 0.0
+        self.worker._remote_leases[("old", "old-prefill")] = 1e12
+        metadata = self._request("old")
+        metadata.reqs_to_recv["old-req"].remote.blocks_expiry_time = deadline
+        if where == "post":
+            self.transport.transfer.side_effect = [error, "PROC"]
+        self.worker.start_load_kv(metadata)
+        first = self.transport.make_prepped_xfer.call_args
+        if where == "poll":
+            self.transport.check_xfer_state.side_effect = [error]
+        result = self._results()
+        self.transport.check_xfer_state.side_effect = None
+        self.transport.check_xfer_state.return_value = "DONE"
+        self.transport.make_prepped_xfer.reset_mock()
+        return result, first, error
+
+    @pytest.mark.parametrize("where", ["post", "poll"])
+    @pytest.mark.parametrize("reread", [True, False])
+    def test_lost_read_is_read_again_after_rehandshake(
+        self, monkeypatch, where, reread
+    ):
+        old_handle = self.worker._remote_stages["old"][0].xfer_side_handles[0]
+        with patch.object(self.worker.xfer_stats, "record_failed_transfer") as failed:
+            result, first, _ = self._lose_read(monkeypatch, where, reread)
+        failed.assert_called_once()
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        if not reread:
+            if not result.failed_recving:
+                result = self._results()
+            assert result.finished_recving == result.failed_recving == {"old-req"}
+            assert "old" not in self.worker._handshake_futures
+            return
+
+        # Neither received nor failed: the read re-handshakes the released peer,
+        # and is checked against the deadline P exported, not our heartbeats.
+        assert not result.finished_recving and not result.failed_recving
+        assert "old" in self.worker._handshake_futures
+        assert ("old", "old-prefill") not in self.worker._remote_leases
+        self.transport.make_prepped_xfer.assert_not_called()
+
+        self._connect("old")
+        self.worker._engine_clock_offset["old"] = 0.0
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        self.transport.make_prepped_xfer.assert_called_once()
+        again = self.transport.make_prepped_xfer.call_args
+        # The same blocks, through the peer's fresh descriptors.
+        assert again.args[3] != old_handle
+        assert list(again.args[2]) == list(first.args[2])
+        assert list(again.args[4]) == list(first.args[4])
+        result = self._results()
+        assert result.finished_recving == {"old-req"}
+        assert not result.failed_recving
+        assert not self.worker._reread_reqs and not self.worker._reread_pending
+
+    def test_lost_read_is_read_again_only_once(self, monkeypatch):
+        _, _, error = self._lose_read(monkeypatch, "poll")
+        self._connect("old")
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        self.transport.make_prepped_xfer.assert_called_once()
+        self.transport.check_xfer_state.side_effect = [error]
+        result = self._results()
+        assert result.finished_recving == result.failed_recving == {"old-req"}
+        assert not self.worker._reread_pending
+
+    def test_lost_read_past_lease_is_not_read_again(self, monkeypatch):
+        now = {"t": 1000.0}
+        monkeypatch.setattr(time, "perf_counter", lambda: now["t"])
+        self._lose_read(monkeypatch, "post", deadline=1010.0)
+        # The re-handshake took longer than what was left of the exported lease.
+        now["t"] = 1006.0
+        self._connect("old")
+        self.worker._engine_clock_offset["old"] = 0.0
+        with patch.object(
+            self.worker.xfer_stats, "record_declined_expired_read"
+        ) as declined:
+            self.worker.start_load_kv(NixlConnectorMetadata())
+            result = self._results()
+        declined.assert_called_once()
+        self.transport.make_prepped_xfer.assert_not_called()
+        assert result.finished_recving == result.failed_recving == {"old-req"}
+
+    def test_held_read_ignores_heartbeats_and_aborts(self, monkeypatch):
+        # A handshake elsewhere defers the peer's release, so the read stays held.
+        self.worker._handshake_futures["other"] = Future()
+        self._lose_read(monkeypatch, "poll")
+        assert "old" in self.worker._disconnected_remote_engines
+        assert "old-req" in self.worker._reread_pending
+        # Heartbeats over the lost connection may not arrive: no renewal.
+        self.worker._record_heartbeat_sent(("old", "old-prefill"), 1.0, 1e12, 20)
+        assert ("old", "old-prefill") not in self.worker._remote_leases
+
+        # Aborted while held: nothing is read again.
+        del self.worker._recving_metadata["old-req"]
+        del self.worker._handshake_futures["other"]
+        self._results()
+        assert not self.worker._reread_pending
+        self.transport.make_prepped_xfer.assert_not_called()
+
+    def test_held_read_waits_out_a_backoff(self, monkeypatch):
+        # Lost again soon after a recovery: the peer is released only after a
+        # backoff, which the held read waits out while the lease allows.
+        now = {"t": 1000.0}
+        monkeypatch.setattr(time, "perf_counter", lambda: now["t"])
+        self.worker._invalid_engine_backoff["old"] = (0.0, 999.0)
+        result, first, _ = self._lose_read(monkeypatch, "poll")
+        assert not result.finished_recving and not result.failed_recving
+        assert self.worker._invalid_engine_backoff["old"][0] > 0
+        self.transport.remove_remote_agent.assert_not_called()
+
+        now["t"] += self.worker._invalid_engine_backoff["old"][0] + 0.5
+        self._results()
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        self._connect("old")
+        self.worker._engine_clock_offset["old"] = 0.0
+        self.worker.start_load_kv(NixlConnectorMetadata())
+        self.transport.make_prepped_xfer.assert_called_once()
+        again = self.transport.make_prepped_xfer.call_args
+        assert list(again.args[2]) == list(first.args[2])
+        result = self._results()
+        assert result.finished_recving == {"old-req"}
+        assert not result.failed_recving
+
+    def test_lost_read_beside_another_read_fails(self, monkeypatch):
+        error = self._disconnect(monkeypatch)
+        self.worker._reread_on_disconnect = True
+        self.worker._recving_metadata.update(self._request("old").reqs_to_recv)
+        self.worker._recving_transfers["old-req"] = [10, 11]
+
+        def state(handle):
+            if handle == 10:
+                raise error
+            return "DONE"
+
+        self.transport.check_xfer_state.side_effect = state
+        result = self._results()
+        assert result.finished_recving == result.failed_recving == {"old-req"}
+        assert not self.worker._reread_pending
 
     def test_eviction_clears_pending_recovery(self):
         self.worker._failed_remote_engines.add("old")
@@ -5455,27 +5613,35 @@ def test_explicit_kv_role_no_deprecation_warning(default_vllm_config, dist_init)
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
+@pytest.mark.parametrize(
+    "connector_cls, kv_role, match",
+    [
+        (NixlConnector, "kv_consumer", "NixlPullConnector.*only for kv_producer"),
+        (NixlConnector, "kv_both", "NixlPullConnector.*only for kv_producer"),
+        (NixlPushConnector, "kv_consumer", None),
+        (NixlPushConnector, "kv_both", "only for kv_producer and kv_consumer"),
+    ],
+)
 @pytest.mark.parametrize("connector_role", list(KVConnectorRole))
-@pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pp_rejects_receiving_roles(
-    default_vllm_config, dist_init, connector_cls, connector_role, kv_role
+def test_pp_receiving_roles_need_push(
+    default_vllm_config, dist_init, connector_cls, kv_role, match, connector_role
 ):
-    """Reject decode PP before stages can report TP-only read completions."""
+    """Decode PP needs push, where each stage takes its KV from the producer
+    stage of the same rank; pull stages would report TP-only reads."""
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role=kv_role, block_size=block_size)
     config.parallel_config.pipeline_parallel_size = 2
+    kv_cache_config = make_kv_cache_config(block_size=block_size)
 
-    with pytest.raises(NotImplementedError, match="NIXL connectors.*kv_producer"):
-        connector_cls(
-            config,
-            connector_role,
-            make_kv_cache_config(block_size=block_size),
-        )
+    if match is None:
+        connector_cls(config, connector_role, kv_cache_config)
+        return
+    with pytest.raises(NotImplementedError, match=match):
+        connector_cls(config, connector_role, kv_cache_config)
 
 
 @pytest.mark.cpu_test
