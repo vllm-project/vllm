@@ -1097,6 +1097,25 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             configure_dense_draft(vllm_config.speculative_config, hf_text_config)
 
 
+class EkaV1ForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        attention_config = vllm_config.attention_config
+        if (
+            (current_platform.is_cuda() or current_platform.is_rocm())
+            and attention_config.backend is None
+            and not attention_config.backend_per_kind
+        ):
+            # MLACommonBackend.get_supported_head_sizes() includes 320, which
+            # FlashMLA, FlashInferMLA, CutlassMLA (D_latent=512), and
+            # ROCM_AITER_MLA inherit even though their decode kernels assume
+            # kv_lora_rank=512 (head_size=576). Eka uses 256 + 64 = 320, which
+            # TRITON_MLA supports directly.
+            attention_config.backend = AttentionBackendEnum.TRITON_MLA
+
+
 class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2091,6 +2110,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "DeepseekV41ForCausalLM": DeepseekV4ForCausalLMConfig,
     "DeepseekV32ForCausalLM": DeepseekV32ForCausalLM,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaModelForBlockDiffusionConfig,  # noqa: E501
+    "EkaV1ForCausalLM": EkaV1ForCausalLMConfig,
     "EmbeddingGemma2Model": EmbeddingGemma2ModelConfig,
     "ErgoForCausalLM": ErgoForCausalLMConfig,
     "Ernie4_5_VLMoeForConditionalGeneration": Ernie4_5_VLMoeForConditionalGenerationConfig,  # noqa: E501

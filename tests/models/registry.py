@@ -280,6 +280,12 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
             "layer_types": ["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
         },
     ),
+    "EkaV1ForCausalLM": _HfExamplesInfo(
+        "soketlabs/EKA-1",
+        use_original_num_layers=True,
+        # One Mamba2, one MoE and one MLA attention layer.
+        hf_overrides={"num_hidden_layers": 3, "hybrid_override_pattern": "ME*"},
+    ),
     "ErgoForCausalLM": _HfExamplesInfo(
         "Amazon-FMR/Ergo",
         use_original_num_layers=True,
