@@ -110,6 +110,48 @@ async fn post(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn load_endpoint_tracks_decision_requests() {
+    for (path, body) in [
+        (
+            "/v1/decisions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": "x",
+                "questions": [{"type": "predicate", "instructions": "Is it valid?"}],
+            }),
+        ),
+        (
+            "/v1/systemone",
+            json!({
+                "state": "x",
+                "questions": {"valid": {"type": "noul", "instructions": "Is it valid?"}},
+            }),
+        ),
+    ] {
+        let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+            default_ready_response(),
+            chatml_backend(true),
+            with_probed_decisions,
+            generative_scoring_script(vec![vec![-0.1, -2.5]], Arc::default()),
+        )
+        .await;
+        let mut app = build_router(state);
+        let request = Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("build request");
+
+        let response = app.call(request).await.expect("call app");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(server_load(&app).await, 1, "{path}");
+        drop(response);
+        assert_eq!(server_load(&app).await, 0, "{path}");
+        engine_task.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn decisions_read_each_question_from_its_label_logprobs() {
     let requests = Arc::default();
     let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
@@ -614,6 +656,81 @@ async fn systemone_refuses_what_python_refuses() {
             "400 Bad Request: question 'q': noul criteria must be an object with true and false",
         ]
     "#]].assert_debug_eq(&messages);
+}
+
+/// Like Python, every read of a decision runs on the engine
+/// `X-data-parallel-rank` names, on both routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn decision_reads_run_on_the_requested_data_parallel_rank() {
+    let predicate = json!({"type": "predicate", "instructions": "Q?"});
+    let mut ranks = Vec::new();
+    for (uri, body) in [
+        (
+            "/v1/decisions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": "x",
+                "questions": [predicate, predicate],
+            }),
+        ),
+        (
+            "/v1/systemone",
+            json!({
+                "state": "x",
+                "questions": {
+                    "a": {"type": "noul", "instructions": "A?"},
+                    "b": {"type": "noul", "instructions": "B?"},
+                },
+            }),
+        ),
+    ] {
+        let requests = Arc::default();
+        let (state, engine_task) = test_admin_state_on_engine(
+            EngineId::from_engine_index(1),
+            EngineCoreReadyResponse {
+                data_parallel_rank: 1,
+                ..default_ready_response()
+            },
+            chatml_backend(true),
+            with_probed_decisions,
+            generative_scoring_script(vec![vec![-0.1, -2.5]; 2], Arc::clone(&requests)),
+        )
+        .await;
+        let response = build_router(state)
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("X-data-parallel-rank", "1")
+                    .body(Body::from(body.to_string()))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{uri}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        engine_task.finish().await;
+        for request in requests.lock().unwrap().iter() {
+            ranks.push(format!("{uri}: {:?}", request.data_parallel_rank));
+        }
+    }
+    expect_test::expect![[r#"
+        [
+            "/v1/decisions: Some(1)",
+            "/v1/decisions: Some(1)",
+            "/v1/systemone: Some(1)",
+            "/v1/systemone: Some(1)",
+        ]
+    "#]]
+    .assert_debug_eq(&ranks);
 }
 
 /// A decision read whose output stream fails after submission is classified
