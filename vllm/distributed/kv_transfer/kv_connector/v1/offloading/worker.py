@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
-from dataclasses import replace
 
 import torch
 
@@ -83,7 +82,13 @@ class OffloadingConnectorWorker:
             kv_cache_config.kv_cache_groups[group_id] for group_id in selected_group_ids
         )
         mappings = derive_canonical_mappings(
-            self.vllm_config, kv_cache_config, kv_caches
+            self.vllm_config,
+            kv_cache_config,
+            kv_caches,
+            replicated_mamba2=(
+                self.spec.config.canonical_layout
+                and self.spec.config.mamba2_format is not None
+            ),
         )
 
         # layer_name -> (num_blocks, page_size_bytes) tensor
@@ -97,6 +102,8 @@ class OffloadingConnectorWorker:
             num_blocks = kv_cache_config.num_blocks
             per_layer_specs = kv_cache_group.kv_cache_specs
             for layer_name, layer_kv_cache_spec in per_layer_specs.items():
+                if not isinstance(layer_kv_cache_spec, (AttentionSpec, MambaSpec)):
+                    raise NotImplementedError
                 ref = group_kernel_blocks(kv_caches[layer_name], num_blocks)
                 page = layer_kv_cache_spec.page_size_bytes
                 # A padded page split into kernel blocks spreads its padding
@@ -140,16 +147,9 @@ class OffloadingConnectorWorker:
                 )
                 page_size_bytes[layer_name] = page // num_heads
 
-                if isinstance(layer_kv_cache_spec, AttentionSpec):
-                    unpadded_page_size_bytes[layer_name] = (
-                        layer_kv_cache_spec.unpadded_page_size_bytes // num_heads
-                    )
-                elif isinstance(layer_kv_cache_spec, MambaSpec):
-                    unpadded_page_size_bytes[layer_name] = replace(
-                        layer_kv_cache_spec, page_size_padded=None
-                    ).page_size_bytes
-                else:
-                    raise NotImplementedError
+                unpadded_page_size_bytes[layer_name] = (
+                    layer_kv_cache_spec.real_page_size_bytes // num_heads
+                )
 
         # Packed layouts (e.g. DSv4) interleave all layers within each manager
         # block: a layer view's block stride exceeds its page size. Offload the

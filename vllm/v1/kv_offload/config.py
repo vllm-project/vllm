@@ -143,3 +143,5 @@ class OffloadingConfig:
     kv_cache_layout: str | None = None
     # Identical GQA head copies per shard in a certified canonical TP layout.
     canonical_kv_replicas: int = 1
+    # Persisted format identity for a certified hybrid with shared Mamba2 B/C.
+    mamba2_format: str | None = None
