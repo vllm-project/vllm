@@ -577,6 +577,7 @@ class EngineCoreReadyResponse:
     config_hash: str | None = None
     enable_expert_parallel: bool = False
     supports_prompt_logprobs: bool = True
+    supports_thinking_token_budget: bool = True
     allow_missing_mm_embeddings: bool = False
     is_kv_consumer: bool = False
     writes_aux_objects: bool = False
@@ -634,6 +635,7 @@ ready_response = EngineCoreReadyResponse(
     config_hash="0123456789",
     enable_expert_parallel=True,
     supports_prompt_logprobs=False,
+    supports_thinking_token_budget=False,
     allow_missing_mm_embeddings=True,
     is_kv_consumer=True,
     writes_aux_objects=True,
