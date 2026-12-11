@@ -107,6 +107,10 @@ def should_skip_weight(
     belong to the local rank and should be skipped during loading."""
     if local_expert_ids is None:
         return False
+    from vllm.distributed.elastic_ep import disk_load
+
+    if disk_load.active():
+        return disk_load.skips(weight_name)
     eid = parse_expert_id(weight_name)
     if eid is None:
         # Not an expert weight (dense / shared-expert / embedding) → keep.

@@ -572,7 +572,15 @@ class DefaultModelLoader(BaseModelLoader):
             ):
                 self.load_config.safetensors_load_strategy = "torchao"
 
-        self._init_ep_weight_filter(model, model_config)
+        from vllm.distributed.elastic_ep import disk_load
+
+        if disk_load.active():
+            # Scale-up worker: experts come from the EPLB reshuffle.
+            disk_load.fill_dummy(model)
+            self.local_expert_ids = set()
+            disk_load.wait_prefetch()
+        else:
+            self._init_ep_weight_filter(model, model_config)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
@@ -592,7 +600,7 @@ class DefaultModelLoader(BaseModelLoader):
             if self.enable_weights_track is not None
             else default_enable_weights_track
         )
-        if enable_weights_track:
+        if enable_weights_track and not disk_load.active():
             self.track_weights_loading(
                 model, loaded_weights, quantized=model_config.quantization is not None
             )
