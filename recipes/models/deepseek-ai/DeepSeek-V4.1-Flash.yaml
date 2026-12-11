@@ -1419,8 +1419,10 @@ presets:
       These points serve the 0909 launch checkpoint with five-token DSpark and
       real block verification. TP8 keeps Engram in HBM; TP4 offloads it to host
       memory. Decode uses full graphs and prefill runs eagerly. There is no TP2
-      lane. Every point runs the monokernel, whose weight copies leave about
-      2.7 GiB a rank on this 192 GB part.
+      lane. The TP8 points run the monokernel. The TP4 points remove it and use
+      the ordinary FFN path, which is the configuration InferenceX #5046
+      measured. The TP8 points' kernel weight copies are what leave the margin
+      tight on a 192 GB part.
 
       Decoder SWA bounded replay keeps vLLM's enabled default. The pinned image
       carries [vLLM #65249](https://github.com/vllm-project/vllm/pull/65249),
