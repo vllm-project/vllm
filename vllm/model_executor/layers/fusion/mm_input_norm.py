@@ -7,7 +7,7 @@ Equivalent to::
 
     output = (input * rescale_factor - image_mean) / image_std
 
-This is implemented as a single per-channel affine transform::
+The default path uses a single per-channel affine transform::
 
     output = input * weight[c] + bias[c]
 
@@ -15,16 +15,20 @@ where::
 
     weight = rescale_factor / image_std
     bias = -image_mean / image_std
+
+Processors using torchvision's normalization subtract the mean and divide by
+the standard deviation in raw pixel units.
 """
 
-import math
-from typing import Literal, NamedTuple, get_args
+from typing import Literal, get_args
 
 import torch
 from torch import nn
 
 from vllm.config import ModelConfig
 from vllm.model_executor.custom_op import CustomOp
+from vllm.transformers_utils.mm_input_norm import NormParams as NormParams
+from vllm.transformers_utils.mm_input_norm import resolve_image_norm_params
 from vllm.transformers_utils.processor import get_processor_config
 from vllm.triton_utils import tl, triton
 
@@ -33,8 +37,10 @@ from vllm.triton_utils import tl, triton
 def _fused_mm_input_norm_kernel(
     x_ptr,
     y_ptr,
-    w_ptr,
-    b_ptr,
+    weight_ptr,
+    bias_ptr,
+    mean_ptr,
+    std_ptr,
     numel,
     L,
     C: tl.constexpr,
@@ -56,11 +62,17 @@ def _fused_mm_input_norm_kernel(
         other=0,
         eviction_policy="evict_first",
     ).to(tl.float32)
-    w = tl.load(w_ptr + c, mask=mask, other=0).to(tl.float32)
-    b = tl.load(b_ptr + c, mask=mask, other=0).to(tl.float32)
+    if mean_ptr is not None:
+        mean = tl.load(mean_ptr + c, mask=mask, other=0).to(tl.float32)
+        std = tl.load(std_ptr + c, mask=mask, other=1).to(tl.float32)
+        y = tl.div_rn(x - mean, std)
+    else:
+        weight = tl.load(weight_ptr + c, mask=mask, other=0).to(tl.float32)
+        bias = tl.load(bias_ptr + c, mask=mask, other=0).to(tl.float32)
+        y = x * weight + bias
     tl.store(
         y_ptr + offs,
-        x * w + b,
+        y,
         mask=mask,
         eviction_policy="evict_first",
     )
@@ -69,10 +81,13 @@ def _fused_mm_input_norm_kernel(
 def fused_mm_input_norm_triton(
     inputs: torch.Tensor,
     outputs: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    *,
+    pixel_mean: torch.Tensor | None = None,
+    pixel_std: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Fused per-channel affine transform for normalisation.
+    """Fused per-channel transform for normalisation.
 
     Args:
         inputs: Input tensor, shape `(P, C, L)`. A contiguous copy is
@@ -80,6 +95,9 @@ def fused_mm_input_norm_triton(
         outputs: Output tensor, contiguous and shaped exactly `(P, C, L)`.
         weight: Per-channel scale, shape `(C,)`.
         bias: Per-channel shift, shape `(C,)`.
+        pixel_mean: Per-channel mean in raw pixel units.
+        pixel_std: Per-channel standard deviation in raw pixel units.
+            When these are provided, the kernel subtracts before dividing.
 
     Returns:
         `outputs`, for chaining.
@@ -89,9 +107,16 @@ def fused_mm_input_norm_triton(
     assert outputs.shape == (P, C, L), (
         f"outputs shape {tuple(outputs.shape)} != inputs shape {(P, C, L)}"
     )
-    assert weight.numel() == C and bias.numel() == C, (
-        f"weight/bias must have {C} elements, got {weight.numel()} / {bias.numel()}"
-    )
+    if pixel_mean is not None:
+        assert weight is None and bias is None and pixel_std is not None
+        assert pixel_mean.numel() == C and pixel_std.numel() == C
+        pixel_mean, pixel_std = pixel_mean.contiguous(), pixel_std.contiguous()
+    else:
+        assert pixel_std is None and weight is not None and bias is not None
+        assert weight.numel() == C and bias.numel() == C, (
+            f"weight/bias must have {C} elements, got {weight.numel()} / {bias.numel()}"
+        )
+        weight, bias = weight.contiguous(), bias.contiguous()
     # The flat 1D kernel writes outputs by raw offset; a non-contiguous
     # buffer would be written at the wrong locations and cannot be
     # auto-materialized without breaking the caller's aliasing.
@@ -112,8 +137,10 @@ def fused_mm_input_norm_triton(
     _fused_mm_input_norm_kernel[grid](
         inputs.contiguous(),
         outputs,
-        weight.contiguous(),
-        bias.contiguous(),
+        weight,
+        bias,
+        pixel_mean,
+        pixel_std,
         numel,
         L,
         C=C,
@@ -121,62 +148,6 @@ def fused_mm_input_norm_triton(
         num_warps=4,  # 8 elements per lane at BLOCK_SIZE=1024
     )
     return outputs
-
-
-class NormParams(NamedTuple):
-    """Resolved per-channel affine parameters (flags already folded in)."""
-
-    image_mean: list[float]
-    image_std: list[float]
-    rescale_factor: float
-
-    @property
-    def is_identity(self) -> bool:
-        """Whether `weight = rescale/std` and `bias = -mean/std` are
-        numerically the identity transform (mirrors `torch.allclose`'s
-        default fp32 tolerances)."""
-        return all(
-            math.isclose(self.rescale_factor / s, 1.0, rel_tol=1e-5, abs_tol=1e-8)
-            and math.isclose(m / s, 0.0, abs_tol=1e-8)
-            for m, s in zip(self.image_mean, self.image_std)
-        )
-
-
-def _load_norm_params(model_config: ModelConfig) -> NormParams:
-    """Resolve the per-channel affine parameters `(image_mean, image_std,
-    rescale_factor)` from the processor config."""
-    config = get_processor_config(model_config.model, revision=model_config.revision)
-    config = config.get("image_processor", config)
-    if not any(
-        key in config
-        for key in ("do_normalize", "do_rescale", "image_mean", "image_std")
-    ):
-        config = model_config.hf_image_processor_config
-    config = config.get("media_proc_cfg", config)
-
-    has_norm_params = "image_mean" in config and "image_std" in config
-    do_normalize = bool(config.get("do_normalize", has_norm_params))
-    do_rescale = bool(config.get("do_rescale", has_norm_params))
-
-    # Parameters whose flag is off are unused; default them to no-ops
-    # without resolving them.
-    rescale_factor = config.get("rescale_factor", 1 / 255) if do_rescale else 1.0
-    image_mean = config.get("image_mean") if do_normalize else [0.0] * 3
-    image_std = config.get("image_std") if do_normalize else [1.0] * 3
-
-    assert rescale_factor is not None, "rescale_factor is still None after resolution."
-    assert image_mean is not None, "image_mean is still None after resolution."
-    assert image_std is not None, "image_std is still None after resolution."
-    assert len(image_mean) == len(image_std), (
-        f"image_mean and image_std have different lengths: "
-        f"{len(image_mean)} vs {len(image_std)}"
-    )
-
-    return NormParams(
-        image_mean=[float(v) for v in image_mean],
-        image_std=[float(v) for v in image_std],
-        rescale_factor=float(rescale_factor),
-    )
 
 
 # Layout of the tensors (a.k.a. ``pixel_values``) passed to ``FusedMMInputNorm``.
@@ -256,6 +227,8 @@ class FusedMMInputNorm(CustomOp):
         rescale_factor: float,
         channel: int = 3,
         layout: InputLayout = "pcl",
+        *,
+        subtract_then_divide: bool = False,
     ):
         super().__init__()
 
@@ -267,6 +240,7 @@ class FusedMMInputNorm(CustomOp):
 
         self.channel = channel
         self.layout = _validate_layout(layout)
+        self.subtract_then_divide = subtract_then_divide
 
         # Model construction can set the accelerator as PyTorch's default
         # device; build the buffers on CPU first, then move them over.
@@ -274,10 +248,19 @@ class FusedMMInputNorm(CustomOp):
         std = torch.tensor(image_std, dtype=torch.float32, device="cpu")
         device = torch.get_default_device()
         # Processor-derived constants must survive dummy weight initialization.
-        self.register_buffer(
-            "weight", (rescale_factor / std).to(device), persistent=False
-        )
-        self.register_buffer("bias", (-mean / std).to(device), persistent=False)
+        if subtract_then_divide:
+            inv_rescale = 1.0 / rescale_factor
+            self.register_buffer(
+                "pixel_mean", (mean * inv_rescale).to(device), persistent=False
+            )
+            self.register_buffer(
+                "pixel_std", (std * inv_rescale).to(device), persistent=False
+            )
+        else:
+            self.register_buffer(
+                "weight", (rescale_factor / std).to(device), persistent=False
+            )
+            self.register_buffer("bias", (-mean / std).to(device), persistent=False)
 
     @classmethod
     def enabled(cls) -> bool:
@@ -351,10 +334,12 @@ class FusedMMInputNorm(CustomOp):
         """
         x3, out_shape = self._unpack(pixel_values)
 
-        # weight/bias are fp32, so type promotion makes the arithmetic fp32.
-        x = x3 * self.weight.view(1, self.channel, 1) + self.bias.view(
-            1, self.channel, 1
-        )
+        shape = (1, self.channel, 1)
+        # FP32 buffers promote raw pixels before arithmetic.
+        if self.subtract_then_divide:
+            x = (x3 - self.pixel_mean.view(shape)) / self.pixel_std.view(shape)
+        else:
+            x = x3 * self.weight.view(shape) + self.bias.view(shape)
         return x.reshape(out_shape).to(visual_dtype)
 
     def forward_cuda(
@@ -365,7 +350,12 @@ class FusedMMInputNorm(CustomOp):
         y = torch.empty(out_shape, dtype=visual_dtype, device=pixel_values.device)
         y3 = y.view(x3.shape)
 
-        fused_mm_input_norm_triton(x3, y3, self.weight, self.bias)
+        if self.subtract_then_divide:
+            fused_mm_input_norm_triton(
+                x3, y3, pixel_mean=self.pixel_mean, pixel_std=self.pixel_std
+            )
+        else:
+            fused_mm_input_norm_triton(x3, y3, self.weight, self.bias)
         return y
 
     def forward_xpu(
@@ -374,6 +364,8 @@ class FusedMMInputNorm(CustomOp):
         """XPU fused custom kernel path for uint8 and Triton kernel path
         for others.
         """
+        if self.subtract_then_divide:
+            return self.forward_native(pixel_values, visual_dtype)
         if pixel_values.dtype != torch.uint8 or self.layout == "bchw":
             return self.forward_cuda(pixel_values, visual_dtype)
 
@@ -398,18 +390,17 @@ def build_mm_input_norm(
     """Build the input normalisation module for a model.
 
     Returns an `IdentityInputNorm` when device-side normalisation is
-    disabled or the processor's rescale/normalise is numerically the identity
-    transform; otherwise a `FusedMMInputNorm` built from the processor's
-    parameters."""
+    disabled or the affine path resolves to the identity transform.
+    A `FusedMMInputNorm` applies the resolved processor parameters otherwise.
+    """
     mm_config = getattr(model_config, "multimodal_config", None)
     if not getattr(mm_config, "mm_device_do_normalize", False):
         return IdentityInputNorm()
 
-    params = _load_norm_params(model_config)
-
-    # Flags off are already defaulted to identity values by
-    # ``_load_norm_params``; this also catches configs that request
-    # rescale/normalise but are numerically the identity transform.
+    config = get_processor_config(model_config.model, revision=model_config.revision)
+    params = resolve_image_norm_params(
+        model_config, config, getattr(mm_config, "mm_processor_kwargs", None)
+    )
     if params.is_identity:
         return IdentityInputNorm()
 
@@ -419,4 +410,5 @@ def build_mm_input_norm(
         rescale_factor=params.rescale_factor,
         channel=len(params.image_mean),
         layout=layout,
+        subtract_then_divide=params.subtract_then_divide,
     )
