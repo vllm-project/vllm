@@ -327,6 +327,11 @@ the `master_address`/`master_port` rendezvous is supported. The communicator
 waits for each broadcast to finish before the next, because oneCCL deadlocks
 when the sender runs more than a few collectives ahead.
 
+On Intel XPU, start the trainer and the vLLM server with the same device list
+(`ZE_AFFINITY_MASK`) and have the trainer select a card the server does not use,
+for example with `torch.xpu.set_device`. If each process sees only its own card,
+the first weight broadcast hangs (seen with oneCCL 2022.1.2).
+
 ## Limitations
 
 - **A broadcaster failure is fatal.** See
