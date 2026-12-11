@@ -34,6 +34,7 @@ from vllm.models.deepseek_v41.common.mm_preprocess import (
     IMAGE_START,
 )
 from vllm.models.deepseek_v41.common.vl_cudagraph import (
+    DeepseekV4ImageDelimiters,
     DeepseekV4VLEncoderCudaGraphMixin,
 )
 from vllm.platforms import current_platform
@@ -168,9 +169,9 @@ class _SpanHost(DeepseekV4VLEncoderCudaGraphMixin, nn.Module):
     def __init__(self, hidden_size: int) -> None:
         super().__init__()
         self.config = SimpleNamespace(vision_downsample_ratio=3)
-        self.image_start = nn.Parameter(torch.randn(hidden_size, dtype=torch.float32))
-        self.image_newline = nn.Parameter(torch.randn(hidden_size, dtype=torch.float32))
-        self.image_end = nn.Parameter(torch.randn(hidden_size, dtype=torch.float32))
+        self.image_delimiters = DeepseekV4ImageDelimiters(hidden_size)
+        for parameter in self.image_delimiters.parameters():
+            nn.init.normal_(parameter)
 
 
 @pytest.mark.skipif(
@@ -198,9 +199,7 @@ def test_deepseek_v41_build_image_span_no_gpu_sync(monkeypatch, dtype) -> None:
         [rows_0, rows_1, torch.full((3, dim), float("nan"), device=device, dtype=dtype)]
     )
 
-    start = host.image_start.to(dtype)
-    newline = host.image_newline.to(dtype)
-    end = host.image_end.to(dtype)
+    start, newline, end = (vector.to(dtype) for vector in host.image_delimiters())
     expected_0 = torch.stack([start, rows_0[0], rows_0[1], newline, end])
     expected_1 = torch.stack([start, rows_1[0], newline, rows_1[1], newline, end])
 
