@@ -6945,20 +6945,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/model_executor/model_loader/reload/layerwise.py": [
-      {
-        "rule": "unsupported-operator",
-        "startColumn": 15,
-        "endColumn": 40,
-        "lineCount": 1
-      },
-      {
-        "rule": "unsupported-operator",
-        "startColumn": 38,
-        "endColumn": 77,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/model_loader/reload/trace.py": [
       {
         "rule": "missing-attribute",
