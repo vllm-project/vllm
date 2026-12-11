@@ -94,10 +94,11 @@ def report_coverage(model) -> None:
         # layers plus 3 MTP, and the block is built on the backbone only, so a
         # count of 40 is full coverage and not a partial one. Say which total
         # it is against so the line cannot be misread either way.
-        # The caller passes a decoder layer, which has no `.config`, so read the HF config
-        # from the running vLLM config instead. `getattr(model.config, ...)` did not guard
-        # against that: the attribute read happens before getattr is reached, and the
-        # AttributeError killed engine startup on 11 Dec once the block actually built.
+        # The caller passes a decoder layer, which has no `.config`, so read the
+        # HF config from the running vLLM config instead. Reading
+        # `getattr(model.config, ...)` did not guard against that: the
+        # attribute read happens before getattr is reached, and the
+        # AttributeError killed engine startup once the block actually built.
         cfg = getattr(model, "config", None)
         if cfg is None:
             from vllm.config import get_current_vllm_config_or_none
@@ -106,7 +107,9 @@ def report_coverage(model) -> None:
             cfg = vc.model_config.hf_config if vc is not None else None
         total = getattr(cfg, "num_hidden_layers", 0)
         mtp = getattr(cfg, "num_nextn_predict_layers", 0)
-        logger.info(
+        # This runs once per decoder layer, so log once and let the count
+        # speak: a per-layer line would put 43 identical lines in each log.
+        logger.info_once(
             "DSv4.1 gfx942 large-step MoE covers %d of %d backbone decoder layers "
             "(%d total including %d MTP)",
             _built,
