@@ -461,7 +461,6 @@ def rocm_aiter_fused_experts(
             else GateMode.SEPARATED.value
         )
     elif activation == MoEActivation.RELU2_NO_MUL:
-        # AITER's gate-only ReLU² stage 1 only takes the separated layout.
         gate_mode = GateMode.SEPARATED.value
     elif gate_mode_override is not None:
         gate_mode = gate_mode_override
@@ -876,8 +875,6 @@ class AiterMxfp4Experts(AiterExperts):
             return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
 
         if layer.moe_config.activation == MoEActivation.RELU2_NO_MUL:
-            # Gate-only W1 (no gate/up halves): both GEMMs take AITER's
-            # non-gate/up A16W4 layout, as the CK-Tile ReLU² stage 1 expects.
             from vllm._aiter_ops import rocm_aiter_ops
 
             fp4_dtype = torch.float4_e2m1fn_x2

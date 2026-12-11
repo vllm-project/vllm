@@ -1854,15 +1854,17 @@ def test_attention_post_load_reads_normalized_transform(dist_init):
     assert transform.weight.partitions[0].data[0, 0].item() == 0.5
 
 
-def test_ergo_residual_coefficients_keep_addresses_after_reload():
+@pytest.mark.parametrize("platform", ["nvidia", "amd"])
+def test_ergo_residual_coefficients_keep_addresses_after_reload(platform: str):
     """ErgoResidual coefficients are updated in place (#72247).
 
     CUDA graphs are captured against the cold-start buffer addresses, so
     `process_weights_after_loading` must copy into the existing buffers
     instead of rebinding them to freshly allocated tensors.
     """
-    from vllm.models.ergo.nvidia.norm import ErgoResidual
     from vllm.utils.torch_utils import set_default_torch_dtype
+
+    ErgoResidual = import_module(f"vllm.models.ergo.{platform}.norm").ErgoResidual
 
     # Models are built under their dtype; the coefficients must stay FP32.
     with set_default_torch_dtype(torch.bfloat16):
