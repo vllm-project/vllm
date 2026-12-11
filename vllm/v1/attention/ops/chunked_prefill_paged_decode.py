@@ -398,6 +398,7 @@ def chunked_prefill_paged_decode(
 
     from vllm.platforms.rocm import (
         on_gfx115x,
+        on_gfx1101,
         on_rdna,
         use_rocm_custom_paged_attention,
     )
@@ -476,12 +477,12 @@ def chunked_prefill_paged_decode(
         # via the l_block_idx/internal_offsets addressing logic.
         MAX_TRITON_BLOCK_SIZE = 128
         TRITON_BLOCK_SIZE = min(block_size, MAX_TRITON_BLOCK_SIZE) if is_pow2 else 32
-        # gfx115x: heads wider than 128 decode faster with 16-token tiles, and
-        # for heads of 128 and wider a tile that never crosses a physical block
-        # can read its block ID once (slower for 64-wide heads). Both are slower
-        # on gfx1201, so they stay off on other GPUs.
-        if on_gfx115x() and head_size > 128:
+        # Wide heads on gfx115x and gfx1101 decode faster with 16-token tiles
+        # (slower on gfx1201, so off on other GPUs).
+        if (on_gfx115x() or on_gfx1101()) and head_size > 128:
             TRITON_BLOCK_SIZE = min(TRITON_BLOCK_SIZE, 16)
+        # gfx115x: for heads >= 128, a tile inside one physical block can load
+        # its block ID once (slower for 64-wide heads).
         single_block_tile = (
             on_gfx115x()
             and head_size >= 128
