@@ -93,7 +93,7 @@ def _fake_flashinfer_autotuner(
             return FakeTuner()
 
     module = types.ModuleType("flashinfer.autotuner")
-    module.AutoTuner = FakeAutoTuner  # type: ignore[attr-defined]
+    monkeypatch.setattr(module, "AutoTuner", FakeAutoTuner, raising=False)
     monkeypatch.setitem(sys.modules, "flashinfer.autotuner", module)
 
 
@@ -441,7 +441,12 @@ def test_gemm_tuned_by_m_bucket(
 
 def test_gemm_tuned_with_flashinfer_default_buckets(monkeypatch: pytest.MonkeyPatch):
     module = types.ModuleType("flashinfer.fused_moe.utils")
-    module.map_to_hybrid_bucket_uncapped = lambda x: 16 if x <= 16 else 32  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        module,
+        "map_to_hybrid_bucket_uncapped",
+        lambda x: 16 if x <= 16 else 32,
+        raising=False,
+    )
     monkeypatch.setitem(sys.modules, "flashinfer.fused_moe.utils", module)
     monkeypatch.setattr(fi, "_bf16_tuning_points", _TUNED)
     monkeypatch.setattr(fi, "_bf16_gemm_tuning_buckets", None)
@@ -493,8 +498,8 @@ def test_bf16_gemm_runs_in_the_tuning_bucket_context(monkeypatch: pytest.MonkeyP
         yield
 
     module = types.ModuleType("flashinfer")
-    module.autotune = autotune  # type: ignore[attr-defined]
-    module.mm_bf16 = lambda a, b, **kwargs: a @ b  # type: ignore[attr-defined]
+    monkeypatch.setattr(module, "autotune", autotune, raising=False)
+    monkeypatch.setattr(module, "mm_bf16", lambda a, b, **kwargs: a @ b, raising=False)
     monkeypatch.setitem(sys.modules, "flashinfer", module)
     monkeypatch.setattr(fi, "autotune", autotune)
     monkeypatch.setattr(fi, "_bf16_gemm_tuning_buckets", (16, 32))
@@ -659,7 +664,7 @@ def test_reload_failure_leaves_bf16_gemms_on_torch(
             return FakeTuner()
 
     module = types.ModuleType("flashinfer.autotuner")
-    module.AutoTuner = FakeAutoTuner  # type: ignore[attr-defined]
+    monkeypatch.setattr(module, "AutoTuner", FakeAutoTuner, raising=False)
     monkeypatch.setitem(sys.modules, "flashinfer.autotuner", module)
     monkeypatch.setattr(fi, "_bf16_tuning_files_loaded", False)
     monkeypatch.setattr(fi, "_bf16_tuning_points", frozenset())

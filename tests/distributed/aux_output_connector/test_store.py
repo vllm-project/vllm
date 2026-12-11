@@ -2103,6 +2103,25 @@ def test_connector_forgets_loaded_blocks_once_evicted():
     assert connector.max_cache_hit(request) == 16
 
 
+@pytest.mark.parametrize(
+    "prompt_start,num_external,refused",
+    [(0, 16, True), (0, 14, True), (16, 16, False), (0, 0, False)],
+    ids=["missing-rows", "mid-block", "within-prompt-start", "no-external-hit"],
+)
+def test_connector_warns_when_refusing_external_hit(
+    prompt_start, num_external, refused
+):
+    connector = _make_connector()
+    request = _SchedulerRequest("request", list(_HASHES), 17, num_output_tokens=0)
+    request.sampling_params.routed_experts_prompt_start = prompt_start
+
+    with patch.object(connector_module, "logger") as logger:
+        num_loaded = connector.cap_external_hit(request, 0, num_external)
+
+    assert num_loaded == (0 if refused else num_external)
+    assert logger.warning_once.called == refused
+
+
 def test_connector_keeps_mark_of_partly_loaded_block():
     cached = {_HASHES[0]: [Mock()], _HASHES[1]: [Mock()]}
     connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(cached), 0)
