@@ -2839,7 +2839,7 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
 
 def test_register_kv_caches_accepts_separate_layer_tensors():
     """A layer split into separate tensors registers one region per tensor."""
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=maybe_update_block_size(16),
         num_kv_heads=4,
         head_size=64,
@@ -2880,7 +2880,7 @@ def test_register_kv_caches_accepts_separate_layer_tensors():
 
 def test_register_kv_caches_uses_component_payload_length():
     """Components sharing a page copy their payload, not the page stride."""
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=maybe_update_block_size(16),
         num_kv_heads=4,
         head_size=64,
