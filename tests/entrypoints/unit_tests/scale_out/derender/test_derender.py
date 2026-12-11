@@ -482,3 +482,29 @@ async def test_derender_completion_preserves_requested_token_ids(
         )
     assert choices[0].token_ids == (token_ids if return_token_ids else None)
     assert choices[0].prompt_token_ids == (prompt_ids if return_token_ids else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["chat", "completion"])
+@pytest.mark.parametrize("routed_experts", [None, "k05VTVBZAQAA"])
+async def test_derender_preserves_routed_experts(tokenizer, endpoint, routed_experts):
+    """Non-streaming chat and completion derender preserve choice.routed_experts."""
+    derenderer = _make_derenderer(tokenizer)
+    token_ids = tokenizer.encode("Hello world", add_special_tokens=False)
+    payload = _make_generate_response(token_ids, finish_reason="stop")
+    payload["choices"][0]["routed_experts"] = routed_experts
+    gen_response = GenerateTokensResponse.model_validate(payload)
+
+    if endpoint == "chat":
+        request = ChatCompletionRequest(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+        choices, _, _ = await derenderer.derender_chat(gen_response, request)
+    else:
+        request = CompletionRequest(model=MODEL_NAME, prompt="Hi")
+        choices, _, _ = await derenderer.derender_completion(
+            [gen_response], completion_request=request
+        )
+
+    assert choices[0].routed_experts == routed_experts
