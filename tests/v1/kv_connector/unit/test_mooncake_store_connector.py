@@ -882,6 +882,44 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         connector.shutdown()
 
 
+def test_peek_reads_prefetched_lookup_without_a_request():
+    """peek_num_external_hit_tokens reports the hit of the lookup that
+    on_new_request started once it finishes, None before, and never sends a
+    lookup of its own."""
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeStoreConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"lookup_async": True, "lookup_prefetch_limit": 1},
+    )
+    with (
+        set_current_vllm_config(vllm_config),
+        patch.object(worker, "make_zmq_socket") as make_socket,
+    ):
+        connector = mooncake_store_connector.MooncakeStoreConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
+        )
+    gate = threading.Event()
+    make_socket.return_value.recv.side_effect = _gated_recv(gate, 32)
+    request = SimpleNamespace(
+        request_id="req1",
+        num_tokens=48,
+        block_hashes=[b"h0", b"h1", b"h2"],
+        skip_reading_external_kv=False,
+    )
+    try:
+        connector.on_new_request(request)
+        assert connector.peek_num_external_hit_tokens(request) is None
+        gate.set()
+        sched = connector.connector_scheduler
+        assert sched is not None
+        sched.client._lookups[request.request_id].future.result(timeout=5)
+        assert connector.peek_num_external_hit_tokens(request) == 32
+        assert make_socket.return_value.send_multipart.call_count == 1
+    finally:
+        gate.set()
+        connector.shutdown()
+
+
 @pytest.mark.parametrize("all_groups", [False, True])
 def test_finished_request_cancels_queued_lookup_before_next_step(all_groups):
     """An aborted request's lookup queued behind a slow RPC must never run,

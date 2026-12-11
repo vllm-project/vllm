@@ -231,6 +231,8 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
+    VLLM_LONG_PREFILL_FILL_BUDGET: bool = False
+    VLLM_SHORT_PREFILL_FIRST: str = ""
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -1793,6 +1795,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use the SM100 BF16 GEMM-AR kernel for eligible Kimi-K3 row-parallel
     # attention projections. All TP ranks must belong to one NVLink domain.
     "VLLM_KIMI_K3_GEMM_AR": lambda: bool(int(os.getenv("VLLM_KIMI_K3_GEMM_AR", "1"))),
+    # Scheduler: when a step still has token budget after the WAITING pass, give
+    # it to RUNNING prefill chunks that the (adaptive) long-prefill threshold
+    # cut. Only chunk boundaries move; off by default while it is measured.
+    "VLLM_LONG_PREFILL_FILL_BUDGET": lambda: bool(
+        int(os.getenv("VLLM_LONG_PREFILL_FILL_BUDGET", "0"))
+    ),
+    # Scheduler: `<short_tokens>[:<reserve_fraction>]` admits WAITING requests
+    # with at most <short_tokens> uncached prefill tokens first and has long
+    # RUNNING prefill chunks leave them up to <reserve_fraction> (default 0.5)
+    # of the step budget; see vllm/v1/core/sched/short_prefill_first.py. Empty
+    # (the default) keeps FCFS admission. Implies VLLM_LONG_PREFILL_FILL_BUDGET.
+    # A WAITING request that has waited 120 s goes ahead of the short ones, so
+    # a long prompt is delayed by at most that bound rather than starved.
+    "VLLM_SHORT_PREFILL_FIRST": lambda: os.getenv("VLLM_SHORT_PREFILL_FIRST", ""),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``). All TP

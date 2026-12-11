@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
@@ -40,6 +41,7 @@ from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, scheduler_workspace_pages
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -62,6 +64,7 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.short_prefill_first import ShortPrefillFirst
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -361,6 +364,13 @@ class Scheduler(SchedulerInterface):
         )
         self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
+        # DCP ShardQ: the gathered-context workspace pages each step's prefill
+        # context must fit (None when it does not apply), and the longest
+        # query the step planner treats as a decode (`build_shardq_split`).
+        self.shardq_workspace_pages = scheduler_workspace_pages(vllm_config)
+        self.shardq_decode_threshold = 1 + (
+            speculative_config.num_speculative_tokens if speculative_config else 0
+        )
         # The model runner skips drafting in steps where no scheduled request
         # can use the drafts. Only drafters with their own forward pass reserve
         # lookahead slots.
@@ -429,6 +439,19 @@ class Scheduler(SchedulerInterface):
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
         self.prefill_capacity_bound = False
+        # Opt-in (VLLM_LONG_PREFILL_FILL_BUDGET): after the WAITING pass, give the
+        # step's leftover token budget to RUNNING prefill chunks that the
+        # long-prefill threshold cut. Counters: schedule calls, chunks, tokens.
+        self.fill_long_prefill_budget = envs.VLLM_LONG_PREFILL_FILL_BUDGET
+        self.short_prefill_first = ShortPrefillFirst.from_env(
+            self.scheduler_config.cache_aware_admission_window
+        )
+        # Budget the short-prefill reserve leaves unused goes back to the
+        # chunks it shortened.
+        self.fill_long_prefill_budget |= self.short_prefill_first.enabled
+        self._fill_stats = [0, 0, 0]
+        if self.fill_long_prefill_budget:
+            logger.info("Long-prefill leftover budget fill enabled")
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -810,6 +833,19 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        # Tokens long RUNNING prefill chunks leave for short WAITING ones.
+        prefill_reserve = (
+            0
+            if defer_prefills
+            else self.short_prefill_first.prepare_step(self, token_budget)
+        )
+        reserve_cut_req_ids: set[str] = set()
+        # DCP ShardQ: workspace pages of the step's prefill context, per
+        # request. Strict FCFS: once a prefill would overflow the workspace,
+        # no later prefill joins the step (decodes still do).
+        shardq_step_pages: dict[str, int] = {}
+        shardq_full = False
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -852,6 +888,11 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            if prefill_reserve and self.short_prefill_first.is_long_prefill(request):
+                capped = max(token_budget - prefill_reserve, 0)
+                if num_new_tokens > capped:
+                    num_new_tokens = capped
+                    reserve_cut_req_ids.add(request.request_id)
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -914,6 +955,16 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            shardq_pages = self._shardq_context_pages(
+                request, request.num_computed_tokens, num_new_tokens
+            )
+            if shardq_pages and (
+                shardq_full or self._shardq_overflows(shardq_step_pages, shardq_pages)
+            ):
+                shardq_full = True
+                req_index += 1
+                continue
+
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
@@ -970,6 +1021,7 @@ class Scheduler(SchedulerInterface):
                             preempted_req_id = preempted_req.request_id
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
+                            shardq_step_pages.pop(preempted_req_id, None)
                             token_budget += restored
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
@@ -1020,6 +1072,8 @@ class Scheduler(SchedulerInterface):
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
+            if shardq_pages:
+                shardq_step_pages[request_id] = shardq_pages
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
@@ -1099,12 +1153,16 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # Set once a prefill would overflow the DCP ShardQ workspace.
+            shardq_loads_only = False
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
                 loads_only = (
-                    num_running >= self.max_num_active_reqs or token_budget <= 0
+                    num_running >= self.max_num_active_reqs
+                    or token_budget <= 0
+                    or shardq_loads_only
                 )
                 if not loads_only:
                     # Requests holding KV blocks are always drained first, and are
@@ -1157,6 +1215,7 @@ class Scheduler(SchedulerInterface):
 
                 num_external_computed_tokens = 0
                 load_kv_async = False
+                shardq_pages = 0
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
 
@@ -1340,15 +1399,17 @@ class Scheduler(SchedulerInterface):
                 # has arrived (_update_waiting_for_remote_kv).
                 num_replay_tokens = 0
 
-                if (
-                    load_kv_async
-                    and (
-                        num_async_kv_loads >= max_async_kv_loads
-                        or not self._admits_inflight_kv_load()
-                    )
-                ) or (loads_only and not load_kv_async):
-                    # Past an async KV load limit, or needs a running slot while none
-                    # is free. It waits at the head of its queue; others may admit.
+                if loads_only and not load_kv_async:
+                    # Needs a running slot while none is free: it keeps its place,
+                    # and the loads queued behind it may start.
+                    skip_request(request_queue)
+                    continue
+                if load_kv_async and (
+                    num_async_kv_loads >= max_async_kv_loads
+                    or not self._admits_inflight_kv_load()
+                ):
+                    # Past an async KV load limit. It waits at the head of its
+                    # queue; others may admit.
                     if request_queue is not self.async_kv_waiting:
                         break
                     take_async_kv = False
@@ -1481,6 +1542,22 @@ class Scheduler(SchedulerInterface):
                         # The request cannot be scheduled. Requeue it so it does
                         # not stall the requests behind it.
                         skip_request(request_queue)
+                        continue
+
+                    shardq_pages = self._shardq_context_pages(
+                        request, num_computed_tokens, num_new_tokens
+                    )
+                    if shardq_pages and (
+                        shardq_full
+                        or self._shardq_overflows(shardq_step_pages, shardq_pages)
+                    ):
+                        # No later prefill joins the step. As when the token
+                        # budget runs out, async KV loads may still start.
+                        shardq_full = True
+                        shardq_loads_only = True
+                        if request_queue is self.async_kv_waiting:
+                            # What the loads-only pass would do with it.
+                            skip_request(request_queue)
                         continue
 
                 # During async KV load, no forward pass is run yet.
@@ -1651,6 +1728,8 @@ class Scheduler(SchedulerInterface):
                     request_id
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
+                if shardq_pages:
+                    shardq_step_pages[request_id] = shardq_pages
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
@@ -1701,6 +1780,95 @@ class Scheduler(SchedulerInterface):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+
+        # Leftover budget fill (VLLM_LONG_PREFILL_FILL_BUDGET): the adaptive
+        # long-prefill threshold also counts waiting requests whose KV is still
+        # loading, so running chunks can stop at the threshold while the step
+        # has budget no ready request can take. Grow those chunks, in running
+        # order, through the same clips as above and one more allocate_slots
+        # call for the larger chunk (no preemption: on a block shortage the
+        # chunk keeps its first-pass size).
+        if self.fill_long_prefill_budget:
+            self._fill_stats[0] += 1
+            if (
+                token_budget > 0
+                and (long_prefill_token_threshold > 0 or reserve_cut_req_ids)
+                and not preempted_reqs
+            ):
+                for request in scheduled_running_reqs:
+                    if token_budget <= 0 or input_budget <= draft_slots:
+                        break
+                    rid = request.request_id
+                    cur = num_scheduled_tokens.get(rid, 0)
+                    if (
+                        (
+                            cur != long_prefill_token_threshold
+                            and rid not in reserve_cut_req_ids
+                        )
+                        or request.spec_token_ids
+                        or request.has_encoder_inputs
+                        or rid in scheduled_spec_decode_tokens
+                    ):
+                        continue
+                    computed = request.num_computed_tokens
+                    remaining = (
+                        request.num_tokens_with_spec
+                        + request.num_output_placeholders
+                        - computed
+                    )
+                    want = min(
+                        remaining,
+                        cur + token_budget,
+                        cur + input_budget - draft_slots,
+                        self.max_model_len
+                        - computed
+                        - self.num_sampled_tokens_per_step,
+                    )
+                    if want <= cur:
+                        continue
+                    if rid in shardq_step_pages:
+                        # Keep the step's prefill context within the DCP
+                        # ShardQ workspace.
+                        assert self.shardq_workspace_pages is not None
+                        free_pages = self.shardq_workspace_pages - sum(
+                            shardq_step_pages.values()
+                        )
+                        want = min(
+                            want,
+                            (shardq_step_pages[rid] + free_pages) * PAGE_TOKENS
+                            - computed,
+                        )
+                        if want <= cur:
+                            continue
+                    if self.need_mamba_block_aligned_split:
+                        want = self._mamba_block_aligned_split(request, want)
+                    want = self._reserve_prefill_lookahead(request, computed, want)
+                    if want <= cur:
+                        continue
+                    more_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        want,
+                        num_lookahead_tokens=self.num_lookahead_tokens,
+                    )
+                    if more_blocks is None:
+                        continue
+                    extra = want - cur
+                    if rid in shardq_step_pages:
+                        shardq_step_pages[rid] = cdiv(computed + want, PAGE_TOKENS)
+                    req_to_new_blocks[rid] = req_to_new_blocks[rid] + more_blocks
+                    num_scheduled_tokens[rid] = want
+                    token_budget -= extra
+                    input_budget -= extra
+                    drafts_needed = drafts_needed or not self._drafts_unused(
+                        request, computed, want
+                    )
+                    self._fill_stats[1] += 1
+                    self._fill_stats[2] += extra
+            if self._fill_stats[0] % 2000 == 0:
+                logger.debug(
+                    "Long-prefill fill: %d schedule calls, %d chunks grown, %d tokens",
+                    *self._fill_stats,
+                )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -1825,6 +1993,10 @@ class Scheduler(SchedulerInterface):
         # 1. Plan the KV cache store
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
+        if self.defer_block_free:
+            if total_num_scheduled_tokens > 0:
+                scheduler_output.step_seq = self.sched_step_seq + 1
+            scheduler_output.oldest_unprocessed_step_seq = self.processed_step_seq + 1
         if self.connector is not None:
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
@@ -3781,6 +3953,29 @@ class Scheduler(SchedulerInterface):
         return bool(self.prefix_replay_group_ids) and set(
             self.prefix_replay_group_ids
         ).issubset(self.connector.get_loaded_kv_cache_group_ids(request))
+
+    def _shardq_context_pages(
+        self, request: Request, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        """DCP ShardQ workspace pages `request`'s context takes in this step:
+        its sequence length in 64-token pages, or 0 when DCP ShardQ does not
+        apply or the request runs as a decode. A short chunk of a prefill
+        counts too, which can only over-count."""
+        if self.shardq_workspace_pages is None or (
+            num_new_tokens <= self.shardq_decode_threshold
+            and num_computed_tokens + 1 >= request.num_tokens
+        ):
+            return 0
+        return cdiv(num_computed_tokens + num_new_tokens, PAGE_TOKENS)
+
+    def _shardq_overflows(self, step_pages: dict[str, int], pages: int) -> bool:
+        """Whether a prefill of `pages` workspace pages overflows the DCP
+        ShardQ workspace after the step's earlier prefills. The step's first
+        prefill always fits: one that fills the workspace alone keeps the DCP
+        path."""
+        assert self.shardq_workspace_pages is not None
+        used = sum(step_pages.values())
+        return used > 0 and used + pages > self.shardq_workspace_pages
 
     def _mark_prefix_replay(
         self, request: Request, num_hit_tokens: int, window_loaded: bool

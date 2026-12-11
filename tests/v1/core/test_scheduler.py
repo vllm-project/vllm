@@ -1666,6 +1666,52 @@ def test_cache_aware_admission_keeps_blocked_and_started_requests_in_place():
     assert after == ["warm", "blocked", "started", "cold", "tail"]
 
 
+@pytest.mark.parametrize("short_prefill_first", ["", "256:0.25"])
+def test_short_prefill_first_reserves_budget_behind_long_prefills(
+    monkeypatch, short_prefill_first: str
+):
+    """Long RUNNING prefills that fill the step budget leave room for a short
+    WAITING prefill (e.g. a cache hit), which otherwise waits for them."""
+    monkeypatch.setenv("VLLM_SHORT_PREFILL_FIRST", short_prefill_first)
+    scheduler = create_scheduler(
+        max_num_batched_tokens=1024, long_prefill_token_threshold=512
+    )
+    for request in create_requests(
+        num_requests=2, num_tokens=4096, req_ids=["long0", "long1"]
+    ):
+        scheduler.add_request(request)
+    scheduler.schedule()
+    scheduler.add_request(
+        create_requests(num_requests=1, num_tokens=100, req_ids=["short"])[0]
+    )
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens.get("short", 0) == (
+        100 if short_prefill_first else 0
+    )
+    assert sum(output.num_scheduled_tokens.values()) == 1024
+
+
+@pytest.mark.parametrize("short_prefill_first", ["", "256"])
+def test_short_prefill_first_admits_short_prefill_first(
+    monkeypatch, short_prefill_first: str
+):
+    monkeypatch.setenv("VLLM_SHORT_PREFILL_FIRST", short_prefill_first)
+    scheduler = create_scheduler()
+    scheduler.add_request(
+        create_requests(num_requests=1, num_tokens=1000, req_ids=["long"])[0]
+    )
+    scheduler.add_request(
+        create_requests(num_requests=1, num_tokens=100, req_ids=["short"])[0]
+    )
+
+    output = scheduler.schedule()
+
+    order = [r.req_id for r in output.scheduled_new_reqs]
+    assert order == (["short", "long"] if short_prefill_first else ["long", "short"])
+
+
 def test_cache_aware_admission_does_not_look_past_the_window():
     """The window bounds how far a cached request can be promoted from, so a
     request outside it keeps its place in arrival order.

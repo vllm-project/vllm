@@ -2878,6 +2878,23 @@ def test_nnodes_within_dp_rejects_uneven_internal_lb(nnodes):
         _ = parallel_config.nnodes_within_dp
 
 
+def test_local_gpu_index_when_local_replicas_span_nodes():
+    """Each node holds one PP stage of every local replica, so the worker of
+    local replica d sits on GPU d rather than d * world_size."""
+    parallel_config = ParallelConfig(
+        pipeline_parallel_size=2,
+        data_parallel_size=8,
+        data_parallel_size_local=8,
+        distributed_executor_backend="mp",
+        nnodes=2,
+        node_rank=1,
+    )
+
+    assert parallel_config.nnodes_within_dp == 2
+    gpus = [parallel_config.get_local_gpu_index(0, d) for d in range(8)]
+    assert gpus == list(range(8))
+
+
 def test_draft_model_enables_async_scheduling_by_default():
     parallel_config = ParallelConfig(distributed_executor_backend="uni")
     model_config = ModelConfig("Qwen/Qwen3-0.6B", max_model_len=2048)

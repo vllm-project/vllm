@@ -684,6 +684,13 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def peek_num_external_hit_tokens(self, request: "Request") -> int | None:
+        """Tokens of `request` this connector already knows it can load,
+        without blocking or starting a lookup; None while that is not known
+        yet (e.g. a lookup started in `on_new_request` is still in flight).
+        Only an estimate for ordering admissions."""
+        return 0
+
     def may_load_async(self, request: "Request") -> bool:
         """Whether `get_num_new_matched_tokens` may return
         `load_kv_async=True` for this request. With --max-num-inflight-kv-loads,

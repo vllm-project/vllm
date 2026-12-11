@@ -1069,16 +1069,18 @@ class ParallelConfig:
     ) -> int:
         """Map a worker's local rank to its host-local logical GPU index."""
         if (
-            self.distributed_executor_backend not in ("ray", "external_launcher")
-            and self.data_parallel_backend != "ray"
-            and self.nnodes_within_dp == 1
+            self.distributed_executor_backend in ("ray", "external_launcher")
+            or self.data_parallel_backend == "ray"
         ):
-            if dp_local_rank is None:
-                dp_local_rank = self.data_parallel_rank_local
-                if dp_local_rank is None:
-                    dp_local_rank = self.data_parallel_index
-            return local_rank + dp_local_rank * self.world_size
-        return local_rank
+            return local_rank
+        if dp_local_rank is None:
+            dp_local_rank = self.data_parallel_rank_local
+        if self.nnodes_within_dp > 1:
+            # Replicas span nodes: each node holds a slice of every local one.
+            return local_rank + (dp_local_rank or 0) * self.local_world_size
+        if dp_local_rank is None:
+            dp_local_rank = self.data_parallel_index
+        return local_rank + dp_local_rank * self.world_size
 
     @staticmethod
     def has_unfinished_dp(dp_group: ProcessGroup, has_unfinished: bool) -> bool:

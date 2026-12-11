@@ -312,6 +312,15 @@ class SchedulerOutput:
     # the connector for finished transfers between steps.
     has_pending_kv_transfers: bool = False
 
+    # With deferred block frees (Scheduler.defer_block_free), the sequence
+    # number among the steps that schedule tokens of this step (None if it
+    # schedules none), and of the oldest such step whose output was not yet
+    # processed when this one was scheduled (the next one if none was). Blocks
+    # handed out in this step were last used by an earlier, processed step, so
+    # all their earlier GPU work was enqueued before that oldest step.
+    step_seq: int | None = None
+    oldest_unprocessed_step_seq: int | None = None
+
     # Execution-auxiliary output control metadata consumed by the worker connector.
     aux_output_connector_metadata: AuxOutputConnectorMetadata | None = None
 

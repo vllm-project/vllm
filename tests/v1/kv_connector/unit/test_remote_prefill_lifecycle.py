@@ -257,6 +257,58 @@ def test_inflight_kv_loads_follow_connector_may_load_async(monkeypatch):
     assert late.status == RequestStatus.WAITING
 
 
+def test_inflight_kv_loads_start_behind_request_without_load(monkeypatch):
+    """While the batch is full, a queued request with nothing to load keeps its
+    place without holding back the loads queued behind it."""
+    scheduler, block_size = _remote_scheduler(
+        max_num_seqs=1, max_num_inflight_kv_loads=2
+    )
+    monkeypatch.setattr(scheduler.connector, "may_load_async", lambda request: True)
+    local = create_request(block_size=block_size, num_tokens=block_size)
+    scheduler.add_request(local)
+    scheduler_output = scheduler.schedule()
+    no_load = create_request(block_size=block_size, num_tokens=block_size)
+    remote = create_request(
+        block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+    )
+    for request in (no_load, remote):
+        scheduler.add_request(request)
+
+    scheduler.update_from_output(scheduler_output, create_model_runner_output([local]))
+    scheduler_output = scheduler.schedule()
+    assert scheduler.running == [local]
+    assert remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert list(scheduler.async_kv_waiting) == [no_load]
+
+    # It still runs first once a slot frees.
+    scheduler.update_from_output(scheduler_output, create_model_runner_output([local]))
+    scheduler.finish_requests(local.request_id, RequestStatus.FINISHED_ABORTED)
+    scheduler.schedule()
+    assert scheduler.running == [no_load]
+
+
+def test_inflight_kv_loads_start_behind_shardq_overflow():
+    """A prefill that would overflow the DCP ShardQ workspace ends the step's
+    prefills, but the async KV loads queued behind it still start."""
+    vllm_config = create_vllm_config(max_num_seqs=8, max_num_batched_tokens=256)
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 2
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    scheduler.shardq_workspace_pages = 1
+    first = create_request(block_size=block_size, num_tokens=64)
+    second = create_request(block_size=block_size, num_tokens=64)
+    remote = create_request(
+        block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+    )
+    for request in (first, second, remote):
+        scheduler.add_request(request)
+
+    scheduler_output = scheduler.schedule()
+    assert scheduler_output.num_scheduled_tokens == {first.request_id: 64}
+    assert second.status == RequestStatus.WAITING
+    assert remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
 def test_basic_lifecycle():
     """Test lifecycle of a remote prefill."""
     vllm_config = create_vllm_config()

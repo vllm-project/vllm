@@ -469,9 +469,8 @@ def test_pcp_engine_core_covers_all_shard_workers(dp_rank, expected_nodes):
         {"distributed_executor_backend": "ray"},
         {"distributed_executor_backend": "external_launcher"},
         {"data_parallel_backend": "ray"},
-        {"nnodes_within_dp": 2},
     ],
-    ids=["ray-executor", "external-launcher", "ray-dp", "multi-node-dp"],
+    ids=["ray-executor", "external-launcher", "ray-dp"],
 )
 def test_pcp_worker_keeps_local_gpu_index_without_dp_offset(parallel_kwargs):
     """Node-local launcher ranks do not acquire a colocated DP offset."""

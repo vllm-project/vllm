@@ -374,6 +374,44 @@ def test_fence_held_across_multiple_inflight_steps():
     assert pool.get_num_free_blocks() == num_free_initially
 
 
+def test_step_seqs_tag_scheduler_output():
+    """Each step that schedules tokens carries its sequence number and that of
+    the oldest step whose output was unprocessed when it was scheduled, which
+    a KV connector may use as the fence of loads into its new blocks."""
+    scheduler = _create_deferring_scheduler()
+    request = create_requests(
+        num_requests=1,
+        num_tokens=NUM_PROMPT_TOKENS,
+        max_tokens=10,
+    )[0]
+    scheduler.add_request(request)
+
+    outs = [scheduler.schedule() for _ in range(3)]
+    assert [out.step_seq for out in outs] == [1, 2, 3]
+    assert [out.oldest_unprocessed_step_seq for out in outs] == [1, 1, 1]
+
+    scheduler.update_from_output(outs[0], _make_model_runner_output(outs[0]))
+    out = scheduler.schedule()
+    assert (out.step_seq, out.oldest_unprocessed_step_seq) == (4, 2)
+
+    # With nothing in flight, the oldest unprocessed step is the new one.
+    for done in (outs[1], outs[2], out):
+        scheduler.update_from_output(done, _make_model_runner_output(done))
+    out = scheduler.schedule()
+    assert (out.step_seq, out.oldest_unprocessed_step_seq) == (5, 5)
+
+
+def test_step_seqs_unset_without_deferred_frees():
+    scheduler = create_scheduler(model=MODEL, async_scheduling=True)
+    assert not scheduler.defer_block_free
+    scheduler.add_request(
+        create_requests(num_requests=1, num_tokens=NUM_PROMPT_TOKENS)[0]
+    )
+    out = scheduler.schedule()
+    assert out.step_seq is None
+    assert out.oldest_unprocessed_step_seq is None
+
+
 def test_max_tokens_finish_frees_immediately_with_other_inflight():
     """A request finishing by reaching max_tokens is never over-scheduled past
     its final-token step, so no in-flight step writes its blocks: it is freed

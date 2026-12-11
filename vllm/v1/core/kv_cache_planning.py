@@ -4,7 +4,7 @@
 
 import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from functools import reduce
 from typing import TYPE_CHECKING, Any
@@ -277,6 +277,15 @@ def unify_kv_cache_spec_page_size(
     return new_layer_configs
 
 
+def _is_windowed_draft(layer_configs: Iterable[KVCacheLayerConfig]) -> bool:
+    """Whether the layers are a draft model's sliding-window layers (e.g. a
+    tail-only DFlash/DSpark drafter), whose blocks hold only the window."""
+    return all(
+        lc.is_draft and issubclass(lc.manager_cls, SlidingWindowManager)
+        for lc in layer_configs
+    )
+
+
 def _get_kv_cache_groups_uniform_page_size(
     layer_configs: dict[str, KVCacheLayerConfig],
 ) -> list[KVCacheGroup]:
@@ -358,18 +367,14 @@ def _get_kv_cache_groups_uniform_page_size(
     # is the minimum number of layers among all attention types. Need a better
     # strategy if we want to support more complex patterns (e.g., 20 full + 30
     # sw, where the group size should be 10).
-    # Size groups without draft-only sliding-window buckets (e.g. a tail-only
-    # DFlash/DSpark drafter): a small one would shrink the group size and pad
-    # the target's full-attention layers, costing KV memory on every token,
-    # while padding it costs only its window. Other draft-only buckets (e.g.
-    # MQA drafters) are unbounded, so they still count.
-    def _is_windowed_draft_bucket(layers: list[str]) -> bool:
-        return all(layer_configs[n].is_draft for n in layers) and issubclass(
-            layer_configs[layers[0]].manager_cls, SlidingWindowManager
-        )
-
+    # Size groups without draft-only sliding-window buckets: a small one would
+    # shrink the group size and pad the target's full-attention layers, costing
+    # KV memory on every token, while padding it costs only its window. Other
+    # draft-only buckets (e.g. MQA drafters) are unbounded, so they still count.
     sizing_buckets = [
-        layers for layers in layer_buckets if not _is_windowed_draft_bucket(layers)
+        layers
+        for layers in layer_buckets
+        if not _is_windowed_draft(layer_configs[n] for n in layers)
     ] or layer_buckets
     min_num_layers = min(len(layers) for layers in sizing_buckets)
     group_size = min_num_layers
@@ -768,7 +773,8 @@ def _get_packed_kv_cache_groups(
     per page size) and split into groups covering the same number of pattern
     repeats (picked by `_approximate_gcd` to minimize padding), so all
     groups pack into the same per-block layout. Mamba buckets are additionally
-    split to fit the block the attention buckets already need.
+    split to fit the block the attention buckets already need, and a draft's
+    sliding-window layers take one group each.
     Returns None when the layout is not block-outermost or all layers already
     share one page size.
     """
@@ -787,7 +793,8 @@ def _get_packed_kv_cache_groups(
         # supported; counts sharing a gcd > 1 (e.g. 2:1) could in principle
         # repeat too, but such buckets are emitted whole instead.
         balanced = len(set(map(len, page_size_layers.values()))) == 1
-        bucketed.append((bucket_group, page_size_layers, balanced))
+        windowed_draft = _is_windowed_draft(bucket.values())
+        bucketed.append((bucket_group, page_size_layers, balanced, windowed_draft))
 
     def repeats_in(page_size_layers: dict[int, list[str]]) -> int:
         """Repeats of the layer pattern, for a balanced bucket."""
@@ -799,7 +806,7 @@ def _get_packed_kv_cache_groups(
     min_repeats_per_group = max(
         (
             repeats_in(page_size_layers)
-            for _, page_size_layers, balanced in bucketed
+            for _, page_size_layers, balanced, _ in bucketed
             if balanced and len(page_size_layers) > 1
         ),
         default=0,
@@ -808,7 +815,7 @@ def _get_packed_kv_cache_groups(
         _approximate_gcd(
             [
                 repeats_in(page_size_layers)
-                for _, page_size_layers, balanced in bucketed
+                for _, page_size_layers, balanced, _ in bucketed
                 if balanced
             ],
             lower_bound=min_repeats_per_group,
@@ -817,7 +824,13 @@ def _get_packed_kv_cache_groups(
         else None
     )
 
-    def num_groups_for(page_size_layers: dict[int, list[str]], balanced: bool) -> int:
+    def num_groups_for(
+        page_size_layers: dict[int, list[str]], balanced: bool, windowed_draft: bool
+    ) -> int:
+        # A draft's window layers take one group each, whatever their page size
+        # (so also across TP sizes): grouped, they would widen every block.
+        if windowed_draft:
+            return max(map(len, page_size_layers.values()))
         if balanced and repeats_per_group is not None:
             return cdiv(repeats_in(page_size_layers), repeats_per_group)
         return 1
@@ -844,16 +857,16 @@ def _get_packed_kv_cache_groups(
                 page_size_layers,
                 len(spec.kv_cache_specs)
                 if is_state_bucket(spec)
-                else num_groups_for(page_size_layers, balanced),
+                else num_groups_for(page_size_layers, balanced, windowed_draft),
             )
-            for spec, page_size_layers, balanced in bucketed
+            for spec, page_size_layers, balanced, windowed_draft in bucketed
         ),
         default=0,
     )
 
     groups = []
-    for spec, page_size_layers, balanced in bucketed:
-        num_groups = num_groups_for(page_size_layers, balanced)
+    for spec, page_size_layers, balanced, windowed_draft in bucketed:
+        num_groups = num_groups_for(page_size_layers, balanced, windowed_draft)
         # Cap a state group at the states a block already fits rather than let
         # it widen the block.
         if anchor_bytes and is_state_bucket(spec):

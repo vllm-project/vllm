@@ -1716,6 +1716,58 @@ def test_draft_only_bucket_does_not_set_the_group_size():
     assert len(groups) == 5
 
 
+@pytest.mark.parametrize("draft_kv_heads", [1, 8])
+def test_packed_windowed_draft_takes_one_group_per_layer(draft_kv_heads):
+    """Kimi-K3 shape: sparse MLA + indexer and KDA target layers with a 5-layer
+    DSpark drafter. In the block-outermost layout each draft layer gets its own
+    group whatever its page size, so the drafter does not set the block of every
+    group (one 5-layer group would make it 5 draft pages wide)."""
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=8192))
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    block_size = 1024
+    specs = {}
+    for i in range(4):
+        specs[f"target.{i}.attn"] = new_mla_layer(block_size=block_size)
+        specs[f"target.{i}.indexer"] = new_indexer_mla_layer(block_size=block_size)
+    for i in range(12):
+        specs[f"target.{i}.kda"] = mamba_layer(
+            MambaSpec(
+                shapes=((3, 6144), (16, 128, 128)),
+                dtypes=(torch.bfloat16, torch.float32),
+                block_size=block_size,
+            ),
+            num_speculative_blocks=0,
+        )
+    draft = new_kv_cache_spec(
+        block_size=block_size, num_kv_heads=draft_kv_heads, head_size=128
+    )
+    for i in range(5):
+        specs[f"draft.{i}.attn"] = replace(
+            DFlashSlidingWindowManager.layer_config(
+                draft,
+                sliding_window=128,
+                num_speculative_tokens=3,
+                num_lookahead_tokens=3,
+            ),
+            is_draft=True,
+        )
+
+    groups = kv_cache_planning.get_kv_cache_groups(vllm_config, specs)
+
+    draft_groups = [g for g in groups if g.manager_cls is DFlashSlidingWindowManager]
+    assert [g.layer_names for g in draft_groups] == [
+        [f"draft.{i}.attn"] for i in range(5)
+    ]
+    kv_cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        vllm_config, groups, num_blocks=1
+    )
+    (block_stride,) = {t.block_stride for t in kv_cache_config.kv_cache_tensors}
+    # Each draft page is smaller than the target's MLA + indexer group.
+    assert block_stride == max(
+        g.page_size_bytes for g in groups if g not in draft_groups
+    )
+
+
 def test_full_attention_draft_only_bucket_still_sets_the_group_size():
     """A draft-only full-attention bucket (here split off by its DCP layout) is
     unbounded, so it still sizes the groups instead of being padded per token."""

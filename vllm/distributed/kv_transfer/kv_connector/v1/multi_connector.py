@@ -570,6 +570,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             c.on_new_request(request)
 
+    def peek_num_external_hit_tokens(self, request: "Request") -> int | None:
+        hits = [c.peek_num_external_hit_tokens(request) for c in self._connectors]
+        known = [h for h in hits if h is not None]
+        return max(known, default=0) if len(known) == len(hits) else None
+
     def may_load_async(self, request: "Request") -> bool:
         return any(c.may_load_async(request) for c in self._connectors)
 
