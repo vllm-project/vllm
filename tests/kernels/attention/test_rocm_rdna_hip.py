@@ -1627,7 +1627,8 @@ def test_forward_passes_mm_ranges_to_the_decode_kernel(nseq):
     }.items():
         setattr(md, name, value)
     q = torch.zeros(2 * nseq, HQ, HEAD_DIM, dtype=torch.float16)
-    impl.forward(types.SimpleNamespace(), q, q, q, torch.empty(0), md, q.clone())
+    layer = types.SimpleNamespace(use_mm_prefix=True)
+    impl.forward(layer, q, q, q, torch.empty(0), md, q.clone())
     assert len(passed) == 1 and passed[0] is buf
 
 
