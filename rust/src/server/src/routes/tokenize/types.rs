@@ -60,6 +60,7 @@ impl TokenizeCompletionRequest {
             request_id,
             prompt: Prompt::Text(self.prompt),
             mm_features: None,
+            mm_raw: None,
             sampling_params: SamplingParams::default(),
             decode_options: TextDecodeOptions::default(),
             intermediate: false,

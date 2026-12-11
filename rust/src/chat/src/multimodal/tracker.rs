@@ -63,6 +63,30 @@ impl<S, Cfg> RawMediaInput<S, Cfg> {
     }
 }
 
+impl RawMediaInput<ImageSource, ImageFetchConfig> {
+    /// Compute the tagged content hash (`content:<blake3>`) when raw bytes are
+    /// available in memory (either freshly fetched or carried inline).
+    pub(super) fn content_hash(&self) -> Option<String> {
+        let (bytes, cfg) = match self {
+            Self::Fetched(raw, cfg) => (raw.bytes.as_ref(), cfg),
+            Self::Deferred {
+                source: Some(MediaSource::InlineBytes(bytes)),
+                cfg,
+                ..
+            } => (bytes.as_slice(), cfg),
+            Self::Deferred { .. } => return None,
+        };
+        Some(format!(
+            "content:{}",
+            llm_multimodal::hasher::hash_image_with_transparency(
+                bytes,
+                cfg.max_long_side_pixel,
+                cfg.transparency,
+            )
+        ))
+    }
+}
+
 /// Request-scoped fetched raw media, split per modality with tagged cache keys
 /// (`uuid:{uuid}` or `content:{hash}`) preserved in request order.
 #[derive(Default)]

@@ -13,6 +13,7 @@ use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
+use vllm_llm::PreExpandedMediaItem;
 
 use crate::error::{Error, Result};
 use crate::output::TextDecodeOptions;
@@ -264,6 +265,10 @@ pub struct TextRequest {
     /// requests keep this empty; multimodal chat uses it with pre-tokenized
     /// prompt IDs.
     pub mm_features: Option<MmFeatures>,
+    /// Pre-expanded raw media items prepared without pixel decoding for a
+    /// remote `Llm` implementation.
+    #[serde(skip)]
+    pub mm_raw: Option<Vec<PreExpandedMediaItem>>,
     /// User-facing sampling parameters accepted by `vllm-text`.
     pub sampling_params: SamplingParams,
     /// Incremental detokenization options for the response path.
@@ -324,6 +329,7 @@ impl TextRequest {
             request_id: "test-request".to_string(),
             prompt: Prompt::Text("test".to_string()),
             mm_features: None,
+            mm_raw: None,
             sampling_params: SamplingParams::default(),
             decode_options: TextDecodeOptions::default(),
             intermediate: true,
@@ -356,7 +362,8 @@ impl TextRequest {
         if let Some(salt) = self.cache_salt.as_deref() {
             validate_cache_salt(salt)?;
         }
-        if self.mm_features.is_some() && self.prompt_truncation.is_some() {
+        if (self.mm_features.is_some() || self.mm_raw.is_some()) && self.prompt_truncation.is_some()
+        {
             return Err(Error::TruncateUnsupportedWithMultimodal);
         }
         Ok(())

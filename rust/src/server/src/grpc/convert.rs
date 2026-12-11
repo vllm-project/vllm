@@ -137,6 +137,7 @@ pub fn to_text_request(
         request_id,
         prompt,
         mm_features: None,
+        mm_raw: None,
         sampling_params,
         decode_options,
         intermediate: stream,

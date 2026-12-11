@@ -74,7 +74,7 @@ pub fn lower_text_request(
     let prompt_len = prompt_token_ids.len() as u32;
     validate_prompt_token_ids(
         &prompt_token_ids,
-        request.mm_features.is_some(),
+        request.mm_features.is_some() || request.mm_raw.is_some(),
         &sampling_limits,
     )?;
     let skip_special_tokens = &mut request.decode_options.skip_special_tokens;
@@ -87,6 +87,7 @@ pub fn lower_text_request(
         // `mm_features`; move them to the engine request to avoid cloning large
         // multimodal tensor payloads.
         mm_features: request.mm_features.take(),
+        mm_raw: request.mm_raw.take(),
         sampling_params: lower_sampling_params(
             SamplingParams {
                 // Move the candidate table rather than cloning it; only lowering reads it.

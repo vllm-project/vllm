@@ -4,11 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use serde::Deserialize;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
-use vllm_engine_core_client::protocol::multimodal::MmFeatures;
+use vllm_engine_core_client::protocol::multimodal::{MmFeatures, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::request::{EngineCoreRequest, ReasoningParserKwargs};
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 
@@ -34,6 +35,13 @@ pub struct GenerateRequest {
     pub sampling_params: EngineCoreSamplingParams,
     /// Optional multimodal features already prepared by `vllm-chat`.
     pub mm_features: Option<MmFeatures>,
+    /// Optional raw media items whose prompt placeholder tokens were expanded
+    /// by `vllm-chat` without decoding pixels.
+    ///
+    /// [`crate::EngineCoreLlm`] rejects them; a remote [`crate::Llm`] forwards
+    /// the compact raw bytes alongside each item's declared placeholder span
+    /// and content hash so the remote worker preprocesses and validates them.
+    pub mm_raw: Option<Vec<PreExpandedMediaItem>>,
     /// Unix timestamp, in seconds, when this request arrived at the frontend.
     ///
     /// Stamped at the frontend entry, before render and tokenization, to match
@@ -72,6 +80,20 @@ pub struct GenerateRequest {
     pub stop_strings: Option<StopStrings>,
 }
 
+/// One raw media item whose prompt placeholder tokens were expanded by the
+/// frontend without decoding pixels, forwarded by a remote [`crate::Llm`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreExpandedMediaItem {
+    pub modality: MmModality,
+    pub bytes: Bytes,
+    pub mime_type: Option<String>,
+    pub uuid: Option<String>,
+    /// Content hash (`content:<blake3>`) computed from `bytes` under the
+    /// model's image fetch policy, verified by the worker rather than trusted.
+    pub mm_hash: String,
+    pub placeholder: PlaceholderRange,
+}
+
 /// Nonempty stop strings, with the decode option their matching depends on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StopStrings {
@@ -103,6 +125,7 @@ impl GenerateRequest {
             prompt_token_ids,
             sampling_params,
             mm_features,
+            mm_raw,
             arrival_time,
             cache_salt,
             trace_headers,
@@ -116,6 +139,12 @@ impl GenerateRequest {
             // Matched by the text layer above, which aborts the request on a match.
             stop_strings: _,
         } = self;
+
+        if mm_raw.is_some() {
+            return Err(Error::Unsupported {
+                field: "pre-expanded raw media",
+            });
+        }
 
         let external_request_id = request_id;
         let engine_request_id = if randomize_request_id {
@@ -204,6 +233,7 @@ mod tests {
             prompt_token_ids: vec![11, 22, 33],
             sampling_params: EngineCoreSamplingParams::for_test(),
             mm_features: None,
+            mm_raw: None,
             arrival_time: Some(42.5),
             cache_salt: Some("salt".to_string()),
             trace_headers: Some(BTreeMap::from([(

@@ -1240,6 +1240,7 @@ async fn prompt_media_round_trips_to_an_ec_or_kv_consumer() {
                     )),
                     mime_type: String::new(),
                     uuid: uuid.to_string(),
+                    ..Default::default()
                 })
                 .collect(),
             response: Some(pb::ResponseOptions {
@@ -1480,6 +1481,7 @@ async fn prompt_media_keeps_cpu_kwargs_with_the_shm_processor_cache() {
                 )),
                 mime_type: String::new(),
                 uuid: "image-1".to_string(),
+                ..Default::default()
             }],
             response: Some(pb::ResponseOptions {
                 prompt_media: true,
@@ -1502,6 +1504,389 @@ async fn prompt_media_keeps_cpu_kwargs_with_the_shm_processor_cache() {
         assert!(cache.is_cached(&feature.identifier));
     }
     engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+fn tiny_png_bytes() -> Vec<u8> {
+    use base64::Engine as _;
+    let encoded = TINY_PNG_DATA_URI.strip_prefix("data:image/png;base64,").expect("png data uri");
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("decode tiny png")
+}
+
+fn tiny_png_content_hash(bytes: &[u8]) -> String {
+    format!(
+        "content:{}",
+        llm_multimodal::hasher::hash_image_with_transparency(
+            bytes,
+            None,
+            llm_multimodal::TransparencyPolicy::CompositeOverWhite,
+        )
+    )
+}
+
+/// Pre-expanded raw images keep `token_ids` untouched, verify `mm_hash` and
+/// placeholder layout against the worker's own preprocessing, work with
+/// `prompt_media`, and are advertised on `ModelInfo`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn pre_expanded_raw_image_validates_without_re_expanding_and_advertises_capability() {
+    let png_bytes = tiny_png_bytes();
+    let expected_hash = tiny_png_content_hash(&png_bytes);
+    let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_backend(
+            b"engine-grpc-pre-expanded-probe",
+            default_stream_output_specs(),
+            multimodal_backend(),
+            move |request| {
+                let token_ids = decode_prompt_token_ids(request).expect("prompt token ids");
+                let features = request.mm_features.clone().expect("multimodal features");
+                probe_tx.send((token_ids, features)).unwrap();
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut control = ControlClient::new(channel.clone());
+    let model = control
+        .get_model_info(pb::GetModelInfoRequest {})
+        .await
+        .expect("get model info")
+        .into_inner();
+    assert!(model.supports_multimodal);
+    assert!(model.supports_pre_expanded_media);
+
+    let mut client = InferenceClient::new(channel);
+    let probe_req = pb::GenerateRequest {
+        request_id: "test-pre-expanded-probe".to_string(),
+        model: "test-model".to_string(),
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+        })),
+        media: vec![pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::RawBytes(png_bytes.clone())),
+            ..Default::default()
+        }],
+        stopping: Some(pb::StoppingCriteria {
+            max_new_tokens: 10,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    generate_prompt_info(&mut client, probe_req, false)
+        .await
+        .expect("probe generate");
+    let (expanded_tokens, baseline_features) = probe_rx.await.expect("probe engine request");
+    engine_task.await.expect("probe engine task");
+    server_task.abort();
+
+    let span = &baseline_features[0].mm_position;
+    assert_eq!(baseline_features[0].identifier, expected_hash);
+
+    for stream in [false, true] {
+        let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
+        let (inference_service, control_service, engine_health, engine_task) =
+            setup_grpc_service_with_backend(
+                b"engine-grpc-pre-expanded-run",
+                default_stream_output_specs(),
+                multimodal_backend(),
+                move |request| {
+                    let token_ids = decode_prompt_token_ids(request).expect("prompt token ids");
+                    let features = request.mm_features.clone().expect("multimodal features");
+                    submitted_tx.send((token_ids, features)).unwrap();
+                },
+            )
+            .await;
+        let (channel, server_task) = start_grpc_test_server(
+            inference_service,
+            control_service,
+            engine_health,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        let mut client = InferenceClient::new(channel);
+
+        let request = pb::GenerateRequest {
+            request_id: "test-pre-expanded-run".to_string(),
+            model: "test-model".to_string(),
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: expanded_tokens.clone(),
+            })),
+            media: vec![pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::RawBytes(png_bytes.clone())),
+                placeholder: Some(pb::MediaPlaceholder {
+                    offset: span.offset as u64,
+                    length: span.length as u64,
+                    is_embed: Vec::new(),
+                }),
+                mm_hash: Some(expected_hash.clone()),
+                ..Default::default()
+            }],
+            response: Some(pb::ResponseOptions {
+                prompt_token_ids: true,
+                prompt_media: true,
+                ..Default::default()
+            }),
+            stopping: Some(pb::StoppingCriteria {
+                max_new_tokens: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let prompt_info = generate_prompt_info(&mut client, request, stream)
+            .await
+            .expect("pre-expanded generate");
+        let (got_tokens, got_features) = submitted_rx.await.expect("submitted request");
+        engine_task.await.expect("engine task");
+        server_task.abort();
+
+        assert_eq!(got_tokens, expanded_tokens);
+        assert_eq!(prompt_info.token_ids, expanded_tokens);
+        assert_eq!(got_features, baseline_features);
+        assert_eq!(prompt_info.media.len(), 1);
+        let Some(pb::media_item::Source::Features(returned)) = &prompt_info.media[0].source else {
+            panic!("prompt_media must return preprocessed features");
+        };
+        assert_eq!(returned.identifier, expected_hash);
+        assert_eq!(returned.offset as usize, span.offset);
+        assert_eq!(returned.length as usize, span.length);
+    }
+}
+
+/// Partial EC miss: metadata-only `features` (cache hit) and pre-expanded
+/// `raw_bytes` (cache miss) may be mixed in either order within one request
+/// without shifting `token_ids`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn pre_expanded_raw_image_can_mix_with_metadata_only_features() {
+    let png_bytes = tiny_png_bytes();
+    let expected_hash = tiny_png_content_hash(&png_bytes);
+    let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_backend(
+            b"engine-grpc-partial-ec-probe",
+            default_stream_output_specs(),
+            multimodal_backend(),
+            move |request| {
+                probe_tx.send(request.mm_features.clone().expect("mm features")).unwrap();
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+    let probe_info = generate_prompt_info(
+        &mut client,
+        pb::GenerateRequest {
+            request_id: "probe-partial-ec".to_string(),
+            model: "test-model".to_string(),
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: vec![11, QWEN_IMAGE_TOKEN_ID, 12],
+            })),
+            media: vec![pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::RawBytes(png_bytes.clone())),
+                uuid: "cached-img".to_string(),
+                ..Default::default()
+            }],
+            response: Some(pb::ResponseOptions {
+                prompt_media: true,
+                ..Default::default()
+            }),
+            stopping: Some(pb::StoppingCriteria {
+                max_new_tokens: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        false,
+    )
+    .await
+    .expect("probe");
+    let baseline = probe_rx.await.expect("probe features");
+    engine_task.await.expect("probe engine");
+    server_task.abort();
+
+    let span_len = baseline[0].mm_position.length;
+    let mut prompt_tokens = vec![11];
+    prompt_tokens.extend(std::iter::repeat_n(QWEN_IMAGE_TOKEN_ID, span_len));
+    prompt_tokens.push(12);
+    let second_offset = prompt_tokens.len();
+    prompt_tokens.extend(std::iter::repeat_n(QWEN_IMAGE_TOKEN_ID, span_len));
+    prompt_tokens.push(13);
+
+    let cached_feature = probe_info.media[0].clone();
+    let missed_raw = pb::MediaItem {
+        modality: pb::Modality::Image as i32,
+        source: Some(pb::media_item::Source::RawBytes(png_bytes)),
+        placeholder: Some(pb::MediaPlaceholder {
+            offset: second_offset as u64,
+            length: span_len as u64,
+            is_embed: Vec::new(),
+        }),
+        mm_hash: Some(expected_hash.clone()),
+        ..Default::default()
+    };
+
+    let mut ready = default_ready_response();
+    ready.allow_missing_mm_embeddings = true;
+    let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel();
+    let (inference_service, control_service, engine_health, engine_task) =
+        setup_grpc_service_with_ready(
+            b"engine-grpc-partial-ec-consumer",
+            ready,
+            default_stream_output_specs(),
+            multimodal_backend(),
+            move |request| {
+                let tokens = decode_prompt_token_ids(request).expect("tokens");
+                let features = request.mm_features.clone().expect("features");
+                submitted_tx.send((tokens, features)).unwrap();
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+
+    let request = pb::GenerateRequest {
+        request_id: "test-partial-ec-mix".to_string(),
+        model: "test-model".to_string(),
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: prompt_tokens.clone(),
+        })),
+        media: vec![missed_raw, cached_feature],
+        stopping: Some(pb::StoppingCriteria {
+            max_new_tokens: 10,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    generate_prompt_info(&mut client, request, true).await.expect("mixed generate");
+    let (got_tokens, got_features) = submitted_rx.await.expect("mixed features");
+    engine_task.await.expect("consumer engine");
+    server_task.abort();
+
+    assert_eq!(got_tokens, prompt_tokens);
+    assert_eq!(got_features.len(), 2);
+    assert_eq!(got_features[0].mm_position.offset, 1);
+    assert_eq!(got_features[0].identifier, "uuid:cached-img");
+    assert!(got_features[0].is_metadata_only);
+    assert_eq!(got_features[1].mm_position.offset, second_offset);
+    assert_eq!(got_features[1].identifier, expected_hash);
+    assert!(!got_features[1].is_metadata_only);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn pre_expanded_raw_image_rejects_mismatched_hash_span_mask_and_tokens() {
+    let png_bytes = tiny_png_bytes();
+    let expected_hash = tiny_png_content_hash(&png_bytes);
+    let (inference_service, control_service, engine_health, _engine_task) =
+        setup_grpc_service_with_backend(
+            b"engine-grpc-pre-expanded-errors",
+            default_stream_output_specs(),
+            multimodal_backend(),
+            |_| {},
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+
+    // 1x1 PNG on qwen2_vl expands to 4 `<|image_pad|>` tokens.
+    let span_len = 4usize;
+    let mut valid_tokens = vec![11];
+    valid_tokens.extend(std::iter::repeat_n(QWEN_IMAGE_TOKEN_ID, span_len));
+    valid_tokens.push(12);
+
+    let make_req = |tokens: Vec<u32>, length: u64, is_embed: Vec<bool>, hash: Option<String>| {
+        pb::GenerateRequest {
+            request_id: "test-pre-expanded-bad".to_string(),
+            model: "test-model".to_string(),
+            prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: tokens,
+            })),
+            media: vec![pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::RawBytes(png_bytes.clone())),
+                placeholder: Some(pb::MediaPlaceholder {
+                    offset: 1,
+                    length,
+                    is_embed,
+                }),
+                mm_hash: hash,
+                ..Default::default()
+            }],
+            stopping: Some(pb::StoppingCriteria {
+                max_new_tokens: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    };
+
+    let bad_hash = make_req(
+        valid_tokens.clone(),
+        span_len as u64,
+        Vec::new(),
+        Some("content:0000000000000000".to_owned()),
+    );
+    let bad_len = make_req(
+        valid_tokens.clone(),
+        (span_len - 1) as u64,
+        Vec::new(),
+        Some(expected_hash.clone()),
+    );
+    let mut wrong_tokens = valid_tokens.clone();
+    wrong_tokens[2] = 999;
+    let bad_tokens = make_req(
+        wrong_tokens,
+        span_len as u64,
+        Vec::new(),
+        Some(expected_hash.clone()),
+    );
+    let mut wrong_mask = vec![true; span_len];
+    wrong_mask[0] = false;
+    let bad_mask = make_req(
+        valid_tokens,
+        span_len as u64,
+        wrong_mask,
+        Some(expected_hash),
+    );
+
+    for (label, req) in [
+        ("mm_hash mismatch", bad_hash),
+        ("placeholder length", bad_len),
+        ("prompt token_ids", bad_tokens),
+        ("is_embed mask", bad_mask),
+    ] {
+        let err = client.generate(req).await.expect_err(&format!("{label} must be rejected"));
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{label}: {err:?}");
+    }
     server_task.abort();
 }
 
@@ -1577,6 +1962,7 @@ async fn generate_forwards_preprocessed_multimodal_features() {
                 )),
                 mime_type: String::new(),
                 uuid: String::new(),
+                ..Default::default()
             }],
             stopping: Some(pb::StoppingCriteria {
                 max_new_tokens: 10,
@@ -1628,6 +2014,7 @@ fn preprocessed_grpc_media(
         )),
         mime_type: String::new(),
         uuid: String::new(),
+        ..Default::default()
     }
 }
 
@@ -1922,6 +2309,7 @@ async fn generate_rejects_media_without_placeholder_in_token_ids() {
                 )),
                 mime_type: String::new(),
                 uuid: "image-1".to_string(),
+                ..Default::default()
             }],
             ..Default::default()
         })
@@ -1959,6 +2347,7 @@ async fn streaming_generate_rejects_text_prompt_with_media() {
                 )),
                 mime_type: String::new(),
                 uuid: "image-1".to_string(),
+                ..Default::default()
             }],
             ..Default::default()
         })
@@ -1991,6 +2380,7 @@ async fn unary_generate_accepts_request_larger_than_tonic_default() {
                 source: Some(pb::media_item::Source::RawBytes(vec![0; 5 * 1024 * 1024])),
                 mime_type: "image/png".to_string(),
                 uuid: "image-1".to_string(),
+                ..Default::default()
             }],
             ..Default::default()
         })
@@ -3019,6 +3409,7 @@ async fn control_reports_server_and_model_info() {
     assert!(model.supports_text_input);
     assert!(model.supports_token_ids_input);
     assert!(!model.supports_multimodal);
+    assert!(!model.supports_pre_expanded_media);
     assert!(model.reasoning_parser.is_empty());
     assert!(model.tool_call_parser.is_empty());
 

@@ -163,6 +163,7 @@ pub(super) fn prepare_completion_request(
         // Set per prompt below.
         prompt: Prompt::default(),
         mm_features: None,
+        mm_raw: None,
         sampling_params: SamplingParams {
             temperature: request.temperature,
             watermarking: request.watermarking,

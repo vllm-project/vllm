@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use vllm_engine_core_client::protocol::dtype::TensorDtype;
 use vllm_engine_core_client::protocol::multimodal::{
-    MmFeatureSpec, MmField, MmKwargValue, MmKwargsItem, PlaceholderRange,
+    MmFeatureSpec, MmField, MmKwargValue, MmKwargsItem, MmModality, PlaceholderRange,
 };
 use vllm_engine_core_client::protocol::tensor::WireArrayData;
 
@@ -14,6 +14,36 @@ use crate::error::{
 };
 
 const MAX_DEPTH: usize = 32;
+
+/// Validate one placeholder range's bounds and optional `is_embed` mask against
+/// `prompt_len`.
+pub(super) fn validate_placeholder_range(
+    modality: MmModality,
+    position: &PlaceholderRange,
+    prompt_len: usize,
+) -> Result<()> {
+    if position.length == 0 || position.offset.checked_add(position.length).is_none() {
+        bail_invalid_preprocessed_multimodal!(
+            "placeholder range must have a positive length and fit in usize"
+        );
+    }
+    if position.offset + position.length > prompt_len {
+        bail_invalid_preprocessed_multimodal!(
+            "{} placeholder range exceeds prompt token IDs",
+            modality.as_str()
+        );
+    }
+    if let Some(mask) = &position.is_embed {
+        if mask.dtype != TensorDtype::Bool || mask.shape != [position.length] {
+            bail_invalid_preprocessed_multimodal!(
+                "is_embed must be a boolean tensor of shape [placeholder length]"
+            );
+        }
+        mask.validate_inline()
+            .map_err(|message| Error::InvalidPreprocessedMultimodal { message })?;
+    }
+    Ok(())
+}
 
 /// Validate inline storage, placeholder ranges, and batching compatibility,
 /// then stably sort features by their prompt offsets.
@@ -30,27 +60,7 @@ pub(crate) fn validate_features(features: &mut [MmFeatureSpec], prompt_len: usiz
             )
         })?;
         validate_kwargs(data)?;
-        let position = &feature.mm_position;
-        if position.length == 0 || position.offset.checked_add(position.length).is_none() {
-            bail_invalid_preprocessed_multimodal!(
-                "placeholder range must have a positive length and fit in usize"
-            );
-        }
-        if position.offset + position.length > prompt_len {
-            bail_invalid_preprocessed_multimodal!(
-                "{} placeholder range exceeds prompt token IDs",
-                feature.modality.as_str()
-            );
-        }
-        if let Some(mask) = &position.is_embed {
-            if mask.dtype != TensorDtype::Bool || mask.shape != [position.length] {
-                bail_invalid_preprocessed_multimodal!(
-                    "is_embed must be a boolean tensor of shape [placeholder length]"
-                );
-            }
-            mask.validate_inline()
-                .map_err(|message| Error::InvalidPreprocessedMultimodal { message })?;
-        }
+        validate_placeholder_range(feature.modality, &feature.mm_position, prompt_len)?;
     }
     validate_batching(features.iter())?;
     // Mirror the Python frontend (`argsort_mm_positions`): features are
@@ -63,7 +73,7 @@ pub(crate) fn validate_features(features: &mut [MmFeatureSpec], prompt_len: usiz
 /// different modalities may share one span when they embed disjoint positions.
 /// Qwen2.5-Omni and Qwen3-Omni place a video and its audio track this way
 /// with `use_audio_in_video`. `features` must be sorted by offset.
-fn validate_overlaps(features: &[MmFeatureSpec]) -> Result<()> {
+pub(super) fn validate_overlaps(features: &[MmFeatureSpec]) -> Result<()> {
     // Every accepted overlap is an identical span, so a feature overlaps an
     // earlier one exactly when it starts before the end of the current span.
     let mut span_start = 0;
@@ -93,7 +103,7 @@ fn validate_overlaps(features: &[MmFeatureSpec]) -> Result<()> {
 
 /// Whether position `index` of a validated placeholder receives an embedding.
 /// An absent mask means every position does.
-fn embeds(position: &PlaceholderRange, index: usize) -> bool {
+pub(super) fn embeds(position: &PlaceholderRange, index: usize) -> bool {
     match position.is_embed.as_ref().map(|mask| &mask.data) {
         None => true,
         Some(WireArrayData::RawView(bytes)) => bytes[index] != 0,

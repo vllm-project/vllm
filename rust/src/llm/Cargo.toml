@@ -9,6 +9,7 @@ test-util = []
 
 [dependencies]
 async-trait.workspace = true
+bytes.workspace = true
 easy-ext.workspace = true
 enum-as-inner.workspace = true
 futures.workspace = true
@@ -25,7 +26,6 @@ vllm-metrics.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
-bytes.workspace = true
 clap.workspace = true
 expect-test.workspace = true
 rmp-serde.workspace = true
