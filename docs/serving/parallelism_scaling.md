@@ -140,23 +140,27 @@ vllm serve /path/to/the/model/in/the/container \
 
 Besides Ray, Multi-node vLLM deployments can also use `multiprocessing` as the runtime engine. Here's an example to deploy model across 2 nodes (8 GPUs per node) with `tp_size=8` and `pp_size=2`.
 
-Choose one node as the head node and run:
+On hosts with multiple network interfaces, set `VLLM_HOST_IP` to each node's own address on the private inter-node network. Both nodes use the head node's address for `--master-addr` to rendezvous. In this example, replace `192.168.50.10` (head) and `192.168.50.11` (worker) with your addresses.
+
+On the head node, run:
 
 ```bash
-vllm serve /path/to/the/model/in/the/container \
+VLLM_HOST_IP=192.168.50.10 vllm serve /path/to/the/model/in/the/container \
   --tensor-parallel-size 8 --pipeline-parallel-size 2 \
   --nnodes 2 --node-rank 0 \
-  --master-addr <HEAD_NODE_IP>
+  --master-addr 192.168.50.10
 ```
 
 On the other worker node, run:
 
 ```bash
-vllm serve /path/to/the/model/in/the/container \
+VLLM_HOST_IP=192.168.50.11 vllm serve /path/to/the/model/in/the/container \
   --tensor-parallel-size 8 --pipeline-parallel-size 2 \
   --nnodes 2 --node-rank 1 \
-  --master-addr <HEAD_NODE_IP> --headless
+  --master-addr 192.168.50.10 --headless
 ```
+
+The `DP group leader` startup log shows `master_addr` and `mq_connect_ip`. Check that `mq_connect_ip` is the leader's address on the intended interface. The multiprocessing executor advertises that address to remote workers for its scheduler message queue.
 
 ## Optimizing network communication for tensor parallelism
 
