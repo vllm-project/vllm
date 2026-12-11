@@ -929,6 +929,7 @@ class Scheduler(SchedulerInterface):
                 continue
 
             # Schedule newly needed KV blocks for the request.
+            waits_for_in_flight = False
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
                     new_blocks = self.kv_cache_manager.allocate_slots(
@@ -956,6 +957,14 @@ class Scheduler(SchedulerInterface):
                         )
                     else:
                         preempted_req = self.running[-1]
+
+                    waits_for_in_flight = (
+                        preempted_req is request
+                        and self.need_mamba_block_aligned_split
+                        and request.num_in_flight_tokens > 0
+                    )
+                    if waits_for_in_flight:
+                        break
 
                     # A deferred free will not help with immediate allocation.
                     if not self._request_blocks_can_be_freed(preempted_req):
@@ -1022,6 +1031,9 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
+                if waits_for_in_flight:
+                    req_index += 1
+                    continue
                 if (
                     self.policy == SchedulingPolicy.PRIORITY
                     and request.status == RequestStatus.PREEMPTED
