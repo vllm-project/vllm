@@ -34,6 +34,7 @@ from vllm.v1.kv_offload.tiering.base import (
 from vllm.v1.kv_offload.tiering.deferred_setup import DeferredPrimaryRegionSetup
 from vllm.v1.kv_offload.tiering.obj.config import (
     AzureBlobStoreConfig,
+    InfiniaStoreConfig,
     ObjStoreConfig,
 )
 
@@ -62,9 +63,12 @@ _PROBE_DEV_ID: int = 0
 _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES = 4 * 1024 * 1024 * 1024 - 64 * 1024
 
 # Object store client -> store_config schema.
-_CLIENTS: dict[str, type[ObjStoreConfig] | type[AzureBlobStoreConfig]] = {
+_CLIENTS: dict[
+    str, type[ObjStoreConfig] | type[AzureBlobStoreConfig] | type[InfiniaStoreConfig]
+] = {
     "nixl-obj": ObjStoreConfig,
     "nixl-azure-blob": AzureBlobStoreConfig,
+    "nixl-infinia": InfiniaStoreConfig,
 }
 
 
@@ -134,7 +138,7 @@ class ObjAsyncLookupManager(AsyncLookupManager):
 
 
 class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
-    """Secondary tier for S3-compatible or Azure Blob storage.
+    """Secondary tier for S3-compatible, Azure Blob, or Infinia storage.
 
     Handles CPU DRAM <-> object storage transfers. GPU <-> CPU is managed by the
     primary tier. Object keys are formed as `{prefix}/{hash_shard}/{hash}.bin`.
@@ -172,7 +176,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
-        client: Object store client, either nixl-obj or nixl-azure-blob.
+        client: Object store client: nixl-obj, nixl-azure-blob, or
+            nixl-infinia.
 
         """
         super().__init__(
@@ -469,13 +474,18 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             if result.success and job is not None:
                 self._lookup_manager.mark_present(job.keys)
                 if self.events is not None and job.keys:
+                    keys = list(job.keys)
                     self.events.append(
                         OffloadingEvent(
-                            keys=list(job.keys),
+                            keys=keys,
                             medium=self.medium,
                             removed=False,
                             locality=self.locality,
-                            req_context=job.req_context,
+                            req_id=job.req_context.req_id,
+                            positions=[
+                                job.req_context.get_offload_key_position(k)
+                                for k in keys
+                            ],
                         )
                     )
             # Mark only the keys that did not load as a miss; the request

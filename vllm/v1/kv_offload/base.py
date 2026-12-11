@@ -14,7 +14,6 @@ from typing import (
     NamedTuple,
     NewType,
     Protocol,
-    TypeVar,
     runtime_checkable,
 )
 
@@ -49,9 +48,6 @@ def get_offload_block_hash(key: OffloadKey) -> bytes:
 def get_offload_group_idx(key: OffloadKey) -> int:
     """Extract the group index from an `OffloadKey`."""
     return int.from_bytes(key[-4:], "big", signed=False)
-
-
-_T = TypeVar("_T")
 
 
 class Medium(Enum):
@@ -97,12 +93,9 @@ class TierFilter:
 TierFilter.ALL = TierFilter(matchers=(TierMatcher(),))
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class ReqContext:
-    """Per-request offloading state with optional token counts.
-
-    Counts are live until the scheduler finishes the request, then frozen.
-    """
+    """Call-scoped request metadata passed to the offloading manager."""
 
     req_id: str
     kv_transfer_params: dict[str, Any] | None = None
@@ -111,45 +104,20 @@ class ReqContext:
     # only: a positional field here would shift `load_tier_filter`.
     session_id: str | None = field(default=None, kw_only=True)
     load_tier_filter: TierFilter = TierFilter.ALL
-    # Per-request scratch space keyed by value type, used by the offloading
-    # connector. Managers and tiers keep their per-request state keyed by
-    # req_id instead.
-    _state: dict[type, Any] = field(default_factory=dict, repr=False, init=False)
-    # End-token position for each key in this request. The scheduler records
-    # these positions so managers can recover prefix order even when store
-    # calls arrive out of order (for example, SWA backfills).
+    # Scheduler's computed token count, including in-flight work.
+    num_computed_tokens: int | None = None
+    # Scheduled tokens whose output has not yet been processed.
+    num_in_flight_tokens: int | None = None
+    # Number of prompt tokens.
+    num_prompt_tokens: int | None = None
+    # Number of prompt and output tokens, excluding speculative tokens.
+    num_tokens: int | None = None
+    # End-token position for each key in this request, so managers can recover
+    # prefix order even when store calls arrive out of order (for example, SWA
+    # backfills).
     _offload_key_positions: dict[OffloadKey, int] = field(
-        default_factory=dict, repr=False, init=False
+        default_factory=dict, repr=False, compare=False, kw_only=True
     )
-
-    @property
-    def num_computed_tokens(self) -> int | None:
-        """Scheduler's computed token count, including in-flight work."""
-        return None
-
-    @property
-    def num_in_flight_tokens(self) -> int | None:
-        """Scheduled tokens whose output has not yet been processed."""
-        return None
-
-    @property
-    def num_prompt_tokens(self) -> int | None:
-        """Number of prompt tokens."""
-        return None
-
-    @property
-    def num_tokens(self) -> int | None:
-        """Number of prompt and output tokens, excluding speculative tokens."""
-        return None
-
-    def set_state(self, val: Any) -> None:
-        self._state[type(val)] = val
-
-    def get_state(self, cls: type[_T]) -> _T | None:
-        return self._state.get(cls)
-
-    def set_offload_key_position(self, key: OffloadKey, end_token: int) -> None:
-        self._offload_key_positions[key] = end_token
 
     def get_offload_key_position(self, key: OffloadKey) -> int | None:
         return self._offload_key_positions.get(key)
@@ -241,8 +209,10 @@ class OffloadingEvent:
     removal_expected: bool = False
     # Failed allocations release metadata without announcing a public eviction.
     metadata_only: bool = False
-    # Originating request context for a stored event.
-    req_context: ReqContext | None = field(default=None, repr=False, compare=False)
+    # Originating request ID and per-key end-token positions for stored events.
+    # A key without a recorded position has None.
+    req_id: str | None = None
+    positions: list[int | None] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +240,8 @@ class StepResult:
     """What on_step_end() reports to the connector."""
 
     # Whether the engine must keep stepping with no requests scheduled.
+    # Must stay True while any job the manager runs can still emit stored
+    # events: once False, the connector drops the contexts of removed requests.
     pending: bool = False
     # Events collected since the previous StepResult, in emission order.
     events: list[OffloadingEvent] = field(default_factory=list)
@@ -417,7 +389,8 @@ class OffloadingManager(ABC):
         """Commit to reading `keys` after a converged `lookup`.
 
         The caller looks keys up first, then commits to the set it will read.
-        The caller commits only keys `lookup` reported HIT.
+        Keys may still be HIT_PENDING; the caller loads them only once all
+        are readable.
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
@@ -469,6 +442,7 @@ class OffloadingManager(ABC):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         """Prepare the given blocks to be offloaded.
         The given blocks will be protected from eviction until
@@ -478,6 +452,9 @@ class OffloadingManager(ABC):
             keys: the keys identifying the blocks.
             req_context: per-request context (e.g. kv_transfer_params).
             trigger: why the connector asks for the store.
+            drain: whether the store continues a finished request's tail. A
+                manager that evicts should not evict the request's own chunks
+                for it: the suffix cannot be hit without the prefix.
 
         Returns:
             A PrepareStoreOutput indicating which blocks need storing,

@@ -451,25 +451,27 @@ class NixlBaseConnectorWorker:
     def _compat_backend_name(self) -> str:
         """Attention backend name folded into the compatibility hash.
 
-        Backends of indexer caches do not count: a model may build indexers on
-        some layers only, so a PP stage may start on, or hold only, layers
-        without one.
+        Only backends of attention KV caches count: every PP stage holds some,
+        while other caches (Mamba/SSM states, indexer keys) may sit on some
+        layers only, so a stage may start on, or hold none of, their layers.
         """
-        indexer_layers = [
+        other_layers = [
             name
             for group in self.kv_cache_config.kv_cache_groups
             for name, spec in group.kv_cache_specs.items()
-            if isinstance(spec, AttentionSpec)
-            and spec.cache_role is SparseCacheRole.INDEXER
+            if not isinstance(spec, AttentionSpec)
+            or spec.cache_role is SparseCacheRole.INDEXER
         ]
         layer_type = cast(type[Any], AttentionLayerBase)
-        indexer_backends = {
+        other_backends = {
             layer.get_attn_backend()
             for layer in get_layers_from_vllm_config(
-                self.vllm_config, layer_type, indexer_layers
+                self.vllm_config, layer_type, other_layers
             ).values()
         }
-        backends = [b for b in self.attn_backends if b not in indexer_backends]
+        backends = [
+            b for b in self.attn_backends if b not in other_backends
+        ] or self.attn_backends
         if self._supports_pp_hma and self._has_packed_cache:
             # PP can reorder the same backends across stages of a packed model.
             return ",".join(sorted({backend.get_name() for backend in backends}))
@@ -623,7 +625,7 @@ class NixlBaseConnectorWorker:
         self.block_size = (
             math.lcm(*transfer_block_sizes)
             if transfer_block_sizes
-            else cast(int, vllm_config.cache_config.block_size)
+            else vllm_config.cache_config.block_size
         )
         self._layer_specs: dict[str, KVCacheSpec] = {
             name: spec
@@ -843,14 +845,8 @@ class NixlBaseConnectorWorker:
             ):
                 raise NotImplementedError(
                     "NixlConnector (pull) supports pipeline_parallel_size > 1 with "
-                    "hybrid KV cache layouts (HMA) only for attention KV without "
-                    "MLA or CSA-linear caches; use NixlPushConnector for those."
-                )
-            if self._has_mamba and self._TRANSFER_MODE != "push":
-                raise NotImplementedError(
-                    "NixlConnector (pull) does not support pipeline_parallel_size "
-                    "> 1 with Mamba/SSM hybrid KV cache layouts; use "
-                    "NixlPushConnector for those."
+                    "hybrid KV cache layouts (HMA) only without MLA or CSA-linear "
+                    "caches; use NixlPushConnector for those."
                 )
             # A stage of SSM layers alone has no kernel blocks, so its block
             # geometry cannot match a decoder that also holds attention.
@@ -858,7 +854,7 @@ class NixlBaseConnectorWorker:
                 isinstance(spec, MambaSpec) for spec in self._layer_specs.values()
             ):
                 raise NotImplementedError(
-                    "NixlPushConnector requires every pipeline stage of a "
+                    "NIXL connectors require every pipeline stage of a "
                     "Mamba/SSM hybrid to hold an attention layer."
                 )
             # Decode-side PP is unsupported for push (completions counted per
