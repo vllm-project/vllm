@@ -299,15 +299,21 @@ def _triton_gemm_config_is_tuned(
     return get_gemm_config(config_name, m, N, K, **batch)[1]
 
 
+# Token counts probed to decide whether an (N, K) shape has any tuned row.
+_TUNED_GEMM_PROBE_M = (
+    1,
+    2,
+    4,
+    *range(8, 513, 8),
+    1024,
+    1536,
+    *(2**i for i in range(11, 19)),
+)
+
+
 def _ck_gemm_shape_is_tuned(
     N: int, K: int, q_dtype_w: torch.dtype, csv_attr: str
 ) -> bool:
-    l_m = (
-        [1, 2, 4]
-        + list(range(8, 513, 8))
-        + [1024, 1536]
-        + [2**i for i in range(11, 19)]
-    )
     try:
         from aiter.ops.gemm_op_a8w8 import (
             AITER_CONFIGS,
@@ -317,7 +323,7 @@ def _ck_gemm_shape_is_tuned(
         csv_path = getattr(AITER_CONFIGS, csv_attr)
         return any(
             get_GEMM_config_with_quant_type(M, N, K, q_dtype_w, csv_path) is not None
-            for M in l_m
+            for M in _TUNED_GEMM_PROBE_M
         )
     except (AttributeError, ImportError, OSError):
         logger.warning_once(
@@ -326,6 +332,14 @@ def _ck_gemm_shape_is_tuned(
             csv_attr,
         )
         return False
+
+
+def _tgemm_is_tuned(M: int, N: int, K: int, dtype: torch.dtype) -> bool:
+    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
+    config = get_GEMM_A16W16_tuned_config(M, N, K, False, str(dtype), str(dtype))
+    # A torch row means tuning found nothing faster than F.linear.
+    return config is not None and config["libtype"] != "torch"
 
 
 def if_aiter_supported(func: Callable) -> Callable:
@@ -5456,6 +5470,16 @@ class rocm_aiter_ops:
     @functools.cache
     def is_per_token_w8a8_gemm_tuned(N: int, K: int, q_dtype_w: torch.dtype) -> bool:
         return _ck_gemm_shape_is_tuned(N, K, q_dtype_w, "AITER_CONFIG_GEMM_A8W8_FILE")
+
+    @staticmethod
+    @functools.lru_cache(maxsize=1024)
+    def is_tgemm_shape_tuned(N: int, K: int, dtype: torch.dtype) -> bool:
+        return any(_tgemm_is_tuned(M, N, K, dtype) for M in _TUNED_GEMM_PROBE_M)
+
+    @staticmethod
+    @functools.lru_cache(maxsize=4096)
+    def is_tgemm_tuned(M: int, N: int, K: int, dtype: torch.dtype) -> bool:
+        return _tgemm_is_tuned(M, N, K, dtype)
 
     @staticmethod
     def shuffle_weight(
