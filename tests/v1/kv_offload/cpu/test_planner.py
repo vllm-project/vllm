@@ -24,6 +24,7 @@ def _device_ptrs(*ptrs: int, size: int = PAGE) -> DevicePointers:
         group_block_counts=(len(ptrs),),
         group_data_ref_counts=(1,),
         block_indices=(0,),
+        block_ids=np.arange(len(ptrs), dtype=np.int32),
     )
 
 
