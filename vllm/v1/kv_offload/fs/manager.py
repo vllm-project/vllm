@@ -105,6 +105,7 @@ class FSOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         keys_to_store = [
             k for k in keys if k not in self._index and k not in self._storing
