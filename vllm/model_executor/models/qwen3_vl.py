@@ -2206,6 +2206,26 @@ class Qwen3VLForConditionalGeneration(
             max_frames_per_video=max_frames,
         )
 
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        buffers = super().prepare_encoder_cudagraph_replay_buffers(
+            mm_kwargs, max_batch_size, max_frames_per_batch, path
+        )
+        # The capture buffer has the multi-frame width that videos use.
+        patch_embed = self.visual.patch_embed
+        buffers.values["pixel_values"] = repeat_single_frame_patches(
+            self._get_pixel_values_by_modality(mm_kwargs),
+            patch_embed.proj.in_channels,
+            patch_embed.temporal_patch_size,
+            patch_embed.patch_size,
+        )
+        return buffers
+
     def get_max_frames_per_video(self) -> int:
         mm_registry = MULTIMODAL_REGISTRY
         info = mm_registry.get_processing_info(self.model_config)
