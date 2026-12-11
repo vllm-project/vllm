@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import Any, ClassVar, cast
 
 import numpy as np
@@ -80,9 +80,18 @@ from vllm.v1.attention.backend import (
     AttentionType,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsTranscription,
 )
@@ -3090,8 +3099,9 @@ class CohereASRMultiModalProcessor(EncDecMultiModalProcessor[CohereASRProcessing
     dummy_inputs=CohereASRDummyInputsBuilder,
 )
 class CohereAsrForConditionalGeneration(
-    nn.Module, SupportsTranscription, SupportsMultiModal
+    nn.Module, SupportsTranscription, SupportsMultiModal, SupportsEncoderCudaGraph
 ):
+    _encoder_graph_time_buckets = (64, 128, 192, 256, 320, 384, 448, 512)
     packed_modules_mapping = {
         "self_attn.qkv_proj": [
             "self_attn.q_proj",
@@ -3348,6 +3358,8 @@ class CohereAsrForConditionalGeneration(
         quant_config = vllm_config.quant_config
         self.config = config
         self.dtype = vllm_config.model_config.dtype
+        self._encoder_graph_config = vllm_config.compilation_config
+        self._encoder_graph_has_lora = vllm_config.lora_config is not None
 
         with self._mark_composite_model(
             vllm_config,
@@ -3472,6 +3484,184 @@ class CohereAsrForConditionalGeneration(
             features, _ = forward(module, audio, lengths)
         features = _finite_features(features).to(self.dtype)
         return features, module.get_seq_len(num_samples_cpu)
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        encoder = self.model.encoder
+        if (
+            self._encoder_graph_has_lora
+            or encoder.arch_version != 1
+            or encoder.att_context_size != [-1, -1]
+        ):
+            raise ValueError(
+                "Cohere encoder graphs require the version-1 encoder with full "
+                "context and no LoRA"
+            )
+        budgets = self._encoder_graph_config.encoder_cudagraph_token_budgets
+        max_budget = max(budgets) if budgets else self._encoder_graph_max_tokens
+        return EncoderCudaGraphConfig(
+            modalities=["audio"],
+            buffer_keys=["input_features", "length"],
+            out_hidden_size=self.config.transf_decoder["config_dict"]["hidden_size"],
+            padding_logics={"input_features": self._copy_encoder_graph_features},
+            paths={"default": EncoderCudaGraphPathConfig(min_token_budget=max_budget)},
+            capture_axes=(
+                self._encoder_graph_batch_buckets,
+                self._encoder_graph_time_buckets,
+            ),
+        )
+
+    @property
+    def _encoder_graph_batch_buckets(self) -> tuple[int, ...]:
+        # A replay must not split the subsampling pass (see
+        # ConformerEncoder._pre_encode_bounded), which reads lengths on the host.
+        max_items = min(
+            self._encoder_graph_config.encoder_cudagraph_max_vision_items_per_batch
+            or 8,
+            max(1, self.model.encoder.encoder_frame_cap // 512),
+        )
+        buckets = [1]
+        while buckets[-1] < max_items:
+            buckets.append(min(buckets[-1] * 2, max_items))
+        return tuple(buckets)
+
+    @property
+    def _encoder_graph_max_tokens(self) -> int:
+        return 512 * self._encoder_graph_batch_buckets[-1]
+
+    @staticmethod
+    def _copy_encoder_graph_features(dst: torch.Tensor, src: torch.Tensor) -> None:
+        # The log-mel front end pads past the last valid frame.
+        frames = min(src.shape[-1], dst.shape[-1])
+        dst.zero_()
+        dst[: src.shape[0], :, :frames].copy_(src[..., :frames])
+
+    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
+        return "audio"
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        return 512, self._encoder_graph_max_tokens
+
+    def _encoder_graph_frames(self, mm_kwargs: dict[str, Any]) -> torch.Tensor:
+        """Host-side log-mel frame counts of the batch's clips."""
+        num_samples = mm_kwargs["audio_num_samples"].reshape(-1).to("cpu", torch.long)
+        return self._log_mel_module(self.proj_out.weight.device).get_seq_len(
+            num_samples
+        )
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]:
+        factor = self.model.encoder.subsampling_factor
+        return [
+            EncoderItemSpec(
+                input_size=frames,
+                output_tokens=math.ceil(frames / factor),
+                batch_key="cohere_audio",
+            )
+            for frames in self._encoder_graph_frames(mm_kwargs).tolist()
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        audio_pcm = mm_kwargs["audio_pcm"]
+        selected_pcm: torch.Tensor | list[torch.Tensor]
+        if isinstance(audio_pcm, torch.Tensor):
+            selected_pcm = audio_pcm.index_select(
+                0, async_tensor_h2d(indices, device=audio_pcm.device, dtype=torch.long)
+            )
+        else:
+            selected_pcm = [audio_pcm[i] for i in indices]
+        num_samples = mm_kwargs["audio_num_samples"].reshape(-1)[indices]
+        selected = {"audio_pcm": selected_pcm, "audio_num_samples": num_samples}
+        frames = int(self._encoder_graph_frames(selected).max())
+        batch = next(
+            (b for b in self._encoder_graph_batch_buckets if b >= len(indices)),
+            len(indices),
+        )
+        time = math.ceil(frames / self.model.encoder.subsampling_factor)
+        time = next((t for t in self._encoder_graph_time_buckets if t >= time), time)
+        selected[ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG] = (batch, time)
+        return selected
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        assert axis_keys is not None and len(axis_keys) == 2
+        batch, time = axis_keys
+        assert isinstance(batch, int) and isinstance(time, int)
+        frames = time * self.model.encoder.subsampling_factor
+        return EncoderCudaGraphCaptureInputs(
+            values={
+                "input_features": torch.zeros(
+                    batch,
+                    self.config.encoder["feat_in"],
+                    frames,
+                    device=device,
+                    dtype=dtype,
+                ),
+                "length": torch.full((batch,), frames, device=device, dtype=torch.long),
+            }
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        features, frames = self._parse_and_validate_audio_input(**mm_kwargs)
+        length = async_tensor_h2d(frames, device=features.device, dtype=torch.long)
+        return EncoderCudaGraphReplayBuffers(
+            values={"input_features": features, "length": length}
+        )
+
+    def encoder_cudagraph_forward(
+        self, values: dict[str, torch.Tensor], path: str = "default"
+    ) -> torch.Tensor:
+        return self._project_encoder_output(
+            self.model.encoder(values["input_features"], length=values["length"])[0]
+        )
+
+    def encoder_eager_forward(
+        self, mm_kwargs: dict[str, Any], path: str = "default"
+    ) -> torch.Tensor:
+        features, frames = self._parse_and_validate_audio_input(**mm_kwargs)
+        length = async_tensor_h2d(frames, device=features.device, dtype=torch.long)
+        out, _ = self.model.encoder(features, length=length, length_cpu=frames)
+        return self._project_encoder_output(out)
+
+    def _project_encoder_output(self, out: torch.Tensor) -> torch.Tensor:
+        out = out.transpose(1, 2)
+        if hasattr(self.model, "encoder_decoder_proj"):
+            out = self.model.encoder_decoder_proj(out)
+        return out
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        for row, index in enumerate(indices):
+            output = outputs["default"][row, : per_item_out_tokens[index]]
+            dest[index] = output.clone() if clone else output
 
     def _parse_and_validate_audio_input(
         self, **kwargs: object
