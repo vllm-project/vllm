@@ -1017,10 +1017,12 @@ def test_humming_moe_executed_activation_follows_conversion(monkeypatch):
     assert executed(kFp8Static128BlockSym, kFp8Dynamic128Sym) is None
 
 
-def test_hpc_clamp_rejected_during_backend_selection():
-    """Exclude HPC before selection so automatic mode can use another kernel."""
+def test_hpc_clamp_rejected_during_backend_selection(monkeypatch):
+    """Exclude HPC before selection so automatic mode can use another kernel.
+    Only the Hopper kernel rejects the clamp, so pin the device to it."""
     from vllm.model_executor.layers.fused_moe.hpc_moe import HPCExperts
 
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda c: c == 90)
     config = make_dummy_moe_config(hidden_dim=128, intermediate_size=128)
     config.swiglu_limit = 10.0
     supported, reason = HPCExperts.is_supported_config(
