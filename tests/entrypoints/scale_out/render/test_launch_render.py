@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
+from tokenizers.processors import TemplateProcessing
 from transformers import LlamaConfig, TokenizersBackend
 
 from tests.utils import RemoteLaunchRenderServer
@@ -34,6 +35,9 @@ def local_chat_model(tmp_path):
     ).save_pretrained(tmp_path)
     backend = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
     backend.add_special_tokens(["<think>", "</think>"])
+    backend.post_processor = TemplateProcessing(
+        single="<s> $A", special_tokens=[("<s>", 1)]
+    )
     tokenizer = TokenizersBackend(
         tokenizer_object=backend,
         unk_token="[UNK]",
@@ -90,6 +94,29 @@ def test_chat_render_reserves_hf_tokenizer_output_options(local_chat_model, key,
         assert key in error["message"]
 
 
+def test_chat_render_applies_requested_special_tokens(local_chat_model):
+    with RemoteLaunchRenderServer(
+        local_chat_model,
+        [
+            "--tokenizer-mode",
+            "hf",
+            "--default-chat-template-kwargs",
+            '{"tokenize": true}',
+        ],
+    ) as server:
+        response = httpx.post(
+            server.url_for("v1/chat/completions/render"),
+            json={
+                "messages": [{"role": "user", "content": "Hello"}],
+                "add_special_tokens": True,
+            },
+            timeout=10,
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["token_ids"] == [1, 3]
+
+
 @pytest.mark.parametrize(
     ("enable_thinking", "thinking_condition"),
     [(None, "enable_thinking is none"), ("auto", "enable_thinking == 'auto'")],
@@ -121,6 +148,24 @@ def test_responses_render_preserves_explicit_custom_values(
 
     assert response.status_code == 200, response.text
     assert response.json()["token_ids"] == [3]
+
+
+def test_chat_render_deepseek_v4_treats_null_as_omitted(local_chat_model):
+    with RemoteLaunchRenderServer(
+        local_chat_model, ["--tokenizer-mode", "deepseek_v4"]
+    ) as server:
+        url = server.url_for("v1/chat/completions/render")
+        for kwargs in ({}, {"enable_thinking": None}):
+            response = httpx.post(
+                url,
+                json={
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "chat_template_kwargs": kwargs,
+                },
+                timeout=10,
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["token_ids"][-1] == THINK_START_ID
 
 
 def test_responses_render_deepseek_v4_distinguishes_null_from_omitted(local_chat_model):

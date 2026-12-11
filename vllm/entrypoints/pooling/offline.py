@@ -7,6 +7,7 @@ from typing import Any
 from tqdm.auto import tqdm
 
 from vllm.entrypoints.common.offline import OfflineInferenceMixin
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import DataPrompt, PromptType
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -17,10 +18,7 @@ from vllm.outputs import (
     ScoringRequestOutput,
 )
 from vllm.pooling_params import PoolingParams
-from vllm.renderers.chat_utils import (
-    ChatTemplateConfig,
-    ChatTemplateContentFormatOption,
-)
+from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
 from vllm.tasks import SCORE_TYPE_MAP, PoolingTask, SupportedTask
 
 from .base.io_processor import PoolingIOProcessor
@@ -42,8 +40,6 @@ logger = init_logger(__name__)
 class PoolingOfflineMixin(OfflineInferenceMixin):
     """Offline inference for pooling models."""
 
-    runner_type: str
-    chat_template: str | None
     supported_tasks: tuple[SupportedTask, ...]
 
     def __init__(self):
@@ -51,12 +47,10 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         if self.pooling_task is not None:
             logger.info("Supported pooling task: %s", self.pooling_task)
 
-        self.chat_template_config = ChatTemplateConfig(chat_template=self.chat_template)
         self.pooling_io_processors = init_pooling_io_processors(
             supported_tasks=self.supported_tasks,
             vllm_config=self.llm_engine.vllm_config,
             renderer=self.renderer,
-            chat_template_config=self.chat_template_config,
         )
 
         # Use thread pool executor to accelerate preprocessing.
@@ -378,12 +372,17 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 it is used to create the progress bar.
                 If `False`, no progress bar is created.
             lora_request: LoRA request to use for generation, if any.
-            chat_template: The chat template to use for scoring. If None, use
-                the chat template passed to the LLM constructor.
+            chat_template: The template used to render messages for this request.
+                Defaults to the template in `LLM(chat_template_config=...)`,
+                then to the checkpoint template when available. An empty string
+                raises a validation error. A per-call template inherits the
+                default template kwargs. Request kwargs override configured
+                kwargs, which override checkpoint kwargs when the checkpoint
+                supplies the default template.
             chat_template_content_format: The format of message content passed
-                to the scoring template: "string" for plain text, "openai" for
-                structured content blocks, or "auto" to detect from the
-                template. Defaults to "auto".
+                to the template. Use "string" for plain text, "openai" for
+                structured content blocks, or "auto" to use the configured
+                format or detect it from the template.
             tokenization_kwargs: Overrides for `tokenizer.encode`.
             cache_salt: If set, the prefix cache is salted with this string to
                 prevent prompt guessing in multi-user environments.
@@ -402,6 +401,12 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 "LLM.score() is only supported for pooling models. "
                 "Try passing `--runner pooling` to use the model as a "
                 "pooling model."
+            )
+
+        if chat_template == "":
+            raise VLLMValidationError(
+                "chat_template cannot be empty. Pass None to use the default template.",
+                parameter="chat_template",
             )
 
         if chat_template_content_format not in ("auto", "string", "openai"):

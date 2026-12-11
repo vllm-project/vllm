@@ -68,7 +68,7 @@ from .inputs import (
 )
 from .inputs.preprocess import extract_target_prompt
 from .params import ChatParams, TokenizeParams, merge_kwargs
-from .types import MultiModalRequestPolicy
+from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -76,7 +76,6 @@ if TYPE_CHECKING:
         ChatCompletionMessageParam,
         ConversationMessage,
     )
-    from vllm.renderers.types import ChatTemplateConfig
 
 logger = init_logger(__name__)
 
@@ -136,7 +135,7 @@ class BaseRenderer(ABC, Generic[_T]):
             tokenizer = copy.copy(tokenizer)
             self._prepare_tokenizer(tokenizer)
         self.tokenizer = tokenizer
-        self.chat_template_config: ChatTemplateConfig | None = None
+        self.chat_template_config = ChatTemplateConfig()
         self.mm_request_policy = MultiModalRequestPolicy()
 
         # Background multimodal warmup task (a future returned by
@@ -246,8 +245,8 @@ class BaseRenderer(ABC, Generic[_T]):
             maybe_make_thread_pool(self.tokenizer, pool_workers + 1)
 
     def set_chat_template_config(self, config: "ChatTemplateConfig | None") -> None:
-        """Replace startup template defaults, or clear them with None."""
-        self.chat_template_config = config
+        """Replace startup template defaults, or reset them with None."""
+        self.chat_template_config = config or ChatTemplateConfig()
 
     def set_mm_request_policy(self, policy: MultiModalRequestPolicy) -> None:
         self.mm_request_policy = policy
@@ -418,10 +417,7 @@ class BaseRenderer(ABC, Generic[_T]):
         from vllm.exceptions import ChatTemplateResolutionError
 
         if chat_params is None:
-            config = self.chat_template_config
-            chat_params = (
-                config.to_chat_params() if config is not None else ChatParams()
-            )
+            chat_params = self.resolve_chat_params(ChatParams())
 
         # prevent MM processor hangs
         with set_default_torch_num_threads(1):
@@ -429,7 +425,13 @@ class BaseRenderer(ABC, Generic[_T]):
                 logger.debug("Warming up chat template processing...")
                 start_time = time.perf_counter()
 
-                self.render_chat([[{"role": "user", "content": "warmup"}]], chat_params)
+                messages: list[ChatCompletionMessageParam] = [
+                    {"role": "user", "content": "warmup"}
+                ]
+                # Assistant prefills require a final assistant message.
+                if chat_params.chat_template_kwargs.get("continue_final_message"):
+                    messages.append({"role": "assistant", "content": "warmup"})
+                self.render_chat([messages], chat_params)
 
                 elapsed = time.perf_counter() - start_time
                 logger.debug("Chat template warmup completed in %.3fs", elapsed)
@@ -603,12 +605,14 @@ class BaseRenderer(ABC, Generic[_T]):
         template_config: "ChatTemplateConfig | None" = None,
         template_kwargs: dict[str, Any] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
+        keep_unset_without_default: bool = False,
     ) -> ChatParams:
-        """Resolve request reasoning effort and apply startup defaults."""
+        """Resolve chat params, using generation defaults without a task config."""
         config = template_config or self.chat_template_config
         effort = chat_params.reasoning_effort
         if config is not None:
             effort = config.resolve_reasoning_effort(effort)
+        # Infer thinking from the mapped effort if the request omits enable_thinking.
         if effort is not None:
             kwargs = merge_kwargs(
                 chat_params.chat_template_kwargs, {"reasoning_effort": effort}
@@ -617,9 +621,18 @@ class BaseRenderer(ABC, Generic[_T]):
             chat_params = replace(
                 chat_params, chat_template_kwargs=kwargs, reasoning_effort=None
             )
-        defaults = None
+        # Task configs supply their own defaults, including for non-generation tasks.
+        defaults = (
+            {"add_generation_prompt": True, "continue_final_message": False}
+            if template_config is None
+            else {}
+        )
         if config is not None:
-            defaults = config.default_chat_template_kwargs
+            defaults = merge_kwargs(
+                defaults,
+                config.default_chat_template_kwargs,
+                keep_unset_without_default=True,
+            )
             chat_params = replace(
                 chat_params,
                 chat_template=chat_params.chat_template or config.chat_template,
@@ -631,8 +644,12 @@ class BaseRenderer(ABC, Generic[_T]):
             )
         if template_kwargs:
             defaults = merge_kwargs(defaults, template_kwargs)
+        # Request kwargs take precedence over caller-supplied and configured defaults.
+        # None and "auto" inherit defaults and can be preserved when no default exists.
         return chat_params.with_defaults(
-            defaults, default_mm_processor_kwargs=mm_processor_kwargs
+            defaults,
+            default_mm_processor_kwargs=mm_processor_kwargs,
+            keep_unset_without_default=keep_unset_without_default,
         )
 
     def resolve_responses_chat_params(
@@ -1645,6 +1662,19 @@ class BaseRenderer(ABC, Generic[_T]):
             )
         )
 
+    def _with_chat_tokenize_default(self, chat_params: ChatParams) -> ChatParams:
+        if isinstance(chat_params.chat_template_kwargs.get("tokenize"), bool):
+            return chat_params
+        return replace(
+            chat_params,
+            chat_template_kwargs={
+                **chat_params.chat_template_kwargs,
+                "tokenize": (
+                    self.is_mistral_tokenizer or self.model_config.enable_prompt_embeds
+                ),
+            },
+        )
+
     def render_chat(
         self,
         conversations: Sequence[list["ChatCompletionMessageParam"]],
@@ -1659,6 +1689,7 @@ class BaseRenderer(ABC, Generic[_T]):
         if tok_params is None:
             tok_params = self.default_chat_tok_params
 
+        chat_params = self._with_chat_tokenize_default(chat_params)
         prompt_extras = dict(prompt_extras or {})
         req_media_io_kwargs = prompt_extras.pop("media_io_kwargs", None)
         default_media_io_kwargs = self._get_default_media_io_kwargs()
@@ -1715,6 +1746,7 @@ class BaseRenderer(ABC, Generic[_T]):
         if tok_params is None:
             tok_params = self.default_chat_tok_params
 
+        chat_params = self._with_chat_tokenize_default(chat_params)
         prompt_extras = dict(prompt_extras or {})
         req_media_io_kwargs = prompt_extras.pop("media_io_kwargs", None)
         default_media_io_kwargs = self._get_default_media_io_kwargs()

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
@@ -52,7 +52,7 @@ from vllm.inputs import (
 )
 from vllm.logger import init_logger
 from vllm.parser import Parser, ParserManager
-from vllm.renderers import BaseRenderer, TokenizeParams
+from vllm.renderers import BaseRenderer, ChatParams, TokenizeParams
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -254,12 +254,28 @@ class OnlineRenderer:
     def effective_chat_template_kwargs(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> dict[str, Any]:
-        resolve = (
-            self.renderer.resolve_responses_chat_params
-            if isinstance(request, ResponsesRequest)
-            else self.renderer.resolve_chat_params
+        return self._resolve_chat_params(request).chat_template_kwargs
+
+    def _resolve_chat_params(
+        self,
+        request: Any,
+        *,
+        template_kwargs: dict[str, Any] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+    ) -> ChatParams:
+        chat_params = request.build_chat_params()
+        if isinstance(request, ResponsesRequest):
+            return self.renderer.resolve_responses_chat_params(
+                chat_params,
+                template_kwargs=template_kwargs,
+                mm_processor_kwargs=mm_processor_kwargs,
+            )
+        return self.renderer.resolve_chat_params(
+            chat_params,
+            template_kwargs=template_kwargs,
+            mm_processor_kwargs=mm_processor_kwargs,
+            keep_unset_without_default=isinstance(request, ChatCompletionRequest),
         )
-        return resolve(request.build_chat_params()).chat_template_kwargs
 
     async def render_chat(
         self,
@@ -863,22 +879,16 @@ class OnlineRenderer:
         )
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
-        resolve = (
-            renderer.resolve_responses_chat_params
-            if isinstance(request, ResponsesRequest)
-            else renderer.resolve_chat_params
-        )
-        chat_params = resolve(
-            request.build_chat_params(),
-            template_kwargs={
-                "tools": tool_dicts,
-                "tokenize": (
-                    renderer.is_mistral_tokenizer
-                    or self.model_config.enable_prompt_embeds
-                ),
-            },
+        chat_params = self._resolve_chat_params(
+            request,
+            template_kwargs={"tools": tool_dicts},
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
+        # Online tokenization is owned by the renderer.
+        if "tokenize" in chat_params.chat_template_kwargs:
+            template_kwargs = dict(chat_params.chat_template_kwargs)
+            del template_kwargs["tokenize"]
+            chat_params = replace(chat_params, chat_template_kwargs=template_kwargs)
 
         reuse_ids = _reused_prompt_token_ids(
             request,

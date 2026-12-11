@@ -2,17 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from transformers import GPT2Config
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import GPT2Config, TokenizersBackend
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import ChatParams
 from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
+from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
 
 # ============================================================================
 # Renderer construction
@@ -21,7 +26,7 @@ from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
 
 @pytest.fixture
 def make_renderer(tmp_path: Path) -> Iterator[Callable[..., HfRenderer]]:
-    """Factory for a tokenizer-less `HfRenderer` on a synthetic GPT2 config."""
+    """Factory for an `HfRenderer` on a synthetic GPT2 config."""
     GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(tmp_path)
     created: list[HfRenderer] = []
 
@@ -29,9 +34,12 @@ def make_renderer(tmp_path: Path) -> Iterator[Callable[..., HfRenderer]]:
         *,
         chat_template_config: ChatTemplateConfig | None = None,
         mm_request_policy: MultiModalRequestPolicy | None = None,
+        tokenizer: TokenizersBackend | None = None,
     ) -> HfRenderer:
         model_config = ModelConfig(model=str(tmp_path), skip_tokenizer_init=True)
-        renderer = HfRenderer(VllmConfig(model_config=model_config), tokenizer=None)
+        renderer = HfRenderer(
+            VllmConfig(model_config=model_config), tokenizer=tokenizer
+        )
         if chat_template_config is not None:
             renderer.set_chat_template_config(chat_template_config)
         if mm_request_policy is not None:
@@ -129,6 +137,76 @@ class TestChatTemplateConfigToChatParams:
 
     def test_none_template_forwarded_as_none(self) -> None:
         assert _make_config().to_chat_params().chat_template is None
+
+
+# ============================================================================
+# Offline template resolution
+# ============================================================================
+
+
+class TestOfflineTemplateResolution:
+    """Offline resolution loads sources and preserves literal template text."""
+
+    def test_string_path_loads_file_contents(self, tmp_path: Path) -> None:
+        template = "{{ messages }}"
+        path = tmp_path / "template.jinja"
+        path.write_text(template, encoding="utf-8")
+
+        config = _make_config(chat_template=str(path))
+        assert config.resolve_offline_template() == template
+
+    def test_inline_jinja_is_preserved(self) -> None:
+        template = "{{ messages }}"
+        config = _make_config(chat_template=template)
+        assert config.resolve_offline_template() == template
+
+    def test_builtin_name_resolves_without_changing_config(self) -> None:
+        name = "template_chatml.jinja"
+        config = _make_config(chat_template=name)
+        expected = (CHAT_TEMPLATES_DIR / name).read_text(encoding="utf-8")
+
+        assert config.resolve_offline_template() == expected
+        assert config.to_chat_params().chat_template == name
+
+    @pytest.mark.parametrize("copy_config", [False, True], ids=["original", "copied"])
+    @pytest.mark.parametrize("as_string", [False, True], ids=["path", "string"])
+    def test_file_contents_matching_template_names_stay_literal(
+        self, tmp_path: Path, make_renderer, copy_config: bool, as_string: bool
+    ) -> None:
+        name = "template_chatml.jinja"
+        path = tmp_path / "template.jinja"
+        path.write_text(name, encoding="utf-8")
+
+        config = _make_config(chat_template=str(path) if as_string else path)
+        if copy_config:
+            config = replace(config, default_chat_template_kwargs={"test": True})
+        named_template = (
+            "{% for message in messages %}{% for part in message.content %}"
+            "{{ part.text }}{% endfor %}{% endfor %}"
+        )
+        tokenizer = TokenizersBackend(
+            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+            unk_token="[UNK]",
+            chat_template={name: named_template},
+        )
+        renderer = make_renderer(tokenizer=tokenizer)
+        messages: list[ChatCompletionMessageParam] = [{"role": "user", "content": "hi"}]
+        for template, expected in (
+            (config.resolve_offline_template(), name),
+            (name, "hi"),
+        ):
+            _, prompt = renderer.render_messages(
+                messages,
+                ChatParams(
+                    chat_template=template, chat_template_kwargs={"tokenize": False}
+                ),
+            )
+            assert prompt.get("prompt") == expected
+
+    def test_missing_string_path_raises_validation_error(self, tmp_path: Path) -> None:
+        config = _make_config(chat_template=str(tmp_path / "missing.jinja"))
+        with pytest.raises(VLLMValidationError, match="looks like a file path"):
+            config.resolve_offline_template()
 
 
 # ============================================================================
@@ -334,6 +412,19 @@ class TestResolveChatParamsContentFormat:
 class TestResolveChatParamsTemplateKwargs:
     """Priority: `request.chat_template_kwargs > template_kwargs > config`."""
 
+    def test_generation_defaults_apply_without_task_config(self, make_renderer) -> None:
+        renderer = make_renderer()
+        resolved = _call_resolve(renderer, _make_chat_params())
+        assert resolved.chat_template_kwargs == {
+            "add_generation_prompt": True,
+            "continue_final_message": False,
+        }
+
+        task_params = _call_resolve(
+            renderer, _make_chat_params(), template_config=ChatTemplateConfig()
+        )
+        assert task_params.chat_template_kwargs == {}
+
     def test_template_kwargs_merged_into_defaults(self, make_renderer) -> None:
         renderer = make_renderer(
             chat_template_config=_make_config(
@@ -410,6 +501,8 @@ class TestResolveResponsesChatParamsTemplateKwargs:
         assert resolved.chat_template_kwargs == {
             "mode": value,
             "enable_thinking": value,
+            "add_generation_prompt": True,
+            "continue_final_message": False,
         }
 
     def test_explicit_values_defer_to_server_defaults(self, make_renderer) -> None:
@@ -427,6 +520,8 @@ class TestResolveResponsesChatParamsTemplateKwargs:
         assert resolved.chat_template_kwargs == {
             "mode": "strict",
             "enable_thinking": True,
+            "add_generation_prompt": True,
+            "continue_final_message": False,
         }
 
     def test_resolved_values_take_precedence(self, make_renderer) -> None:
@@ -443,4 +538,6 @@ class TestResolveResponsesChatParamsTemplateKwargs:
             "reasoning_effort": "high",
             "enable_thinking": True,
             "mode": "strict",
+            "add_generation_prompt": True,
+            "continue_final_message": False,
         }

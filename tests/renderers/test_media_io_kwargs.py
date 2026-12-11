@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
-import dataclasses
 import sys
 
 import pytest
@@ -105,14 +104,10 @@ class _StubRenderer(BaseRenderer):
 # Builders / spies
 # =========================================================================
 def _make_chat_params(media_io_kwargs=None) -> ChatParams:
-    kwargs = {}
-    for f in dataclasses.fields(ChatParams):
-        if f.default is not dataclasses.MISSING:
-            kwargs[f.name] = f.default
-        elif f.default_factory is not dataclasses.MISSING:
-            kwargs[f.name] = f.default_factory()
-    kwargs["media_io_kwargs"] = media_io_kwargs
-    return ChatParams(**kwargs)
+    return ChatParams(
+        chat_template_kwargs={"tokenize": False},
+        media_io_kwargs=media_io_kwargs,
+    )
 
 
 def _make_extras(media_io_kwargs):
@@ -368,7 +363,7 @@ class TestCmplPath:
         )
         renderer.render_chat(
             [[{"role": "user", "content": "hello"}]],
-            _make_chat_params(),
+            ChatParams(),
             object(),
         )
 

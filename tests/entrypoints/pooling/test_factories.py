@@ -32,22 +32,17 @@ def _bge_m3_config(io_processor_plugin=None):
     vllm_config = MagicMock(model_config=model_config)
     renderer = MagicMock()
     renderer._executor = MagicMock()
-    chat_template_config = MagicMock(
-        chat_template=None,
-        chat_template_content_format="auto",
-        trust_request_chat_template=False,
-    )
-    return vllm_config, renderer, chat_template_config
+    renderer.chat_template_config = None
+    return vllm_config, renderer
 
 
 def test_combined_task_without_plugin_uses_rejection_processor():
-    vllm_config, renderer, chat_template_config = _bge_m3_config()
+    vllm_config, renderer = _bge_m3_config()
 
     processors = init_pooling_io_processors(
         supported_tasks=("embed", "embed&token_classify"),
         vllm_config=vllm_config,
         renderer=renderer,
-        chat_template_config=chat_template_config,
     )
 
     assert processors.keys() == {"embed&token_classify"}
@@ -57,7 +52,7 @@ def test_combined_task_without_plugin_uses_rejection_processor():
 
 
 def test_combined_task_with_plugin_uses_plugin_processor(monkeypatch):
-    vllm_config, renderer, chat_template_config = _bge_m3_config("bge_m3_sparse_plugin")
+    vllm_config, renderer = _bge_m3_config("bge_m3_sparse_plugin")
     monkeypatch.setattr(factories, "has_io_processor", lambda *_: True)
     monkeypatch.setattr(
         "vllm.entrypoints.pooling.pooling.io_processor.get_io_processor",
@@ -68,7 +63,6 @@ def test_combined_task_with_plugin_uses_plugin_processor(monkeypatch):
         supported_tasks=("embed", "embed&token_classify"),
         vllm_config=vllm_config,
         renderer=renderer,
-        chat_template_config=chat_template_config,
     )
 
     assert processors.keys() == {"embed&token_classify", "plugin"}
@@ -79,7 +73,7 @@ def test_combined_task_plain_pooling_request_has_actionable_error(monkeypatch):
     from vllm.entrypoints.pooling.pooling.protocol import PoolingCompletionRequest
     from vllm.entrypoints.pooling.pooling.serving import ServingPooling
 
-    vllm_config, renderer, chat_template_config = _bge_m3_config("bge_m3_sparse_plugin")
+    vllm_config, renderer = _bge_m3_config("bge_m3_sparse_plugin")
     monkeypatch.setattr(factories, "has_io_processor", lambda *_: True)
     monkeypatch.setattr(
         "vllm.entrypoints.pooling.pooling.io_processor.get_io_processor",
@@ -93,7 +87,6 @@ def test_combined_task_plain_pooling_request_has_actionable_error(monkeypatch):
         models,
         supported_tasks=("embed", "embed&token_classify"),
         request_logger=None,
-        chat_template_config=chat_template_config,
     )
     request = PoolingCompletionRequest(model="BAAI/bge-m3", input=["hola"])
 
@@ -177,14 +170,13 @@ def test_embedding_route_validates_the_configured_task(task):
 
 
 def test_token_embedding_keeps_model_specific_chunking_rejection():
-    vllm_config, renderer, chat_template_config = _bge_m3_config()
+    vllm_config, renderer = _bge_m3_config()
     vllm_config.model_config.get_pooling_task.return_value = "token_embed"
     vllm_config.model_config.architecture = "JinaForRanking"
     serving = object.__new__(ServingTokenEmbedding)
     processor = serving.init_io_processor(
         vllm_config=vllm_config,
         renderer=renderer,
-        chat_template_config=chat_template_config,
     )
     with pytest.raises(VLLMValidationError, match="JinaForRanking.*late chunking"):
         processor.render(

@@ -46,7 +46,6 @@ class ServingPooling(PoolingBaseServing):
             supported_tasks=supported_tasks,
             vllm_config=self.vllm_config,
             renderer=self.renderer,
-            chat_template_config=self.chat_template_config,
         )
 
     def get_io_processor(self, request: AnyPoolingRequest) -> PoolingIOProcessor:

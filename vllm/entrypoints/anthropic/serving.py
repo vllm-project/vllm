@@ -374,8 +374,15 @@ class AnthropicServingMessages(OpenAIServingChat):
             for role, marker in zip(("system", "user") * 2, markers)
         ]
         renderer = online_renderer.renderer
+        # Override the configured defaults with add_generation_prompt=True and
+        # continue_final_message=False so the probe always opens a new assistant turn.
         params = renderer.resolve_chat_params(
-            ChatParams(chat_template_kwargs={"add_generation_prompt": True}),
+            ChatParams(
+                chat_template_kwargs={
+                    "add_generation_prompt": True,
+                    "continue_final_message": False,
+                }
+            ),
         )
 
         def render(msgs: list[Any]) -> str:

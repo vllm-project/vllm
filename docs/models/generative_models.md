@@ -124,8 +124,32 @@ and automatically applies the model's [chat template](https://huggingface.co/doc
 
 A code example can be found here: [examples/basic/offline_inference/chat.py](../../examples/basic/offline_inference/chat.py)
 
+#### Chat template defaults
+
+Use `LLM(chat_template_config=ChatTemplateConfig(...))` to set a default template,
+message content format, or template kwargs for offline chat. If you previously
+passed `chat_template` to the `LLM` constructor, move that value into
+`ChatTemplateConfig(chat_template=...)`. The template can be inline Jinja, a file
+path as a string or `Path`, or a built-in template name. With no configured
+template, vLLM uses the model's template when available.
+
+```python
+from vllm import LLM
+from vllm.renderers.chat_utils import ChatTemplateConfig
+
+llm = LLM(
+    model="Qwen/Qwen3-0.6B",
+    chat_template_config=ChatTemplateConfig(
+        chat_template="template_chatml.jinja",
+        default_chat_template_kwargs={"add_generation_prompt": False},
+    ),
+)
+conversation = [{"role": "user", "content": "Hello!"}]
+outputs = llm.chat(conversation, add_generation_prompt=True)
+```
+
 If the model doesn't have a chat template or you want to specify another one,
-you can explicitly pass a chat template:
+pass `chat_template` to `LLM.chat` to override the default for that call:
 
 ```python
 from vllm.renderers.chat_utils import load_chat_template

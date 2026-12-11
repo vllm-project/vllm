@@ -45,13 +45,19 @@ def merge_kwargs(
     /,
     *,
     unset_values: tuple[object, ...] = (None, "auto"),
+    keep_unset_without_default: bool = False,
 ) -> dict[str, Any]:
     if defaults is None:
         defaults = {}
     if overrides is None:
         overrides = {}
 
-    return defaults | {k: v for k, v in overrides.items() if v not in unset_values}
+    return defaults | {
+        key: value
+        for key, value in overrides.items()
+        if (keep_unset_without_default and key not in defaults)
+        or value not in unset_values
+    }
 
 
 def map_reasoning_effort(
@@ -129,6 +135,8 @@ class ChatParams:
         default_chat_template_kwargs: dict[str, Any] | None = None,
         default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
         default_mm_processor_kwargs: dict[str, Any] | None = None,
+        *,
+        keep_unset_without_default: bool = False,
     ):
         if (
             not default_chat_template_kwargs
@@ -140,7 +148,9 @@ class ChatParams:
         return replace(
             self,
             chat_template_kwargs=merge_kwargs(
-                default_chat_template_kwargs, self.chat_template_kwargs
+                default_chat_template_kwargs,
+                self.chat_template_kwargs,
+                keep_unset_without_default=keep_unset_without_default,
             ),
             media_io_kwargs=merge_media_io_kwargs(
                 default_media_io_kwargs,
