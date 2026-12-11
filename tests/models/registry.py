@@ -1615,6 +1615,14 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         max_num_seqs=16,  # XPress sizes a [max_num_seqs * block, vocab] scratch
     ),
     # [DSpark]
+    "CohereDSparkModel": _HfExamplesInfo(
+        "CohereLabs/North-Mini-Code-1.0-fp8",
+        speculative_model="CohereLabs/North-Mini-Code-1.0-dspark",
+        speculative_method="dspark",
+        num_speculative_tokens=3,
+        max_model_len=1024,
+        use_original_num_layers=True,  # Keep the target layers tapped by the draft.
+    ),
     "DSparkDraftModel": _HfExamplesInfo(
         "deepseek-ai/DeepSeek-V4-Pro-DSpark",
         speculative_model="deepseek-ai/DeepSeek-V4-Pro-DSpark",  # draft in mtp.*
