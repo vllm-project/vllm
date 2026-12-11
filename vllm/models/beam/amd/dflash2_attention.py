@@ -113,7 +113,7 @@ class BeamDFlash2AttentionMetadataBuilder(
         )
 
     def update_draft_decode_metadata(
-        self, _metadata: BeamDFlash2AttentionMetadata
+        self, metadata: BeamDFlash2AttentionMetadata
     ) -> None:
         pass
 

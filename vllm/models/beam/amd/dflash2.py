@@ -96,8 +96,10 @@ def _default_dflash_attention_backend(
         attn_type=AttentionType.DECODER,
         has_sliding_window=True,
     )
+    device_capability = current_platform.get_device_capability()
+    assert device_capability is not None
     reasons = BeamDFlash2AttentionBackend.validate_configuration(
-        device_capability=current_platform.get_device_capability(),
+        device_capability=device_capability,
         **selector_config._asdict(),
     )
     if reasons:
