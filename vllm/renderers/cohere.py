@@ -775,7 +775,7 @@ class CohereRenderer(BaseHfRenderer[HfTokenizer]):
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
-        chat_template_kwargs = dict(params.chat_template_kwargs)
+        chat_template_kwargs = params.get_chat_template_kwargs()
         fmt, config_dict = _build_render_config(
             conversation, chat_template_kwargs, params.chat_template
         )
@@ -802,7 +802,7 @@ class CohereRenderer(BaseHfRenderer[HfTokenizer]):
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
-        chat_template_kwargs = dict(params.chat_template_kwargs)
+        chat_template_kwargs = params.get_chat_template_kwargs()
         fmt, config_dict = _build_render_config(
             conversation, chat_template_kwargs, params.chat_template
         )

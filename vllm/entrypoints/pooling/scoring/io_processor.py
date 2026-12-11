@@ -616,8 +616,16 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         seq_priority = self._priority_to_seq(ctx.priorities, num_requests)
 
         base_prompt_extras = dict(ctx.prompt_extras) if ctx.prompt_extras else {}
-        if request.chat_template_kwargs is not None:
-            base_prompt_extras["chat_template_kwargs"] = request.chat_template_kwargs
+        chat_template_kwargs = merge_kwargs(
+            request.chat_template_kwargs,
+            {
+                "add_generation_prompt": request.add_generation_prompt,
+                "continue_final_message": request.continue_final_message,
+            },
+            unset_values=(None,),
+        )
+        if chat_template_kwargs or request.chat_template_kwargs is not None:
+            base_prompt_extras["chat_template_kwargs"] = chat_template_kwargs
         prompt_extras = base_prompt_extras or None
 
         requests = [
@@ -814,16 +822,16 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         model_config = self.model_config
         tokenizer = self.tokenizer
 
-        chat_template_kwargs = self.renderer.resolve_chat_params(
-            ChatParams(),
+        chat_params = self.renderer.resolve_chat_params(
+            ChatParams(
+                chat_template_kwargs=chat_template_kwargs or {},
+                default_add_generation_prompt=False,
+            ),
             template_config=self.chat_template_config,
-            template_kwargs=chat_template_kwargs,
-        ).chat_template_kwargs
+        )
         if chat_template is None and self.saved_chat_template is not None:
             chat_template = self.saved_chat_template
-            chat_template_kwargs = merge_kwargs(
-                self.saved_chat_template_kwargs, chat_template_kwargs
-            )
+            chat_params = chat_params.with_defaults(self.saved_chat_template_kwargs)
 
         given_format = (
             chat_template_content_format
@@ -921,7 +929,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             # If that fails because there is no such template,
             # fall back to the default implementation.
             try:
-                _safe_kwargs = chat_template_kwargs or {}
+                _safe_kwargs = chat_params.get_chat_template_kwargs()
                 _reserved = {"chat_template", "tools", "tokenize"}
                 _unexpected = _reserved & _safe_kwargs.keys()
                 if _unexpected:

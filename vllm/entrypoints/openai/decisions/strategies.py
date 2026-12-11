@@ -139,9 +139,10 @@ class ReadPromptRequest(OpenAIBaseModel):
 
     def build_chat_params(self) -> ChatParams:
         return ChatParams(
+            add_generation_prompt=True,
+            continue_final_message=False,
             chat_template_kwargs=merge_kwargs(
-                merge_kwargs({"enable_thinking": False}, self.chat_template_kwargs),
-                dict(add_generation_prompt=True, continue_final_message=False),
+                {"enable_thinking": False}, self.chat_template_kwargs
             ),
         )
 
@@ -321,17 +322,17 @@ class NextTokenStrategy(ReadStrategy):
         context, tokenizer = self.context, self._tokenizer()
         params = context.online_renderer.renderer.resolve_chat_params(
             ChatParams(
+                add_generation_prompt=True,
+                continue_final_message=False,
                 chat_template_kwargs={
-                    "add_generation_prompt": True,
                     "tokenize": True,
-                    "return_dict": False,
                     "enable_thinking": False,
                 },
             ),
         )
         probe = tokenizer.apply_chat_template(
             [{"role": "user", "content": "x"}],
-            **(params.chat_template_kwargs | {"chat_template": params.chat_template}),
+            **params.get_apply_chat_template_kwargs(),
         )
         if isinstance(probe, str):
             probe = tokenizer.encode(probe, add_special_tokens=False)

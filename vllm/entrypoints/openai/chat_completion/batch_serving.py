@@ -280,6 +280,10 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             cached_tokens.append(final_res.num_cached_tokens)
             cache_creation_tokens.append(final_res.num_cache_creation_tokens)
 
+            single_request = request.to_chat_completion_request(
+                request.messages[prompt_idx]
+            )
+            role = self.get_chat_request_role(single_request)
             for output in final_res.outputs:
                 self._raise_if_error(output.finish_reason, request_id)
 
@@ -297,9 +301,6 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     logprobs = None
 
                 if parser_cls is not None:
-                    single_request = request.to_chat_completion_request(
-                        request.messages[prompt_idx]
-                    )
                     parser = parser_cls(
                         tokenizer,
                         None,
@@ -321,12 +322,6 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else:
                     reasoning = None
                     content = output.text
-
-                role = (
-                    self.response_role
-                    if request.add_generation_prompt
-                    else request.messages[prompt_idx][-1]["role"]
-                )
 
                 message = ChatMessage(role=role, reasoning=reasoning, content=content)
 

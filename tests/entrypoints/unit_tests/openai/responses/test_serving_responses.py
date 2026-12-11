@@ -1429,7 +1429,9 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
     serving = OpenAIServingResponses(
         engine_client=engine_client,
         models=MagicMock(),
-        online_renderer=MagicMock(),
+        online_renderer=OnlineRenderer(
+            model_config, engine_client.renderer, request_logger=None
+        ),
         request_logger=None,
         reasoning_parser="qwen3",
     )

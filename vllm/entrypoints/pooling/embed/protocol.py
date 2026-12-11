@@ -289,6 +289,8 @@ class CohereEmbedRequest(MultimodalRequestMixin):
     embedding_types: list[CohereEmbeddingType] | None = None
     truncate: CohereTruncate = "END"
     max_tokens: int | None = None
+    add_generation_prompt: bool | None = None
+    continue_final_message: bool | None = None
 
     @model_validator(mode="after")
     def validate_input_fields(self):

@@ -1572,7 +1572,11 @@ class TestDetectMergeInlineSystem:
         config = ChatTemplateConfig(
             chat_template="custom",
             chat_template_content_format="string",
-            default_chat_template_kwargs={"thinking": False},
+            default_chat_template_kwargs={
+                "thinking": False,
+                "add_generation_prompt": False,
+                "continue_final_message": True,
+            },
         )
         renderer = MagicMock(chat_template_config=config)
         renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
@@ -1587,9 +1591,10 @@ class TestDetectMergeInlineSystem:
         params = renderer.render_messages.call_args.args[1]
         assert params.chat_template == "custom"
         assert params.chat_template_content_format == "string"
-        assert params.chat_template_kwargs == {
+        assert params.get_chat_template_kwargs() == {
             "thinking": False,
             "add_generation_prompt": True,
+            "continue_final_message": False,
         }
 
     def test_non_jinja_merge_warning_omits_chat_template_hint(self, monkeypatch):

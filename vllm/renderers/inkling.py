@@ -14,6 +14,8 @@ input-processing library (mistral-common style) later.
 """
 
 import contextlib
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -32,6 +34,7 @@ from .inkling_encoding import (
     DEFAULT_REASONING_EFFORT,
     OPTIONAL_SPECIAL_TOKENS,
     SPECIAL_TOKEN_SPELLINGS,
+    continuation_prefix,
     render_inkling2_messages,
     render_inkling_messages,
 )
@@ -135,12 +138,25 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
         )
         self._render_async = make_async(self._render, executor=self._executor)
 
+    def continues_chat_message(
+        self,
+        messages: Sequence[ChatCompletionMessageParam],
+        chat_template_kwargs: Mapping[str, Any],
+    ) -> bool:
+        if not self._is_inkling2:
+            return super().continues_chat_message(messages, chat_template_kwargs)
+        return (
+            bool(messages)
+            and chat_template_kwargs["continue_final_message"]
+            and continuation_prefix(messages[-1]) is not None
+        )
+
     def _render(
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> list[int]:
-        kwargs = params.chat_template_kwargs or {}
+        kwargs = params.get_chat_template_kwargs()
 
         if not self._is_inkling2 and kwargs.get("continue_final_message"):
             raise ValueError("Inkling renderer does not support continue_final_message")

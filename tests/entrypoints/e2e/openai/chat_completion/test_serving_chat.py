@@ -117,6 +117,35 @@ async def gptoss_speculative_client(gptoss_speculative_server):
 
 class TestGPTOSSChat:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        "flags", [{"add_generation_prompt": False}, {"continue_final_message": True}]
+    )
+    async def test_gpt_oss_uses_assistant_role_with_chat_template_flags(
+        self, gptoss_client: OpenAI, stream: bool, flags: dict[str, bool]
+    ):
+        prompt = "Answer with just the number. What is two plus two?"
+        response = await gptoss_client.chat.completions.create(
+            model=GPT_OSS_MODEL_NAME,
+            messages=[{"role": "user", "content": prompt}],
+            max_completion_tokens=32,
+            temperature=0,
+            stream=stream,
+            extra_body={**flags, "echo": True},
+        )
+        if stream:
+            deltas = [
+                chunk.choices[0].delta async for chunk in response if chunk.choices
+            ]
+            assert deltas[0].role == "assistant"
+            content = "".join(delta.content or "" for delta in deltas)
+        else:
+            message = response.choices[0].message
+            assert message.role == "assistant"
+            content = message.content or ""
+        assert not content.startswith(prompt)
+
+    @pytest.mark.asyncio
     async def test_gpt_oss_chat_tool_call_streaming(
         self, gptoss_client: OpenAI, with_tool_parser: bool
     ):

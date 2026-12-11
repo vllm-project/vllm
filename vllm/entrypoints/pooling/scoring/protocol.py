@@ -55,6 +55,8 @@ class ScoringRequestMixin(PoolingBasicRequestMixin, ClassifyRequestMixin):
             "chat path, and the model/tokenizer default for the completion path."
         ),
     )
+    add_generation_prompt: bool | None = None
+    continue_final_message: bool | None = None
     chat_template_kwargs: dict[str, Any] | None = Field(
         default=None,
         description=(
