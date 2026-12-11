@@ -26,6 +26,7 @@ from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 from vllm.utils.mistral import is_mistral_tokenizer
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
+KIMI_K2_TOKENIZER = "moonshotai/Kimi-K2-Instruct"
 
 
 @pytest.fixture(scope="module")
@@ -128,6 +129,58 @@ async def test_derender_chat_roundtrip(client):
     assert len(data["choices"]) == 1
     assert data["choices"][0]["message"]["content"]
     assert data["choices"][0]["message"]["role"] == "assistant"
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        [
+            "--tokenizer",
+            KIMI_K2_TOKENIZER,
+            "--trust-remote-code",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "kimi_k2",
+        ],
+    ],
+    indirect=True,
+)
+@pytest.mark.asyncio
+async def test_derender_chat_drops_truncated_kimi_k2_header(client):
+    kimi_tokenizer = get_tokenizer(KIMI_K2_TOKENIZER, trust_remote_code=True)
+    generated = (
+        "Checking.<|tool_calls_section_begin|>"
+        "<|tool_call_begin|>functions.get_weather:0"
+        "<|tool_call_argument_begin|>{}<|tool_call_end|>"
+        "<|tool_call_begin|>functions.get_time:1<|tool_call_argu"
+    )
+    response = await client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "model": MODEL_NAME,
+            "generate_response": _make_generate_response(
+                kimi_tokenizer.encode(generated, add_special_tokens=False),
+                finish_reason="length",
+            ),
+            "chat_request": {
+                "model": MODEL_NAME,
+                "messages": [{"role": "user", "content": "Check the weather"}],
+                "tools": [
+                    {"type": "function", "function": {"name": name}}
+                    for name in ("get_weather", "get_time")
+                ],
+                "tool_choice": "auto",
+                "chat_template_kwargs": {"thinking": False},
+                "skip_special_tokens": False,
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    message = response.json()["choices"][0]["message"]
+    assert message["content"].rstrip() == "Checking."
+    assert [call["function"] for call in message["tool_calls"]] == [
+        {"name": "get_weather", "arguments": "{}"}
+    ]
 
 
 @pytest.mark.asyncio
