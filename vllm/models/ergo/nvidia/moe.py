@@ -55,6 +55,7 @@ from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
+from .ops.gathered_down import ErgoGatheredDown, gathered_down_supported
 from .ops.moe import pack_routes
 
 
@@ -247,6 +248,21 @@ class ErgoMoE(nn.Module):
             else expert_map.argsort()[-self.n_local_physical_experts :].tolist()
         )
         local_logical = [physical_to_logical[p] for p in local_physical]
+        self.gathered_down_max_tokens = config.gathered_down_max_tokens
+        if self.gathered_down_max_tokens:
+            if not (
+                isinstance(vllm_config.quant_config, Mxfp4Config)
+                and moe_parallel.use_ep
+                and not enable_eplb
+                and gathered_down_supported()
+            ):
+                raise ValueError(
+                    "Ergo gathered_down_max_tokens needs MXFP4 experts with "
+                    "expert parallelism, no EPLB, and an SM90 GPU."
+                )
+            # The gathered GEMM2 packs its own W2 from the checkpoint layout.
+            self._local_logical = local_logical
+            self._w2_checkpoint: dict[str, torch.Tensor] = {}
         # One row per local expert slot, on the routed experts so that EPLB
         # moves it with the expert weights.
         expert_output_norm_scale = nn.Parameter(
@@ -288,6 +304,8 @@ class ErgoMoE(nn.Module):
         for name, weight in weights:
             if name.startswith(("up_proj", "down_proj")):
                 # Stacked `[E, ...]` routed experts and their scales.
+                if self.gathered_down_max_tokens and name.startswith("down_proj"):
+                    self._w2_checkpoint[name] = weight[self._local_logical]
                 experts_loaded = self.experts.load_weights([(name, weight)])
                 loaded.update(f"experts.{n}" for n in experts_loaded)
                 continue
@@ -315,6 +333,18 @@ class ErgoMoE(nn.Module):
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         experts.post_gemm2_hook = self._finalize_routes
+        if self.gathered_down_max_tokens:
+            if not isinstance(experts, HummingGroupedExperts):
+                raise NotImplementedError(
+                    "Ergo gathered_down_max_tokens needs Humming grouped experts "
+                    f"(--moe-backend humming); got {type(experts).__name__}."
+                )
+            device = self.router_bias.device
+            w2 = self._w2_checkpoint.pop("down_proj").to(device)
+            w2_scale = self._w2_checkpoint.pop("down_proj_scale").to(device)
+            experts.gemm2_override = ErgoGatheredDown(
+                w2, w2_scale, self.gathered_down_max_tokens, self.top_k
+            )
 
     def _finalize_routes(
         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor

@@ -38,6 +38,7 @@ class ErgoConfig(PreTrainedConfig):
         shared_intermediate_size: int | None = None,
         moe_routed_scaling_factor: float | None = None,
         moe_expert_output_rms_norm: bool = True,
+        gathered_down_max_tokens: int = 0,
         tie_word_embeddings: bool = False,
         **kwargs: Any,
     ) -> None:
@@ -61,6 +62,9 @@ class ErgoConfig(PreTrainedConfig):
         self.shared_intermediate_size = shared_intermediate_size
         self.moe_routed_scaling_factor = moe_routed_scaling_factor
         self.moe_expert_output_rms_norm = moe_expert_output_rms_norm
+        # Hopper decode batches of up to this many tokens run the routed down
+        # projection activation-sparse (gathered-K); 0 disables it.
+        self.gathered_down_max_tokens = gathered_down_max_tokens
         # The reference serves logits from a bf16 x bf16 GEMM accumulated into fp32.
         kwargs.setdefault("head_dtype", "float32")
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)

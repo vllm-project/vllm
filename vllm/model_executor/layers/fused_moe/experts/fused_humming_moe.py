@@ -4,6 +4,7 @@
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -1048,6 +1049,13 @@ class HummingIndexedExperts(HummingExpertsBase):
 
 
 class HummingGroupedExperts(HummingExpertsBase):
+    # Optional replacement for the activation and GEMM2, called with
+    # (num_tokens, gate_up_output, expert_offsets, down_output); it returns
+    # False to run the regular path for this batch.
+    gemm2_override: (
+        Callable[[int, torch.Tensor, torch.Tensor, torch.Tensor], bool] | None
+    ) = None
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
@@ -1151,26 +1159,31 @@ class HummingGroupedExperts(HummingExpertsBase):
             tuning_config=self.w13_tuning_config_str,
         )
 
-        inputs, input_scale, input_scale_2 = self.process_input(
-            "w2",
-            inputs=buffers["gate_up_output"],
-            quanted_input=buffers["quanted_down_input"],
-            activation=activation,
-            num_valid_tokens=expert_offsets[-1:],
-        )
-
-        self.humming_forward(
-            "w2",
-            inputs=inputs,
-            weight=w2,
-            input_scale=input_scale,
-            input_scale_2=input_scale_2,
-            outputs=buffers["down_output"],
-            valid_shape_m=valid_shape_m,
-            expert_layout=expert_offsets,
-            compute_config=self.compute_config_str,
-            tuning_config=self.w2_tuning_config_str,
-        )
+        if self.gemm2_override is None or not self.gemm2_override(
+            topk_ids.size(0),
+            buffers["gate_up_output"],
+            expert_offsets,
+            buffers["down_output"],
+        ):
+            inputs, input_scale, input_scale_2 = self.process_input(
+                "w2",
+                inputs=buffers["gate_up_output"],
+                quanted_input=buffers["quanted_down_input"],
+                activation=activation,
+                num_valid_tokens=expert_offsets[-1:],
+            )
+            self.humming_forward(
+                "w2",
+                inputs=inputs,
+                weight=w2,
+                input_scale=input_scale,
+                input_scale_2=input_scale_2,
+                outputs=buffers["down_output"],
+                valid_shape_m=valid_shape_m,
+                expert_layout=expert_offsets,
+                compute_config=self.compute_config_str,
+                tuning_config=self.w2_tuning_config_str,
+            )
 
         if self._uses_post_gemm2_hook(topk_ids.size(0)):
             self._run_post_gemm2_hook(
