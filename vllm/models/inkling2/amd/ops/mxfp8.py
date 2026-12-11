@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MXFP8 (e4m3 values, ue8m0 scales per 32 elements) activation quantization.
+"""MXFP8 (e4m3 values, ue8m0 scales per 32 elements) activation quantization,
+and MXFP4 (e2m1 values packed two per byte, element 2i in the low nibble).
 
 Activations of the expert GEMMs (`triton_bmm`) store their block scales in
 tiles of 4 columns and 128 rows (R128c4, for token tiles of 128 rows and
@@ -30,9 +31,28 @@ def _scale_offsets(row, cols, COLS: tl.constexpr, TILE: tl.constexpr):
 
 
 @triton.jit
-def _mxfp8_block(groups):
+def _e2m1_codes(values):
+    """e2m1 codes (round to nearest even) of fp32 `values` in [-6, 6]."""
+    a = tl.abs(values)
+    code = (
+        (a > 0.25).to(tl.uint8)
+        + (a >= 0.75).to(tl.uint8)
+        + (a > 1.25).to(tl.uint8)
+        + (a >= 1.75).to(tl.uint8)
+        + (a > 2.5).to(tl.uint8)
+        + (a >= 3.5).to(tl.uint8)
+        + (a > 5.0).to(tl.uint8)
+    )
+    return code | ((values < 0).to(tl.uint8) << 3)
+
+
+@triton.jit
+def _mxfp8_block(groups, FP4: tl.constexpr = False):
+    """Values and ue8m0 scale exponents of 32-element `groups`: e4m3, or
+    with `FP4` e2m1 packed two per byte (uint8 [groups, 16])."""
+    MAX: tl.constexpr = 6.0 if FP4 else 448.0
     amax = tl.max(tl.abs(groups), 1)
-    raw_scale = amax * (1.0 / 448.0)
+    raw_scale = amax * (1.0 / MAX)
     min_scale = tl.full((), 2.0**-127, tl.float32)
     exponent = ((raw_scale.to(tl.int32, bitcast=True) + 0x007FFFFF) & 0x7F800000) >> 23
     exponent = tl.where(raw_scale <= min_scale, 0, tl.minimum(exponent, 254))
@@ -43,9 +63,14 @@ def _mxfp8_block(groups):
     inverse = tl.where(exponent == 255, 0.0, inverse)
     values = groups * inverse[:, None]
     values = tl.minimum(
-        tl.maximum(values, -448.0), 448.0, propagate_nan=tl.PropagateNan.ALL
+        tl.maximum(values, -MAX), MAX, propagate_nan=tl.PropagateNan.ALL
     )
-    return values.to(tl.float8e4nv), exponent
+    if FP4:
+        lo, hi = tl.split(tl.reshape(_e2m1_codes(values), (groups.shape[0], 16, 2)))
+        values = lo | (hi << 4)
+    else:
+        values = values.to(tl.float8e4nv)
+    return values, exponent
 
 
 @triton.jit
@@ -63,8 +88,12 @@ def _store_mxfp8_block(
     # Stores the block at column ``start`` of output row ``row``.
     groups = start // 32 + tl.arange(0, BLOCK // 32)
     tl.store(Scales + _scale_offsets(row, groups, N // 32, TILE), exponent)
-    cols = start + tl.arange(0, BLOCK)
-    tl.store(Values + row * N + cols, tl.reshape(values, (BLOCK,)))
+    if values.dtype == tl.uint8:
+        cols = start // 2 + tl.arange(0, BLOCK // 2)
+        tl.store(Values + row * (N // 2) + cols, tl.reshape(values, (BLOCK // 2,)))
+    else:
+        cols = start + tl.arange(0, BLOCK)
+        tl.store(Values + row * N + cols, tl.reshape(values, (BLOCK,)))
 
 
 @triton.jit

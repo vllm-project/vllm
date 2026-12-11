@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Softcapped SwiGLU of the Inkling2 experts, fused with the down-projection
-input quantization (MXFP8)."""
+input quantization (MXFP8, or MXFP4 for A4W4 prefill)."""
 
 import torch
 
@@ -68,8 +68,9 @@ def _quantize_part(
     N: tl.constexpr,
     BLOCK: tl.constexpr,
     TILE: tl.constexpr,
+    FP4: tl.constexpr,
 ):
-    values, exponent = _mxfp8_block(tl.reshape(y, (BLOCK // 32, 32)))
+    values, exponent = _mxfp8_block(tl.reshape(y, (BLOCK // 32, 32)), FP4)
     _store_mxfp8_block(Values, Scales, row, start, values, exponent, N, BLOCK, TILE)
 
 
@@ -95,6 +96,7 @@ def _situ_quantize_kernel(
     HEAD: tl.constexpr,
     TAIL: tl.constexpr,
     TILE: tl.constexpr,
+    FP4: tl.constexpr = False,
 ):
     # Each program quantizes columns [start, start + HEAD + TAIL) of its rows.
     num_rows = tl.load(NumRows)
@@ -103,10 +105,10 @@ def _situ_quantize_kernel(
     start = tl.program_id(1) * (HEAD + TAIL)
     while r < num_rows:
         head = _situ(X, row, start, gamma, N, HEAD, GATE_CAP, UP_CAP)
-        _quantize_part(head, Values, Scales, row, start, N, HEAD, TILE)
+        _quantize_part(head, Values, Scales, row, start, N, HEAD, TILE, FP4)
         if TAIL > 0:
             tail = _situ(X, row, start + HEAD, gamma, N, TAIL, GATE_CAP, UP_CAP)
-            _quantize_part(tail, Values, Scales, row, start + HEAD, N, TAIL, TILE)
+            _quantize_part(tail, Values, Scales, row, start + HEAD, N, TAIL, TILE, FP4)
         r += tl.num_programs(0)
         row, gamma = _row_inputs(Rows, Gammas, r, num_rows)
 
@@ -118,8 +120,9 @@ def swiglu_quantize(
     up_cap: float,
     rows: tuple[torch.Tensor, torch.Tensor],
     tile: int,
+    fp4: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """MXFP8-quantized bf16
+    """MXFP8-quantized (MXFP4 with `fp4`) bf16
     `softcap(gate) * sigmoid(gate) * softcap(up) * gamma`, computed in fp32.
 
     `x` is [M, 2N] with interleaved (gate, up) columns in the expert layout
@@ -139,7 +142,11 @@ def swiglu_quantize(
         head = 1 << (n.bit_length() - 1)
         tail = n - head
         assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
-    values = torch.empty((num_rows, n), dtype=torch.float8_e4m3fn, device=x.device)
+    values = (
+        torch.empty((num_rows, n // 2), dtype=torch.uint8, device=x.device)
+        if fp4
+        else torch.empty((num_rows, n), dtype=torch.float8_e4m3fn, device=x.device)
+    )
     scales = torch.empty((num_rows, n // 32), dtype=torch.uint8, device=x.device)
     _situ_quantize_kernel[(min(max_rows, 16384), n // (head + tail))](
         x,
@@ -154,6 +161,7 @@ def swiglu_quantize(
         HEAD=head,
         TAIL=tail,
         TILE=tile,
+        FP4=fp4,
         num_warps=2,
         enable_fp_fusion=False,
     )

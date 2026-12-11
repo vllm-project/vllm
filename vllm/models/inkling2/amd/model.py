@@ -31,6 +31,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.utils import _merge_multimodal_embeddings
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.platforms.rocm import on_gfx950
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
@@ -149,13 +150,16 @@ class Inkling2DecoderLayer(nn.Module):
             config.hidden_size, eps, num_inputs=self.num_attn_inputs
         )
         self.mlp_norm = Inkling2RMSNorm(config.hidden_size, eps)
-        if quant_config is None or not quant_config.is_mxfp8_layer(layer_id):
+        # NVFP4 experts are requantized to MXFP4 at load, on gfx950 (A8W4;
+        # A4W4 for prefill tiles).
+        nvfp4 = quant_config is not None and not quant_config.is_mxfp8_layer(layer_id)
+        if quant_config is None or (nvfp4 and not on_gfx950()):
             raise ValueError(
-                f"Inkling2 on ROCm runs MXFP8 experts only (layer {layer_id} "
-                "is not MXFP8); use an all-MXFP8 checkpoint such as "
-                "Inkling-2-Small-MXFP8"
+                f"Inkling2 on ROCm runs MXFP8 experts, and NVFP4 experts on "
+                f"gfx950 only (layer {layer_id}); use an all-MXFP8 checkpoint "
+                "such as Inkling-2-Small-MXFP8"
             )
-        self.mlp = Inkling2MoE(config)
+        self.mlp = Inkling2MoE(config, nvfp4)
         self.attn_sconv, self.mlp_sconv = (
             Inkling2ShortConv(
                 config.hidden_size, config.sconv_kernel_size, self.conv_state, stream

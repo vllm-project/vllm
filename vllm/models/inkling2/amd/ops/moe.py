@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 MoE kernels: top-k gate, the tile-padded expert row layout of the
-expert GEMMs (`triton_bmm`) with the activations quantized to MXFP8 into it,
-and the top-k combine.
+expert GEMMs (`triton_bmm`) with the activations quantized to MXFP8 (or MXFP4
+for A4W4 prefill) into it, and the top-k combine.
 """
 
 import torch
@@ -301,15 +301,18 @@ def _load_blocks(X, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _quantize_x(X, token, H: tl.constexpr, HEAD: tl.constexpr, TAIL: tl.constexpr):
+def _quantize_x(
+    X, token, H: tl.constexpr, HEAD: tl.constexpr, TAIL: tl.constexpr, FP4=False
+):
     """Quantizes row `token` of `X` (columns `[0, HEAD)` and `[HEAD,
-    HEAD + TAIL)`); returns the values and block scales of both."""
+    HEAD + TAIL)`) to MXFP8, or MXFP4 with `FP4`; returns the values and
+    block scales of both."""
     head = _load_blocks(X + token * H, HEAD)
-    head_values, head_scales = _mxfp8_block(tl.reshape(head, (HEAD // 32, 32)))
+    head_values, head_scales = _mxfp8_block(tl.reshape(head, (HEAD // 32, 32)), FP4)
     tail_values, tail_scales = head_values, head_scales
     if TAIL > 0:
         tail = _load_blocks(X + token * H + HEAD, TAIL)
-        tail_values, tail_scales = _mxfp8_block(tl.reshape(tail, (TAIL // 32, 32)))
+        tail_values, tail_scales = _mxfp8_block(tl.reshape(tail, (TAIL // 32, 32)), FP4)
     return head_values, head_scales, tail_values, tail_scales
 
 
@@ -328,10 +331,15 @@ def _store_rows(
     """Stores the quantized columns `[start, start + BLOCK)` to each of
     `rows` (negative: skipped)."""
     valid = rows[:, None] >= 0
-    cols = start + tl.arange(0, BLOCK)
+    # MXFP4 values (uint8) hold two columns per byte.
+    PACK: tl.constexpr = 2 if values.dtype == tl.uint8 else 1
+    cols = start // PACK + tl.arange(0, BLOCK // PACK)
     tl.store(
-        Values + rows[:, None] * K + cols[None, :],
-        tl.broadcast_to(tl.reshape(values, (BLOCK,))[None, :], (rows.shape[0], BLOCK)),
+        Values + rows[:, None] * (K // PACK) + cols[None, :],
+        tl.broadcast_to(
+            tl.reshape(values, (BLOCK // PACK,))[None, :],
+            (rows.shape[0], BLOCK // PACK),
+        ),
         valid,
     )
     groups = start // 32 + tl.arange(0, BLOCK // 32)
@@ -583,9 +591,10 @@ def _scatter_kernel(
     HEAD: tl.constexpr,
     TAIL: tl.constexpr,
     BROADCAST: tl.constexpr,
+    FP4: tl.constexpr = False,
 ):
     token = tl.program_id(0).to(tl.int64)
-    quantized = _quantize_x(X, token, H, HEAD, TAIL)
+    quantized = _quantize_x(X, token, H, HEAD, TAIL, FP4)
     dst = _place_rows(
         Starts, Ids, Ranks, Weights, Src2Dst, Gammas, Rows, token, TOPK, LOCAL_POW2
     )
@@ -603,12 +612,15 @@ def route(
     expert_bounds: torch.Tensor,
     plan: ExpertPlan,
     is_padding: torch.Tensor | None = None,
+    fp4: bool = False,
 ) -> tuple[
     tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     tuple[torch.Tensor, torch.Tensor],
 ]:
     """Router, top-k and the tile-padded layout of the rows of the local
-    experts `expert_bounds`, with `x` quantized to MXFP8 into it.
+    experts `expert_bounds`, with `x` quantized to MXFP8 into it (MXFP4,
+    two values per byte, with `fp4`; batches above
+    `FUSED_ROUTING_MAX_TOKENS` only).
 
     Returns `(src2dst, gammas, rows, tiles)`: the layout row of each flat
     (token * topk + slot) row (-1: not local), the routing weight of each
@@ -637,7 +649,9 @@ def route(
     ranks = torch.empty(n, dtype=torch.int32, device=device)
     weights = torch.empty(n, dtype=torch.float32, device=device)
     quantized = (
-        torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=device),
+        torch.empty((rows, hidden // 2), dtype=torch.uint8, device=device)
+        if fp4
+        else torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=device),
         torch.empty((rows, hidden // 32), dtype=torch.uint8, device=device),
     )
     outputs = (src2dst, gammas, routed, tiles)
@@ -646,7 +660,7 @@ def route(
     tail = hidden - head
     assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
     if tokens <= FUSED_ROUTING_MAX_TOKENS:
-        assert plan.tile >= tokens
+        assert plan.tile >= tokens and not fp4
         groups = triton.cdiv(hidden, 1024)
         block_n = 32
         partials = torch.empty(
@@ -734,6 +748,7 @@ def route(
         HEAD=head,
         TAIL=tail,
         BROADCAST=tokens < 512,
+        FP4=fp4,
         num_warps=2,
         enable_fp_fusion=False,
     )
