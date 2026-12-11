@@ -26,7 +26,7 @@ def parse_peer_addresses(peers: list[str] | str) -> list[tuple[str, int]]:
 
 
 @config
-class WeightSharingConfig:
+class ModelSharingConfig:
     """Configuration for copying weights from live peer vLLM engines."""
 
     peers: list[str] = Field(default_factory=list)
@@ -52,7 +52,7 @@ class WeightSharingConfig:
         return [] if value is None else value
 
     @model_validator(mode="after")
-    def _validate(self) -> "WeightSharingConfig":
+    def _validate(self) -> "ModelSharingConfig":
         parse_peer_addresses(self.peers)
         if self.token is not None and self.token_file is not None:
             raise ValueError("Specify at most one of `token` or `token_file`.")
@@ -65,3 +65,22 @@ class WeightSharingConfig:
         if self.token_file is not None:
             return Path(self.token_file).expanduser().read_text("utf-8").strip()
         return self.token.strip() if self.token is not None else ""
+
+    def peer_address(self, rank: int, device_count: int = 1) -> tuple[str, int]:
+        addresses = parse_peer_addresses(self.peers)
+        if not addresses:
+            raise ValueError("model_sharing requires static `peers`")
+        ranks_per_node = self.ranks_per_node or max(1, device_count)
+        node_index = 0 if len(addresses) == 1 else rank // ranks_per_node
+        if node_index >= len(addresses):
+            raise ValueError(f"No static peer address for rank {rank}")
+        host, base_port = addresses[node_index]
+        return host, base_port + (rank % ranks_per_node)
+
+    def listen_address(self, rank: int, device_index: int = 0) -> tuple[str, int]:
+        local_offset = (
+            rank % self.ranks_per_node
+            if self.ranks_per_node is not None
+            else device_index
+        )
+        return ("0.0.0.0", self.port + local_offset)

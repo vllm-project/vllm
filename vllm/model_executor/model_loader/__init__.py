@@ -17,6 +17,9 @@ from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.ipc_weight_cache_loader import (
     IpcWeightCacheLoader,
 )
+from vllm.model_executor.model_loader.model_sharing_loader import (
+    ModelSharingLoader,
+)
 from vllm.model_executor.model_loader.modelexpress_loader import (
     ModelExpressModelLoader,
 )
@@ -29,9 +32,6 @@ from vllm.model_executor.model_loader.utils import (
     get_architecture_class_name,
     get_model_architecture,
     get_model_cls,
-)
-from vllm.model_executor.model_loader.weight_sharing_loader import (
-    WeightSharingLoader,
 )
 
 # Keep the original package-level import available to callers.
@@ -49,6 +49,7 @@ LoadFormats = Literal[
     "instanttensor",
     "ipc_cache",
     "mistral",
+    "model_sharing",
     "modelexpress",
     "npcache",
     "pt",
@@ -57,7 +58,6 @@ LoadFormats = Literal[
     "safetensors",
     "sharded_state",
     "tensorizer",
-    "weight_sharing",
 ]
 _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "auto": DefaultModelLoader,
@@ -67,6 +67,7 @@ _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "instanttensor": DefaultModelLoader,
     "ipc_cache": IpcWeightCacheLoader,
     "mistral": DefaultModelLoader,
+    "model_sharing": ModelSharingLoader,
     "modelexpress": ModelExpressModelLoader,
     "npcache": DefaultModelLoader,
     "pt": DefaultModelLoader,
@@ -75,7 +76,6 @@ _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "safetensors": DefaultModelLoader,
     "sharded_state": ShardedStateLoader,
     "tensorizer": TensorizerLoader,
-    "weight_sharing": WeightSharingLoader,
 }
 
 
@@ -176,8 +176,8 @@ __all__ = [
     "DummyModelLoader",
     "IpcModelLoader",
     "IpcWeightCacheLoader",
+    "ModelSharingLoader",
     "RunaiModelStreamerLoader",
     "ShardedStateLoader",
     "TensorizerLoader",
-    "WeightSharingLoader",
 ]

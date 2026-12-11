@@ -273,7 +273,7 @@ apply unchanged) and builds the model itself, so the model's config files
 must be present locally — only the safetensors are never read. What changes
 is where the weights come from: the daemon pulls the post-processed,
 TP-sharded weights directly from its rank-matched source daemon via
-`load_peer_model`. Each mirror daemon fetches the FlashInfer autotune table
+`ModelShareEngine.load_model`. Each mirror daemon fetches the FlashInfer autotune table
 separately from the same source through the
 ordinary [warmup-cache seeding](#seeding-warmup-caches-between-daemons-d2d)
 path — with `--weight-cache-seed` set and no explicit `--seed-source-*`,
@@ -359,18 +359,18 @@ Mooncake RDMA and requires `--seed-token`.
     use it only on a trusted network and keep the token secret. Exporting IPC
     handles remains a local operation over the owner-verified Unix socket.
 
-## Copying weights from a running engine (`weight_sharing`)
+## Copying weights from a running engine (`model_sharing`)
 
-`--load-format weight_sharing` copies a running `vllm serve` engine's weights
-over Mooncake RDMA without a daemon. Setting `--weight-sharing-config.peers`
-auto-selects `weight_sharing` when `--load-format` is `auto`; engines export
+`--load-format model_sharing` copies a running `vllm serve` engine's weights
+over Mooncake RDMA without a daemon. Setting `--model-sharing-config.peers`
+auto-selects `model_sharing` when `--load-format` is `auto`; engines export
 after loading (`export=true`) on `port + (rank % ranks_per_node)`.
 
 ```bash
 # Source engine
-vllm serve <model> -tp 8 --weight-sharing-config.export true --weight-sharing-config.token_file /run/secrets/token
+vllm serve <model> -tp 8 --model-sharing-config.export true --model-sharing-config.token_file /run/secrets/token
 # Target engine (pulls over RDMA, then exports to subsequent replicas)
-vllm serve <model> -tp 8 --weight-sharing-config.peers <source-host>:29700 --weight-sharing-config.token_file /run/secrets/token
+vllm serve <model> -tp 8 --model-sharing-config.peers <source-host>:29700 --model-sharing-config.token_file /run/secrets/token
 ```
 
 Options: `peers`, `ranks_per_node`, `export` (`true`), `port` (`29700`),

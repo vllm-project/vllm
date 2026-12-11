@@ -83,8 +83,8 @@ from vllm.model_executor.model_loader.weight_checksum import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
+from vllm.preload.model_share import ModelShareEngine
 from vllm.preload.utils import ExternalWeightCharges
-from vllm.preload.weight_seed.engine import WeightSharingSession
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
     create_worker_profiler,
@@ -258,7 +258,7 @@ class Worker(WorkerBase):
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
-        self.weight_sharing_session: WeightSharingSession | None = None
+        self.model_share_engine: ModelShareEngine | None = None
 
     def _validate_triton(self) -> None:
         """Validate Triton availability for the runner used by this worker."""
@@ -622,13 +622,13 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
-        weight_sharing_config = self.vllm_config.weight_sharing_config
+        model_sharing_config = self.vllm_config.model_sharing_config
         if (
             not load_dummy_weights
-            and weight_sharing_config is not None
-            and weight_sharing_config.export
+            and model_sharing_config is not None
+            and model_sharing_config.export
         ):
-            self.weight_sharing_session = WeightSharingSession(self.vllm_config)
+            self.model_share_engine = ModelShareEngine.from_config(self.vllm_config)
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
@@ -665,8 +665,10 @@ class Worker(WorkerBase):
                 self.model_runner.get_model(),
             )
 
-        if self.weight_sharing_session is not None:
-            self.weight_sharing_session.share(self.model_runner.get_model())
+        if self.model_share_engine is not None and self.model_share_engine.share(
+            self.model_runner.get_model()
+        ):
+            self.model_share_engine.start()
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
@@ -1886,9 +1888,9 @@ class Worker(WorkerBase):
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
-        if self.weight_sharing_session is not None:
-            self.weight_sharing_session.close()
-            self.weight_sharing_session = None
+        if self.model_share_engine is not None:
+            self.model_share_engine.shutdown()
+            self.model_share_engine = None
 
         self.elastic_ep_executor.shutdown()
 

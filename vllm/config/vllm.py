@@ -51,6 +51,7 @@ from .logging import LoggingConfig
 from .lora import LoRAConfig
 from .mamba import MambaBackendEnum, MambaConfig
 from .model import ModelConfig
+from .model_sharing import ModelSharingConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
 from .parallel import ParallelConfig
@@ -68,7 +69,6 @@ from .utils import (
 )
 from .watchdog_config import WatchdogConfig
 from .watermarking import WatermarkConfig, warn_watermarking_override
-from .weight_sharing import WeightSharingConfig
 from .weight_transfer import WeightTransferConfig
 
 if TYPE_CHECKING:
@@ -549,7 +549,7 @@ class VllmConfig:
     'throughput' favors aggregate tokens/sec at high concurrency (larger CUDA
     graphs, more aggressive batching, throughput-oriented kernels)."""
 
-    weight_sharing_config: WeightSharingConfig | None = None
+    model_sharing_config: ModelSharingConfig | None = None
     """Configuration for copying weights from live peer vLLM engines."""
 
     weight_transfer_config: WeightTransferConfig | None = None
@@ -1701,12 +1701,12 @@ class VllmConfig:
         self._resolve_mm_encoder_only()
 
         if (
-            self.weight_sharing_config is not None
-            and self.weight_sharing_config.peers
+            self.model_sharing_config is not None
+            and self.model_sharing_config.peers
             and self.load_config.load_format == "auto"
         ):
-            logger.info("Weight sharing peers set; using load_format='weight_sharing'.")
-            self.load_config.load_format = "weight_sharing"
+            logger.info("Model sharing peers set; using load_format='model_sharing'.")
+            self.load_config.load_format = "model_sharing"
 
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
             # Such an instance publishes encoder embeddings and runs no language
