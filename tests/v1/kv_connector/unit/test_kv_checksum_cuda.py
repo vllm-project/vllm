@@ -151,6 +151,37 @@ def test_copy_is_ordered_after_checksums_for_any_reader():
     )
 
 
+def test_copy_survives_dropping_the_device_checksums():
+    """The device checksums may be dropped once their copy is queued: later
+    main-stream work must not reuse their memory before the copy reads it."""
+    logical = _logical_kv(heads=2)
+    worker = _worker(_config(_group(_spec(2))), {_name(0): _cache(logical)})
+    main_stream = torch.cuda.Stream()
+    copy_stream = torch.cuda.Stream()
+    torch.cuda.set_stream(main_stream)
+    try:
+        worker.bind(KVChecksumScheduled(reqs_to_send={"req": BLOCKS}))
+        pending = worker.post_forward(_results(), set())
+        assert pending is not None
+        with torch.cuda.stream(copy_stream):
+            torch.cuda._sleep(200_000_000)
+        kv_copy = KVChecksumCopy(pending, main_stream, copy_stream)
+        record, event = kv_copy.record, kv_copy.copy_event
+        del pending, kv_copy
+        # Allocations the freed checksums' memory would otherwise serve.
+        overwrites = [
+            torch.full((64,), -1, dtype=torch.int64, device="cuda") for _ in range(8)
+        ]
+    finally:
+        torch.cuda.set_stream(torch.cuda.default_stream())
+
+    event.synchronize()
+    del overwrites
+    np.testing.assert_array_equal(
+        record.checksums["req"][0].values[:, 0], _reference({0: logical})
+    )
+
+
 def test_sampled_output_carries_kv_checksums():
     """On the last PP rank, the checksums of the step's sends and finished
     loads, queued after the sampled tokens' copy, reach the sampled output."""
