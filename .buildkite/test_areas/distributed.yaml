@@ -242,11 +242,16 @@ steps:
       - vllm/v1/engine/
       - vllm/v1/worker/
       - tests/compile/test_wrapper.py
+      - tests/compile/test_aot_compile.py
       - tests/entrypoints/unit_tests/llm/test_collective_rpc.py
       - vllm/platforms/rocm.py
       commands:
       - pytest -v -s tests/entrypoints/unit_tests/llm/test_collective_rpc.py
       - pytest -v -s tests/compile/test_wrapper.py
+      - >-
+        pytest -v -s
+        tests/compile/test_aot_compile.py::test_load_on_another_device
+        tests/compile/test_aot_compile.py::test_same_rank_on_another_device_compiles
 
 - label: ":nvidia: (L4) Distributed Torchrun + Shutdown"
   key: distributed-torchrun-shutdown-tests-2-gpus
