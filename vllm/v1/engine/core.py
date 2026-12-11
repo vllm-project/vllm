@@ -2263,6 +2263,10 @@ class EngineCoreProc(EngineCore):
             pooling_task=self.vllm_config.model_config.get_pooling_task(
                 supported_tasks
             ),
+            supports_beam_allowlist=(
+                self.vllm_config.speculative_config is None
+                and not self.vllm_config.model_config.is_diffusion
+            ),
             max_loras=(
                 self.vllm_config.lora_config.max_loras
                 if self.vllm_config.lora_config is not None

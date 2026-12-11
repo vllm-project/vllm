@@ -40,7 +40,7 @@ use crate::routes::openai::utils::choices::{
     ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
 };
 use crate::routes::openai::utils::logprobs::{
-    clamp_logprob, decoded_logprobs_to_openai_chat, prompt_logprobs_to_maps,
+    TopLogprobSource, clamp_logprob, decoded_logprobs_to_openai_chat, prompt_logprobs_to_maps,
 };
 use crate::routes::openai::utils::metrics::{
     SpeculativeDecodingMetrics, StreamingSpeculativeDecodingMetrics,
@@ -590,7 +590,12 @@ fn text_logprobs(
     logprobs: &DecodedLogprobs,
     return_tokens_as_token_ids: bool,
 ) -> Result<ChatLogProbs, ApiError> {
-    let mut logprobs = decoded_logprobs_to_openai_chat(logprobs, -1, return_tokens_as_token_ids)?;
+    let mut logprobs = decoded_logprobs_to_openai_chat(
+        logprobs,
+        -1,
+        return_tokens_as_token_ids,
+        TopLogprobSource::SampledFirst,
+    )?;
     if return_tokens_as_token_ids {
         for content in logprobs.content.iter_mut().flatten() {
             content.bytes = None;
@@ -633,7 +638,7 @@ fn position_to_generate_logprobs_content(
     Ok(GenerateLogProbsContent {
         token_id: chosen.token_id,
         logprob: clamp_logprob(chosen.logprob),
-        rank: wire_rank(chosen.rank),
+        rank: chosen.known_rank(),
         top_logprobs: position
             .entries
             .iter()
@@ -642,17 +647,10 @@ fn position_to_generate_logprobs_content(
             .map(|(_, entry)| GenerateLogProb {
                 token_id: entry.token_id,
                 logprob: clamp_logprob(entry.logprob),
-                rank: wire_rank(entry.rank),
+                rank: entry.known_rank(),
             })
             .collect(),
     })
-}
-
-/// The engine reports rank 0 for a sampled token whose logprob is NaN (no value
-/// compares >= NaN). That is not a rank, so it goes on the wire as `None`, the
-/// way `clamp_logprob` handles the logprob itself.
-fn wire_rank(rank: u32) -> Option<u32> {
-    (rank > 0).then_some(rank)
 }
 
 #[cfg(test)]
