@@ -28,6 +28,25 @@ def test_rocm_flashkda_resolves_to_aiter(monkeypatch):
     assert backend == "aiter_flashkda"
 
 
+@pytest.mark.parametrize(
+    ("params", "available"),
+    [
+        ({"state_cache", "out"}, False),
+        ({"state_cache", "out", "checkpoint_offsets", "cu_seqlens_cpu"}, True),
+    ],
+    ids=["aiter-0.1.30", "aiter-0.1.31"],
+)
+def test_flashkda_needs_aiter_0_1_31(monkeypatch, params, available):
+    """FlashKDA needs AITER v0.1.31 or later, the first release that takes host
+    sequence bounds and exports gfx950 prefill checkpoints."""
+    monkeypatch.setattr(
+        rocm_aiter_ops,
+        "_kda_flashkda_prefill_params",
+        staticmethod(lambda: frozenset(params)),
+    )
+    assert rocm_aiter_ops._kda_flashkda_paged_prefill_importable() is available
+
+
 @pytest.mark.parametrize("num_spec_decodes", [0, 1], ids=["no-spec", "spec"])
 def test_aiter_flashkda_runs_prefill_of_spec_steps(num_spec_decodes):
     """The prefill rows of a step with speculative-decode tokens run AITER too."""

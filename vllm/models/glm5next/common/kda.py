@@ -197,7 +197,7 @@ def _resolve_kda_prefill_backend(
         if not rocm_aiter_ops.is_kda_flashkda_prefill_available():
             reasons.append(
                 "AITER FlashKDA with paged state is unavailable (needs "
-                "VLLM_ROCM_USE_AITER=1, gfx942 or gfx950, and AITER >= v0.1.23)"
+                "VLLM_ROCM_USE_AITER=1, gfx942 or gfx950, and AITER >= v0.1.31)"
             )
         if head_dim != 128:
             reasons.append(f"head_dim is {head_dim}, not 128")

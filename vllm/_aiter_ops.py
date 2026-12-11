@@ -3030,9 +3030,10 @@ class rocm_aiter_ops:
 
     @classmethod
     def _kda_flashkda_paged_prefill_importable(cls) -> bool:
-        # AITER releases before v0.1.23 export it without the paged
-        # state_cache / out arguments.
-        return "state_cache" in cls._kda_flashkda_prefill_params()
+        # AITER v0.1.31 is the first release whose FlashKDA prefill takes
+        # host sequence bounds (cu_seqlens_cpu) and, on gfx950, exports
+        # prefill checkpoints (checkpoint_offsets).
+        return "cu_seqlens_cpu" in cls._kda_flashkda_prefill_params()
 
     @classmethod
     @if_aiter_supported
@@ -3052,9 +3053,7 @@ class rocm_aiter_ops:
         """AITER FlashKDA exports prefill checkpoints only on its Gluon pass C."""
         from vllm.platforms.rocm import on_gfx950
 
-        return (
-            on_gfx950() and "checkpoint_offsets" in cls._kda_flashkda_prefill_params()
-        )
+        return on_gfx950()
 
     @classmethod
     def get_aiter_allreduce(cls):
@@ -6546,11 +6545,7 @@ class rocm_aiter_ops:
 
         logger.info_once("Dispatching AITER FlashKDA KDA prefill.")
         extra = {}
-        if (
-            query_lens_cpu is not None
-            and len(query_lens_cpu) + 1 == cu_seqlens.numel()
-            and "cu_seqlens_cpu" in rocm_aiter_ops._kda_flashkda_prefill_params()
-        ):
+        if query_lens_cpu is not None and len(query_lens_cpu) + 1 == cu_seqlens.numel():
             # Host bounds: AITER plans from them and never reads cu_seqlens back.
             extra["cu_seqlens_cpu"] = torch.tensor(
                 [0, *itertools.accumulate(query_lens_cpu)], dtype=torch.int32
