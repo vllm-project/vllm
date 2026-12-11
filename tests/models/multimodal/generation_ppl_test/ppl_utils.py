@@ -35,10 +35,12 @@ def vqa_ppl_test(
         mm_processor_kwargs = {}
 
     processor = (
-        AutoProcessor.from_pretrained(model_info.name)
+        AutoProcessor.from_pretrained(model_info.name, revision=model_info.revision)
         if model_info.image_placeholder is None
         else AutoTokenizer.from_pretrained(
-            model_info.name, trust_remote_code=model_info.trust_remote_code
+            model_info.name,
+            revision=model_info.revision,
+            trust_remote_code=model_info.trust_remote_code,
         )
     )
     image_token_id = model_info.image_token_id or processor.image_token_id
@@ -80,6 +82,7 @@ def vqa_ppl_test(
 
     with vllm_runner(
         model_info.name,
+        revision=model_info.revision,
         gpu_memory_utilization=0.7,
         max_num_seqs=1,
         max_model_len=4096,

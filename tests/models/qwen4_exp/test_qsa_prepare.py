@@ -36,10 +36,6 @@ RTOL = 1.6e-2
 ATOL = 1e-2
 MIXED_BATCH = ([260, 259, 138], [1, 1, 37], [8, 8, 8])
 MAIN_HQ, MAIN_HK, MAIN_D, MAIN_PAGE = 6, 2, 256, 16
-requires_sm89 = pytest.mark.skipif(
-    not current_platform.has_device_capability(89),
-    reason="FP8 scales need SM89+",
-)
 
 
 def _make_block_table(block_counts):
@@ -195,7 +191,6 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
             *MIXED_BATCH,
             True,
             id="text-nvfp4",
-            marks=requires_sm89,
         ),
         pytest.param(
             True,
@@ -205,7 +200,6 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
             *MIXED_BATCH,
             True,
             id="mrope-nvfp4",
-            marks=requires_sm89,
         ),
     ],
 )
