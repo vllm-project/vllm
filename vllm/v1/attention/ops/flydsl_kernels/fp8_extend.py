@@ -174,6 +174,12 @@ def _launcher(
     cpo = CODE_PER_OCTAVE if exp_free else 1.0
     code_ref = cpo * bias + (CODE_ONE if exp_free else 0.0)  # running maximum
     code_scale = cpo * float(scale) * LOG2E
+    attrs = {"rocdl.waves_per_eu": waves_per_eu}
+    four_waves = waves_per_eu == 4  # exp_free, one plane
+    if four_waves:
+        # packed FP32 ops wait while any wave's MFMA is in flight on the SIMD: at
+        # 4 waves / SIMD, scalar FP32 issues sooner
+        attrs["llvm.passthrough"] = [["target-features", "-packed-fp32-ops"]]
 
     @fx.struct
     class Lds:
@@ -631,8 +637,10 @@ def _launcher(
                         [fx.Int32(w) for w in words[8 * kq : 8 * kq + 8]], fx.Int32
                     )
                 )
-                # row sums first, so their consumer sits after the PV MFMAs
-                lt = mfma16(ones_sel, pb, lt)
+                if fx.const_expr(not four_waves):
+                    # row sums first, so their consumer sits after the PV MFMAs
+                    lt = mfma16(ones_sel, pb, lt)
+                v_frags = []
                 for dt in range_constexpr(NDT):
                     rd = []
                     for r in range_constexpr(4):
@@ -648,8 +656,19 @@ def _launcher(
                                 **_scope_kw(sc),
                             ).result
                         )
-                    va = _cat(_cat(rd[0], rd[1], 2), _cat(rd[2], rd[3], 2), 4)
-                    o_new[dt] = mfma(va, pb, o_new[dt])
+                    v_frags.append(
+                        _cat(_cat(rd[0], rd[1], 2), _cat(rd[2], rd[3], 2), 4)
+                    )
+                    if fx.const_expr(not four_waves):
+                        o_new[dt] = mfma(v_frags[dt], pb, o_new[dt])
+                if fx.const_expr(four_waves):
+                    # Row sums after the V reads: only one of the MFMA's four result
+                    # registers is read, and at the 4-wave register budget the reads
+                    # would reuse the others (write-after-write on an in-flight MFMA
+                    # destination).
+                    lt = mfma16(ones_sel, pb, lt)
+                    for dt in range_constexpr(NDT):
+                        o_new[dt] = mfma(v_frags[dt], pb, o_new[dt])
             # The row sum is carried as a pair (element 1 stays 0): as a lone scalar
             # in the loop state, register allocation spills at 4 waves / SIMD.
             lv = _vec(l_run, 2)
@@ -789,7 +808,7 @@ def _launcher(
             bt_s0,
             q_s0,
             o_s0,
-            value_attrs={"rocdl.waves_per_eu": waves_per_eu},
+            value_attrs=attrs,
         ).launch(grid=(fx.Int64(grid), 1, 1), block=(NW * 64, 1, 1), stream=stream)
 
     return launch
