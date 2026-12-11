@@ -47,6 +47,7 @@ Native offload core
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
 | Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
+| FS batching thread pool | Generic job staging and on-demand batch preparation for FS thread pool. | Domain types such as `TransferJob` and `JobId`. |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 
 ## Boundary rules

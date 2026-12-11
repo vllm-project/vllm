@@ -121,6 +121,11 @@ class TransferJob(ABC):
 
         """
 
+    @abstractmethod
+    def is_materialized(self) -> bool:
+        """Return true if the job is materialized. False otherwise."""
+        pass
+
     @property
     @abstractmethod
     def keys(self) -> Collection[OffloadKey]:
