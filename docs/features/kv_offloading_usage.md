@@ -164,8 +164,6 @@ Files are named by block content hash, so blocks written by an earlier run or by
 
 ## `kv_connector_extra_config` Reference
 
-`CPUOffloadingSpec` and `TieringOffloadingSpec` reject unrecognized top-level keys at startup.
-
 | Key | Required | Default | Scope | Notes |
 | --- | --- | --- | --- | --- |
 | `spec_name` | no | `CPUOffloadingSpec` | both | Set to `TieringOffloadingSpec` for multi-tier, or `FSOffloadingSpec` for direct storage. |
