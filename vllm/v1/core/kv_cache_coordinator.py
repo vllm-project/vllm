@@ -134,6 +134,13 @@ class KVCacheCoordinator(ABC):
         )
 
         groups = kv_cache_config.kv_cache_groups
+        # Packed groups fill the free blocks of their slabs before taking one.
+        preferences = [
+            "shared"
+            if group.manager_cls.packs_slabs
+            else kv_cache_config.slab_sharing_preference
+            for group in groups
+        ] or [kv_cache_config.slab_sharing_preference]
         self.block_pool = BlockPool(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
@@ -141,7 +148,7 @@ class KVCacheCoordinator(ABC):
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-            slab_sharing_preference=kv_cache_config.slab_sharing_preference,
+            slab_sharing_preference=preferences[0],
             blocks_per_slab=groups[0].blocks_per_slab if groups else 1,
         )
 
@@ -153,7 +160,9 @@ class KVCacheCoordinator(ABC):
                 block_pool=(
                     self.block_pool
                     if i == 0
-                    else self.block_pool.new_group_pool(kv_cache_group.blocks_per_slab)
+                    else self.block_pool.new_group_pool(
+                        kv_cache_group.blocks_per_slab, preferences[i]
+                    )
                 ),
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,

@@ -349,20 +349,14 @@ class TestCSALinearGrouping:
                 out.append((group, spec))
         return out
 
-    def test_replicated_state_gets_its_own_group(self):
-        """The PLE state is TP-replicated and a different size, so it must not
-        share a manager group with the sharded GDN states (the NIXL worker
-        requires exactly one single-layer replicated group)."""
+    def test_replicated_state_shares_the_gdn_group(self):
+        """The PLE state is TP-replicated and a different size, but has the GDN
+        states' policy, so it shares their block table."""
         groups = get_kv_cache_groups(_shared_layout_config(), _make_csa_linear_specs())
 
-        mamba_groups = self._mamba_groups(groups)
-        replicated = [g for g, spec in mamba_groups if spec.tp_replicated]
-        assert len(replicated) == 1
-        assert replicated[0].layer_names == ["model.layers.0.ple"]
-        sharded = [g for g, spec in mamba_groups if not spec.tp_replicated]
-        assert sharded, "GDN states must keep their own groups"
-        assert sorted(n for g in sharded for n in g.layer_names) == sorted(
-            f"model.layers.{i}.linear_attn" for i in range(7)
+        ((mamba, _),) = self._mamba_groups(groups)
+        assert sorted(mamba.layer_names) == sorted(
+            ["model.layers.0.ple", *(f"model.layers.{i}.linear_attn" for i in range(7))]
         )
 
     def test_roles_land_in_separate_groups(self):
@@ -382,6 +376,37 @@ class TestCSALinearGrouping:
             _compressor_state_name(i) for i in range(NUM_CACHE_TUPLES)
         ]
         assert not scratch.prefix_cacheable
+        # Each request holds one ring block, so rings share slabs.
+        assert scratch.blocks_per_slab > 1
+
+    def test_rings_of_requests_share_a_slab(self):
+        """Under the default "exclusive" preference too, a second request's ring
+        takes a free block of the first ring's slab rather than a new slab."""
+        config = _shared_layout_config()
+        groups = get_kv_cache_groups(config, _make_csa_linear_specs())
+        kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=16)
+        assert kv_cache_config.slab_sharing_preference == "exclusive"
+        manager = KVCacheManager(
+            generate_scheduler_kv_cache_config([kv_cache_config]),
+            max_model_len=8192,
+            enable_caching=False,
+            hash_block_size=16,
+            scheduler_block_size=16,
+        )
+        ring = next(
+            i
+            for i, group in enumerate(groups)
+            if _compressor_state_name(0) in group.layer_names
+        )
+        from tests.v1.core.utils import create_requests
+
+        slabs = []
+        for request in create_requests(num_requests=2, num_tokens=16, block_size=16):
+            blocks = manager.allocate_slots(request, 16)
+            assert blocks is not None
+            (block_id,) = blocks.get_block_ids()[ring]
+            slabs.append(block_id // groups[ring].blocks_per_slab)
+        assert slabs[0] == slabs[1]
 
     def test_every_group_fits_one_packed_block(self):
         config = _shared_layout_config()
@@ -394,10 +419,10 @@ class TestCSALinearGrouping:
 
         kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=32)
         assert kv_cache_config.num_blocks == 32
-        # Groups overlay from byte 0 of each block, so a layer never addresses
-        # past the block it belongs to.
+        # Groups overlay from byte 0 of each slab, so a layer never addresses
+        # past the slab it belongs to.
         for tensor in kv_cache_config.kv_cache_tensors:
-            assert tensor.block_stride == bytes_per_block
+            assert tensor.block_stride * tensor.blocks_per_slab == bytes_per_block
             assert tensor.offset < bytes_per_block
 
     def test_scratch_group_survives_computed_block_truncation(self):

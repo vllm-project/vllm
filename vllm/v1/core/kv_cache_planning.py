@@ -244,6 +244,9 @@ def _get_region_widths(
 _MAX_SLAB_BLOCKS = 4
 # Layers that could share a block table are split into at most this many groups.
 _MAX_GROUPS_PER_BUCKET = 8
+# A slab holds at most this many blocks of a packed group: every block is a
+# scheduler object.
+_MAX_PACKED_SLAB_BLOCKS = 64
 
 
 def _grouping_cost(
@@ -272,7 +275,8 @@ def _assign_slabs(
     times it, is tried. The one in which the blocks of a `max_model_len` request
     take the fewest bytes wins, each block taking its share of a slab; the
     blocks a request leaves unused in its last slab are not counted. The
-    smallest wins ties.
+    smallest wins ties. A packed group fills a slab with the blocks of different
+    requests, up to `_MAX_PACKED_SLAB_BLOCKS` of them.
     """
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     # Bytes one block takes in a region.
@@ -297,10 +301,21 @@ def _assign_slabs(
         for i, group in enumerate(kv_cache_groups)
     ]
 
+    # The other groups' blocks per slab at most: packed groups share slabs.
+    caps = [
+        _MAX_PACKED_SLAB_BLOCKS
+        if i not in shared and group.manager_cls.packs_slabs
+        else 1
+        for i, group in enumerate(kv_cache_groups)
+    ]
+
     def assign(width: int) -> list[KVCacheGroup]:
         return [
-            replace(group, blocks_per_slab=width // unit) if several else group
-            for group, unit, several in zip(kv_cache_groups, units, slabbed)
+            replace(
+                group,
+                blocks_per_slab=width // unit if several else min(width // unit, cap),
+            )
+            for group, unit, several, cap in zip(kv_cache_groups, units, slabbed, caps)
         ]
 
     largest = max(units)

@@ -985,16 +985,14 @@ def test_layers_group_by_manager_policy_not_layout():
     assert groups[0].page_size_bytes == spec.page_size_bytes + wide_spec.page_size_bytes
 
 
-def test_mamba_can_share_block_table_requires_one_page_size():
+def test_mamba_states_of_any_page_size_share_a_block_table():
     spec = new_mamba_spec()
-    assert MambaManager.can_share_block_table([spec, new_mamba_spec()])
     larger = new_mamba_spec(shapes=((2, 1024), (3, 32, 32)))
     assert larger.page_size_bytes != spec.page_size_bytes
-    assert not MambaManager.can_share_block_table([spec, larger])
-    assert not can_share_block_table({"a": mamba_layer(spec), "b": mamba_layer(larger)})
-    # Padding to a common page makes them shareable again.
-    padded = replace(spec, page_size_padded=larger.page_size_bytes)
-    assert MambaManager.can_share_block_table([padded, larger])
+    replicated = replace(spec, tp_replicated=True)
+    assert can_share_block_table(
+        {"a": mamba_layer(spec), "b": mamba_layer(larger), "c": mamba_layer(replicated)}
+    )
 
 
 @pytest.mark.parametrize(
@@ -1490,8 +1488,12 @@ def test_packed_groups_glm5_like_hybrid():
     assert slabs == {kv_cache_planning._pool_bytes_per_slab(vllm_config, groups)}
     assert attn[0].blocks_per_slab == 3
     # Blocks sit a whole number of 32-row MLA pages and 64-state indexer pages
-    # apart so both caches can be re-paged for their kernels.
+    # apart so both caches can be re-paged for their kernels. The rings, a few
+    # per slab, need only their own alignment.
+    assert rings[0].blocks_per_slab > 1
     for tensor in kv_cache_config.kv_cache_tensors:
+        if tensor.layers[0].endswith(".tail"):
+            continue
         assert tensor.block_stride % (32 * 576 * 2) == 0
         assert tensor.block_stride % (64 * 132) == 0
 

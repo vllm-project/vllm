@@ -28,7 +28,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheSpecKind,
-    MambaSpec,
     ManagerConfig,
     MLAAttentionSpec,
     get_reusable_prefix_length,
@@ -66,6 +65,10 @@ class SingleTypeKVCacheManager(ABC):
 
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
+
+    # Whether the group's blocks of different requests, a fixed few per request,
+    # pack into shared slabs, filling free blocks before taking a slab.
+    packs_slabs: ClassVar[bool] = False
 
     # Keep this group's longer prefix until external cache lookup completes.
     retains_longer_hit: bool = False
@@ -1574,6 +1577,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     """
 
     zeroes_new_blocks: ClassVar[bool] = False
+    packs_slabs: ClassVar[bool] = True
 
     uses_slot_mapping: ClassVar[bool] = False
     block_table_token_alignment: ClassVar[int | None] = None
@@ -1849,16 +1853,6 @@ class MambaManager(SingleTypeKVCacheManager):
         prefill_checkpoint_alignment: int | None = None
 
     block_table_token_alignment: ClassVar[int | None] = None
-
-    @classmethod
-    def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
-        mamba_specs = [spec for spec in specs if isinstance(spec, MambaSpec)]
-        assert len(mamba_specs) == len(specs)
-        # Each state block holds one state, so every layer's page must match.
-        return (
-            len({spec.page_size_bytes for spec in mamba_specs}) == 1
-            and len({spec.tp_replicated for spec in mamba_specs}) == 1
-        )
 
     @classmethod
     def max_allocated_blocks_per_request(

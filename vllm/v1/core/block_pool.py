@@ -305,7 +305,11 @@ class BlockPool:
         # Preserve individual release ages while a slab is idle.
         self._idle_block_order: dict[int, dict[int, int]] = {}
 
-    def new_group_pool(self, blocks_per_slab: int) -> "BlockPool":
+    def new_group_pool(
+        self,
+        blocks_per_slab: int,
+        slab_sharing_preference: SlabSharingPreference | None = None,
+    ) -> "BlockPool":
         """Create a group-local block pool backed by the same physical slabs."""
         return BlockPool(
             self.num_gpu_blocks,
@@ -317,7 +321,8 @@ class BlockPool:
             self.medium,
             slab_pool=self.slab_pool,
             blocks_per_slab=blocks_per_slab,
-            slab_sharing_preference=self.slab_sharing_preference,
+            slab_sharing_preference=slab_sharing_preference
+            or self.slab_sharing_preference,
         )
 
     @property

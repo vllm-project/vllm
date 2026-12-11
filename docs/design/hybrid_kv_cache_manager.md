@@ -54,6 +54,8 @@ The layers are divided into *KV cache groups*. The layers of a group share one b
 1. **The same attention type**, so they need the same number of blocks for a given request.
 2. **The same block size and DCP sharding.**
 
+Layers may differ in page size: for example, Qwen4Exp's PLE state shares the Gated DeltaNet group, filling part of the padding of its slab.
+
 Before grouping, each attention layer takes the largest block size its attention backend supports that divides `--block-size`. Layers that end up with different block sizes land in different groups.
 
 In a layer-outermost memory layout (see [Memory Layout](#memory-layout)), a slab has one region per layer of a group, and every group's slabs start at the first region. A group with fewer layers than another would leave regions of its slabs unused, so layers that could share a block table are split into groups of equal size, at most 8 per kind. The layers are dealt to the groups in turn, so each group gets an even share of every pipeline stage. Among the possible splits, the planner keeps the one in which a `max_model_len` request takes the fewest bytes.
@@ -74,7 +76,7 @@ In these models, [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] 
 
 ### Slab size
 
-The planner picks the slab size and every group's `blocks_per_slab` together. It tries every slab width that is a whole number of some group's blocks, from the largest block up to 4 times it, and keeps the width in which a `max_model_len` request takes the fewest bytes, each block taking its share of a slab. Full attention and sliding window groups can take several blocks per slab. Other groups, such as Mamba, take one block per slab.
+The planner picks the slab size and every group's `blocks_per_slab` together. It tries every slab width that is a whole number of some group's blocks, from the largest block up to 4 times it, and keeps the width in which a `max_model_len` request takes the fewest bytes, each block taking its share of a slab. Full attention and sliding window groups can take several blocks per slab, which a request grows into. A group whose requests each hold a fixed block, such as a ring buffer, packs the blocks of up to 64 requests into a slab. Other groups, such as Mamba, take one block per slab.
 
 A group's block stride is the slab width divided by its `blocks_per_slab`, so a block can be followed by padding. The planner keeps a padded block as aligned as its bytes, up to the 16 bytes TMA loads need.
 
@@ -86,6 +88,8 @@ When a request needs new blocks in a group, the block pool first tries the block
 
 - `exclusive` (the default) prefers whole slabs, so that a slab is freed whole when its request finishes. It continues the request's own slab, evicting a cached block if needed, then takes free slabs, and only then uses free blocks in slabs that other requests of the group hold. Because Mamba states take a whole slab each, it stops taking free slabs early: once the free slabs are down to what the running requests' prefix-cached Mamba states need to grow by a few tokens, it uses free blocks in held slabs first.
 - `shared` prefers individual blocks: it uses uncached free blocks in slabs the group holds before it takes a free slab.
+
+Packed groups always allocate in the `shared` order, so a new request's ring takes a free block of a slab another ring already uses.
 
 ![Allocation policy](../assets/design/hybrid_kv_cache_manager/allocation_policy-light.svg#only-light)
 ![Allocation policy](../assets/design/hybrid_kv_cache_manager/allocation_policy-dark.svg#only-dark)
