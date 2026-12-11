@@ -4,6 +4,7 @@
 import asyncio
 import importlib.util
 import io
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -32,6 +33,7 @@ from vllm.renderers.inkling_encoding import (
 from vllm.renderers.inputs.preprocess import parse_model_prompt, prompt_to_seq
 from vllm.renderers.kimi_k3 import KimiK3Renderer
 from vllm.renderers.registry import RENDERER_REGISTRY
+from vllm.tokenizers import deepseek_v41
 from vllm.tokenizers.hf import get_cached_tokenizer
 
 MODEL_NAME = "openai-community/gpt2"
@@ -134,6 +136,48 @@ def _cls_sep_tokenizer(*words: str, **kwargs: Any) -> TokenizersBackend:
         **kwargs,
     )
     return get_cached_tokenizer(tokenizer)
+
+
+def test_deepseek_v41_tool_schema_budget_across_turns(monkeypatch):
+    schema = {"name": "clock", "description": "Local time in Zürich"}
+    request = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "tool",
+                "tool_call_id": "first_search",
+                "content": [{"type": "tool_reference", "name": "clock"}],
+            },
+            {"role": "assistant", "content": "I found the clock."},
+            {
+                "role": "tool",
+                "tool_call_id": "second_search",
+                "content": [{"type": "tool_reference", "name": "clock"}],
+            },
+        ],
+    )
+    tools = [
+        {"type": "function", "function": {"name": "search"}},
+        {"type": "function", "function": schema, "defer_loading": True},
+    ]
+    tokenizer = deepseek_v41.get_deepseek_v41_tokenizer(_cls_sep_tokenizer())
+    schema_json = json.dumps(schema, ensure_ascii=False)
+    total_bytes = 2 * len(schema_json.encode())
+    monkeypatch.setattr(
+        deepseek_v41, "_MAX_REFERENCED_TOOL_SCHEMA_BYTES", total_bytes, raising=False
+    )
+    prompt = tokenizer.apply_chat_template(
+        request.messages, tools=tools, tokenize=False
+    )
+    assert prompt.count(f"### Updated Tool Schemas\n\n{schema_json}") == 2
+
+    monkeypatch.setattr(
+        deepseek_v41, "_MAX_REFERENCED_TOOL_SCHEMA_BYTES", total_bytes - 1
+    )
+    with pytest.raises(
+        VLLMValidationError, match="Referenced tool schemas exceed"
+    ) as exc_info:
+        tokenizer.apply_chat_template(request.messages, tools=tools, tokenize=True)
+    assert exc_info.value.parameter == "messages"
 
 
 def _build_renderer(

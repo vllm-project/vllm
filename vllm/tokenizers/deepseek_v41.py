@@ -12,6 +12,7 @@ import regex as re
 import tokenizers
 from transformers import TokenizersBackend
 
+from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
 from .deepseek_v41_encoding import (
@@ -19,6 +20,7 @@ from .deepseek_v41_encoding import (
     REASONING_EFFORT_MAPPINGS,
     encode_messages,
     parse_tool_call_arguments,
+    to_json,
 )
 from .hf import HfTokenizer, get_cached_tokenizer
 from .protocol import TokenizerLike
@@ -29,6 +31,7 @@ _ESCAPE_OPEN = "\ue000"
 _ESCAPE_CLOSE = "\ue001"
 # Message keys the encoder reads that no client may set.
 _ENCODER_KEYS = ("content_blocks", "updated_tools", "wo_eos", "_tool_references")
+_MAX_REFERENCED_TOOL_SCHEMA_BYTES = 4 * 1024 * 1024
 
 # As in deepseek-recipe, the only special tokens that assistant content and
 # reasoning content can contain are the grounding tokens; every other added
@@ -163,21 +166,37 @@ def _tool_schema(tool: dict[str, Any]) -> dict[str, Any]:
 
 
 def _add_updated_tool_schemas(
-    conversation: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+    conversation: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    escape: Callable[[Any], Any],
 ) -> list[dict[str, Any]]:
     """Like deepseek-recipe, follow each user turn whose tool results reference
     tools with a system turn listing those tools' schemas, in reference order."""
     tools_by_name = {tool["function"]["name"]: tool for tool in tools or []}
+    schemas_by_name: dict[str, tuple[str, int]] = {}
+    remaining_bytes = _MAX_REFERENCED_TOOL_SCHEMA_BYTES
     result: list[dict[str, Any]] = []
-    referenced: list[dict[str, Any]] = []
+    referenced: list[str] = []
     for message, next_message in zip(conversation, [*conversation[1:], {}]):
         result.append(message)
         names = message.pop("_tool_references", [])
         # Without tools (e.g. tool_choice "none"), references stay unlisted.
         for name in names if tools else []:
-            if name not in tools_by_name:
-                raise ValueError(f"tool_reference {name!r} not found in tools")
-            referenced.append(_tool_schema(tools_by_name[name]))
+            if name not in schemas_by_name:
+                if name not in tools_by_name:
+                    raise ValueError(f"tool_reference {name!r} not found in tools")
+                function = _tool_schema(tools_by_name[name])["function"]
+                schema = to_json(_escape_deep(function, escape))
+                schemas_by_name[name] = (schema, len(schema.encode()))
+            schema, schema_bytes = schemas_by_name[name]
+            remaining_bytes -= schema_bytes
+            if remaining_bytes < 0:
+                raise VLLMValidationError(
+                    "Referenced tool schemas exceed the "
+                    f"{_MAX_REFERENCED_TOOL_SCHEMA_BYTES}-byte request limit.",
+                    parameter="messages",
+                )
+            referenced.append(schema)
         if referenced and next_message.get("role") not in ("user", "tool"):
             result.append(
                 {"role": "system", "content": "", "updated_tools": referenced}
@@ -254,7 +273,7 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
             conversation = _normalize_messages(
                 messages, escape, _make_escape(assistant_tokens_re, nonce)
             )
-            conversation = _add_updated_tool_schemas(conversation, tools)
+            conversation = _add_updated_tool_schemas(conversation, tools, escape)
             # As in deepseek-recipe, deferred tools load through tool search.
             listed = [_tool_schema(t) for t in tools or [] if not _is_deferred(t)]
             if tools and not listed:
@@ -277,7 +296,7 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 system["tools"] = listed
             # Tool definitions and the response format schema are plain text.
             for message in conversation:
-                for key in ("tools", "updated_tools", "response_format"):
+                for key in ("tools", "response_format"):
                     if key in message:
                         message[key] = _escape_deep(message[key], escape)
 

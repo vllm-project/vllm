@@ -359,6 +359,11 @@ Generation requests also enforce `VLLM_MAX_STOP_STRINGS` (4),
 `VLLM_MAX_BAD_WORDS_TOTAL_TOKENS` (1024) bounds the combined length of the
 tokenized bad-word sequences.
 
+Both frontends limit the combined size of DeepSeek V4.1 tool schemas expanded
+from `tool_reference` parts to 4 MiB per chat request. The limit counts each
+rendered schema across all conversation turns. Requests exceeding it receive
+HTTP 400 before the expanded prompt is tokenized.
+
 ### Recommendations
 
 - **Public-facing deployments:** Consider setting `VLLM_MAX_N_SEQUENCES` to a value appropriate for your workload (e.g., `64` or `128`) to limit the blast radius of a single request.
