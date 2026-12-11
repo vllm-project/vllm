@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import inspect
-from collections.abc import Iterable, Mapping, Sequence, Sized
+from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
 from typing import Annotated, Any, Literal
 
 import torch
@@ -61,6 +61,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsTranscription
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -792,6 +793,33 @@ class Gemma3nForConditionalGeneration(
                 self.per_layer_embeddings, device=device
             )
         return self.per_layer_embeddings
+
+    def _embed_text_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        embed_input_ids: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        is_multimodal: torch.Tensor | None,
+    ) -> torch.Tensor:
+        inputs_embeds = super()._embed_text_input_ids(
+            input_ids, embed_input_ids, is_multimodal=is_multimodal
+        )
+        # Tokens in the vision and audio vocabularies, such as <end_of_image>
+        # and <end_of_audio>, are embedded by their own embedder rather than
+        # the text table, as in Transformers. Soft tokens are overwritten by
+        # the encoder outputs afterwards.
+        for embedder in (self.embed_vision, self.embed_audio):
+            if isinstance(embedder, StageMissingLayer):
+                continue
+            offset, size = embedder.vocab_offset, embedder.vocab_size
+            hard_ids = torch.arange(offset, offset + size, device=input_ids.device)
+            table = embedder(input_ids=hard_ids).to(inputs_embeds.dtype)
+            is_hard = (input_ids >= offset) & (input_ids < offset + size)
+            hard_embeds = table[(input_ids - offset).clamp(0, size - 1)]
+            inputs_embeds = torch.where(
+                is_hard.unsqueeze(-1), hard_embeds, inputs_embeds
+            )
+        return inputs_embeds
 
     def embed_input_ids(
         self,
