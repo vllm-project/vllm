@@ -17,7 +17,6 @@ from vllm.logprobs import Logprob
 PPL_TOL = 0.01
 
 
-@torch.inference_mode()
 def vqa_ppl_test(
     hf_runner,
     vllm_runner,
@@ -144,13 +143,19 @@ def vqa_ppl_test(
 
     # Accelerate the PPL test by setting the Transformers PPL score to a
     # constant, if provided in model_info.
+    # Scope inference_mode to the in-process HF forward pass so vllm_runner
+    # does not fork EngineCore with inference_mode enabled (which would create
+    # model weights as inference tensors lacking version counters).
     if model_info.hf_ppl is None:
-        with hf_runner(
-            model_info.name,
-            dtype=ci_envs.VLLM_CI_HF_DTYPE or model_info.hf_dtype,
-            trust_remote_code=model_info.trust_remote_code,
-            auto_cls=AutoModelForImageTextToText,
-        ) as hf_model:
+        with (
+            torch.inference_mode(),
+            hf_runner(
+                model_info.name,
+                dtype=ci_envs.VLLM_CI_HF_DTYPE or model_info.hf_dtype,
+                trust_remote_code=model_info.trust_remote_code,
+                auto_cls=AutoModelForImageTextToText,
+            ) as hf_model,
+        ):
             nll_sum = torch.tensor(0.0, dtype=torch.float32, device="cpu")
             n_tokens = 0
 
