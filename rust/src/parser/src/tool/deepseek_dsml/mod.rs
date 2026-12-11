@@ -9,7 +9,7 @@ use winnow::token::{rest, take_until};
 
 use super::parameters::ToolSchemas;
 use super::utils::{
-    Attributed, AttributedExt, Marker, MarkerScanState, SpecialToken,
+    Attributed, AttributedExt, Marker, MarkerScanState, MarkerToken,
     parse_buffered_event_attributed, safe_text_len, safe_text_len_mul, take_until_marker,
 };
 use super::{JsonStyle, OpenToolCall, Result, ToolParserError, ToolParserOutput};
@@ -88,7 +88,7 @@ struct DsmlMarkers {
 impl DsmlMarkers {
     /// Resolve `tokens` against the `｜DSML｜` token of `tokenizer`.
     fn new(tokens: DsmlTokens, tokenizer: &dyn Tokenizer) -> Self {
-        let dsml = tokenizer.token_to_id(DSML).map(|id| SpecialToken {
+        let dsml = tokenizer.token_to_id(DSML).map(|id| MarkerToken {
             text: DSML.to_string(),
             id,
         });
@@ -98,7 +98,7 @@ impl DsmlMarkers {
             };
             let (before, after) =
                 spelling.split_once(DSML).expect("every DSML marker contains `｜DSML｜`");
-            Marker::text(before).then_special(dsml).then_text(after)
+            Marker::text(before).then_token(dsml).then_text(after)
         };
         Self {
             tool_calls_start: marker(tokens.tool_calls_start),

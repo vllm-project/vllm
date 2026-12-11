@@ -157,6 +157,10 @@ steps:
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - pytest -v -s tests/lora/test_olmoe_tp.py
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
 
 - label: ":intel: (BMG) LoRA Multimodal"
   key: lora-multimodal

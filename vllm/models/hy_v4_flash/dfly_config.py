@@ -11,6 +11,7 @@ from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 class HYV4FlashDFlySpeculatorConfig(HYV4DFlySpeculatorConfig):
     target_model_type = "hy_v4_flash"
+    supports_adaptive_verification = True
 
     @classmethod
     def verify_target_parallel_config(cls, spec):

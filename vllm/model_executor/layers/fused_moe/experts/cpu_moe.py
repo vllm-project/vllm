@@ -661,6 +661,38 @@ def prepare_mxfp4_moe_layer_for_cpu(
 class CPUExpertsMxfp4(mk.FusedMoEExpertsModular):
     """CPU MXFP4 W4A16 modular MoE experts."""
 
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        packed_w13, packed_w2, packed_w13_scale, packed_w2_scale = (
+            prepare_mxfp4_moe_layer_for_cpu(
+                w13_weight.data,
+                w2_weight.data,
+                w13_weight_scale.data,
+                w2_weight_scale.data,
+            )
+        )
+        if w13_bias is not None:
+            w13_bias = w13_bias.data.to(torch.float32)
+        if w2_bias is not None:
+            w2_bias = w2_bias.data.to(torch.float32)
+        return (
+            packed_w13,
+            packed_w2,
+            packed_w13_scale,
+            packed_w2_scale,
+            w13_bias,
+            w2_bias,
+        )
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -1637,6 +1669,20 @@ class ZenCPUExpertsInt8(mk.FusedMoEExpertsModular):
 
     def supports_expert_map(self) -> bool:
         return False
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """ZenDNN reorders the experts in place and needs room for an N * 4 byte
+        compensation row after each one; without that slack it falls back to
+        duplicating every expert."""
+        if not has_zentorch_op(["zentorch_preprocess_weights"]):
+            return
+
+        for name in ("w13_weight", "w2_weight"):
+            weight = getattr(layer, name).data
+            padded = torch.ops.zentorch.zentorch_preprocess_weights(weight)
+            # The op hands back its input when the weight is not eligible.
+            if padded.data_ptr() != weight.data_ptr():
+                replace_parameter(layer, name, padded)
 
     def workspace_shapes(
         self,
