@@ -88,6 +88,12 @@ class AttentionConfig:
     (gfx950, bf16 models): it quantizes Q/K/V to FP8 per tensor at runtime and
     falls back to ROCM_AITER_FA for inputs the FlyDSL kernel cannot take."""
 
+    flashinfer_mla_decode_backend: Literal["auto", "cute-dsl"] = "auto"
+    """Decode kernel for FLASHINFER_MLA. "auto" preserves automatic selection;
+    "cute-dsl" explicitly selects FlashInfer's CuTe DSL kernel. Hardware and
+    tensor-shape support are validated by FlashInfer. Native decode context
+    parallelism always uses CuTe DSL, regardless of this setting."""
+
     use_prefill_query_quantization: bool = False
     """If set, quantize query for attention in prefill. On ROCM_AITER_FA
     (gfx942 and gfx950, FP8 KV cache) this applies to the full-attention
