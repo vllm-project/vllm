@@ -56,6 +56,14 @@ vllm serve gpt2 \
      --pipeline-parallel-size 2
 ```
 
+## Pipeline transport on ROCm
+
+Set `VLLM_PP_TRANSPORT=mori_io` to send pipeline intermediate tensors with
+[MoRI-IO](https://github.com/ROCm/mori) (requires ROCm and MoRI): over xGMI on
+one node, over RDMA across nodes. Each pipeline boundary reserves three slots
+sized for the largest intermediate tensors on both stages; reducing
+`--max-num-batched-tokens` reduces this memory.
+
 ## Multi-node deployment
 
 If a single node lacks sufficient GPUs to hold the model, deploy vLLM across multiple nodes. Ensure that every node provides an identical execution environment, including the model path and Python packages. Using container images is recommended because they provide a convenient way to keep environments consistent and to hide host heterogeneity.

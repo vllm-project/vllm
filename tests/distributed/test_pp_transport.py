@@ -6,7 +6,9 @@ rank), with varying sizes and stages that take turns lagging behind, the last
 stage's broadcast reaches every other stage intact (CUDA), and every rank makes
 the same transport choice when one rank cannot set it up. A receiving stage that
 pads the batch differently re-splits each TP rank's sequence-parallel rows, and
-both transports carry sequence-parallel and whole tensors side by side.
+both transports carry sequence-parallel and whole tensors side by side. The
+MoRI-IO transport (ROCm) carries the same chains, and a setup failure on one TP
+chain fails every chain.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -41,8 +43,10 @@ from vllm.distributed.pp_transport.copy_engine import (
     CopyEngineTransport,
     CopyEngineUnavailable,
 )
+from vllm.distributed.pp_transport.mori_io import MoriIOTransport
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.import_utils import has_mori
 
 from ..utils import (
     VLLM_PATH,
@@ -148,6 +152,8 @@ class PPTransportWorker:
             chain: PPTransport
             if transport == "nccl":
                 chain = NcclTransport(pp_group, specs)
+            elif transport == "mori_io":
+                chain = MoriIOTransport(pp_group, persistent, specs)
             else:
                 engines = CopyEngineTransport(
                     _config(tp_size), pp_group, persistent, specs, BROADCASTS
@@ -327,6 +333,45 @@ class PPTransportWorker:
         finally:
             self._teardown()
 
+    def run_mori_one_chain_failing(
+        self,
+        pp_size: int,
+        port: int,
+        tp_size: int = 1,
+        transport: str = "mori_io",  # Read by `_run_scenario`.
+    ) -> None:
+        """Rank 0 cannot open its MoRI-IO session: every rank raises, on the
+        other TP chain too."""
+        if self.rank >= pp_size * tp_size:
+            return
+        pp_group = self._init(pp_size, port, tp_size)
+        import mori.io
+
+        create_session = mori.io.IOEngine.create_session
+        try:
+            if self.rank == 0:
+
+                def fail(*args, **kwargs):
+                    raise RuntimeError("injected session failure")
+
+                mori.io.IOEngine.create_session = fail
+            persistent = None
+            if not pp_group.is_first_rank:
+                persistent = IntermediateTensors(
+                    {
+                        k: torch.zeros(
+                            MAX_ROWS, WIDTH, dtype=torch.bfloat16, device="cuda"
+                        )
+                        for k in KEYS
+                    }
+                )
+            specs = intermediate_tensor_specs(persistent, frozenset())
+            with pytest.raises(RuntimeError, match="injected session failure"):
+                MoriIOTransport(pp_group, persistent, specs)
+        finally:
+            mori.io.IOEngine.create_session = create_session
+            self._teardown()
+
 
 class _WorkerPool:
     """This file's shared Ray cluster: one worker per GPU, started lazily so
@@ -397,7 +442,9 @@ def _run_scenario(
     method: str, pp_size: int, tp_size: int = 1, copy_engines: bool = True, **kwargs
 ) -> None:
     # NVML / amdsmi, not CUDA: the test process must not initialize CUDA.
-    if current_platform.is_rocm():
+    if kwargs.get("transport") == "mori_io":
+        supported = current_platform.is_rocm() and has_mori()
+    elif current_platform.is_rocm():
         from vllm.platforms.rocm import on_gfx950
 
         supported = on_gfx950()
@@ -406,7 +453,8 @@ def _run_scenario(
     gpus = list(range(pp_size * tp_size))
     if copy_engines and not (supported and current_platform.is_fully_connected(gpus)):
         pytest.skip(
-            "copy engines need NVLink-connected CUDA GPUs or xGMI-connected gfx950"
+            "PP transport needs NVLink-connected CUDA GPUs or xGMI-connected "
+            "gfx950, or MoRI on xGMI-connected ROCm GPUs"
         )
     port = get_open_port()
     refs = [
@@ -472,3 +520,23 @@ def test_copy_engine_fabric_pp4():
 @_multi_gpu(num_gpus=2)
 def test_copy_received_resplits_sequence_parallel_rows():
     _run_scenario("run_copy_received", 1, tp_size=2, copy_engines=False)
+
+
+@_multi_gpu(num_gpus=2)
+def test_mori_io_pp2():
+    _run_scenario("run_chain", 2, transport="mori_io")
+
+
+@_multi_gpu(num_gpus=4)
+def test_mori_io_pp4():
+    _run_scenario("run_chain", 4, transport="mori_io")
+
+
+@_multi_gpu(num_gpus=4)
+def test_mori_io_tp2_pp2():
+    _run_scenario("run_chain", 2, tp_size=2, transport="mori_io")
+
+
+@_multi_gpu(num_gpus=4)
+def test_mori_io_one_tp_chain_failing_setup_fails_every_chain():
+    _run_scenario("run_mori_one_chain_failing", 2, tp_size=2, transport="mori_io")
