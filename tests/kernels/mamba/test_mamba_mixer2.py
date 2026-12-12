@@ -338,9 +338,7 @@ def test_mamba_mixer2_decode_respects_time_step_limit(
 
     assert captured["dt_softplus"] is expect_softplus
     if expect_softplus:
-        torch.testing.assert_close(
-            captured["dt"], raw_dt[:, :, None].expand(-1, -1, 4)
-        )
+        torch.testing.assert_close(captured["dt"], raw_dt[:, :, None].expand(-1, -1, 4))
         torch.testing.assert_close(
             captured["dt_bias"], mixer.dt_bias[:, None].expand(-1, 4)
         )

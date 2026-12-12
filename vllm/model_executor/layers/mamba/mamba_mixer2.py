@@ -103,13 +103,9 @@ def _normalize_time_step_limit(
     if time_step_limit is None:
         return _DEFAULT_TIME_STEP_LIMIT
     if len(time_step_limit) != 2:
-        raise ValueError(
-            f"time_step_limit must have length 2, got {time_step_limit!r}"
-        )
+        raise ValueError(f"time_step_limit must have length 2, got {time_step_limit!r}")
     dt_min = 0.0 if time_step_limit[0] is None else float(time_step_limit[0])
-    dt_max = (
-        float("inf") if time_step_limit[1] is None else float(time_step_limit[1])
-    )
+    dt_max = float("inf") if time_step_limit[1] is None else float(time_step_limit[1])
     if math.isnan(dt_min) or math.isnan(dt_max) or dt_min > dt_max:
         raise ValueError(
             f"Invalid time_step_limit: ({dt_min}, {dt_max}); "
@@ -553,10 +549,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.D = nn.Parameter(torch.ones(num_heads // self.tp_size))
         self.dt_bias = nn.Parameter(torch.ones(num_heads // self.tp_size))
         self.time_step_limit = _normalize_time_step_limit(time_step_limit)
-        self.has_time_step_limit = (
-            self.time_step_limit[0] > 0.0
-            or self.time_step_limit[1] < float("inf")
-        )
+        self.has_time_step_limit = self.time_step_limit[
+            0
+        ] > 0.0 or self.time_step_limit[1] < float("inf")
         # Non-persistent zero bias used during decode when dt_bias, softplus,
         # and time_step_limit clamping are applied before the recurrent kernel.
         self.register_buffer(
