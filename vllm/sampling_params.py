@@ -8,7 +8,7 @@ import math
 from dataclasses import field
 from enum import Enum, IntEnum
 from functools import cached_property
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import msgspec
 import numpy as np
@@ -93,6 +93,28 @@ def validate_thinking_token_budget(value: int | float | bool | None) -> int | No
 ThinkingTokenBudget = Annotated[
     int | None,
     BeforeValidator(validate_thinking_token_budget),
+]
+
+ThinkingBudgetModeValue = Literal["per_block", "total"]
+_VALID_THINKING_BUDGET_MODES = ("per_block", "total")
+
+
+def validate_thinking_budget_mode(value: str | None) -> ThinkingBudgetModeValue:
+    """Validate `thinking_budget_mode`; default to `'per_block'` if unset."""
+    if value is None:
+        return "per_block"
+    if not isinstance(value, str) or value not in _VALID_THINKING_BUDGET_MODES:
+        raise VLLMValidationError(
+            "`thinking_budget_mode` must be 'per_block' or 'total'.",
+            parameter="thinking_budget_mode",
+            value=value,
+        )
+    return value  # type: ignore[return-value]
+
+
+ThinkingBudgetMode = Annotated[
+    ThinkingBudgetModeValue,
+    BeforeValidator(validate_thinking_budget_mode),
 ]
 
 
@@ -439,6 +461,11 @@ class SamplingParams(
     skip_reading_prefix_cache: bool | None = None
     thinking_token_budget: int | None = None
     """Maximum number of tokens allowed for thinking operations."""
+    thinking_budget_mode: ThinkingBudgetModeValue = "per_block"
+    """How `thinking_token_budget` is enforced across reasoning blocks:
+    `'per_block'` (default) applies the budget independently to each reasoning
+    block; `'total'` enforces a single cumulative budget across all reasoning
+    blocks in an output choice."""
 
     repetition_detection: RepetitionDetectionParams | None = None
     """Parameters for detecting repetitive N-gram patterns in output tokens.
@@ -477,6 +504,7 @@ class SamplingParams(
         stop_token_ids: list[int] | None = None,
         bad_words: list[str] | None = None,
         thinking_token_budget: int | None = None,
+        thinking_budget_mode: ThinkingBudgetModeValue | None = "per_block",
         include_stop_str_in_output: bool = False,
         ignore_eos: bool = False,
         max_tokens: int | None = 16,
@@ -545,6 +573,9 @@ class SamplingParams(
             stop_token_ids=stop_token_ids,
             bad_words=bad_words,
             thinking_token_budget=thinking_token_budget,
+            thinking_budget_mode="per_block"
+            if thinking_budget_mode is None
+            else thinking_budget_mode,
             include_stop_str_in_output=include_stop_str_in_output,
             ignore_eos=ignore_eos,
             max_tokens=max_tokens,
@@ -585,6 +616,9 @@ class SamplingParams(
 
         self.thinking_token_budget = validate_thinking_token_budget(
             self.thinking_token_budget
+        )
+        self.thinking_budget_mode = validate_thinking_budget_mode(
+            self.thinking_budget_mode
         )
 
         if self.stop is None:
@@ -1467,6 +1501,7 @@ class SamplingParams(
             f"stop_token_ids={self.stop_token_ids}, "
             f"bad_words={self.bad_words}, "
             f"thinking_token_budget={self.thinking_token_budget}, "
+            f"thinking_budget_mode={self.thinking_budget_mode!r}, "
             f"include_stop_str_in_output={self.include_stop_str_in_output}, "
             f"ignore_eos={self.ignore_eos}, "
             f"max_tokens={self.max_tokens}, "

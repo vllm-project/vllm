@@ -39,6 +39,7 @@ from vllm.sampling_params import (
     RequestOutputKind,
     SamplingParams,
     StructuredOutputsParams,
+    ThinkingBudgetMode,
     ThinkingTokenBudget,
 )
 from vllm.utils import random_uuid
@@ -290,6 +291,15 @@ class CompletionRequest(OpenAIBaseModel):
             "-1 means unlimited (treated as unset)."
         ),
     )
+    thinking_budget_mode: ThinkingBudgetMode = Field(
+        default="per_block",
+        description=(
+            "How `thinking_token_budget` is enforced across reasoning blocks: "
+            "'per_block' (default) applies the budget independently to each "
+            "block; 'total' enforces a cumulative budget across all reasoning "
+            "blocks in an output choice."
+        ),
+    )
 
     stream_interval: Annotated[int, Field(ge=1, le=_INT64_MAX)] | None = Field(
         default=None,
@@ -439,6 +449,7 @@ class CompletionRequest(OpenAIBaseModel):
             skip_clone=True,  # Created fresh per request, safe to skip clone
             repetition_detection=self.repetition_detection,
             thinking_token_budget=self.thinking_token_budget,
+            thinking_budget_mode=self.thinking_budget_mode,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
         )
 

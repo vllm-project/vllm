@@ -80,9 +80,12 @@ class CPUThinkingBudgetState:
 
         self.thinking_token_budget = np.full(self.max_num_reqs, -1, dtype=np.int32)
         self.use_thinking_budget = np.zeros(self.max_num_reqs, dtype=bool)
+        self.use_cumulative_budget = np.zeros(self.max_num_reqs, dtype=bool)
         self.cached_last_start = np.full(self.max_num_reqs, -1, dtype=np.int32)
         self.cached_last_end = np.full(self.max_num_reqs, -1, dtype=np.int32)
         self.cached_scan_pos = np.zeros(self.max_num_reqs, dtype=np.int32)
+        self.cached_closed_tokens = np.zeros(self.max_num_reqs, dtype=np.int32)
+        self.cached_open_start = np.full(self.max_num_reqs, -1, dtype=np.int32)
         self.reasoning_start_token_ids = tuple(start_ids)
         self.natural_reasoning_end_token_ids = tuple(natural_end_ids)
         self.reasoning_end_token_ids = tuple(end_ids)
@@ -93,6 +96,9 @@ class CPUThinkingBudgetState:
         budget = sampling_params.thinking_token_budget
         use_thinking_budget = budget is not None
         self.use_thinking_budget[req_idx] = use_thinking_budget
+        self.use_cumulative_budget[req_idx] = (
+            use_thinking_budget and sampling_params.thinking_budget_mode == "total"
+        )
         if budget is None:
             budget = -1
         else:
@@ -100,6 +106,8 @@ class CPUThinkingBudgetState:
             self.cached_last_start[req_idx] = -1
             self.cached_last_end[req_idx] = -1
             self.cached_scan_pos[req_idx] = 0
+            self.cached_closed_tokens[req_idx] = 0
+            self.cached_open_start[req_idx] = -1
         self.thinking_token_budget[req_idx] = budget
         return use_thinking_budget
 
@@ -116,9 +124,75 @@ class CPUThinkingBudgetState:
                 current = offset + pos
         return current
 
+    def _advance_cumulative_state(
+        self,
+        tokens: list[int],
+        offset: int,
+        start_idx: int,
+        end_idx: int,
+        open_start: int,
+        closed_tokens: int,
+    ) -> tuple[int, int]:
+        start_list = list(self.reasoning_start_token_ids)
+        start_len = len(start_list)
+        nat_end_list = list(self.natural_reasoning_end_token_ids)
+        nat_end_len = len(nat_end_list)
+        for i in range(start_idx, end_idx):
+            if open_start < 0:
+                s = i - start_len + 1
+                if s >= 0 and tokens[s - offset : i - offset + 1] == start_list:
+                    open_start = i + 1
+            else:
+                e = i - nat_end_len + 1
+                if (
+                    e >= open_start
+                    and tokens[e - offset : i - offset + 1] == nat_end_list
+                ):
+                    closed_tokens += e - open_start
+                    open_start = -1
+        return open_start, closed_tokens
+
     def _update_committed_cache(self, req_idx: int) -> int:
         total_len = int(self.req_states.total_len[req_idx])
         scan_pos = int(self.cached_scan_pos[req_idx])
+        if self.use_cumulative_budget[req_idx]:
+            closed_tokens = int(self.cached_closed_tokens[req_idx])
+            open_start = int(self.cached_open_start[req_idx])
+            if scan_pos > total_len:
+                scan_pos = 0
+                closed_tokens = 0
+                open_start = -1
+            if scan_pos == 0 and closed_tokens == 0 and open_start < 0:
+                p_len = min(int(self.req_states.prompt_len_np[req_idx]), total_len)
+                prompt_tokens = self.req_states.all_token_ids[req_idx, :p_len].tolist()
+                p_last_start = self._last_match(
+                    prompt_tokens, self.reasoning_start_token_ids, 0, -1
+                )
+                p_last_end = self._last_match(
+                    prompt_tokens, self.natural_reasoning_end_token_ids, 0, -1
+                )
+                if p_last_start >= 0 and p_last_start > p_last_end:
+                    open_start = p_last_start + len(self.reasoning_start_token_ids)
+                else:
+                    open_start = -1
+                scan_pos = p_len
+            if scan_pos < total_len:
+                max_marker = max(
+                    len(self.reasoning_start_token_ids),
+                    len(self.natural_reasoning_end_token_ids),
+                )
+                slice_start = max(0, scan_pos - (max_marker - 1))
+                tokens = self.req_states.all_token_ids[
+                    req_idx, slice_start:total_len
+                ].tolist()
+                open_start, closed_tokens = self._advance_cumulative_state(
+                    tokens, slice_start, scan_pos, total_len, open_start, closed_tokens
+                )
+            self.cached_closed_tokens[req_idx] = closed_tokens
+            self.cached_open_start[req_idx] = open_start
+            self.cached_scan_pos[req_idx] = total_len
+            return total_len
+
         if scan_pos > total_len:
             scan_pos = 0
             self.cached_last_start[req_idx] = -1
@@ -176,6 +250,59 @@ class CPUThinkingBudgetState:
                 req_idx, tail_start:total_len
             ].tolist()
             tokens.extend(ctx.input_ids[first_row + 1 : row + 1].tolist())
+
+            if self.use_cumulative_budget[req_idx]:
+                effective_len = total_len + local_pos
+                open_start, closed_tokens = self._advance_cumulative_state(
+                    tokens,
+                    tail_start,
+                    total_len,
+                    effective_len,
+                    int(self.cached_open_start[req_idx]),
+                    int(self.cached_closed_tokens[req_idx]),
+                )
+                budget = int(self.thinking_token_budget[req_idx])
+                if open_start >= 0:
+                    cumulative = closed_tokens + max(0, effective_len - open_start)
+                    if cumulative < budget:
+                        continue
+                    end_prefix_len = 0
+                    max_p = min(
+                        len(tokens),
+                        len(self.reasoning_end_token_ids) - 1,
+                        effective_len - open_start,
+                    )
+                    for prefix_len in range(1, max_p + 1):
+                        if tokens[-prefix_len:] == list(
+                            self.reasoning_end_token_ids[:prefix_len]
+                        ):
+                            end_prefix_len = prefix_len
+                    force_tok = self.reasoning_end_token_ids[end_prefix_len]
+                    if (
+                        0 <= force_tok < logits.shape[1]
+                        and logits[row, force_tok] > -torch.inf
+                    ):
+                        logits[row, force_tok] = 1.0e9
+                elif closed_tokens >= budget:
+                    prefix_len = len(self.reasoning_start_token_ids) - 1
+                    if prefix_len == 0 or (
+                        len(tokens) >= prefix_len
+                        and tokens[-prefix_len:]
+                        == list(self.reasoning_start_token_ids[:prefix_len])
+                    ):
+                        ban_tok = self.reasoning_start_token_ids[-1]
+                        row_logits = logits[row]
+                        if (
+                            0 <= ban_tok < row_logits.shape[0]
+                            and row_logits[ban_tok] > -torch.inf
+                        ):
+                            has_alt = bool(
+                                torch.any(row_logits[:ban_tok] > -torch.inf)
+                                or torch.any(row_logits[ban_tok + 1 :] > -torch.inf)
+                            )
+                            if has_alt:
+                                row_logits[ban_tok] = -torch.inf
+                continue
 
             last_start = self._last_match(
                 tokens,

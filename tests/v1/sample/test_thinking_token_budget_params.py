@@ -4,7 +4,11 @@
 import pytest
 
 from vllm.exceptions import VLLMValidationError
-from vllm.sampling_params import SamplingParams, validate_thinking_token_budget
+from vllm.sampling_params import (
+    SamplingParams,
+    validate_thinking_budget_mode,
+    validate_thinking_token_budget,
+)
 
 
 @pytest.mark.parametrize(
@@ -35,3 +39,48 @@ def test_validate_thinking_token_budget_rejects_invalid(invalid_budget):
 def test_thinking_budget_invalid_budget_rejected(invalid_budget):
     with pytest.raises(VLLMValidationError, match="thinking_token_budget"):
         SamplingParams(thinking_token_budget=invalid_budget)
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (None, "per_block"),
+        ("per_block", "per_block"),
+        ("total", "total"),
+    ],
+)
+def test_validate_thinking_budget_mode(raw_value, expected):
+    assert validate_thinking_budget_mode(raw_value) == expected
+
+
+@pytest.mark.parametrize("invalid_mode", ["cumulative", "block", "", 0, True])
+def test_validate_thinking_budget_mode_rejects_invalid(invalid_mode):
+    with pytest.raises(VLLMValidationError, match="thinking_budget_mode"):
+        validate_thinking_budget_mode(invalid_mode)
+
+
+def test_sampling_params_thinking_budget_mode_defaults_and_roundtrip():
+    import msgspec
+
+    default_params = SamplingParams()
+    assert default_params.thinking_budget_mode == "per_block"
+
+    total_params = SamplingParams(
+        thinking_token_budget=16,
+        thinking_budget_mode="total",
+    )
+    assert total_params.thinking_budget_mode == "total"
+
+    encoded = msgspec.msgpack.encode(total_params)
+    decoded = msgspec.msgpack.decode(encoded, type=SamplingParams)
+    assert decoded.thinking_token_budget == 16
+    assert decoded.thinking_budget_mode == "total"
+
+    from_opt = SamplingParams.from_optional(
+        thinking_token_budget=16,
+        thinking_budget_mode="total",
+    )
+    assert from_opt.thinking_budget_mode == "total"
+
+    with pytest.raises(VLLMValidationError, match="thinking_budget_mode"):
+        SamplingParams(thinking_token_budget=16, thinking_budget_mode="invalid")

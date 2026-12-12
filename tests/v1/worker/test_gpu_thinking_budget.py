@@ -313,3 +313,98 @@ def test_v2_thinking_budget_continues_end_prefix_from_prompt():
 
     assert out[0, END_B] == pytest.approx(1.0e9)
     assert out[0, END_A] == 0
+
+
+def test_v2_thinking_budget_total_mode_carries_across_natural_close():
+    """Issue #70700: budget=16 with 10 tokens before natural close leaves 6."""
+    tokens = [1, START, *range(10, 20), END, 20, START, 30, 31, 32, 33, 34]
+    req_states = _make_req_states(tokens, prompt_len=1)
+    state = ThinkingBudgetState(req_states, MockReasoningConfig())
+    state.add_request(
+        3, SamplingParams(thinking_token_budget=16, thinking_budget_mode="total")
+    )
+    state.apply_staged_writes()
+
+    # 10 + 5 = 15 < 16: not yet exhausted.
+    out = _apply(state, torch.zeros((1, VOCAB_SIZE), device=DEVICE), [34], [0])
+    assert torch.all(out == 0)
+
+    # 10 + 6 = 16 >= 16: force END.
+    req_states.all_token_ids.stage_write(3, len(tokens), [35])
+    req_states.total_len.stage_write_elem(3, len(tokens) + 1)
+    req_states.apply_staged_writes()
+    out = _apply(state, torch.zeros((1, VOCAB_SIZE), device=DEVICE), [35], [0])
+    assert out[0, END] == pytest.approx(1.0e9)
+
+    # Close and emit answer token: exhausted outside reasoning -> prevent reopen.
+    req_states.all_token_ids.stage_write(3, len(tokens) + 1, [END, 40])
+    req_states.total_len.stage_write_elem(3, len(tokens) + 3)
+    req_states.apply_staged_writes()
+    out = _apply(state, torch.zeros((1, VOCAB_SIZE), device=DEVICE), [40], [0])
+    assert out[0, START] == -float("inf")
+    assert out[0, 41] == 0
+
+
+def test_v2_thinking_budget_total_mode_speculative_rollback():
+    """Rejected speculative drafts must not consume remaining cumulative budget."""
+    committed = [1, START, *range(10, 20), END, 20]
+    req_states = _make_req_states(committed, prompt_len=1)
+    state = ThinkingBudgetState(req_states, MockReasoningConfig())
+    state.add_request(
+        3, SamplingParams(thinking_token_budget=16, thinking_budget_mode="total")
+    )
+    state.apply_staged_writes()
+
+    draft_inputs = [20, START, 30, 31, 32, 33, 34, 35, END]
+    out = _apply(
+        state,
+        torch.zeros((len(draft_inputs), VOCAB_SIZE), device=DEVICE),
+        draft_inputs,
+        list(range(len(draft_inputs))),
+    )
+    assert torch.all(out[:7] == 0)
+    assert out[7, END] == pytest.approx(1.0e9)
+    assert out[8, START] == -float("inf")
+    assert state.cached_closed_tokens[3].item() == 10
+    assert state.cached_open_start[3].item() == -1
+
+    # Reject all drafts; commit a non-thinking token + new block of 5 tokens.
+    next_tokens = [21, START, 50, 51, 52, 53, 54]
+    req_states.all_token_ids.stage_write(3, len(committed), next_tokens)
+    req_states.total_len.stage_write_elem(3, len(committed) + len(next_tokens))
+    req_states.apply_staged_writes()
+    out2 = _apply(state, torch.zeros((1, VOCAB_SIZE), device=DEVICE), [54], [0])
+    assert torch.all(out2 == 0)
+
+
+def test_v2_thinking_budget_total_mode_preserves_structured_output_masks():
+    """In total mode, masked END stays masked and sole-legal START stays legal."""
+    req_states = _make_req_states([1, START, 10, 11, 12], prompt_len=1)
+    state = ThinkingBudgetState(req_states, MockReasoningConfig())
+    state.add_request(
+        3, SamplingParams(thinking_token_budget=3, thinking_budget_mode="total")
+    )
+    state.apply_staged_writes()
+
+    logits = torch.zeros((1, VOCAB_SIZE), device=DEVICE)
+    logits[0, END] = -float("inf")
+    out = _apply(state, logits, [12], [0])
+    assert out[0, END] == -float("inf")
+
+    # Close reasoning; START is sole legal token -> must not become all -inf.
+    req_states.all_token_ids.stage_write(3, 5, [END, 20])
+    req_states.total_len.stage_write_elem(3, 7)
+    req_states.apply_staged_writes()
+
+    only_start = torch.full((1, VOCAB_SIZE), -float("inf"), device=DEVICE)
+    only_start[0, START] = 2.0
+    out2 = _apply(state, only_start, [20], [0])
+    assert out2[0, START] == pytest.approx(2.0)
+
+    # With another legal token, START is masked out.
+    with_alt = torch.full((1, VOCAB_SIZE), -float("inf"), device=DEVICE)
+    with_alt[0, START] = 2.0
+    with_alt[0, 42] = 1.0
+    out3 = _apply(state, with_alt, [20], [0])
+    assert out3[0, START] == -float("inf")
+    assert out3[0, 42] == pytest.approx(1.0)

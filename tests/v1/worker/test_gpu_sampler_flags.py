@@ -133,6 +133,18 @@ def test_draft_temperature_scale_preserves_target_and_reused_slots(
         pytest.param(
             SamplingParams(thinking_token_budget=3), True, True, id="thinking-budget"
         ),
+        pytest.param(
+            SamplingParams(thinking_token_budget=3, thinking_budget_mode="total"),
+            True,
+            True,
+            id="thinking-budget-total",
+        ),
+        pytest.param(
+            SamplingParams(thinking_budget_mode="total"),
+            False,
+            False,
+            id="thinking-budget-mode-without-budget",
+        ),
         pytest.param(SamplingParams(logit_bias={1: 1.0}), True, True, id="logit-bias"),
         pytest.param(SamplingParams(frequency_penalty=0.1), True, True, id="penalty"),
         pytest.param(
