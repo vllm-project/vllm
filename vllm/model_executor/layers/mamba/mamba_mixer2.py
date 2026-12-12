@@ -555,7 +555,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             # (ModelWeightParameter which extends BasevLLMParameter)
             for attr_name in ("weight", "weight_scale", "input_scale"):
                 param = getattr(self.in_proj, attr_name, None)
-                if param is not None:
+                if param is not None and param.ndim > 0:
                     if isinstance(param, BasevLLMParameter):
                         param.weight_loader = mamba_loader
                     else:

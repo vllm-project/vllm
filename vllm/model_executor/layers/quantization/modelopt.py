@@ -83,6 +83,10 @@ from vllm.model_executor.layers.quantization.base_config import (
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+from vllm.model_executor.layers.quantization.modelopt_prq import (
+    PRQ_QUANT_ALGOS,
+    prq_recipe,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     trtllm_nvfp4_hidden_alignment,
 )
@@ -2090,6 +2094,9 @@ class ModelOptInt8PbWoMoEMethod(FusedMoEMethodBase):
         )
 
 
+# ModelOpt quantization configuration classes.
+
+
 class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
     """Config class for ModelOpt MIXED_PRECISION.
 
@@ -2113,6 +2120,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         super().__init__(exclude_modules)
         self.kv_cache_quant_method = kv_cache_quant_method
         self.quantized_layers = quantized_layers
+        # Skips the per-layer mixed-format scan when no layer is PRQ.
+        self.has_prq = False
         for prefix, recipe in quantized_layers.items():
             codec = recipe.get("quant_algo", "").lower()
             if codec in B12X_BLOCK_CODECS and any(
@@ -2134,6 +2143,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 raise ValueError(
                     f"unsupported weight_scale_encoding for {prefix}: {recipe}"
                 )
+            if codec.upper() in PRQ_QUANT_ALGOS:
+                prq_recipe(recipe, prefix)
+                self.has_prq = True
         self.fp8_config = fp8_config
         self.nvfp4_config = nvfp4_config
         self.w4a16_nvfp4_config = w4a16_nvfp4_config
@@ -2309,7 +2321,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         *None* if the prefix is not found."""
         return self._resolve_layer_field(prefix, "quant_algo")
 
-    def _resolve_layer_field(self, prefix: str, field: str) -> Any:
+    def _resolve_layer_field(self, prefix: str, field: str, default: Any = None) -> Any:
         """Look up a `quantized_layers` field for a vLLM-side layer prefix.
 
         Tries three strategies in order:
@@ -2319,11 +2331,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
            `prefix + "."`).
 
         Returns the field's value (upper-cased if a string), or *None* if the
-        prefix is not found or its entry lacks the field.
+        prefix is not found. An entry that lacks the field gives *default*, so
+        fused shards that omit a defaulted field match shards that state it.
         """
 
         def value(info: dict[str, Any]) -> Any:
-            v = info.get(field)
+            v = info.get(field, default)
             return v.upper() if isinstance(v, str) else v
 
         # 1. Direct lookup
@@ -2359,10 +2372,19 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         # RoutedExperts expert prefix is e.g. "...moe.experts", while ModelOpt's
         # quantized_layers entries use "...moe.gate_proj" / "...moe.up_proj".
         if prefix.endswith(".experts"):
-            parent_dot = prefix.rsplit(".experts", 1)[0] + "."
-            for key, info in self.quantized_layers.items():
-                if key.startswith(parent_dot):
-                    return value(info)
+            parent = prefix.rsplit(".experts", 1)[0]
+            for c in self._quantized_layer_prefix_candidates(parent):
+                for p in (
+                    "gate_proj",
+                    "up_proj",
+                    "down_proj",
+                    "gate_up_proj",
+                    "w1",
+                    "w2",
+                    "w3",
+                ):
+                    if (key := f"{c}.{p}") in self.quantized_layers:
+                        return value(self.quantized_layers[key])
 
         # 4. Parent-prefix fallback for fused projections whose config lists
         # shard names instead of vLLM's packed module name.
@@ -2454,6 +2476,16 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         quant_algo = self._resolve_quant_algo(prefix)
         if isinstance(layer, RoutedExperts):
             _reject_w8a16_fp8_moe(quant_algo, prefix)
+
+        if self.has_prq:
+            from .modelopt_prq import get_prq_quant_method
+
+            if (
+                prq_method := get_prq_quant_method(self, layer, prefix, quant_algo)
+            ) is not None:
+                return prq_method
+            if quant_algo in PRQ_QUANT_ALGOS and isinstance(layer, RoutedExperts):
+                quant_algo = None
 
         if quant_algo is not None and quant_algo.lower() in B12X_BLOCK_CODECS:
             from .modelopt_block_quant import (
