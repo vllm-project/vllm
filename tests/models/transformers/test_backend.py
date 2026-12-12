@@ -25,6 +25,7 @@ from transformers import (
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4GroupedLinear
 
 from vllm.compilation.counter import compilation_counter
 from vllm.config import (
@@ -55,7 +56,11 @@ from vllm.model_executor.models.transformers.causal import (
 from vllm.model_executor.models.transformers.fusers import AttentionFuser
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
-from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
+from vllm.model_executor.models.transformers.utils import (
+    infer_dynamic_arg_dims,
+    recursive_replace_linear,
+    replace_linear_class,
+)
 from vllm.model_executor.models.utils import (
     ShardId,
     StageMissingLayer,
@@ -261,6 +266,38 @@ def test_output_head_lora(
     check_logprobs_close(
         outputs_0_lst=hf_outputs, outputs_1_lst=vllm_outputs, name_0="hf", name_1="vllm"
     )
+
+
+class GroupedProjection(DeepseekV4GroupedLinear):
+    def __init__(self, hidden_size: int):
+        super().__init__(hidden_size // 2, hidden_size, 2)
+        self.out_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        grouped = super().forward(hidden_states.unflatten(-1, (2, -1)))
+        return self.out_proj(grouped.flatten(-2))
+
+
+def test_recursive_replace_keeps_custom_linear_and_replaces_child(tp_init):
+    from vllm.model_executor.offloader import NoopOffloader
+
+    model = nn.Module()
+    model.proj = projection = GroupedProjection(8)
+    backend = SimpleNamespace(
+        vllm_config=None,
+        quant_config=None,
+        tp_group=SimpleNamespace(world_size=1),
+        _tp_plan=lambda: {},
+        _vocab_embeddings=lambda: [],
+        _offloader=NoopOffloader,
+        _decoder_layers=None,
+        _tower_model_names=(),
+        hf_to_vllm_mapper=WeightsMapper(),
+    )
+    Base.recursive_replace(backend, model, "model")
+
+    assert model.proj is projection
+    assert isinstance(projection.out_proj, ReplicatedLinear)
 
 
 @create_new_process_for_each_test("spawn")
@@ -690,6 +727,36 @@ def assert_scaled(vpe, module):
 def test_replace_plain_embedding(vpe):
     """A plain `nn.Embedding` is replaced outright, leaving no subclass behind."""
     assert type(replace(nn.Embedding(VOCAB_SIZE, HIDDEN_SIZE))) is vpe
+
+
+def test_recursive_replace_linear_keeps_parent_and_replaces_child(tp_init):
+    projection = GroupedProjection(8)
+    model = nn.Sequential(projection)
+    recursive_replace_linear(model, quant_config=None)
+
+    assert model[0] is projection
+    assert isinstance(projection.out_proj, ReplicatedLinear)
+
+
+def test_custom_forward_linear_stays_unquantized(caplog_vllm):
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    linear = DeepseekV4GroupedLinear(4, 8, 2)
+    assert replace_linear_class(linear, quant_config=Fp8Config()) is linear
+    assert "DeepseekV4GroupedLinear has a custom forward" in caplog_vllm.text
+
+
+def test_custom_forward_linear_is_kept(tp_init, monkeypatch):
+    linear = DeepseekV4GroupedLinear(4, 8, 2)
+    assert replace_linear_class(linear, "colwise") is linear
+
+    monkeypatch.setattr(
+        "vllm.model_executor.models.transformers.utils."
+        "get_tensor_model_parallel_world_size",
+        lambda: 2,
+    )
+    with pytest.raises(NotImplementedError, match="Cannot apply TP style"):
+        replace_linear_class(linear, "colwise")
 
 
 def test_replace_infers_shape_and_dtype(tp_init):
@@ -1453,7 +1520,10 @@ requires_split = pytest.mark.skipif(
 
 
 @requires_split
-def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
+@pytest.mark.parametrize("keep_hf_linear", [False, True])
+def test_convert_weights_splits_fused_gqa_qkv(
+    dist_init, default_vllm_config, keep_hf_linear
+):
     """A checkpoint that fuses GQA `[q|k|v]` into one tensor (Sarvam-30B) is split
     into each projection's size, after the renamings, also into a quantized module
     unless it's stored unquantized (in another dtype than the module's weight). The
@@ -1462,7 +1532,11 @@ def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
     model.config = PreTrainedConfig()
     model.self_attn = nn.Module()
     model.self_attn.q_proj = ReplicatedLinear(8, 8, bias=False)
-    model.self_attn.k_proj = ReplicatedLinear(8, 2, bias=False)
+    model.self_attn.k_proj = (
+        DeepseekV4GroupedLinear(8, 2, 2)
+        if keep_hf_linear
+        else ReplicatedLinear(8, 2, bias=False)
+    )
     model.self_attn.v_proj = ReplicatedLinear(8, 2, bias=False)
     model.vision_tower = StageMissingLayer("vision_tower")
     converter = WeightConverter(

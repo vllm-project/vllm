@@ -24,6 +24,7 @@ from torch.nn import functional as F
 from typing_extensions import TypeIs
 
 from vllm.logger import init_logger
+from vllm.model_executor.models.transformers.utils import is_plain_linear
 
 logger = init_logger(__name__)
 
@@ -747,7 +748,7 @@ def _returns_fresh(node: ast.expr, module: nn.Module) -> bool:
         func = node.func
         if isinstance(func.value, ast.Name) and func.value.id == "self":
             attribute = getattr(module, func.attr, None)
-            if attribute is None or isinstance(attribute, nn.Linear):
+            if attribute is None or is_plain_linear(attribute):
                 # A missing or `None` attribute cannot be called, so the branch
                 # selecting it never runs (`q_proj` on a q-LoRA layer).
                 return True
@@ -884,9 +885,9 @@ def returned_linear(graph: fx.Graph, module: nn.Module) -> str | None:
 
 
 def is_linear(node: fx.Node, module: nn.Module) -> bool:
-    """Is node `nn.Linear.__call__()`."""
-    return node.op == "call_module" and isinstance(
-        module.get_submodule(node.target), nn.Linear
+    """Does the node call a standard dense linear?"""
+    return node.op == "call_module" and is_plain_linear(
+        module.get_submodule(node.target)
     )
 
 

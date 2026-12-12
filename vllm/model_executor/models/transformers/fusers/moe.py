@@ -28,7 +28,7 @@ from vllm.model_executor.models.transformers.fx_utils import (
     peel,
     trace,
 )
-from vllm.model_executor.models.transformers.utils import named_state
+from vllm.model_executor.models.transformers.utils import is_plain_linear, named_state
 from vllm.model_executor.models.utils import maybe_prefix, sequence_parallel_chunk
 
 
@@ -75,7 +75,7 @@ def _is_scalar_gate(module: nn.Module) -> bool:
     """A linear projecting to a single logit (the shared-expert sigmoid gate)."""
     weight = getattr(module, "weight", None)
     return (
-        isinstance(module, nn.Linear)
+        is_plain_linear(module)
         and weight is not None
         and weight.ndim == 2
         and weight.shape[0] == 1
