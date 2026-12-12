@@ -593,15 +593,21 @@ class AsyncLLM(EngineClient):
 
         self.check_admission(parent_params.n, parent_request.request_id)
         try:
-            for idx, child_request in enumerate(child_requests):
-                self.output_processor.add_request(
-                    child_request, prompt_text, parent_request, idx, queue
-                )
+            with parent_request.reserve_shm_references(
+                self.renderer.mm_processor_cache, request.mm_features
+            ) as mark_attempted:
+                for idx, child_request in enumerate(child_requests):
+                    self.output_processor.add_request(
+                        child_request, prompt_text, parent_request, idx, queue
+                    )
 
-            for child_request in child_requests:
-                await self.engine_core.add_request_async(child_request)
-                if self.log_requests:
-                    logger.info("Added request %s.", child_request.request_id)
+                for child_request in child_requests:
+                    if mark_attempted is not None:
+                        mark_attempted()
+                        child_request.pending_shm_fanout = True
+                    await self.engine_core.add_request_async(child_request)
+                    if self.log_requests:
+                        logger.info("Added request %s.", child_request.request_id)
         except BaseException:
             await self.abort(parent_request.request_id, internal=True)
             raise

@@ -33,6 +33,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
 from vllm.distributed.aux_output_connector.params import prepare_object_request
+from vllm.distributed.device_communicators.shm_object_storage import ShmObjectReference
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
@@ -43,8 +44,10 @@ from vllm.logging_utils.dump_input import dump_engine_exception
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache import (
     MultiModalCacheMissError,
+    ShmObjectStoreSenderCache,
     engine_receiver_cache_from_config,
 )
+from vllm.multimodal.cache.shm import get_shm_references
 from vllm.outputs import RequestError
 from vllm.tasks import POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
@@ -85,6 +88,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
+    SHM_FANOUT_RELEASE_CALL_ID,
     CheckpointState,
     EEPNotificationType,
     EngineCoreOutput,
@@ -146,7 +150,9 @@ class EngineCore:
         collect_stats: bool,
         executor_fail_callback: Callable | None = None,
         include_finished_set: bool = False,
+        shm_sender_cache: ShmObjectStoreSenderCache | None = None,
     ):
+        self._shm_sender_cache = shm_sender_cache
         # Process checkpoint lifecycle (prepare/restore).
         self._checkpoint_state = CheckpointState.RUNNING
         self._checkpoint_error: str | None = None
@@ -607,12 +613,35 @@ class EngineCore:
             # to free any pre-admission KV-transfer resources.
             self.abort_requests([request.request_id])
 
-    def abort_requests(self, request_ids: list[str]):
+    def abort_requests(self, request_ids: list[str] | None) -> list[Request]:
         """Abort requests from the scheduler."""
         # TODO: The scheduler doesn't really need to know the
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
-        self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
+        aborted = self.scheduler.finish_requests(
+            request_ids, RequestStatus.FINISHED_ABORTED
+        )
+        self._release_unused_shm_fanout_refs(aborted)
+        return aborted
+
+    def _release_unused_shm_fanout_refs(
+        self, requests: Sequence[Request | EngineCoreRequest]
+    ) -> None:
+        by_client: dict[int, list[ShmObjectReference]] = defaultdict(list)
+        for request in requests:
+            if request.pending_shm_fanout:
+                # Until dispatch, the request still holds the issued handles.
+                request.pending_shm_fanout = False
+                if refs := get_shm_references(request.mm_features):
+                    by_client[request.client_index].extend(refs)
+        for client_index, refs in by_client.items():
+            self._return_shm_fanout_refs(client_index, refs)
+
+    def _return_shm_fanout_refs(
+        self, client_index: int, refs: list[ShmObjectReference]
+    ) -> None:
+        if self._shm_sender_cache is not None:
+            self._shm_sender_cache.release_fanout_references(refs)
 
     @contextmanager
     def log_error_detail(self, scheduler_output: SchedulerOutput):
@@ -1085,7 +1114,7 @@ class EngineCore:
             raise ValueError("'wait' mode can't be used in inproc-engine mode")
 
         if mode == "abort":
-            self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+            self.abort_requests(None)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
         self.scheduler.set_pause_state(pause_state)
@@ -2006,9 +2035,7 @@ class EngineCoreProc(EngineCore):
                         "[shutdown] EngineCore: aborting in-flight requests count=%d",
                         num_requests,
                     )
-                aborted_reqs = self.scheduler.finish_requests(
-                    None, RequestStatus.FINISHED_ABORTED
-                )
+                aborted_reqs = self.abort_requests(None)
                 self._send_abort_outputs(aborted_reqs)
             else:
                 num_requests = self.scheduler.get_num_unfinished_requests()
@@ -2078,6 +2105,7 @@ class EngineCoreProc(EngineCore):
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
             if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
+                self._release_unused_shm_fanout_refs([req])
                 return
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
@@ -2385,18 +2413,14 @@ class EngineCoreProc(EngineCore):
                         req: EngineCoreRequest = add_request_decoder.decode(data_frames)
                         try:
                             request = self.preprocess_add_request(req)
-                        except MultiModalCacheMissError as e:
-                            # P0/P1 shadow drift -- return a retryable signal (P0
-                            # drops the stale entry, client resends with data).
-                            self._handle_mm_cache_miss(req, e)
-                            continue
-                        except VLLMValidationError as e:
-                            # Report request validation errors without terminating
-                            # the engine.
-                            self._handle_request_validation_error(req, e)
-                            continue
-                        except Exception:
-                            self._handle_request_preproc_error(req)
+                        except Exception as e:
+                            self._release_unused_shm_fanout_refs([req])
+                            if isinstance(e, MultiModalCacheMissError):
+                                self._handle_mm_cache_miss(req, e)
+                            elif isinstance(e, VLLMValidationError):
+                                self._handle_request_validation_error(req, e)
+                            else:
+                                self._handle_request_preproc_error(req)
                             continue
                     elif request_type == EngineCoreRequestType.UTILITY:
                         request = generic_decoder.decode(data_frames)
@@ -2590,9 +2614,7 @@ class EngineCoreProc(EngineCore):
                 future.set_result(None)
 
         if mode == "abort":
-            aborted_reqs = self.scheduler.finish_requests(
-                None, RequestStatus.FINISHED_ABORTED
-            )
+            aborted_reqs = self.abort_requests(None)
             self._send_abort_outputs(aborted_reqs)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
@@ -2737,6 +2759,17 @@ class EngineCoreProc(EngineCore):
                 by_client[request.client_index].add(request.request_id)
             for client_index, req_ids in by_client.items():
                 self._send_abort_outputs_to_client(list(req_ids), client_index)
+
+    def _return_shm_fanout_refs(
+        self, client_index: int, refs: list[ShmObjectReference]
+    ) -> None:
+        outputs = EngineCoreOutputs(
+            utility_output=UtilityOutput(
+                call_id=SHM_FANOUT_RELEASE_CALL_ID,
+                result=UtilityResult(refs),
+            )
+        )
+        self.output_queue.put_nowait((client_index, outputs))
 
 
 class DPEngineCoreProc(EngineCoreProc):

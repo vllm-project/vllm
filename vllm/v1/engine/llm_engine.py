@@ -34,7 +34,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine import EngineCoreRequest, PauseMode
-from vllm.v1.engine.core_client import EngineCoreClient
+from vllm.v1.engine.core_client import EngineCoreClient, InprocClient
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
@@ -328,18 +328,29 @@ class LLMEngine:
 
         # Fan out child requests (for n>1).
         parent_req = ParentRequest(request)
-        for idx in range(n):
-            request_id, child_params = parent_req.get_child_info(idx)
-            child_request = request if idx == n - 1 else copy(request)
-            child_request.request_id = request_id
-            child_request.sampling_params = child_params
-
-            # Make a new RequestState and queue.
-            self.output_processor.add_request(
-                child_request, prompt_text, parent_req, idx
+        with parent_req.reserve_shm_references(
+            self.renderer.mm_processor_cache, request.mm_features
+        ) as mark_attempted:
+            copy_features = mark_attempted is not None and isinstance(
+                self.engine_core, InprocClient
             )
-            # Add the request to EngineCore.
-            self.engine_core.add_request(child_request)
+            for idx in range(n):
+                request_id, child_params = parent_req.get_child_info(idx)
+                child_request = request if idx == n - 1 else copy(request)
+                child_request.request_id = request_id
+                child_request.sampling_params = child_params
+                if copy_features and idx < n - 1:
+                    assert request.mm_features is not None
+                    # The in-process worker replaces SHM descriptors in place.
+                    child_request.mm_features = [copy(f) for f in request.mm_features]
+
+                self.output_processor.add_request(
+                    child_request, prompt_text, parent_req, idx
+                )
+                if mark_attempted is not None:
+                    mark_attempted()
+                    child_request.pending_shm_fanout = True
+                self.engine_core.add_request(child_request)
 
         return req_id
 
