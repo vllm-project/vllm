@@ -1065,6 +1065,9 @@ class TestTieringOffloadingManager:
             assert chunk is not None
             # ref_cnt should be 2 (one for each secondary tier)
             assert chunk.ref_cnt == 2
+        # Both cascade jobs hold the same chunks against the store usage cap,
+        # and a chunk shared by both counts once.
+        assert self.primary_tier._store_usage_chunks() == 3
 
         # End of step 1: _maybe_process_finished_jobs() was already called by
         # prepare_store() above (setting the per-step flag), so on_schedule_end()
@@ -1092,6 +1095,8 @@ class TestTieringOffloadingManager:
             chunk = self.primary_tier._policy.get(key)
             assert chunk is not None
             assert chunk.ref_cnt == 0
+        # The finished cascade jobs release their store usage.
+        assert self.primary_tier._store_usage_chunks() == 0
 
         # All completed jobs have been drained
         assert len(self.secondary_tier1.completed_jobs) == 0
@@ -3355,6 +3360,104 @@ class TestPromotionAllocation:
         assert key in keys_out
         assert len(chunk_ids_out) > 0
         assert tier_state.primary_write_chunk_count == len(chunk_ids_out)
+
+
+class TestStoreUsage:
+    """The primary's store usage counts in-flight GPU writes and store cascades."""
+
+    def _make_primary(self, num_chunks: int = 8, ratio: float = 0.5):
+        return CPUPrimaryTierOffloadingManager(
+            num_chunks=num_chunks,
+            mmap_region=_mock_mmap_region(num_chunks),
+            max_store_usage_ratio=ratio,
+        )
+
+    def test_pending_writes_consume_the_store_usage_cap(self):
+        primary = self._make_primary()
+        req_ctx = ReqContext(req_id="req")
+        primary.prepare_store(to_keys([1, 2]), req_ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+        out = primary.prepare_store(
+            to_keys([3, 4, 5, 6]), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert out is not None
+        assert out.keys_to_store == to_keys([3, 4])
+        assert out.keys_to_retry == to_keys([5, 6])
+
+        primary.complete_store(
+            to_keys([1, 2]), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        out = primary.prepare_store(
+            to_keys([5, 6]), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert out is not None
+        assert out.keys_to_store == to_keys([5, 6])
+
+    def test_promotions_do_not_consume_the_store_usage_cap(self):
+        primary = self._make_primary()
+        req_ctx = ReqContext(req_id="req")
+        primary.prepare_store(to_keys([1, 2]), req_ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+        # A promotion allocates primary chunks but is not store usage.
+        assert primary.prepare_write(to_keys([3, 4]), req_ctx) is not None
+
+        out = primary.prepare_store(
+            to_keys([5, 6, 7, 8]), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert out is not None
+        assert out.keys_to_store == to_keys([5, 6])
+        assert out.keys_to_retry == to_keys([7, 8])
+
+    def test_store_cascades_consume_the_store_usage_cap(self):
+        primary = self._make_primary()
+        req_ctx = ReqContext(req_id="req")
+        primary.prepare_store(to_keys([1, 2]), req_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        primary.complete_store(
+            to_keys([1, 2]), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+
+        primary.charge_store_cascade(to_keys([1, 2]))
+        out = primary.prepare_store(
+            to_keys([3, 4, 5, 6]), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert out is not None
+        assert out.keys_to_store == to_keys([3, 4])
+        assert out.keys_to_retry == to_keys([5, 6])
+
+        primary.release_store_cascade(to_keys([1, 2]))
+        out = primary.prepare_store(
+            to_keys([5, 6]), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert out is not None
+        assert out.keys_to_store == to_keys([5, 6])
+
+    def test_multiple_cascades_count_the_chunk_once(self):
+        primary = self._make_primary()
+        req_ctx = ReqContext(req_id="req")
+        primary.prepare_store(to_keys([1, 2]), req_ctx, trigger=StoreTrigger.ON_COMPUTE)
+        primary.complete_store(
+            to_keys([1, 2]), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+
+        # Two references to the same chunk count it once.
+        primary.charge_store_cascade(to_keys([1]))
+        primary.charge_store_cascade(to_keys([1]))
+        out = primary.prepare_store(
+            to_keys([3, 4, 5, 6]), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert out is not None
+        assert out.keys_to_store == to_keys([3, 4, 5])
+        assert out.keys_to_retry == to_keys([6])
+
+        primary.complete_store(
+            to_keys([3, 4, 5]), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        primary.release_store_cascade(to_keys([1]))
+        out = primary.prepare_store(
+            to_keys([6]), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert out is not None
+        assert out.keys_to_store == to_keys([6])
 
 
 def test_tiering_manager_reports_one_config_info_series_for_each_tier(manager_lock):

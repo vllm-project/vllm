@@ -54,6 +54,7 @@ def make_cpu_manager(
     enable_events: bool = False,
     store_threshold: int = 0,
     max_tracker_size: int = 64_000,
+    max_store_usage_ratio: float = 1.0,
 ) -> CPUOffloadingManager:
     return CPUOffloadingManager(
         num_chunks=num_chunks,
@@ -62,6 +63,7 @@ def make_cpu_manager(
         enable_events=enable_events,
         store_threshold=store_threshold,
         max_tracker_size=max_tracker_size,
+        max_store_usage_ratio=max_store_usage_ratio,
     )
 
 
@@ -354,6 +356,85 @@ def test_drain_store_does_not_evict_the_requests_own_prefix():
     assert output is not None
     assert output.evicted_keys == to_keys([1])
     assert manager.lookup(to_key(1), ctx) is LookupResult.MISS
+
+
+def test_max_store_usage_ratio_caps_store_occupancy():
+    manager = make_cpu_manager(num_chunks=8, max_store_usage_ratio=0.5)
+
+    out = manager.prepare_store(
+        to_keys([1, 2, 3, 4, 5, 6]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+    assert out is not None
+    assert out.keys_to_store == to_keys([1, 2, 3, 4])
+    assert out.keys_to_retry == to_keys([5, 6])
+
+
+def test_store_usage_cap_counts_pending_chunks():
+    manager = make_cpu_manager(num_chunks=8, max_store_usage_ratio=0.5)
+    manager.prepare_store(
+        to_keys([1, 2, 3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+    out = manager.prepare_store(
+        to_keys([5, 6]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+    assert out is not None
+    assert out.keys_to_store == []
+    assert out.keys_to_retry == to_keys([5, 6])
+
+
+def test_store_usage_cap_recovers_when_chunks_become_evictable():
+    manager = make_cpu_manager(num_chunks=8, max_store_usage_ratio=0.5)
+    manager.prepare_store(
+        to_keys([1, 2, 3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.complete_store(
+        to_keys([1, 2, 3, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+    out = manager.prepare_store(
+        to_keys([5, 6]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+    assert out is not None
+    assert out.keys_to_store == to_keys([5, 6])
+    assert out.keys_to_retry == []
+
+
+def test_store_usage_ratio_defaults_to_no_cap():
+    manager = make_cpu_manager(num_chunks=8)
+
+    out = manager.prepare_store(
+        to_keys([1, 2, 3, 4, 5, 6]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+    assert out is not None
+    assert out.keys_to_store == to_keys([1, 2, 3, 4, 5, 6])
+    assert out.keys_to_retry == []
+
+
+def test_store_usage_ratio_does_not_truncate_a_chunk():
+    manager = make_cpu_manager(num_chunks=100, max_store_usage_ratio=0.29)
+
+    out = manager.prepare_store(
+        to_keys(list(range(30))), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+    assert out is not None
+    assert len(out.keys_to_store) == 29
+
+
+@pytest.mark.parametrize("ratio", [0.0, -0.5, 1.5])
+def test_invalid_store_usage_ratio_fails_at_construction(ratio):
+    with pytest.raises(ValueError):
+        make_cpu_manager(num_chunks=8, max_store_usage_ratio=ratio)
+
+
+def test_store_usage_ratio_that_admits_no_chunk_fails_at_construction():
+    with pytest.raises(ValueError):
+        make_cpu_manager(num_chunks=2, max_store_usage_ratio=0.4)
 
 
 def test_commit_hits_refuses_a_missing_key_and_reports_host():

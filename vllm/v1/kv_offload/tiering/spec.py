@@ -15,6 +15,11 @@ Configuration via kv_connector_extra_config:
   - cache_policy_module_path: (optional) Python import path to load
     eviction_policy from when it names an out-of-tree CachePolicy not
     registered via CachePolicyFactory
+  - max_store_usage_ratio: (optional) Share of the primary pool occupied by
+    store work: in-flight GPU-to-CPU writes plus chunks currently being
+    cascaded to a secondary tier on behalf of a store (regular and
+    request-level). External serve claims, promotions, and GPU loads never
+    count. Default: 1.0, no cap.
   - secondary_tiers: (optional) List of secondary tier configurations
     Each secondary tier config is a dict with:
       - type: (required) Type of secondary tier (e.g., "example", "fs",

@@ -51,6 +51,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
@@ -170,6 +171,8 @@ class TieringTransferJob(TransferJob):
         self._alloc_fn = alloc_fn
         self._is_alloc_failed = False
         self._is_cancelled = False
+        # Set when this job cascades chunks admitted by a local GPU store.
+        self.store_cascade = False
         self._keys_chunks: tuple[Collection[OffloadKey], np.ndarray] | None = None
 
         if is_promotion:
@@ -251,6 +254,16 @@ class _DeferredRelease(NamedTuple):
     deferred_at: float
 
 
+class TieringChunkStatus(ChunkStatus):
+    """Chunk status with store cascade references counted by the tiering manager."""
+
+    __slots__ = ("store_cascade_refs",)
+
+    def __init__(self, chunk_id: int):
+        super().__init__(chunk_id)
+        self.store_cascade_refs = 0
+
+
 class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     """CPUOffloadingManager with a primary/secondary transfer interface.
 
@@ -269,6 +282,10 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     ):
         super().__init__(num_chunks=num_chunks, **cpu_manager_kwargs)
         self._mmap_region = mmap_region
+        # GPU-to-CPU store writes in flight, plus chunks currently read by a
+        # regular or request-level store cascade.
+        self._store_write_pending: int = 0
+        self._store_cascade_chunk_count: int = 0
         # read/write is for CPU<->secondary transfers,
         # load/store is for CPU<->GPU transfers.
         # These aliases avoid calling prepare_load inside a store path.
@@ -278,6 +295,41 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self._deferred_release_chunk_ids: set[int] = set()
 
         self._kv_memoryview = mmap_region.create_kv_memoryview()
+
+    @override
+    def complete_store(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        trigger: StoreTrigger,
+        success: bool = True,
+    ) -> list[OffloadKey]:
+        assert self._store_write_pending >= len(keys), (
+            "Completed store exceeds the in-flight store write count"
+        )
+        self._store_write_pending -= len(keys)
+        return super().complete_store(
+            keys, req_context, trigger=trigger, success=success
+        )
+
+    @override
+    def prepare_store(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        trigger: StoreTrigger,
+        drain: bool = False,
+    ) -> PrepareStoreOutput | None:
+        output = super().prepare_store(keys, req_context, trigger=trigger, drain=drain)
+        if output is not None:
+            self._store_write_pending += len(output.keys_to_store)
+        return output
+
+    @override
+    def _new_chunk_status(self, chunk_id: int) -> ChunkStatus:
+        return TieringChunkStatus(chunk_id)
 
     def prepare_write(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -293,6 +345,31 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     ) -> None:
         """Complete a secondary-to-primary write."""
         self._complete_store(keys, req_context, success)
+
+    @override
+    def _store_usage_chunks(self) -> int:
+        return self._store_write_pending + self._store_cascade_chunk_count
+
+    def charge_store_cascade(self, keys: Collection[OffloadKey]) -> None:
+        for key in keys:
+            chunk = self._policy.get(key)
+            assert isinstance(chunk, TieringChunkStatus)
+            if chunk.store_cascade_refs == 0:
+                self._store_cascade_chunk_count += 1
+            chunk.store_cascade_refs += 1
+
+    def release_store_cascade(self, keys: Collection[OffloadKey]) -> None:
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is None:
+                assert self._store_cascade_chunk_count > 0
+                self._store_cascade_chunk_count -= 1
+                continue
+            assert isinstance(chunk, TieringChunkStatus)
+            assert chunk.store_cascade_refs > 0
+            chunk.store_cascade_refs -= 1
+            if chunk.store_cascade_refs == 0:
+                self._store_cascade_chunk_count -= 1
 
     def prepare_read(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -353,6 +430,8 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             "reset_cache with deferred-release chunks: a tier may still write to them"
         )
         super().reset_cache()
+        self._store_write_pending = 0
+        self._store_cascade_chunk_count = 0
 
     def get_kv_memoryview(self) -> memoryview:
         """Return the memoryview over the primary tier's KV cache buffer.
@@ -832,6 +911,8 @@ class TieringOffloadingManager(OffloadingManager):
                     self.primary_tier.complete_read(
                         transfer_job.keys, transfer_job.req_context
                     )
+                    if transfer_job.store_cascade:
+                        self.primary_tier.release_store_cascade(transfer_job.keys)
                     self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:
                 self._complete_deferred_releases(i)
@@ -1448,7 +1529,7 @@ class TieringOffloadingManager(OffloadingManager):
             claim = self._claim(ready_keys, req_context, tier_idx, promote=False)
             assert not claim.pending_keys and not claim.missing_keys
             if claim.job is not None:
-                tier.submit_store(claim.job)
+                self._submit_store_cascade(tier, claim.job)
 
     def _flush_pending_cascades(self) -> None:
         """Retry request-level cascades parked on an in-flight primary write.
@@ -1517,13 +1598,21 @@ class TieringOffloadingManager(OffloadingManager):
                 claim = self._claim(keys, req_context, tier_idx, promote=False)
                 assert not claim.pending_keys and not claim.missing_keys
                 if claim.job is not None:
-                    tier.submit_store(claim.job)
+                    self._submit_store_cascade(tier, claim.job)
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
         assert state.pending_primary_stores > 0
         state.pending_primary_stores -= 1
         self._maybe_finalize_request(req_id)
+
+    def _submit_store_cascade(
+        self, tier: SecondaryTierManager, job: TransferJob
+    ) -> None:
+        assert isinstance(job, TieringTransferJob)
+        tier.submit_store(job)
+        job.store_cascade = True
+        self.primary_tier.charge_store_cascade(job.keys)
 
     def _claim(
         self,

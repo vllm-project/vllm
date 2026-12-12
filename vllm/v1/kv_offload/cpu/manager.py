@@ -83,9 +83,17 @@ class CPUOffloadingManager(OffloadingManager):
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
+        max_store_usage_ratio: float = 1.0,
     ):
         self.medium: Medium = Medium.CPU
         self._num_chunks: int = num_chunks
+        if not 0.0 < max_store_usage_ratio <= 1.0:
+            raise ValueError("max_store_usage_ratio must be in (0, 1]")
+        # The epsilon keeps exact ratios such as 0.29 * 100 from losing a chunk
+        # to float truncation.
+        self._store_chunk_limit = math.floor(max_store_usage_ratio * num_chunks + 1e-9)
+        if num_chunks > 0 and self._store_chunk_limit < 1:
+            raise ValueError("max_store_usage_ratio leaves no room for a store")
         self._config_info: ConfigInfoMapping = (
             info.as_config_info() if info is not None else {}
         )
@@ -125,6 +133,9 @@ class CPUOffloadingManager(OffloadingManager):
     def _get_num_free_chunks(self) -> int:
         return len(self._free_list) + self._num_chunks - self._num_allocated_chunks
 
+    def _new_chunk_status(self, chunk_id: int) -> ChunkStatus:
+        return ChunkStatus(chunk_id)
+
     def _allocate_chunks(self, keys: list[OffloadKey]) -> list[ChunkStatus]:
         num_fresh = min(len(keys), self._num_chunks - self._num_allocated_chunks)
         num_reused = len(keys) - num_fresh
@@ -133,12 +144,12 @@ class CPUOffloadingManager(OffloadingManager):
         # allocate fresh chunks
         chunks: list[ChunkStatus] = []
         for _ in range(num_fresh):
-            chunks.append(ChunkStatus(self._num_allocated_chunks))
+            chunks.append(self._new_chunk_status(self._num_allocated_chunks))
             self._num_allocated_chunks += 1
 
         # allocate reused chunks
         for _ in range(num_reused):
-            chunks.append(ChunkStatus(self._free_list.pop()))
+            chunks.append(self._new_chunk_status(self._free_list.pop()))
         return chunks
 
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
@@ -275,6 +286,11 @@ class CPUOffloadingManager(OffloadingManager):
     def get_num_available_chunks(self) -> int:
         """Chunks allocatable now: free plus idle (evictable) cached chunks."""
         return self._get_num_free_chunks() + self._num_evictable_cache_chunks
+
+    def _store_usage_chunks(self) -> int:
+        """Chunks occupied by store work. Managers with additional store
+        occupancy override this."""
+        return self._num_write_pending_chunks
 
     def is_evictable(self, key: OffloadKey) -> bool | None:
         chunk = self._policy.get(key)
@@ -463,6 +479,11 @@ class CPUOffloadingManager(OffloadingManager):
                 self._get_num_free_chunks()
                 + self._num_evictable_cache_chunks
                 - len(evictable_existing_keys)
+            )
+            # Cap the store-attributed occupancy, leaving the rest for loads.
+            used = self._store_usage_chunks()
+            num_storable_keys = min(
+                num_storable_keys, max(0, self._store_chunk_limit - used)
             )
             if len(keys_to_store) > num_storable_keys:
                 # Store the lowest positions, so that the groups stay aligned.
