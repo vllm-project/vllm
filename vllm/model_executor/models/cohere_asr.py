@@ -12,7 +12,6 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import BatchFeature, PreTrainedConfig
 
-from vllm import _custom_ops as ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ModelConfig, SpeechToTextConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
@@ -827,15 +826,19 @@ class CohereASRRotaryDecoderLayer(nn.Module):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
         encoder_hidden_states: torch.Tensor | None,
-    ) -> torch.Tensor:
-        hidden_states = hidden_states + self.self_attention(
-            positions, self.self_norm(hidden_states)
-        )
-        hidden_states = hidden_states + self.cross_attention(
-            self.cross_norm(hidden_states), encoder_hidden_states
-        )
-        return hidden_states + self.ffn(self.ffn_norm(hidden_states))
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.self_norm(hidden_states)
+        else:
+            hidden_states, residual = self.self_norm(hidden_states, residual)
+        hidden_states = self.self_attention(positions, hidden_states)
+        hidden_states, residual = self.cross_norm(hidden_states, residual)
+        hidden_states = self.cross_attention(hidden_states, encoder_hidden_states)
+        hidden_states, residual = self.ffn_norm(hidden_states, residual)
+        return self.ffn(hidden_states), residual
 
 
 class CohereASRTokenEmbedding(nn.Module):
@@ -881,13 +884,16 @@ class CohereASRRotaryDecoder(nn.Module):
         encoder_hidden_states: torch.Tensor | None,
     ) -> torch.Tensor:
         hidden_states = self.get_input_embeddings(input_ids, positions)
+        residual = None
         for decoder_layer in self.layers:
-            hidden_states = decoder_layer(
+            hidden_states, residual = decoder_layer(
                 positions,
                 hidden_states,
+                residual,
                 encoder_hidden_states=encoder_hidden_states,
             )
-        return self.final_norm(hidden_states)
+        hidden_states, _ = self.final_norm(hidden_states, residual)
+        return hidden_states
 
     def get_input_embeddings(
         self, input_ids: torch.Tensor, positions: torch.Tensor
@@ -1910,7 +1916,9 @@ class SwiGLUFeedForward(nn.Module):
         )
         # The encoder runs eagerly, so use the fused kernel.
         self.act_fn = SiluAndMul(enforce_enable=True)
-        self.down_proj = nn.Linear(hidden_size, d_model, bias=use_bias)
+        self.down_proj = RowParallelLinear(
+            hidden_size, d_model, bias=use_bias, return_bias=False, disable_tp=True
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.act_fn(self.gate_up_proj(x)))
@@ -1956,31 +1964,7 @@ class PackedFrames:
             F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0)), device=device
         )
         self.max_seqlen = lengths.max().to(torch.int32)
-        # Built once per encoder call and shared by every layer.
-        self._rope: dict[tuple, torch.Tensor] = {}
         self._padded_index: dict[tuple[int, int], torch.Tensor] = {}
-
-    def rope_cos_sin_cache(
-        self, head_dim: int, theta: float, device: torch.device, dtype: torch.dtype
-    ) -> torch.Tensor:
-        """The `(time, head_dim)` cos/sin cache of the rotary embedding
-        kernel (cos in the first half, sin in the second) for positions
-        `0 .. time - 1`; `positions` index it."""
-        key = (head_dim, theta, device, dtype)
-        if key not in self._rope:
-            # Frequencies and the trigonometry are evaluated in fp32, then cast
-            # to the activation dtype.
-            inv_freq = 1.0 / (
-                theta
-                ** (
-                    torch.arange(0, head_dim, 2, device=device, dtype=torch.float32)
-                    / head_dim
-                )
-            )
-            positions = torch.arange(self.time, device=device, dtype=torch.float32)
-            freqs = torch.outer(positions, inv_freq)
-            self._rope[key] = torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(dtype)
-        return self._rope[key]
 
     def unpack_padded(self, x: torch.Tensor, left: int, right: int) -> torch.Tensor:
         """`x` (n_valid, d) as `(batch, left + time + right, d)`, zero at the
@@ -2025,6 +2009,7 @@ class RoPEMultiHeadAttention(nn.Module):
         n_head: int,
         n_feat: int,
         rope_theta: float,
+        max_position: int,
         qkv_bias: bool,
         output_bias: bool,
         qk_norm_epsilon: float | None,
@@ -2045,13 +2030,20 @@ class RoPEMultiHeadAttention(nn.Module):
             return_bias=False,
             disable_tp=True,
         )
-        self.linear_out = nn.Linear(n_feat, n_feat, bias=output_bias)
+        self.linear_out = RowParallelLinear(
+            n_feat, n_feat, bias=output_bias, return_bias=False, disable_tp=True
+        )
         self.q_norm: nn.RMSNorm | None = None
         self.k_norm: nn.RMSNorm | None = None
         if qk_norm_epsilon is not None:
             self.q_norm = nn.RMSNorm(self.d_k, eps=qk_norm_epsilon)
             self.k_norm = nn.RMSNorm(self.d_k, eps=qk_norm_epsilon)
-        self.rope_theta = float(rope_theta)
+        self.rotary_emb = get_rope(
+            self.d_k,
+            max_position=max_position,
+            is_neox_style=True,
+            rope_parameters={"rope_type": "default", "rope_theta": float(rope_theta)},
+        )
         self.attn = MMEncoderAttention(
             num_heads=self.h, head_size=self.d_k, scale=self.d_k**-0.5
         )
@@ -2072,15 +2064,7 @@ class RoPEMultiHeadAttention(nn.Module):
             k = self.k_norm(k)
         else:
             q, k = q.contiguous(), k.contiguous()
-        # Split-half (NeoX) rotation of q and k, in place.
-        ops.rotary_embedding(
-            frames.positions,
-            q,
-            k,
-            self.d_k,
-            frames.rope_cos_sin_cache(self.d_k, self.rope_theta, x.device, q.dtype),
-            True,
-        )
+        q, k = self.rotary_emb(frames.positions, q, k)
 
         out = self.attn(
             q.view(1, *shape),
@@ -2101,7 +2085,10 @@ class MacaronConformerLayer(nn.Module):
     """
 
     def __init__(
-        self, encoder_config: Mapping[str, Any], conv_context_size: list[int]
+        self,
+        encoder_config: Mapping[str, Any],
+        conv_context_size: list[int],
+        max_position: int,
     ) -> None:
         super().__init__()
         d_model = encoder_config["hidden_size"]
@@ -2121,6 +2108,7 @@ class MacaronConformerLayer(nn.Module):
             n_head=encoder_config["num_attention_heads"],
             n_feat=d_model,
             rope_theta=encoder_config["rope_parameters"]["rope_theta"],
+            max_position=max_position,
             qkv_bias=encoder_config["attention_bias"],
             output_bias=encoder_config["attention_output_bias"],
             qk_norm_epsilon=norm_eps if encoder_config["qk_norm"] else None,
@@ -2265,11 +2253,27 @@ class ConformerEncoder(nn.Module):
         self._feat_out = d_model
 
         if self.arch_version == 2:
+            feature_extractor = self.hf_config.feature_extractor
+            sample_rate = feature_extractor["sampling_rate"]
+            hop_length = feature_extractor["hop_length"]
+            max_audio_clip_s = feature_extractor["max_audio_clip_s"]
+        else:
+            preprocessor = self.hf_config.preprocessor
+            sample_rate = preprocessor["sample_rate"]
+            hop_length = int(preprocessor["window_stride"] * sample_rate)
+            max_audio_clip_s = self.hf_config.max_audio_clip_s
+        # Post-subsampling frames of the longest clip.
+        self.max_clip_frames = math.ceil(
+            int(max_audio_clip_s * sample_rate) // hop_length / subsampling_factor
+        )
+        if self.arch_version == 2:
             # RoPE is applied inside attention, so there is no positional
             # encoding module; one RMSNorm follows the last layer.
             self.pos_enc: RelPositionalEncoding | None = None
             self.layers = nn.ModuleList(
-                MacaronConformerLayer(encoder_cfg, self.conv_context_size)
+                MacaronConformerLayer(
+                    encoder_cfg, self.conv_context_size, self.max_clip_frames
+                )
                 for _ in range(n_layers)
             )
             self.final_norm: nn.Module | None = nn.RMSNorm(
@@ -2302,21 +2306,10 @@ class ConformerEncoder(nn.Module):
         # padded to one long clip can need several times the memory profiled.
         # The memory profile runs as many of the longest clips as the encoder
         # budget holds, which is this cap.
-        if self.arch_version == 2:
-            feature_extractor = self.hf_config.feature_extractor
-            sample_rate = feature_extractor["sampling_rate"]
-            hop_length = feature_extractor["hop_length"]
-            max_audio_clip_s = feature_extractor["max_audio_clip_s"]
-        else:
-            preprocessor = self.hf_config.preprocessor
-            sample_rate = preprocessor["sample_rate"]
-            hop_length = int(preprocessor["window_stride"] * sample_rate)
-            max_audio_clip_s = self.hf_config.max_audio_clip_s
-        max_clip_frames = math.ceil(
-            int(max_audio_clip_s * sample_rate) // hop_length / subsampling_factor
-        )
         budget = vllm_config.scheduler_config.max_num_encoder_input_tokens
-        self.encoder_frame_cap = max(1, budget // max_clip_frames) * max_clip_frames
+        self.encoder_frame_cap = (
+            max(1, budget // self.max_clip_frames) * self.max_clip_frames
+        )
 
     def _init_v1_layers(
         self,
@@ -2503,6 +2496,11 @@ class ConformerEncoder(nn.Module):
         layer_kwargs: dict[str, Any]
         if self.arch_version == 2:
             assert host_lengths is not None
+            if max_audio_length > self.max_clip_frames:
+                raise ValueError(
+                    f"Encoder input of {max_audio_length} frames exceeds the "
+                    f"{self.max_clip_frames} frames of the longest audio clip."
+                )
             frames = PackedFrames(host_lengths, max_audio_length, audio_signal.device)
             audio_signal = frames.pack(audio_signal)
             layer_kwargs = {"frames": frames}
