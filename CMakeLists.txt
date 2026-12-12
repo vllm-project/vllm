@@ -910,6 +910,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     DEFINES VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX=1
   )
 
+  # Qwen4Exp persistent 128-bit vectorized pinned-host (UVA) PLE lookup.
+  optional_cuda_sources(qwen4_exp_ple_pinned_lookup
+    ARCHS
+      8.0 8.6 8.9 9.0a
+      13.0: 10.0f 11.0f 12.0f
+    SRCS "csrc/qwen4_exp/ple_pinned_lookup.cu"
+    DEFINES VLLM_ENABLE_QWEN4_EXP_PLE_PINNED_LOOKUP=1
+  )
+
   optional_cuda_sources(hadacore
     ARCHS 8.0+PTX 9.0+PTX
     SRCS "csrc/quantization/hadamard/hadacore/hadamard_transform_cuda.cu"
