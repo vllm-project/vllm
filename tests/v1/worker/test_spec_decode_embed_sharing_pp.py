@@ -305,7 +305,7 @@ def test_m3_weight_transfer_updates_embedding_ownership(
 
 @pytest.fixture
 def nemotron_draft(monkeypatch, default_vllm_config):
-    from vllm.model_executor.models import nemotron_h_mtp as mtp
+    from vllm.models.nemotron_h.common import mtp
 
     hf_config = SimpleNamespace(
         vocab_size=VOCAB,

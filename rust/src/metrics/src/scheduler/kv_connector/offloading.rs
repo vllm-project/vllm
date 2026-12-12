@@ -163,6 +163,13 @@ const DEFINITIONS: &[Definition] = &[
         labels: &[],
         kind: Kind::Counter,
     },
+    Definition {
+        name: "vllm:kv_offload_dropped_chunks",
+        help: "Number of KV offload chunks dropped because a source block was reused before the \
+               chunk could be stored",
+        labels: &[],
+        kind: Kind::Counter,
+    },
     // `CPUOffloadingSpec.build_metric_definitions`.
     Definition {
         name: "vllm:kv_offload_cpu_cache_usage_perc",
@@ -593,6 +600,19 @@ impl OffloadingMetrics {
         self.record_deprecated(engine, name, sample);
     }
 
+    /// Create the deprecated `transfer_type` series, which Python's
+    /// `OffloadPromMetrics` creates for every engine at startup.
+    pub(super) fn create_series(&self, engine: &EngineLabels) {
+        for transfer_type in ["CPU_to_GPU", "GPU_to_CPU"] {
+            let labels = engine_labels(engine)
+                .chain([("transfer_type".to_string(), transfer_type.to_string())])
+                .collect();
+            let _ = self.total_bytes.get_or_create(&labels);
+            let _ = self.total_time.get_or_create(&labels);
+            let _ = self.size.get_or_create(&labels);
+        }
+    }
+
     /// Feed the deprecated `transfer_type` families from the flat transfer
     /// families, as Python does for `CPUOffloadingSpec` and its subclasses,
     /// which cover every built-in spec.
@@ -669,7 +689,7 @@ mod tests {
     #[test]
     fn offloading_stats_are_recorded_into_kv_offload_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         // Series of one family render in hash order, so sort them.
         let kv_offload_series = || {
             metrics
@@ -681,13 +701,14 @@ mod tests {
                 .join("\n")
         };
 
-        // Like Python, no series before the connector reports.
+        // Without the connector configured, no series before it reports.
         expect![[""]].assert_eq(&kv_offload_series());
 
         let value = |value| BTreeMap::from([(vec![], OffloadingSample::Value(value))]);
         let interval = |usage, info| OffloadingStats {
             data: BTreeMap::from([
                 ("vllm:kv_offload_load_bytes".to_string(), value(4096.0)),
+                ("vllm:kv_offload_dropped_chunks".to_string(), value(3.0)),
                 ("vllm:kv_offload_store_time".to_string(), value(0.25)),
                 (
                     "vllm:kv_offload_store_size".to_string(),
@@ -757,6 +778,7 @@ mod tests {
             vllm:kv_offload_cpu_chunk_evictions_total{model_name="model",engine="0",ever_used="true"} 4.0
             vllm:kv_offload_cpu_chunk_lifetime_seconds_count{model_name="model",engine="0",reason="eviction"} 2
             vllm:kv_offload_cpu_chunk_lifetime_seconds_sum{model_name="model",engine="0",reason="eviction"} 90.0
+            vllm:kv_offload_dropped_chunks_total{model_name="model",engine="0"} 6.0
             vllm:kv_offload_load_bytes_total{model_name="model",engine="0"} 8192.0
             vllm:kv_offload_size_count{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 4
             vllm:kv_offload_size_sum{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 10000000.0
@@ -779,7 +801,7 @@ mod tests {
     #[test]
     fn kvcr_stats_are_recorded_into_kvcr_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         let kvcr_series = || {
             metrics
                 .render()

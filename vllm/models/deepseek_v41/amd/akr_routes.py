@@ -57,6 +57,7 @@ ROUTES = AmdKernelsRoutes(
         # wo_b runs on wo_a's bf16 output
         "wo_b": ("wo_a",),
     },
+    serving_transient_gib=20.0,
 )
 
 # Rows of the largest step a route serves: the routes were measured on the
