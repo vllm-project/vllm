@@ -40,6 +40,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import
     MoRIIOConnector,
     MoRIIOConnectorScheduler,
     MoRIIOConnectorWorker,
+    _WriteRecvTimerScheduler,
 )
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import (
@@ -153,6 +154,7 @@ def _write_consumer_scheduler_for_finished_request(tp_size: int = 2):
     scheduler._reqs_need_recv = {}
     scheduler.transfer_id_to_request_id = {}
     scheduler._write_recvs_in_flight = {}
+    scheduler._write_recv_timer = _WriteRecvTimerScheduler(None)
     scheduler.unmap_request_id = MagicMock()  # type: ignore[method-assign]
     return scheduler
 
@@ -177,6 +179,8 @@ def _write_producer_scheduler(block_size: int = 1) -> Any:
     scheduler._reqs_need_pending_save = {}
     scheduler._req_kv_params = {}
     scheduler._reqs_need_send = {}
+    scheduler._write_recvs_in_flight = {}
+    scheduler._write_recv_timer = _WriteRecvTimerScheduler(None)
     return scheduler
 
 

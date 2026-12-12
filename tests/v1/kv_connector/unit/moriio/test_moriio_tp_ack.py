@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
     MoRIIOConnector,
     MoRIIOConnectorWorker,
+    _WriteRecvTimerWorker,
     get_moriio_expected_ack_count,
     get_moriio_remote_tp_rank,
     resolve_moriio_transfer_ack,
@@ -806,6 +807,7 @@ def _consumer_worker(events: list[str], mode: MoRIIOMode) -> MoRIIOConnectorWork
     worker.is_producer = False
     worker.mode = mode
     worker.moriio_config = SimpleNamespace(transfer_timeout=30.0)
+    worker._write_recv_timer = _WriteRecvTimerWorker()
     worker._eager_handshaked_engines = {"127.0.0.1:6000"}
     worker._remote_agents = {}
     worker._ready_requests = queue.Queue()
