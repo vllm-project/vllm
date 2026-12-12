@@ -198,6 +198,33 @@ class CpuPlatform(Platform):
                 logger.info("Cannot use %s backend on CPU.", selected_backend)
             logger.debug_once("Using %s backend.", AttentionBackendEnum.CPU_MLA.name)
             return AttentionBackendEnum.CPU_MLA.get_path()
+        if kv_cache_dtype == "ultraquant_4bit":
+            # Checked here rather than left to the shared builder, whose ISA
+            # error names FP8 and only requires AVX-512: the kernels are built
+            # for AVX-512-BF16 alone, so a lesser host has no UltraQuant at all.
+            if not torch.cpu._is_avx512_bf16_supported():
+                raise ValueError(
+                    f"--kv-cache-dtype {kv_cache_dtype} requires an x86 CPU "
+                    "with AVX-512-BF16."
+                )
+            # Selected by the KV cache dtype: the slot is packed FP4 codes and
+            # UE8M0 scales, which CPU_ATTN cannot address. Validated because
+            # this backend serves fewer head sizes and no sliding window, so
+            # unlike CPU_ATTN it cannot take whatever the layer brings.
+            backend = AttentionBackendEnum.CPU_ULTRAQUANT
+            invalid_reasons = backend.get_class().validate_configuration(
+                # CPU reports no capability; the checks this backend runs are
+                # all host-independent, so None is what it expects to get.
+                device_capability=cls.get_device_capability(),  # type: ignore
+                **attn_selector_config._asdict(),
+            )
+            if invalid_reasons:
+                raise ValueError(
+                    f"--kv-cache-dtype {kv_cache_dtype} cannot serve this model "
+                    f"on CPU: {', '.join(invalid_reasons)}."
+                )
+            logger.info_once("Using %s backend.", backend.name)
+            return backend.get_path()
         if (
             selected_backend is not None
             and selected_backend != AttentionBackendEnum.CPU_ATTN

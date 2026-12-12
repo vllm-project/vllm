@@ -14,6 +14,10 @@ steps:
   - vllm/_cpu_ops.py
   - tests/kernels/attention/test_cpu_attn.py
   - tests/kernels/core/test_batched_weight_rms_norm.py
+  - tests/kernels/ultraquant/test_cpu_store_vs_reference.py
+  - tests/kernels/ultraquant/test_cpu_decode_vs_reference.py
+  - tests/kernels/ultraquant/test_cpu_backend_forward.py
+  - vllm/v1/attention/backends/cpu_ultraquant_attn.py
   - tests/v1/attention/test_group_head_counts.py
   - tests/kernels/attention/test_amx_mla.py
   - vllm/v1/attention/backends/mla/amx_mla.py
@@ -53,6 +57,9 @@ steps:
       pytest -x -v -s --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB \
       tests/kernels/attention/test_cpu_attn.py \
       tests/kernels/core/test_batched_weight_rms_norm.py \
+      tests/kernels/ultraquant/test_cpu_store_vs_reference.py \
+      tests/kernels/ultraquant/test_cpu_decode_vs_reference.py \
+      tests/kernels/ultraquant/test_cpu_backend_forward.py \
       tests/v1/attention/test_group_head_counts.py \
       tests/kernels/attention/test_amx_mla.py \
       tests/kernels/test_deepseek_v4_cpu_kernels.py \
