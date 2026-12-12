@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use futures::{Stream, StreamExt};
 
-use super::streaming::StreamedResponseHandler;
+use super::streaming::{StreamedResponseHandler, sse_data};
 use super::{
     ChatChunk, NO_VALID_CHUNK_ERROR, RequestFuncInput, RequestFuncOutput, build_headers,
     update_server_metrics,
@@ -104,7 +104,7 @@ where
             // Take the data: line of each event, which may carry other
             // fields (Dynamo sends "event: message\ndata: {...}").
             // Comments and other events without data are skipped.
-            let Some(chunk) = message.lines().find_map(|l| l.strip_prefix("data: ")) else {
+            let Some(chunk) = sse_data(message) else {
                 continue;
             };
 
@@ -114,7 +114,7 @@ where
 
             let timestamp = Instant::now();
 
-            let data: ChatChunk = match serde_json::from_str(chunk) {
+            let data: ChatChunk = match serde_json::from_str(&chunk) {
                 Ok(d) => d,
                 Err(_) => continue,
             };
