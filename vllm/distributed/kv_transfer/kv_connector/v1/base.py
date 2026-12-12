@@ -916,3 +916,60 @@ class KVConnectorBase_V1(ABC):
         )
 
         return None
+
+    def on_rpc(self, payload: bytes) -> bytes | None:
+        """Handle a generic control RPC delivered via the connector channel.
+
+        This is a schema-agnostic `bytes -> bytes` hook. vLLM routes the raw
+        request payload here without parsing it, and returns the response bytes
+        to the caller. The connector owns all (de)serialization and semantics.
+
+        !!! warning "Experimental"
+            This hook and the `/v1/kv_connector/rpc` endpoint are
+            experimental and may change or be removed in any release without
+            a deprecation period.
+
+        Only the scheduler-side instance (`KVConnectorRole.SCHEDULER`) is
+        invoked. The handler runs synchronously in the EngineCore busy-loop
+        thread between model-execution steps, so it must be fast and
+        non-blocking, exactly like `reset_cache()`.
+
+        Args:
+            payload: The connector-defined request payload, as raw bytes.
+
+        Returns:
+            The response payload as `bytes` (an empty `b""` is a valid
+            success/ack), or `None` if this connector does not implement the
+            hook. The base-class default returns `None` to signal
+            "not implemented".
+
+        """
+        logger.debug(
+            "Connector RPC requested, but %s does not implement on_rpc().",
+            type(self).__name__,
+        )
+
+        return None
+
+    def on_rpc_to(self, target: str | None, payload: bytes) -> bytes | None:
+        """Deliver a control RPC, optionally targeting a child connector.
+
+        Connectors that own children, such as `MultiConnector`, override this
+        to route `target`; every other connector has no children, so a target
+        is an error.
+
+        Args:
+            target: The child connector to route to, or `None` for this
+                connector.
+            payload: Forwarded verbatim.
+
+        Raises:
+            ValueError: `target` is set on a connector without children.
+
+        """
+        if target is not None:
+            raise ValueError(
+                "connector selects a MultiConnector child, but the configured "
+                f"KV connector is {type(self).__name__}."
+            )
+        return self.on_rpc(payload)

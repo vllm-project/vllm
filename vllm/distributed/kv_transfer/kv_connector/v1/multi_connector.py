@@ -6,6 +6,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+import msgspec
 import torch
 
 from vllm.config import VllmConfig
@@ -855,3 +856,102 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def reset_cache(self) -> bool:
         results = [c.reset_cache() is not False for c in self._connectors]
         return all(results)
+
+    RPC_FANOUT = "*"
+
+    @classmethod
+    def check_rpc_target(
+        cls, kv_transfer_config: "KVTransferConfig", connector: str | None
+    ) -> None:
+        """Validate the `connector` target of a connector RPC.
+
+        A `MultiConnector` deployment must name a child connector (its
+        `kv_connector` in the `connectors` config, unique among the children)
+        or `RPC_FANOUT` (`"*"`) for every child; any other deployment must not
+        set `connector`. Runs in the API process so a bad target is a 400.
+
+        Raises:
+            ValueError: `connector` is invalid for this deployment.
+
+        """
+        configured = kv_transfer_config.kv_connector
+        if configured != cls.__name__:
+            if connector is not None:
+                raise ValueError(
+                    "connector selects a MultiConnector child, but the "
+                    f"configured KV connector is {configured}."
+                )
+            return
+        names = cls._rpc_child_names(kv_transfer_config)
+        if connector is None:
+            raise ValueError(
+                "connector is required with MultiConnector: pass one of "
+                f"{names} or {cls.RPC_FANOUT!r}."
+            )
+        if connector != cls.RPC_FANOUT and names.count(connector) != 1:
+            reason = "is ambiguous" if connector in names else "is unknown"
+            raise ValueError(
+                f"connector {connector!r} {reason} among MultiConnector "
+                f"children {names}."
+            )
+
+    @staticmethod
+    def _rpc_child_names(kv_transfer_config: "KVTransferConfig") -> list[str]:
+        return [
+            c.get("kv_connector")
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+
+    @staticmethod
+    def decode_fanout_reply(data: bytes) -> list["MultiConnectorRPCReply"]:
+        """Decode the reply to a `RPC_FANOUT` RPC, in config order."""
+        return _RPC_FANOUT_DECODER.decode(data)
+
+    def on_rpc(self, payload: bytes) -> bytes | None:
+        raise ValueError(
+            "MultiConnector RPCs must name a target child; use on_rpc_to()."
+        )
+
+    def on_rpc_to(self, target: str | None, payload: bytes) -> bytes | None:
+        """Deliver an RPC to one child connector, or to all of them.
+
+        Args:
+            target: A child's `kv_connector` name, unique among the children,
+                or `RPC_FANOUT` (`"*"`).
+            payload: Forwarded verbatim to the target child(ren).
+
+        Returns:
+            For a single child, its reply. For `RPC_FANOUT`, a msgpack list of
+            `MultiConnectorRPCReply` in config order (see
+            `decode_fanout_reply`); a child that raises is reported in its
+            entry instead of aborting the fan-out.
+
+        """
+        assert self._kv_transfer_config is not None
+        self.check_rpc_target(self._kv_transfer_config, target)
+        assert target is not None
+        names = self._rpc_child_names(self._kv_transfer_config)
+        if target != self.RPC_FANOUT:
+            return self._connectors[names.index(target)].on_rpc(payload)
+
+        replies = []
+        for name, connector in zip(names, self._connectors):
+            reply = MultiConnectorRPCReply(name)
+            try:
+                reply.result = connector.on_rpc(payload)
+            except Exception as e:
+                reply.error = f"{type(e).__name__}: {e}"
+            replies.append(reply)
+        return _RPC_ENCODER.encode(replies)
+
+
+class MultiConnectorRPCReply(msgspec.Struct):
+    """One child's outcome in a `MultiConnector.RPC_FANOUT` reply."""
+
+    connector: str
+    result: bytes | None = None
+    error: str | None = None
+
+
+_RPC_ENCODER = msgspec.msgpack.Encoder()
+_RPC_FANOUT_DECODER = msgspec.msgpack.Decoder(list[MultiConnectorRPCReply])

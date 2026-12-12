@@ -10,6 +10,7 @@ pub(crate) mod decisions;
 mod generative_scoring;
 mod health;
 mod inference;
+mod kv_connector;
 mod kv_event_sources;
 mod load;
 mod lora;
@@ -295,7 +296,9 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     }
 
     if has_engine_core {
-        router = router.route("/kv_event_sources", get(kv_event_sources::kv_event_sources));
+        router = router
+            .route("/kv_event_sources", get(kv_event_sources::kv_event_sources))
+            .route("/v1/kv_connector/rpc", post(kv_connector::kv_connector_rpc));
     }
 
     if let Some(profiler) = &state.profiler {

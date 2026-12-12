@@ -13831,6 +13831,242 @@ async fn reset_encoder_cache_route_sends_expected_utility_call() {
     engine_task.await.expect("mock engine task");
 }
 
+/// POST `body` to `/v1/kv_connector/rpc` with `query`, returning the status,
+/// content type, and body.
+async fn post_kv_connector_rpc(
+    app: &axum::Router,
+    query: &str,
+    body: &'static [u8],
+) -> (StatusCode, Option<String>, Bytes) {
+    let response = app
+        .clone()
+        .call(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/kv_connector/rpc{query}"))
+                .body(Body::from(body))
+                .expect("build request"),
+        )
+        .await
+        .expect("call app");
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .map(|value| value.to_str().expect("content type").to_owned());
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    (status, content_type, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn kv_connector_rpc_route_forwards_raw_bytes_and_maps_replies() {
+    let mut ready = default_ready_response();
+    ready.vllm_config = Some(json!({"kv_transfer_config": {"kv_connector": "TestConnector"}}));
+    let (app, engine_task) = test_admin_app_with_ready_and_engine_script(ready, |dealer, push| {
+        boxed_test_future(async move {
+            let replies = [
+                (Value::Binary(b"\x00pong".to_vec()), None),
+                (Value::Binary(Vec::new()), None),
+                (Value::Nil, None),
+                (Value::Nil, Some("on_rpc raised".to_owned())),
+            ];
+            for (result, failure_message) in replies {
+                let utility = recv_engine_message(dealer).await;
+                assert_eq!(utility[0].as_ref(), &[0x03]);
+                let payload = decode_value(&utility[1]).expect("decode utility payload");
+                let array = payload.as_array().expect("utility payload array");
+                let call_id = array[1].as_u64().expect("call id");
+                assert_eq!(array[2], Value::from("kv_connector_rpc"));
+                // The body reaches Python unchanged, as `bytes`; an omitted
+                // connector reaches it as `None`.
+                assert_eq!(
+                    array[3],
+                    Value::Array(vec![Value::Binary(b"\x00\xffping".to_vec()), Value::Nil])
+                );
+                send_outputs(
+                    push,
+                    UtilityCallOutput {
+                        output: UtilityOutput {
+                            call_id: call_id.into(),
+                            result: Some(UtilityResultEnvelope::without_type_info(result)),
+                            failure_message,
+                        },
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            }
+        })
+    })
+    .await;
+
+    let mut responses = Vec::new();
+    for _ in 0..4 {
+        let (status, content_type, body) = post_kv_connector_rpc(&app, "", b"\x00\xffping").await;
+        responses.push(format!("{status} {content_type:?} {body:?}"));
+    }
+    expect_test::expect![[r#"
+        [
+            "200 OK Some(\"application/octet-stream\") b\"\\0pong\"",
+            "200 OK Some(\"application/octet-stream\") b\"\"",
+            "501 Not Implemented Some(\"application/json\") b\"{\\\"error\\\":{\\\"message\\\":\\\"The configured KV connector does not implement on_rpc().\\\",\\\"type\\\":\\\"Not Implemented\\\",\\\"param\\\":null,\\\"code\\\":501}}\"",
+            "500 Internal Server Error Some(\"application/json\") b\"{\\\"error\\\":{\\\"message\\\":\\\"failed to call kv_connector_rpc: utility call `kv_connector_rpc` failed (call_id=4): on_rpc raised\\\",\\\"type\\\":\\\"InternalServerError\\\",\\\"param\\\":null,\\\"code\\\":500}}\"",
+        ]
+    "#]].assert_debug_eq(&responses);
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn kv_connector_rpc_route_rejects_unresolvable_targets_without_engine_calls() {
+    let mut ready = default_ready_response();
+    ready.vllm_config = Some(json!({"kv_transfer_config": {"kv_connector": "TestConnector"}}));
+    let (app, engine_task) =
+        test_admin_app_with_ready_and_engine_script(ready, |_, _| boxed_test_future(async {}))
+            .await;
+
+    let mut responses = Vec::new();
+    for query in ["?dp_rank=0", "?dp_rank=-1", "?connector=B"] {
+        let (status, _, body) = post_kv_connector_rpc(&app, query, b"ping").await;
+        responses.push(format!(
+            "{query}: {status} {}",
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    expect_test::expect![[r#"
+        [
+            "?dp_rank=0: 400 Bad Request {\"error\":{\"message\":\"dp_rank=0 is not served by this server (DP ranks []).\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            "?dp_rank=-1: 422 Unprocessable Entity {\"error\":{\"message\":\"Failed to deserialize query string: dp_rank: invalid digit found in string\",\"type\":\"Unprocessable Entity\",\"param\":null,\"code\":422}}",
+            "?connector=B: 400 Bad Request {\"error\":{\"message\":\"connector selects a MultiConnector child, but the configured KV connector is TestConnector.\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+        ]
+    "#]].assert_debug_eq(&responses);
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn kv_connector_rpc_route_is_not_found_without_a_kv_connector() {
+    let mut ready = default_ready_response();
+    ready.vllm_config = Some(json!({"kv_transfer_config": null}));
+    let (state, engine_task) =
+        test_admin_state_with_ready_and_engine_script(ready, |_, _| boxed_test_future(async {}))
+            .await;
+    // The route is not a development endpoint.
+    let app = build_router_with_gates(state, RouteGates::default());
+
+    let (status, _, body) = post_kv_connector_rpc(&app, "", b"ping").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    expect_test::expect![[r#"{"error":{"message":"No KV connector is configured.","type":"Not Found","param":null,"code":404}}"#]].assert_eq(&String::from_utf8_lossy(&body));
+    engine_task.abort_and_join().await;
+}
+
+/// A `kv_transfer_config` for `MultiConnector` with children named `names`.
+fn multi_connector_config(names: &[&str]) -> serde_json::Value {
+    let connectors: Vec<_> = names.iter().map(|name| json!({"kv_connector": name})).collect();
+    json!({"kv_transfer_config": {
+        "kv_connector": "MultiConnector",
+        "kv_connector_extra_config": {"connectors": connectors},
+    }})
+}
+
+/// Reply to `expected_connectors.len()` `kv_connector_rpc` calls with `pong`,
+/// asserting each call's `connector` argument.
+fn kv_connector_rpc_engine_script(
+    expected_connectors: Vec<Value>,
+) -> impl for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static
+{
+    move |dealer, push| {
+        boxed_test_future(async move {
+            for connector in expected_connectors {
+                let utility = recv_engine_message(dealer).await;
+                let payload = decode_value(&utility[1]).expect("decode utility payload");
+                let array = payload.as_array().expect("utility payload array");
+                let call_id = array[1].as_u64().expect("call id");
+                assert_eq!(array[2], Value::from("kv_connector_rpc"));
+                assert_eq!(
+                    array[3],
+                    Value::Array(vec![Value::Binary(b"ping".to_vec()), connector])
+                );
+                send_outputs(
+                    push,
+                    utility_outputs(
+                        call_id,
+                        UtilityResultEnvelope::without_type_info(Value::Binary(b"pong".to_vec())),
+                    ),
+                )
+                .await;
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn kv_connector_rpc_route_forwards_connector_to_the_engine() {
+    let mut ready = default_ready_response();
+    ready.vllm_config = Some(multi_connector_config(&["A", "B"]));
+    let (app, engine_task) = test_admin_app_with_ready_and_engine_script(
+        ready,
+        kv_connector_rpc_engine_script(vec![Value::from("B"), Value::from("*")]),
+    )
+    .await;
+
+    for query in ["?connector=B", "?connector=*"] {
+        let (status, _, body) = post_kv_connector_rpc(&app, query, b"ping").await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body:?}");
+        assert_eq!(body, Bytes::from_static(b"pong"));
+    }
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn kv_connector_rpc_route_rejects_invalid_connector_without_engine_calls() {
+    let mut ready = default_ready_response();
+    ready.vllm_config = Some(multi_connector_config(&["A", "B", "A", "it's"]));
+    let (app, engine_task) =
+        test_admin_app_with_ready_and_engine_script(ready, |_, _| boxed_test_future(async {}))
+            .await;
+
+    let mut responses = Vec::new();
+    for query in ["", "?connector=C", "?connector=A", "?connector=x%27"] {
+        let (status, _, body) = post_kv_connector_rpc(&app, query, b"ping").await;
+        responses.push(format!(
+            "{query}: {status} {}",
+            String::from_utf8_lossy(&body)
+        ));
+    }
+    expect_test::expect![[r#"
+        [
+            ": 400 Bad Request {\"error\":{\"message\":\"connector is required with MultiConnector: pass one of ['A', 'B', 'A', \\\"it's\\\"] or '*'.\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            "?connector=C: 400 Bad Request {\"error\":{\"message\":\"connector 'C' is unknown among MultiConnector children ['A', 'B', 'A', \\\"it's\\\"].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            "?connector=A: 400 Bad Request {\"error\":{\"message\":\"connector 'A' is ambiguous among MultiConnector children ['A', 'B', 'A', \\\"it's\\\"].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            "?connector=x%27: 400 Bad Request {\"error\":{\"message\":\"connector \\\"x'\\\" is unknown among MultiConnector children ['A', 'B', 'A', \\\"it's\\\"].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+        ]
+    "#]].assert_debug_eq(&responses);
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn kv_connector_rpc_route_dispatches_unvalidated_connector_without_vllm_config() {
+    let mut ready = default_ready_response();
+    ready.vllm_config = None;
+    let (app, engine_task) = test_admin_app_with_ready_and_engine_script(
+        ready,
+        kv_connector_rpc_engine_script(vec![Value::from("C")]),
+    )
+    .await;
+
+    // Without the config the engine is the only judge of the target.
+    let (status, _, body) = post_kv_connector_rpc(&app, "?connector=C", b"ping").await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body, Bytes::from_static(b"pong"));
+    engine_task.await.expect("mock engine task");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn collective_rpc_route_sends_expected_utility_call_and_returns_results() {

@@ -80,6 +80,9 @@ pub enum Error {
     },
     #[error("the engine of data parallel rank {rank} does not publish KV cache events")]
     KvEventsNotPublished { rank: u32 },
+    /// A utility call sent to one engine names no engine this client serves.
+    #[error("{message}")]
+    InvalidUtilityTarget { message: String },
     #[error("engine-core output dispatcher closed: {message}")]
     DispatcherClosed { message: String },
     #[error("engine-core client is closed: {message}")]

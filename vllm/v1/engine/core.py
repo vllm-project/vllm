@@ -969,6 +969,16 @@ class EngineCore:
             reset_running_requests, reset_connector
         )
 
+    def kv_connector_rpc(
+        self, payload: bytes, connector: str | None = None
+    ) -> bytes | None:
+        kv_connector = self.scheduler.get_kv_connector()
+        if kv_connector is None:
+            # The HTTP layer returns 404 before dispatch when no KV connector
+            # is configured; guard anyway for direct utility callers.
+            return None
+        return kv_connector.on_rpc_to(connector, payload)
+
     def reset_encoder_cache(self) -> None:
         """Reset the encoder cache to invalidate all cached encoder outputs.
 
