@@ -195,6 +195,8 @@ class Request:
         self.last_sched_seq = 0
 
         self.spec_token_ids: list[int] = []
+        self._ngram_seen: set[tuple[int, ...]] | None = None
+        self._ngram_next_end = 0
         self.num_computed_tokens = 0
         self.cache_salt: str | None = cache_salt
 
@@ -304,6 +306,23 @@ class Request:
 
         self.update_block_hashes()
 
+    def has_ngram_continuation(self, size: int) -> bool:
+        """Does the committed suffix occur earlier with at least one successor?
+
+        An occurrence of a longer suffix implies an occurrence at the
+        configured minimum size. Index each window once it has a successor.
+        """
+        ids = self._all_token_ids
+        if len(ids) <= size:
+            return False
+        if self._ngram_seen is None:
+            self._ngram_seen = set()
+            self._ngram_next_end = size
+        for end in range(self._ngram_next_end, len(ids)):
+            self._ngram_seen.add(tuple(ids[end - size : end]))
+        self._ngram_next_end = len(ids)
+        return tuple(ids[-size:]) in self._ngram_seen
+
     def update_block_hashes(self) -> None:
         """Compute block hashes for any new full blocks and append them."""
         if self._block_hasher is not None:
@@ -318,6 +337,7 @@ class Request:
         )
         del self.block_hashes[num_valid_hashes:]
         self._prompt_embeds_per_block_hashes.clear()
+        self._ngram_seen = None
 
     @property
     def use_structured_output(self) -> bool:
