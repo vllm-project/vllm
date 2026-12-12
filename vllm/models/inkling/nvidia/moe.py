@@ -34,13 +34,18 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe.eplb_triton import eplb_map_and_record
+from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import (
@@ -81,8 +86,16 @@ def _inkling_gate_select_kernel(
     logits_ptr,  # [T, G] fp32 gate logits (stride_logits_0 may include pad)
     bias_ptr,  # [R] fp32 selection bias (or 0 ptr if HAS_BIAS=False)
     global_scale_ptr,  # [1] fp32 (or unused if HAS_GSCALE=False)
+    is_padding_ptr,  # [T] bool padding rows (or unused if HAS_PADDING=False)
     ids_ptr,  # [T, K + S] int32 out: selected expert ids
     weights_ptr,  # [T, K + S] fp32 out: renormalized weights
+    eplb_l2p_ptr,  # [R, map_stride] int32 (unused if HAS_EPLB=False)
+    eplb_rep_ptr,  # [R] int32 (unused if HAS_EPLB=False)
+    eplb_load_ptr,  # [P] int32 (unused if HAS_EPLB=False)
+    eplb_record_ptr,  # [] bool (unused if HAS_EPLB=False)
+    eplb_unpadded_ptr,  # [] int32 or None (unused if HAS_EPLB=False)
+    eplb_map_stride: tl.constexpr,
+    eplb_num_physical,
     route_scale,
     T,
     G: tl.constexpr,  # total gate experts (routed + shared)
@@ -92,6 +105,8 @@ def _inkling_gate_select_kernel(
     S: tl.constexpr,  # shared (sink) experts
     HAS_BIAS: tl.constexpr,
     HAS_GSCALE: tl.constexpr,
+    HAS_PADDING: tl.constexpr,
+    HAS_EPLB: tl.constexpr,
     BLOCK_G: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -110,6 +125,8 @@ def _inkling_gate_select_kernel(
     if HAS_BIAS:
         bias = tl.load(bias_ptr + offs, mask=mask_r, other=0.0).to(tl.float32)
         sel = tl.where(mask_r, sel + bias, float("-inf"))
+    # Keep NaN scores below finite routed scores but above -inf non-routed lanes.
+    sel = tl.where(sel == sel, sel, -1e30)
 
     scale = route_scale
     if HAS_GSCALE:
@@ -144,8 +161,40 @@ def _inkling_gate_select_kernel(
     sum_exp = tl.sum(exp_shifted, axis=0)
     weights = exp_shifted / sum_exp * scale
 
+    if HAS_PADDING:
+        is_routed_padding = tl.load(is_padding_ptr + pid) & (offs_a < K)
+        top_ids = tl.where(is_routed_padding, -1, top_ids)
+        weights = tl.where(is_routed_padding, 0.0, weights)
+
+    if HAS_EPLB:
+        routed_mask = offs_a < K
+        phys_ids = eplb_map_and_record(
+            top_ids.to(tl.int64),
+            pid,
+            routed_mask,
+            eplb_l2p_ptr,
+            eplb_rep_ptr,
+            R,
+            eplb_map_stride,
+            eplb_load_ptr,
+            eplb_num_physical,
+            eplb_record_ptr,
+            eplb_unpadded_ptr,
+        ).to(tl.int32)
+        top_ids = tl.where(routed_mask, phys_ids, top_ids)
+
     tl.store(ids_ptr + pid * A + offs_a, top_ids)
     tl.store(weights_ptr + pid * A + offs_a, weights)
+
+
+def _has_fused_eplb(es: EplbLayerState | None) -> bool:
+    return (
+        es is not None
+        and es.logical_to_physical_map is not None
+        and es.logical_replica_count is not None
+        and es.expert_load_view is not None
+        and es.should_record_tensor is not None
+    )
 
 
 def inkling_gate_select(
@@ -157,10 +206,15 @@ def inkling_gate_select(
     bias: torch.Tensor | None,
     route_scale: float,
     global_scale: torch.Tensor | None,
+    is_padding: torch.Tensor | None = None,
+    eplb_state: EplbLayerState | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sigmoid + bias + top-k + log-sigmoid renorm; returns (weights, ids)."""
+    """Sigmoid + bias + top-k + log-sigmoid renorm (optionally fused with EPLB)."""
     assert logits.dtype == torch.float32
     tokens = logits.shape[0]
+    if is_padding is not None:
+        assert is_padding.dtype == torch.bool and is_padding.shape == (tokens,)
+        assert is_padding.is_contiguous()
     active = topk + n_shared_experts
     topk_ids = torch.empty((tokens, active), dtype=torch.int32, device=logits.device)
     topk_weights = torch.empty(
@@ -168,12 +222,43 @@ def inkling_gate_select(
     )
     if tokens == 0:
         return topk_weights, topk_ids
+    has_eplb = _has_fused_eplb(eplb_state)
+    if has_eplb:
+        assert eplb_state is not None
+        assert eplb_state.logical_to_physical_map is not None
+        assert eplb_state.logical_replica_count is not None
+        assert eplb_state.expert_load_view is not None
+        assert eplb_state.should_record_tensor is not None
+        l2p = eplb_state.logical_to_physical_map.contiguous()
+        rep = eplb_state.logical_replica_count.contiguous()
+        load = eplb_state.expert_load_view
+        rec = eplb_state.should_record_tensor
+        unpadded = (
+            eplb_state.num_unpadded_tokens_tensors[dbo_current_ubatch_id()]
+            if eplb_state.num_unpadded_tokens_tensors is not None
+            else None
+        )
+        map_stride = l2p.shape[1]
+        num_physical = load.shape[0]
+    else:
+        l2p = rep = load = rec = logits
+        unpadded = None
+        map_stride = 1
+        num_physical = 0
     _inkling_gate_select_kernel[(tokens,)](
         logits,
         bias if bias is not None else logits,
         global_scale if global_scale is not None else logits,
+        is_padding if is_padding is not None else logits,
         topk_ids,
         topk_weights,
+        l2p,
+        rep,
+        load,
+        rec,
+        unpadded,
+        map_stride,
+        num_physical,
         route_scale,
         tokens,
         n_gate_experts,
@@ -183,6 +268,8 @@ def inkling_gate_select(
         n_shared_experts,
         HAS_BIAS=bias is not None,
         HAS_GSCALE=global_scale is not None,
+        HAS_PADDING=is_padding is not None,
+        HAS_EPLB=has_eplb,
         BLOCK_G=triton.next_power_of_2(n_gate_experts),
     )
     return topk_weights, topk_ids
@@ -239,7 +326,10 @@ class InklingGate(nn.Module):
         return _linear_with_fp32_out(x, self.weight)
 
     def select_experts(
-        self, gating_output: torch.Tensor
+        self,
+        gating_output: torch.Tensor,
+        is_padding: torch.Tensor | None = None,
+        eplb_state: EplbLayerState | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Full selection: (weights, ids) of [T, K + S]. The first K entries
         are the routed top-k; the S trailing entries are the sink gammas."""
@@ -252,6 +342,8 @@ class InklingGate(nn.Module):
             self.bias,
             self.route_scale,
             self.global_scale,
+            is_padding,
+            eplb_state=eplb_state,
         )
 
 
@@ -273,6 +365,16 @@ def _inkling_moe_ep_size() -> int:
         * get_pcp_group().world_size
     )
     return world if world > 1 else 1
+
+
+def _padding_mask_for_rows(num_rows: int) -> torch.Tensor | None:
+    is_padding = get_moe_padding_mask(num_rows)
+    if is_padding is None:
+        return None
+    described = get_forward_context().is_padding
+    if described is None or described.shape[0] != num_rows:
+        return None
+    return is_padding
 
 
 class InklingSinkExperts(nn.Module):
@@ -454,7 +556,9 @@ class InklingMoE(nn.Module):
         # per-rank partial sum instead of all-reducing.
         self.experts.moe_config.skip_final_all_reduce = True
 
-        self._routed_sel: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._routed_sel: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool] | None
+        ) = None
 
         sink_experts_cls = (
             InklingSinkExpertsLinear
@@ -476,6 +580,13 @@ class InklingMoE(nn.Module):
         self._sink_stream: torch.cuda.Stream | None = aux_stream()
         self._sink_events = (torch.cuda.Event(), torch.cuda.Event())
 
+    def _fused_eplb_state(self) -> EplbLayerState | None:
+        router = getattr(self.experts, "router", None)
+        if router is None or getattr(router, "capture_fn", None) is not None:
+            return None
+        es = getattr(router, "eplb_state", None)
+        return es if _has_fused_eplb(es) else None
+
     def _select_routed(
         self,
         hidden_states: torch.Tensor,
@@ -494,9 +605,19 @@ class InklingMoE(nn.Module):
         assert topk == self.gate.topk
         cached = self._routed_sel
         self._routed_sel = None
+        router = getattr(self.experts, "router", None)
         if cached is not None and cached[0] is gating_output:
+            if router is not None and cached[3]:
+                router._eplb_applied_in_routing = True
             return cached[1], cached[2]
-        weights, ids = self.gate.select_experts(gating_output)
+        eplb_state = self._fused_eplb_state()
+        weights, ids = self.gate.select_experts(
+            gating_output,
+            _padding_mask_for_rows(gating_output.shape[0]),
+            eplb_state=eplb_state,
+        )
+        if router is not None and eplb_state is not None:
+            router._eplb_applied_in_routing = True
         return weights[:, :topk].contiguous(), ids[:, :topk].contiguous()
 
     def forward_partials(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -506,11 +627,17 @@ class InklingMoE(nn.Module):
         # routing function inside the FusedMoE op; the sink gammas are the
         # trailing columns.
         k = self.gate.topk
-        weights, ids = self.gate.select_experts(router_logits)
+        eplb_state = self._fused_eplb_state()
+        weights, ids = self.gate.select_experts(
+            router_logits,
+            _padding_mask_for_rows(num_tokens),
+            eplb_state=eplb_state,
+        )
         self._routed_sel = (
             router_logits,
             weights[:, :k].contiguous(),
             ids[:, :k].contiguous(),
+            eplb_state is not None,
         )
         gammas = weights[:, k:]
 

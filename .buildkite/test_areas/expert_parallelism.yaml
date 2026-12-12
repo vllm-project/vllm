@@ -11,6 +11,7 @@ steps:
   source_file_dependencies:
   - vllm/distributed/eplb
   - tests/distributed/test_eplb_algo.py
+  - tests/distributed/test_covariance_eplb.py
   - tests/distributed/test_eplb_migration_scheduler.py
   - tests/distributed/test_eplb_utils.py
   - tests/distributed/test_eplb_extension_hooks.py
@@ -18,6 +19,7 @@ steps:
   - vllm/platforms/interface.py
   commands:
   - pytest -v -s tests/distributed/test_eplb_algo.py
+  - pytest -v -s tests/distributed/test_covariance_eplb.py
   - pytest -v -s tests/distributed/test_eplb_migration_scheduler.py
   - pytest -v -s tests/distributed/test_eplb_utils.py
   - pytest -v -s tests/distributed/test_eplb_extension_hooks.py
@@ -33,6 +35,7 @@ steps:
       source_file_dependencies:
       - vllm/distributed/eplb
       - tests/distributed/test_eplb_algo.py
+      - tests/distributed/test_covariance_eplb.py
       - tests/distributed/test_eplb_utils.py
       - tests/distributed/test_eplb_extension_hooks.py
       - vllm/config/parallel.py

@@ -868,3 +868,111 @@ def test_initial_placement_prefers_the_given_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     np.savez(tmp_path / "plan.npz", phys2log=np.zeros((1, 2)), layer_ids=[0])
     assert initial_placement.resolve("plan.npz", (str(shipped),)) == "plan.npz"
+
+
+def test_prepare_forward_skips_idle_and_updates_on_change(monkeypatch):
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", _EplbTestEvent)
+    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
+    group = _EplbTestGroup()
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
+
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            window_size=4, step_interval=8, use_async=False, communicator="torch_gloo"
+        ),
+    )
+    state = EplbState(parallel_config, torch.device("cpu"))
+    model = _EplbTestModel(num_experts=4, num_redundant=0)
+    model_config = _EplbTestModelConfig("target")
+    state.add_model(model, model_config)
+    t0 = state.model_states[
+        hash_config_cached(model_config)
+    ].num_unpadded_tokens_tensors[0]
+
+    state._should_record_value = False
+    state.prepare_forward(model_config, num_unpadded_tokens=16)
+    assert t0.item() == 0
+
+    state._should_record_value = True
+    state.prepare_forward(model_config, num_unpadded_tokens=16)
+    assert t0.item() == 16
+    state.prepare_forward(model_config, num_unpadded_tokens=24)
+    assert t0.item() == 24
+
+
+def test_copy_rows_updates_selected_rows():
+    from vllm.distributed.eplb.rebalance_execute import copy_rows
+
+    src = [torch.arange(24, dtype=torch.float32).view(6, 4)]
+    dst = [torch.zeros((6, 4), dtype=torch.float32)]
+    copy_rows(dst, [1, 4], src, [3, 0])
+    assert torch.equal(dst[0][1], src[0][3])
+    assert torch.equal(dst[0][4], src[0][0])
+    assert (dst[0][0] == 0).all() and (dst[0][2] == 0).all()
+
+
+def test_rearrange_inplace_skips_unchanged_layers(monkeypatch):
+    from vllm.distributed.eplb import rebalance_execute
+
+    moved_layers: list[int] = []
+    monkeypatch.setattr(
+        rebalance_execute,
+        "move_to_buffer",
+        lambda **kwargs: moved_layers.append(kwargs["layer_idx"]) or object(),
+    )
+    monkeypatch.setattr(rebalance_execute, "move_from_buffer", lambda **kwargs: None)
+
+    old_map = torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]])
+    new_map = torch.tensor([[0, 1, 2, 3], [1, 0, 2, 3], [0, 1, 2, 3]])
+    weights = [[torch.zeros((2, 2))] for _ in range(3)]
+    buf = [torch.zeros((2, 2))]
+    group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    comm = SimpleNamespace(needs_profile_buffer_reservation=False)
+
+    rebalance_execute.rearrange_expert_weights_inplace(
+        old_map, new_map, weights, buf, group, comm
+    )
+    assert moved_layers == [1]
+
+
+def test_move_to_workspace_skips_none_metadata_and_resets_rebalanced(monkeypatch):
+    from vllm.distributed.eplb.rebalance_execute import AsyncEplbLayerResult
+
+    move_called = MagicMock()
+    monkeypatch.setattr(eplb_state_module, "move_from_buffer", move_called)
+
+    model_state = _make_model_state(
+        phy2log=torch.zeros(2, 4, dtype=torch.long),
+        log2phy=torch.full((2, 4, 1), -1, dtype=torch.long),
+        logcnt=torch.ones(2, 4, dtype=torch.long),
+    )
+    model_state.model = _EplbTestModel(num_experts=4, num_redundant=0)
+    model_state.model.num_moe_layers = 2
+    model_state.rebalanced = True
+    evt = _EplbTestEvent()
+    model_state.pending_result = AsyncEplbLayerResult(
+        layer_idx=1,
+        new_physical_to_logical_map=torch.arange(4, dtype=torch.long),
+        transfer_metadata=None,
+        consumed_event=evt,
+    )
+
+    model_state._move_to_workspace(ep_rank=0)
+
+    assert not move_called.called
+    assert model_state.num_committed_layers == 2
+    assert model_state.rebalanced is False
+    assert model_state.pending_result is None

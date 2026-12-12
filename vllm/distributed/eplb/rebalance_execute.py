@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from torch.distributed import ProcessGroup, all_gather
 
-from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
+from vllm.distributed.eplb.eplb_communicator import EplbCommunicator, ce_copy_d2d
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent, device_stream
 from vllm.distributed.eplb.migration_scheduler import (
     MigrationFlow,
@@ -21,7 +21,6 @@ from vllm.distributed.eplb.migration_scheduler import (
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.torch_utils import async_tensor_h2d
 
 logger = init_logger(__name__)
 
@@ -45,6 +44,18 @@ class TransferMetadata:
 
 
 @dataclass(slots=True)
+class PackedLayerCommit:
+    """Commit plan for one layer inside a multi-layer packed buffer batch."""
+
+    layer_idx: int
+    new_physical_to_logical_map: torch.Tensor
+    dst_rows: list[int]
+    buf_src_rows: list[int]
+    logical_to_physical_map: torch.Tensor | None = None
+    logical_replica_count: torch.Tensor | None = None
+
+
+@dataclass(slots=True)
 class AsyncEplbLayerResult:
     """The result of one completed async EPLB layer transfer."""
 
@@ -55,8 +66,8 @@ class AsyncEplbLayerResult:
     New physical→logical mapping for layers_idx, on CPU.
     Shape: (num_physical_experts)
     """
-    transfer_metadata: TransferMetadata
-    """Metadata describing what was received during transfer_layer."""
+    transfer_metadata: TransferMetadata | None
+    """Metadata from transfer_layer, or None when the layer is unchanged."""
     consumed_event: CpuGpuEvent
     """
     Event used to synchronize access to the intermediate buffer. The async worker calls
@@ -64,6 +75,8 @@ class AsyncEplbLayerResult:
     thread calls record() after it finishes transferring weights out of the intermediate
     buffer in _move_to_workspace()
     """
+    packed_layers: list[PackedLayerCommit] | None = None
+    is_last: bool = False
 
 
 def get_ep_ranks_with_experts_batch(
@@ -393,7 +406,7 @@ def move_to_buffer(
             if src_local != -1:
                 with device_stream(stream):
                     for w, b in zip(expert_weights, expert_weights_buffers):
-                        b[dst].copy_(w[src_local], non_blocking=True)
+                        ce_copy_d2d(b[dst], w[src_local], stream)
     transfer_metadata = TransferMetadata(
         is_unchanged=is_unchanged,
         is_received_locally=is_received_locally,
@@ -583,6 +596,10 @@ def _copy_rows_kernel(
     tl.store(dst_ptr + dst_row * row_len + offs, v, mask=mask)
 
 
+_COPY_ROWS_CACHE: dict[torch.device, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+_COPY_ROWS_SLOT: dict[torch.device, int] = {}
+
+
 def copy_rows(
     dst: Sequence[torch.Tensor],
     dst_rows: list[int],
@@ -596,7 +613,28 @@ def copy_rows(
             for i, j in zip(dst_rows, src_rows):
                 d[i].copy_(s[j], non_blocking=True)
         return
-    rows = async_tensor_h2d(dst_rows + src_rows, dst[0].device, torch.int32)
+    dev = dst[0].device
+    row_list = dst_rows + src_rows
+    n_idx = len(row_list)
+    slots = _COPY_ROWS_CACHE.get(dev)
+    if slots is None or slots[0][0].numel() < n_idx:
+        cap = max(256, n_idx)
+        slots = [
+            (
+                torch.empty(cap, dtype=torch.int32, pin_memory=True),
+                torch.empty(cap, dtype=torch.int32, device=dev),
+            )
+            for _ in range(64)
+        ]
+        _COPY_ROWS_CACHE[dev] = slots
+        _COPY_ROWS_SLOT[dev] = 0
+    s_idx = _COPY_ROWS_SLOT[dev]
+    _COPY_ROWS_SLOT[dev] = (s_idx + 1) & 63
+    cpu_buf, gpu_buf = slots[s_idx]
+    cpu_view = cpu_buf[:n_idx]
+    cpu_view.copy_(torch.tensor(row_list, dtype=torch.int32))
+    rows = gpu_buf[:n_idx]
+    rows.copy_(cpu_view, non_blocking=True)
     for d, s in zip(dst, src):
         row_len = d.numel() // d.shape[0]
         block = 16384 // d.element_size()
@@ -782,6 +820,11 @@ def rearrange_expert_weights_inplace(
         new_global_expert_indices_cpu = new_global_expert_indices.cpu().numpy()
 
     for layer_idx in range(num_moe_layers):
+        if rank_mapping is None and np.array_equal(
+            old_global_expert_indices_cpu[layer_idx],
+            new_global_expert_indices_cpu[layer_idx],
+        ):
+            continue
         transfer_metadata = move_to_buffer(
             num_local_experts=num_local_physical_experts,
             old_indices=old_global_expert_indices_cpu[layer_idx],
@@ -891,4 +934,149 @@ def _map_new_expert_indices_with_rank_mapping(
     return mapped_expert_indices
 
 
-__all__ = ["transfer_layer", "move_from_buffer", "TransferMetadata"]
+def plan_packed_layer_batches(
+    old_indices_all: np.ndarray,
+    new_indices_all: np.ndarray,
+    num_local_experts: int,
+    ep_size: int,
+    max_layers_per_batch: int = 8,
+) -> list[list[int]]:
+    """Deterministically FFD-pack changed layers into one `num_local_experts` buffer."""
+    layer_needs: list[tuple[int, np.ndarray, int]] = []
+    for layer_idx in range(old_indices_all.shape[0]):
+        old_l, new_l = old_indices_all[layer_idx], new_indices_all[layer_idx]
+        if np.array_equal(old_l, new_l):
+            continue
+        need = np.empty(ep_size, dtype=np.int32)
+        for r in range(ep_size):
+            s0, s1 = r * num_local_experts, (r + 1) * num_local_experts
+            is_unchanged, is_recvd_loc = _recv_masks(old_l[s0:s1], new_l[s0:s1])
+            uniq_rem, _ = _remote_recv_rows(old_l[s0:s1], new_l[s0:s1])
+            need[r] = int(np.count_nonzero(~is_unchanged & is_recvd_loc)) + len(
+                uniq_rem
+            )
+        layer_needs.append((layer_idx, need, int(need.max())))
+
+    layer_needs.sort(key=lambda item: (-item[2], item[0]))
+    bins_layers: list[list[int]] = []
+    bins_used: list[np.ndarray] = []
+    for layer_idx, need, _ in layer_needs:
+        for b_idx, used in enumerate(bins_used):
+            if len(bins_layers[b_idx]) < max_layers_per_batch and bool(
+                np.all(used + need <= num_local_experts)
+            ):
+                bins_layers[b_idx].append(layer_idx)
+                used += need
+                break
+        else:
+            bins_layers.append([layer_idx])
+            bins_used.append(need.copy())
+    return bins_layers
+
+
+def transfer_packed_layers(
+    batch_layers: Sequence[int],
+    old_indices_all_cpu: torch.Tensor,
+    new_indices_all_cpu: torch.Tensor,
+    all_expert_weights: Sequence[Sequence[torch.Tensor]],
+    ep_group: ProcessGroup,
+    communicator: EplbCommunicator,
+    stream: torch.Stream | None = None,
+) -> list[PackedLayerCommit]:
+    """Transfer a packed batch of changed layers in one communicator round."""
+    old_all_np, new_all_np = old_indices_all_cpu.numpy(), new_indices_all_cpu.numpy()
+    ep_size, ep_rank = ep_group.size(), ep_group.rank()
+    num_local = all_expert_weights[0][0].shape[0]
+    local_rows = np.arange(num_local, dtype=np.int32)
+    slot_cursor = [0] * ep_size
+    commits: list[PackedLayerCommit] = []
+
+    for layer_idx in batch_layers:
+        old_ind, new_ind = old_all_np[layer_idx], new_all_np[layer_idx]
+        layer_weights = all_expert_weights[layer_idx]
+        remote_buf_rows: list[dict[int, int]] = []
+        my_local_dst: list[int] = []
+        my_local_buf: list[int] = []
+
+        for r in range(ep_size):
+            s0, s1 = r * num_local, (r + 1) * num_local
+            old_r, new_r = old_ind[s0:s1], new_ind[s0:s1]
+            is_unchanged, is_recvd_loc = _recv_masks(old_r, new_r)
+            loc_dst = np.flatnonzero(~is_unchanged & is_recvd_loc).tolist()
+            uniq_rem, _ = _remote_recv_rows(old_r, new_r)
+            cur = slot_cursor[r]
+            if r == ep_rank:
+                my_local_dst = loc_dst
+                my_local_buf = list(range(cur, cur + len(loc_dst)))
+            cur += len(loc_dst)
+            rmap = {int(e): cur + i for i, e in enumerate(uniq_rem.tolist())}
+            cur += len(rmap)
+            assert cur <= num_local, f"Packed batch overflow ({cur} > {num_local})"
+            slot_cursor[r] = cur
+            remote_buf_rows.append(rmap)
+
+        base = ep_rank * num_local
+        old_local, new_local = (
+            old_ind[base : base + num_local],
+            new_ind[base : base + num_local],
+        )
+        expert_to_src = _first_rows(old_local)
+
+        for dst_row, buf_row in zip(my_local_dst, my_local_buf):
+            src_local = expert_to_src.get(int(new_local[dst_row]), -1)
+            if src_local != -1:
+                communicator.add_local_copy(
+                    [w[src_local] for w in layer_weights], buf_row
+                )
+
+        valid_old = old_local != -1
+        if bool(np.any(valid_old)):
+            uniq_send, first_idx = np.unique(old_local[valid_old], return_index=True)
+            send_srcs = local_rows[valid_old][first_idx]
+            send_map, recv_map = get_ep_ranks_with_experts_batch(
+                uniq_send, num_local, old_ind, new_ind
+            )
+            for expert, src in zip(uniq_send.tolist(), send_srcs.tolist()):
+                senders, recvers = send_map[expert], recv_map[expert]
+                if not senders or not recvers:
+                    continue
+                q, s_pos = len(recvers) // len(senders), senders.index(ep_rank)
+                rem_pos = len(senders) * q + s_pos
+                recv_ranks = (
+                    recvers[s_pos * q : (s_pos + 1) * q]
+                    + recvers[rem_pos : rem_pos + 1]
+                )
+                tensors = [w[src] for w in layer_weights]
+                for dst_rank in recv_ranks:
+                    communicator.add_send_to_row(
+                        tensors, dst_rank, remote_buf_rows[dst_rank][int(expert)]
+                    )
+
+        is_unchanged_me, is_recvd_loc_me = _recv_masks(old_local, new_local)
+        remote_dst = np.flatnonzero(
+            ~is_unchanged_me & ~is_recvd_loc_me & (new_local != -1)
+        ).tolist()
+        my_rmap = remote_buf_rows[ep_rank]
+        commits.append(
+            PackedLayerCommit(
+                layer_idx=layer_idx,
+                new_physical_to_logical_map=new_indices_all_cpu[layer_idx],
+                dst_rows=my_local_dst + remote_dst,
+                buf_src_rows=my_local_buf
+                + [my_rmap[int(new_local[d])] for d in remote_dst],
+            )
+        )
+
+    communicator.set_stream(stream)
+    communicator.execute()
+    return commits
+
+
+__all__ = [
+    "transfer_layer",
+    "transfer_packed_layers",
+    "plan_packed_layer_batches",
+    "move_from_buffer",
+    "TransferMetadata",
+    "PackedLayerCommit",
+]
