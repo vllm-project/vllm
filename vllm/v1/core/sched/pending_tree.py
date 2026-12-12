@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover - peek-kv is an optional extra
 # chat template forms none); a request with more cached tokens is warm.
 CLUSTER_MIN_TOKENS = 32
 # peek: initial share of the order given to the fairness lane; peek-kv's
-# dynamic lane keeps it in [0.1, 0.6].
+# dynamic lane keeps it in [0.15, 0.6].
 INITIAL_FAIRNESS_SHARE = 0.3
 # peek: wait, in seconds, of the oldest request outside any cluster at which
 # the fairness lane's age pressure saturates.

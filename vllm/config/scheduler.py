@@ -229,8 +229,10 @@ class SchedulerConfig:
       tokens with other waiting requests are kept together in the cluster
       lane, larger and deeper clusters first. An oldest-first fairness lane
       (warm ahead of cold) is interleaved into the order at a share peek-kv
-      adapts each step (0.1 to 0.6): more when many requests are outside any
-      cluster or the oldest of them has waited long. It counts the same
+      adapts each step (0.15 to 0.6): more when many requests are outside any
+      cluster or the oldest of them has waited long. The lane takes warm
+      requests first, so under sustained warm load a cold request still waits
+      behind warm ones, as under "peek-lpm". It counts the same
       CPU tier as "peek-lpm": a prefix there makes its request, or its
       cluster, warm."""
 

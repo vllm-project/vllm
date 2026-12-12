@@ -93,8 +93,9 @@ def test_disabled_without_prefix_caching():
 
 def test_cluster_order_with_fairness_lane():
     # The cluster lane leads with the cluster's members; the fairness lane
-    # (share ~0.39 here: 4 of 7 requests are singletons) slots in the oldest
-    # request second; the singletons follow in arrival order.
+    # (at the initial share, 0.3) slots in the oldest request second; the
+    # singletons follow in arrival order. With 4 of 7 requests singletons,
+    # the share for the next step rises.
     scheduler = _peek_scheduler()
     _add(scheduler, _mixed())
     scheduler._reorder_waiting_peek_lpm()
