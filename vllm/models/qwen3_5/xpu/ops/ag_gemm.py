@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from functools import lru_cache
-from typing import Any
 
 import torch
 
 from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.fp8 import Fp8BlockLinearKernel
+from vllm.model_executor.kernels.linear.fp8.block_base import FP8BlockParams
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
@@ -56,9 +56,9 @@ class AgGemm:
 
     @classmethod
     def can_implement(cls, linear: LinearBase) -> tuple[bool, str]:
-        if not isinstance(linear, ColumnParallelLinear) or linear.gather_output:
-            return False, "requires a ColumnParallelLinear without gather_output"
-        return True, ""
+        if isinstance(linear, ColumnParallelLinear) and not linear.gather_output:
+            return True, ""
+        return False, "requires a ColumnParallelLinear without gather_output"
 
     def _can_fuse(self, x: torch.Tensor, num_tokens: int) -> bool:
         """Whether `_fused` applies to this input; the base has no fused path."""
@@ -163,7 +163,9 @@ class Fp8BlockAgGemm(AgGemm):
             and _has_pipelined_all_gather()
         )
 
-    def _shard_inputs(self, x: torch.Tensor) -> tuple[Any, list[torch.Tensor]]:
+    def _shard_inputs(
+        self, x: torch.Tensor
+    ) -> tuple[FP8BlockParams, list[torch.Tensor]]:
         """The layer params and the per-rank tensors to all-gather:
         `[x_q, x_scale]` for W8A8 kernels, `[x]` for weight-only ones."""
         kernel = self.fp8_linear
@@ -178,7 +180,7 @@ class Fp8BlockAgGemm(AgGemm):
         )
         return params, [x_q, x_scale.contiguous()]
 
-    def _mm(self, params: Any, inputs: list[torch.Tensor]) -> torch.Tensor:
+    def _mm(self, params: FP8BlockParams, inputs: list[torch.Tensor]) -> torch.Tensor:
         # Weight-only kernels ignore the activation scale.
         x_scale = inputs[1] if len(inputs) > 1 else None
         return self.fp8_linear.apply_block_scaled_mm(
