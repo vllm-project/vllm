@@ -5,7 +5,8 @@
 Extends the dense indexer metadata with what aiter's paged MXFP4 MQA-logits
 kernel needs to read the cache in place: each prefill chunk as its requests,
 packed through query_start_loc into one launch, and the decode rows as
-next_n-row sequences on uniform steps. `RocmMxfp4IndexerMetadataBuilder` plans
+next_n-row sequences on uniform steps or, under adaptive verification, as
+varlen sequences of 1 to next_n rows. `RocmMxfp4IndexerMetadataBuilder` plans
 this for any model's indexer, and a two-level indexer's candidate blocks once
 a subclass sets their size. DeepSeek-V4.1's builder does, and with
 `AttentionConfig.indexer_sparse_logits` adds the per-step state the
@@ -110,6 +111,19 @@ class RocmMxfp4NativeDecode:
     """[requests, max_blocks] int32, each request's first flattened row."""
 
 
+@dataclass(slots=True)
+class RocmMxfp4VarlenDecode:
+    """A decode step's requests of 1 to next_n rows, as varlen sequences."""
+
+    next_n: int
+    query_start_loc: torch.Tensor
+    """[requests + 1] int32 first row of each request, on the device."""
+    context_lens: torch.Tensor
+    """[requests] int32 compressed context of each request."""
+    block_table: torch.Tensor
+    """[requests, max_blocks] int32 block table of each request."""
+
+
 def native_decode(
     row_lens: torch.Tensor,
     row_block_table: torch.Tensor,
@@ -196,6 +210,8 @@ class RocmMxfp4IndexerMetadata(DeepseekV32IndexerMetadata):
     pool."""
     decode_native: RocmMxfp4NativeDecode | None = None
     """The same rows as next_n-row sequences, for the dense launches."""
+    decode_varlen: RocmMxfp4VarlenDecode | None = None
+    """The same rows as varlen sequences, under adaptive verification."""
     decode_schedule: torch.Tensor | None = None
     """The dense decode launches' work schedule, built once for the step."""
     decode_shard: DecodeRowShard | None = None
@@ -427,6 +443,13 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         # across requests, so a step's shape does not fix its query lengths.
         adaptive = spec_config is not None and spec_config.enable_adaptive_verification
         self.native_next_n = 1 if adaptive else self.num_speculative_tokens + 1
+        self.varlen_next_n = self.num_speculative_tokens + 1 if adaptive else 1
+        if self.varlen_next_n > 1:
+            logger.info_once(
+                "ROCm MXFP4 indexer: adaptive-verification decode steps launch as "
+                "varlen sequences of up to %d rows a request",
+                self.varlen_next_n,
+            )
         # The indexer's logits width, which the decode schedule sizes slices by.
         max_model_len = vllm_config.model_config.max_model_len
         self.logits_width = max_model_len // self.compress_ratio
@@ -434,7 +457,10 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         # page geometry, so the step builds their schedule once, not per layer.
         self.decode_schedule_buffer = torch.empty(
             rocm_mxfp4_decode_schedule_words(
-                num_heads, head_dim, self.page_entries, self.native_next_n
+                num_heads,
+                head_dim,
+                self.page_entries,
+                self.num_speculative_tokens + 1,
             ),
             dtype=torch.int32,
             device=device,
@@ -554,6 +580,14 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                     torch.add(lengths, block - 1, out=ends)
                     ends.floor_divide_(block)
                 metadata.decode_block_ends = ends
+            # A row shard would cut varlen requests apart.
+            if self.varlen_next_n > 1 and decode_shard is None:
+                metadata.decode_varlen = RocmMxfp4VarlenDecode(
+                    self.varlen_next_n,
+                    cm.query_start_loc[: base.num_decodes + 1],
+                    context_lens[: base.num_decodes],
+                    cm.block_table_tensor[: base.num_decodes],
+                )
             metadata.decode_schedule = build_rocm_mxfp4_decode_schedule(
                 lengths,
                 self.num_heads,
@@ -562,6 +596,7 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 self.decode_schedule_buffer,
                 self.logits_width,
                 metadata.decode_native,
+                metadata.decode_varlen,
             )
         if base.prefill is not None:
             assert cm.seq_lens_cpu_upper_bound is not None
