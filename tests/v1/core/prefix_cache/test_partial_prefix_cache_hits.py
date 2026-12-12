@@ -23,6 +23,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     resolve_cache_hit_alignment_tokens,
 )
+from vllm.v1.core.prefix_cache_lookup import find_full_attention_hit
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -33,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
+    PrefixLookupGroup,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
 )
@@ -2002,19 +2004,15 @@ def test_full_attention_keeps_proven_partial_hash_boundary():
     pool = BlockPool(
         num_gpu_blocks=10, enable_caching=True, hash_block_size=hash_block_size
     )
-    spec = AttentionSpec(
-        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
-    )
+    group = PrefixLookupGroup(FullAttentionManager.config(), block_size, [0])
     req = make_request("0", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
 
     def find():
-        return FullAttentionManager.find_longest_cache_hit(
-            block_hashes=req.block_hashes,
+        return find_full_attention_hit(
+            group,
+            pool,
+            req.block_hashes,
             max_length=8,
-            kv_cache_group_ids=[0],
-            block_pool=pool,
-            block_size=spec.block_size,
-            manager_config=FullAttentionManager.config(),
             alignment_tokens=hash_block_size,
         )
 

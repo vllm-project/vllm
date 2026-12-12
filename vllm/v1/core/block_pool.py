@@ -17,6 +17,7 @@ from vllm.distributed.kv_events import (
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.gc_utils import gc_untrack
+from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -116,6 +117,7 @@ class PrefixNode:
     node_blocks: list[BlockHashWithGroupId]
     children: set[BlockHash] = field(default_factory=set)
     is_branch: bool = False
+    superseded: bool = False
 
     def add_children(self, children: Iterable[BlockHash]) -> None:
         self.children.update(children)
@@ -124,94 +126,95 @@ class PrefixNode:
 
 
 class PrefixCache:
-    """Track the cached blocks needed to resume each completed prefix."""
+    """Index resumable prefixes. Only completed turns set eviction priority."""
 
     def __init__(self, pool: "BlockPool", hashes_per_block: dict[int, int]) -> None:
-        self.groups = [
-            (group_id, stride, make_block_hash_with_group_id(BlockHash(b""), group_id))
-            for group_id, stride in hashes_per_block.items()
-        ]
+        self.hashes_per_block = hashes_per_block
+        self.hash_block_size = pool.hash_block_size
+        self.null_block = pool.null_block
         self.cached_block_hash_to_block = pool.cached_block_hash_to_block
         self.cached_block_hashes_by_block = pool.cached_block_hashes_by_block
         self.prefixes_by_block_hash: defaultdict[
             BlockHashWithGroupId, set[BlockHash]
         ] = defaultdict(set)
-        self.nodes: OrderedDict[BlockHash, PrefixNode] = OrderedDict()
+        self.nodes: dict[BlockHash, PrefixNode] = {}
+        self.eviction_order: OrderedDict[BlockHash, None] = OrderedDict()
 
-    def insert(
-        self,
-        block_hashes: list[BlockHash],
-        end: int,
-        branch_end: int,
-        state_start_blocks: dict[int, int],
-    ) -> None:
-        """Link a completed prefix to its nearest cached ancestor."""
-        if not 0 < end <= len(block_hashes):
-            return
-        branch_hash = (
-            block_hashes[branch_end - 1]
-            if 0 < branch_end <= len(block_hashes)
-            else None
-        )
+    def find_prefix(
+        self, block_hashes: list[BlockHash], max_length: int, alignment: int
+    ) -> int:
+        """Return the number of hashes covered by the nearest cached prefix."""
+        if not self.nodes:
+            return 0
+        end = round_down(max_length, alignment) // self.hash_block_size
+        step = alignment // self.hash_block_size
+        for pos in range(end, 0, -step):
+            if block_hashes[pos - 1] in self.nodes:
+                return pos
+        return 0
+
+    def insert(self, prefix_hash: BlockHash, node: PrefixNode) -> None:
+        self.nodes[prefix_hash] = node
+        for key in chain(node.subtree_blocks, node.node_blocks):
+            self.prefixes_by_block_hash[key].add(prefix_hash)
+        if node.parent is not None:
+            self.nodes[node.parent].add_children((prefix_hash,))
+
+    def finish(self, prefix_hash: BlockHash, branch_hash: BlockHash | None) -> None:
         if branch_hash is not None and branch_hash in self.nodes:
             self.nodes[branch_hash].is_branch = True
-        prefix_hash = block_hashes[end - 1]
-        if prefix_hash in self.nodes:
-            self.nodes.move_to_end(prefix_hash)
+        if prefix_hash in self.eviction_order:
+            self.eviction_order.move_to_end(prefix_hash)
             return
+        self.eviction_order[prefix_hash] = None
+        # Only completed turns count towards the one-turn rollback window.
+        parent = self._previous_turn(self.nodes[prefix_hash])
+        if parent is not None and not self.nodes[parent].is_branch:
+            previous = self._previous_turn(self.nodes[parent])
+            if previous is not None:
+                self.nodes[previous].superseded = True
+                self.eviction_order.move_to_end(previous, last=False)
 
-        node = self._get_cached_prefix(block_hashes, end, state_start_blocks)
-        if node is None:
-            return
-        node.is_branch = prefix_hash == branch_hash
-        self.nodes[prefix_hash] = node
-        for block_hash in chain(node.subtree_blocks, node.node_blocks):
-            self.prefixes_by_block_hash[block_hash].add(prefix_hash)
-        if node.parent is not None:
-            parent_node = self.nodes[node.parent]
-            parent_node.add_children((prefix_hash,))
-            # Keep the previous prefix for rollback and evict its parent first.
-            if not parent_node.is_branch and parent_node.parent is not None:
-                self.nodes.move_to_end(parent_node.parent, last=False)
+    def _previous_turn(self, node: PrefixNode) -> BlockHash | None:
+        parent = node.parent
+        while parent is not None and parent not in self.eviction_order:
+            parent = self.nodes[parent].parent
+        return parent
 
-    def _get_cached_prefix(
+    def get_blocks(
         self,
         block_hashes: list[BlockHash],
-        end: int,
-        state_start_blocks: dict[int, int],
-    ) -> PrefixNode | None:
-        """Collect the blocks needed to resume from the nearest cached parent."""
-        start = end - 1
-        while start and block_hashes[start - 1] not in self.nodes:
-            start -= 1
-        parent = block_hashes[start - 1] if start else None
-        subtree_blocks: list[BlockHashWithGroupId] = []
-        node_blocks: list[BlockHashWithGroupId] = []
-        for group_id, stride, suffix in self.groups:
-            if group_id in state_start_blocks:
-                first = state_start_blocks[group_id] * stride
-                hashes = node_blocks
-            else:
-                # The parent already covers earlier blocks in this group.
-                first = start - start % stride
-                hashes = subtree_blocks
-            for i in range(first, end, stride):
-                block_hash = BlockHashWithGroupId(
-                    block_hashes[min(i + stride, end) - 1] + suffix
-                )
-                if self.cached_block_hash_to_block.get_one_block(block_hash) is None:
-                    return None
-                hashes.append(block_hash)
-        if not node_blocks:
-            return None
-        return PrefixNode(parent, subtree_blocks, node_blocks)
+        max_length: int,
+        alignment: int,
+        rows: list[list[KVCacheBlock]],
+    ) -> int:
+        """Fill the block tables from the longest indexed prefix."""
+        end = self.find_prefix(block_hashes, max_length, alignment)
+        if not end:
+            return 0
+        node = self.nodes[block_hashes[end - 1]]
+        path = [node]
+        while path[-1].parent is not None:
+            path.append(self.nodes[path[-1].parent])
+        history = chain.from_iterable(n.subtree_blocks for n in reversed(path))
+        for key in chain(history, node.node_blocks):
+            block = self.cached_block_hash_to_block.get_one_block(key)
+            if block is None:
+                for row in rows:
+                    row.clear()
+                return 0
+            rows[get_group_id(key)].append(block)
+        for gid, stride in self.hashes_per_block.items():
+            missing = cdiv(end, stride) - len(rows[gid])
+            if missing:
+                rows[gid][:0] = [self.null_block] * missing
+        return end * self.hash_block_size
 
     def pop_evictable_blocks(self) -> list[KVCacheBlock]:
         """Remove the next evictable prefix and return its unshared free blocks."""
-        for prefix_hash, node in self.nodes.items():
-            if node.children and (
-                node.is_branch or any(not self.nodes[c].children for c in node.children)
-            ):
+        for prefix_hash in self.eviction_order:
+            node = self.nodes[prefix_hash]
+            if node.children and (node.is_branch or not node.superseded):
                 continue
             blocks = []
             block_hashes = (
@@ -220,7 +223,14 @@ class PrefixCache:
                 else chain(node.node_blocks, node.subtree_blocks)
             )
             for block_hash in block_hashes:
-                if len(self.prefixes_by_block_hash[block_hash]) > 1:
+                owners = self.prefixes_by_block_hash[block_hash]
+                if len(owners) > 1 and (
+                    block_hash in node.subtree_blocks
+                    or any(
+                        other != prefix_hash and other in self.eviction_order
+                        for other in owners
+                    )
+                ):
                     continue
                 block = self.cached_block_hash_to_block.get_one_block(block_hash)
                 if (
@@ -236,16 +246,30 @@ class PrefixCache:
 
     def clear(self) -> None:
         self.nodes.clear()
+        self.eviction_order.clear()
         self.prefixes_by_block_hash.clear()
 
     def invalidate(self, block_hash: BlockHashWithGroupId) -> None:
         """Remove all prefixes that depend on the evicted block."""
         while prefixes := self.prefixes_by_block_hash.get(block_hash):
-            self._remove(next(iter(prefixes)))
+            prefix = next(iter(prefixes))
+            node = self.nodes[prefix]
+            if not node.children or block_hash not in node.subtree_blocks:
+                self._remove(prefix)
+                continue
+
+            # Every descendant needs this history. Remove leaves first to
+            # avoid copying a growing list of invalid blocks down the tree.
+            subtree = [prefix]
+            for key in subtree:
+                subtree.extend(self.nodes[key].children)
+            for key in reversed(subtree):
+                self._remove(key)
 
     def _remove(self, prefix_hash: BlockHash) -> None:
         """Transfer the removed node's subtree blocks to its children."""
         node = self.nodes.pop(prefix_hash)
+        self.eviction_order.pop(prefix_hash, None)
         if node.children:
             for block_hash in node.subtree_blocks:
                 self.prefixes_by_block_hash[block_hash].update(node.children)
@@ -404,10 +428,8 @@ class BlockPool:
             block_mask: Optional mask aligned with
                 `blocks[num_cached_blocks:num_full_blocks]`. When provided,
                 blocks where the mask is False are skipped (treated like null
-                blocks). Used by groups whose `find_longest_cache_hit` only
-                consults a subset of blocks (e.g. SWA tail-window), so blocks
-                that can never serve a hit stay out of the prefix-cache hash
-                map.
+                blocks). Groups such as sliding window attention use this to
+                skip blocks that can never serve a prefix hit.
             materialized: Whether the blocks already hold committed KV/state
                 bytes on device from an earlier step (e.g. decode states cached
                 on free) and do not need to be treated as unmaterialized in the
@@ -869,7 +891,11 @@ class BlockPool:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         prefix_cache = self.prefix_cache
-        if prefix_cache is None or not prefix_cache.nodes or self._reuse_watchers:
+        if (
+            prefix_cache is None
+            or not prefix_cache.eviction_order
+            or self._reuse_watchers
+        ):
             ret = queue.popleft_n(num_blocks)
         else:
             ret = queue.popleft_n(num_blocks, stop_at_cached=True)
