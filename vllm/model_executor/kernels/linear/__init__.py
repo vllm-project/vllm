@@ -1108,6 +1108,7 @@ def init_mxfp8_linear_kernel(
     weight_shape: tuple[int, int],
     bmm_batch_size: int | None = None,
     activation_quant_key: QuantKey | None = kMxfp8Dynamic,
+    scale_block_size: tuple[int, int] = (1, 32),
 ) -> Mxfp8LinearKernel:
     """Select and instantiate the best MXFP8 linear kernel for the
     current platform and `(N, K)` weight shape.
@@ -1125,6 +1126,7 @@ def init_mxfp8_linear_kernel(
         weight_shape=weight_shape,
         bmm_batch_size=bmm_batch_size,
         activation_quant_key=activation_quant_key,
+        scale_block_size=scale_block_size,
     )
 
     platform = current_platform._enum
