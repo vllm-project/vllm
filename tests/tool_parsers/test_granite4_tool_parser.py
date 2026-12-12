@@ -145,3 +145,87 @@ def test_tool_call_parser_complex(min_chunk: int, max_chunk: int, tokenizer):
 
     assert content == "".join(text_messages)
     assert tool_calls == create_complex_input(False)
+
+
+NESTED_END_TAG_ARGUMENTS = {"city": "prefix </tool_call> suffix"}
+
+
+def nested_end_tag_input() -> tuple[str, str]:
+    text_before = "Here goes the weather call: \n"
+    text_after = " See? I'm a helpful assistant."
+    tool_call = {"name": "get_weather", "arguments": NESTED_END_TAG_ARGUMENTS}
+    model_output = (
+        text_before
+        + "<tool_call> "
+        + json.dumps(tool_call)
+        + " </tool_call>"
+        + text_after
+    )
+    return model_output, text_before + text_after
+
+
+@pytest.mark.parametrize(
+    "min_chunk, max_chunk",
+    [
+        (1, 1),
+        (1, 2),
+        (5, 7),
+        (6, 20),
+        (10_000, 10_000),
+    ],
+)
+def test_end_tag_inside_argument_streaming(min_chunk: int, max_chunk: int, tokenizer):
+    # A literal end token inside a string argument must not close the tool call.
+    model_output, expected_content = nested_end_tag_input()
+    request = ChatCompletionRequest(seed=42, model=MODEL, messages=[])
+    parser = Granite4ToolParser(tokenizer=tokenizer)
+
+    content = ""
+    tool_calls = list[dict[str, Any]]()
+    current_name = "__start__"
+    current_args = ""
+
+    for text in random_chunks(model_output, min_chunk, max_chunk):
+        delta = parser.extract_tool_calls_streaming(
+            previous_text="",
+            current_text="",
+            delta_text=text,
+            previous_token_ids=[],
+            current_token_ids=[],
+            delta_token_ids=[],
+            request=request,
+        )
+        if delta is None:
+            continue
+        if delta.content:
+            content += delta.content
+        for tool_call in delta.tool_calls:
+            delta_func = tool_call.function
+            if delta_func.name is not None:
+                current_name = delta_func.name
+            if delta_func.arguments:
+                current_args += delta_func.arguments
+
+    if current_name != "__start__":
+        tool_calls.append({"name": current_name, "arguments": json.loads(current_args)})
+
+    assert content == expected_content
+    assert tool_calls == [
+        {"name": "get_weather", "arguments": NESTED_END_TAG_ARGUMENTS}
+    ]
+
+
+def test_end_tag_inside_argument_non_streaming(tokenizer):
+    model_output, expected_content = nested_end_tag_input()
+    request = ChatCompletionRequest(seed=42, model=MODEL, messages=[])
+    parser = Granite4ToolParser(tokenizer=tokenizer)
+
+    result = parser.extract_tool_calls(model_output, request)
+
+    assert result.tools_called
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].function.name == "get_weather"
+    assert (
+        json.loads(result.tool_calls[0].function.arguments) == NESTED_END_TAG_ARGUMENTS
+    )
+    assert result.content == expected_content

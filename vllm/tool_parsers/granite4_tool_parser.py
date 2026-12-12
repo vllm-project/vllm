@@ -98,35 +98,18 @@ class Granite4ToolParser(ToolParser):
             tools_called=False, tool_calls=[], content=model_output
         )
         try:
-            delimiters = [("TC_START", self.tc_start), ("TC_END", self.tc_end)]
-            pattern = "|".join(f"(?P<{name}>{pattern})" for name, pattern in delimiters)
-            regex = re.compile(pattern)
-
             text_segments = list[str]()
             tc_segments = list[str]()
             last_cut_loc = 0
 
-            for match in regex.finditer(model_output):
-                match_type = match.lastgroup
-                if match_type == "TC_START":
-                    assert not self.in_tc, "Two tool call start tokens found in a row"
-                    if preceding_text := model_output[last_cut_loc : match.start()]:
-                        text_segments.append(preceding_text)
-                    self.in_tc = True
-                elif match_type == "TC_END":
-                    assert self.in_tc, (
-                        "Tool call end token found without corresponding start token"
-                    )
-                    tool_text = model_output[last_cut_loc : match.start()]
-                    assert tool_text, (
-                        "Expected the model to generate text between tool call tokens"
-                    )
-                    tc_segments.append(tool_text)
-                    self.in_tc = False
-                else:
-                    raise ValueError("Unexpected match")
-                last_cut_loc = match.end()
-            assert not self.in_tc, "The model generated an incomplete tool call"
+            while start_match := self.start_regex.search(model_output, last_cut_loc):
+                if preceding_text := model_output[last_cut_loc : start_match.start()]:
+                    text_segments.append(preceding_text)
+                end_index = self._find_end_token(model_output, start_match.end())
+                if end_index is None:
+                    raise ValueError("The model generated an incomplete tool call")
+                tc_segments.append(model_output[start_match.end() : end_index])
+                last_cut_loc = end_index + len(self.tc_end)
             if final_text := model_output[last_cut_loc:]:
                 text_segments.append(final_text)
 
@@ -151,16 +134,13 @@ class Granite4ToolParser(ToolParser):
         self,
         delta_text: str,
     ) -> tuple[bool, str, str]:
-        start_token_pos = start_token_end = end_token_pos = end_token_end = -1
+        start_token_pos = start_token_end = -1
 
         if start_match := self.start_regex.search(delta_text, partial=True):
             if not start_match.partial:
                 start_token_pos, start_token_end = start_match.span()
             elif start_match.end() > start_match.start():
                 start_token_pos = -2
-
-        if end_match := self.end_regex.search(delta_text):
-            end_token_pos, end_token_end = end_match.span()
 
         # Done means that we've exhausted the current buffer
         # and need more output from the model
@@ -175,32 +155,52 @@ class Granite4ToolParser(ToolParser):
                 self.look_ahead = delta_text[start_match.start() :]
             else:
                 content = delta_text
+            return done, content, tc_text
 
-        elif not self.in_tc:
+        if not self.in_tc:
             # we're entering a new tool call
             self.in_tc = True
-
             content = delta_text[:start_token_pos]
-            if end_token_pos > 0:
-                self.start_in_tc = False
-                tc_text = delta_text[start_token_end:end_token_pos]
-                self.look_ahead = delta_text[end_token_end:]
-                done = False  # There could be more content already buffered
-            else:
-                self.look_ahead = delta_text[start_token_pos:]
 
-        elif end_token_pos < 0:
-            # we're in between the start and the end token
-            assert self.in_tc
-            self.look_ahead = delta_text
-        else:
-            # We have found the end
-            assert self.in_tc
-            tc_text = delta_text[start_token_end:end_token_pos]
-            self.in_tc = False
-            self.look_ahead = delta_text[end_token_end:]
-            done = False  # There could be more content already buffered
+        # The end token can also appear inside a string argument, so only a
+        # match outside a JSON string ends the tool call.
+        end_index = self._find_end_token(delta_text, start_token_end)
+        if end_index is None:
+            # still inside the tool call, wait for more output
+            self.look_ahead = delta_text[start_token_pos:]
+            return done, content, tc_text
+
+        tc_text = delta_text[start_token_end:end_index]
+        self.in_tc = False
+        self.look_ahead = delta_text[end_index + len(self.tc_end) :]
+        done = False  # There could be more content already buffered
         return done, content, tc_text
+
+    def _find_end_token(self, text: str, start: int) -> int | None:
+        """Return where the tool call starting at ``start`` ends, if it does.
+
+        A string argument may contain the end token literally, for example
+        ``{"city": "prefix </tool_call> suffix"}``. The end token only closes
+        the tool call when it is not inside a JSON string.
+        """
+        in_string = False
+        escaped = False
+        scanned = start
+        for match in self.end_regex.finditer(text, start):
+            for char in text[scanned : match.start()]:
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        in_string = False
+                elif char == '"':
+                    in_string = True
+            if not in_string:
+                return match.start()
+            scanned = match.start()
+        return None
 
     def extract_tool_calls_streaming(
         self,
