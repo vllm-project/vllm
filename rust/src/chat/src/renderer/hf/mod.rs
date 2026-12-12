@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde::Serialize;
@@ -256,8 +257,17 @@ impl HfChatRenderer {
     ) -> Result<RenderedPrompt> {
         let lowered = effective_template.developer_role().lower(&request.messages);
         let content_format = effective_template.content_format_for(&lowered);
-        let mut messages =
-            to_template_messages(&lowered, content_format, self.multimodal.as_ref())?;
+        // Tool references reach the template only as parts, so only in the
+        // `openai` format.
+        let keeps_tool_references = effective_template.renders_tool_references()
+            && content_format == ChatTemplateContentFormat::OpenAi;
+        let mut messages = to_template_messages(
+            &lowered,
+            request,
+            content_format,
+            keeps_tool_references,
+            self.multimodal.as_ref(),
+        )?;
 
         // Handling of `continue_final_message`:
         // Append a sentinel tag to the final message content, render as usual, then
@@ -413,26 +423,49 @@ struct TemplateToolDefinition {
 }
 
 /// Convert chat messages into the JSON shape expected by Jinja chat templates.
+///
+/// Tool references become the tools' schema lines, except that with
+/// `keeps_tool_references` a tool result keeps them when the template lists
+/// every tool they name, as a template expands a reference from `tools`.
 fn to_template_messages<'a>(
     messages: &'a [ChatMessage],
+    request: &ChatRequest,
     content_format: ChatTemplateContentFormat,
+    keeps_tool_references: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<Vec<TemplateMessage<'a>>> {
     messages
         .iter()
-        .map(|message| to_template_message(message, content_format, multimodal))
+        .map(|message| {
+            to_template_message(
+                message,
+                request,
+                content_format,
+                keeps_tool_references,
+                multimodal,
+            )
+        })
         .collect()
 }
 
 fn to_template_message<'a>(
     message: &'a ChatMessage,
+    request: &ChatRequest,
     content_format: ChatTemplateContentFormat,
+    keeps_tool_references: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateMessage<'a>> {
+    let template_content = |content: &ChatContent| {
+        to_template_content(
+            &content.tool_references_as_schema_lines(request),
+            content_format,
+            multimodal,
+        )
+    };
     Ok(match message {
         ChatMessage::System { content } => TemplateMessage {
             role: "system",
-            content: to_template_content(content, content_format, multimodal)?,
+            content: template_content(content)?,
             tools: None,
             reasoning: None,
             reasoning_content: None,
@@ -441,7 +474,7 @@ fn to_template_message<'a>(
         },
         ChatMessage::Developer { content, tools } => TemplateMessage {
             role: "developer",
-            content: to_template_content(content, content_format, multimodal)?,
+            content: template_content(content)?,
             tools: tools.as_deref().map(to_template_tools),
             reasoning: None,
             reasoning_content: None,
@@ -450,7 +483,7 @@ fn to_template_message<'a>(
         },
         ChatMessage::User { content } => TemplateMessage {
             role: "user",
-            content: to_template_content(content, content_format, multimodal)?,
+            content: template_content(content)?,
             tools: None,
             reasoning: None,
             reasoning_content: None,
@@ -485,18 +518,28 @@ fn to_template_message<'a>(
         ChatMessage::ToolResponse {
             content,
             tool_call_id,
-        } => TemplateMessage {
-            role: "tool",
-            content: to_template_tool_content(content, content_format, multimodal)?,
-            tools: None,
-            reasoning: None,
-            reasoning_content: None,
-            tool_calls: None,
-            tool_call_id: Some(tool_call_id.clone()),
-        },
+        } => {
+            // Never both forms in one result: GLM-5.3 renders only the
+            // references when the first part is one.
+            let listed = |name: &str| request.tools().iter().any(|tool| tool.name == name);
+            let content = if keeps_tool_references && content.tool_references().all(listed) {
+                Cow::Borrowed(content)
+            } else {
+                content.tool_references_as_schema_lines(request)
+            };
+            TemplateMessage {
+                role: "tool",
+                content: to_template_tool_content(&content, content_format, multimodal)?,
+                tools: None,
+                reasoning: None,
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some(tool_call_id.clone()),
+            }
+        }
         ChatMessage::Custom { role, content } => TemplateMessage {
             role,
-            content: to_template_content(content, content_format, multimodal)?,
+            content: template_content(content)?,
             tools: None,
             reasoning: None,
             reasoning_content: None,
@@ -627,7 +670,9 @@ fn to_template_string_content(
                             .and_then(|multimodal| multimodal.audio_token.as_deref())
                             .ok_or(Error::UnsupportedMultimodalContent("audio"))
                     }
-                    ChatContentPart::ToolReference { name } => Ok(name.as_str()),
+                    ChatContentPart::ToolReference { .. } => {
+                        unreachable!("tool references are written as schema lines")
+                    }
                 })
                 .collect::<Result<_>>()?;
             Ok(segments.join("\n"))
@@ -734,6 +779,7 @@ mod tests {
     use super::developer::tests::ALTERNATING_TURNS;
     use super::{ChatTemplateContentFormatOption, HfChatRenderer, MultimodalRenderInfo};
     use crate::EffortValue;
+    use crate::renderer::test_utils::tool_search_request;
     use crate::request::{
         ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice,
         GenerationPromptMode, ResolvedToolContext,
@@ -743,6 +789,7 @@ mod tests {
     const QWEN3_0_6B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen3.jinja");
     const QWEN3_5_0_8B_TEMPLATE: &str = include_str!("../../../tests/templates/qwen35.jinja");
     const STEP5_VL_TEMPLATE: &str = include_str!("../../../tests/templates/step5_vl.jinja");
+    const GLM_5_3_TEMPLATE: &str = include_str!("../glm5_next/fixtures/glm_5_3.jinja");
 
     fn sample_request(messages: Vec<ChatMessage>) -> ChatRequest {
         let tool_context = ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap();
@@ -1338,14 +1385,68 @@ mod tests {
             "x\ny"
             "x"
             "x\n<image>"
-            "x\nget_weather"
+            "x\n{\"name\": \"get_weather\", \"parameters\": {\"type\": \"object\"}, \"type\": \"function\"}"
             OpenAi:
             [{"type": "text", "text": "a"}, {"type": "text", "text": ""}, {"type": "text", "text": "b"}]
             []
             "x\ny"
             "x"
             [{"type": "text", "text": "x"}, {"type": "image"}]
-            [{"type": "text", "text": "x"}, {"type": "tool_reference", "name": "get_weather"}]
+            "x\n{\"name\": \"get_weather\", \"parameters\": {\"type\": \"object\"}, \"type\": \"function\"}"
+        "#]].assert_eq(&rendered);
+    }
+
+    /// A tool result keeps its references only for a template that expands
+    /// them from `tools`, in the `openai` format, and when it lists every
+    /// referenced tool; otherwise it is the tools' schema lines.
+    #[test]
+    fn tool_references_reach_only_templates_that_render_them() {
+        let request = tool_search_request(&["get_weather"]);
+        let mut tools_excluded = request.clone();
+        tools_excluded.tool_context.tool_choice = ChatToolChoice::None;
+        tools_excluded.tool_context.exclude_initial_tools_if_none();
+        let (auto, string) = (
+            ChatTemplateContentFormatOption::Auto,
+            ChatTemplateContentFormatOption::String,
+        );
+        let cases = [
+            ("glm_5_3", GLM_5_3_TEMPLATE, auto, &request),
+            ("glm_5_3 string", GLM_5_3_TEMPLATE, string, &request),
+            (
+                "glm_5_3 tools excluded",
+                GLM_5_3_TEMPLATE,
+                auto,
+                &tools_excluded,
+            ),
+            ("qwen3", QWEN3_0_6B_TEMPLATE, auto, &request),
+        ];
+
+        let rendered = cases
+            .into_iter()
+            .map(|(name, template, content_format, request)| {
+                let prompt = render_mm(template, request, content_format)
+                    .unwrap()
+                    .prompt
+                    .into_text()
+                    .unwrap();
+                let result = prompt.rsplit_once("<tool_response>").unwrap().1;
+                let result = result.split_once("</tool_response>").unwrap().0;
+                format!("{name}:\n{result}\n")
+            })
+            .collect::<String>();
+        expect![[r#"
+            glm_5_3:
+            <tools>
+            {"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
+            </tools>
+            glm_5_3 string:
+            {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+            glm_5_3 tools excluded:
+            get_weather
+            qwen3:
+
+            {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+
         "#]].assert_eq(&rendered);
     }
 
