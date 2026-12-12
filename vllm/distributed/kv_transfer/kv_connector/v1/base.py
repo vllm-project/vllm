@@ -205,8 +205,9 @@ class KVConnectorBase_V1(ABC):
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Whether external hits can complete divergent local hybrid hits.
 
-        A capable connector restores lagging recurrent state when the local
-        full-attention group reaches a deeper boundary. Defaults to False.
+        A capable connector restores lagging recurrent (Mamba) or
+        sliding-window state when local full-attention groups reach a deeper
+        boundary. Defaults to False.
         """
         return False
 

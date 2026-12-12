@@ -712,7 +712,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             key=lambda g: not issubclass(g.manager_cls, FullAttentionManager)
         )
 
-        # Dense reference group for per-group lookups (None when the model
+        # Dense reference group(s) for per-group lookups (None when the model
         # has no full-attention layers): full attention is downward-closed,
         # so any group reporting a longer per-group hit implies the union of
         # per-group hits is not consistent at a single boundary (#46453).
@@ -721,6 +721,37 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             first.group_ids[0]
             if issubclass(first.manager_cls, FullAttentionManager)
             else None
+        )
+        self.full_attention_group_ids: tuple[int, ...] = tuple(
+            gid
+            for group in self.attention_groups
+            if issubclass(group.manager_cls, FullAttentionManager)
+            for gid in group.group_ids
+        )
+        # Non-full-attention cacheable groups whose state a capable P/D KV
+        # connector restores from the remote prefiller even when their local
+        # prefix cache lags behind full attention (recurrent SSM state or
+        # trailing sliding-window blocks).
+        self.sliding_window_group_ids: frozenset[int] = frozenset(
+            gid
+            for group in self.attention_groups
+            if issubclass(group.manager_cls, SlidingWindowManager)
+            for gid in group.group_ids
+        )
+        self.restorable_hybrid_group_ids: tuple[int, ...] = tuple(
+            gid
+            for group in self.attention_groups
+            if issubclass(group.manager_cls, (MambaManager, SlidingWindowManager))
+            for gid in group.group_ids
+        )
+        self.non_restorable_group_ids: tuple[int, ...] = tuple(
+            gid
+            for group in self.attention_groups
+            if not issubclass(
+                group.manager_cls,
+                (FullAttentionManager, MambaManager, SlidingWindowManager),
+            )
+            for gid in group.group_ids
         )
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
@@ -811,8 +842,26 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             if is_simple_hybrid:
                 break
 
-        # Truncate every full-attention group (target and draft) blocks
-        # to final hit_length.
+        self.truncate_full_attention_blocks(
+            block_hashes, hit_blocks_by_group, hit_length
+        )
+
+        # Uncached shared prefix detection: if any attn. group cached a longer
+        # prefix than the reconciled hit, it is an uncached common prefix across
+        # requests that a sparse-retention group hasn't cached yet.
+        num_uncached_common_prefix_tokens = longest_hit_length - hit_length
+        cache_hit_blocks = tuple(
+            blocks if blocks is not None else [] for blocks in hit_blocks_by_group
+        )
+        return cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
+
+    def truncate_full_attention_blocks(
+        self,
+        block_hashes: list[BlockHash],
+        hit_blocks_by_group: Sequence[list[KVCacheBlock] | None],
+        hit_length: int,
+    ) -> None:
+        """Truncate every full-attention group's hit blocks to `hit_length`."""
         for group in self.attention_groups:
             if not issubclass(group.manager_cls, FullAttentionManager):
                 continue
@@ -843,15 +892,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                         cached = block_pool.get_cached_block(partial_hash, [group_id])
                         if cached and not block_pool.is_block_unmaterialized(cached[0]):
                             blks[-1] = cached[0]
-
-        # Uncached shared prefix detection: if any attn. group cached a longer
-        # prefix than the reconciled hit, it is an uncached common prefix across
-        # requests that a sparse-retention group hasn't cached yet.
-        num_uncached_common_prefix_tokens = longest_hit_length - hit_length
-        cache_hit_blocks = tuple(
-            blocks if blocks is not None else [] for blocks in hit_blocks_by_group
-        )
-        return cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
 
     def find_longest_cache_hit_per_group(
         self,

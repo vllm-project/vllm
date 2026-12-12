@@ -1294,8 +1294,9 @@ class Scheduler(SchedulerInterface):
 
                         if hit_diverged and num_external_computed_tokens == 0:
                             # No external tokens back the deeper local hit, so its
-                            # resume boundary would have no valid Mamba state.
-                            # Reconcile to the boundary every group agrees on.
+                            # resume boundary would have no valid recurrent or
+                            # sliding-window state. Reconcile to the boundary every
+                            # group agrees on.
                             (
                                 new_computed_blocks,
                                 num_new_local_computed_tokens,
