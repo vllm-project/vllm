@@ -19,6 +19,9 @@ def _config(
     pp: int = 1,
     dcp: int = 1,
     pcp: int = 1,
+    distributed_executor_backend: str = "mp",
+    object_key_prefix: str | None = None,
+    sequence_parallel_moe: bool = False,
     runner_type: str = "generate",
     is_moe: bool = True,
     sliding_window: int | None = None,
@@ -37,8 +40,12 @@ def _config(
             pipeline_parallel_size=pp,
             decode_context_parallel_size=dcp,
             prefill_context_parallel_size=pcp,
+            distributed_executor_backend=distributed_executor_backend,
+            use_sequence_parallel_moe=sequence_parallel_moe,
         ),
-        aux_output_config=AuxOutputConfig(enable_return_routed_experts=True),
+        aux_output_config=AuxOutputConfig(
+            enable_return_routed_experts=True, object_key_prefix=object_key_prefix
+        ),
         cache_config=SimpleNamespace(
             enable_prefix_caching=enable_prefix_caching,
         ),
@@ -103,8 +110,10 @@ def test_object_put_timeout_follows_execute_model_timeout(monkeypatch):
             "adaptive speculative verification",
         ),
         ({"pp": 2}, "pipeline parallelism"),
-        ({"pcp": 2}, "prefill context parallelism"),
-        ({"dcp": 2, "pcp": 2}, "prefill context parallelism"),
+        (
+            {"pcp": 2, "distributed_executor_backend": "external_launcher"},
+            "external_launcher cannot deliver inline routed experts",
+        ),
     ],
 )
 def test_aux_output_connector_rejects_unsupported_configuration(kwargs, error):
@@ -115,6 +124,25 @@ def test_aux_output_connector_rejects_unsupported_configuration(kwargs, error):
 @pytest.mark.parametrize("dcp", [2, 4])
 def test_aux_output_config_allows_decode_context_parallelism(dcp):
     VllmConfig._verify_aux_output_compatibility(_config(dcp=dcp))
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"pcp": 2},
+        {"pcp": 4},
+        {"pcp": 2, "dcp": 2},
+        {
+            "pcp": 2,
+            "distributed_executor_backend": "external_launcher",
+            "object_key_prefix": "run-1",
+        },
+        {"sequence_parallel_moe": True},
+        {"pcp": 2, "sequence_parallel_moe": True},
+    ],
+)
+def test_aux_output_config_allows_prefill_context_parallelism(kwargs):
+    VllmConfig._verify_aux_output_compatibility(_config(**kwargs))
 
 
 @pytest.mark.parametrize(

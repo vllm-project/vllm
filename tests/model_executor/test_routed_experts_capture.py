@@ -4,6 +4,7 @@ import types
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -38,6 +39,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     MLAAttentionSpec,
 )
+from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 pytestmark = pytest.mark.cpu_test
 
@@ -57,6 +60,8 @@ def _capturer_with_buffer(
     num_experts_per_tok: int = 2,
     dp_rank: int = 0,
     tp_size: int = 1,
+    pcp_size: int = 1,
+    pcp_rank: int = 0,
     dtype: torch.dtype = torch.int32,
 ) -> RoutedExpertsCapturer:
     # Bypass __init__ so the test can use a CPU buffer and skip the
@@ -72,6 +77,9 @@ def _capturer_with_buffer(
         -1,
         dtype=dtype,
     )
+    c.pcp_size = pcp_size
+    c.pcp_rank = pcp_rank
+    c.pcp_uses_sequence_parallel_moe = False
     return c
 
 
@@ -185,7 +193,11 @@ def test_public_binding_binds_target_model_router(monkeypatch):
 
     monkeypatch.setattr(fused_moe_layer, "MoERunner", DummyFusedMoE)
     calls = []
-    capturer = types.SimpleNamespace(capture=lambda *args: calls.append(args))
+    capturer = types.SimpleNamespace(
+        capture=lambda *args: calls.append(args),
+        pcp_size=1,
+        pcp_uses_sequence_parallel_moe=False,
+    )
 
     bind_routed_experts_capturer(
         types.SimpleNamespace(modules=lambda: [target_module]), capturer
@@ -206,7 +218,9 @@ def test_public_binding_supports_direct_capture_source():
 
     source = DirectCaptureSource()
     calls = []
-    capturer = types.SimpleNamespace(capture=lambda *args: calls.append(args))
+    capturer = types.SimpleNamespace(
+        capture=lambda *args: calls.append(args), pcp_uses_sequence_parallel_moe=False
+    )
 
     bind_routed_experts_capturer(source, capturer)
 
@@ -296,6 +310,7 @@ def test_shared_restorer_uses_current_context_for_each_layer(tmp_path, monkeypat
 _SINK_CONFIG = SimpleNamespace(
     use_ep=False,
     dp_size=1,
+    pcp_size=1,
     ep_size=1,
     max_num_tokens=4,
     experts_per_token=2,
@@ -356,7 +371,10 @@ def _bind_monolithic(
     monkeypatch.setattr(fused_moe_layer, "MoERunner", _MonolithicMoE)
     layer = _MonolithicMoE(experts)
     bind_routed_experts_capturer(
-        SimpleNamespace(modules=lambda: [layer]), SimpleNamespace(capture=capture)
+        SimpleNamespace(modules=lambda: [layer]),
+        SimpleNamespace(
+            capture=capture, pcp_size=1, pcp_uses_sequence_parallel_moe=False
+        ),
     )
     return layer
 
@@ -379,18 +397,28 @@ def test_public_binding_rejects_monolithic_without_replay_support(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("use_ep", "dp_size", "ep_size", "rows"),
-    [(False, 1, 1, 4), (False, 2, 4, 8), (True, 2, 4, 16)],
-    ids=["single-rank", "dp", "ep"],
+    ("use_ep", "dp_size", "pcp_size", "ep_size", "rows"),
+    [
+        (False, 1, 1, 1, 4),
+        (False, 2, 1, 4, 8),
+        (True, 2, 1, 4, 16),
+        (False, 1, 2, 1, 8),
+        (False, 2, 2, 1, 16),
+        (True, 1, 2, 4, 16),
+    ],
+    ids=["single-rank", "dp", "ep", "pcp", "dp-pcp", "ep-pcp"],
 )
-def test_routed_experts_sink_holds_a_dispatched_batch(use_ep, dp_size, ep_size, rows):
+def test_routed_experts_sink_holds_a_dispatched_batch(
+    use_ep, dp_size, pcp_size, ep_size, rows
+):
     """One int16 buffer, allocated once, large enough for the batch the kernel
-    sees after a DP or EP gather."""
+    sees after a DP, PCP or EP gather."""
     config = SimpleNamespace(
         **{
             **vars(_SINK_CONFIG),
             "use_ep": use_ep,
             "dp_size": dp_size,
+            "pcp_size": pcp_size,
             "ep_size": ep_size,
         }
     )
@@ -552,12 +580,16 @@ def test_capture_uses_pre_sp_size_after_model_shards_padding_mask(tp_rank):
     ("num_experts", "dtype_name", "torch_dtype"),
     [(256, "uint8", torch.uint8), (257, "uint16", torch.uint16)],
 )
+@pytest.mark.parametrize("pcp_size", [1, 2])
 def test_routed_experts_capturer_exposes_output_profile(
-    monkeypatch, num_experts, dtype_name, torch_dtype
+    monkeypatch, num_experts, dtype_name, torch_dtype, pcp_size
 ):
     import vllm.model_executor.layers.fused_moe.routed_experts_capturer as module
 
     monkeypatch.setattr(module, "current_platform", SimpleNamespace(device_type="cpu"))
+    monkeypatch.setattr(
+        module, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=1)
+    )
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             get_total_num_hidden_layers=lambda: 3,
@@ -565,7 +597,12 @@ def test_routed_experts_capturer_exposes_output_profile(
             get_num_experts_per_tok=lambda: 2,
             hf_text_config=SimpleNamespace(model_type="test"),
         ),
-        parallel_config=SimpleNamespace(data_parallel_rank=0, tensor_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            data_parallel_rank=0,
+            tensor_parallel_size=1,
+            prefill_context_parallel_size=pcp_size,
+            use_sequence_parallel_moe=False,
+        ),
     )
 
     capturer = RoutedExpertsCapturer(8, config)
@@ -573,7 +610,9 @@ def test_routed_experts_capturer_exposes_output_profile(
     assert capturer.shape_per_token == (3, 2)
     assert capturer.output_dtype_name == dtype_name
     assert capturer.output_dtype == torch_dtype
+    # PCP needs no buffer beyond this PCP rank's padded rows.
     assert capturer.device_buffer.shape == (8, 3, 2)
+    assert capturer.pcp_rank == (1 if pcp_size > 1 else 0)
 
 
 @pytest.mark.parametrize("output_dtype", [torch.uint8, torch.uint16])
@@ -752,6 +791,285 @@ def test_routed_experts_capturer_dp_unexpected_batch_raises():
     assert capturer.device_buffer[0, 0, 0].item() == -1
 
 
+def _pcp_manager(monkeypatch, *, pcp_rank, shard_decode_requests, **layout):
+    """A real PCPManager holding one step's batch layout, on CPU."""
+    monkeypatch.setattr(
+        pcp_manager_module,
+        "async_tensor_h2d",
+        lambda value, device=None, out=None: torch.from_numpy(value),
+    )
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=pcp_rank,
+        device=torch.device("cpu"),
+        shard_decode_requests=shard_decode_requests,
+    )
+    manager._build_batch_layout(**layout)
+    return manager
+
+
+# PCP=2 batch: an 8-token prefill, then decodes 8 and 9. The prefill splits
+# into four 2-token chunks, rank 0 owning chunks 0 and 3. A replicated decode
+# runs on both ranks; a sharded decode runs on one owner.
+_PCP_LAYOUT = dict(
+    num_scheduled_tokens=np.array([8, 1, 1], dtype=np.int32),
+    num_computed_tokens=np.array([0, 16, 16], dtype=np.int32),
+    is_prefilling=np.array([True, False, False]),
+    query_start_loc_np=np.array([0, 8, 9, 10], dtype=np.int32),
+)
+# Global tokens of each rank's rows, decodes first; padding follows.
+_PCP_ROWS = {
+    "replicated": ([8, 9, 0, 1, 6, 7], [8, 9, 2, 3, 4, 5]),
+    "sharded": ([8, 0, 1, 6, 7], [9, 2, 3, 4, 5]),
+}
+
+
+def _pcp_rank_rows(decodes: str, num_padded: int, layer_id: int) -> torch.Tensor:
+    """Each PCP rank's padded rows; global token t routes to (t, t + 100)."""
+    rows = torch.full((2, num_padded, 2), -1, dtype=torch.int32)
+    for rank, tokens in enumerate(_PCP_ROWS[decodes]):
+        ids = torch.tensor(tokens, dtype=torch.int32) + 1000 * layer_id
+        rows[rank, : len(tokens)] = torch.stack([ids, ids + 100], dim=1)
+    return rows
+
+
+def _expected_pcp_rows(num_tokens: int, num_layers: int) -> torch.Tensor:
+    ids = torch.arange(num_tokens, dtype=torch.int32)
+    rows = torch.stack([ids, ids + 100], dim=1)
+    return torch.stack([rows + 1000 * layer for layer in range(num_layers)], dim=1)
+
+
+def _router_rows(rank_rows, pcp_rank, layout, dp_counts, dp_rank):
+    """The rows a router sees: local (EP all2all), gathered over PCP, or
+    gathered over DP and PCP, DP-major and PCP-minor."""
+    if layout == "local":
+        return rank_rows[pcp_rank]
+    gathered = rank_rows.flatten(0, 1)
+    if layout == "dp_gathered":
+        before = 2 * sum(dp_counts[:dp_rank])
+        after = 2 * sum(dp_counts[dp_rank + 1 :])
+        gathered = torch.cat(
+            (torch.full((before, 2), 77), gathered, torch.full((after, 2), 88))
+        ).int()
+    return gathered
+
+
+class _FakePCPGroup:
+    """Gathers what every PCP rank passes, in rank order."""
+
+    def __init__(self, rank_inputs: list[torch.Tensor], pcp_rank: int):
+        self.rank_inputs = rank_inputs
+        self.pcp_rank = pcp_rank
+        self.calls: list[torch.Size] = []
+
+    def all_gather(self, tensor, dim=0):
+        assert dim == 0
+        self.calls.append(tensor.shape)
+        torch.testing.assert_close(tensor, self.rank_inputs[self.pcp_rank])
+        return torch.cat(self.rank_inputs, dim=0)
+
+
+def _run_pcp_step(
+    monkeypatch,
+    *,
+    decodes="replicated",
+    layout="local",
+    num_padded=6,
+    dp_counts=None,
+    dp_rank=0,
+    num_layers=2,
+):
+    """Capture every layer on both PCP ranks, then restore on each rank as the
+    model runner does after sampling. Return each rank's capturer and group."""
+    ctx = _forward_context(
+        dp_metadata=(
+            None
+            if dp_counts is None
+            else DPMetadata(num_tokens_across_dp_cpu=torch.tensor(dp_counts))
+        ),
+        batch_descriptor=BatchDescriptor(num_tokens=num_padded),
+    )
+    capturers = [
+        _capturer_with_buffer(
+            max_tokens=16,
+            num_layers=num_layers,
+            pcp_size=2,
+            pcp_rank=pcp_rank,
+            dp_rank=dp_rank,
+        )
+        for pcp_rank in range(2)
+    ]
+    with patch(f"{_REC_MODULE}.get_forward_context", return_value=ctx):
+        for pcp_rank, capturer in enumerate(capturers):
+            for layer_id in range(num_layers):
+                rank_rows = _pcp_rank_rows(decodes, num_padded, layer_id)
+                capturer.capture(
+                    layer_id,
+                    _router_rows(rank_rows, pcp_rank, layout, dp_counts, dp_rank),
+                )
+    rank_inputs = [c.device_buffer[:num_padded].clone() for c in capturers]
+    groups = []
+    for pcp_rank, capturer in enumerate(capturers):
+        manager = _pcp_manager(
+            monkeypatch,
+            pcp_rank=pcp_rank,
+            shard_decode_requests=decodes == "sharded",
+            padded_num_tokens=num_padded,
+            **_PCP_LAYOUT,
+        )
+        groups.append(_FakePCPGroup(rank_inputs, pcp_rank))
+        with patch(f"{_REC_MODULE}.get_pcp_group", return_value=groups[-1]):
+            capturer.restore_pcp_rows(manager, write=pcp_rank == 0)
+    return capturers, groups
+
+
+@pytest.mark.parametrize("decodes", ["replicated", "sharded"])
+@pytest.mark.parametrize("layout", ["local", "pcp_gathered"])
+@pytest.mark.parametrize("graph_padding", [0, 2], ids=["eager", "cudagraph"])
+def test_pcp_capture_restores_global_batch_rows(
+    monkeypatch, decodes, layout, graph_padding
+):
+    """Cases A (EP all2all, local rows) and B (rows gathered over PCP), DP=1:
+    each layer keeps this PCP rank's padded rows, and after one gather for
+    all layers PCP rank 0 publishes every token once in global batch order,
+    without padding or the replicated decodes' duplicate rows."""
+    num_padded = 6 + graph_padding
+    capturers, groups = _run_pcp_step(
+        monkeypatch, decodes=decodes, layout=layout, num_padded=num_padded
+    )
+
+    for group in groups:
+        assert group.calls == [torch.Size([num_padded, 2, 2])]
+    rank0, rank1 = capturers
+    torch.testing.assert_close(rank0.device_buffer[:10], _expected_pcp_rows(10, 2))
+    assert (rank0.device_buffer[10:] == -1).all()
+    # Other ranks publish nothing and keep their own rows.
+    for layer_id in range(2):
+        torch.testing.assert_close(
+            rank1.device_buffer[:num_padded, layer_id],
+            _pcp_rank_rows(decodes, num_padded, layer_id)[1],
+        )
+
+
+@pytest.mark.parametrize("layout", ["local", "dp_gathered"])
+@pytest.mark.parametrize(("dp_rank", "dp_counts"), [(0, [6, 3]), (1, [4, 6])])
+def test_pcp_capture_selects_this_dp_ranks_rows(
+    monkeypatch, layout, dp_rank, dp_counts
+):
+    """Case C, DP=2: a gather over DP and PCP is DP-major, PCP-minor; this
+    rank's rows start at `P * start_d + pcp_rank * N_d`."""
+    capturers, _ = _run_pcp_step(
+        monkeypatch,
+        layout=layout,
+        num_padded=dp_counts[dp_rank],
+        dp_counts=dp_counts,
+        dp_rank=dp_rank,
+    )
+    torch.testing.assert_close(
+        capturers[0].device_buffer[:10], _expected_pcp_rows(10, 2)
+    )
+
+
+def test_pcp_capture_keeps_no_state_across_layouts(monkeypatch):
+    """Steps alternate between eager and graph-padded sizes and between
+    layouts; nothing carries over, so CUDA graph replays need no Python state."""
+    for layout, num_padded in (("pcp_gathered", 8), ("local", 6), ("local", 8)):
+        capturers, _ = _run_pcp_step(monkeypatch, layout=layout, num_padded=num_padded)
+        torch.testing.assert_close(
+            capturers[0].device_buffer[:10], _expected_pcp_rows(10, 2)
+        )
+
+
+@pytest.mark.parametrize("num_local_tokens", [0, 1, 3])
+def test_pcp_sequence_parallel_capture_recovers_the_local_rows(num_local_tokens):
+    """Both producers restore the same rows, including one-token TP padding."""
+    capturer = _capturer_with_buffer(dp_rank=1, pcp_size=2, pcp_rank=1, tp_size=2)
+    metadata = DPMetadata(num_tokens_across_dp_cpu=torch.tensor([3, num_local_tokens]))
+    ctx = _forward_context(dp_metadata=metadata)
+    with metadata.sp_local_sizes(2, pcp_size=2, use_ep=True) as sizes:
+        # DP0 owns four shards of size 2. DP1's first PCP rank owns the next two.
+        shard_n = (num_local_tokens + 1) // 2
+        start = 8 + 2 * shard_n
+        rows = torch.arange(2 * sum(sizes), dtype=torch.int32).reshape(-1, 2)
+        tp_rows = rows[start : start + 2 * shard_n]
+        expected = tp_rows[:num_local_tokens]
+        with (
+            override_forward_context(ctx),
+            patch(f"{_REC_MODULE}.get_tp_group") as tp_group,
+        ):
+            capturer.capture(0, rows, sequence_parallel_ep_gathered=True)
+            tp_group.assert_not_called()
+            tp_group.return_value.all_gather.return_value = tp_rows
+            capturer.capture(1, tp_rows[shard_n:], sequence_parallel_ep_gathered=False)
+            assert tp_group.call_count == int(shard_n > 0)
+
+    torch.testing.assert_close(capturer.device_buffer[:num_local_tokens, 0], expected)
+    torch.testing.assert_close(capturer.device_buffer[:num_local_tokens, 1], expected)
+    assert (capturer.device_buffer[num_local_tokens:] == -1).all()
+
+
+def test_pcp_binding_uses_the_moe_layers_sequence_parallel_layout(monkeypatch):
+    from vllm.model_executor.layers.fused_moe import layer as fused_moe_layer
+
+    class SequenceParallelMoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer_id = 0
+            self.router = _make_router()
+            self._quant_method = _make_modular_routed_experts().quant_method
+            self.moe_config = SimpleNamespace(is_sequence_parallel=True)
+            self.routing_rows_are_ep_gathered = False
+
+    monkeypatch.setattr(fused_moe_layer, "MoERunner", SequenceParallelMoE)
+    layer = SequenceParallelMoE()
+    capturer = _capturer_with_buffer(dp_rank=1, tp_size=2, pcp_size=2, pcp_rank=1)
+    bind_routed_experts_capturer(layer, capturer)
+    assert layer.router.capture_fn is not None
+
+    dp_metadata = DPMetadata(num_tokens_across_dp_cpu=torch.tensor([3, 5]))
+    ctx = _forward_context(dp_metadata=dp_metadata)
+    tp_rows = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+    with (
+        override_forward_context(ctx),
+        patch(f"{_REC_MODULE}.get_tp_group") as tp_group,
+    ):
+        tp_group.return_value.all_gather.return_value = tp_rows
+        layer.router.capture_fn(tp_rows[3:])
+
+    torch.testing.assert_close(capturer.device_buffer[:5, 0], tp_rows[:5])
+    assert (capturer.device_buffer[5:, 0] == -1).all()
+
+
+def test_pcp_capture_keeps_an_empty_dp_ranks_rows_empty():
+    """An idle DP rank's dummy run routes zero padded rows."""
+    capturer = _capturer_with_buffer(max_tokens=16, pcp_size=2, pcp_rank=1)
+    ctx = _forward_context(
+        dp_metadata=DPMetadata(num_tokens_across_dp_cpu=torch.tensor([0, 5])),
+    )
+    with patch(f"{_REC_MODULE}.get_forward_context", return_value=ctx):
+        capturer.capture(0, torch.full((10, 2), 9, dtype=torch.int32))
+    assert (capturer.device_buffer == -1).all()
+
+
+@pytest.mark.parametrize("num_rows", [5, 7, 13])
+def test_pcp_capture_rejects_unexpected_batch_without_writing(num_rows):
+    capturer = _capturer_with_buffer(max_tokens=16, pcp_size=2)
+    ctx = _forward_context(batch_descriptor=BatchDescriptor(num_tokens=6))
+    with (
+        patch(f"{_REC_MODULE}.get_forward_context", return_value=ctx),
+        pytest.raises(AssertionError, match="unexpected PCP topk_ids batch dim"),
+    ):
+        capturer.capture(0, torch.ones(num_rows, 2, dtype=torch.int32))
+    assert (capturer.device_buffer == -1).all()
+
+
+def test_pcp_binding_rejects_row_restorers(tmp_path, monkeypatch):
+    capturer = _cpu_capturer(tmp_path, monkeypatch)
+    capturer.pcp_size = 2
+    with pytest.raises(ValueError, match="prefill context parallelism"):
+        bind_routed_experts_capturer(_CaptureRestorer(0), capturer)
+
+
 def test_get_aux_output_connector_passes_config(monkeypatch):
     import vllm.distributed.aux_output_connector.worker as aux_output_worker
 
@@ -772,7 +1090,16 @@ def test_get_aux_output_connector_passes_config(monkeypatch):
     assert result is connector
 
 
-def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatch):
+@pytest.mark.parametrize("object_delivery", [False, True], ids=["inline", "objects"])
+@pytest.mark.parametrize(
+    ("tp_first", "pcp_first"),
+    [(False, True), (True, False), (False, False)],
+    ids=["tp-rank", "pcp-rank", "both"],
+)
+def test_aux_output_worker_connector_binds_capture_on_non_output_rank(
+    monkeypatch, tp_first, pcp_first, object_delivery
+):
+    """Non-output ranks capture, and every PCP rank on TP0 joins restoration."""
     import vllm.distributed.aux_output_connector.worker as aux_output_worker
 
     capturer = Mock()
@@ -783,7 +1110,12 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatc
     monkeypatch.setattr(
         aux_output_worker,
         "get_tp_group",
-        lambda: SimpleNamespace(is_first_rank=False, world_size=1),
+        lambda: SimpleNamespace(is_first_rank=tp_first, world_size=2),
+    )
+    monkeypatch.setattr(
+        aux_output_worker,
+        "get_pcp_group",
+        lambda: SimpleNamespace(is_first_rank=pcp_first, world_size=2),
     )
 
     config = SimpleNamespace(
@@ -793,19 +1125,28 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatc
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
-    connector = aux_output_worker.InlineAuxOutputWorkerConnector(
-        vllm_config=config, model=model
+    connector_cls = (
+        aux_output_worker.ObjectAuxOutputWorkerConnector
+        if object_delivery
+        else aux_output_worker.InlineAuxOutputWorkerConnector
     )
+    connector = connector_cls(vllm_config=config, model=model)
     connector.initialize_output_storage(
         SimpleNamespace(kv_cache_groups=[_full_attention_kv_group()])
     )
 
-    assert connector._store is None and connector._buffer is None
+    assert not connector._owns_output()
     constructor.assert_called_once_with(
         max_num_batched_tokens=32,
         vllm_config=config,
     )
     bind.assert_called_once_with(model, capturer)
+    pcp_manager = Mock()
+    connector.restore_pcp_rows(pcp_manager)
+    if tp_first:
+        capturer.restore_pcp_rows.assert_called_once_with(pcp_manager, write=False)
+    else:
+        capturer.restore_pcp_rows.assert_not_called()
     connector.begin_step(Mock())
     assert connector.prepare_output(Mock()) is None
     capturer.snapshot_routing_data.assert_not_called()
@@ -820,6 +1161,7 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
     background_store_constructor = Mock(side_effect=lambda store, **_: store)
     capturer = SimpleNamespace(shape_per_token=(2,), output_dtype_name="int32")
     monkeypatch.setattr(aux_output_worker, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(aux_output_worker, "get_pcp_group", lambda: tp_group)
     monkeypatch.setattr(
         aux_output_worker, "RoutedExpertsCapturer", Mock(return_value=capturer)
     )

@@ -8,15 +8,22 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import pytest
+from transformers import DeepseekV2Config
 
-from vllm import SamplingParams
-from vllm.config import VllmConfig
+import vllm.envs as envs
+from tests.models.deepseek_v32.test_shardq_sequence_parallel import (
+    save_deepseek_moe_checkpoint,
+)
+from vllm import SamplingParams, TokensPrompt
+from vllm.config import AttentionConfig, KernelConfig, VllmConfig
 from vllm.config.parallel import DataParallelBackend
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.exceptions import RetryableRequestError
 from vllm.inputs import PromptType
 from vllm.outputs import RequestOutput
+from vllm.platforms import current_platform
 from vllm.sampling_params import RequestOutputKind
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -25,6 +32,113 @@ from vllm.v1.metrics.loggers import StatLoggerBase
 from vllm.v1.metrics.stats import IterationStats, MultiModalCacheStats, SchedulerStats
 
 DP_SIZE = int(os.getenv("DP_SIZE", 2))
+
+
+@pytest.mark.distributed(num_gpus=4)
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or current_platform.device_count() < 4,
+    reason="PCP2 with two DP replicas needs four CUDA GPUs.",
+)
+@pytest.mark.asyncio
+async def test_pcp_routed_experts_replay_each_dp_rank(tmp_path, monkeypatch):
+    """Restore each replica's PCP rows during mixed traffic and GPU replay."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    envs.disable_envs_cache()
+    config = DeepseekV2Config(
+        vocab_size=1024,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        num_key_value_heads=16,
+        kv_lora_rank=512,
+        q_lora_rank=128,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        moe_intermediate_size=256,
+        n_group=1,
+        topk_group=1,
+        first_k_dense_replace=1,
+    )
+    config.architectures = ["DeepseekV2ForCausalLM"]
+    checkpoint = save_deepseek_moe_checkpoint(config, tmp_path)
+    args = AsyncEngineArgs(
+        model=checkpoint,
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=2,
+        data_parallel_size=2,
+        data_parallel_backend="mp",
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        attention_config=AttentionConfig(backend="TRITON_MLA"),
+        kernel_config=KernelConfig(enable_jit_warmup=False),
+        enforce_eager=True,
+        max_model_len=1024,
+        max_num_batched_tokens=128,
+        max_num_seqs=4,
+        block_size=64,
+        gpu_memory_utilization=0.1,
+        num_gpu_blocks_override=32,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        enable_return_routed_experts=True,
+    )
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=4,
+        ignore_eos=True,
+        detokenize=False,
+        output_kind=RequestOutputKind.FINAL_ONLY,
+    )
+    rng = np.random.default_rng(42)
+    long_prompts = [rng.integers(2, 1024, size).tolist() for size in (385, 449)]
+    short_prompt = rng.integers(2, 1024, 33).tolist()
+    engine = AsyncLLM.from_engine_args(args)
+
+    async def route(rank, token_ids, request_id):
+        async for output in engine.generate(
+            TokensPrompt(prompt_token_ids=token_ids),
+            params,
+            request_id=request_id,
+            data_parallel_rank=rank,
+        ):
+            assert output.finished
+            choice = output.outputs[0]
+            assert len(choice.token_ids) == 4
+            rows = choice.routed_experts
+            assert rows is not None
+            assert rows.shape == (len(token_ids) + 3, 2, 2)
+            assert rows.dtype == np.uint8 and rows.max() < 4
+            assert not rows[:, 0].any()
+            return rows, output.num_cached_tokens or 0
+        raise AssertionError(f"No final output from DP rank {rank}")
+
+    try:
+        cold = await asyncio.wait_for(
+            asyncio.gather(
+                route(0, long_prompts[0], "cold-0"),
+                route(1, long_prompts[1], "cold-1"),
+                route(0, short_prompt, "short-0"),
+            ),
+            timeout=90,
+        )
+        for rank, (cold_rows, _) in enumerate(cold[:2]):
+            # Replay on one replica while the other is idle.
+            rows, cached = await asyncio.wait_for(
+                route(rank, long_prompts[rank], f"replay-{rank}"), timeout=60
+            )
+            assert cached > 0
+            np.testing.assert_array_equal(rows[:cached], cold_rows[:cached])
+    finally:
+        engine.shutdown()
 
 
 async def generate(
