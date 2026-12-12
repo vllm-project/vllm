@@ -185,15 +185,51 @@ def _apply_regex_suffix(
     return start + body[: match.start()] + rendered + end
 
 
+def _split_alternation(body: str) -> list[str] | None:
+    """Branches of a body that is a single `(?:a|b|...)` group, else None."""
+    if not (body.startswith("(?:") and body.endswith(")")):
+        return None
+    branches: list[str] = []
+    depth, start, i, in_class = 0, 3, 0, False
+    while i < len(body):
+        char = body[i]
+        if char == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0 and i != len(body) - 1:
+                return None
+        elif char == "|" and depth == 1:
+            branches.append(body[start:i])
+            start = i + 1
+        i += 1
+    branches.append(body[start:-1])
+    return branches if len(branches) > 1 else None
+
+
 def _map_regex_target(pattern: str, mapper: "WeightsMapper") -> str | None:
     """Rename literals inside a compressed-tensors `re:` body.
 
     Uses the same prefix, substring, and suffix rules as
-    `WeightsMapper._map_name`. Stacked maps stay unused: fused q/k/v and
-    gate/up modules are matched through `packed_modules_mapping`, and MoE
-    looks up `{module}.0.{proj}`. Mapper regexes are not applied to these
-    patterns either.
+    `WeightsMapper._map_name`. A body that is one `(?:a|b)` group, as
+    compressed-tensors saves non-rectangular name sets, is mapped branch by
+    branch. Stacked maps stay unused: fused q/k/v and gate/up modules are
+    matched through `packed_modules_mapping`, and MoE looks up
+    `{module}.0.{proj}`. Mapper regexes are not applied to these patterns
+    either.
     """
+    start, body, end = _split_regex_anchors(pattern)
+    if (branches := _split_alternation(body)) is not None:
+        mapped = [_map_regex_target(start + b + end, mapper) for b in branches]
+        kept = [_split_regex_anchors(m)[1] for m in mapped if m is not None]
+        return start + "(?:" + "|".join(kept) + ")" + end if kept else None
     for substr, repl in mapper.orig_to_new_substr.items():
         updated = _replace_literal(pattern, substr, repl)
         if updated is None:
