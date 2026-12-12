@@ -2521,6 +2521,68 @@ def test_mamba_group_requires_block_zeroing():
     assert config.needs_kv_cache_zeroing
 
 
+def test_layer_that_reads_unwritten_slots_requires_block_zeroing():
+    """A layer whose kernel reads slots no token was written to (FlexAttention)
+    needs newly allocated blocks zeroed, as a Mamba layer does (#71782)."""
+    plain = new_kv_cache_group(["layer_0"], new_kv_cache_spec())
+    config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[plain],
+    )
+    assert not config.needs_kv_cache_zeroing
+
+    reader = new_kv_cache_group(
+        ["layer_1"], replace(new_kv_cache_spec(), needs_zeroed_blocks=True)
+    )
+    config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[plain, reader],
+    )
+    assert config.needs_kv_cache_zeroing
+
+    # The scheduler then hands the worker every block it hands out.
+    kv_cache_manager = KVCacheManager(
+        kv_cache_config=config,
+        max_model_len=64,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    # Two groups, so block hashes need the bytes that sha256 returns.
+    request = make_request("request", [7] * 40, block_size=16, hash_fn=sha256)
+    assert (
+        kv_cache_manager.allocate_slots(
+            request, num_new_tokens=40, num_lookahead_tokens=0
+        )
+        is not None
+    )
+    # Three blocks in each of the two groups.
+    assert len(kv_cache_manager.take_new_block_ids()) == 6
+
+
+def test_scheduler_projection_keeps_layer_zeroing():
+    """The scheduler and every PP worker agree that a layer needs zeroed
+    blocks, whichever worker holds the layer."""
+    config = VllmConfig(model_config=ModelConfig(max_model_len=128))
+    config.cache_config.kv_cache_layout = "LBNHC"
+    configs = get_kv_cache_configs(
+        config,
+        [
+            {"layer_0": full_layer(new_kv_cache_spec())},
+            {
+                "layer_1": full_layer(
+                    replace(new_kv_cache_spec(), needs_zeroed_blocks=True)
+                )
+            },
+        ],
+        [2**20, 2**20],
+    )
+    scheduler_config = generate_scheduler_kv_cache_config(configs)
+    assert all(c.needs_kv_cache_zeroing for c in configs)
+    assert scheduler_config.needs_kv_cache_zeroing
+
+
 def test_null_head_len():
     null = KVCacheBlock(0, is_null=True)
     real = [KVCacheBlock(i) for i in range(1, 4)]
