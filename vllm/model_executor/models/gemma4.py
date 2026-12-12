@@ -1686,7 +1686,7 @@ class Gemma4ForCausalLM(
         )
 
         # --- MixtureOfExperts protocol ---
-        self.moe_layers: list[nn.Module] = [
+        self.moe_layers: list[MoERunner] = [
             layer.experts
             for layer in self.model.layers
             if not isinstance(layer, PPMissingLayer) and layer.experts is not None

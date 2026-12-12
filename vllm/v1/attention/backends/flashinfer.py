@@ -1062,7 +1062,7 @@ class FlashInferMetadata:
 
 class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
     kv_cache_spec: AttentionSpec
-    reorder_batch_threshold: int = 1
+    reorder_batch_threshold: int | None = 1
 
     def __init__(
         self,

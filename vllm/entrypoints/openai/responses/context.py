@@ -657,7 +657,7 @@ class HarmonyContext(ConversationContext):
 
         self._messages = messages
         self.request = request
-        self.response_parser: HarmonyParser = response_parser
+        self.response_parser: Parser | None = response_parser
         self.finish_reason: str | None = None
         self.available_tools = available_tools
         self.function_tool_names = function_tool_names
@@ -703,6 +703,9 @@ class HarmonyContext(ConversationContext):
             self._update_prefill_token_usage(output)
 
         output_token_ids = output.outputs[0].token_ids
+        from vllm.parser.harmony import HarmonyParser
+
+        assert isinstance(self.response_parser, HarmonyParser)
         result = self.response_parser.process_chunk(output_token_ids)
         segments = result.segments
         self.num_reasoning_tokens += result.reasoning_token_count

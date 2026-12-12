@@ -31,6 +31,7 @@ from vllm.model_executor.kernels.mhc.tilelang import (
 )
 from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
 from vllm.model_executor.layers.fused_moe import (
+    MoERunner,
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
@@ -1941,7 +1942,7 @@ class DeepseekV41LLMForCausalLM(
     def set_moe_parameters(self) -> None:
         self.num_expert_groups = getattr(self.config, "n_group", 1)
         self.num_moe_layers = self.config.num_hidden_layers
-        self.moe_layers: list[nn.Module] = []
+        self.moe_layers: list[MoERunner] = []
         self.moe_mlp_layers: list[DeepseekV4MoE] = []
         example_moe: DeepseekV4MoE | None = None
         for layer in self.model.layers:

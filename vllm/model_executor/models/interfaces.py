@@ -1129,7 +1129,7 @@ class MixtureOfExperts(Protocol):
     num_redundant_experts: int
     """Number of redundant experts in this model."""
 
-    moe_layers: Sequence["MoERunner"]
+    moe_layers: list["MoERunner"]
     """List of MoE layers in this model."""
 
     def set_eplb_state(

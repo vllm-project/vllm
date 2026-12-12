@@ -464,8 +464,8 @@ class NixlPushConnector(NixlBaseConnector):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, role, kv_cache_config)
-        self.connector_scheduler: NixlPushConnectorScheduler | None = None
-        self.connector_worker: NixlPushConnectorWorker | None = None
+        self.connector_scheduler: NixlBaseConnectorScheduler | None = None
+        self.connector_worker: NixlBaseConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = NixlPushConnectorScheduler(
                 vllm_config, self.engine_id, kv_cache_config
@@ -487,6 +487,7 @@ class NixlPushConnector(NixlBaseConnector):
         """
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
+        assert isinstance(self.connector_worker, NixlPushConnectorWorker)
         self.connector_worker.start_load_kv(self._connector_metadata)
 
 

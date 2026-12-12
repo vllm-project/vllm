@@ -123,7 +123,7 @@ class FlashAttnMLAMetadata(MLACommonMetadata[FlashAttnMLADecodeMetadata]):
 class FlashAttnMLAMetadataBuilder(MLACommonMetadataBuilder[FlashAttnMLAMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.VARLEN
-    reorder_batch_threshold: int = 512  # process small prefills with decode pathway
+    reorder_batch_threshold: int | None = 512  # small prefills use decode pathway
 
     def __init__(
         self,
@@ -274,7 +274,7 @@ class XPUFlashAttnMLAMetadataBuilder(FlashAttnMLAMetadataBuilder):
         AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
     )
     query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.SINGLE_ONLY
-    reorder_batch_threshold: int = 1
+    reorder_batch_threshold: int | None = 1
 
     def _schedule_decode(
         self,

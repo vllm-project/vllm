@@ -2586,7 +2586,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
     # query length <= threshold are classified as decode requests.
     # Use `query_len_support` (above) to set this automatically
     # when speculative decoding is enabled.
-    reorder_batch_threshold: int = 1
+    reorder_batch_threshold: int | None = 1
 
     def _validate_dspark_dcp_support(self, supports_dcp_with_varlen: bool) -> None:
         speculative_config = getattr(self.vllm_config, "speculative_config", None)

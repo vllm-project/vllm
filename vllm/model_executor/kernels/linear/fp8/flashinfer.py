@@ -165,12 +165,8 @@ class FlashInferFp8DeepGemmDynamicBlockLinearKernel(Fp8BlockDynamicLinearKernel)
     BF16 tensor operand list passed by torch.cond.
     """
 
-    base_type: ClassVar[type[FlashInferFp8BlockLinearKernel]] = (
-        FlashInferFp8BlockLinearKernel
-    )
-    fallback_type: ClassVar[type[DeepGemmFp8BlockLinearKernel]] = (
-        DeepGemmFp8BlockLinearKernel
-    )
+    base_type: ClassVar[type[Fp8BlockLinearKernel]] = FlashInferFp8BlockLinearKernel
+    fallback_type: ClassVar[type[Fp8BlockLinearKernel]] = DeepGemmFp8BlockLinearKernel
     apply_input_quant: ClassVar[bool] = False
 
     def __init__(self, config: Fp8LinearLayerConfig):

@@ -1512,18 +1512,6 @@
       },
       {
         "rule": "missing-attribute",
-        "startColumn": 22,
-        "endColumn": 37,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 12,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
         "startColumn": 15,
         "endColumn": 24,
         "lineCount": 1
@@ -2357,20 +2345,6 @@
         "lineCount": 1
       }
     ],
-    "tests/v1/kv_connector/unit/test_mooncake_store_scheduler.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 19,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 16,
-        "lineCount": 1
-      }
-    ],
     "tests/v1/kv_connector/unit/test_mooncake_store_worker.py": [
       {
         "rule": "missing-attribute",
@@ -2443,23 +2417,9 @@
     ],
     "tests/v1/kv_connector/unit/test_nixl_connector.py": [
       {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 17,
-        "lineCount": 1
-      },
-      {
         "rule": "unsupported-operator",
         "startColumn": 53,
         "endColumn": 69,
-        "lineCount": 1
-      }
-    ],
-    "tests/v1/kv_connector/unit/test_output_aggregator.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 23,
         "lineCount": 1
       }
     ],
@@ -2540,14 +2500,6 @@
         "rule": "missing-attribute",
         "startColumn": 20,
         "endColumn": 49,
-        "lineCount": 1
-      }
-    ],
-    "tests/v1/kv_offload/tiering/test_tier_poll_thread.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 10,
         "lineCount": 1
       }
     ],
@@ -2746,18 +2698,6 @@
         "rule": "missing-attribute",
         "startColumn": 37,
         "endColumn": 73,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 17,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-argument-type",
-        "startColumn": 43,
-        "endColumn": 49,
         "lineCount": 1
       },
       {
@@ -4377,20 +4317,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 32,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 29,
-        "lineCount": 1
-      }
-    ],
     "vllm/distributed/kv_transfer/kv_connector/v1/umbp/runtime/standalone.py": [
       {
         "rule": "missing-union-attribute",
@@ -4749,26 +4675,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/entrypoints/openai/responses/context.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 28,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 17,
-        "endColumn": 51,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 31,
-        "endColumn": 57,
-        "lineCount": 1
-      }
-    ],
     "vllm/entrypoints/openai/responses/protocol.py": [
       {
         "rule": "no-matching-overload",
@@ -4826,20 +4732,6 @@
         "rule": "invalid-argument-type",
         "startColumn": 16,
         "endColumn": 31,
-        "lineCount": 1
-      }
-    ],
-    "vllm/entrypoints/pooling/token_embed/protocol.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 19,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 14,
         "lineCount": 1
       }
     ],
@@ -5177,12 +5069,6 @@
     ],
     "vllm/lora/worker_manager.py": [
       {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 16,
-        "lineCount": 1
-      },
-      {
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
         "endColumn": 70,
@@ -5480,18 +5366,6 @@
         "rule": "lost-keyword-for-regular-parameter",
         "startColumn": 8,
         "endColumn": 78,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 13,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 17,
         "lineCount": 1
       }
     ],
@@ -6155,12 +6029,6 @@
         "lineCount": 1
       },
       {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
         "rule": "unsupported-operator",
         "startColumn": 30,
         "endColumn": 80,
@@ -6218,12 +6086,6 @@
       }
     ],
     "vllm/model_executor/layers/attention/sparse_mla_attention.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 11,
-        "lineCount": 1
-      },
       {
         "rule": "missing-attribute",
         "startColumn": 19,
@@ -6420,12 +6282,6 @@
         "rule": "missing-union-attribute",
         "startColumn": 12,
         "endColumn": 31,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 13,
         "lineCount": 1
       },
       {
@@ -7043,14 +6899,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/model_executor/models/afmoe.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/models/bailing_moe_v3.py": [
       {
         "rule": "missing-attribute",
@@ -7253,14 +7101,6 @@
         "lineCount": 5
       }
     ],
-    "vllm/model_executor/models/ernie45_moe.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/models/ernie45_vl.py": [
       {
         "rule": "missing-union-attribute",
@@ -7311,14 +7151,6 @@
         "lineCount": 3
       }
     ],
-    "vllm/model_executor/models/gemma4.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/models/glm4_1v.py": [
       {
         "rule": "invalid-argument-type",
@@ -7329,24 +7161,10 @@
     ],
     "vllm/model_executor/models/glm4_moe_lite_mtp.py": [
       {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
-        "lineCount": 1
-      },
-      {
         "rule": "incompatible-method-override",
         "startColumn": 8,
         "endColumn": 21,
         "lineCount": 9
-      }
-    ],
-    "vllm/model_executor/models/glm4_moe_mtp.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
-        "lineCount": 1
       }
     ],
     "vllm/model_executor/models/glm4v.py": [
@@ -8023,22 +7841,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/model_executor/models/step3p5.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
-        "lineCount": 1
-      }
-    ],
-    "vllm/model_executor/models/transformers/base.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 21,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/models/transformers/fuser.py": [
       {
         "rule": "lost-keyword-for-regular-parameter",
@@ -8081,12 +7883,6 @@
         "startColumn": 8,
         "endColumn": 21,
         "lineCount": 7
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 20,
-        "endColumn": 42,
-        "lineCount": 1
       }
     ],
     "vllm/model_executor/models/transformers/mtp.py": [
@@ -8419,14 +8215,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/models/beam/amd/model.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
-        "lineCount": 1
-      }
-    ],
     "vllm/models/beam/nvidia/dflash2.py": [
       {
         "rule": "invalid-argument-type",
@@ -8485,14 +8273,6 @@
       {
         "rule": "invalid-argument-type",
         "startColumn": 12,
-        "endColumn": 23,
-        "lineCount": 1
-      }
-    ],
-    "vllm/models/beam/nvidia/model.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
         "endColumn": 23,
         "lineCount": 1
       }
@@ -8873,12 +8653,6 @@
         "startColumn": 14,
         "endColumn": 28,
         "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
-        "lineCount": 1
       }
     ],
     "vllm/models/deepseek_v41/amd/mono/attention/back.py": [
@@ -8998,22 +8772,6 @@
         "rule": "missing-union-attribute",
         "startColumn": 56,
         "endColumn": 67,
-        "lineCount": 1
-      }
-    ],
-    "vllm/models/deepseek_v41/nvidia/decoder_replay_cudagraph.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 32,
-        "lineCount": 1
-      }
-    ],
-    "vllm/models/deepseek_v41/nvidia/model.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
         "lineCount": 1
       }
     ],
@@ -9215,14 +8973,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/models/hy_v4_flash/amd/attention.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 15,
-        "lineCount": 1
-      }
-    ],
     "vllm/models/hy_v4_flash/amd/model.py": [
       {
         "rule": "invalid-assignment",
@@ -9234,14 +8984,6 @@
         "rule": "invalid-assignment",
         "startColumn": 18,
         "endColumn": 23,
-        "lineCount": 1
-      }
-    ],
-    "vllm/models/hy_v4_flash/nvidia/attention.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 15,
         "lineCount": 1
       }
     ],
@@ -10329,12 +10071,6 @@
     ],
     "vllm/models/minimax_m3/common/indexer.py": [
       {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
         "rule": "invalid-argument-type",
         "startColumn": 16,
         "endColumn": 61,
@@ -10368,12 +10104,6 @@
       }
     ],
     "vllm/models/minimax_m3/common/sparse_attention.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 27,
-        "lineCount": 1
-      },
       {
         "rule": "invalid-argument-type",
         "startColumn": 16,
@@ -11269,12 +10999,6 @@
         "startColumn": 8,
         "endColumn": 85,
         "lineCount": 7
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
-        "lineCount": 1
       }
     ],
     "vllm/models/muse_spark/amd/mono/drafter.py": [
@@ -11503,12 +11227,6 @@
         "startColumn": 8,
         "endColumn": 85,
         "lineCount": 7
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
-        "lineCount": 1
       }
     ],
     "vllm/models/muse_spark/nvidia/multimodal.py": [
@@ -12214,12 +11932,6 @@
         "rule": "invalid-argument-type",
         "startColumn": 16,
         "endColumn": 31,
-        "lineCount": 1
-      },
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 8,
-        "endColumn": 23,
         "lineCount": 1
       }
     ],
@@ -12992,14 +12704,6 @@
         "rule": "unsupported-base",
         "startColumn": 32,
         "endColumn": 64,
-        "lineCount": 1
-      }
-    ],
-    "vllm/tool_parsers/hy_v4_tool_parser.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 24,
         "lineCount": 1
       }
     ],
@@ -13847,12 +13551,6 @@
         "lineCount": 1
       },
       {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
         "rule": "invalid-argument-type",
         "startColumn": 20,
         "endColumn": 65,
@@ -13911,12 +13609,6 @@
     ],
     "vllm/v1/attention/backends/gdn_attn.py": [
       {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
         "rule": "incompatible-method-override",
         "startColumn": 8,
         "endColumn": 29,
@@ -13943,12 +13635,6 @@
     ],
     "vllm/v1/attention/backends/hpc_attn.py": [
       {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
         "rule": "invalid-argument-type",
         "startColumn": 16,
         "endColumn": 61,
@@ -13963,12 +13649,6 @@
     ],
     "vllm/v1/attention/backends/linear_attn.py": [
       {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
         "rule": "invalid-argument-type",
         "startColumn": 38,
         "endColumn": 83,
@@ -13982,12 +13662,6 @@
       }
     ],
     "vllm/v1/attention/backends/mamba_attn.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 27,
-        "lineCount": 1
-      },
       {
         "rule": "invalid-argument-type",
         "startColumn": 16,
@@ -14989,35 +14663,11 @@
         "lineCount": 1
       }
     ],
-    "vllm/v1/kv_offload/tiering/example/manager.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 10,
-        "lineCount": 1
-      }
-    ],
     "vllm/v1/kv_offload/tiering/fs/io.py": [
       {
         "rule": "missing-attribute",
         "startColumn": 16,
         "endColumn": 33,
-        "lineCount": 1
-      }
-    ],
-    "vllm/v1/kv_offload/tiering/fs/manager.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 10,
-        "lineCount": 1
-      }
-    ],
-    "vllm/v1/kv_offload/tiering/obj/manager.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 4,
-        "endColumn": 10,
         "lineCount": 1
       }
     ],
@@ -15157,12 +14807,6 @@
     ],
     "vllm/v1/worker/cpu_worker.py": [
       {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 12,
-        "endColumn": 29,
-        "lineCount": 1
-      },
-      {
         "rule": "invalid-assignment",
         "startColumn": 48,
         "endColumn": 13,
@@ -15235,14 +14879,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/v1/worker/gpu/spec_decode/dflash/speculator.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 20,
-        "endColumn": 40,
-        "lineCount": 1
-      }
-    ],
     "vllm/v1/worker/gpu/spec_decode/speculator_config.py": [
       {
         "rule": "invalid-argument-type",
@@ -15252,12 +14888,6 @@
       }
     ],
     "vllm/v1/worker/gpu_worker.py": [
-      {
-        "rule": "incompatible-mutable-override",
-        "startColumn": 12,
-        "endColumn": 29,
-        "lineCount": 1
-      },
       {
         "rule": "invalid-assignment",
         "startColumn": 27,

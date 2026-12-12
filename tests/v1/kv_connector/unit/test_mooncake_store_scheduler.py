@@ -66,8 +66,8 @@ from vllm.v1.request import Request, RequestStatus
 
 
 class _TestMooncakeStoreScheduler(MooncakeStoreScheduler):
-    _gpu_block_pool: BlockPool
-    _store_coord: MooncakeStoreCoordinator
+    _gpu_block_pool: BlockPool | None
+    _store_coord: MooncakeStoreCoordinator | None
 
 
 def _make_bare_scheduler(
