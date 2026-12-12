@@ -23,11 +23,16 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.utils import refill_derived
+from vllm.models.common.ops import fused_q_kv_rmsnorm
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import _encode_layer_name
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 _OPT_KV_LORA_RANK = 512
 _OPT_ROT_DIM = 64
 _OPT_MIN_SIZE = 2048
+# Above this many decode rows the folded GEMM's 2.5x FLOPs lose.
+_WUK_FOLD_MAX_TOKENS = 2048
 
 
 class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
@@ -440,5 +445,180 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 attn_out = attn_out * gate.sigmoid()
 
         if skip_o_proj:  # the specialized decode runs o_proj in its kernel
+            return attn_out
+        return self.o_proj(attn_out)[0]
+
+
+class KimiK31DSAMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
+    """Kimi-K3.1 DSA MLA wrapper that folds W_UK into q_b_proj, as
+    KimiK3MultiHeadLatentAttentionWrapper does for Kimi-K3's MLA.
+
+    On a decode-only batch one GEMM of q_b_proj's input writes the absorbed
+    token-major `[B, N, L + R]` MQA query, handed to MLAAttention as
+    `mqa_q_prepared`; every other batch takes the generic path."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        attn = self.mla_attn
+        self._fold_qb_uk = (
+            rocm_aiter_ops.is_enabled()
+            and self.q_b_proj is not None
+            and isinstance(self.q_b_proj.quant_method, UnquantizedLinearMethod)
+            and self.rotary_emb is None
+            and not self.dcp_q_replicate
+            and not attn.use_pcp
+            and attn.hisparse_cache is None
+            and attn.q_pad_num_heads is None
+        )
+        self._w_fold: torch.Tensor | None = None
+
+    @staticmethod
+    def _compute_w_fold(
+        w_qb: torch.Tensor,
+        w_uk_t: torch.Tensor,
+        num_heads: int,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+    ) -> torch.Tensor:
+        """Per-head rows `[W_UK^T W_qb_nope ; W_qb_pe]`, so `x @ W_fold.T`
+        viewed as `[B, N, L + R]` is the absorbed MQA query.
+
+        `w_qb` is the q_b_proj weight [N * (P + R), Lq], `w_uk_t` is
+        MLAAttention.W_UK_T [N, P, L]."""
+        N, P, R = num_heads, qk_nope_head_dim, qk_rope_head_dim
+        w = w_qb.float().view(N, P + R, -1)
+        nope = torch.einsum("npl,npk->nlk", w_uk_t.float(), w[:, :P])
+        return torch.cat([nope, w[:, P:]], 1).flatten(0, 1).to(w_qb.dtype).contiguous()
+
+    @torch.no_grad()
+    def process_weights_after_loading(self) -> None:
+        if not self._fold_qb_uk:
+            return
+        q_b_proj = self.q_b_proj
+        assert q_b_proj is not None
+        # Runs after mla_attn's own hook, which builds W_UK_T.
+        w_uk_t = getattr(self.mla_attn, "W_UK_T", None)
+        if (
+            w_uk_t is None
+            or q_b_proj.weight.dtype not in (torch.bfloat16, torch.float16)
+            or hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
+        ):
+            self._fold_qb_uk = False
+            return
+        # refilled in place: a reload reruns this, and captured graphs read it
+        refill_derived(
+            self,
+            "_w_fold",
+            self._compute_w_fold(
+                q_b_proj.weight,
+                w_uk_t,
+                self.num_heads,
+                self.qk_nope_head_dim,
+                self.qk_rope_head_dim,
+            ),
+        )
+
+    def _use_fold(self, num_tokens: int) -> bool:
+        if self._w_fold is None or num_tokens > _WUK_FOLD_MAX_TOKENS:
+            return False
+        attn = self.mla_attn
+        attn_metadata = get_attention_context(attn.layer_name)[0]
+        # PIECEWISE graphs replay any batch shape; this check only sees the
+        # decode-only capture batch.
+        if (
+            attn_metadata is None
+            or attn_metadata.num_actual_tokens != attn_metadata.num_decode_tokens
+            or in_piecewise_cudagraph()
+        ):
+            return False
+        if attn.impl.dcp_world_size > 1:
+            assert attn.dcp_manager is not None
+            if num_tokens > attn.dcp_manager.direct_query_gather_max_tokens:
+                return False
+            if getattr(attn_metadata, "dcp_gathered_context", None) is not None:
+                return False
+        return True
+
+    def _folded_mqa_query(
+        self, q_c: torch.Tensor, kv_c_normed: torch.Tensor, k_pe: torch.Tensor
+    ) -> torch.Tensor:
+        """Write the KV cache and build the gathered MQA query from q_c, as
+        MLAAttention.prepare_mqa_query does from q."""
+        attn = self.mla_attn
+        if attn.kv_sharing_target_layer_name is None:
+            torch.ops.vllm.unified_mla_kv_cache_update(
+                kv_c_normed,
+                k_pe,
+                _encode_layer_name(attn.layer_name),
+                attn.kv_cache_dtype,
+                attn._k_scale,
+            )
+        assert self._w_fold is not None
+        mqa_q = torch.ops.vllm.rocm_unquantized_gemm(q_c, self._w_fold, None).view(
+            -1, self.num_heads, self.kv_lora_rank + self.qk_rope_head_dim
+        )
+        if (
+            is_quantized_kv_cache(attn.kv_cache_dtype)
+            and attn.impl.supports_quant_query_input
+        ):
+            mqa_q = attn._decode_concat_quant_fp8_op(
+                mqa_q, mqa_q[..., :0], attn._q_scale
+            )
+        if attn.impl.dcp_world_size > 1:
+            assert attn.dcp_manager is not None
+            assert attn.dcp_manager.query_gather is not None
+            mqa_q = attn.dcp_manager.query_gather(mqa_q)
+        return mqa_q
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+        skip_o_proj: bool = False,
+    ) -> torch.Tensor:
+        num_tokens = hidden_states.shape[0]
+        if llama_4_scaling is not None or not self._use_fold(num_tokens):
+            return super().forward(
+                positions, hidden_states, llama_4_scaling, skip_o_proj
+            )
+        assert self.fused_qkv_a_proj is not None
+        assert self.q_a_layernorm is not None
+
+        qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+        q_c, kv_lora = qkv_lora.split(
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
+        )
+        kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        if self.fuse_qkv_rmsnorm:
+            q_c, kv_c_normed = fused_q_kv_rmsnorm(
+                q_c,
+                kv_c,
+                self.q_a_layernorm.weight.data,
+                self.kv_a_layernorm.weight.data,
+                self.q_a_layernorm.variance_epsilon,
+            )
+        else:
+            q_c = self.q_a_layernorm(q_c)
+            kv_c_normed = self.kv_a_layernorm(kv_c)
+        k_pe = k_pe.unsqueeze(1)
+
+        if self.indexer and self.is_sparse and not self.skip_topk:
+            self.indexer(hidden_states, q_c, positions, self.indexer_rope_emb)
+        if self.is_sparse:
+            self.mla_attn.impl.record_logical_topk_ready()  # type: ignore[attr-defined]
+
+        attn_out = self.mla_attn(
+            q_c,
+            kv_c_normed,
+            k_pe,
+            output_shape=(num_tokens, self.num_heads * self.v_head_dim),
+            mqa_q_prepared=self._folded_mqa_query(q_c, kv_c_normed, k_pe),
+        )
+
+        if self.g_proj is not None:
+            attn_out = attn_out * self.g_proj(hidden_states)[0].sigmoid()
+
+        if skip_o_proj:
             return attn_out
         return self.o_proj(attn_out)[0]
