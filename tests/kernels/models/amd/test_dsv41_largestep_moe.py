@@ -450,6 +450,8 @@ def test_quant_h_matches_reference_bytes(tp: int, picks: int):
         pytest.param(257, 0, 43, 257, False, id="above-block-limit"),
         pytest.param(96, 1, 0, 0, False, id="prefill-chunk"),
         pytest.param(96, 1, 8, 48, False, id="mixed-batch"),
+        pytest.param(43, 0, 43, 43, True, id="first-large-step"),
+        pytest.param(48, 0, 7, 42, True, id="mono-step-padded-to-48"),
     ],
 )
 @needs_gfx942
@@ -466,13 +468,22 @@ def test_takes_decode_only_steps(rows, prefills, decodes, decode_tokens, takes):
     from vllm.config import CUDAGraphMode
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41.amd.largestep.moe import LargeStepHook
+    from vllm.models.deepseek_v41.amd.mono_decode import MonoDecodeLayer
 
+    mono = MonoDecodeLayer()
     swa = types.SimpleNamespace(
-        num_prefills=prefills, num_decodes=decodes, num_decode_tokens=decode_tokens
+        num_prefills=prefills,
+        num_decodes=decodes,
+        num_decode_tokens=decode_tokens,
+        decode_swa_width=mono.swa_width,
+        decode_swa_indices=torch.empty(rows, 1, mono.swa_width, dtype=torch.int32),
+        decode_swa_lens=torch.empty(rows, dtype=torch.int32),
+        token_to_req_indices=torch.empty(rows, dtype=torch.int32),
     )
     attn = types.SimpleNamespace(
         swa_cache_layer=types.SimpleNamespace(prefix="l.swa"),
         compressed_cache_prefix=None,
+        compress_ratio=0,
     )
     layer = types.SimpleNamespace(attn=attn)
     hook = LargeStepHook.__new__(LargeStepHook)
@@ -482,10 +493,15 @@ def test_takes_decode_only_steps(rows, prefills, decodes, decode_tokens, takes):
     fc.cudagraph_runtime_mode = CUDAGraphMode.FULL
     x = torch.empty(rows, 8, dtype=torch.bfloat16)
     with override_forward_context(fc):
+        # The two paths must agree on the boundary, even when a FULL graph
+        # pads seven 6-token requests from 42 rows to 48.
+        expect_mono = prefills == 0 and decodes > 0 and rows <= 42
+        assert mono.takes_step(layer, rows) is expect_mono
         assert hook.takes(x) is takes
     # A PIECEWISE graph is replayed for mixed batches too: never the block.
     fc.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
     with override_forward_context(fc):
+        assert mono.takes_step(layer, rows) is False
         assert hook.takes(x) is False
     # The kernels read x as bf16 bits: any other dtype takes the original path.
     fc.cudagraph_runtime_mode = CUDAGraphMode.FULL
