@@ -21,6 +21,9 @@ mod step3_vl;
 /// Register the built-in multimodal specs, model type aliases, and default
 /// item limits.
 pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
+    #[cfg(feature = "dynamo-multimodal")]
+    registry.register_provider("dynamo", std::sync::Arc::new(super::dynamo::DynamoFactory));
+
     // Specs for models that `llm-multimodal` does not have yet, one model per
     // submodule.
     registry

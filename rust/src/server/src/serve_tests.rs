@@ -137,6 +137,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),
         media_access: Default::default(),
+        mm_processor_provider: Default::default(),
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
         api_server_options: ApiServerOptions {

@@ -764,6 +764,7 @@ fn qwen_multimodal_model_info_with_options(
         &mm_processor_kwargs,
         media_access,
         &crate::builtin_registry().multimodal,
+        &Default::default(),
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
@@ -823,6 +824,7 @@ fn step5_vl_multimodal_model_info_with_limits(
         &std::collections::HashMap::new(),
         &Default::default(),
         &crate::builtin_registry().multimodal,
+        &Default::default(),
     )
     .expect("load multimodal info")
     .expect("step5_vl multimodal info is registered");

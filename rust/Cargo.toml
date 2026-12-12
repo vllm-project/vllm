@@ -27,6 +27,8 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+# Optional "dynamo" processor provider; git until vllm_python is released on crates.io.
+dynamo-multimodal = { git = "https://github.com/ai-dynamo/frontend-crates", branch = "krish/vllm-python-provider", default-features = false, features = ["vllm-python", "fetch", "audio-decode"] }
 anyhow = "1.0.100"
 arc-swap = "1.9.0"
 async-compression = { version = "0.4.44", features = [

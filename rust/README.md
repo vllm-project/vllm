@@ -6,6 +6,20 @@ It should still be considered experimental, and is not feature-complete. We are 
 
 See <https://github.com/Inferact/vllm-frontend-rs> for the original commit history before it was moved into the main vllm repo.
 
+## Experimental multimodal processor providers
+
+`vllm_chat::multimodal::providers` lets a model use a multimodal processor other than the built-in SMG one. A provider implements `MultimodalProcessorProvider`:
+
+- `metadata()`: supported modalities, per-prompt counts and placeholders.
+- `media_boundary()`: `Decoded` (default) means the frontend fetches and decodes, using `media_policy()`, and passes decoded views. `Source` means the provider gets URLs or inline bytes and must fetch them under the `MediaFetchPolicy` in `ProviderLoadContext`.
+- `prepare(ProviderRequest)`: returns expanded prompt IDs and engine features. The frontend checks the output before it reaches the engine.
+
+A `MultimodalProviderFactory` creates the provider when a model loads, and returns `None` if it cannot serve that model. Factories are registered in `MultimodalRegistry::register_provider`. `smg` is the default; select another with `--mm-processor-provider <name>` (`VLLM_MM_PROCESSOR_PROVIDER`) and pass it options with `--mm-processor-provider-config '<JSON>'` (`VLLM_MM_PROCESSOR_CONFIG`). An unknown name or a provider that cannot serve the model fails startup; there is no fallback. See `provider_tests.rs` for an example provider.
+
+### `dynamo` provider
+
+Building `vllm-rs` with `--features dynamo-provider` adds a built-in `dynamo` provider (`src/chat/src/multimodal/dynamo.rs`). It fetches and decodes media with the `dynamo-multimodal` crate and runs vLLM's Python processor in-process through PyO3. It needs a Python environment with vLLM installed from the same commit; `--mm-processor-provider-config` holds the `EngineArgs` for that processor. The default build does not link Python.
+
 ## Architecture
 
 The component is organized as a Cargo workspace with several crates, layered bottom-up:
