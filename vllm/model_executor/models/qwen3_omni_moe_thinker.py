@@ -1112,8 +1112,7 @@ class Qwen3Omni_VisionTransformer(nn.Module):
         hidden_states = self.patch_embed(hidden_states)
 
         if self.apply_vit_abs_pos_embed:
-            pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
-            hidden_states = hidden_states + pos_embeds
+            hidden_states = hidden_states + self.fast_pos_embed_interpolate(grid_thw)
         rotary_pos_emb_cos, rotary_pos_emb_sin = self.rot_pos_emb(grid_thw)
 
         # RDNA3 (gfx11) specific bug workaround: torch.repeat_interleave triggers

@@ -887,8 +887,7 @@ class Qwen3_VisionTransformer(nn.Module):
                 grid_thw_list = grid_thw.tolist()
             encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
 
-        pos_embeds = encoder_metadata["pos_embeds"]
-        hidden_states = hidden_states + pos_embeds
+        hidden_states = hidden_states + encoder_metadata.pop("pos_embeds")
         hidden_states = hidden_states.unsqueeze(1)
 
         deepstack_feature_lists = []
