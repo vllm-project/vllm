@@ -306,6 +306,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_TP_FP16_PARTIAL_SUMS: bool = False
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -2185,6 +2186,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whether to use FlashInfer allreduce
     "VLLM_ALLREDUCE_USE_FLASHINFER": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER", "1"))
+    ),
+    # If set, BF16 row-parallel layers under TP>1 all-reduce FP16 partial sums
+    # and round to BF16 once, after the sum: CUDA, unquantized GEMMs and the
+    # NVFP4 / block-FP8 kernels with FP16 output. Off while fuse_allreduce_rms
+    # is on (the default on SM90/SM100). Partial sums are prescaled by 2^-2;
+    # beyond 4 * 65504 (massive o_proj/down_proj activations) they become inf.
+    "VLLM_TP_FP16_PARTIAL_SUMS": lambda: bool(
+        int(os.getenv("VLLM_TP_FP16_PARTIAL_SUMS", "0"))
     ),
     # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce.
     # This backend has a strict single-stream contract and is opt-in while its

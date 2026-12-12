@@ -32,7 +32,9 @@ from vllm.distributed.parallel_state import (
 from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.platforms import current_platform
 
+from ..models.utils import check_logprobs_close
 from ..utils import (
+    create_new_process_for_each_test,
     init_test_distributed_environment,
     multi_gpu_test,
     multi_process_parallel,
@@ -1016,6 +1018,136 @@ def test_async_intermediate_tensors_lazy_wait() -> None:
 
 
 @ray.remote(num_gpus=1, max_calls=1)
+def fp16_partial_sums_row_parallel_test_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: str,
+):
+    """VLLM_TP_FP16_PARTIAL_SUMS on a TP=2 RowParallelLinear with bias."""
+    from vllm.config import (
+        KernelConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.config.lora import LoRAConfig
+    from vllm.lora.layers import LoRAMapping, RowParallelLinearWithLoRA
+    from vllm.lora.punica_wrapper import get_punica_wrapper
+    from vllm.model_executor.kernels.linear.fp8.cutlass import (
+        CutlassFp8BlockLinearKernel,
+    )
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.linear import RowParallelLinear
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    torch.accelerator.set_device_index(torch.device(f"cuda:{rank}"))
+    init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+
+    m, k, n, block = 64, 4096, 2048, 128
+    shard = slice(rank * k // tp_size, (rank + 1) * k // tp_size)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(m, k, device="cuda", generator=gen).bfloat16()
+    w = (torch.randn(n, k, device="cuda", generator=gen) / k**0.5).bfloat16()
+    b = torch.randn(n, device="cuda", generator=gen).bfloat16()
+    x_rank = x[:, shard].contiguous()
+    exact = x.double() @ w.double().T + b.double()
+    rms = exact.pow(2).mean(-1, keepdim=True).sqrt()
+
+    def error(out: torch.Tensor, ref: torch.Tensor = exact) -> float:
+        return float(((out.double() - ref.double()).abs() / rms).mean())
+
+    def build(flag: str, quant_config=None, backend: str = "auto", **kwargs):
+        monkeypatch.setenv("VLLM_TP_FP16_PARTIAL_SUMS", flag)
+        config = VllmConfig(kernel_config=KernelConfig(linear_backend=backend))
+        config.model_config = ModelConfig(dtype="bfloat16")
+        with (
+            set_current_vllm_config(config),
+            torch.device("cuda"),
+            set_default_torch_dtype(torch.bfloat16),
+        ):
+            return RowParallelLinear(
+                k, n, params_dtype=torch.bfloat16, quant_config=quant_config, **kwargs
+            )
+
+    # Unquantized: each rank's FP32 partial sum, prescaled and rounded to FP16,
+    # all-reduced, then rounded once to BF16 and unscaled; closer to exact.
+    off, on = build("0", bias=True), build("1", bias=True)
+    for layer in (off, on):
+        layer.weight.data.copy_(w[:, shard])
+        layer.bias.data.copy_(b)
+    out = on(x_rank)[0]
+    part = torch.mm(x_rank, on.weight.t(), out_dtype=torch.float32)
+    if rank == 0:
+        part += b
+    parts = tensor_model_parallel_all_gather((part * 0.25).half()[None], dim=0)
+    torch.testing.assert_close(
+        out, (parts[0] + parts[1]).bfloat16() * 4, rtol=0, atol=0
+    )
+    assert error(out) < error(off(x_rank)[0])
+    # A model that all-reduces the output itself gets main's BF16 partial sums.
+    off.reduce_results = on.reduce_results = False
+    torch.testing.assert_close(on(x_rank)[0], off(x_rank)[0], rtol=0, atol=0)
+
+    w_blocks = w.float().view(n // block, block, k // block, block)
+    w_scale = w_blocks.abs().amax(dim=(1, 3)) / torch.finfo(torch.float8_e4m3fn).max
+    w_fp8 = (w_blocks / w_scale[:, None, :, None]).view(n, k).to(torch.float8_e4m3fn)
+    k_shard = slice(shard.start // block, shard.stop // block)
+
+    def build_fp8(flag: str, backend: str):
+        layer = build(
+            flag, Fp8Config(weight_block_size=[block, block]), backend, bias=True
+        )
+        layer.weight.data.copy_(w_fp8[:, shard])
+        layer.weight_scale_inv.data.copy_(w_scale[:, k_shard])
+        layer.bias.data.copy_(b)
+        layer.quant_method.process_weights_after_loading(layer)
+        return layer
+
+    # Block FP8 (Triton kernel): FP16 partial sums change the output by
+    # rounding only; other callers of quant_method.apply get BF16.
+    off, on = build_fp8("0", "triton"), build_fp8("1", "triton")
+    ref, out = off(x_rank)[0], on(x_rank)[0]
+    assert not torch.equal(out, ref) and error(out, ref) < 1e-2
+    assert on.quant_method.apply(on, x_rank).dtype == torch.bfloat16
+
+    # LoRA calls quant_method.apply and all-reduces itself: with an active
+    # adapter, the flag does not change its output.
+    lora_config = LoRAConfig(max_loras=1, max_lora_rank=8, lora_dtype=torch.bfloat16)
+    lora_a = torch.randn(8, k, device="cuda", generator=gen).bfloat16() / 8
+    lora_b = torch.randn(n, 8, device="cuda", generator=gen).bfloat16() / 8
+    outs = []
+    for flag in ("0", "1"):
+        base = build_fp8(flag, "triton")
+        with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
+            lora = RowParallelLinearWithLoRA(base)
+            lora.create_lora_weights(1, lora_config)
+            punica = get_punica_wrapper(m, 1, x.device, lora_config=lora_config)
+        lora.set_mapping(punica)
+        lora.set_lora(0, lora_a, lora_b)
+        punica.update_metadata(LoRAMapping([1] * m, [1], is_prefill=True), [1], 1, 512)
+        outs.append(lora(x_rank)[0])
+    torch.testing.assert_close(outs[1], outs[0], rtol=0, atol=0)
+
+    # CUTLASS block FP8 also takes inputs quantized by their producer.
+    if CutlassFp8BlockLinearKernel.is_supported()[0]:
+        on = build_fp8("1", "cutlass")
+        kernel = on.quant_method.fp8_linear
+        q, q_scale = kernel.quant_fp8(x_rank, None, None, use_triton=kernel.use_triton)
+        qa = QuantizedActivation(
+            data=q,
+            scale=q_scale,
+            orig_dtype=x_rank.dtype,
+            orig_shape=x_rank.shape,
+            quant_key=kernel.input_quant_key(),
+        )
+        torch.testing.assert_close(on(qa)[0], on(x_rank)[0], rtol=0, atol=0)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
 def send_recv_test_worker(
     monkeypatch: pytest.MonkeyPatch,
     tp_size: int,
@@ -1053,6 +1185,37 @@ def test_multi_process_tensor_parallel(
     test_target: Callable[..., Any],
 ):
     multi_process_parallel(monkeypatch, tp_size, 1, test_target)
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_tp_fp16_partial_sums_row_parallel(monkeypatch: pytest.MonkeyPatch):
+    multi_process_parallel(
+        monkeypatch, 2, 1, fp16_partial_sums_row_parallel_test_worker
+    )
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+@create_new_process_for_each_test()
+def test_tp_fp16_partial_sums_e2e(vllm_runner, example_prompts, monkeypatch):
+    """TP=2 with VLLM_TP_FP16_PARTIAL_SUMS (torch.compile and CUDA graphs)
+    stays within rounding of the flag off."""
+    outputs = {}
+    for flag in ("0", "1"):
+        monkeypatch.setenv("VLLM_TP_FP16_PARTIAL_SUMS", flag)
+        with vllm_runner(
+            "Qwen/Qwen3-0.6B", max_model_len=1024, tensor_parallel_size=2
+        ) as llm:
+            outputs[flag] = llm.generate_greedy_logprobs(
+                example_prompts, max_tokens=32, num_logprobs=5
+            )
+    check_logprobs_close(
+        outputs_0_lst=outputs["0"],
+        outputs_1_lst=outputs["1"],
+        name_0="bf16_partials",
+        name_1="fp16_partials",
+    )
 
 
 @multi_gpu_test(num_gpus=2)
