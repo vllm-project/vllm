@@ -240,6 +240,8 @@ def _backend_incompatibility_reason(
             return "group activation ordering is not supported"
         if quant_config.strategy != QuantizationStrategy.GROUP:
             return "only group-wise scales are supported"
+        if quant_config.group_size % 32 != 0:
+            return "group size must be a multiple of 32"
 
     if backend == WNA16MoEBackend.AITER:
         # Checkpoint formats keep the backends they were validated on.
