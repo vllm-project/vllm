@@ -96,6 +96,7 @@ from vllm.v1.metrics.iteration_workload import (
 from vllm.v1.metrics.stats import SchedulerIterationDetails
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
+    ActivationScores,
     DraftTokenIds,
     ECConnectorOutput,
     KVConnectorOutput,
@@ -2395,6 +2396,98 @@ def test_update_from_output_routes_sampling_masks_by_request():
     for out in outputs:
         assert out.new_sampling_mask is not None
         assert out.new_sampling_mask.offsets is None
+
+
+@pytest.mark.parametrize(
+    ("scores", "cu_num_logits", "failed"),
+    [
+        # Request 0 has no row of its own and must not read request 1's.
+        (np.zeros((1, 1), np.float32), np.array([0, 0, 1]), {"0"}),
+        (np.array([[np.nan], [0]], np.float32), np.array([0, 1, 2]), {"0"}),
+        # The step carries no scores at all.
+        (None, None, {"0", "1"}),
+    ],
+)
+def test_malformed_activation_scores_fail_only_affected_requests(
+    scores, cu_num_logits, failed
+):
+    """A request whose score rows are missing or non-finite gets no tokens from
+    this step and is terminated with an error; the others are unaffected."""
+    scheduler = create_scheduler()
+    requests = create_requests(
+        num_requests=2,
+        sampling_params=SamplingParams(max_tokens=10, return_activation_scores=True),
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+    model_output = ModelRunnerOutput(
+        req_ids=[req.request_id for req in requests],
+        sampled_token_ids=[[1], [2]],
+        activation_scores=(
+            None if scores is None else ActivationScores(scores, cu_num_logits)
+        ),
+    )
+
+    outputs = scheduler.update_from_output(scheduler_output, model_output)[0].outputs
+
+    assert sorted(out.request_id for out in outputs) == ["0", "1"]
+    for out in outputs:
+        if out.request_id in failed:
+            assert out.finish_reason == FinishReason.ERROR
+            assert out.new_token_ids == []
+            assert out.error is None
+        else:
+            assert out.finish_reason is None
+            np.testing.assert_array_equal(out.new_activation_scores, scores[-1:])
+    assert {req.request_id for req in scheduler.running} == {"0", "1"} - failed
+
+
+def test_activation_scores_follow_batch_index_and_kept_tokens():
+    """Each request reads the score rows at its worker batch index, one per
+    token it keeps, so rows of rejected drafts and of tokens after a stop are
+    dropped."""
+    scheduler = create_scheduler()
+    r0, r1 = create_requests(
+        num_requests=2,
+        sampling_params=SamplingParams(
+            max_tokens=10, stop_token_ids=[42], return_activation_scores=True
+        ),
+    )
+    for req in (r0, r1):
+        req.num_computed_tokens = req.num_tokens
+        scheduler.requests[req.request_id] = req
+        scheduler.running.append(req)
+        req.status = RequestStatus.RUNNING
+
+    scheduler_output = SchedulerOutput(
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_scheduled_tokens={r0.request_id: 4, r1.request_id: 2},
+        total_num_scheduled_tokens=6,
+        scheduled_encoder_inputs={},
+        scheduled_spec_decode_tokens={},
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
+    # Extra logits rows stand in for drafts; the worker batches r1 first.
+    model_output = ModelRunnerOutput(
+        req_ids=[r1.request_id, r0.request_id],
+        sampled_token_ids=[[7], [10, 42, 12]],
+        activation_scores=ActivationScores(
+            np.arange(6, dtype=np.float32).reshape(6, 1), np.array([0, 2, 6])
+        ),
+    )
+
+    outputs = scheduler.update_from_output(scheduler_output, model_output)[0].outputs
+
+    out0, out1 = sorted(outputs, key=lambda out: out.request_id)
+    assert out0.new_token_ids == [10, 42]
+    assert out0.finish_reason == FinishReason.STOP
+    np.testing.assert_array_equal(out0.new_activation_scores, [[2], [3]])
+    assert out1.new_token_ids == [7]
+    assert out1.finish_reason is None
+    np.testing.assert_array_equal(out1.new_activation_scores, [[0]])
 
 
 def test_update_from_output_routes_multi_position_sampling_masks():

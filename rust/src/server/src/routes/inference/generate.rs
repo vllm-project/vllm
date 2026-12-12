@@ -913,6 +913,7 @@ mod tests {
             weight_versions,
             routed_experts: Default::default(),
             aux_objects: None,
+            activation_scores: Default::default(),
             timestamps: Default::default(),
         }
     }
@@ -958,6 +959,7 @@ mod tests {
             weight_versions: None,
             routed_experts: None,
             aux_objects: None,
+            activation_scores: None,
         }
     }
 

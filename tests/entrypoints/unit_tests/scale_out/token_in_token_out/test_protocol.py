@@ -369,6 +369,16 @@ def test_tokens_mode_allows_detokenize_false():
     assert GenerateRequest.model_validate(payload).output_mode == "tokens"
 
 
+def test_generate_request_rejects_activation_scores():
+    """The generate API cannot return activation scores, so it rejects the flag
+    instead of running the probe for nothing."""
+    GenerateRequest.model_validate(_base_payload())
+    with pytest.raises(VLLMValidationError, match="return_activation_scores"):
+        GenerateRequest.model_validate(
+            {**_base_payload(), "sampling_params": {"return_activation_scores": True}}
+        )
+
+
 def test_response_without_output_mode_parses_as_tokens():
     """Existing clients and older servers never send output_mode."""
     parsed = TypeAdapter[GenerateResponse](GenerateResponse).validate_python(

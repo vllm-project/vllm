@@ -191,6 +191,7 @@ pub(super) fn prepare_completion_request(
             structured_outputs,
             skip_reading_prefix_cache: None,
             routed_experts_prompt_start: request.routed_experts_prompt_start,
+            return_activation_scores: request.return_activation_scores,
             vllm_xargs: merge_kv_transfer_params(
                 merge_ec_transfer_params(
                     request.vllm_xargs.map(VllmXargs::into_inner),

@@ -1190,3 +1190,27 @@ async fn remote_llm_engine_error_reaches_the_client() {
         ]"#]]
     .assert_eq(&pretty(&json!(summary)));
 }
+
+/// The gRPC protocol carries no activation scores, so asking for them is a 400
+/// rather than a response without them. The engine never answers, so a request
+/// that gets past the check times out instead of hanging the test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_rejects_activation_scores() {
+    let (mut app, server_task, _engine_task) =
+        remote_llm_app(FakeTextBackend::default(), |_, _| {
+            boxed_test_future(std::future::pending())
+        })
+        .await;
+    let body = json!({"model": "test-model", "prompt": "hello", "return_activation_scores": true});
+    let request = app.call(json_request("/v1/completions", &body));
+    let response = tokio::time::timeout(Duration::from_secs(10), request)
+        .await
+        .expect("rejected before it reaches the engine")
+        .expect("call app");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+    assert_eq!(json["error"]["param"], "return_activation_scores");
+    server_task.abort();
+}

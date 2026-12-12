@@ -153,6 +153,9 @@ pub struct EngineCoreReadyResponse {
     /// `--kv-sharing-fast-prefill`, which skips prompt tokens in some layers.
     #[serde(default = "supports_prompt_logprobs_default")]
     pub supports_prompt_logprobs: bool,
+    /// Whether the engine returns activation scores.
+    #[serde(default)]
+    pub supports_activation_scores: bool,
     /// Whether the engine accepts placeholder metadata without embedding tensors.
     #[serde(default)]
     pub allow_missing_mm_embeddings: bool,

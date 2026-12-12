@@ -52,11 +52,11 @@ use crate::routes::openai::utils::usage::ContinuousUsage;
 use crate::routes::openai::utils::{validate_max_output_tokens, validate_n_limit};
 use crate::routes::output_log::LoggedOutput;
 use crate::state::AppState;
-use crate::utils::npy_base64;
 use crate::utils::{
     InstrumentStreamExt as _, Json, ResolvedRequestContext, openai_sse_stream,
     resolve_request_context, sse_response, unix_timestamp,
 };
+use crate::utils::{activation_scores_json, npy_base64};
 
 /// Lower a completions request into one text request per prompt for
 /// `/v1/completions/render`.
@@ -386,6 +386,7 @@ async fn collect_completion(
             stop_reason,
             prompt_logprobs,
             token_ids: return_token_ids.then(|| collected.token_ids.clone()),
+            activation_scores: activation_scores_json(collected.activation_scores.as_ref())?,
             prompt_token_ids: return_token_ids.then(|| collected.prompt_token_ids.to_vec()),
             routed_experts: collected.routed_experts.as_ref().map(npy_base64).transpose()?,
             weight_versions: collected.weight_versions.filter(|_| return_weight_versions),
@@ -529,6 +530,7 @@ async fn completion_chunk_stream(
                         timestamp,
                         token_ids,
                         logprobs,
+                        activation_scores,
                         ..
                     },
                 finished,
@@ -651,8 +653,11 @@ async fn completion_chunk_stream(
                 let mut chunk = delta_chunk(&envelope, delta, logprobs);
                 let delta_token_count = token_ids.len();
                 continuous_usage.add_output_tokens(delta_token_count);
-                if return_token_ids && let Some(choice) = chunk.choices.first_mut() {
-                    choice.token_ids = Some(token_ids);
+                if let Some(choice) = chunk.choices.first_mut() {
+                    choice.activation_scores = activation_scores_json(activation_scores.as_ref())?;
+                    if return_token_ids {
+                        choice.token_ids = Some(token_ids);
+                    }
                 }
                 yield_chunk!(chunk);
 
@@ -871,6 +876,7 @@ mod tests {
                 token_ids,
                 logprobs,
                 sampling_mask: None,
+                activation_scores: None,
             },
             finished: finished.map(Box::new),
         }

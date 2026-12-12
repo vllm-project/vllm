@@ -1599,6 +1599,50 @@ def test_ready_response_queries_executor_with_weight_transfer():
     assert response.supports_draft_weight_updates is True
 
 
+@pytest.mark.parametrize("supports_activation_scores", [False, True])
+def test_ready_response_carries_activation_score_support(
+    supports_activation_scores: bool,
+):
+    """Frontends without a VllmConfig (the Rust frontend) reject score requests
+    unless every engine's ready response sets this bit. It travels under its
+    field name in the msgpack payload the engine sends, and a payload from an
+    engine that predates the field reads as unsupported."""
+    import msgspec
+
+    response = EngineCoreReadyResponse(
+        max_model_len=8192,
+        num_gpu_blocks=100,
+        block_size=16,
+        dp_stats_address=None,
+        dtype="bfloat16",
+        vllm_version="test",
+        world_size=1,
+        data_parallel_size=1,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+        data_parallel_rank=0,
+        max_num_seqs=256,
+        max_num_batched_tokens=8192,
+        instance_id="test-instance",
+        supports_lora=False,
+        max_loras=0,
+        supports_activation_scores=supports_activation_scores,
+    )
+    payload = msgspec.msgpack.encode(response)
+
+    fields = msgspec.msgpack.decode(payload)
+    assert fields["supports_activation_scores"] is supports_activation_scores
+    decoded = msgspec.msgpack.decode(payload, type=EngineCoreReadyResponse)
+    assert decoded == response
+
+    del fields["supports_activation_scores"]
+    legacy = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(fields), type=EngineCoreReadyResponse
+    )
+    assert legacy.supports_activation_scores is False
+
+
 def test_apply_ready_response_retains_kv_event_sources():
     """Each engine's resolved publisher config is kept by DP rank; engines
     without KV events contribute nothing."""

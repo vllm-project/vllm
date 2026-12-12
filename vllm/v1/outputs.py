@@ -302,6 +302,38 @@ class ECConnectorOutput:
         )
 
 
+@dataclass
+class ActivationScores:
+    """Activation monitor scores for every logits row of a step."""
+
+    # [total_num_logits, num_outputs] float32
+    scores: np.ndarray
+    # [num_reqs + 1] offset of each request's first logits row
+    cu_num_logits: np.ndarray
+
+    def slice_request(self, req_idx: int, num_tokens: int) -> np.ndarray | None:
+        """Returns the first `num_tokens` score rows of one request.
+
+        Args:
+            req_idx: The request's index in the step.
+            num_tokens: The number of tokens the request sampled.
+
+        Returns:
+            A view of `num_tokens` rows, or None unless the request's logits
+            rows hold that many finite rows.
+
+        """
+        if not 0 <= req_idx < len(self.cu_num_logits) - 1:
+            return None
+        start, end = (int(i) for i in self.cu_num_logits[req_idx : req_idx + 2])
+        if start < 0 or start + num_tokens > end:
+            return None
+        rows = self.scores[start : start + num_tokens]
+        if len(rows) != num_tokens or not np.isfinite(rows).all():
+            return None
+        return rows
+
+
 # ModelRunnerOutput is serialized and sent to the scheduler process.
 # This is expensive for torch.Tensor so prefer to use list instead.
 @dataclass(slots=True)
@@ -360,6 +392,9 @@ class ModelRunnerOutput:
 
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
+
+    # ``None`` on steps where no scheduled request asked for scores.
+    activation_scores: ActivationScores | None = None
 
     @staticmethod
     def with_kv_conn_output_only(

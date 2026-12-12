@@ -10,6 +10,7 @@
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{StreamExt as _, pin_mut};
+use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_text::DecodedLogprobs;
 
 use super::{AssistantEvent, AssistantEventStream};
@@ -94,10 +95,12 @@ impl StructuredEventState {
         &mut self,
         logprobs: Option<DecodedLogprobs>,
         token_ids: Vec<u32>,
+        activation_scores: Option<WireNdArray>,
     ) -> Result<Vec<ChatEvent>> {
         Ok(vec![ChatEvent::LogprobsDelta {
             logprobs,
             token_ids,
+            activation_scores,
         }])
     }
 
@@ -284,8 +287,9 @@ pub(crate) async fn structured_chat_event_stream(
             AssistantEvent::LogprobsDelta {
                 logprobs,
                 token_ids,
+                activation_scores,
             } => {
-                for next in state.process_logprobs_delta(logprobs, token_ids)? {
+                for next in state.process_logprobs_delta(logprobs, token_ids, activation_scores)? {
                     y.yield_ok(next).await;
                 }
             }

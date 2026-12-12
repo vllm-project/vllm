@@ -267,6 +267,7 @@ pub(crate) async fn unified_event_stream(
                         timestamp,
                         token_ids,
                         logprobs,
+                        activation_scores,
                         ..
                     },
                 finished,
@@ -285,6 +286,7 @@ pub(crate) async fn unified_event_stream(
                     y.yield_ok(AssistantEvent::LogprobsDelta {
                         logprobs,
                         token_ids,
+                        activation_scores,
                     })
                     .await;
                 }
@@ -865,11 +867,15 @@ mod tests {
 
     #[tokio::test]
     async fn unified_stream_emits_finish_output_before_the_last_logprobs_delta() {
+        use vllm_engine_core_client::protocol::tensor::WireNdArray;
+
         let mut last = finished_delta("raw");
         let vllm_text::output::DecodedTextEvent::TextDelta { sampled, .. } = &mut last else {
             unreachable!()
         };
+        let scores = WireNdArray::from_f32(vec![1, 1], vec![0.25]).unwrap();
         sampled.token_ids = vec![7];
+        sampled.activation_scores = Some(scores.clone());
         let events = collect(
             ScriptedParser::new([ScriptedStep::Output(text("visible"))])
                 .with_finish_output(text("tail")),
@@ -894,6 +900,7 @@ mod tests {
                 AssistantEvent::LogprobsDelta {
                     logprobs: None,
                     token_ids: vec![7],
+                    activation_scores: Some(scores),
                 },
                 AssistantEvent::Done {
                     usage: done_usage(0),

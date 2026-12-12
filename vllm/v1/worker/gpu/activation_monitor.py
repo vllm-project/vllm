@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import numpy as np
+import torch
+from torch import nn
+
+from vllm.config import VllmConfig
+from vllm.logger import init_logger
+from vllm.model_executor.layers.activation_monitor import (
+    ActivationMonitor,
+    load_activation_monitor,
+)
+from vllm.model_executor.models.interfaces import supports_eagle3
+from vllm.sampling_params import SamplingParams
+from vllm.v1.worker.gpu.input_batch import InputBatch
+
+logger = init_logger(__name__)
+
+
+class ActivationMonitorRunner:
+    """The model runner's interface to an activation monitor.
+
+    The runner reports request arrivals and removals and, after sampling,
+    hands over the aux hidden states of every scheduled token. On steps where
+    a request opted in, the monitor returns one score row per logits row.
+    """
+
+    def __init__(self, monitor: ActivationMonitor) -> None:
+        self.monitor = monitor
+        self.scored_req_ids: set[str] = set()
+
+    def add_request(self, req_id: str, sampling_params: SamplingParams | None) -> None:
+        if sampling_params is not None and sampling_params.return_activation_scores:
+            self.scored_req_ids.add(req_id)
+
+    def remove_request(self, req_id: str) -> None:
+        self.scored_req_ids.discard(req_id)
+
+    def check_aux_hidden_states(
+        self, aux_hidden_states: list[torch.Tensor] | None
+    ) -> None:
+        """Checks that the decoder returned one aux hidden state per layer.
+
+        Runs on the dummy runs, so that a decoder that skips a requested layer
+        fails before serving rather than inside the engine.
+
+        Args:
+            aux_hidden_states: The aux hidden states of a forward pass.
+
+        Raises:
+            ValueError: The decoder returned too few or too many.
+
+        """
+        layers = list(self.monitor.aux_layers)
+        returned = 0 if aux_hidden_states is None else len(aux_hidden_states)
+        if returned != len(layers):
+            raise ValueError(
+                f"Expected one aux hidden state per layer {layers}, but the "
+                f"model returned {returned}"
+            )
+
+    def profile(
+        self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
+    ) -> None:
+        """Scores every logits row of the profile run.
+
+        Memory profiling then covers a batch in which every request opted in.
+        """
+        self._score_rows(aux_hidden_states, input_batch)
+
+    def score(
+        self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
+    ) -> tuple[torch.Tensor, np.ndarray] | None:
+        """Scores the logits rows of a step.
+
+        Args:
+            aux_hidden_states: The aux hidden states of every scheduled token.
+            input_batch: The step's batch.
+
+        Returns:
+            `[num_logits, num_outputs]` scores and their host `cu_num_logits`,
+            or None when no request in the batch opted in.
+
+        """
+        if not self.scored_req_ids or not any(
+            req_id in self.scored_req_ids for req_id in input_batch.req_ids
+        ):
+            return None
+        scores = self._score_rows(aux_hidden_states, input_batch)
+        return scores, input_batch.cu_num_logits_np
+
+    def _score_rows(
+        self, aux_hidden_states: list[torch.Tensor], input_batch: InputBatch
+    ) -> torch.Tensor:
+        return self.monitor([h[input_batch.logits_indices] for h in aux_hidden_states])
+
+
+def init_activation_monitor(
+    model: nn.Module, vllm_config: VllmConfig, device: torch.device
+) -> ActivationMonitorRunner:
+    """Loads the probe and makes the decoder return the residuals it reads.
+
+    The residuals come back through the aux hidden state outputs that EAGLE-3
+    uses, so CUDA graphs and torch.compile need no special handling.
+    """
+    config = vllm_config.activation_monitor_config
+    assert config is not None
+    if not supports_eagle3(model):
+        raise ValueError(
+            f"{type(model).__name__} does not expose aux hidden states, which "
+            "activation monitors need"
+        )
+
+    hf_config = vllm_config.model_config.hf_text_config
+    monitor = load_activation_monitor(
+        config,
+        hidden_size=hf_config.hidden_size,
+        num_hidden_layers=hf_config.num_hidden_layers,
+        device=device,
+    )
+    model.set_aux_hidden_state_layers(monitor.aux_layers)
+    logger.info(
+        "Loaded activation monitor %s (%s, taps=%s, outputs=%s)",
+        config.model,
+        monitor.spec.architecture,
+        list(monitor.spec.tap_ids),
+        [output.name for output in monitor.spec.outputs],
+    )
+    return ActivationMonitorRunner(monitor)
