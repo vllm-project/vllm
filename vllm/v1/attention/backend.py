@@ -904,6 +904,11 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
 
     kv_cache_dtype: str
 
+    # Whether `forward` takes an `output_gate` (see `Attention.forward`): the
+    # output is then RMSNorm(o) * sigmoid(output_gate) per head, with no norm
+    # weight and the layer's `output_norm_gate_eps`.
+    supports_output_norm_gate: bool = False
+
     @property
     def kv_quant_mode(self) -> "KVQuantMode":
         """Return the KV cache quantization mode for this layer."""

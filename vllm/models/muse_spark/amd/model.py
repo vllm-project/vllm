@@ -822,6 +822,11 @@ class MuseSparkAttention(nn.Module):
             and supports_fused_kv_insert(self.attn)
         )
         self.attn.kv_cache_update_bypass = self.fused_qk_norm_rope_kv_insert
+        self.o_norm_gate_in_attn = (
+            self.fuse_o_norm_gate and self.attn.impl.supports_output_norm_gate
+        )
+        if self.o_norm_gate_in_attn:
+            self.attn.output_norm_gate_eps = self.rms_norm_eps
 
     @staticmethod
     def compute_attn_temperature_scale(
@@ -910,13 +915,23 @@ class MuseSparkAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
 
         q, k, v, og = self._qk_norm_rope_kv_insert(qkv, positions)
+        return self.back(*self._attend(q, k, v, og), shard)
 
+    def _attend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        og: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Attention output and the O-gate still to apply: None when the
+        attention backend applied the O-norm and O-gate."""
         # Withhold k/v so the attention layer does not rewrite the KV cache.
         if self.fused_qk_norm_rope_kv_insert:
-            attn_output = self.attn(q, None, None)
-        else:
-            attn_output = self.attn(q, k, v)
-        return self.back(attn_output, og, shard)
+            k = v = None
+        if self.o_norm_gate_in_attn and og is not None:
+            return self.attn(q, k, v, output_gate=og), None
+        return self.attn(q, k, v), og
 
     def forward_fp8(
         self,
@@ -935,11 +950,7 @@ class MuseSparkAttention(nn.Module):
             xs = shard.gather(xs)
         qkv, _ = self.qkv_proj(fp8_dense.fp8_input(xq, xs, self.o_proj.weight.dtype))
         q, k, v, og = self._qk_norm_rope_kv_insert(qkv, positions)
-        if self.fused_qk_norm_rope_kv_insert:
-            attn_output = self.attn(q, None, None)
-        else:
-            attn_output = self.attn(q, k, v)
-        return self.back(attn_output, og, shard)
+        return self.back(*self._attend(q, k, v, og), shard)
 
     def build_ulysses_weights(self, output_only: bool = False) -> int:
         """Build the full FP8 weights `forward_ulysses` uses; returns the bytes they
@@ -1070,7 +1081,9 @@ class MuseSparkAttention(nn.Module):
         shard: TokenShard | None = None,
     ) -> torch.Tensor:
         """O-norm, O-gate and the output projection."""
-        if self.fuse_o_norm_gate:
+        if self.o_norm_gate_in_attn and og is None:
+            pass  # applied by the attention backend
+        elif self.fuse_o_norm_gate:
             assert og is not None
             attn_output = attn_output.reshape(-1, self.num_heads, self.head_dim)
             og = og.reshape(-1, self.num_heads, self.head_dim)

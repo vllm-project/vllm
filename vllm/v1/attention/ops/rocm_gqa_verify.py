@@ -15,8 +15,11 @@ AITER `paged_attention_v1` / `unified_attention`. It runs a FlyDSL split-KV kern
   the longest request while there are well under two requests per CU (each request
   takes at least one workgroup);
 * sliding-window layers: vLLM's window (keys with `q_pos - k_pos < sliding_window`
-  are visible, the same mask as `unified_attention`'s `1 + window_size[0]`), with
-  equal splits per request.
+  are visible, the same mask as `unified_attention`'s `1 + window_size[0]`), split
+  per request by `pick_window_splits`.
+
+An optional output gate applies RMSNorm (no weight) x sigmoid(gate) per head in the
+merge kernels' epilogue.
 
 The kernel reads the block table and sequence lengths on device only, launches fixed
 grids for a given batch size and allocates its partials with `torch.empty`, so it is
@@ -190,6 +193,8 @@ def fast_verify(
     sliding_window: int,
     layer: torch.nn.Module,
     maps: tuple[torch.Tensor, torch.Tensor] | None = None,
+    gate: torch.Tensor | None = None,
+    eps: float = 0.0,
 ) -> bool:
     """Attention for the decode requests of a step, if the batch fits.
 
@@ -210,12 +215,19 @@ def fast_verify(
         sliding_window: vLLM's window in tokens, or -1 / 0 for full attention.
         layer: the attention layer, for its `_k_scale` / `_v_scale`.
         maps: the step's `verify_map` for full-attention layers, if prebuilt.
+        gate: `[tokens, heads, 64]`, contiguous per token (any row stride): the
+            decode rows are written as RMSNorm(o) * sigmoid(gate) per head, with no
+            norm weight and `eps`.
+        eps: the gate's norm epsilon.
 
     Returns:
         Whether the kernels ran.
 
     """
     query_len = decode_max_query_len
+    # The merge epilogue reads the gate as `[row stride, 64, 1]`.
+    if gate is not None and gate.stride()[1:] != (HEAD_SIZE, 1):
+        return False
     if not uniform_query_len(num_decodes, num_decode_tokens, query_len):
         return False
     grid = None
@@ -245,19 +257,27 @@ def fast_verify(
         layer._k_scale.view(1),
         layer._v_scale,
     )
+    epilogue = {
+        "gate": None if gate is None else gate[:num_decode_tokens],
+        "eps": eps,
+    }
     if grid is None:
         fly.gqa_verify_window(
             *args,
             query_len=query_len,
             window=sliding_window,
             num_cus=num_compute_units(query.device.index),
+            **epilogue,
         )
     else:
         if maps is None:
             maps = fly.balance_map(args[4], grid[0])
-        fly.gqa_verify_balanced(*args, query_len=query_len, grid=grid, maps=maps)
+        fly.gqa_verify_balanced(
+            *args, query_len=query_len, grid=grid, maps=maps, **epilogue
+        )
     logger.info_once(
-        "GQA verify attention kernels active for %s layers.",
+        "GQA verify attention kernels active for %s layers%s.",
         "full-attention" if grid else "sliding-window",
+        "" if gate is None else ", with the output gate",
     )
     return True
