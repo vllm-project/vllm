@@ -168,6 +168,37 @@ def test_hash_video_tensor_frames():
     )
 
 
+def test_hash_video_io_config():
+    """Decode settings that altered the frames must change a video's hash even
+    when the encoded bytes are identical, and must survive parsing."""
+    source = b"x" * 100
+    frames = np.zeros((4, 8, 8, 3), dtype=np.uint8)
+    metadata = {
+        "total_num_frames": 4,
+        "fps": 2.0,
+        "duration": 2.0,
+        "video_backend": "opencv",
+        "frames_indices": [0, 1, 2, 3],
+        "do_sample_frames": False,
+    }
+
+    def item_for_hash(io_config):
+        video = MediaWithBytes((frames, metadata), source, io_config)
+        items = MultiModalDataParser()._parse_video_data([video])
+        assert items is not None
+        return items.get_all_items_for_hash()[0]
+
+    hasher = MultiModalHasher
+    eight = hasher.hash_kwargs("blake3", video=item_for_hash({"num_frames": 8}))
+    thirty_two = hasher.hash_kwargs("blake3", video=item_for_hash({"num_frames": 32}))
+    same = hasher.hash_kwargs("blake3", video=item_for_hash({"num_frames": 8}))
+    plain = hasher.hash_kwargs("blake3", video=item_for_hash(None))
+
+    assert eight != thirty_two
+    assert eight == same
+    assert eight != plain
+
+
 def test_hash_non_contiguous_array():
     arr = np.arange(24).reshape(4, 6).T
     assert not arr.flags.c_contiguous
