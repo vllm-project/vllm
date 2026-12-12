@@ -8,13 +8,23 @@ embeddings for both text and image inputs.
 """
 
 from io import BytesIO
+from pathlib import Path
 
 import pybase64 as base64
 import pytest
 import torch
 from PIL import Image
+from safetensors.torch import save_file
+from transformers import Qwen2VLImageProcessor, Qwen3VLConfig
 
+from vllm.config import (
+    DeviceConfig,
+    LoadConfig,
+    ModelConfig,
+    VllmConfig,
+)
 from vllm.entrypoints.pooling.scoring.types import ScoreMultiModalParam
+from vllm.model_executor.model_loader import get_model
 from vllm.renderers.chat_utils import (
     ChatCompletionContentPartImageParam,
     ChatCompletionContentPartTextParam,
@@ -266,3 +276,96 @@ def test_colqwen3_multimodal_mixed_docs(colqwen3_model) -> None:
 def test_colqwen3_multimodal_image_query_text_docs(colqwen3_model) -> None:
     _, vllm_model = colqwen3_model
     _run_multimodal_image_query_text_docs_test(vllm_model)
+
+
+def _write_colqwen3_checkpoint(
+    path: Path, *, include_proj_bias: bool, vocab_size: int = 16, hidden_size: int = 4
+) -> None:
+    Qwen3VLConfig(
+        architectures=["ColQwen3"],
+        text_config=dict(
+            vocab_size=vocab_size,
+            hidden_size=hidden_size,
+            intermediate_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            head_dim=hidden_size,
+            layer_types=["full_attention"],
+            tie_word_embeddings=False,
+        ),
+        vision_config=dict(
+            depth=1,
+            hidden_size=hidden_size,
+            intermediate_size=8,
+            num_heads=1,
+            out_hidden_size=hidden_size,
+            num_position_embeddings=4,
+            deepstack_visual_indexes=[],
+            patch_size=2,
+            spatial_merge_size=1,
+            temporal_patch_size=1,
+            in_channels=3,
+        ),
+        embed_dim=8,
+    ).save_pretrained(path)
+    Qwen2VLImageProcessor(
+        patch_size=2,
+        temporal_patch_size=1,
+        merge_size=1,
+        size={"shortest_edge": 4, "longest_edge": 64},
+    ).save_pretrained(path)
+
+    h = hidden_size
+    tensors = {
+        "model.language_model.embed_tokens.weight": torch.ones(vocab_size, h),
+        "model.language_model.norm.weight": torch.ones(h),
+        "model.language_model.layers.0.input_layernorm.weight": torch.ones(h),
+        "model.language_model.layers.0.post_attention_layernorm.weight": torch.ones(h),
+        "model.language_model.layers.0.self_attn.q_norm.weight": torch.ones(h),
+        "model.language_model.layers.0.self_attn.k_norm.weight": torch.ones(h),
+        "model.language_model.layers.0.self_attn.o_proj.weight": torch.zeros(h, h),
+        "model.language_model.layers.0.mlp.down_proj.weight": torch.zeros(h, 8),
+        "model.visual.patch_embed.proj.weight": torch.zeros(h, 3, 1, 2, 2),
+        "model.visual.patch_embed.proj.bias": torch.zeros(h),
+        "model.visual.pos_embed.weight": torch.zeros(4, h),
+        "model.visual.blocks.0.norm1.weight": torch.ones(h),
+        "model.visual.blocks.0.norm1.bias": torch.zeros(h),
+        "model.visual.blocks.0.norm2.weight": torch.ones(h),
+        "model.visual.blocks.0.norm2.bias": torch.zeros(h),
+        "model.visual.merger.norm.weight": torch.ones(h),
+        "model.visual.merger.norm.bias": torch.zeros(h),
+        "custom_text_proj.weight": torch.full((8, h), 3.0),
+    }
+    if include_proj_bias:
+        tensors["custom_text_proj.bias"] = torch.full((8,), 5.0)
+    save_file(tensors, str(path / "model.safetensors"))
+
+
+@pytest.mark.cpu_test
+@pytest.mark.usefixtures("dist_init")
+@pytest.mark.parametrize(
+    ("include_proj_bias", "expected_bias"),
+    [(True, 5.0), (False, 0.0)],
+    ids=["trained-bias", "bias-less"],
+)
+def test_colqwen3_loads_projection_bias(
+    tmp_path: Path, include_proj_bias: bool, expected_bias: float
+) -> None:
+    """A trained projection bias must be loaded, not silently dropped."""
+    _write_colqwen3_checkpoint(tmp_path, include_proj_bias=include_proj_bias)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            dtype="float32",
+            runner="pooling",
+        ),
+        device_config=DeviceConfig(device="cpu"),
+        load_config=LoadConfig(),
+    )
+    model = get_model(vllm_config=vllm_config)
+
+    bias = model.custom_text_proj.bias
+    assert bias is not None
+    assert torch.all(bias == expected_bias)
