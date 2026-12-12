@@ -64,6 +64,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     ReqMeta,
     TailKeyBoundary,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.dummy_store import (  # noqa: E501
+    MOONCAKE_NO_AVAILABLE_HANDLE,
+    MooncakeDummyStore,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (  # noqa: E501
     ATTENTION_STORE_LAYOUTS,
     AttentionStoreLayout,
@@ -115,7 +119,6 @@ from .metrics import MooncakeStoreConnectorStats
 
 logger = init_logger(__name__)
 
-MOONCAKE_NO_AVAILABLE_HANDLE = -200
 _T = TypeVar("_T")
 
 
@@ -1724,33 +1727,39 @@ class MooncakeStoreWorker:
         # this client to the MooncakeConnector TransferEngine in this process
         # instead of creating a second one inside setup().
         store_config = MooncakeStoreConfig.load_from_config()
-        # Validate and create the custom memory pool before initializing the
-        # store so failures cannot leak a partially initialized store handle.
-        self._mem_pool = self._create_mem_pool(extra_config, model_config)
         self._reuse_pd_transfer_engine = (
             extra_config.get("reuse_pd_transfer_engine") is True
         )
-        shared_engine: Any | None = None
-        if self._reuse_pd_transfer_engine:
-            shared = _reused_transfer_engine()
-            shared_engine = shared.engine.get_engine()
-            local_hostname = f"{shared.hostname}:{shared.rpc_port}"
-            store_config = replace(
-                store_config, metadata_server="", protocol=shared.protocol
-            )
-            logger.info(
-                "Mooncake store reusing MooncakeConnector TransferEngine at %s (%s)",
-                local_hostname,
-                shared.protocol,
-            )
+        if store_config.mode == "dummy-client" and self._reuse_pd_transfer_engine:
+            raise ValueError("dummy-client mode cannot use reuse_pd_transfer_engine")
+        # Validate and create the custom memory pool before initializing the
+        # store so failures cannot leak a partially initialized store handle.
+        self._mem_pool = self._create_mem_pool(extra_config, model_config)
+        store = MooncakeDistributedStore()
+        if store_config.mode == "dummy-client":
+            self.store = MooncakeDummyStore(store, store_config)
         else:
-            local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
-
-        self.store = MooncakeDistributedStore()
+            shared_engine: Any | None = None
+            if self._reuse_pd_transfer_engine:
+                shared = _reused_transfer_engine()
+                shared_engine = shared.engine.get_engine()
+                local_hostname = f"{shared.hostname}:{shared.rpc_port}"
+                store_config = replace(
+                    store_config, metadata_server="", protocol=shared.protocol
+                )
+                logger.info(
+                    "Mooncake store reusing MooncakeConnector TransferEngine "
+                    "at %s (%s)",
+                    local_hostname,
+                    shared.protocol,
+                )
+            else:
+                local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
+            setup_mooncake_store(
+                store, store_config, local_hostname, engine=shared_engine
+            )
+            self.store = store
         self.store_service = MooncakeStoreService(self.store)
-        setup_mooncake_store(
-            self.store, store_config, local_hostname, engine=shared_engine
-        )
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment

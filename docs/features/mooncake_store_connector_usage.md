@@ -52,8 +52,9 @@ Create a JSON configuration file (e.g., `mooncake_config.json`):
 
 - `mode`: Topology selection. `"embedded"` (default, PR-40900 baseline) has each
   vLLM rank contribute `global_segment_size` to the pool in-process.
-  `"standalone-store"` makes ranks pure requesters — an external
-  Store provider owns the memory pool and (optionally) the SSD tier.
+  `"standalone-store"` uses a RealClient in each vLLM rank and an external
+  Store provider for storage. `"dummy-client"` forwards Store requests to
+  a local `mooncake_client`.
 - `protocol`: Use `"rdma"` for best performance. `"tcp"` works as a fallback.
   `"nvlink"` is used by the opt-in [EGM deployment](#standalone-egm-over-nvlink).
 - `device_name_per_gpu`: Optional list of RDMA device names indexed by
@@ -61,7 +62,7 @@ Create a JSON configuration file (e.g., `mooncake_config.json`):
   uses only its own GPU's entry, which may list several devices separated by
   commas. Set it instead of `device_name` to give each GPU its local NIC.
 - `global_segment_size`: CPU memory contributed to the distributed pool (per
-  GPU). Must be `> 0` in `embedded` mode and `0` in `standalone-store` mode.
+  GPU). Must be `> 0` in `embedded` mode and `0` in the other modes.
 - `local_buffer_size`: Private buffer for this node's own operations (per GPU).
   Must be greater than zero in the vLLM config. The default is 4 GiB.
 - `enable_offload`: When `true`, vLLM allocates a DirectIO staging buffer so
@@ -311,6 +312,29 @@ A disaggregation proxy routes requests between prefiller and decoder nodes.
 When `MooncakeConnector` is also used for direct P2P transfer, refer to its
 [usage guide](mooncake_connector_usage.md) for proxy setup details.
 
+### DummyClient mode
+
+Set `"mode": "dummy-client"` in the JSON file at `MOONCAKE_CONFIG_PATH`:
+
+```json
+{
+  "mode": "dummy-client",
+  "client_server_address": "127.0.0.1:50052",
+  "local_buffer_size": "4GB"
+}
+```
+
+Run `mooncake_client` on the same host and in the same network namespace as the
+vLLM ranks for shared-memory registration. `client_server_address` defaults to
+`127.0.0.1:50052` and uses the port configured by `mooncake_client --port`.
+This mode requires Mooncake 0.3.14 or later with support for staging GPU buffers.
+`global_segment_size` defaults to zero. Size `local_buffer_size` for at least one
+complete KV object plus allocator headroom. This mode is incompatible with
+`reuse_pd_transfer_engine`.
+
+Configure the Master address, transport, and any DFS adapter on `mooncake_client`.
+For DFS adapters that stage reads, also set `mooncake_client --local_buffer_size`.
+
 ### Disk Offloading
 
 Disk offloading is most commonly run in `standalone-store` mode: an external
@@ -378,6 +402,8 @@ Set `tenant_id` in the Mooncake JSON config when different vLLM deployments shou
 ```
 
 Strict isolation requires a Mooncake master started with `--enable_multi_tenants=true` and a tenant quota policy that registers each tenant. Non-default `tenant_id` also requires a Mooncake version whose `MooncakeDistributedStore.setup()` accepts the `tenant_id` parameter. In `standalone-store` mode, start the external `mooncake_client` with the matching tenant id because that process owns the real store client.
+
+In `dummy-client` mode, set `mooncake_client --tenant_id` and omit `tenant_id` from the vLLM JSON. All DummyClients connected to that process use its tenant.
 
 ## Environment Variables
 

@@ -14,7 +14,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -6384,12 +6384,69 @@ def test_topology_standalone_store_with_disk_offload(tmp_path, monkeypatch):
         "10.0.0.7:50051",
     )
     assert store.setup.call_args.kwargs == {}
+    store.setup_dummy.assert_not_called()
     # ReplicateConfig is built and carries the preferred_segment.
     assert isinstance(w.store_replicate_config, fake_replicate_config_cls)
     assert w.store_replicate_config.preferred_segment == "10.0.0.7:50053"
     # Disk-offload staging budget is allocated (enable_offload=True).
     assert w.disk_offload_buffer_budget_bytes is not None
     assert w.disk_offload_buffer_budget_bytes > 0
+
+
+def test_topology_dummy_client(tmp_path, monkeypatch):
+    store = MagicMock()
+    store.setup_dummy.return_value = 0
+    store.batch_get_into_multi_buffers.side_effect = [[640], [704]]
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "mode": "dummy-client",
+                "client_server_address": "127.0.0.1:60052",
+                "local_buffer_size": "1KB",
+            },
+        ),
+    )
+
+    w = worker.MooncakeStoreWorker(_make_vllm_config(), _make_kv_cache_config())
+
+    store.setup_dummy.assert_called_once_with(0, 1024, "127.0.0.1:60052")
+    store.setup.assert_not_called()
+    assert w.store_service.get(["k0", "k1"], [[0], [1]], [[640], [704]]) == [640, 704]
+    assert store.batch_get_into_multi_buffers.call_args_list == [
+        call(["k0"], [[0]], [[640]]),
+        call(["k1"], [[1]], [[704]]),
+    ]
+
+
+def test_dummy_store_splits_puts_and_preserves_key_results():
+    native_store = MagicMock()
+    native_store.setup_dummy.return_value = 0
+    store = worker.MooncakeDummyStore(
+        native_store,
+        _make_config(
+            mode="dummy-client", global_segment_size=0, local_buffer_size=1024
+        ),
+    )
+    config = SimpleNamespace(group_ids=["g0", "g1", "g2", "g3"])
+    observed = []
+
+    def put(keys, addrs, sizes, config):
+        observed.append((keys, config.group_ids))
+        return [-17 if key == "k1" else 0 for key in keys]
+
+    native_store.batch_put_from_multi_buffers.side_effect = put
+    assert store.batch_put_from_multi_buffers(
+        ["k0", "k1", "oversize", "k3"],
+        [[0]] * 4,
+        [[384], [384], [1024], [384]],
+        config,
+    ) == [0, -17, worker.MOONCAKE_NO_AVAILABLE_HANDLE, 0]
+    assert observed == [(["k0", "k1"], ["g0", "g1"]), (["k3"], ["g3"])]
+    assert config.group_ids == ["g0", "g1", "g2", "g3"]
 
 
 def test_topology_embedded_cpu_only(tmp_path, monkeypatch):
