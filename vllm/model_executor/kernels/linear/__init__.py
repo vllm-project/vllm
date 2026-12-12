@@ -70,6 +70,7 @@ from vllm.model_executor.kernels.linear.fp8.pytorch import (
 from vllm.model_executor.kernels.linear.fp8.rocm import (
     ROCmFp8LinearKernel,
 )
+from vllm.model_executor.kernels.linear.fp8.skinny import SkinnyFp8LinearKernel
 from vllm.model_executor.kernels.linear.fp8.triton import (
     TritonFp8BlockLinearKernel,
     TritonFp8LinearKernel,
@@ -502,6 +503,7 @@ _POSSIBLE_INT8_KERNELS: dict[PlatformEnum, list[type[Int8LinearKernel]]] = {
 # in priority/performance order (when available)
 _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
     PlatformEnum.CUDA: [
+        SkinnyFp8LinearKernel,
         FlashInferFp8LinearKernel,
         CutlassFp8LinearKernel,
         B12xTensorFp8LinearKernel,
