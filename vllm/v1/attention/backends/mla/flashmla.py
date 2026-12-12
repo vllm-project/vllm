@@ -126,9 +126,12 @@ class FlashMLAMetadataBuilder(MLACommonMetadataBuilder[FlashMLAMetadata]):
 
         self.cg_buf_tile_scheduler_metadata = None
         self.cg_buf_num_splits = None
-        self.is_fp8_kvcache = is_quantized_kv_cache(
-            vllm_config.cache_config.cache_dtype
-        )
+        # The group's cache dtype can differ from cache_config.cache_dtype
+        # (e.g. kv_cache_dtype_skip_layers or per-group spec overrides).
+        kv_cache_dtype = getattr(kv_cache_spec, "cache_dtype_str", None)
+        if kv_cache_dtype is None:
+            kv_cache_dtype = vllm_config.cache_config.cache_dtype
+        self.is_fp8_kvcache = is_quantized_kv_cache(kv_cache_dtype)
 
         num_sms = num_compute_units(self.device.index)
 
