@@ -280,6 +280,8 @@ class Scheduler(SchedulerInterface):
 
         # IDs of requests preempted since the last call to schedule().
         self.reset_preempted_req_ids: set[str] = set()
+        # IDs of running requests rolled back since they were last scheduled.
+        self.rolled_back_req_ids: set[str] = set()
 
         # Preemptions since the last make_stats(), for the preemption counter.
         self._num_preempted_reqs = 0
@@ -1815,6 +1817,27 @@ class Scheduler(SchedulerInterface):
             )
             for req in scheduled_new_reqs
         ]
+        if self.rolled_back_req_ids:
+            # Workers keep a request's progress on the device, which a cached
+            # request update does not reset: re-send rolled-back ones in full.
+            self.rolled_back_req_ids.difference_update(
+                req.request_id for req in scheduled_new_reqs
+            )
+            cached_running_reqs = []
+            for req in scheduled_running_reqs:
+                if req.request_id not in self.rolled_back_req_ids:
+                    cached_running_reqs.append(req)
+                    continue
+                self.rolled_back_req_ids.remove(req.request_id)
+                new_reqs_data.append(
+                    NewRequestData.from_request(
+                        req,
+                        self.kv_cache_manager.get_block_ids(req.request_id),
+                        req.prefill_token_ids,
+                        uses_mrope=self.model_uses_mrope,
+                    )
+                )
+            scheduled_running_reqs = cached_running_reqs
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = self._make_cached_request_data(
@@ -2626,10 +2649,7 @@ class Scheduler(SchedulerInterface):
             # load. Identify affected requests and adjust their computed token
             # count to trigger recomputation of the invalid blocks.
             failed_kv_load_req_ids.update(
-                self._handle_invalid_blocks(
-                    kv_connector_output.invalid_block_ids,
-                    num_scheduled_tokens,
-                )
+                self._handle_invalid_blocks(kv_connector_output.invalid_block_ids)
             )
         if kv_connector_output and kv_connector_output.mrope_position_deltas:
             # Record before the loop below can finish (and free) a request.
@@ -3188,6 +3208,15 @@ class Scheduler(SchedulerInterface):
             < limit
         )
 
+    @staticmethod
+    def _drop_in_flight_output(request: Request) -> None:
+        """Drop the output of the request's in-flight steps when they return."""
+        request.spec_token_ids = []
+        request.drop_stale_output = True
+        request.num_stale_output_tokens = request.num_in_flight_tokens
+        request.num_output_placeholders = 0
+        request.num_output_placeholder_steps = 0
+
     def _handle_stopped_request(self, request: Request) -> bool:
         """Return True if finished (can be False for resumable requests)."""
         if not request.resumable:
@@ -3198,11 +3227,7 @@ class Scheduler(SchedulerInterface):
         safe_frontier = request.num_computed_tokens - request.num_output_placeholders
         assert safe_frontier >= 0
         request.num_computed_tokens = safe_frontier
-        request.spec_token_ids = []
-        request.drop_stale_output = True
-        request.num_stale_output_tokens = request.num_in_flight_tokens
-        request.num_output_placeholders = 0
-        request.num_output_placeholder_steps = 0
+        self._drop_in_flight_output(request)
 
         while request.streaming_queue:
             update = request.streaming_queue.popleft()
@@ -3533,6 +3558,7 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        self.rolled_back_req_ids.discard(request.request_id)
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
@@ -4164,7 +4190,6 @@ class Scheduler(SchedulerInterface):
         self,
         requests: Iterable[Request],
         invalid_block_ids: set[int],
-        num_scheduled_tokens: dict[str, int],
         evict_blocks: bool = True,
     ) -> tuple[set[str], int, set[int]]:
         """Identify and update requests affected by invalid KV cache blocks.
@@ -4177,7 +4202,6 @@ class Scheduler(SchedulerInterface):
         Args:
             requests: The set of requests to scan for invalid blocks.
             invalid_block_ids: IDs of invalid blocks.
-            num_scheduled_tokens: req_id -> number of scheduled tokens.
             evict_blocks: Whether to collect blocks for eviction (False for
                 async requests which aren't cached yet).
 
@@ -4205,12 +4229,13 @@ class Scheduler(SchedulerInterface):
             # One block-id list per KV cache group; single-group layouts are
             # enforced by _handle_invalid_blocks.
             (req_block_ids,) = self.kv_cache_manager.get_block_ids(req_id)
+            # Tokens of in-flight steps attend to the invalid blocks, so only
+            # committed tokens can be kept (stale shares are already excluded).
+            req_num_computed_tokens = request.num_computed_tokens - (
+                request.num_in_flight_tokens - request.num_stale_output_tokens
+            )
             # We iterate only over blocks that may contain externally computed
             # tokens
-            req_num_computed_tokens = (
-                request.num_computed_tokens - num_scheduled_tokens.get(req_id, 0)
-            )
-
             req_num_computed_blocks = (
                 req_num_computed_tokens + self.block_size - 1
             ) // self.block_size
@@ -4281,9 +4306,7 @@ class Scheduler(SchedulerInterface):
                     self.failed_recving_kv_req_ids.add(req_id)
         return set() if self.recompute_kv_load_failures else affected_req_ids
 
-    def _handle_invalid_blocks(
-        self, invalid_block_ids: set[int], num_scheduled_tokens: dict[str, int]
-    ) -> set[str]:
+    def _handle_invalid_blocks(self, invalid_block_ids: set[int]) -> set[str]:
         """Handle requests affected by invalid KV cache blocks.
 
         Returns:
@@ -4311,10 +4334,7 @@ class Scheduler(SchedulerInterface):
         )
         async_failed_req_ids, num_failed_tokens, _ = (
             self._update_requests_with_invalid_blocks(
-                async_load_reqs,
-                invalid_block_ids,
-                num_scheduled_tokens,
-                evict_blocks=False,
+                async_load_reqs, invalid_block_ids, evict_blocks=False
             )
         )
 
@@ -4324,7 +4344,7 @@ class Scheduler(SchedulerInterface):
         # handle sync loads (may be cached, collect blocks for eviction)
         sync_failed_req_ids, num_failed_tokens, sync_blocks_to_evict = (
             self._update_requests_with_invalid_blocks(
-                self.running, invalid_block_ids, num_scheduled_tokens, evict_blocks=True
+                self.running, invalid_block_ids, evict_blocks=True
             )
         )
 
@@ -4360,5 +4380,11 @@ class Scheduler(SchedulerInterface):
 
         # Mark async requests with KV load failures for retry once loading completes
         self.failed_recving_kv_req_ids |= async_failed_req_ids
+
+        # In-flight steps of the rolled-back sync requests read the invalid KV.
+        for req_id in sync_failed_req_ids:
+            self._drop_in_flight_output(self.requests[req_id])
+        self.rolled_back_req_ids |= sync_failed_req_ids
+
         # Return sync affected IDs to skip in update_from_output
         return sync_failed_req_ids
