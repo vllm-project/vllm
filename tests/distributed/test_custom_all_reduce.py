@@ -15,6 +15,7 @@ from vllm.distributed.parallel_state import get_tp_group, graph_capture
 from vllm.platforms import current_platform
 
 from ..utils import (
+    cuda_communicator,
     ensure_model_parallel_initialized,
     init_test_distributed_environment,
     multi_process_parallel,
@@ -198,11 +199,11 @@ def _all_reduce_mhc(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
         # Both protocols give the same bits.
         for n in (6, 16, 200):
             x = contribution(n)
-            inputs = mhc_inputs(n)
+            residual, post, comb, pre, weight = mhc_inputs(n)
             op.bt_min_rows = n + 1
-            ll = op(x, *inputs, 1e-6)
+            ll = op(x, residual, post, comb, pre, weight, 1e-6)
             op.bt_min_rows = n
-            bt = op(x, *inputs, 1e-6)
+            bt = op(x, residual, post, comb, pre, weight, 1e-6)
             assert torch.equal(ll[0], bt[0])
             assert torch.equal(ll[1], bt[1])
 
@@ -829,6 +830,19 @@ def test_mnnvl_multimem_reduce_scatter_initializes_signals(monkeypatch):
     assert communicator.mnnvl_multimem_rs_multicast_ptr == 0x3080
 
 
+def _vllm_custom_allreduce(device: torch.device) -> car.CustomAllreduce:
+    """The TP group's vLLM CustomAllreduce. When AITER's all-reduce serves the
+    group on ROCm, the group has none, so build one on it directly."""
+    comm = cuda_communicator(get_tp_group())
+    if comm.ca_comm is None and comm.aiter_ar_comm is not None:
+        fa = car.CustomAllreduce(get_tp_group().cpu_group, device)
+    else:
+        assert comm.ca_comm is not None
+        fa = comm.ca_comm
+    assert not fa.disabled, "custom all-reduce is disabled"
+    return fa
+
+
 @ray.remote(num_gpus=1, max_calls=1)
 def graph_allreduce(
     monkeypatch: pytest.MonkeyPatch,
@@ -909,7 +923,7 @@ def eager_allreduce(
         # communicate independently
         num_communication = rank // tp_size + 1
         sz = 1024
-        fa = get_tp_group().device_communicator.ca_comm
+        fa = _vllm_custom_allreduce(device)
         inp = torch.ones(sz, dtype=torch.float32, device=device)
         out = inp
         for _ in range(num_communication):
@@ -942,7 +956,7 @@ def chunked_allreduce(
         init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
         ensure_model_parallel_initialized(tp_size, pp_size)
         group = get_tp_group().device_group
-        fa = get_tp_group().device_communicator.ca_comm
+        fa = _vllm_custom_allreduce(device)
 
         # Two full chunks plus a partial one.
         dtype = torch.bfloat16
@@ -1033,8 +1047,7 @@ def one_and_two_stage_allreduce(
         device = torch.device(f"cuda:{rank}")
         torch.accelerator.set_device_index(device)
         init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
-        fa = get_tp_group().device_communicator.ca_comm
-        assert fa is not None and not fa.disabled, "custom all-reduce is disabled"
+        fa = _vllm_custom_allreduce(device)
 
         # Sizes are counts of 16-byte packed elements. They straddle the
         # 512 KiB 1-stage/2-stage threshold, and all but one leave a remainder

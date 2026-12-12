@@ -80,6 +80,8 @@ A PR that adds significant complexity or a substantial amount of new code must b
 
 Ensure that all changes to vLLM are sound and do not violate existing contracts. Specifically, verify that all affected deployments which share an execution pathway with the changed code will remain correct. Trace related implementations, alternative backends sharing the same flow, and affected call sites of modified functions.
 
+Use the [vLLM security review skill](../review-vllm-security/SKILL.md) when a change affects how vLLM handles untrusted input, how callers can consume shared resources, or who can access data or privileged actions. Verify the relevant safeguards on each affected entry point and backend.
+
 When adding features or changing contracts, ensure that relevant feature compatibility is assessed. Identify any potential incompatibilities or breaking changes and justify them explicitly in the PR notes.
 
 When adding functionality, consider parallels with existing designs and identify opportunities to simplify and unify them rather than adding a separate implementation alongside them.
@@ -163,24 +165,30 @@ Start from `.github/PULL_REQUEST_TEMPLATE.md`, retaining its sections and checkl
 
 #### 4.1: Description and Context
 
-Ensure the PR description has a short 1-2 line summary of the changes to facilitate quick understanding by reviewers. This section should link relevant issues, predecessor/blocking PRs, and provide any necessary context for the changes.
+Ensure the PR description opens with a Motivation section: a concise, self-contained statement of the problem and its cause (for features and refactors, the motivation; for performance, the bottleneck). For bug fixes, this is the root-cause analysis (4.2). This section should link relevant issues, predecessor/blocking PRs, and provide any necessary context for the changes.
 
-Keep Claims to a few concrete bullets and explain motivation briefly. Keep explanations in Validation and Details concise too, while retaining the evidence, root cause, tradeoffs, and limitations needed to assess the change. Link full logs or use collapsible HTML details for lengthy supporting material rather than polluting the main narrative.
+Keep Modifications to a short description of the changes, referencing specific components or files (a bulleted list often works best). Keep Result to a few concrete, verifiable bullets that do not restate the Motivation, followed by the evidence supporting them (4.3). Use the optional Details section only for material that is needed and relevant to the final state of the PR, and reference it from the section it expands on. Keep explanations concise throughout while retaining the evidence, root cause, tradeoffs, and limitations needed to assess the change. Link full logs or use collapsible HTML details for lengthy supporting material rather than polluting the main narrative.
 
-#### 4.2: Claims and Supporting Evidence
+#### 4.2: Root-Cause Analysis
 
-Ensure the PR makes clear, concise claims about the accomplishment:
+When fixing bugs or issues, provide a clear root-cause analysis in the Motivation section, at the front of the description. Explain what caused the problem, how it was identified, and why the chosen solution effectively addresses it. A patch which resolves the issue without a proper root-cause analysis may lead to recurring problems and increased maintenance overhead.
+
+For fixes that involve disaggregated prefill/decode (PD) logic, such as the NIXL connector (`vllm/distributed/kv_transfer/kv_connector/v1/nixl/`), make a best effort to include a minimal example of the flow being changed and/or the initial flow that caused the failure. A short numbered sequence (or diagram) of a request's path across the P and D instances, e.g. scheduler admission, prefill execution, KV transfer registration and write, decode-side read, token generation, lets reviewers trace the root cause and the fix without reconstructing the distributed flow from the diff. Keep the example minimal: only the steps and components involved in the change. See the [disaggregated prefill](../../../docs/features/disagg_prefill.md), [NIXL KV push](../../../docs/design/nixl_kv_push_connector.md), and [NIXL KV cache lease](../../../docs/design/nixl_kv_cache_lease.md) docs for the flows involved.
+
+#### 4.3: Result: Claims and Supporting Evidence
+
+Ensure the Result section makes clear, concise claims about the accomplishment:
 
 - For bug fixes, what specific issue is being resolved and how can it be verified?
 - For new features, what functionality is being added and how can it be utilized?
-- For refactoring, what was the motivation and what improvements are expected?
+- For refactoring, what improvements are expected?
 - For performance optimizations, what specific model/hardware/serving configurations & workloads are being targeted and how can the performance gains be measured?
 
 For the stated claims, ensure the PR provides sufficient evidence, examples, or references to support them, making it easy for reviewers to verify the correctness and impact of the changes.
 
 For newly added tests, the PR description must disclose the commit SHA tests were run on, the testing commands and pytest summary output, including test time.
 
-Present main and PR results with full commands (including server startup), commit IDs, and model/hardware configuration. Paste or attach raw reproducer, accuracy, and benchmark output;  summary tables are not a substitute. For repeated benchmarks, report run count and variability. For kernel performance changes, include before/after profile visualizations/timelines when they help explain the measured gains. Link relevant CI failures or regressing PRs when they motivate the change. Use detail tags to organize and contain long sections.
+Present main and PR results with full commands (including server startup), commit IDs, and model/hardware configuration, including the Python version. Results measured on Python 3.12 or older, 3.13 before 3.13.13, or 3.14 before 3.14.4 do not support performance claims; see the [agent workflow guide](../../../docs/contributing/agent-workflow.md#environment-setup). Paste or attach raw reproducer, accuracy, and benchmark output;  summary tables are not a substitute. For repeated benchmarks, report run count and variability. For kernel performance changes, include before/after profile visualizations/timelines when they help explain the measured gains. Link relevant CI failures or regressing PRs when they motivate the change. Use detail tags to organize and contain long sections.
 
 - For bug fixes, show the same command failing on main and passing on the PR, with raw error and success logs.
 - For new features, ensure that usage examples are included and validated to confirm that the feature works as intended.
@@ -188,15 +196,9 @@ Present main and PR results with full commands (including server startup), commi
 - For model-affecting changes, include before/after accuracy evaluation commands and raw output (e.g. `lm_eval`) on relevant tasks.
 - For performance optimizations, include benchmarks or tests that validate the claimed gains. Demonstrate an end-to-end speedup on a concrete serving workload (e.g. `vllm bench serve`), microbenchmarks alone is insufficient.
 
-#### 4.3: Root-Cause Analysis
-
-When fixing bugs or issues, provide a clear root-cause analysis. Explain what caused the problem, how it was identified, and why the chosen solution effectively addresses it. A patch which resolves the issue without a proper root-cause analysis may lead to recurring problems and increased maintenance overhead.
-
-For fixes that involve disaggregated prefill/decode (PD) logic, such as the NIXL connector (`vllm/distributed/kv_transfer/kv_connector/v1/nixl/`), make a best effort to include a minimal example of the flow being changed and/or the initial flow that caused the failure. A short numbered sequence (or diagram) of a request's path across the P and D instances, e.g. scheduler admission, prefill execution, KV transfer registration and write, decode-side read, token generation, lets reviewers trace the root cause and the fix without reconstructing the distributed flow from the diff. Keep the example minimal: only the steps and components involved in the change. See the [disaggregated prefill](../../../docs/features/disagg_prefill.md), [NIXL KV push](../../../docs/design/nixl_kv_push_connector.md), and [NIXL KV cache lease](../../../docs/design/nixl_kv_cache_lease.md) docs for the flows involved.
-
 #### 4.4: Implementation Details
 
-Provide a detailed explanation of the implementation, including design decisions, trade-offs, and any relevant technical details. Highlight any non-obvious choices, tradeoffs, potential limitations, and areas where maintainer attention is required.
+Describe the implementation in Modifications, including design decisions, trade-offs, and any relevant technical details. Highlight any non-obvious choices, tradeoffs, potential limitations, and areas where maintainer attention is required. When this needs more than a few lines, put the longer explanation in Details and reference it from Modifications.
 
 #### 4.5: Contributing Guide
 

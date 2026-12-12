@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -15,7 +17,10 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
     compute_aligned_M_and_alignment,
     deepgemm_moe_permute,
     deepgemm_unpermute_and_reduce,
+    ep_gather,
+    prepare_expanded_deepgemm_input,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -46,6 +51,9 @@ from vllm.utils.deep_gemm import (
     mk_alignment_scope,
 )
 from vllm.utils.import_utils import has_deep_gemm
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 logger = init_logger(__name__)
 
@@ -139,6 +147,25 @@ def _valid_deep_gemm(
 class DeepGemmExperts(mk.FusedMoEExpertsModular):
     """DeepGemm-based fused MoE expert implementation."""
 
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            prepare_fp8_moe_layer_for_deepgemm,
+        )
+
+        assert hasattr(layer, "weight_block_size")
+        return prepare_fp8_moe_layer_for_deepgemm(
+            w13, w2, w13_scale, w2_scale, tuple(layer.weight_block_size)
+        )
+
     def __init__(self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig):
         super().__init__(moe_config=moe_config, quant_config=quant_config)
         # MXFP8: FP8 e4m3 values + UE8M0 1x32 block scales (Blackwell). Reuses
@@ -172,7 +199,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        return False
+        return True
 
     @staticmethod
     def _supports_quant_scheme(
@@ -197,6 +224,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             MoEActivation.SILU,
             MoEActivation.SWIGLUSTEP,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+            MoEActivation.RELU2_NO_MUL,
         ]
 
     @staticmethod
@@ -205,6 +233,16 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
+
+    def _grouped_input_alignment(
+        self, metadata: mk.ExpertTokensMetadata | None
+    ) -> int | None:
+        if self.mxfp8 or metadata is None or self.post_gemm2_hook is not None:
+            return None
+        alignment = metadata.expert_input_alignment
+        if alignment is None or alignment % get_mk_alignment_for_contiguous_layout()[0]:
+            return None
+        return alignment
 
     def workspace_shapes(
         self,
@@ -221,9 +259,13 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         # Use the contiguous-layout M alignment (matches apply()); block_shape[0]
         # is the quant block (1 for MXFP8) and would under-size the workspace.
         block_m = get_mk_alignment_for_contiguous_layout()[0]
-        M_sum, align_used = compute_aligned_M_and_alignment(
-            M, topk, local_num_experts, block_m, expert_tokens_meta
-        )
+        align_used = self._grouped_input_alignment(expert_tokens_meta)
+        if align_used is not None:
+            M_sum = M
+        else:
+            M_sum, align_used = compute_aligned_M_and_alignment(
+                M, topk, local_num_experts, block_m, expert_tokens_meta
+            )
         assert M_sum % align_used == 0
 
         activation_out_dim = self.adjust_N_for_activation(N, activation)
@@ -246,6 +288,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         activation: MoEActivation,
         expert_ends: torch.Tensor | None = None,
         expert_alignment: int = 0,
+        expert_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.block_shape is not None
         block_k = self.block_shape[1]
@@ -261,6 +304,12 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
             MoEActivation.SILU,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
         )
+        fused_relu2 = activation == MoEActivation.RELU2_NO_MUL
+
+        if expert_ids is not None and (
+            scale_fmt != DeepGemmQuantScaleFMT.UE8M0 or not (fused_gated or fused_relu2)
+        ):
+            input.masked_fill_((expert_ids < 0)[:, None], 0)
 
         # 1. DeepGemm UE8M0: fused gate+mul+clamp+quant+pack
         if scale_fmt == DeepGemmQuantScaleFMT.UE8M0:
@@ -274,6 +323,17 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                     beta=self.gemm1_beta,
                     expert_ends=expert_ends,
                     expert_alignment=expert_alignment,
+                    expert_ids=expert_ids,
+                )
+            if fused_relu2:
+                return fused_silu_mul_fp8_quant_packed(
+                    input=input,
+                    output_q=output,
+                    group_size=block_k,
+                    expert_ends=expert_ends,
+                    expert_alignment=expert_alignment,
+                    expert_ids=expert_ids,
+                    relu2=True,
                 )
             act_out = torch.empty(
                 (M_sum, activation_out_dim), dtype=input.dtype, device=input.device
@@ -343,43 +403,68 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
 
         assert w2.size(1) == K
 
-        M_sum, _ = compute_aligned_M_and_alignment(
-            M=topk_ids.size(0),
-            num_topk=topk_ids.size(1),
-            local_num_experts=local_num_experts,
-            alignment=get_mk_alignment_for_contiguous_layout()[0],
-            expert_tokens_meta=expert_tokens_meta,
-        )
-
-        a1q_perm = _resize_cache(
-            workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, K)
-        )
         # Both GEMMs and quantization must agree on the live expert ranges.
-        use_psum_layout = (
-            not self.mxfp8
-            and (
-                current_platform.is_device_capability_family(90)
-                or (
-                    current_platform.is_device_capability_family(100)
-                    and DeepGemmQuantScaleFMT.from_oracle()
-                    == DeepGemmQuantScaleFMT.UE8M0
-                )
+        # The prefix-sum layout needs the activation quant to skip padding,
+        # which the fused SM100 UE8M0 kernels do; MXFP8 is only tested there
+        # with ReLU².
+        sm100_ue8m0 = (
+            current_platform.is_device_capability_family(100)
+            and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0
+        )
+        gated = activation in (
+            MoEActivation.SILU,
+            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        )
+        if activation == MoEActivation.RELU2_NO_MUL:
+            use_psum_layout = sm100_ue8m0
+        else:
+            use_psum_layout = (
+                not self.mxfp8
+                and gated
+                and (current_platform.is_device_capability_family(90) or sm100_ue8m0)
             )
-            and activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI_UNINTERLEAVE)
-        )
-        a1q, a1q_scale, grouped_layout, inv_perm, align_used = deepgemm_moe_permute(
-            aq=a1q,
-            aq_scale=a1q_scale,
-            topk_ids=topk_ids,
-            local_num_experts=local_num_experts,
-            expert_map=expert_map,
-            expert_tokens_meta=expert_tokens_meta,
-            aq_out=a1q_perm,
-            # MXFP8 uses a 32-element activation-scale group (block_shape[1]);
-            # FP8-block keeps the default (128) alignment.
-            block_size=self.block_shape[1] if self.mxfp8 else None,
-            use_psum_layout=use_psum_layout,
-        )
+        align_used = self._grouped_input_alignment(expert_tokens_meta)
+        grouped_input = align_used is not None
+        inv_perm = None
+        expert_ids = None
+        if grouped_input:
+            assert align_used is not None
+            assert topk_ids.size(1) == 1
+            assert expert_tokens_meta is not None
+            assert expert_tokens_meta.expert_num_tokens is not None
+            M_sum = a1q.size(0)
+            a1q_scale, expert_ids, expert_ends = prepare_expanded_deepgemm_input(
+                topk_ids,
+                a1q_scale,
+                expert_tokens_meta.expert_num_tokens,
+                expert_map,
+                align_used,
+            )
+            grouped_layout = expert_ends if use_psum_layout else expert_ids
+        else:
+            M_sum, _ = compute_aligned_M_and_alignment(
+                M=topk_ids.size(0),
+                num_topk=topk_ids.size(1),
+                local_num_experts=local_num_experts,
+                alignment=get_mk_alignment_for_contiguous_layout()[0],
+                expert_tokens_meta=expert_tokens_meta,
+            )
+            a1q_perm = _resize_cache(
+                workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, K)
+            )
+            a1q, a1q_scale, grouped_layout, inv_perm, align_used = deepgemm_moe_permute(
+                aq=a1q,
+                aq_scale=a1q_scale,
+                topk_ids=topk_ids,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                expert_tokens_meta=expert_tokens_meta,
+                aq_out=a1q_perm,
+                # MXFP8 uses a 32-element activation-scale group (block_shape[1]);
+                # FP8-block keeps the default (128) alignment.
+                block_size=self.block_shape[1] if self.mxfp8 else None,
+                use_psum_layout=use_psum_layout,
+            )
         assert a1q.size(0) == M_sum
 
         # MXFP8 (1x32) drives the fp8_fp4-aliased grouped GEMM with recipe
@@ -396,6 +481,7 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         # Cap DG's BLOCK_M heuristic at the workspace's per-expert alignment;
         # otherwise the scheduler can pick the wrong expert id from m_indices
         # under cudagraph replay.
+        assert align_used is not None
         with mk_alignment_scope(align_used):
             mm1_out = _resize_cache(workspace2, (M_sum, N))
             m_grouped_fp8_gemm_nt_contiguous(
@@ -414,6 +500,9 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 input=mm1_out.view(-1, N),
                 output=quant_out,
                 activation=activation,
+                expert_ids=expert_ids
+                if grouped_input and not use_psum_layout
+                else None,
                 expert_ends=grouped_layout if use_psum_layout else None,
                 expert_alignment=align_used if use_psum_layout else 0,
             )
@@ -427,17 +516,79 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 **gemm_kwargs,
             )
 
+        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+            assert inv_perm is not None
+            if apply_router_weight_on_input:
+                raise NotImplementedError(
+                    "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
+                    "support router weights on the input."
+                )
+            # ep_scatter leaves the slots of remote and padding routes unset.
+            self._run_post_gemm2_hook(
+                permuted_moe_output(
+                    mm2_out, topk_weights, topk_ids, expert_map, inv_perm
+                ),
+                output,
+            )
+            return
+
         if apply_router_weight_on_input:
             topk_weights = torch.ones_like(topk_weights)
 
-        deepgemm_unpermute_and_reduce(
-            a=mm2_out,
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-            inv_perm=inv_perm,
-            expert_map=expert_map,
-            output=output,
-        )
+        if grouped_input:
+            assert expert_ids is not None
+            ep_gather(
+                input_tensor=mm2_out,
+                recv_topk_ids=expert_ids[:, None],
+                recv_topk_weight=topk_weights,
+                input_index=None,
+                expert_map=None,
+                output_tensor=output,
+            )
+        else:
+            assert inv_perm is not None
+            deepgemm_unpermute_and_reduce(
+                a=mm2_out,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                inv_perm=inv_perm,
+                expert_map=expert_map,
+                output=output,
+            )
+
+
+def pack_deepgemm_mxfp4_scales(
+    w13_weight: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w13_weight_scale: torch.Tensor,
+    w2_weight_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        deepgemm_post_process_weight_scale_block,
+    )
+
+    num_experts = w13_weight.shape[0]
+    intermediate_size_2 = w13_weight.shape[1]  # = intermediate*2
+    hidden_size = w13_weight.shape[2] * 2  # weight is FP4-packed
+    intermediate_size = w2_weight.shape[2] * 2  # weight is FP4-packed
+    block_shape = (1, 32)  # MXFP4 block (per-row, K=32)
+
+    return (
+        deepgemm_post_process_weight_scale_block(
+            ws=w13_weight_scale.data,
+            mn=intermediate_size_2,
+            k=hidden_size,
+            quant_block_shape=block_shape,
+            num_groups=num_experts,
+        ),
+        deepgemm_post_process_weight_scale_block(
+            ws=w2_weight_scale.data,
+            mn=hidden_size,
+            k=intermediate_size,
+            quant_block_shape=block_shape,
+            num_groups=num_experts,
+        ),
+    )
 
 
 class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
@@ -447,6 +598,33 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
     MXFP4 (FP4 E2M1 packed as uint8) weights. Requires Blackwell-family
     GPUs (SM100 datacenter or SM120 consumer).
     """
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        w13_weight_scale, w2_weight_scale = pack_deepgemm_mxfp4_scales(
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+        )
+
+        return (
+            w13_weight.data,
+            w2_weight.data,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
 
     # FP8 activation block size (hardcoded since mxfp4_w4a8 quant config
     # does not set a block_shape on the activation descriptor).
@@ -510,6 +688,20 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
+    def _grouped_input_alignment(
+        self, metadata: mk.ExpertTokensMetadata | None
+    ) -> int | None:
+        if (
+            metadata is None
+            or not current_platform.is_device_capability_family(100)
+            or DeepGemmQuantScaleFMT.from_oracle() != DeepGemmQuantScaleFMT.UE8M0
+        ):
+            return None
+        alignment = metadata.expert_input_alignment
+        if alignment is None or alignment % get_mk_alignment_for_contiguous_layout()[0]:
+            return None
+        return alignment
+
     def workspace_shapes(
         self,
         M: int,
@@ -522,9 +714,13 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
         block_m = get_mk_alignment_for_contiguous_layout()[0]
-        M_sum, align_used = compute_aligned_M_and_alignment(
-            M, topk, local_num_experts, block_m, expert_tokens_meta
-        )
+        align_used = self._grouped_input_alignment(expert_tokens_meta)
+        if align_used is not None:
+            M_sum = M
+        else:
+            M_sum, align_used = compute_aligned_M_and_alignment(
+                M, topk, local_num_experts, block_m, expert_tokens_meta
+            )
         assert M_sum % align_used == 0
 
         activation_out_dim = self.adjust_N_for_activation(N, activation)
@@ -626,32 +822,49 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         if global_num_experts == -1:
             global_num_experts = local_num_experts
 
-        M_sum, _ = compute_aligned_M_and_alignment(
-            M=topk_ids.size(0),
-            num_topk=topk_ids.size(1),
-            local_num_experts=local_num_experts,
-            alignment=get_mk_alignment_for_contiguous_layout()[0],
-            expert_tokens_meta=expert_tokens_meta,
-        )
-
-        a1q_perm = _resize_cache(
-            workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, K)
-        )
         use_psum_layout = current_platform.is_device_capability_family(100)
-        a1q, a1q_scale, grouped_layout, inv_perm, align_used = deepgemm_moe_permute(
-            aq=a1q,
-            aq_scale=a1q_scale,
-            topk_ids=topk_ids,
-            local_num_experts=local_num_experts,
-            expert_map=expert_map,
-            expert_tokens_meta=expert_tokens_meta,
-            aq_out=a1q_perm,
-            use_psum_layout=use_psum_layout,
-        )
+        align_used = self._grouped_input_alignment(expert_tokens_meta)
+        grouped_input = align_used is not None and use_psum_layout
+        inv_perm = None
+        if grouped_input:
+            assert align_used is not None
+            assert topk_ids.size(1) == 1
+            M_sum = a1q.size(0)
+            assert expert_tokens_meta is not None
+            assert expert_tokens_meta.expert_num_tokens is not None
+            a1q_scale, expert_ids, grouped_layout = prepare_expanded_deepgemm_input(
+                topk_ids,
+                a1q_scale,
+                expert_tokens_meta.expert_num_tokens,
+                expert_map,
+                align_used,
+            )
+        else:
+            M_sum, _ = compute_aligned_M_and_alignment(
+                M=topk_ids.size(0),
+                num_topk=topk_ids.size(1),
+                local_num_experts=local_num_experts,
+                alignment=get_mk_alignment_for_contiguous_layout()[0],
+                expert_tokens_meta=expert_tokens_meta,
+            )
+            a1q_perm = _resize_cache(
+                workspace13.view(dtype=torch.float8_e4m3fn), (M_sum, K)
+            )
+            a1q, a1q_scale, grouped_layout, inv_perm, align_used = deepgemm_moe_permute(
+                aq=a1q,
+                aq_scale=a1q_scale,
+                topk_ids=topk_ids,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                expert_tokens_meta=expert_tokens_meta,
+                aq_out=a1q_perm,
+                use_psum_layout=use_psum_layout,
+            )
         assert a1q.size(0) == M_sum
 
         # Cap DG's BLOCK_M heuristic at the workspace's per-expert alignment;
         # see DeepGemmExperts.apply for rationale.
+        assert align_used is not None
         with mk_alignment_scope(align_used):
             # FC1: FP8 activations x FP4 weights
             # DeepGEMM 2.4.2 requires FP4-packed weights as int8 (kPackedFP4).
@@ -694,11 +907,22 @@ class DeepGemmFP4Experts(mk.FusedMoEExpertsModular):
         if apply_router_weight_on_input:
             topk_weights = torch.ones_like(topk_weights)
 
-        deepgemm_unpermute_and_reduce(
-            a=mm2_out,
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-            inv_perm=inv_perm,
-            expert_map=expert_map,
-            output=output,
-        )
+        if grouped_input:
+            ep_gather(
+                input_tensor=mm2_out,
+                recv_topk_ids=expert_ids[:, None],
+                recv_topk_weight=topk_weights,
+                input_index=None,
+                expert_map=None,
+                output_tensor=output,
+            )
+        else:
+            assert inv_perm is not None
+            deepgemm_unpermute_and_reduce(
+                a=mm2_out,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                inv_perm=inv_perm,
+                expert_map=expert_map,
+                output=output,
+            )

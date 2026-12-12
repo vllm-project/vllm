@@ -31,14 +31,14 @@ pub(crate) struct FixtureRequestOptions {
 pub(crate) fn fixture_chat_request(path: &Path, options: FixtureRequestOptions) -> ChatRequest {
     let fixture = fs::read_to_string(path).unwrap();
     let fixture: FixtureFile = serde_json::from_str(&fixture).unwrap();
-    fixture.into_request().into_chat_request(options)
+    fixture.into_chat_request(options)
 }
 
 /// Fixture file format for chat-renderer tests.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum FixtureFile {
-    WithRequest(FixtureRequest),
+    WithRequest(Box<FixtureRequest>),
     MessagesOnly(Vec<FixtureMessage>),
 }
 
@@ -61,9 +61,14 @@ pub(crate) struct FixtureRequest {
 }
 
 impl FixtureFile {
+    /// Convert the fixture into a [`ChatRequest`] using the provided options.
+    pub(crate) fn into_chat_request(self, options: FixtureRequestOptions) -> ChatRequest {
+        self.into_request().into_chat_request(options)
+    }
+
     fn into_request(self) -> FixtureRequest {
         match self {
-            Self::WithRequest(request) => request,
+            Self::WithRequest(request) => *request,
             Self::MessagesOnly(messages) => FixtureRequest {
                 tools: Vec::new(),
                 messages,
@@ -94,7 +99,7 @@ pub(crate) enum FixtureMessage {
     },
     Assistant {
         #[serde(default)]
-        content: String,
+        content: FixtureContent,
         #[serde(default)]
         reasoning_content: String,
         #[serde(default)]
@@ -138,6 +143,8 @@ pub(crate) struct FixtureTool {
 struct FixtureToolFunction {
     name: String,
     description: Option<String>,
+    /// Omitted parameters are `null`, as the server lowers them.
+    #[serde(default)]
     parameters: Value,
     #[serde(default)]
     strict: Option<bool>,
@@ -220,8 +227,19 @@ fn fixture_message_to_chat_message(index: usize, message: FixtureMessage) -> Cha
                     text: reasoning_content,
                 });
             }
-            if !content.is_empty() {
-                blocks.push(AssistantContentBlock::Text { text: content });
+            match content {
+                FixtureContent::Text(text) => {
+                    if !text.is_empty() {
+                        blocks.push(AssistantContentBlock::Text { text });
+                    }
+                }
+                // One text block per part, as the server lowers them.
+                FixtureContent::Parts(parts) => {
+                    blocks.extend(parts.into_iter().map(|part| match part {
+                        FixtureContentPart::Text { text } => AssistantContentBlock::Text { text },
+                        _ => panic!("assistant fixture content parts must be text"),
+                    }))
+                }
             }
             blocks.extend(
                 tool_calls.into_iter().enumerate().map(|(tool_index, tool_call)| {

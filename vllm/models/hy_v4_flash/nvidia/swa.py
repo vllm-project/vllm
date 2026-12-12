@@ -4,30 +4,76 @@
 
 from typing import Any
 
-import torch
 from torch import nn
 
+from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
-from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseBackend
+from vllm.models.hy_v4.nvidia.flashmla_sparse import (
+    HYV4FlashMLASparseBackend,
+    HYV4FlashMLASparseImpl,
+)
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
-from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backend import AttentionCGSupport, max_decode_query_len
 from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseMetadataBuilder
 
 
+class FlashSparseImpl(HYV4FlashMLASparseImpl):
+    def _compute_fp8_mixed_batch(
+        self, num_heads: int, vllm_config: VllmConfig, sliding_window: int | None
+    ) -> bool:
+        # Only host-backed KV needs the separate prefill/decode route; SWA
+        # and non-HiSparse layers use the mixed-batch kernel.
+        if (
+            sliding_window is not None
+            or vllm_config.attention_config.hisparse_config is None
+        ):
+            return True
+        return super()._compute_fp8_mixed_batch(num_heads, vllm_config, sliding_window)
+
+
 class FlashSparseMetadataBuilder(FlashMLASparseMetadataBuilder):
+    """Builder for HY4 Flash's sparse MLA layers.
+
+    With a host-backed fp8 cache the full-attention layers take the separate
+    prefill/decode route, which gathers evicted pages; the mixed-batch kernel
+    reads the cache directly and cannot.
+    """
+
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    require_uniform_decodes = False
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec):
+        # Both BF16 and mixed FP8 kernels use device per-token request indices.
+        return max_decode_query_len(vllm_config)
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
+        # HiSparse keeps the reorder threshold at one token; a spec config
+        # raises it and can produce decodes of different lengths. The fp8
+        # host gather needs one query length per decode.
+        if (
+            vllm_config.attention_config.hisparse_config is not None
+            and vllm_config.num_speculative_tokens > 0
+            and layer.impl.kv_cache_dtype == "fp8_ds_mla"
+            and not layer.impl.fp8_use_mixed_batch
+        ):
+            raise NotImplementedError(
+                "HiSparse with fp8_ds_mla does not support speculative "
+                "decoding; run without speculative decoding or use bf16 KV."
+            )
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         assert layer.topk_buffer_width is not None
         self.topk_tokens = layer.topk_buffer_width
         self.topk_tokens_tensor.fill_(self.topk_tokens)
-        # The direct paged kernel never gathers evicted SWA history.
-        self.fp8_use_mixed_batch = True
 
 
 class FlashSparseBackend(HYV4FlashMLASparseBackend):
+    @staticmethod
+    def get_impl_cls():
+        return FlashSparseImpl
+
     @staticmethod
     def get_builder_cls():
         return FlashSparseMetadataBuilder
@@ -47,13 +93,40 @@ class FlashSWABackend(FlashSparseBackend):
         return True
 
 
-def window_indices(positions: torch.Tensor, window: int, width: int) -> torch.Tensor:
-    if window < 1 or width < window:
-        raise ValueError("SWA index width must cover its causal window")
-    columns = torch.arange(width, device=positions.device)
-    indices = positions[:, None] - window + 1 + columns
-    live = (positions[:, None] >= 0) & (columns < window) & (indices >= 0)
-    return torch.where(live, indices, -1).int()
+@triton.jit(do_not_specialize=["num_requests", "num_tokens"])
+def _window_indices_kernel(
+    Out,
+    Starts,
+    SeqLens,
+    num_requests,
+    num_tokens,
+    OUT_ROW,
+    WINDOW: tl.constexpr,
+    WIDTH: tl.constexpr,
+    WIDTH_P2: tl.constexpr,
+):
+    row = tl.program_id(0)
+    lo = 0
+    hi = num_requests
+    while lo < hi:
+        mid = (lo + hi) // 2
+        right = tl.load(Starts + mid + 1) <= row
+        lo = tl.where(right, mid + 1, lo)
+        hi = tl.where(right, hi, mid)
+    request = tl.minimum(lo, num_requests - 1)
+    start = tl.load(Starts + request)
+    end = tl.load(Starts + request + 1)
+    position = tl.load(SeqLens + request) - (end - start) + row - start
+    live = (row < num_tokens) & (row < tl.load(Starts + num_requests))
+    position = tl.where(live, position, -1)
+    column = tl.arange(0, WIDTH_P2)
+    index = position - WINDOW + 1 + column
+    valid = (position >= 0) & (column < WINDOW) & (index >= 0)
+    tl.store(
+        Out + row.to(tl.int64) * OUT_ROW + column,
+        tl.where(valid, index, -1),
+        column < WIDTH,
+    )
 
 
 class FlashWindowIndexer(nn.Module):
@@ -81,14 +154,16 @@ class FlashWindowIndexer(nn.Module):
         meta: Any = metadata[self.attention_prefix]
         if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
             return output.fill_(-1)
-        rows = torch.arange(output.shape[0], device=output.device)
-        starts = meta.query_start_loc
-        requests = torch.searchsorted(starts[1:], rows, right=True)
-        requests = requests.clamp_max(starts.numel() - 2).long()
-        logical = meta.seq_lens[requests] - (starts[requests + 1] - starts[requests])
-        logical = logical + rows - starts[requests]
-        live = (rows < meta.num_actual_tokens) & (rows < starts[-1])
-        output.copy_(
-            window_indices(torch.where(live, logical, -1), self.window, output.shape[1])
+        num_requests = meta.query_start_loc.numel() - 1
+        _window_indices_kernel[(output.shape[0],)](
+            output,
+            meta.query_start_loc,
+            meta.seq_lens,
+            num_requests,
+            meta.num_actual_tokens,
+            output.stride(0),
+            self.window,
+            output.shape[1],
+            triton.next_power_of_2(output.shape[1]),
         )
         return output

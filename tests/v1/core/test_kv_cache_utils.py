@@ -3,11 +3,14 @@
 import copy
 import hashlib
 import importlib
+import json
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args, get_type_hints
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -35,6 +38,12 @@ from vllm.config import (
 from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.distributed.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    KVEventBatch,
+)
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -70,10 +79,12 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
+    HiSparseDeviceManager,
+    HiSparseHostManager,
     HiSparseHotManager,
-    HiSparseResidentManager,
-    HiSparseSourceManager,
+    MambaManager,
     SinkFullAttentionManager,
+    SlidingWindowManager,
     get_kv_cache_kind,
 )
 from vllm.v1.hisparse.layout import (
@@ -104,8 +115,8 @@ from vllm.v1.request import Request
 pytestmark = pytest.mark.cpu_test
 
 
-def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():
-    """Running requests pin only their resident tail; the newest still needs its
+def test_hisparse_steady_state_concurrency_excludes_released_device_pages():
+    """Running requests pin only their device tail; the newest still needs its
     full in-flight window to be admitted."""
     block_size = 16
     config = SimpleNamespace(
@@ -123,13 +134,13 @@ def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():
         kv_cache_groups=[
             new_kv_cache_group(
                 ["source"],
-                HiSparseSourceManager.layer_config(attn_spec),
+                HiSparseHostManager.layer_config(attn_spec),
                 host_resident=True,
             ),
             new_kv_cache_group(["indexer"], attn_spec),
             new_kv_cache_group(
-                ["resident"],
-                HiSparseResidentManager.layer_config(page),
+                ["device"],
+                HiSparseDeviceManager.layer_config(page),
             ),
             new_kv_cache_group(
                 ["hot"],
@@ -139,10 +150,10 @@ def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():
         hisparse_host_num_blocks=100,
     )
 
-    # Admission takes indexer 10 + resident 10 + hot 4 = 24 blocks and steady
+    # Admission takes indexer 10 + device 10 + hot 4 = 24 blocks and steady
     # state 16, so 3 fit (2 x 16 + 24 <= 64) but not 4 (3 x 16 + 24 > 64).
     assert get_hisparse_steady_state_concurrency(config, kv_cache_config) == 3.5
-    # The worst-case bound charges all 10 resident pages.
+    # The worst-case bound charges all 10 device pages.
     assert get_max_concurrency_for_kv_cache_config(
         config, kv_cache_config
     ) == pytest.approx(64 / 24)
@@ -162,6 +173,7 @@ def test_hisparse_host_pool_must_fit_max_model_len(monkeypatch, extra_blocks, ok
             num_kv_heads=1,
             head_size=576,
             dtype=torch.bfloat16,
+            cache_role=SparseCacheRole.SPARSE,
             is_index_group_leader=True,
         ),
         "model.layers.0.self_attn.indexer": MLAAttentionSpec(
@@ -195,7 +207,7 @@ def test_hisparse_host_pool_must_fit_max_model_len(monkeypatch, extra_blocks, ok
 
 
 def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
-    """Workers report HiSparse's resident/hot caches, which lay out their own raw
+    """Workers report HiSparse's device/hot caches, which lay out their own raw
     backing; KV cache layout resolution must skip them."""
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     specs: dict[str, KVCacheLayerConfig] = {
@@ -205,6 +217,7 @@ def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
                 num_kv_heads=1,
                 head_size=576,
                 dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.SPARSE,
                 is_index_group_leader=True,
             )
         ),
@@ -224,7 +237,7 @@ def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
     reported = specs | {
         name: KVCacheLayerConfig(group.manager_config, spec)
         for group in get_hisparse_kv_cache_groups(config, specs) or []
-        if issubclass(group.manager_cls, (HiSparseResidentManager, HiSparseHotManager))
+        if issubclass(group.manager_cls, (HiSparseDeviceManager, HiSparseHotManager))
         for name, spec in group.kv_cache_specs.items()
     }
     assert len(reported) > len(specs)
@@ -241,11 +254,11 @@ def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("source_alignment", "hot_alignment"),
+    ("host_alignment", "hot_alignment"),
     [(None, 576 * 2), (MultipleOf(64), 64 * 576 * 2), (MultipleOf(32), 32 * 576 * 2)],
 )
 def test_hisparse_packs_hot_layers_up_to_largest_device_page(
-    source_alignment, hot_alignment
+    host_alignment, hot_alignment
 ):
     """Hybrid models share the device pool with larger non-MLA pages; hot
     layers must pack up to that page, not one group per index group, and
@@ -256,8 +269,9 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
     for layer in range(2):
         specs[f"model.layers.{layer}.self_attn"] = MLAAttentionSpec(
             head_size=576,
+            cache_role=SparseCacheRole.SPARSE,
             is_index_group_leader=True,
-            block_stride_alignment=source_alignment,
+            block_stride_alignment=host_alignment,
             **mla,
         )
         specs[f"model.layers.{layer}.self_attn.indexer"] = MLAAttentionSpec(
@@ -296,7 +310,10 @@ def test_hisparse_indexer_pages_divide_pool_block(kv_cache_layout, indexer_block
     mla = dict(block_size=64, num_kv_heads=1, dtype=torch.bfloat16)
     specs: dict[str, KVCacheSpec] = {
         "model.layers.0.self_attn": MLAAttentionSpec(
-            head_size=576, is_index_group_leader=True, **mla
+            head_size=576,
+            cache_role=SparseCacheRole.SPARSE,
+            is_index_group_leader=True,
+            **mla,
         ),
         "model.layers.0.self_attn.indexer": MLAAttentionSpec(
             head_size=128,
@@ -613,7 +630,7 @@ def test_kv_cache_block_uses_slots():
 
     # Verify that slots actually prevent dynamic attribute assignment.
     with pytest.raises(AttributeError):
-        block.unexpected_field = True
+        block.unexpected_field = True  # type: ignore[attr-defined]
 
 
 def test_free_kv_cache_block_queue_initialization():
@@ -872,6 +889,103 @@ def test_free_kv_cache_block_queue_get_all_free_blocks():
     assert queue.get_all_free_blocks() == blocks[1:2] + blocks[3:] + [block_to_remove]
 
 
+def test_free_kv_cache_block_queue_insert_before_cached():
+    """Middle-tier blocks sit after prepended blocks and before appended ones."""
+    blocks = [KVCacheBlock(block_id=i) for i in range(8)]
+    queue = FreeKVCacheBlockQueue(blocks[:2])  # [0, 1] (uncached)
+
+    # Inserting before any append places blocks at the tail without setting
+    # _cached_head, so subsequent appends still follow them.
+    queue.insert_before_cached([blocks[2]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2]
+
+    queue.append_n([blocks[3], blocks[4]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3, 4]
+
+    # Repeated middle-tier inserts preserve FIFO order before _cached_head (3).
+    queue.insert_before_cached([blocks[5], blocks[6]])
+    queue.prepend_n([blocks[7]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        7,
+        0,
+        1,
+        2,
+        5,
+        6,
+        3,
+        4,
+    ]
+    assert queue.num_free_blocks == 8
+
+    # Removing _cached_head (3) advances it to 4.
+    queue.remove(blocks[3])
+    queue.insert_before_cached([blocks[3]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        7,
+        0,
+        1,
+        2,
+        5,
+        6,
+        3,
+        4,
+    ]
+
+    # Removing the last appended block (4) clears _cached_head to None.
+    queue.remove(blocks[4])
+    queue.append(blocks[4])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [
+        7,
+        0,
+        1,
+        2,
+        5,
+        6,
+        3,
+        4,
+    ]
+
+
+@pytest.mark.parametrize("pop_mode", ["popleft", "popleft_1", "popleft_n"])
+def test_free_kv_cache_block_queue_cached_head_across_pops(pop_mode):
+    """Popping past _cached_head updates it so later middle-tier inserts stay
+    ahead of remaining appended blocks (and clear it when drained)."""
+    blocks = [KVCacheBlock(block_id=i) for i in range(5)]
+    queue = FreeKVCacheBlockQueue([blocks[0]])
+    queue.append_n([blocks[1], blocks[2], blocks[3]])
+
+    if pop_mode == "popleft":
+        popped = [queue.popleft(), queue.popleft()]
+    elif pop_mode == "popleft_1":
+        popped = queue.popleft_n(1) + queue.popleft_n(1)
+    else:
+        popped = queue.popleft_n(2)
+    assert [b.block_id for b in popped] == [0, 1]
+
+    # Remaining queue is [2, 3] with _cached_head at 2.
+    queue.insert_before_cached([blocks[4]])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [4, 2, 3]
+
+    # Draining the queue clears _cached_head cleanly.
+    drained = queue.popleft_n(queue.num_free_blocks)
+    assert [b.block_id for b in drained] == [4, 2, 3]
+    queue.insert_before_cached([blocks[0]])
+    queue.append(blocks[1])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1]
+
+
+def test_free_kv_cache_block_queue_reset_cached_head():
+    blocks = [KVCacheBlock(block_id=i) for i in range(4)]
+    queue = FreeKVCacheBlockQueue([])
+    queue.append_n([blocks[0], blocks[1]])
+    queue.reset_cached_head()
+    # After reset, all existing blocks act as uncached; middle-tier inserts go
+    # after them and before new appends.
+    queue.insert_before_cached([blocks[2]])
+    queue.append(blocks[3])
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3]
+
+
 def test_generate_block_hash_extra_keys():
     request = make_request(
         request_id="0",
@@ -1113,6 +1227,87 @@ def test_to_event_extra_keys_keeps_untagged_event_format():
     assert to_event_extra_keys(None) is None
 
 
+def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
+    """The Rust frontend decodes KV events field by field to serve them over
+    gRPC, so it does not forward an event type or field it does not know."""
+    (events,) = get_args(get_type_hints(KVEventBatch)["events"])
+    fields = {
+        struct.__name__: [field.encode_name for field in msgspec.structs.fields(struct)]
+        for struct in (KVEventBatch, *get_args(events))
+    }
+    assert fields == {
+        "KVEventBatch": ["ts", "events", "data_parallel_rank"],
+        "BlockStored": [
+            "block_hashes",
+            "parent_block_hash",
+            "token_ids",
+            "block_size",
+            "lora_id",
+            "medium",
+            "lora_name",
+            "extra_keys",
+            "group_idx",
+            "kv_cache_spec_kind",
+            "kv_cache_spec_sliding_window",
+            "locality",
+            "ownership",
+            "session_id",
+            "lookahead_token_ids",
+        ],
+        "BlockRemoved": [
+            "block_hashes",
+            "medium",
+            "group_idx",
+            "locality",
+            "ownership",
+        ],
+        "AllBlocksCleared": [],
+    }, (
+        "KV cache events changed: update the decoder in "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and the messages "
+        "in rust/proto/kv_events.proto, then this list."
+    )
+
+
+def test_kv_event_batch_matches_rust_frontend_vector():
+    """Keep the Rust frontend's KV event decoder fixture pinned to the real
+    Python `msgspec` wire encoding."""
+    vector_path = (
+        Path(__file__).resolve().parents[3]
+        / "rust"
+        / "src"
+        / "engine-core-client"
+        / "src"
+        / "tests"
+        / "kv_event_batch_vector.json"
+    )
+    batch = KVEventBatch(
+        1.5,
+        [
+            BlockStored(
+                [2**64 - 1, -7, b"\xab\xcd"],
+                None,
+                [1, 70000],
+                1,
+                None,
+                "GPU",
+                None,
+                [("salt", b"digest", ("img", 3)), None, None],
+            ),
+            BlockRemoved([7], "GPU"),
+            AllBlocksCleared(),
+        ],
+        0,
+    )
+    assert json.loads(vector_path.read_text()) == {
+        "msgpack_hex": msgspec.msgpack.encode(batch).hex()
+    }, (
+        "KVEventBatch wire encoding changed: update "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and "
+        "rust/src/engine-core-client/src/tests/kv_event_batch_vector.json."
+    )
+
+
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
 def test_hash_block_tokens(hash_fn):
     parent_block_hash = BlockHash(b"123")
@@ -1296,9 +1491,6 @@ def test_lookahead_block_hash_keeps_mm_inputs_for_next_block(
         ),
         pytest.param({"enable_prefix_caching": False}, 0, id="no-prefix-caching"),
         pytest.param({"num_prefill_lookahead_tokens": 2}, 2, id="multi-module-mtp"),
-        pytest.param(
-            {"disable_lookahead_block_hashes": True}, 0, id="disabled-by-config"
-        ),
         pytest.param({"kv_connector": True}, 1, id="kv-connector"),
         pytest.param({"method": None}, 0, id="no-speculation"),
     ],
@@ -1312,9 +1504,6 @@ def test_num_hash_lookahead_tokens(overrides: dict[str, Any], expected: int):
         speculative_config = SpeculativeConfig(
             model="ngram",
             num_speculative_tokens=num_lookahead,
-            disable_lookahead_block_hashes=overrides.get(
-                "disable_lookahead_block_hashes", False
-            ),
         )
         speculative_config.method = method
         if num_lookahead > 1 or method == "dspark":
@@ -1499,7 +1688,7 @@ def test_dcp_target_allocates_replicated_draft_independently(
     assert widths == [16, 64]
 
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
-        config, groups, available_memory=16 * 1024 * 1024
+        config, groups, num_blocks=128
     )
     scheduler_config = generate_scheduler_kv_cache_config([cache_config])
     assert get_max_concurrency_for_kv_cache_config(config, cache_config) > 0
@@ -1512,7 +1701,6 @@ def test_dcp_target_allocates_replicated_draft_independently(
         hash_block_size=16,
         scheduler_block_size=64,
         dcp_world_size=4,
-        pcp_world_size=pcp_size,
         enable_caching=True,
     )
     assert manager.coordinator.group_block_sizes == (64, 16)
@@ -1621,29 +1809,13 @@ def test_full_attention_merge_preserves_replicated_cache_geometry(use_mla):
     merged = new_kv_cache_group(["draft.0", "draft.1"], draft)
     assert not merged.dcp_sharded
     assert merged.max_num_blocks_per_req(config, 1024) == 64
-    assert merged.max_memory_usage_bytes(config) == 2 * 64 * draft.page_size_bytes
+    assert merged.max_allocated_blocks_per_request(config) == 64
+    assert merged.page_size_bytes == 2 * draft.page_size_bytes
     assert kv_cache_utils.resolve_dcp_kv_block_size(merged, 4) == 16
     with pytest.raises(AssertionError):
         KVCacheGroup.from_layers(
             {"a": full_layer(draft), "b": full_layer(replace(draft, dcp_sharded=True))}
         )
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        full_layer(new_kv_cache_spec()),
-        full_layer(new_mla_spec()),
-        SinkFullAttentionManager.layer_config(
-            new_kv_cache_spec(num_kv_heads=1), sink_len=4
-        ),
-    ],
-)
-def test_draft_layer_tag_is_not_part_of_the_cache_format(target):
-    draft = replace(target, is_draft=True)
-    assert draft == target and hash(draft) == hash(target)
-    group = KVCacheGroup.from_layers({"target": target, "draft": draft})
-    assert group.kv_cache_specs == {"target": target.spec, "draft": target.spec}
 
 
 @pytest.mark.parametrize(
@@ -1838,6 +2010,7 @@ def test_allocate_with_lookahead():
         num_new_tokens=3,
         num_lookahead_tokens=2,  # Total required: 3+2=5 tokens
     )
+    assert blocks is not None
     assert len(blocks.get_block_ids()[0]) == 2  # ceil(5/4)=2 blocks
 
     # Test case 2: With precomputed blocks
@@ -1853,6 +2026,7 @@ def test_allocate_with_lookahead():
         num_new_tokens=3,
         num_lookahead_tokens=2,
     )
+    assert blocks is not None
     assert len(blocks.get_block_ids()[0]) == 2
 
     # Test case 3: With precomputed blocks
@@ -1868,6 +2042,7 @@ def test_allocate_with_lookahead():
         num_new_tokens=3,
         num_lookahead_tokens=4,
     )
+    assert blocks is not None
     assert len(blocks.get_block_ids()[0]) == 2
 
 
@@ -1942,6 +2117,112 @@ def test_resolve_dcp_kv_block_size_scales_only_sharded_groups():
     assert kv_cache_utils.resolve_dcp_kv_block_size(mamba_group, 4) == 16
 
 
+def _hybrid_prefix_match_config(
+    full_block_size: int,
+    mamba_block_size: int | None = None,
+    swa_block_size: int | None = None,
+    full_tokens_per_state: int = 1,
+) -> KVCacheConfig:
+    groups = [
+        new_kv_cache_group(
+            ["full"],
+            AttentionSpec(
+                block_size=full_block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+                tokens_per_state=full_tokens_per_state,
+            ),
+        )
+    ]
+    if mamba_block_size is not None:
+        groups.append(
+            new_kv_cache_group(
+                ["mamba"],
+                MambaSpec(
+                    block_size=mamba_block_size,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                ),
+                MambaManager.config(enable_prefix_caching=True),
+            )
+        )
+    if swa_block_size is not None:
+        groups.append(
+            new_kv_cache_group(
+                ["swa"],
+                AttentionSpec(
+                    block_size=swa_block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                SlidingWindowManager.config(sliding_window=swa_block_size),
+            )
+        )
+    return KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=groups)
+
+
+@pytest.mark.parametrize(
+    ("layout", "unit", "error_match"),
+    [
+        ((768, 6144, 768, 1), 128, "SlidingWindowManager"),
+        ((768, 768, 768, 1), 128, "SlidingWindowManager"),
+        ((64, None, 64, 1), 16, "scheduler block size"),
+        ((1024, 8192, None, 128), 64, "per-state compression"),
+    ],
+)
+def test_explicit_prefix_match_unit_rejects_fallback_to_scheduler_block(
+    layout: tuple[int, int | None, int | None, int],
+    unit: int,
+    error_match: str,
+):
+    kv_cache_config = _hybrid_prefix_match_config(*layout)
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(enable_prefix_caching=True, prefix_match_unit=unit)
+    )
+
+    with pytest.raises(ValueError, match=error_match):
+        kv_cache_utils.resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("layout", "unit", "enable_prefix_caching", "expected"),
+    [
+        ((768, 6144, 768, 1), 768, True, (6144, 768, 768)),
+        ((1024, 8192, None, 1), 128, True, (8192, 128, 128)),
+        ((384, 6144, 768, 1), None, True, (6144, 384, 6144)),
+        ((768, 6144, 768, 1), 128, False, (6144, 128, 6144)),
+    ],
+)
+def test_prefix_match_unit_allows_supported_and_fallback_unset(
+    layout: tuple[int, int | None, int | None, int],
+    unit: int | None,
+    enable_prefix_caching: bool,
+    expected: tuple[int, int, int],
+):
+    kv_cache_config = _hybrid_prefix_match_config(*layout)
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(
+            enable_prefix_caching=enable_prefix_caching,
+            prefix_match_unit=unit,
+        ),
+        kv_transfer_config=(
+            None
+            if enable_prefix_caching
+            else KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_both")
+        ),
+    )
+
+    scheduler_bs, hash_bs = kv_cache_utils.resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    )
+    hit_align = kv_cache_utils.resolve_cache_hit_alignment_tokens(
+        kv_cache_config, vllm_config, scheduler_bs, hash_bs
+    )
+    assert (scheduler_bs, hash_bs, hit_align) == expected
+
+
 def _swa_mla_spec(head_size=576):
     return MLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=head_size, dtype=torch.float32
@@ -2000,9 +2281,8 @@ def test_group_kind_covers_every_layer_spec():
     assert _group_kind(mixed_group) == KVCacheSpecKind.FULL_ATTENTION
 
 
-def test_prefix_lookup_groups_batch_only_equal_layouts():
-    # A lookup batch takes the EAGLE last-block drop if any member does, so
-    # only groups with equal layouts are batched; packed groups never are.
+def test_prefix_lookup_groups_batch_across_layouts():
+    # The hit logic reads no layout, so layouts do not split lookups.
     spec = new_kv_cache_spec()
     wide = new_kv_cache_spec(num_kv_heads=4)
     packed = {"x": full_layer(spec), "y": full_layer(wide)}
@@ -2013,12 +2293,7 @@ def test_prefix_lookup_groups_batch_only_equal_layouts():
         KVCacheGroup.from_layers(packed),
         KVCacheGroup.from_layers({f"{k}2": v for k, v in packed.items()}),
     ]
-    assert [g.group_ids for g in prefix_lookup_groups(groups)] == [
-        [0, 1],
-        [2],
-        [3],
-        [4],
-    ]
+    assert [g.group_ids for g in prefix_lookup_groups(groups)] == [[0, 1, 2, 3, 4]]
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])

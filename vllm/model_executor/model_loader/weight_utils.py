@@ -11,14 +11,13 @@ import inspect
 import json
 import os
 import random
-import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any
 
 import filelock
 import huggingface_hub.constants
@@ -27,7 +26,7 @@ import regex as re
 import torch
 from safetensors.torch import load, load_file, safe_open
 from tqdm.auto import tqdm
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 
 from vllm import envs
 from vllm.config import ModelConfig
@@ -37,11 +36,14 @@ from vllm.config.load import (
     LoadConfig,
 )
 from vllm.distributed import (
+    get_node_count,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_world_group,
     in_single_pp_stage,
+    model_parallel_is_initialized,
 )
+from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import (
     QuantizationConfig,
@@ -55,6 +57,7 @@ from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import hf_api, hf_fs
 from vllm.utils.cpu_resource_utils import get_available_memory
+from vllm.utils.file_utils import atomic_writer as atomic_writer
 from vllm.utils.import_utils import PlaceholderModule
 
 try:
@@ -109,49 +112,6 @@ def get_lock(model_name_or_path: str | Path, cache_dir: str | None = None):
     # mode 0o666 is required for the filelock to be shared across users
     lock = filelock.FileLock(os.path.join(lock_dir, lock_file_name), mode=0o666)
     return lock
-
-
-@contextmanager
-def atomic_writer(
-    filepath: str | Path, mode: str = "w", encoding: str | None = None
-) -> Generator[IO]:
-    """Context manager that provides an atomic file writing routine.
-
-    The context manager writes to a temporary file and, if successful,
-    atomically replaces the original file.
-
-    Args:
-        filepath (str or Path): The path to the file to write.
-        mode (str): The file mode for the temporary file (e.g., 'w', 'wb').
-        encoding (str): The encoding for text mode.
-
-    Yields:
-        file object: A handle to the temporary file.
-
-    """
-    # Create a temporary file in the same directory as the target file
-    # to ensure it's on the same filesystem for an atomic replace.
-    temp_dir = os.path.dirname(filepath)
-    temp_fd, temp_path = tempfile.mkstemp(dir=temp_dir)
-
-    try:
-        # Open the temporary file for writing
-        with os.fdopen(temp_fd, mode=mode, encoding=encoding) as temp_file:
-            yield temp_file
-
-        # If the 'with' block completes successfully,
-        # perform the atomic replace.
-        os.replace(temp_path, filepath)
-
-    except Exception:
-        logger.exception(
-            "Error during atomic write. Original file '%s' not modified", filepath
-        )
-        raise
-    finally:
-        # Clean up the temporary file if it still exists.
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
 
 
 def _natural_sort_key(filepath: str) -> list:
@@ -636,6 +596,14 @@ def filter_duplicate_safetensors_files(
         raise FileNotFoundError(
             f"Weight files referenced in index but missing: {missing_files}"
         )
+    dropped = set(hf_weights_files) - set(weight_files_in_index)
+    if any(os.path.basename(f) == SAFE_WEIGHTS_NAME for f in dropped):
+        logger.warning_once(
+            "Ignoring %s because it is not listed in %s. Other tools may load "
+            "it instead of the indexed shards.",
+            SAFE_WEIGHTS_NAME,
+            index_file,
+        )
     # Take the files from the index, which may list some in a subdirectory.
     return weight_files_in_index
 
@@ -895,12 +863,30 @@ def _local_snapshot_dirs(model_name_or_path: str, cache_dir: str | None) -> list
     return [path for path in snapshots.iterdir() if path.is_dir()]
 
 
+def _release_page_cache(paths: Iterable[str | Path]) -> int:
+    """Advise the kernel to drop each file from the OS page cache with
+    `posix_fadvise(POSIX_FADV_DONTNEED)` and return the total size in bytes of
+    the files advised. A file that cannot be opened or advised is logged and
+    skipped. Callers check that `os.posix_fadvise` exists."""
+    released_bytes = 0
+    for path in paths:
+        try:
+            with open(path, "rb") as file:
+                os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                released_bytes += os.fstat(file.fileno()).st_size
+        except OSError as exc:
+            logger.warning(
+                "Could not release checkpoint page cache for %s: %s", path, exc
+            )
+    return released_bytes
+
+
 def drop_checkpoint_cache(
     model_name_or_path: str,
     revision: str | None = None,
     cache_dir: str | None = None,
 ) -> None:
-    if sys.platform != "linux":
+    if not hasattr(os, "posix_fadvise"):
         return
     checkpoint_dirs: list[Path] = []
     if os.path.isdir(model_name_or_path):
@@ -926,7 +912,6 @@ def drop_checkpoint_cache(
         )
         return
     for checkpoint_dir in checkpoint_dirs:
-        dropped_bytes = 0
         paths = set(checkpoint_dir.glob("*.safetensors"))
         # The index may list shards in a subdirectory, like tensors/.
         try:
@@ -939,16 +924,7 @@ def drop_checkpoint_cache(
             )
             index_files = None
         paths.update(Path(f) for f in index_files or () if os.path.isfile(f))
-        for path in paths:
-            try:
-                with path.open("rb") as file:
-                    os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-            except OSError as exc:
-                logger.warning(
-                    "Could not release checkpoint page cache for %s: %s", path, exc
-                )
-            else:
-                dropped_bytes += path.stat().st_size
+        dropped_bytes = _release_page_cache(paths)
         logger.info(
             "Released %.2f GiB of checkpoint page cache in %s",
             dropped_bytes / 1024**3,
@@ -1013,6 +989,43 @@ def _prefetch_checkpoint(
             pass
 
 
+# Local checkpoint files read by weight loaders in this process, kept until
+# release_checkpoint_page_cache drops them from the page cache.
+_checkpoint_files: dict[str, None] = {}
+
+
+def record_checkpoint_files(files: list[str]) -> None:
+    """Remember checkpoint files for release_checkpoint_page_cache."""
+    _checkpoint_files.update(dict.fromkeys(files))
+
+
+def release_checkpoint_page_cache() -> None:
+    """Advise the kernel to drop every recorded checkpoint file from the OS
+    page cache, then forget the files.
+
+    The worker calls this once all its models are loaded, since a speculative
+    drafter such as MTP reads the same files as the target model, and again
+    after a weight reload from disk.
+    `POSIX_FADV_DONTNEED` frees clean, unmapped pages immediately and leaves
+    dirty or mapped pages alone, so calling it while another process is still
+    reading one of the files is safe: that reader re-reads from disk. Files
+    that cannot be opened are logged and skipped. No-op on platforms without
+    `posix_fadvise`.
+    """
+    files = list(_checkpoint_files)
+    _checkpoint_files.clear()
+    if not files or not hasattr(os, "posix_fadvise"):
+        return
+    start = time.perf_counter()
+    released_bytes = _release_page_cache(files)
+    logger.info(
+        "Released %.2f GiB of checkpoint page cache from %d files in %.2f seconds",
+        released_bytes / 1024**3,
+        len(files),
+        time.perf_counter() - start,
+    )
+
+
 def _prefetch_all_checkpoints(
     sorted_files: list[str],
     num_prefetch_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
@@ -1025,12 +1038,14 @@ def _prefetch_all_checkpoints(
         raise ValueError("safetensors prefetch block size must be >= 1")
 
     if torch.distributed.is_initialized():
-        rank = torch.distributed.get_rank()
-        world_size = torch.distributed.get_world_size()
+        # The page cache is per node and every rank reads every file, so split
+        # the files among the ranks of each node rather than across all ranks.
+        world = get_world_group()
+        local_world_size = max(world.world_size // get_node_count(), 1)
+        local_rank = world.local_rank % local_world_size
     else:
-        rank = 0
-        world_size = 1
-    paths_to_prefetch = sorted_files[rank::world_size]
+        local_rank, local_world_size = 0, 1
+    paths_to_prefetch = sorted_files[local_rank::local_world_size]
     total_for_rank = len(paths_to_prefetch)
 
     async def _prefetch_all() -> None:
@@ -1270,10 +1285,16 @@ def runai_safetensors_weights_iterator(
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
     with SafetensorsStreamer() as streamer:
-        is_cuda_alike = current_platform.is_cuda_alike()
+        # A tensor-parallel rank receives whole tensors and keeps one slice of
+        # each. Without distributed streaming it streams to host memory, so
+        # that only the slice is copied to the GPU, not the whole tensor.
+        one_rank = (
+            model_parallel_is_initialized()
+            and get_tensor_model_parallel_world_size() == 1
+        )
         device = (
             f"cuda:{current_platform.current_device()}"
-            if is_distributed and is_cuda_alike
+            if current_platform.is_cuda_alike() and (is_distributed or one_rank)
             else "cpu"
         )
 
@@ -1303,6 +1324,26 @@ def runai_safetensors_weights_iterator(
             yield name, tensor if owned else tensor.clone()
 
 
+@contextmanager
+def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None]:
+    # Single-rank loading needs no collectives. Other pipeline stages do not
+    # load a model built as a single stage, so collectives including their ranks
+    # would hang.
+    if world_size == 1 or in_single_pp_stage():
+        yield SingleGroup()
+        return
+
+    pg = torch.distributed.new_group(
+        ranks=list(range(world_size)),
+        timeout=get_distributed_timeout_or_none(),
+        group_desc="fastsafetensors_load",
+    )
+    try:
+        yield pg
+    finally:
+        torch.distributed.destroy_process_group(pg)
+
+
 def fastsafetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
@@ -1316,21 +1357,16 @@ def fastsafetensors_weights_iterator(
     """
     from fastsafetensors.parallel_loader import ParallelLoader
 
-    distributed = torch.distributed.is_initialized()
-    # Other pipeline stages do not load a model built as a single stage, so
-    # collectives that include their ranks would hang.
-    if distributed and not in_single_pp_stage():
-        pg = torch.distributed.group.WORLD
-    else:
-        pg = SingleGroup()
-
+    world_size = (
+        torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+    )
     device = torch.device(f"cuda:{current_platform.current_device()}")
     hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
 
     # Use nogds=True for TP > 1 to avoid cuFileDriverOpen() which
     # initializes the GDS DMA subsystem for all visible GPUs, creating
     # unwanted CUDA contexts on every device.
-    nogds = distributed and torch.distributed.get_world_size() > 1
+    nogds = world_size > 1
 
     queue_size = envs.VLLM_FASTSAFETENSORS_QUEUE_SIZE
     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
@@ -1350,34 +1386,37 @@ def fastsafetensors_weights_iterator(
     # CU_FILE_HANDLE_NOT_REGISTERED on a filesystem without GDS support).
     # Catch both and fall back to nogds, but only before yielding any
     # tensor -- restarting mid-stream would reload earlier shards.
-    pl = None
-    yielded = False
-    try:
+    with _fastsafetensors_process_group(world_size) as pg:
+        pl = None
+        yielded = False
         try:
-            pl = _make_loader(nogds)
-            for name, tensor in pl.iterate_weights():
-                yielded = True
-                yield name, tensor
-        except RuntimeError as e:
-            if nogds or yielded or "gds" not in str(e):
-                raise
-            logger.warning_once(
-                "GDS not enabled, setting `nogds=True`.\n"
-                "For more information, see: https://github.com/foundation-model-stack/"
-                "fastsafetensors?tab=readme-ov-file#basic-api-usages"
-            )
+            try:
+                pl = _make_loader(nogds)
+                for name, tensor in pl.iterate_weights():
+                    yielded = True
+                    yield name, tensor
+            except RuntimeError as e:
+                if nogds or yielded or "gds" not in str(e):
+                    raise
+                logger.warning_once(
+                    "GDS not enabled, setting `nogds=True`.\n"
+                    "For more information, see: https://github.com/foundation-model-stack/"
+                    "fastsafetensors?tab=readme-ov-file#basic-api-usages"
+                )
+                if pl is not None:
+                    pl.close()
+                pl = _make_loader(nogds=True)
+                yield from pl.iterate_weights()
+        finally:
             if pl is not None:
                 pl.close()
-            pl = _make_loader(nogds=True)
-            yield from pl.iterate_weights()
-    finally:
-        if pl is not None:
-            pl.close()
 
 
 _ENGRAM_WEIGHT_RE = re.compile(
-    r"(?:^|\.)(?:engram\.embed\.(?:weight|scale)|"
-    r"ple\.ple_embedding\.ngram_embedding\.shard_[0-9]+\.weight)$"
+    r"(?:^|\.)(?:engram\.embed\.(?:weight|scale)|"  # DeepSeek-V4.1
+    r"engram(?:_layer)?\.multi_head_embedding\."  # HY4 Flash
+    r"embedding\.weight(?:_scale_inv)?|"  # HY4 Flash
+    r"ple\.ple_embedding\.ngram_embedding\.shard_[0-9]+\.weight)$"  # Qwen4 Exp
 )
 
 
@@ -1386,6 +1425,7 @@ def instanttensor_weights_iterator(
     use_tqdm_on_load: bool,
     local_expert_ids: set[int] | None = None,
     *,
+    ep_filter_enabled: bool = False,
     load_engram_on_cpu: bool = False,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Load with InstantTensor, optionally mapping Engram tables on CPU."""
@@ -1421,9 +1461,10 @@ def instanttensor_weights_iterator(
                 else:
                     gpu_weight_names.append(name)
 
-    # Every rank must make the same decision about collective loading.
+    # Every rank must make the same decision about collective loading, so it
+    # follows the config: local_expert_ids can be None on only some ranks.
     empty_expert_ids: set[int] = set()
-    filter_experts = local_expert_ids is not None and any(
+    filter_experts = ep_filter_enabled and any(
         should_skip_weight(name, empty_expert_ids) for name in gpu_weight_names
     )
     tensor_filter: list[str] | None = None

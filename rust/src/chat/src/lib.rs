@@ -10,41 +10,44 @@
 //! blocks. It is closer to vLLM's internal chat-rendering flow than to a full
 //! OpenAI-compatible surface.
 
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 pub use backend::hf::HfChatBackend;
 pub use backend::{
     ChatBackend, ChatTextBackend, DynChatBackend, DynChatTextBackend, LoadModelBackendsOptions,
     LoadedModelBackends, NewChatOutputProcessorOptions, load_model_backends,
 };
-pub use error::{Error, Result};
+pub use error::{Error, ErrorKind, Result};
 pub use event::{
     AssistantBlockKind, AssistantContentBlock, AssistantMessage, AssistantMessageExt,
     AssistantToolCall, ChatEvent, ChatTokenUsage,
 };
 use futures::{StreamExt, TryStreamExt as _};
 pub use llm_multimodal::MediaContentPart;
-pub use multimodal::{mm_request_span, mm_timing_layer};
+pub use multimodal::{InputAudioFormat, MultimodalRegistry, mm_request_span, mm_timing_layer};
 use output::apply_output_grammar;
 pub use output::{
-    ChatOutputProcessor, DefaultChatOutputProcessor, DynChatOutputProcessor,
-    HarmonyChatOutputProcessor,
+    ChatOutputProcessor, DefaultChatOutputProcessor, DynChatOutputProcessor, ResolvedParsers,
 };
 pub use parser::reasoning::{
-    ReasoningDelta, ReasoningError, ReasoningParser, ReasoningParserFactory,
+    ReasoningDelta, ReasoningError, ReasoningParser, ReasoningParserRegistry,
 };
-pub use parser::tool::{ToolParser, ToolParserError, ToolParserFactory};
-pub use parser::{ParserSelection, ToolStrictLevel, validate_parser_overrides};
+pub use parser::tool::{ToolParser, ToolParserError, ToolParserRegistry};
+pub use parser::unified::UnifiedParserRegistry;
+pub use parser::{ParserSelection, ToolStrictLevel};
 pub use reasoning::EffortValue;
+pub use registry::{ModelRegistry, Registry, register_builtin_models};
 pub use renderer::hf::ChatTemplateContentFormatOption;
 pub use renderer::{
     ChatRenderer, DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer,
     DynChatRenderer, HarmonyChatRenderer, InklingChatRenderer, KimiK3ChatRenderer, KimiK3Variant,
-    MediaPartSource, RenderedPrompt, RendererSelection,
+    MediaPartSource, Qwen4ChatRenderer, RenderedPrompt, RendererContext, RendererRegistry,
+    RendererSelection,
 };
 pub use request::{
-    ChatContent, ChatContentPart, ChatMessage, ChatOptions, ChatRequest, ChatRole, ChatTool,
-    ChatToolChoice, GenerationPromptMode, ResolvedToolContext, SamplingParams,
+    AllowedToolsMode, ChatContent, ChatContentPart, ChatDocument, ChatMessage, ChatOptions,
+    ChatRequest, ChatRole, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
+    SamplingParams,
 };
 pub use stream::{ChatEventStream, ChatEventStreamTrait, CollectedAssistantMessage};
 pub use vllm_engine_core_client::protocol::multimodal::MmFeatures;
@@ -52,12 +55,14 @@ pub use vllm_llm::FinishReason;
 pub use vllm_text::GenerationConfigMode;
 
 mod backend;
+mod beam_search;
 mod error;
 mod event;
 pub mod multimodal;
 mod output;
 mod parser;
 mod reasoning;
+mod registry;
 mod renderer;
 mod request;
 mod stream;
@@ -68,6 +73,7 @@ use std::time::Instant;
 
 use tracing::warn;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
+use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_llm::Llm;
@@ -83,10 +89,6 @@ pub struct ChatRequestProcessor {
     /// Effective runtime context length. Absent for render-only frontends
     /// without a configured `--max-model-len`.
     max_model_len: Option<usize>,
-    /// Tool-call parser selection used when preparing generation requests.
-    tool_call_parser: ParserSelection,
-    /// Reasoning parser selection used when preparing generation requests.
-    reasoning_parser: ParserSelection,
     /// Server-side floor for tool-call structural tags, or `None` for the
     /// tool parser's default level.
     tool_strict_level: Option<ToolStrictLevel>,
@@ -95,6 +97,10 @@ pub struct ChatRequestProcessor {
     /// Whether request-level tools are left out of the prompt when
     /// `tool_choice` is `none`.
     exclude_tools_when_tool_choice_none: bool,
+    /// Shm multimodal processor cache shared with the engine's workers, from
+    /// `--mm-processor-cache-type shm`. Only requests submitted to that
+    /// engine use it, since only its workers consume the shm handles.
+    mm_processor_cache: Option<Arc<multimodal::MmProcessorCache>>,
 }
 
 static OUTPUT_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
@@ -112,23 +118,11 @@ impl ChatRequestProcessor {
             backend,
             model_dtype,
             max_model_len: max_model_len.map(|len| len as usize),
-            tool_call_parser: ParserSelection::Auto,
-            reasoning_parser: ParserSelection::Auto,
             tool_strict_level: None,
             reasoning_effort_map: HashMap::new(),
             exclude_tools_when_tool_choice_none: false,
+            mm_processor_cache: None,
         }
-    }
-
-    /// Configure the parser selections used to prepare generation requests.
-    pub fn with_parser_selections(
-        mut self,
-        tool_call_parser: ParserSelection,
-        reasoning_parser: ParserSelection,
-    ) -> Self {
-        self.tool_call_parser = tool_call_parser;
-        self.reasoning_parser = reasoning_parser;
-        self
     }
 
     /// Configure the server-side floor for tool-call structural tags, or
@@ -167,6 +161,7 @@ impl ChatRequestProcessor {
         &self,
         request: &ChatRequest,
         rendered: RenderedPrompt,
+        mm_cache: Option<&multimodal::MmProcessorCache>,
     ) -> Result<(Prompt, Option<MmFeatures>)> {
         let media_is_empty = match &rendered.media_order {
             Some(media_order) => media_order.is_empty(),
@@ -180,6 +175,7 @@ impl ChatRequestProcessor {
                     self.backend.multimodal_model_info(),
                     model_dtype,
                     self.max_model_len,
+                    mm_cache,
                 )
                 .await
             }
@@ -211,6 +207,7 @@ impl ChatRequestProcessor {
                 token_ids,
                 model_dtype,
                 self.max_model_len,
+                self.mm_processor_cache.as_deref(),
             )
             .await?;
         }
@@ -223,6 +220,7 @@ impl ChatRequestProcessor {
     async fn prepare_text_request(
         &self,
         mut request: ChatRequest,
+        mm_cache: Option<&multimodal::MmProcessorCache>,
     ) -> Result<(TextRequest, Option<String>)> {
         // Stamp before rendering so render and tokenize count toward TTFT/e2e.
         let arrival_time = vllm_llm::current_unix_timestamp_secs();
@@ -243,7 +241,8 @@ impl ChatRequestProcessor {
         // Taken before media placeholders are expanded, like Python.
         let prompt_text =
             request.return_prompt_text.then(|| rendered.prompt.as_text().cloned()).flatten();
-        let (prompt, mm_features) = self.finalize_rendered_prompt(&request, rendered).await?;
+        let (prompt, mm_features) =
+            self.finalize_rendered_prompt(&request, rendered, mm_cache).await?;
         let text_request = TextRequest {
             request_id: request.request_id,
             prompt,
@@ -268,11 +267,29 @@ impl ChatRequestProcessor {
         Ok((text_request, prompt_text))
     }
 
+    /// Render an OpenAI completions `prompt` and `suffix` into the model's
+    /// fill-in-the-middle prompt text, or `None` if the model has none.
+    pub fn render_completion_suffix(&self, prompt: &str, suffix: &str) -> Option<String> {
+        self.backend.chat_renderer().render_completion_suffix(prompt, suffix)
+    }
+
+    /// Render one request's chat template, without media, tokenization or
+    /// validation. Rendering blocks, so call it off the async workers.
+    pub fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
+        self.backend.chat_renderer().render(request)
+    }
+
     /// Prepare one chat request for tokenization without constructing an output processor.
+    ///
+    /// Tokenization never submits to the engine, so it bypasses the shm
+    /// multimodal processor cache: no worker would read the shm chunks, and
+    /// cached puts would leak writer references. Python uses a separate
+    /// processor-only cache for tokenize.
     pub async fn prepare_for_tokenization(&self, mut request: ChatRequest) -> Result<TextRequest> {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
-        let (text_request, _) = self.prepare_text_request(request).await?;
+        request.chat_options.normalize_template_kwargs()?;
+        let (text_request, _) = self.prepare_text_request(request, None).await?;
         Ok(text_request)
     }
 
@@ -283,28 +300,61 @@ impl ChatRequestProcessor {
     /// any, is applied to the request before it is handed to `text_processor`
     /// again for lowering. The prompt is rendered once; each of the `n`
     /// samples gets its own output processor, since parsing is stateful.
+    ///
+    /// Media goes through the shm multimodal processor cache, if any, so the
+    /// prepared request must be submitted to the engine whose workers consume
+    /// its shm handles.
     pub async fn prepare(
+        &self,
+        request: ChatRequest,
+        n: NonZeroU32,
+        text_processor: &TextRequestProcessor,
+    ) -> Result<PreparedChatRequest> {
+        self.prepare_with_mm_cache(
+            request,
+            n,
+            text_processor,
+            self.mm_processor_cache.as_deref(),
+        )
+        .await
+    }
+
+    /// Like [`Self::prepare`], for a request returned to the client rather
+    /// than submitted to the engine.
+    ///
+    /// It bypasses the shm multimodal processor cache, whose handles only the
+    /// engine's workers can consume, so the media features carry their tensors.
+    pub async fn prepare_for_render(
+        &self,
+        request: ChatRequest,
+        n: NonZeroU32,
+        text_processor: &TextRequestProcessor,
+    ) -> Result<PreparedChatRequest> {
+        self.prepare_with_mm_cache(request, n, text_processor, None).await
+    }
+
+    async fn prepare_with_mm_cache(
         &self,
         mut request: ChatRequest,
         n: NonZeroU32,
         text_processor: &TextRequestProcessor,
+        mm_cache: Option<&multimodal::MmProcessorCache>,
     ) -> Result<PreparedChatRequest> {
         request.validate()?;
         self.map_reasoning_effort(&mut request);
+        request.chat_options.normalize_template_kwargs()?;
 
         let mut output_processors = (0..n.get())
             .map(|_| {
                 self.backend.new_chat_output_processor(
                     &mut request,
                     NewChatOutputProcessorOptions {
-                        tool_call_parser: &self.tool_call_parser,
-                        reasoning_parser: &self.reasoning_parser,
                         tool_strict_level: self.tool_strict_level,
                     },
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let (mut text_request, prompt_text) = self.prepare_text_request(request).await?;
+        let (mut text_request, prompt_text) = self.prepare_text_request(request, mm_cache).await?;
 
         // Initialize the output processors from the final prompt token IDs and
         // apply the output grammar to the request, if any. The processors of
@@ -385,18 +435,6 @@ impl ChatLlm {
         self
     }
 
-    /// Set tool-call parser selection.
-    pub fn with_tool_call_parser(mut self, selection: ParserSelection) -> Self {
-        self.processor.tool_call_parser = selection;
-        self
-    }
-
-    /// Set reasoning parser selection.
-    pub fn with_reasoning_parser(mut self, selection: ParserSelection) -> Self {
-        self.processor.reasoning_parser = selection;
-        self
-    }
-
     /// Set the server-side floor for tool-call structural tags, or `None` for
     /// the tool parser's default level.
     pub fn with_tool_strict_level(mut self, tool_strict_level: Option<ToolStrictLevel>) -> Self {
@@ -418,6 +456,21 @@ impl ChatLlm {
     pub fn with_exclude_tools_when_tool_choice_none(mut self, exclude: bool) -> Self {
         self.processor.exclude_tools_when_tool_choice_none = exclude;
         self
+    }
+
+    /// Set the shm multimodal processor cache shared with the engine's
+    /// workers, which requests submitted to the engine use.
+    pub fn with_mm_processor_cache(
+        mut self,
+        mm_processor_cache: Option<Arc<multimodal::MmProcessorCache>>,
+    ) -> Self {
+        self.processor.mm_processor_cache = mm_processor_cache;
+        self
+    }
+
+    /// The shm multimodal processor cache, when enabled.
+    pub fn mm_processor_cache(&self) -> Option<&multimodal::MmProcessorCache> {
+        self.processor.mm_processor_cache.as_deref()
     }
 
     /// Override the effective model dtype used for multimodal tensor encoding.
@@ -466,22 +519,57 @@ impl ChatLlm {
     /// Raw content is preprocessed; inline features are checked against model
     /// capabilities, modality limits, and the final prompt positions. With
     /// both, raw content expands only the tokens after the last feature range.
+    /// Inline features without an encoder input are marked metadata-only and
+    /// need an engine that allows missing multimodal embeddings.
     pub async fn prepare_media(
         &self,
         media: impl Into<multimodal::MultimodalInput>,
         token_ids: &mut Vec<u32>,
     ) -> Result<Option<MmFeatures>> {
-        self.processor.prepare_media(media.into(), token_ids).await
+        let mut media = media.into();
+        // A language-model-only server has no multimodal processor, but an
+        // engine that accepts missing embeddings (a KV consumer started with
+        // `--enable-mm-embeds`) still takes items whose embeddings arrive by
+        // transfer. Only their structure can be checked.
+        if !self.supports_multimodal()
+            && self.text.llm().info().allow_missing_mm_embeddings
+            && media.raw.is_empty()
+            && !media.preprocessed.is_empty()
+            && media.preprocessed.iter().all(|feature| feature.is_metadata_only)
+        {
+            multimodal::preprocessed::validate_features(&mut media.preprocessed, token_ids.len())?;
+            return Ok(Some(media.preprocessed));
+        }
+        self.check_encoder_inputs(&mut media.preprocessed)?;
+        self.processor.prepare_media(media, token_ids).await
+    }
+
+    /// Mark inline features without an encoder input as metadata-only, and
+    /// reject them unless the engine allows missing multimodal embeddings, as
+    /// an EC or KV consumer does.
+    fn check_encoder_inputs(&self, features: &mut [MmFeatureSpec]) -> Result<()> {
+        for feature in features.iter_mut() {
+            feature.is_metadata_only = !feature.has_encoder_input();
+        }
+        if self.text.llm().info().allow_missing_mm_embeddings {
+            return Ok(());
+        }
+        match features.iter().find(|feature| feature.is_metadata_only) {
+            Some(feature) => Err(Error::MissingEncoderInput {
+                modality: feature.modality.as_str().to_owned(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Effective tool-call parser name for this model, if parsing is enabled.
     pub fn tool_call_parser_name(&self) -> Option<&str> {
-        self.processor.tool_call_parser.resolve_tool_name(self.model_id())
+        self.processor.backend.tool_call_parser_name()
     }
 
     /// Effective reasoning parser name for this model, if parsing is enabled.
     pub fn reasoning_parser_name(&self) -> Option<&str> {
-        self.processor.reasoning_parser.resolve_reasoning_name(self.model_id())
+        self.processor.backend.reasoning_parser_name()
     }
 
     /// Render, tokenize, and submit one chat request.
@@ -498,20 +586,20 @@ impl ChatLlm {
         n: NonZeroU32,
     ) -> Result<Vec<ChatEventStream>> {
         // Like Python's `render_chat`, record successful renders: templating,
-        // multimodal preprocessing, and tokenization.
+        // multimodal preprocessing, tokenization, and the prompt length check.
         let render_start = Instant::now();
         let PreparedChatRequest {
             text_request,
             output_processors,
             prompt_text,
         } = self.processor.prepare(request, n, self.text.request_processor()).await?;
+        let request_id = text_request.request_id.clone();
+        let prepared = self.text.request_processor().prepare(text_request)?;
         METRICS.renderer.observe_request_render_duration(
             self.served_model_name(),
             RenderRequestType::Chat,
             render_start.elapsed(),
         );
-        let request_id = text_request.request_id.clone();
-        let prepared = self.text.request_processor().prepare(text_request)?;
         let sampling = prepared.effective_sampling();
         let decoded_streams = self.text.generate_prepared_n(prepared, n).await?;
 
@@ -546,54 +634,60 @@ impl ChatLlm {
 mod tests {
     use thiserror_ext::AsReport;
 
-    use super::{ParserSelection, validate_parser_overrides};
+    use super::ParserSelection;
     use crate::parser::reasoning::names;
+    use crate::registry::{builtin, test_registry};
 
     #[test]
     fn validate_parser_overrides_accepts_registered_names() {
-        validate_parser_overrides(
-            &ParserSelection::Explicit("llama3_json".to_string()),
-            &ParserSelection::Explicit(names::QWEN3.to_string()),
-        )
-        .unwrap();
+        builtin()
+            .validate_parser_overrides(
+                &ParserSelection::Explicit("llama3_json".to_string()),
+                &ParserSelection::Explicit(names::QWEN3.to_string()),
+            )
+            .unwrap();
     }
 
     #[test]
     fn validate_parser_overrides_accepts_explicit_kimi_k3() {
         let selection = ParserSelection::Explicit("kimi_k3".to_string());
-        validate_parser_overrides(&selection, &selection).unwrap();
+        builtin().validate_parser_overrides(&selection, &selection).unwrap();
     }
 
     #[test]
     fn validate_parser_overrides_accepts_explicit_hf() {
         let selection = ParserSelection::Explicit("hf".to_string());
-        validate_parser_overrides(&selection, &selection).unwrap();
+        builtin().validate_parser_overrides(&selection, &selection).unwrap();
     }
 
     #[test]
     fn validate_parser_overrides_accepts_auto_and_none() {
-        validate_parser_overrides(&ParserSelection::Auto, &ParserSelection::None).unwrap();
+        test_registry()
+            .validate_parser_overrides(&ParserSelection::Auto, &ParserSelection::None)
+            .unwrap();
     }
 
     #[test]
     fn validate_parser_overrides_rejects_unknown_tool_parser() {
-        let error = validate_parser_overrides(
-            &ParserSelection::Explicit("definitely_missing_tool_parser".to_string()),
-            &ParserSelection::Auto,
-        )
-        .unwrap_err();
+        let error = test_registry()
+            .validate_parser_overrides(
+                &ParserSelection::Explicit("definitely_missing_tool_parser".to_string()),
+                &ParserSelection::Auto,
+            )
+            .unwrap_err();
 
-        expect_test::expect!["tool parser `definitely_missing_tool_parser` is not registered (choose from: beam, deepseek_v3, deepseek_v31, deepseek_v32, deepseek_v4, deepseek_v41, gemma4, glm45, glm47, granite4, hermes, hf, hy_v3, hy_v4, inkling, internlm, kimi_k2, kimi_k3, llama3_json, llama4_json, mimo, minimax_m2, minimax_m3, mistral, muse, musespark, phi4_mini_json, qwen3_coder, qwen3_json, qwen3_xml, seed_oss, step5)"].assert_eq(&error.to_report_string());
+        expect_test::expect!["tool parser `definitely_missing_tool_parser` is not registered (choose from: hf, test_tool, test_tool_alias, test_unified)"].assert_eq(&error.to_report_string());
     }
 
     #[test]
     fn validate_parser_overrides_rejects_unknown_reasoning_parser() {
-        let error = validate_parser_overrides(
-            &ParserSelection::Auto,
-            &ParserSelection::Explicit("definitely_missing_reasoning_parser".to_string()),
-        )
-        .unwrap_err();
+        let error = test_registry()
+            .validate_parser_overrides(
+                &ParserSelection::Auto,
+                &ParserSelection::Explicit("definitely_missing_reasoning_parser".to_string()),
+            )
+            .unwrap_err();
 
-        expect_test::expect!["reasoning parser `definitely_missing_reasoning_parser` is not registered (choose from: beam, cohere_cmd, deepseek_r1, deepseek_v3, deepseek_v4, deepseek_v41, gemma4, glm45, glm47, hf, hy_v3, hy_v4, inkling, kimi, kimi_k2, kimi_k3, mimo, minimax_m2, minimax_m3, muse, musespark, nemotron_v3, qwen3, seed_oss, step3, step3p5, step5)"].assert_eq(&error.to_report_string());
+        expect_test::expect!["reasoning parser `definitely_missing_reasoning_parser` is not registered (choose from: hf, test_reasoning, test_unified)"].assert_eq(&error.to_report_string());
     }
 }

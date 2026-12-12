@@ -67,6 +67,8 @@ pub enum Error {
         context: &'static str,
         field: &'static str,
     },
+    #[error("unexpected KV event message: {message}")]
+    UnexpectedKvEventMessage { message: String },
     #[error("request `{request_id}` is already in flight")]
     DuplicateRequestId { request_id: String },
     #[error(
@@ -76,6 +78,8 @@ pub enum Error {
         rank: u32,
         connected_ranks: Vec<u32>,
     },
+    #[error("the engine of data parallel rank {rank} does not publish KV cache events")]
+    KvEventsNotPublished { rank: u32 },
     #[error("engine-core output dispatcher closed: {message}")]
     DispatcherClosed { message: String },
     #[error("engine-core client is closed: {message}")]
@@ -84,6 +88,12 @@ pub enum Error {
     RequestStreamClosed { request_id: String },
     #[error("profiling session is already active")]
     ProfileAlreadyActive,
+    /// `profile_prefix` names part of the trace file path.
+    #[error(
+        "profile_prefix must be 1-128 ASCII characters, start with a letter or number, and \
+         contain only letters, numbers, '.', '_', or '-'"
+    )]
+    InvalidProfilePrefix,
     #[error("utility call `{method}` failed (call_id={call_id}): {message}")]
     UtilityCallFailed {
         method: String,

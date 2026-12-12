@@ -1,20 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import ctypes
 import dataclasses
 import functools
 import importlib
 import itertools
+import logging
 import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+import regex as re
 import torch
 import torch.distributed as dist
 from torch._ops import OpOverload
 
 import vllm.envs as envs
-from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d, direct_register_custom_op
@@ -193,6 +195,51 @@ def _promote_torch_hip_runtime() -> None:
             runtime_path,
             err,
         )
+
+
+class _AiterUntunedGemmShapes(logging.Filter):
+    """Collects the GEMM shapes AITER dispatches without a tuned config.
+
+    Parses AITER's INFO "not found tuned config" lines and passes them through
+    unchanged, so nothing is collected if AITER_LOG_LEVEL is above INFO. M is
+    left out of the key, as newer AITER logs a miss only once per N/K.
+    """
+
+    _MISS = re.compile(
+        r"shape is (?P<shape>.+?),? not found (?:tuned|usable exact/padded-M) "
+        r"config(?: on .+?)? in (?P<cfg>\S+?),? will use default config"
+    )
+    _M = re.compile(r"\bM:\s*\d+,?\s*")
+
+    def __init__(self) -> None:
+        super().__init__()
+        # config file -> shapes without M
+        self.shapes: dict[str, set[str]] = {}
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Never let a parse failure break AITER's own logging.
+        with contextlib.suppress(Exception):
+            if m := self._MISS.search(record.getMessage()):
+                shape = self._M.sub("", m["shape"])
+                seen = self.shapes.setdefault(m["cfg"], set())
+                if shape not in seen:
+                    seen.add(shape)
+                    logger.debug("AITER untuned GEMM: %s in %s", shape, m["cfg"])
+        return True
+
+    def log_summary(self) -> None:
+        if not self.shapes:
+            return
+        logger.warning(
+            "AITER has no tuned config for %d GEMM shapes (N, K) dispatched "
+            "during startup (%s); they run AITER's default kernels, which can be "
+            "much slower. Set VLLM_LOGGING_LEVEL=DEBUG to list them.",
+            sum(len(shapes) for shapes in self.shapes.values()),
+            "; ".join(f"{len(v)} in {cfg}" for cfg, v in self.shapes.items()),
+        )
+
+
+_AITER_UNTUNED_GEMM_SHAPES = _AiterUntunedGemmShapes()
 
 
 def _maybe_promote_torch_hip_runtime() -> None:
@@ -386,10 +433,7 @@ def _rocm_aiter_fused_moe_impl(
             shared_expert_id=shared_expert_id,
         )
     if q_dtype_a is not None:
-        # DeepSeek V4.1 a4w4 override (use_mxfp4_w4a4_dsv4 in
-        # rocm_aiter_moe.py). rocm_aiter_ops.fused_moe_supports_quant_dtype_a()
-        # is checked at config time, so this is only reached on an AITER
-        # build new enough to accept it.
+        # Explicit MXFP4/MXFP8 activation dtype; requires AITER >= 0.1.29.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
 
     return fused_moe(
@@ -834,7 +878,7 @@ def _rocm_aiter_mla_decode_fwd_lse_impl(
                 qo_indptr.shape[0], dtype=torch.int32, device=q.device
             )
 
-    if q.dtype == FP8_DTYPE:
+    if q.dtype == FP8_DTYPE or q.shape[1] in (64, 128):
         assert kv_indices is not None
         num_kv_splits, num_kv_splits_indptr = get_meta_param(
             None,
@@ -845,9 +889,10 @@ def _rocm_aiter_mla_decode_fwd_lse_impl(
             q.dtype,
         )
         if num_kv_splits == 1:
-            # gfx942's one-split FP8 asm writes the final output directly but
-            # does not write either LSE buffer. Force the normal split reducer,
-            # which produces both the same output and an accurate natural LSE.
+            # gfx942's one-split FP8 asm and the BF16 64/128-head one
+            # (ROCm/aiter#6971) write the final output directly but not the
+            # LSE. Force the normal split reducer, which produces both the
+            # same output and an accurate natural LSE.
             num_kv_splits = 2
             num_kv_splits_indptr = torch.arange(
                 0,
@@ -905,7 +950,7 @@ def _rocm_aiter_w8a8_gemm_impl(
     # gemm_a8w8_CK(a, b, scale_a, scale_b, bias) expects
     # a to be [M, K]
     # b to be [N, K]
-    # CutlassInt8ScaledMMLinearKernel prepare weight `w_q` in [K, N] format
+    # prepare_int8_scaled_mm_weights leaves weight `w_q` in [K, N] format
     return gemm_a8w8_CK(A, B, As, Bs, bias, output_dtype)
 
 
@@ -921,6 +966,153 @@ def _rocm_aiter_w8a8_gemm_fake(
     n = B.shape[0]
     Y = torch.empty(m, n, dtype=output_dtype, device=A.device)
     return Y
+
+
+def _rocm_aiter_triton_mxfp8_gemm_impl(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import gemm_afp8wfp8
+
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        MXFP8_BLOCK_SIZE,
+    )
+
+    return gemm_afp8wfp8(
+        x_q,
+        weight,
+        x_scale,
+        weight_scale,
+        x_scale_group_size=MXFP8_BLOCK_SIZE,
+        w_scale_group_size=(1, MXFP8_BLOCK_SIZE),
+        dtype=out_dtype,
+    )
+
+
+def _rocm_aiter_triton_mxfp8_gemm_fake(
+    x_q: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    return torch.empty(
+        x_q.shape[0], weight.shape[0], dtype=out_dtype, device=x_q.device
+    )
+
+
+def _rocm_aiter_mxfp4_gemm_dynamic_quant_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    rocm_use_aiter_fp4_asm_gemm: bool = False,
+    out_dtype: torch.dtype | None = torch.bfloat16,
+    x_scales: torch.Tensor | None = None,
+    hadamard_rotate: bool = False,
+) -> torch.Tensor:
+    """With `hadamard_rotate`, the HIP quant of the ASM path rotates each
+    32-element block of `x` by the orthonormal Sylvester Hadamard matrix
+    (`block_hadamard_rotate`); `weight` must be rotated the same way."""
+    assert not (hadamard_rotate and x_scales is not None), (
+        "hadamard_rotate needs an unquantized x"
+    )
+    # Only AITER releases with the fused rotation take the argument.
+    quant_kwargs = {"hadamard_rotate": True} if hadamard_rotate else {}
+    from aiter.ops.triton.gemm_afp4wfp4 import (
+        gemm_afp4wfp4,
+        gemm_afp4wfp4_preshuffle,
+    )
+    from aiter.ops.triton.quant import dynamic_mxfp4_quant
+
+    M = x.shape[0]
+    N = weight.shape[0]
+    K = weight.shape[1]
+    if rocm_use_aiter_fp4_asm_gemm:
+        from aiter import gemm_a4w4, per_1x32_f4_quant_hip
+
+        # The preshuffle kernel's tuned configs split K in some M buckets.
+        if (
+            M <= 64
+            and not envs.VLLM_BATCH_INVARIANT
+            and rocm_aiter_ops.is_triton_gemm_afp4wfp4_presh_ws_tuned(N, K)
+        ):
+            if x_scales is None:
+                # use hip quant kernel for performance
+                x_q, x_s = per_1x32_f4_quant_hip(x, shuffle=M >= 32, **quant_kwargs)
+            else:
+                x_q = x
+                x_s = x_scales
+
+            if M >= 32:
+                x_s = x_s.view(torch.uint8).view(x_s.shape[0] // 32, -1)
+            else:
+                x_s = x_s[:M, ...].view(torch.uint8)
+
+            y = torch.empty(M, N, device=x_q.device, dtype=out_dtype)
+            gemm_afp4wfp4_preshuffle(
+                x_q.view(torch.uint8),
+                weight.view(torch.uint8).view(weight.shape[0] // 16, -1),
+                x_s,
+                weight_scale.view(torch.uint8).view(weight_scale.shape[0] // 32, -1),
+                out_dtype,
+                y,
+            )
+        else:
+            if x_scales is None:
+                # use hip quant kernel for performance
+                x_q, x_s = per_1x32_f4_quant_hip(x, shuffle=True, **quant_kwargs)
+            else:
+                x_q = x
+                x_s = x_scales
+
+            y = gemm_a4w4(
+                x_q,
+                weight.view(x_q.dtype),
+                x_s,
+                weight_scale.view(x_s.dtype),
+                dtype=out_dtype,
+                bpreshuffle=True,
+            )
+        return y[:M]
+    else:
+        assert not hadamard_rotate, "hadamard_rotate needs the ASM GEMM path"
+        if x_scales is None:
+            x_q, x_s = dynamic_mxfp4_quant(x)
+        else:
+            x_q = x
+            x_s = x_scales
+        y = torch.empty(
+            x_q.shape[0], weight.shape[0], device=x_q.device, dtype=out_dtype
+        )
+
+        config = None
+        if envs.VLLM_BATCH_INVARIANT:
+            # The configs split K in some M buckets (up to M <= 256 for
+            # tuned shapes). Keep the tile, drop the split.
+            from aiter.ops.triton.gemm_afp4wfp4 import _get_config
+
+            config, _ = _get_config(M, N, K)
+            config = dict(config, NUM_KSPLIT=1)
+
+        gemm_afp4wfp4(x_q, weight, x_s, weight_scale.T, out_dtype, y, config)
+        return y
+
+
+def _rocm_aiter_mxfp4_gemm_dynamic_quant_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    rocm_use_aiter_fp4_asm_gemm: bool = False,
+    out_dtype: torch.dtype | None = torch.bfloat16,
+    x_scales: torch.Tensor | None = None,
+    hadamard_rotate: bool = False,
+) -> torch.Tensor:
+    return torch.empty(
+        (*x.shape[:-1], weight.shape[0]), dtype=out_dtype, device=x.device
+    )
 
 
 def _rocm_aiter_preshuffled_per_token_w8a8_gemm_impl(
@@ -1033,7 +1225,7 @@ def _rocm_aiter_triton_per_tensor_fp8_gemm_impl(
             A, B.t(), x_scale_vec, w_scale_vec, dtype=out_dtype, backend="triton"
         )
 
-    from vllm.model_executor.kernels.linear.scaled_mm.rocm import (
+    from vllm.model_executor.kernels.linear.fp8.rocm import (
         rocm_per_tensor_float_w8a8_scaled_mm_impl,
     )
 
@@ -1054,6 +1246,47 @@ def _rocm_aiter_triton_per_tensor_fp8_gemm_fake(
     m = A.shape[0]
     n = B.shape[1]
     return torch.empty(m, n, dtype=out_dtype, device=A.device)
+
+
+def _rocm_aiter_triton_per_token_fp8_gemm_impl(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out_dtype: torch.dtype,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    bias: torch.Tensor | None,
+    max_m: int,
+) -> torch.Tensor:
+    # B is the [N, K] weight. Checked inside the op so torch.compile does not
+    # specialize on M.
+    if bias is None and A.shape[0] <= max_m:
+        from aiter.ops.triton.gemm.basic.gemm_a8w8_per_token_scale import (
+            gemm_a8w8_per_token_scale,
+        )
+
+        return gemm_a8w8_per_token_scale(
+            A, B, As.reshape(-1, 1), Bs.reshape(-1, 1), dtype=out_dtype
+        )
+    return torch._scaled_mm(
+        A,
+        B.t(),
+        out_dtype=out_dtype,
+        scale_a=As.reshape(-1, 1),
+        scale_b=Bs.reshape(1, -1),
+        bias=bias,
+    )
+
+
+def _rocm_aiter_triton_per_token_fp8_gemm_fake(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    out_dtype: torch.dtype,
+    As: torch.Tensor,
+    Bs: torch.Tensor,
+    bias: torch.Tensor | None,
+    max_m: int,
+) -> torch.Tensor:
+    return torch.empty(A.shape[0], B.shape[0], dtype=out_dtype, device=A.device)
 
 
 def _rocm_aiter_triton_gemm_a8w8_blockscale_preshuffle_impl(
@@ -2137,6 +2370,11 @@ def _resolve_situv2_activation() -> str:
     auto (default) and the legacy 1 mean a4w4; legacy 0 means a16w4.
     """
     value = envs.VLLM_ROCM_USE_AITER_MOE_SITUV2.lower()
+    if value == "auto" and current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx1250
+
+        if on_gfx1250():
+            return "a8w4"
     if value in ("auto", "1"):
         return "a4w4"
     if value == "0":
@@ -2164,6 +2402,11 @@ _GFX950_C4A_AITER_MAX_COMPRESSED_SEQ_LEN = 64 * 1024
 _GFX950_C4A_NATIVE_MAX_ROWS = 256
 _GFX950_DSV4_NATIVE_MAX_COLUMNS = 1024 * 1024
 _GFX950_DSA_AITER_MIN_PREFILL_SEQ_LEN = 32 * 1024
+# gfx942 at 304 CUs is MI300X and MI325X. The DSA decode bounds below were
+# measured on MI325X, so other gfx942 parts keep the in-tree kernel.
+_GFX942_FLYDSL_TOP_K_CU_COUNT = 304
+_GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN = 16 * 1024
+_GFX942_DSA_FLYDSL_MAX_DECODE_ROWS = 1024
 
 
 def _flat_sigmoid_bias_topk_is_profitable(
@@ -2182,8 +2425,7 @@ def _flat_sigmoid_bias_topk_is_profitable(
     where it is a Triton launch from Python against a single C++ dispatch --
     measured at -1.8% to -3.5% end-to-end throughput with --enforce-eager.
     Stream capture is the test because it holds for every graph vLLM records,
-    FULL and PIECEWISE, under either model runner, while the forward context's
-    cudagraph_runtime_mode reads NONE during the V2 model runner's FULL capture.
+    FULL and PIECEWISE, under either model runner.
     """
     from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk import (  # noqa: E501
         can_use_sigmoid_bias_flat_topk,
@@ -2374,6 +2616,11 @@ class rocm_aiter_ops:
         }
         return mapping.get(name)
 
+    @staticmethod
+    def log_untuned_gemm_shapes() -> None:
+        """Warn about the GEMM shapes AITER ran without a tuned config."""
+        _AITER_UNTUNED_GEMM_SHAPES.log_summary()
+
     @classmethod
     @if_aiter_supported
     def is_enabled(cls) -> bool:
@@ -2537,24 +2784,38 @@ class rocm_aiter_ops:
     @classmethod
     @if_aiter_supported
     def is_flydsl_quick_reduce_available(cls) -> bool:
-        """Whether AITER's FlyDSL INT4 QuickReduce can run here.
-
-        It runs AITER kernels, so VLLM_ROCM_USE_AITER remains the one switch
-        that turns it off. AITER's QuickAllReduceInt4 supports gfx942 and
-        gfx950 only (CDNA 3 and 4); `> 2` would also admit gfx1250.
-        """
+        """Whether the pinned AITER FlyDSL QuickReduce supports this device."""
         from vllm.platforms.rocm import get_cdna_version
 
         return cls._AITER_ENABLED and get_cdna_version() in (3, 4)
 
     @staticmethod
-    def create_flydsl_quick_all_reduce_int4(
-        *, group: Any, device: Any, rank: int, world_size: int
+    def create_flydsl_quick_all_reduce(
+        *,
+        group: Any,
+        device: Any,
+        rank: int,
+        world_size: int,
+        algorithm: str | None = None,
+        rs_codec: str | None = None,
+        ag_codec: str | None = None,
+        min_bytes: int | None = None,
     ) -> Any:
-        from aiter.ops.flydsl import QuickAllReduceInt4
+        """Create AITER's FlyDSL communicator, omitting unset options."""
+        from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduce
 
-        return QuickAllReduceInt4(
-            group=group, device=device, rank=rank, world_size=world_size
+        options = {
+            "algorithm": algorithm,
+            "rs_codec": rs_codec,
+            "ag_codec": ag_codec,
+            "min_bytes": min_bytes,
+        }
+        return FlyQuickAllReduce(
+            group=group,
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            **{k: v for k, v in options.items() if v is not None},
         )
 
     @classmethod
@@ -2784,6 +3045,28 @@ class rocm_aiter_ops:
         except (ImportError, ModuleNotFoundError):
             return False
 
+    @classmethod
+    @if_aiter_supported
+    def is_fused_gdn_decode_enabled(cls) -> bool:
+        """Fused conv1d + delta-rule + gated-RMSNorm GDN decode kernel available."""
+        from vllm.platforms.rocm import on_gfx950
+
+        if not (cls._AITER_ENABLED and on_gfx950()):
+            return False
+        try:
+            from aiter.ops.triton.gated_delta_net.fused_gdn_decode_qkvz import (
+                fused_gdn_decode_qkvz,
+            )
+        except ImportError:
+            return False
+        import inspect
+
+        # qkvz_layout, query_start_loc and out are added in ROCm/aiter#6488.
+        params = inspect.signature(fused_gdn_decode_qkvz).parameters
+        return (
+            "qkvz_layout" in params and "query_start_loc" in params and "out" in params
+        )
+
     @staticmethod
     def _gdn_flydsl_prefill_kernels_importable() -> bool:
         try:
@@ -2830,11 +3113,14 @@ class rocm_aiter_ops:
         RMSNorm in one launch, plain and speculative decode) ships CDNA4+
         (gfx950, gfx1250) builds only, and is absent in older aiter releases.
         """
-        from vllm.platforms.rocm import get_cdna_version
+        from vllm.platforms.rocm import get_cdna_version, on_gfx1250
 
+        # Not yet validated for Kimi-K3 on gfx1250, which keeps the Triton
+        # decode there.
         return (
             cls._AITER_ENABLED
             and get_cdna_version() >= 4
+            and not on_gfx1250()
             and cls._kda_gluon_decode_importable()
         )
 
@@ -2850,6 +3136,86 @@ class rocm_aiter_ops:
         from vllm.platforms.rocm import get_cdna_version
 
         return cls._AITER_ENABLED and get_cdna_version() == 4
+
+    @classmethod
+    @if_aiter_supported
+    def is_hc_two_stage_enabled(cls) -> bool:
+        """Whether the FlyDSL two-stage HyperConnection kernels are used."""
+        from vllm.platforms.rocm import get_cdna_version
+
+        return cls._AITER_ENABLED and get_cdna_version() in (3, 4)
+
+    # Decode graphs pad to 1, 2, 4 or 8 tokens. On MI355X and MI325X the
+    # two-stage kernels beat the Triton chain up to 4 tokens and lose to it at 8.
+    _HC_TWO_STAGE_MAX_TOKENS = 4
+
+    @classmethod
+    def hc_two_stage_max_tokens(
+        cls, hyper_hidden_size: int, down_rows: int, hc_count: int, hc_lowrank: int
+    ) -> int:
+        """Largest token count to run the two-stage skinny decode kernels at
+        for this shape, or 0 when they cannot be built for it. AITER takes up
+        to `DECODE_MAX_M` tokens, but above `_HC_TWO_STAGE_MAX_TOKENS` the
+        Triton chain is faster."""
+        from aiter.ops.flydsl.kernels.hyper_connection_gated_residual.k1 import (
+            DECODE_MAX_M,
+            skinny_decode_supported,
+        )
+
+        if not skinny_decode_supported(
+            hyper_hidden_size, down_rows, hc_count, hc_lowrank
+        ):
+            return 0
+        return min(DECODE_MAX_M, cls._HC_TWO_STAGE_MAX_TOKENS)
+
+    @staticmethod
+    def hc_fold_norm_weight(
+        w_down_inject: torch.Tensor, norm_weight: torch.Tensor, hc_count: int
+    ) -> torch.Tensor:
+        """Bake the grouped GemmaRMSNorm `(1 + w)` into the merged down+inject
+        weight, which the two-stage skinny decode kernels require."""
+        from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import (
+            fold_norm_weight,
+        )
+
+        return fold_norm_weight(
+            w_down_merged=w_down_inject, norm_weight=norm_weight, hc_count=hc_count
+        )
+
+    @staticmethod
+    def hc_two_stage_combine_and_mix(
+        residual: torch.Tensor,
+        block_output: torch.Tensor,
+        injection: torch.Tensor,
+        norm_weight: torch.Tensor,
+        w_down_inject_folded: torch.Tensor,
+        w_up: torch.Tensor,
+        hc_count: int,
+        hc_lowrank: int,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Combine a pending block output into the HC streams, then mix them.
+
+        Returns `(residual, block_input, injection)`. The injection is a
+        column slice of a `[tokens, w_down_inject_folded.shape[0]]` buffer.
+        """
+        from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import (
+            flydsl_gr_two_stage_combine_and_mix,
+        )
+
+        return flydsl_gr_two_stage_combine_and_mix(
+            residual=residual,
+            block_output=block_output,
+            injection=injection,
+            norm_weight=norm_weight,
+            w_down=w_down_inject_folded[:hc_lowrank],
+            w_up=w_up,
+            w_inject=w_down_inject_folded[hc_lowrank : hc_lowrank + hc_count],
+            hc_count=hc_count,
+            eps=eps,
+            w_down_merged=w_down_inject_folded,
+            fold_w=True,
+        )
 
     @classmethod
     @functools.cache
@@ -2942,18 +3308,23 @@ class rocm_aiter_ops:
         cu_seqlens: torch.Tensor | None,
         aiter_prefill_metadata: object | None,
         use_qk_l2norm_in_kernel: bool,
+        o: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run GDN prefill through AITER's VK path with the FlyDSL kernels.
 
         Every argument AITER takes is named here rather than forwarded as
         `**kwargs`, so a rename or reordering on the AITER side fails at this
-        call instead of silently binding to the wrong parameter.
+        call instead of silently binding to the wrong parameter. `o`, if given,
+        is a contiguous `[1, T, H, V]` buffer the output stage writes in place.
         """
         from aiter.ops.flydsl.linear_attention_prefill_kernels import (
             gdn_prepare_flydsl_supported,
         )
         from aiter.ops.triton.gated_delta_net import chunk_gated_delta_rule_opt_vk
 
+        assert o is None or (
+            o.is_contiguous() and o.shape == v.shape and o.dtype == v.dtype
+        )
         if cu_seqlens is not None and aiter_prefill_metadata is None:
             raise RuntimeError(
                 "AITER FlyDSL GDN prefill requires reusable varlen prefill metadata."
@@ -2984,6 +3355,7 @@ class rocm_aiter_ops:
             # the pool; there is correspondingly nothing to update in place.
             inplace_final_state=False,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            o=o,
         )
 
     @classmethod
@@ -3009,17 +3381,25 @@ class rocm_aiter_ops:
     @classmethod
     @if_aiter_supported
     @functools.cache
-    def fused_moe_supports_quant_dtype_a(cls) -> bool:
-        """Probe whether the installed aiter.fused_moe accepts `quant_dtype_a`.
+    def fused_moe_fp8_applies_swiglu_limit(cls) -> bool:
+        """Probe whether AITER's FP8 SiLU MoE applies a finite `swiglu_limit`.
 
-        Added in https://github.com/ROCm/aiter/pull/5439 (unreleased at
-        merge time). Older AITER can't override the activation quant dtype.
+        Added in https://github.com/ROCm/aiter/pull/7019 (block scales) and
+        https://github.com/ROCm/aiter/pull/7361 (per-tensor and per-channel
+        scales), both >=0.1.30. Older AITER accepts the argument and drops it.
         """
-        import inspect
+        try:
+            from aiter import QuantType
+            from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES
+        except ImportError:
+            return False
 
-        from aiter.fused_moe import fused_moe
-
-        return "quant_dtype_a" in inspect.signature(fused_moe).parameters
+        fp8_quant_types = {
+            QuantType.per_1x128,
+            QuantType.per_Token,
+            QuantType.per_Tensor,
+        }
+        return fp8_quant_types.issubset(RUNTIME_SILU_LIMIT_QUANT_TYPES)
 
     @staticmethod
     def _probe_dsv4_i384_fhmoe_capability(num_tokens: int) -> bool:
@@ -3068,6 +3448,21 @@ class rocm_aiter_ops:
         return cls._AITER_ENABLED and on_gfx950()
 
     @classmethod
+    @if_aiter_supported
+    def is_gfx942_dsa_decode_top_k_enabled(cls) -> bool:
+        """MI300X/MI325X (gfx942, 304 CUs) have one tuned AITER indexer top-k:
+        FlyDSL's multi-block kernel, for the uncompressed DSA indexer's
+        decode."""
+        from vllm.platforms.rocm import get_cdna_version
+        from vllm.utils.platform_utils import num_compute_units
+
+        return (
+            cls._AITER_ENABLED
+            and get_cdna_version() == 3
+            and num_compute_units() == _GFX942_FLYDSL_TOP_K_CU_COUNT
+        )
+
+    @classmethod
     def is_indexer_top_k_supported(
         cls,
         *,
@@ -3079,6 +3474,18 @@ class rocm_aiter_ops:
     ) -> bool:
         """Whether AITER's sparse indexer top-k beats the in-tree kernel for
         this shape."""
+        if cls.is_gfx942_dsa_decode_top_k_enabled():
+            # Decode graphs cannot see the context length, so short rows take
+            # FlyDSL too: up to about 2 us slower there, far faster on long rows.
+            return (
+                compress_ratio == 1
+                and not is_prefill
+                and topk_tokens == 2048
+                and num_rows <= _GFX942_DSA_FLYDSL_MAX_DECODE_ROWS
+                and max_valid_seq_len is not None
+                and max_valid_seq_len >= _GFX942_DSA_FLYDSL_MIN_DECODE_SEQ_LEN
+            )
+
         if compress_ratio < 1 or not cls.is_indexer_top_k_enabled():
             return False
 
@@ -3098,7 +3505,7 @@ class rocm_aiter_ops:
             assert max_valid_seq_len is not None
             # AITER v0.1.19 decode is one-block only. This measured gfx950
             # FP32/k=1024 compressed-row boundary is independent of the native
-            # split-count boundary in sampler.cu.
+            # split-count boundary in csrc/attention/dsa/topk/top_k_per_row.cu.
             if (
                 num_rows <= _GFX950_C4A_NATIVE_MAX_ROWS
                 and max_valid_seq_len > _GFX950_C4A_AITER_MAX_COMPRESSED_SEQ_LEN
@@ -3123,8 +3530,9 @@ class rocm_aiter_ops:
             and num_columns <= _GFX950_DSV4_NATIVE_MAX_COLUMNS
         )
 
-    @staticmethod
+    @classmethod
     def indexer_top_k_decode(
+        cls,
         logits: torch.Tensor,
         next_n: int,
         seq_lens: torch.Tensor,
@@ -3135,6 +3543,9 @@ class rocm_aiter_ops:
         values: torch.Tensor | None = None,
     ) -> None:
         """Select each row's top-`topk_tokens` logits.
+
+        On MI300X/MI325X, unstable calls without `values` run AITER's FlyDSL
+        kernel; callers bound them with `is_indexer_top_k_supported`.
 
         Args:
             logits: Per-row scores of shape `[num_rows, max_model_len]`.
@@ -3148,6 +3559,24 @@ class rocm_aiter_ops:
                 receives the selected logits; short rows pad with `-inf`.
 
         """
+        if not stable and values is None and cls.is_gfx942_dsa_decode_top_k_enabled():
+            # On gfx942, AITER's top_k_per_row_decode below sends most long-row
+            # decode to its one-block kernel, which is slower than in-tree there.
+            # Remove once vLLM pins an AITER with ROCm/aiter#8700.
+            from aiter.ops.flydsl.topk.topk_per_row import flydsl_top_k_per_row_decode
+
+            flydsl_top_k_per_row_decode(
+                logits,
+                next_n,
+                seq_lens,
+                topk_indices,
+                logits.shape[0],
+                logits.stride(0),
+                logits.stride(1),
+                topk_tokens,
+            )
+            return
+
         from aiter.ops.topk import top_k_per_row_decode
 
         top_k_per_row_decode(
@@ -3292,6 +3721,22 @@ class rocm_aiter_ops:
             )
 
             direct_register_custom_op(
+                op_name="rocm_aiter_triton_mxfp8_gemm",
+                op_func=_rocm_aiter_triton_mxfp8_gemm_impl,
+                mutates_args=[],
+                fake_impl=_rocm_aiter_triton_mxfp8_gemm_fake,
+                dispatch_key=current_platform.dispatch_key,
+            )
+
+            direct_register_custom_op(
+                op_name="rocm_aiter_mxfp4_gemm_dynamic_quant",
+                op_func=_rocm_aiter_mxfp4_gemm_dynamic_quant_impl,
+                mutates_args=[],
+                fake_impl=_rocm_aiter_mxfp4_gemm_dynamic_quant_fake,
+                dispatch_key=current_platform.dispatch_key,
+            )
+
+            direct_register_custom_op(
                 op_name="_rocm_aiter_preshuffled_per_token_w8a8_gemm",
                 op_func=_rocm_aiter_preshuffled_per_token_w8a8_gemm_impl,
                 fake_impl=_rocm_aiter_preshuffled_per_token_w8a8_gemm_fake,
@@ -3313,6 +3758,12 @@ class rocm_aiter_ops:
                 op_name="rocm_aiter_triton_per_tensor_fp8_gemm",
                 op_func=_rocm_aiter_triton_per_tensor_fp8_gemm_impl,
                 fake_impl=_rocm_aiter_triton_per_tensor_fp8_gemm_fake,
+            )
+
+            direct_register_custom_op(
+                op_name="rocm_aiter_triton_per_token_fp8_gemm",
+                op_func=_rocm_aiter_triton_per_token_fp8_gemm_impl,
+                fake_impl=_rocm_aiter_triton_per_token_fp8_gemm_fake,
             )
 
             direct_register_custom_op(
@@ -3625,6 +4076,38 @@ class rocm_aiter_ops:
         return torch.ops.vllm.rocm_aiter_w8a8_gemm(A, B, As, Bs, bias, output_dtype)
 
     @staticmethod
+    def triton_mxfp8_gemm(
+        x_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return torch.ops.vllm.rocm_aiter_triton_mxfp8_gemm(
+            x_q, x_scale, weight, weight_scale, out_dtype
+        )
+
+    @staticmethod
+    def mxfp4_gemm_dynamic_quant(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        rocm_use_aiter_fp4_asm_gemm: bool = False,
+        out_dtype: torch.dtype | None = torch.bfloat16,
+        x_scales: torch.Tensor | None = None,
+        hadamard_rotate: bool = False,
+    ) -> torch.Tensor:
+        return torch.ops.vllm.rocm_aiter_mxfp4_gemm_dynamic_quant(
+            x,
+            weight,
+            weight_scale,
+            rocm_use_aiter_fp4_asm_gemm,
+            out_dtype,
+            x_scales,
+            hadamard_rotate,
+        )
+
+    @staticmethod
     def preshuffled_per_token_w8a8_gemm(
         A: torch.Tensor,
         B: torch.Tensor,
@@ -3675,6 +4158,20 @@ class rocm_aiter_ops:
     ) -> torch.Tensor:
         return torch.ops.vllm.rocm_aiter_triton_per_tensor_fp8_gemm(
             A, B, out_dtype, As, Bs, bias, x_scale_vec, w_scale_vec, max_m
+        )
+
+    @staticmethod
+    def triton_per_token_fp8_gemm(
+        A: torch.Tensor,
+        B: torch.Tensor,
+        out_dtype: torch.dtype,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+        bias: torch.Tensor | None,
+        max_m: int,
+    ) -> torch.Tensor:
+        return torch.ops.vllm.rocm_aiter_triton_per_token_fp8_gemm(
+            A, B, out_dtype, As, Bs, bias, max_m
         )
 
     @staticmethod
@@ -4281,30 +4778,6 @@ class rocm_aiter_ops:
         )
 
     @staticmethod
-    def triton_fp4_gemm_dynamic_quant(
-        x: torch.Tensor,
-        weight: torch.Tensor,
-        weight_scale: torch.Tensor,
-        out_dtype: torch.dtype | None = torch.bfloat16,
-        x_scales: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        from aiter.ops.triton.gemm_afp4wfp4 import gemm_afp4wfp4
-        from aiter.ops.triton.quant import dynamic_mxfp4_quant
-
-        if x_scales is None:
-            x_q, x_s = dynamic_mxfp4_quant(x)
-        else:
-            x_q = x
-            x_s = x_scales
-
-        y = torch.empty(
-            x_q.shape[0], weight.shape[0], device=x_q.device, dtype=out_dtype
-        )
-
-        gemm_afp4wfp4(x_q, weight, x_s, weight_scale.T, out_dtype, y)
-        return y
-
-    @staticmethod
     def fused_qk_norm_rope_and_cache(
         qkv: torch.Tensor,
         q_weight: torch.Tensor,
@@ -4330,6 +4803,10 @@ class rocm_aiter_ops:
         block_size: int,
         x: int,
         rotary_dim: int = 0,
+        v_norm: bool = False,
+        q_out_fp8: torch.Tensor | None = None,
+        per_tensor_q_scale: torch.Tensor | None = None,
+        k_out_unquantized: torch.Tensor | None = None,
     ):
         from aiter.ops.fused_qk_norm_rope_cache_quant import (
             fused_qk_norm_rope_cache_pts_quant_shuffle,
@@ -4361,6 +4838,10 @@ class rocm_aiter_ops:
             block_size,
             x,
             rotary_dim,
+            v_norm,
+            q_out_fp8,
+            per_tensor_q_scale,
+            k_out_unquantized,
         )
 
     @staticmethod
@@ -4385,6 +4866,9 @@ class rocm_aiter_ops:
         kv_cache_dtype: str,
         use_shuffle_layout: bool,
         return_kv: bool,
+        q_out_fp8: torch.Tensor | None = None,
+        q_scale: torch.Tensor | None = None,
+        v_norm: bool = False,
     ) -> None:
         """Run the fused QK-norm+RoPE+KV-cache op on already-split k/v caches.
 
@@ -4395,18 +4879,17 @@ class rocm_aiter_ops:
         per-tensor CPU scalars. return_kv says whether the impl consumes
         k_out (FA and ROCM_ATTN prefill do; unified reads K from the cache and
         passes False, so the kernel skips that store). For fp8 caches the
-        kernel emits k_out in the cache dtype, so a returned k_out is
-        converted to the activation dtype.
+        kernel writes the pre-quant K into k_out via k_out_unquantized. When
+        q_out_fp8 is set, the kernel also writes Q statically quantized by the
+        fp32 device scalar q_scale (fp8 caches only). v_norm applies a
+        weightless RMS norm to V before the cache write (e.g. Gemma4).
         """
         is_fp8_cache = kv_cache_dtype.startswith("fp8")
-        dequant_k_out = return_kv and is_fp8_cache
-        kernel_k_out = k_out
+        write_unquantized = return_kv and is_fp8_cache
         if is_fp8_cache:
             fp8_dtype = current_platform.fp8_dtype()
             key_cache = key_cache.view(fp8_dtype)
             value_cache = value_cache.view(fp8_dtype)
-        if dequant_k_out:
-            kernel_k_out = torch.empty_like(k_out, dtype=fp8_dtype)
         # Partial-rotary support (e.g. GLM-4.7 applies rotary to only a prefix
         # of each head's channel dim).
         rotary_dim = cos_sin_cache.shape[-1]
@@ -4429,16 +4912,18 @@ class rocm_aiter_ops:
             slot_mapping=slot_mapping,
             k_scale=k_scale,
             v_scale=v_scale,
-            k_out=kernel_k_out,
+            k_out=None if write_unquantized else k_out,
             v_out=None,
             return_kv=return_kv,
             use_shuffle_layout=use_shuffle_layout,
             block_size=key_cache.shape[1],
             x=16 // key_cache.element_size(),
             rotary_dim=kernel_rotary_dim,
+            v_norm=v_norm,
+            k_out_unquantized=k_out if write_unquantized else None,
+            q_out_fp8=q_out_fp8,
+            per_tensor_q_scale=q_scale,
         )
-        if dequant_k_out:
-            ops.convert_fp8(k_out, kernel_k_out, float(k_scale), kv_cache_dtype)
 
     @staticmethod
     def fused_qk_norm_mrope_and_cache(
@@ -4698,6 +5183,32 @@ class rocm_aiter_ops:
         )
 
     @staticmethod
+    def triton_bf16_bmm(
+        X: torch.Tensor,
+        W: torch.Tensor,
+        Y: torch.Tensor,
+    ) -> torch.Tensor:
+        """Y[b] = X[b] @ W[b]^T with X (B, M, K), W (B, N, K), Y (B, M, N).
+
+        Inputs and output may be strided views.
+        """
+        from aiter.ops.triton.batched_gemm_bf16 import batched_gemm_bf16
+
+        return batched_gemm_bf16(X, W, dtype=Y.dtype, YQ=Y, backend="triton")
+
+    @staticmethod
+    @functools.cache
+    def is_triton_bf16_bmm_tuned(B: int, M: int, N: int, K: int) -> bool:
+        """Whether AITER has a tuned triton_bf16_bmm config for this shape on
+        the current GPU."""
+        if not current_platform.is_rocm():
+            return False
+        try:
+            return _triton_gemm_config_is_tuned("BATCHED_GEMM-A16W16", N, K, M=M, B=B)
+        except (AssertionError, ImportError, KeyError, OSError, TypeError):
+            return False
+
+    @staticmethod
     def fused_bf16_bmm_cat_quant_pad_mla(
         q_nope: torch.Tensor,
         w_uk_t: torch.Tensor,
@@ -4803,6 +5314,16 @@ class rocm_aiter_ops:
 
     @staticmethod
     @functools.cache
+    def is_triton_gemm_afp8wfp8_tuned(n: int, k: int) -> bool:
+        if not current_platform.is_rocm():
+            return False
+        try:
+            return _triton_gemm_config_is_tuned("GEMM-AFP8WFP8_A32_W1X32", n, k)
+        except (AssertionError, ImportError, FileNotFoundError):
+            return False
+
+    @staticmethod
+    @functools.cache
     def is_triton_gemm_a8w8_tuned(n: int, k: int, max_m: int) -> bool:
         if not current_platform.is_rocm():
             return False
@@ -4815,6 +5336,23 @@ class rocm_aiter_ops:
                 _triton_gemm_config_is_tuned("GEMM-A8W8", n, k, M=m) for m in probes
             )
         except (AssertionError, ImportError):
+            return False
+
+    @staticmethod
+    @functools.cache
+    def is_triton_gemm_a8w8_per_token_tuned(n: int, k: int, max_m: int) -> bool:
+        if not current_platform.is_rocm():
+            return False
+        # Probe every M_LEQ bucket from 8 up to max_m.
+        probes = [8]
+        while probes[-1] < max_m:
+            probes.append(probes[-1] * 2)
+        try:
+            return all(
+                _triton_gemm_config_is_tuned("GEMM-A8W8_PER_TOKEN_SCALE", n, k, M=m)
+                for m in probes
+            )
+        except (AssertionError, ImportError, KeyError):
             return False
 
     @staticmethod
@@ -5940,6 +6478,8 @@ class rocm_aiter_ops:
 
 rocm_aiter_ops.register_ops_once()
 _sync_aiter_situv2_moe_env()
+if current_platform.is_rocm() and IS_AITER_FOUND:
+    logging.getLogger("aiter").addFilter(_AITER_UNTUNED_GEMM_SHAPES)
 # A forked engine or worker process must see the environment it was forked
 # with, as a spawned one would, not the flags read at import.
 os.register_at_fork(after_in_child=rocm_aiter_ops.refresh_env_variables)

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 from enum import Enum
-from typing import Any
 
 import torch
 
@@ -23,16 +22,7 @@ from vllm.model_executor.layers.fused_moe.oracle.base import (
     make_moe_kernel,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
-    prepare_fp8_moe_layer_for_fi,
-)
-from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-    prepare_fp8_moe_layer_for_deepgemm,
-)
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
-from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
-    prepare_fp8_moe_layer_for_marlin,
-)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
@@ -41,10 +31,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Static128BlockSym,
 )
 from vllm.model_executor.utils import (
-    move_parameter,
     refill_derived,
     replace_parameter,
-    set_kernel_parameter,
 )
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import should_auto_disable_deep_gemm
@@ -55,10 +43,12 @@ logger = init_logger(__name__)
 
 class Fp8MoeBackend(Enum):
     # No kernel backend. Used for:
-    # - out-of-tree platforms (OOT/TPU), where no backend is registered;
+    # - out-of-tree platforms (OOT/TPU) without a supported registered backend;
     # - requantization sources (checkpoint methods that only dequantize weights
     #   for an online method), see `MoEKernelOracle.placeholder_backend`.
     NONE = "NONE"
+    # A registered platform backend; the selected experts class carries behavior.
+    OOT = "OOT"
     FLASHINFER_TRTLLM = "FLASHINFER_TRTLLM"
     FLASHINFER_CUTLASS = "FLASHINFER_CUTLASS"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
@@ -85,6 +75,11 @@ class Fp8MoeBackend(Enum):
     TRITON_MXFP8 = "TRITON_MXFP8"
     # MXFP8 MoE via AITER (FlyDSL two-stage grouped GEMM) on gfx950.
     AITER_MXFP8 = "AITER_MXFP8"
+    # MXFP8 MoE via AITER Triton moe_gemm_a8w8 on gfx942.
+    AITER_TRITON_MXFP8_MXFP8 = "AITER_TRITON_MXFP8_MXFP8"
+    # MXFP8 MoE via FlashInfer CuteDSL masked grouped GEMMs on the batched
+    # activation format (e.g. DeepEP low-latency) on SM100/SM103.
+    FLASHINFER_CUTEDSL_BATCHED = "FLASHINFER_CUTEDSL_BATCHED"
 
 
 def _get_priority_backends(
@@ -287,7 +282,15 @@ def backend_to_kernel_cls(
 
 
 def map_fp8_backend(runner_backend: MoEBackend) -> Fp8MoeBackend:
-    """Map user's MoEBackend to Fp8MoeBackend."""
+    """Map a user-facing name to its FP8 backend enum value."""
+    backend, _ = _resolve_fp8_backend(runner_backend)
+    return backend
+
+
+def _resolve_fp8_backend(
+    runner_backend: MoEBackend,
+) -> tuple[Fp8MoeBackend, type[mk.FusedMoEExperts] | None]:
+    """Resolve an explicit name, including its experts class for OOT names."""
     mapping = {
         "triton": Fp8MoeBackend.TRITON,
         "deep_gemm": Fp8MoeBackend.DEEPGEMM,
@@ -301,10 +304,13 @@ def map_fp8_backend(runner_backend: MoEBackend) -> Fp8MoeBackend:
         "hpc": Fp8MoeBackend.HPC,
     }
     if backend := mapping.get(runner_backend):
-        return backend
+        return backend, None
+    oot_backends = Fp8MoEKernelOracle.get_oot_backends()
+    if experts_cls := oot_backends.get(runner_backend):
+        return Fp8MoeBackend.OOT, experts_cls
     raise ValueError(
         f"moe_backend='{runner_backend}' is not supported for FP8 MoE. "
-        f"Expected one of {list(mapping.keys())}."
+        f"Expected one of {[*mapping, *oot_backends]}."
     )
 
 
@@ -380,8 +386,17 @@ def resolve_fp8_moe_weight_block_shape(
     """Return the TP-adapted block shape and refine factor:
     refine if kernels allow, else pad to the TP shard."""
     refined_shape = refine_fp8_moe_block_shape(config, weight_block_size)
-    if is_checkpoint_fp8_serialized and config.moe_backend != "auto":
-        kernel_classes = backend_to_kernel_cls(map_fp8_backend(config.moe_backend))
+    # A requantization source never runs FP8 kernels: a pinned backend, which may
+    # not even be an FP8 one (the target's), must not choose its layout.
+    if (
+        is_checkpoint_fp8_serialized
+        and config.moe_backend != "auto"
+        and Fp8MoEKernelOracle.maybe_skip_for_requantization_source() is None
+    ):
+        backend, experts_cls = _resolve_fp8_backend(config.moe_backend)
+        kernel_classes = (
+            [experts_cls] if experts_cls is not None else backend_to_kernel_cls(backend)
+        )
         refined_key = (
             None
             if refined_shape is None
@@ -423,6 +438,7 @@ class Fp8MoEKernelOracle(MoEKernelOracle[Fp8MoeBackend]):
 
     name = "Fp8"
     placeholder_backend = Fp8MoeBackend.NONE
+    oot_backend = Fp8MoeBackend.OOT
 
     def backend_to_kernel_cls(
         self, backend: Fp8MoeBackend
@@ -454,7 +470,11 @@ def select_fp8_moe_backend(
     activation_format = config.activation_format
     oracle = Fp8MoEKernelOracle(config, weight_key, activation_key)
 
-    # Handle explicit moe_backend from user.
+    oot_selection = oracle.select_oot_backend()
+    if oot_selection is not None:
+        return oot_selection
+
+    # Handle explicit in-tree moe_backend from user.
     runner_backend = config.moe_backend
     if runner_backend != "auto":
         requested_backend = map_fp8_backend(runner_backend)
@@ -526,10 +546,8 @@ def select_fp8_moe_backend(
             logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
             return backend, kernel_cls
 
-    # TODO(rob): per discussion with TPU team, we need a way to register
-    # MoE backends by OOT plugins, rather than having an explicit list
-    # of AVAILABLE_BACKENDS. Enabling returning `Fp8MoeBackend.NONE` is
-    # a temporary measure until these register APIs are complete.
+    # Out-of-tree platforms without a supported backend (see
+    # `Platform.get_moe_backends`) still get `NONE`.
     if current_platform.is_cuda() or current_platform.is_rocm():
         raise NotImplementedError(
             "No FP8 MoE backend supports the deployment configuration."
@@ -538,44 +556,8 @@ def select_fp8_moe_backend(
     return Fp8MoeBackend.NONE, None
 
 
-def _humming_fp8_weight_schema(
-    layer: RoutedExperts, weight: torch.Tensor, weight_scale: torch.Tensor
-) -> dict[str, Any]:
-    """Build the humming weight schema from the canonical on-device fp8/mxfp8
-    tensors (scale dtype/shape, block size), not the producing quant method."""
-    # mxfp8: e8m0 group-32 scales (stored as uint8 bytes or e8m0). humming has
-    # no compressed-tensors mxfp8 loader; its modelopt schema fits both sources.
-    if weight_scale.dtype in (torch.uint8, torch.float8_e8m0fnu):
-        return {"quant_method": "modelopt", "quant_algo": "mxfp8"}
-
-    if hasattr(layer, "w13_weight_scale_inv"):
-        assert hasattr(layer, "weight_block_size")
-        return {"quant_method": "fp8", "weight_block_size": layer.weight_block_size}
-
-    # fp8 (e4m3): recover the strategy from the scale layout (block from
-    # weight_block_size, else channel vs tensor by per-expert scale count).
-    config: dict[str, Any] = {
-        "quant_method": "compressed-tensors",
-        "format": "float-quantized",
-        "type": "float",
-        "num_bits": 8,
-        "symmetric": True,
-    }
-    weight_block_size = getattr(layer, "weight_block_size", None)
-    num_experts, num_output = weight.shape[0], weight.shape[-2]
-    if weight_block_size is not None:
-        config["strategy"] = "block"
-        config["block_structure"] = list(weight_block_size)
-    elif weight_scale.numel() >= num_experts * num_output:
-        config["strategy"] = "channel"
-    else:
-        config["strategy"] = "tensor"
-    return config
-
-
 def convert_to_fp8_moe_kernel_format(
-    fp8_backend: Fp8MoeBackend,
-    # TODO(bnell): replace layer with weight_block_size
+    experts_cls: type[mk.FusedMoEExperts] | None,
     layer: RoutedExperts,
     w13: torch.Tensor,
     w2: torch.Tensor,
@@ -584,124 +566,13 @@ def convert_to_fp8_moe_kernel_format(
     w13_input_scale: torch.Tensor | None,
     w2_input_scale: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    block_quant = hasattr(layer, "weight_block_size")
-    if fp8_backend in [Fp8MoeBackend.DEEPGEMM, Fp8MoeBackend.BATCHED_DEEPGEMM]:
-        assert block_quant
-        w13, w2, w13_scale, w2_scale = prepare_fp8_moe_layer_for_deepgemm(
-            w13,
-            w2,
-            w13_scale,
-            w2_scale,
-            tuple(layer.weight_block_size),
-        )
-    elif fp8_backend == Fp8MoeBackend.FLASHINFER_MOE_EP_CUTEDSL:
-        from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
-            sm90_fp8_block_moe_ep_weights,
-        )
-
-        assert block_quant
-        w13, w13_scale = sm90_fp8_block_moe_ep_weights(w13, w13_scale)
-    elif fp8_backend == Fp8MoeBackend.AITER:
-        w13, w2 = rocm_aiter_ops.shuffle_weights(w13, w2)
-        w13.is_shuffled = True
-        w2.is_shuffled = True
-    elif fp8_backend == Fp8MoeBackend.AITER_MXFP8:
-        w13, w2, w13_scale, w2_scale = rocm_aiter_ops.shuffle_mxfp8_moe_weights(
-            w13, w2, w13_scale, w2_scale
-        )
-        w13.is_shuffled = True
-        w2.is_shuffled = True
-    elif fp8_backend == Fp8MoeBackend.HUMMING:
-        from vllm.model_executor.layers.quantization.utils.humming import (
-            convert_to_humming_moe_kernel_format,
-            stage_moe_weights_for_humming,
-        )
-
-        scale_name = stage_moe_weights_for_humming(
-            layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
-        )
-
-        convert_to_humming_moe_kernel_format(
-            layer, quant_config=_humming_fp8_weight_schema(layer, w13, w13_scale)
-        )
-        if scale_name == "weight_scale_inv":
-            # One param under both names: the loaded `_inv` holds the runtime scale.
-            for prefix in ("w13", "w2"):
-                scale = layer._parameters.pop(f"{prefix}_weight_scale").data
-                move_parameter(
-                    layer, f"{prefix}_{scale_name}", f"{prefix}_weight_scale"
-                )
-                set_kernel_parameter(layer, f"{prefix}_weight_scale", scale)
-        w13 = layer.w13_weight
-        w2 = layer.w2_weight
-        w13_scale = layer.w13_weight_scale
-        w2_scale = layer.w2_weight_scale
-    elif fp8_backend == Fp8MoeBackend.MARLIN:
-        weight_block_size = getattr(layer, "weight_block_size", None)
-        if weight_block_size == [1, 32]:
-            from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
-                prepare_mxfp8_moe_layer_for_marlin,
-            )
-
-            w13, w2, w13_scale, w2_scale = prepare_mxfp8_moe_layer_for_marlin(
-                layer,
-                w13,
-                w2,
-                w13_scale,
-                w2_scale,
-            )
-        else:
-            w13, w2, w13_scale, w2_scale = prepare_fp8_moe_layer_for_marlin(
-                layer,
-                w13,
-                w2,
-                w13_scale,
-                w2_scale,
-            )
-    elif fp8_backend in [
-        Fp8MoeBackend.FLASHINFER_CUTLASS,
-        Fp8MoeBackend.FLASHINFER_TRTLLM,
-    ]:
-        w13, w2, w13_scale, w2_scale = prepare_fp8_moe_layer_for_fi(
-            layer=layer,
-            w13=w13,
-            w2=w2,
-            w13_scale=w13_scale,
-            w13_input_scale=w13_input_scale,
-            w2_scale=w2_scale,
-            w2_input_scale=w2_input_scale,
-            is_trtllm=(fp8_backend == Fp8MoeBackend.FLASHINFER_TRTLLM),
-        )
-    elif fp8_backend == Fp8MoeBackend.CPU:
-        from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
-            prepare_fp8_moe_layer_for_cpu,
-        )
-
-        w13, w2 = prepare_fp8_moe_layer_for_cpu(w13, w2)
-    elif fp8_backend == Fp8MoeBackend.CPU_W8A8:
-        from vllm.model_executor.layers.fused_moe.experts.cpu_moe import (
-            prepare_fp8_w8a8_moe_layer_for_cpu,
-        )
-
-        w13, w13_scale, w2, w2_scale = prepare_fp8_w8a8_moe_layer_for_cpu(
-            w13, w2, w13_scale, w2_scale
-        )
-    else:
-        if fp8_backend not in [
-            Fp8MoeBackend.TRITON,
-            Fp8MoeBackend.BATCHED_TRITON,
-            Fp8MoeBackend.VLLM_CUTLASS,
-            Fp8MoeBackend.BATCHED_VLLM_CUTLASS,
-            Fp8MoeBackend.XPU,
-            Fp8MoeBackend.HPC,
-            # EMULATION dequantizes weights at runtime; NATIVE_MXFP8 consumes
-            # the MXFP8 weights as-is — neither needs a load-time layout change.
-            Fp8MoeBackend.EMULATION,
-            Fp8MoeBackend.TRITON_MXFP8,
-        ]:
-            raise ValueError(f"Unsupported FP8 MoE backend: {fp8_backend.value}")
-
-    return w13, w2, w13_scale, w2_scale
+    """Convert loaded FP8 MoE weights to the selected experts' layout."""
+    if experts_cls is None:
+        raise ValueError("No FP8 MoE experts were selected for weight conversion.")
+    prepare = getattr(experts_cls, "prepare_fp8_weights", None)
+    if prepare is None:
+        return w13, w2, w13_scale, w2_scale
+    return prepare(layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale)
 
 
 def make_fp8_moe_quant_config(
@@ -844,6 +715,12 @@ def make_fp8_moe_kernel(
     fp8_backend: Fp8MoeBackend,
     routing_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> mk.FusedMoEKernel:
+    expert_input_alignment = 1
+    if fp8_backend == Fp8MoeBackend.DEEPGEMM:
+        from vllm.utils.deep_gemm import get_mk_alignment_for_contiguous_layout
+
+        expert_input_alignment = get_mk_alignment_for_contiguous_layout()[0]
+
     return make_moe_kernel(
         moe_quant_config,
         moe_config,
@@ -858,5 +735,6 @@ def make_fp8_moe_kernel(
                 and moe_quant_config.is_block_quantized
                 else None
             ),
+            "expert_input_alignment": expert_input_alignment,
         },
     )

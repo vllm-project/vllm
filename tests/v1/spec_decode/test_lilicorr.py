@@ -589,7 +589,7 @@ def test_checkpoint_rejects_wrong_heads_and_allows_partial_buckets(
 ):
     from vllm.model_executor.models.lilicorr import LiLiCorr, LiLiCorrForCausalLM
 
-    wrapper = LiLiCorrForCausalLM.__new__(LiLiCorrForCausalLM)  # type: ignore[type-abstract]
+    wrapper = LiLiCorrForCausalLM.__new__(LiLiCorrForCausalLM)
     nn.Module.__init__(wrapper)
     wrapper.model = LiLiCorr.__new__(LiLiCorr)
     nn.Module.__init__(wrapper.model)
@@ -634,7 +634,10 @@ def test_checkpoint_rejects_wrong_heads_and_allows_partial_buckets(
             projection.register_parameter(
                 name, nn.Parameter(value, requires_grad=False)
             )
-    weights = dict(wrapper.model.state_dict())
+    weights = {
+        name: torch.ones_like(value)
+        for name, value in wrapper.model.state_dict().items()
+    }
     if quantized:
         del weights["lilicorr.pass_hidden_proj.input_scale"]
     if mismatch == "missing_head":
@@ -666,7 +669,19 @@ def test_checkpoint_rejects_wrong_heads_and_allows_partial_buckets(
             wrapper.load_weights(supplied)
     else:
         wrapper.load_weights(supplied)
-        assert wrapper.model.lilicorr._attn_bias is not None
+        wrapper.process_weights_after_loading()
+        head = wrapper.model.lilicorr
+        fused = head._fused_edge_weight
+        assert fused is not None
+        # A weight update reruns only the post-load hook: it must refresh the
+        # buffers in place (captured CUDA graphs keep their addresses).
+        with torch.no_grad():
+            head.out_head.weight.add_(1.0)
+        wrapper.process_weights_after_loading()
+        torch.testing.assert_close(
+            fused[: head.out_head.weight.shape[0]], head.out_head.weight
+        )
+        assert head._fused_edge_weight is fused
 
 
 @pytest.fixture
@@ -712,7 +727,9 @@ def owned_head_model(monkeypatch):
         )
         vllm_config = SimpleNamespace(
             speculative_config=SimpleNamespace(
-                draft_model_config=SimpleNamespace(hf_config=config),
+                draft_model_config=SimpleNamespace(
+                    hf_config=config, dtype=torch.float32
+                ),
                 draft_load_config=None,
                 attention_backend=None,
                 kv_cache_dtype=None,
@@ -721,6 +738,8 @@ def owned_head_model(monkeypatch):
             model_config=SimpleNamespace(
                 get_total_num_hidden_layers=lambda: 0,
                 get_vocab_size=lambda: 64,
+                dtype=torch.float32,
+                head_dtype=torch.float32,
             ),
             attention_config=SimpleNamespace(),
             cache_config=SimpleNamespace(),

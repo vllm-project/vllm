@@ -29,6 +29,8 @@ _PROFILE_REPLAYS = 5
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.states import RequestState
     from vllm.v1.worker.utils import AttentionGroup
@@ -232,6 +234,7 @@ class AdaptiveVerificationManager:
         num_bonus_tokens: int,
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
+        max_concurrent_batches: int = 2,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -247,7 +250,7 @@ class AdaptiveVerificationManager:
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
-        self._batch_budget: tuple[dict[str, int], dict[str, int], int] | None = None
+        self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
         self._confidence_probs = torch.empty(
@@ -273,7 +276,9 @@ class AdaptiveVerificationManager:
             )
             self._admitted_drafts_event = torch.Event(blocking=True, device=device)
 
-        # Two D2H slots preserve stale inputs for budget selection.
+        # A ring of D2H slots, one per in-flight step, preserves stale inputs for
+        # budget selection; budgets read the oldest, so its copy rarely blocks.
+        num_slots = max(2, max_concurrent_batches)
         self._stale_confidences = [
             CpuGpuBuffer(
                 max_num_reqs,
@@ -281,12 +286,13 @@ class AdaptiveVerificationManager:
                 dtype=torch.float32,
                 device=device,
             )
-            for _ in range(2)
+            for _ in range(num_slots)
         ]
         self._copy_events = [
-            torch.Event(blocking=True, device=device) for _ in range(2)
+            torch.Event(blocking=True, device=device) for _ in range(num_slots)
         ]
-        self._pending_resets: list[int] = []
+        # Per slot, rows of requests added since its last copy was issued.
+        self._pending_resets: list[list[int]] = [[] for _ in range(num_slots)]
         self._stale_idx = 0
         for slot in self._stale_confidences:
             slot.np.fill(1.0)
@@ -301,7 +307,9 @@ class AdaptiveVerificationManager:
 
     def add_request(self, req_idx: int) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
-        self._pending_resets.append(req_idx)
+        for i, resets in enumerate(self._pending_resets):
+            if i != self._stale_idx:
+                resets.append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
 
     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
@@ -378,14 +386,14 @@ class AdaptiveVerificationManager:
         """Publish this step's raw confidences for the ranking kernel and start
         copying them to the CPU, where a later step's budget reads them."""
         num_reqs = input_batch.num_reqs
-        ready_idx = self._stale_idx ^ 1
+        ready_idx = (self._stale_idx + 1) % len(self._stale_confidences)
         with gpu_sync_allowed():
             self._copy_events[ready_idx].synchronize()
-        if self._pending_resets:
-            self._stale_confidences[ready_idx].np[self._pending_resets] = 1.0
-            self._pending_resets.clear()
-        # Last step's copy has landed: budgets read it, this step overwrites the
-        # slot they were reading before.
+        if resets := self._pending_resets[ready_idx]:
+            self._stale_confidences[ready_idx].np[resets] = 1.0
+            resets.clear()
+        # The oldest step's copy has landed: budgets read it, this step
+        # overwrites the slot they were reading before.
         self._stale_idx, write_idx = ready_idx, self._stale_idx
 
         self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
@@ -400,31 +408,18 @@ class AdaptiveVerificationManager:
 
     def get_num_tokens(
         self,
-        num_tokens_per_req: dict[str, int],
-        draft_tokens: dict[str, list[int]],
+        scheduled_tokens: np.ndarray,
+        scheduled_drafts: np.ndarray,
+        slots: np.ndarray,
     ) -> int:
         """Token count once the draft budget is trimmed to fit.
 
         Stashes the chosen budget in `_batch_budget` for the compaction and
-        reallocation that follow in the same step.
+        reallocation that follow in the same batch order.
         """
         assert self.cost_tables is not None
-        req_ids = list(num_tokens_per_req)
-        num_reqs = len(req_ids)
-        scheduled_tokens = np.fromiter(
-            num_tokens_per_req.values(), dtype=np.int32, count=num_reqs
-        )
-        scheduled_drafts = np.fromiter(
-            (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
+        num_reqs = scheduled_tokens.shape[0]
         num_non_draft_tokens = scheduled_tokens - scheduled_drafts
-        slots = np.fromiter(
-            map(self.req_states.req_id_to_index.__getitem__, req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
         stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
         survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
         steps = np.arange(self.num_speculative_steps)
@@ -445,30 +440,49 @@ class AdaptiveVerificationManager:
             ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
         )
         costs = (
-            draft_cost_ms[len(req_ids)]
+            draft_cost_ms[num_reqs]
             + verify_cost_ms[
                 num_non_draft_tokens_total : num_non_draft_tokens_total
                 + max_draft_budget
                 + 1
             ]
         )
-        num_drafts_per_req = {
-            req_id: int(num_drafts)
-            for req_id, num_drafts in zip(req_ids, scheduled_drafts, strict=True)
-        }
-        num_non_draft_tokens_per_req = {
-            req_id: int(num_tokens)
-            for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
-        }
         draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
         # Rank-local confidences must not select different TP execution sizes.
         draft_budget = get_tp_group().broadcast_object(draft_budget, src=0)
-        self._batch_budget = (
-            num_drafts_per_req,
-            num_non_draft_tokens_per_req,
-            draft_budget,
+        self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
+        return num_non_draft_tokens_total + draft_budget
+
+    def refill_draft_budget(
+        self,
+        batch_desc: "BatchExecutionDescriptor",
+        dp_sync_state: "DPSyncState | None",
+        num_tokens: int,
+        *,
+        decode_graph_eligible: bool,
+    ) -> int:
+        """Admit more scheduled drafts within a DP-synced varlen decode graph."""
+        batch_budget = self._batch_budget
+        if (
+            batch_budget is None
+            or dp_sync_state is None
+            or not decode_graph_eligible
+            or batch_desc.cg_mode != CUDAGraphMode.FULL
+            or batch_desc.max_query_len is None
+            or num_tokens >= batch_desc.num_tokens
+        ):
+            return num_tokens
+        drafts, non_drafts, budget = batch_budget
+        num_non_draft_tokens = int(non_drafts.sum())
+        budget_limit = min(
+            int(drafts.sum()),
+            self._max_total_logits - len(drafts) * self.num_bonus_tokens,
+            batch_desc.num_tokens - num_non_draft_tokens,
         )
-        return sum(num_non_draft_tokens_per_req.values()) + draft_budget
+        if budget_limit > budget:
+            self._batch_budget = (drafts, non_drafts, budget_limit)
+            budget = budget_limit
+        return num_non_draft_tokens + budget
 
     def compact_batch(
         self,
@@ -511,25 +525,15 @@ class AdaptiveVerificationManager:
         return num_non_draft_tokens + draft_lens_cpu, cu_num_logits_np
 
     def reallocate_drafts(
-        self, req_ids: list[str], idx_mapping: torch.Tensor
+        self, idx_mapping: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, int, AdmittedDraftCounts | None]:
         """The admitted draft counts are None unless copy_admitted_drafts_to_host
         is set and the budget binds; otherwise the host counts are already exact.
         """
         batch_budget, self._batch_budget = self._batch_budget, None
         assert batch_budget is not None
-        num_drafts_per_req, num_non_draft_tokens_per_req, draft_budget = batch_budget
+        scheduled_drafts, num_non_draft_tokens, draft_budget = batch_budget
         num_reqs = idx_mapping.shape[0]
-        scheduled_drafts = np.fromiter(
-            (num_drafts_per_req[req_id] for req_id in req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
-        num_non_draft_tokens = np.fromiter(
-            (num_non_draft_tokens_per_req[req_id] for req_id in req_ids),
-            dtype=np.int32,
-            count=num_reqs,
-        )
         num_tokens = int(num_non_draft_tokens.sum()) + draft_budget
 
         # Rank draft slots by survival probability and admit the best prefix.
@@ -649,4 +653,5 @@ def maybe_create_adaptive_verification_manager(
         num_bonus_tokens,
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
+        max_concurrent_batches=vllm_config.max_concurrent_batches,
     )

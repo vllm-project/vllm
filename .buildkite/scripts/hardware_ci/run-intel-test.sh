@@ -18,9 +18,7 @@ if [[ "${1:-}" == "--dry-run" ]]; then
 fi
 
 # Export Python path
-# Remove VLLM_DISABLE_COMPILE_CACHE=1 once intel/intel-xpu-backend-for-triton#7682 is fixed
 export PYTHONPATH=".."
-export VLLM_DISABLE_COMPILE_CACHE=1
 
 if [[ "${BUILDKITE_PARALLEL_JOB_COUNT:-1}" -gt 1 ]]; then
   PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+${PYTEST_ADDOPTS} }--num-shards=${BUILDKITE_PARALLEL_JOB_COUNT} --shard-id=${BUILDKITE_PARALLEL_JOB:-0}"
@@ -340,7 +338,6 @@ echo "Using image: ${IMAGE}"
 remove_docker_container() {
   docker rm -f "${container_name}" || true
 }
-trap remove_docker_container EXIT
 
 # --- Single-node job ---
 
@@ -349,7 +346,7 @@ if [[ -z "${ZE_AFFINITY_MASK:-}" ]]; then
 fi
 
 export CMDS="${commands}"
-export HF_TOKEN ZE_AFFINITY_MASK VLLM_DISABLE_COMPILE_CACHE
+export HF_TOKEN ZE_AFFINITY_MASK
 
 {
   flock 9
@@ -357,10 +354,15 @@ export HF_TOKEN ZE_AFFINITY_MASK VLLM_DISABLE_COMPILE_CACHE
     echo "Image already exists locally, skipping pull"
   else
     echo "Image not found locally, pulling image..."
-    timeout 900 docker pull "${IMAGE}"
+    if ! docker pull "${IMAGE}"; then
+      echo "Docker pull failed; retrying once in 10 seconds..." >&2
+      sleep 10
+      docker pull "${IMAGE}" || exit $?
+    fi
     echo "Pull step completed"
   fi
 
+  trap remove_docker_container EXIT
   docker create \
     --device /dev/dri:/dev/dri \
     --net=host \
@@ -371,7 +373,6 @@ export HF_TOKEN ZE_AFFINITY_MASK VLLM_DISABLE_COMPILE_CACHE
     --entrypoint='' \
     -e HF_TOKEN \
     -e ZE_AFFINITY_MASK \
-    -e VLLM_DISABLE_COMPILE_CACHE \
     -e BUILDKITE_PARALLEL_JOB \
     -e BUILDKITE_PARALLEL_JOB_COUNT \
     -e PYTEST_ADDOPTS \

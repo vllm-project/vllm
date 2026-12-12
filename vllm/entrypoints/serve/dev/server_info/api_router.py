@@ -13,10 +13,6 @@ from fastapi.responses import JSONResponse
 import vllm.envs as envs
 from vllm.collect_env import get_env_info
 from vllm.config import VllmConfig
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
-
 
 router = APIRouter()
 PydanticVllmConfig = pydantic.TypeAdapter(VllmConfig)

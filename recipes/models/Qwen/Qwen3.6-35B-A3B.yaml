@@ -4,7 +4,7 @@ meta:
   provider: "Qwen"
   description: "Smaller Qwen3.6 multimodal MoE model (35B total / 3B active) with BF16, FP8, and NVIDIA NVFP4 variants"
   date_added: 2026-04-16
-  date_updated: 2026-09-14
+  date_updated: 2026-12-08
   tasks:
     - multimodal
     - text
@@ -109,6 +109,14 @@ variants:
         extra_args:
           - "--max-num-seqs"
           - "8"
+      arc_pro_b60:
+        extra_args:
+          - "--max-model-len"
+          - "8192"
+      arc_pro_b70:
+        extra_args:
+          - "--max-model-len"
+          - "8192"
   fp8:
     model_id: "Qwen/Qwen3.6-35B-A3B-FP8"
     precision: fp8
@@ -248,6 +256,10 @@ variants:
       - "--kv-cache-dtype"
       - "fp8"
 
+kv_offload_support:
+  offloading_cpu: verified
+  offloading_fs: verified
+
 compatible_strategies:
   - single_node_tp
   - single_node_tep
@@ -365,7 +377,49 @@ guide: |
   - **CUDA graph / Mamba cache size error:** reduce `--max-cudagraph-capture-size`
     (default 512). See [vLLM PR #34571](https://github.com/vllm-project/vllm/pull/34571).
   - **Reasoning disable:** add `--default-chat-template-kwargs '{"enable_thinking": false}'`.
-  - **Prefix Caching (Mamba):** currently experimental in "align" mode.
+  - **Prefix Caching (Mamba):** currently experimental.
+
+  ## KV cache offloading
+
+  KV offloading requires vLLM 0.31.0+, the first release containing
+  [vllm-project/vllm#57145](https://github.com/vllm-project/vllm/pull/57145).
+  Both tiers were validated with [Qwen/Qwen3.6-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen3.6-35B-A3B-FP8)
+  on 1×H100 (TP1), vLLM v0.34.0, the Python frontend, `--enforce-eager`,
+  `--max-model-len 16384`, `--max-num-seqs 16`, `--max-num-batched-tokens 8192`
+  and `--limit-mm-per-prompt '{"image":0,"video":0}'` (text-only scope).
+  A ~5.7K-token prompt was evicted from the GPU prefix cache by ~2.4M tokens of
+  distinct traffic — the effective prefix-cache capacity of the hybrid layout
+  is `num_gpu_blocks` × 1088 ≈ 2.2M tokens, larger than the startup log's
+  "GPU KV cache size" figure — and re-sent.
+
+  **CPU tier:** `TieringOffloadingSpec` with a 64 GiB total CPU tier,
+  `blocks_per_chunk: 1`, LRU eviction, no filesystem tier.
+  The CPU tier must exceed the GPU KV cache (~36 GiB at TP1 with the default
+  `--gpu-memory-utilization` 0.9), or the tier only mirrors what the GPU
+  already holds and evicted prefixes cannot be reloaded.
+  The re-sent request was served entirely from the CPU tier
+  (`vllm:external_prefix_cache_hits_total` = 5,440 tokens,
+  `vllm:kv_offload_total_bytes{CPU_to_GPU}` ≈ 176 MB in ~3 ms); the two
+  following re-sends hit the GPU prefix cache, as expected after a reload.
+  Reloaded responses matched the cold output at temperature 0, including the
+  reasoning field.
+
+  **Filesystem tier:** `TieringOffloadingSpec` with an 8 GiB CPU staging tier
+  and a filesystem secondary tier (`secondary_tiers` of type `fs` with a
+  persistent `root_dir` and eight read/write threads), `PYTHONHASHSEED=0` —
+  without it the on-disk block filenames reseed per process and the cache
+  never hits after a restart. Under the same eviction pressure the CPU
+  staging tier churns and the re-sent prompt was served by promotion from
+  the filesystem tier; after restarting the server (empty GPU and CPU
+  tiers) three further re-sends again reloaded from the filesystem
+  (`vllm:external_prefix_cache_hits_total` = 5,440 tokens, ≈176 MB
+  promoted), with outputs matching the pre-restart cold output at
+  temperature 0.
+
+  The five-shot GSM8K diagnostic scored 31/32; this is a small sample,
+  not the full benchmark.
+  These results cover this text-only FP8 configuration, not the builder's
+  larger tier/chunk defaults or the BF16/NVFP4 variants.
 
   ## References
 

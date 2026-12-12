@@ -257,14 +257,13 @@ void rotary_embedding_out(torch::stable::Tensor& positions,
                           int64_t head_size,
                           torch::stable::Tensor& cos_sin_cache, bool is_neox);
 
-void fused_qk_norm_rope(torch::stable::Tensor& qkv, int64_t num_heads_q,
-                        int64_t num_heads_k, int64_t num_heads_v,
-                        int64_t head_dim, double eps,
-                        torch::stable::Tensor& q_weight,
-                        torch::stable::Tensor& k_weight,
-                        torch::stable::Tensor& cos_sin_cache, bool is_neox,
-                        torch::stable::Tensor& position_ids,
-                        int64_t forced_token_heads_per_warp);
+void fused_qk_norm_rope(
+    torch::stable::Tensor& qkv, int64_t num_heads_q, int64_t num_heads_k,
+    int64_t num_heads_v, int64_t head_dim, double eps,
+    torch::stable::Tensor& q_weight, torch::stable::Tensor& k_weight,
+    std::optional<torch::stable::Tensor> const& cos_sin_cache, bool is_neox,
+    std::optional<torch::stable::Tensor> const& position_ids,
+    int64_t forced_token_heads_per_warp);
 
 void fused_deepseek_v4_kv_rope_insert(
     torch::stable::Tensor const& kv, torch::stable::Tensor& k_cache,
@@ -400,7 +399,9 @@ void fused_muse_spark_qknorm_rope_kv_insert(
     std::optional<torch::stable::Tensor> k_scale,
     std::optional<torch::stable::Tensor> v_scale,
     std::optional<torch::stable::Tensor> q_fp8_out,
-    std::optional<torch::stable::Tensor> q_scale);
+    std::optional<torch::stable::Tensor> q_scale,
+    std::optional<torch::stable::Tensor> q_weight,
+    std::optional<torch::stable::Tensor> k_weight);
 
 // Horizontally-fused MiniMax-M3 QK-norm + partial NeoX RoPE (+ optional KV /
 // index-cache insert). Dense layer: norm+RoPE only; sparse layer: also packs
@@ -459,7 +460,8 @@ void fused_gdn_decode_post_conv_mtp(
     torch::stable::Tensor const& num_accepted_tokens,
     torch::stable::Tensor& state, torch::stable::Tensor const& output_gate,
     torch::stable::Tensor const& norm_weight, torch::stable::Tensor& out,
-    double scale, double norm_eps, const std::string& output_gate_activation);
+    double scale, double norm_eps, const std::string& output_gate_activation,
+    bool enable_pdl);
 
 #endif
 
@@ -534,8 +536,8 @@ void inkling2_allreduce_conv_mix(
     torch::stable::Tensor& conv_out, torch::stable::Tensor const& stack,
     std::optional<torch::stable::Tensor> last,
     torch::stable::Tensor const& queries,
-    torch::stable::Tensor const& norm_weight, double eps, double norm_eps,
-    torch::stable::Tensor& out);
+    std::optional<torch::stable::Tensor> norm_weight, double eps,
+    double norm_eps, torch::stable::Tensor& out);
 
 void inkling2_conv_mix(
     torch::stable::Tensor const& x, torch::stable::Tensor& cache,
@@ -550,8 +552,8 @@ void inkling2_conv_mix(
     torch::stable::Tensor& conv_out, torch::stable::Tensor const& stack,
     std::optional<torch::stable::Tensor> last,
     torch::stable::Tensor const& queries,
-    torch::stable::Tensor const& norm_weight, double eps, double norm_eps,
-    torch::stable::Tensor& out);
+    std::optional<torch::stable::Tensor> norm_weight, double eps,
+    double norm_eps, torch::stable::Tensor& out);
 
 void inkling2_seq_parallel_conv_mix(
     torch::stable::Tensor const& x, torch::stable::Tensor& cache,
@@ -620,24 +622,18 @@ void cooperative_topk(const torch::stable::Tensor& logits,
                       int64_t max_seq_len);
 #endif
 
-void selective_scan_fwd(
-    const torch::stable::Tensor& u, const torch::stable::Tensor& delta,
-    const torch::stable::Tensor& A, const torch::stable::Tensor& B,
-    const torch::stable::Tensor& C,
-    const std::optional<torch::stable::Tensor>& D_,
-    const std::optional<torch::stable::Tensor>& z_,
-    const std::optional<torch::stable::Tensor>& delta_bias_,
-    bool delta_softplus,
-    const std::optional<torch::stable::Tensor>& query_start_loc,
-    const std::optional<torch::stable::Tensor>& cache_indices,
-    const std::optional<torch::stable::Tensor>& has_initial_state,
-    const torch::stable::Tensor& ssm_states, int64_t null_block_id,
-    int64_t block_size,
-    const std::optional<torch::stable::Tensor>& block_idx_first_scheduled_token,
-    const std::optional<torch::stable::Tensor>& block_idx_last_scheduled_token,
-    const std::optional<torch::stable::Tensor>& initial_state_idx,
-    const std::optional<torch::stable::Tensor>& cu_chunk_seqlen,
-    const std::optional<torch::stable::Tensor>& last_chunk_indices);
+void gdn_prefill_conv(
+    const torch::stable::Tensor& x, const torch::stable::Tensor& weight,
+    const torch::stable::Tensor& conv_states,
+    const torch::stable::Tensor& query_start_loc,
+    const torch::stable::Tensor& cache_indices,
+    const torch::stable::Tensor& has_initial_state,
+    const torch::stable::Tensor& a, const torch::stable::Tensor& b,
+    const torch::stable::Tensor& A_log, const torch::stable::Tensor& dt_bias,
+    const torch::stable::Tensor& q, const torch::stable::Tensor& k,
+    const torch::stable::Tensor& v, const torch::stable::Tensor& g,
+    const torch::stable::Tensor& beta, int64_t num_k_heads, int64_t head_dim,
+    bool output_g_exp, double beta_scale, int64_t null_block_id);
 
 using fptr_t = int64_t;
 fptr_t init_custom_ar(const std::vector<int64_t>& fake_ipc_ptrs,
@@ -696,7 +692,7 @@ void persistent_masked_m_silu_mul_quant(
     const torch::stable::Tensor& tokens_per_expert,  // (E)
     torch::stable::Tensor& y_q,                      // (E, T, H) [OUT]
     torch::stable::Tensor& y_s,  // (E, T, H//group_size) [OUT]
-    bool use_ue8m0);
+    bool use_ue8m0, std::optional<double> clamp_limit);
 
 void mul_and_silu(torch::stable::Tensor& out, torch::stable::Tensor& input);
 void gelu_and_mul(torch::stable::Tensor& out, torch::stable::Tensor& input);
@@ -803,8 +799,6 @@ void concat_and_cache_mla_grouped(
     std::optional<torch::stable::Tensor> kv_scales,
     const std::string& kv_cache_dtype);
 
-#ifndef USE_ROCM
-// HiSparse kernels use raw PTX in zero_row_warp; CUDA-only.
 void hisparse_resolve_residency(
     torch::stable::Tensor const& host_cache, torch::stable::Tensor& hot_cache,
     torch::stable::Tensor const& hot_block_table,
@@ -813,19 +807,19 @@ void hisparse_resolve_residency(
     torch::stable::Tensor& device_global_indices,
     torch::stable::Tensor& lru_slots,
     std::optional<torch::stable::Tensor> const& request_state_indices,
-    int64_t region_stride, int64_t max_union_rows,
+    int64_t hot_buffer_stride, int64_t max_union_rows,
     std::optional<torch::stable::Tensor> const& stats,
     std::optional<torch::stable::Tensor> const& attention_indices,
     int64_t attention_block_stride,
     std::optional<torch::stable::Tensor> const& request_ids,
-    std::optional<torch::stable::Tensor> const& source_block_table,
-    int64_t source_block_size,
+    std::optional<torch::stable::Tensor> const& host_block_table,
+    int64_t host_block_size,
     std::optional<torch::stable::Tensor> const& valid_counts,
     std::optional<torch::stable::Tensor> const& swap_host_physical_rows,
     std::optional<torch::stable::Tensor> const& swap_device_physical_rows,
     std::optional<torch::stable::Tensor> const& swap_counts,
-    std::optional<torch::stable::Tensor> const& resident_block_table,
-    int64_t resident_block_size,
+    std::optional<torch::stable::Tensor> const& device_block_table,
+    int64_t device_block_size,
     std::optional<torch::stable::Tensor> const& num_valid_rows);
 
 void hisparse_invalidate_written_slots(
@@ -833,7 +827,7 @@ void hisparse_invalidate_written_slots(
     torch::stable::Tensor const& request_state_indices,
     torch::stable::Tensor const& req_id_per_token,
     torch::stable::Tensor const& written_slots, int64_t num_state_rows,
-    int64_t region_stride);
+    int64_t hot_buffer_stride);
 
 void hisparse_gather_plan(torch::stable::Tensor const& host_cache,
                           torch::stable::Tensor& hot_cache,
@@ -846,8 +840,6 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
                              torch::stable::Tensor const& miss_global_indices,
                              torch::stable::Tensor const& miss_hot_indices,
                              torch::stable::Tensor const& miss_counts);
-
-#endif  // !USE_ROCM
 
 // NOTE: k_pe and kv_c order is flipped compared to concat_and_cache_mla
 void concat_and_cache_mla_rope_fused(

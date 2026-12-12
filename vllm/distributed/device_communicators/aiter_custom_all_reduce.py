@@ -11,10 +11,6 @@ the fused allreduce+RMSNorm path share a single AITER instance with its IPC buff
 import torch
 from torch.distributed import ProcessGroup
 
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
-
 
 class AiterCustomAllreduce:
     # Default IPC buffer size for AITER's CustomAllreduce.
@@ -68,6 +64,9 @@ class AiterCustomAllreduce:
         )
 
     def should_custom_ar(self, inp: torch.Tensor) -> bool:
+        # AITER's own check accepts any dtype, but its kernel then raises.
+        if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            return False
         return self._impl.should_custom_ar(inp)
 
     def custom_all_reduce(self, inp: torch.Tensor) -> torch.Tensor | None:

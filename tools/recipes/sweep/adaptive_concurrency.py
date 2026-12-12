@@ -22,7 +22,7 @@ DEFAULT_GROWTH_FACTOR = 2.0
 
 
 def _number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     return float(value)
 
@@ -143,6 +143,7 @@ def main() -> int:
             max(seed + 1, int(round(seed * args.growth_factor))),
         )
         print("Adaptive concurrency search plan:")
+        print("  baseline: 1")
         print(f"  seed: {seed}")
         print(f"  first upper probe: {first_upper}")
         print(f"  hard cap: {cap}")
@@ -202,7 +203,9 @@ def main() -> int:
         dry_run=False,
         server_ready_timeout=args.server_ready_timeout,
     ) as server:
-        seed_passes = run_point(server, seed)
+        # Always measure single-request performance, even when the seed passes.
+        baseline_passes = run_point(server, 1)
+        seed_passes = baseline_passes if seed == 1 else run_point(server, seed)
 
         if seed_passes:
             low = seed
@@ -230,7 +233,9 @@ def main() -> int:
             probe = seed
             while probe > 1:
                 probe = max(1, probe // 2)
-                if run_point(server, probe):
+                # Reuse the measured baseline instead of benchmarking it twice.
+                passes = baseline_passes if probe == 1 else run_point(server, probe)
+                if passes:
                     low = probe
                     break
                 high = probe

@@ -17,7 +17,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     KeyMetadata,
-    RankLocalStoreLayout,
     StoreLayout,
 )
 from vllm.logger import init_logger
@@ -101,31 +100,17 @@ class ChunkedTokenDatabase:
         self,
         metadata: KeyMetadata,
         chunk_size: int,
-        hash_block_size: int | None = None,
-        store_layout: StoreLayout | None = None,
+        store_layout: StoreLayout,
     ):
         self.metadata = metadata
         self.chunk_size = chunk_size
-        self.hash_block_size = hash_block_size or chunk_size
+        self.hash_block_size = store_layout.hash_block_size
         if self.chunk_size % self.hash_block_size != 0:
             raise ValueError(
                 f"chunk_size ({self.chunk_size}) must be a multiple of "
                 f"hash_block_size ({self.hash_block_size})"
             )
-        self.store_layout = store_layout or RankLocalStoreLayout(
-            metadata, chunk_size, self.hash_block_size
-        )
-
-    def _rank_local_layout(self) -> RankLocalStoreLayout:
-        if not isinstance(self.store_layout, RankLocalStoreLayout):
-            raise RuntimeError("This operation requires a rank-local Store layout")
-        return self.store_layout
-
-    def set_kv_caches_base_addr(self, kv_caches_base_addr: list[int]):
-        self._rank_local_layout().set_kv_caches_base_addr(kv_caches_base_addr)
-
-    def set_block_len(self, block_len: list[int]):
-        self._rank_local_layout().set_block_len(block_len)
+        self.store_layout = store_layout
 
     def process_tokens(
         self,
@@ -244,6 +229,7 @@ class RequestTracker:
     # request it includes previously-generated tokens, which are re-prefilled.
     prefill_end_tokens: int = 0
     partial_tail_sent: bool = False
+    max_offload_tokens: int | None = None
 
     def update(
         self,
@@ -296,7 +282,7 @@ class ReqMeta:
     # would release the wrong job's blocks.
     store_job_id: int | None = None
     # Blocks stored under an explicit prefix hash rather than by position:
-    # core-provided mamba "align" states (a block-aligned entry is a committed
+    # core-provided mamba states (a block-aligned entry is a committed
     # snapshot, a non-aligned one the sub-block CoW prompt tail) and the
     # scheduler-resolved non-Mamba blocks of the prompt's partial tail. The
     # store-job reference keeps each block alive until every worker rank
@@ -304,6 +290,7 @@ class ReqMeta:
     boundary_puts: list[BoundaryPut] | None = None
     # Total computed prefix length at the end of this step.
     completed_token_len: int | None = None
+    max_offload_tokens: int | None = None
     # Set on the save that first covers the whole prompt, so the scheduler
     # publishes the prompt's partial tail once rather than on every save.
     publish_partial_tail: bool = False
@@ -328,7 +315,10 @@ class ReqMeta:
 
         token_ids_start = tracker.num_saved_tokens
         chunk_boundary = cdiv(token_ids_start + 1, block_size) * block_size
-        num_tokens_to_save = input_token_len // block_size * block_size
+        save_token_len = input_token_len
+        if tracker.max_offload_tokens is not None:
+            save_token_len = min(save_token_len, tracker.max_offload_tokens)
+        num_tokens_to_save = save_token_len // block_size * block_size
         num_tokens_to_save = min(
             num_tokens_to_save,
             len(block_hashes) * hash_block_size // block_size * block_size,
@@ -339,6 +329,7 @@ class ReqMeta:
             and not tracker.partial_tail_sent
             and num_prompt_tokens is not None
             and 0 < num_prompt_tokens <= input_token_len
+            and tracker.max_offload_tokens != 0
         )
         skip_save = skip_save or (
             num_tokens_to_save < chunk_boundary and not publish_tail
@@ -390,6 +381,7 @@ class ReqMeta:
             prefill_end_tokens=tracker.prefill_end_tokens,
             completed_token_len=input_token_len,
             publish_partial_tail=publish_tail and not skip_save,
+            max_offload_tokens=tracker.max_offload_tokens,
         )
 
 

@@ -50,6 +50,9 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
     TritonExperts,
     TritonWNA16Experts,
 )
+from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
+    MoEPrepareAndFinalizeNoDPEPModular,
+)
 from vllm.model_executor.layers.fused_moe.utils import (
     masked_amax_scale,
     moe_kernel_quantize_input,
@@ -75,6 +78,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
     kFp8StaticTensorSym,
+    kInt8StaticTensorSym,
     quantize_weights,
 )
 from vllm.platforms import current_platform
@@ -88,6 +92,110 @@ DEVICE_TYPE = current_platform.device_type
 requires_deep_ep_v2 = pytest.mark.skipif(
     not has_deep_ep_v2(), reason="Requires DeepEP v2 (ElasticBuffer)"
 )
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="Requires XPU execution")
+def test_xpu_qwen3_5_shared_expert_decode(tmp_path):
+    """FP8 shared-expert B1 decode uses the native kernel and matches stock MoE."""
+    from transformers import Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
+
+    from vllm.config import ModelConfig
+    from vllm.distributed import (
+        cleanup_dist_env_and_memory,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExpertsFp8
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
+    from vllm.models.qwen3_5.xpu.model import Qwen3_5SparseMoeBlock
+    from vllm.models.qwen3_5.xpu.specialized_decode.hooks import (
+        initialize_specialized_decode,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    text_config = Qwen3_5MoeTextConfig(
+        hidden_size=128,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        num_experts=8,
+        num_experts_per_tok=2,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        head_dim=32,
+        vocab_size=128,
+        layer_types=["full_attention"],
+    )
+    Qwen3_5MoeConfig(text_config=text_config).save_pretrained(tmp_path)
+    config = VllmConfig(
+        additional_config={"decode_backend": "latency_specialized"},
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            dtype=torch.float16,
+            max_model_len=128,
+        ),
+        quant_config=Fp8Config(is_checkpoint_fp8_serialized=True),
+    )
+    try:
+        with set_current_vllm_config(config), set_default_torch_dtype(torch.float16):
+            init_distributed_environment(
+                world_size=1,
+                rank=0,
+                local_rank=0,
+                backend=current_platform.dist_backend,
+                distributed_init_method=f"file://{tmp_path / 'distributed'}",
+            )
+            initialize_model_parallel(1, 1)
+            init_workspace_manager(torch.device(DEVICE_TYPE))
+            with torch.device(DEVICE_TYPE):
+                block = Qwen3_5SparseMoeBlock(config, prefix="model.layers.0.mlp")
+                torch.manual_seed(7)
+                with torch.no_grad():
+                    for name, param in block.named_parameters():
+                        if "scale" in name:
+                            param.fill_(0.0625)
+                        else:
+                            values = torch.randn(param.shape, dtype=torch.float32)
+                            if param.dtype != torch.float8_e4m3fn:
+                                values *= 0.0625
+                            param.copy_(values.to(param.dtype))
+                for layer in block.modules():
+                    method = getattr(layer, "quant_method", None)
+                    if method is not None:
+                        method.process_weights_after_loading(layer)
+                kernel = block.experts.routed_experts.quant_method.moe_kernel
+                assert kernel is not None
+                experts = kernel.fused_experts
+                assert isinstance(experts, XPUExpertsFp8)
+                provider = experts.fused_moe_impl
+                assert provider is not None
+                initialize_specialized_decode(block)
+                assert block._decode is not None
+                block._decode.runtime.prepare_capture(1, 1)
+                x = torch.randn(1, 128, dtype=torch.float16)
+            with set_forward_context(None, config), torch.inference_mode():
+                expected = Qwen3NextSparseMoeBlock.forward(block, x)
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CPU]
+                ) as profiler:
+                    actual = block(x)
+            assert experts.fused_moe_impl is provider
+            assert (
+                sum(
+                    event.count
+                    for event in profiler.key_averages()
+                    if event.key == "_xpu_C::moe_shared_fused_decode_interface"
+                )
+                == 1
+            )
+            torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+    finally:
+        reset_workspace_manager()
+        cleanup_dist_env_and_memory()
 
 
 def test_triton_moe_launcher_passes_scalar_scale_as_pointer(monkeypatch) -> None:
@@ -259,7 +367,7 @@ def iterative_moe(
         else:
             final_hidden_states = final_hidden_states + current_hidden_states
 
-    return final_hidden_states.view(orig_shape)  # type: ignore
+    return final_hidden_states.view(orig_shape)
 
 
 NUM_EXPERTS = [8, 64, 192]
@@ -629,8 +737,8 @@ def test_host_resident_weights_take_sorted_path(
     """At small batch the naive path reads an expert once per (token, expert)
     pair. Weights read from host memory in place (UVA offloading) must take
     the sorted path instead, with the same output."""
+    from vllm.platforms import current_platform
     from vllm.utils.platform_utils import is_uva_available
-    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
     if host_resident and not is_uva_available():
         pytest.skip("needs UVA")
@@ -642,8 +750,8 @@ def test_host_resident_weights_take_sorted_path(
     w2 = torch.randn((e, k, n), dtype=dtype) / 8
     score = torch.randn((m, e), device="cuda", dtype=dtype)
     if host_resident:
-        w1_dev = get_accelerator_view_from_cpu_tensor(w1.pin_memory())
-        w2_dev = get_accelerator_view_from_cpu_tensor(w2.pin_memory())
+        w1_dev = current_platform.get_accelerator_view_from_cpu_tensor(w1.pin_memory())
+        w2_dev = current_platform.get_accelerator_view_from_cpu_tensor(w2.pin_memory())
         w1_dev._vllm_is_uva_offloaded = True
         w2_dev._vllm_is_uva_offloaded = True
     else:
@@ -679,7 +787,46 @@ def test_host_resident_weights_take_sorted_path(
         ref = torch_moe(a, w1.cuda(), w2.cuda(), score, topk)
     assert ref.abs().mean() > 0.1
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
-    assert bool(aligned) == host_resident
+    expected_aligned = host_resident or (current_platform.is_integrated_gpu() and m > 1)
+    assert bool(aligned) == expected_aligned
+
+
+@pytest.mark.parametrize("m", [1, 2, 4, 8])
+@pytest.mark.parametrize("is_integrated", [False, True])
+def test_integrated_gpu_expert_assignment(
+    m: int, is_integrated: bool, monkeypatch, workspace_init
+):
+    """Integrated GPUs (such as GB10 / DGX Spark) take the naive path only
+    at batch 1 to avoid repeated weight reads over unified memory.
+    Discrete GPUs preserve the heuristic threshold."""
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(
+        current_platform, "is_integrated_gpu", lambda device_id=0: is_integrated
+    )
+    aligned: list[int] = []
+    align = fused_moe_module.moe_align_block_size
+
+    def counting_align(*args, **kwargs):
+        aligned.append(1)
+        return align(*args, **kwargs)
+
+    monkeypatch.setattr(fused_moe_module, "moe_align_block_size", counting_align)
+
+    set_random_seed(7)
+    e, n, k, topk, dtype = 128, 256, 128, 8, torch.bfloat16
+    a = torch.randn((m, k), device="cuda", dtype=dtype)
+    w1 = torch.randn((e, 2 * n, k), device="cuda", dtype=dtype) / 8
+    w2 = torch.randn((e, k, n), device="cuda", dtype=dtype) / 8
+    score = torch.randn((m, e), device="cuda", dtype=dtype)
+
+    with set_current_vllm_config(vllm_config):
+        out = fused_moe(a, w1, w2, score, topk, renormalize=False)
+        ref = torch_moe(a, w1, w2, score, topk)
+
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+    expected_aligned = (m > 1) if is_integrated else (m * topk * 4 > e)
+    assert bool(aligned) == expected_aligned
 
 
 @pytest.mark.parametrize("m,n,k", FUSED_MOE_MNK_FACTORS_SMALL_M)
@@ -1612,11 +1759,11 @@ def test_fused_marlin_moe_non_gated(
     torch.testing.assert_close(marlin_output, torch_output, atol=1e-1, rtol=0)
 
 
-def _make_humming_indexed_experts(activation: MoEActivation):
+def _make_humming_experts(
+    activation: MoEActivation, experts_cls_name: str = "HummingIndexedExperts"
+):
     pytest.importorskip("humming")
-    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
-        HummingIndexedExperts,
-    )
+    from vllm.model_executor.layers.fused_moe.experts import fused_humming_moe
     from vllm.model_executor.layers.quantization.utils import humming as humming_utils
     from vllm.utils import humming
 
@@ -1649,16 +1796,17 @@ def _make_humming_indexed_experts(activation: MoEActivation):
             stack_size=stack_size,
         )
         for tensor_name, attrs in tensor_attrs.items():
+            shape, dtype = attrs["shape"], attrs["dtype"]
+            if dtype == torch.uint8:
+                # Random FP4 codes (all finite) make every expert distinct.
+                value = torch.randint(256, shape, dtype=dtype, device="cuda")
+            else:
+                # Small group scales keep the activations O(1).
+                fill = 2**-6 if dtype == torch.float8_e4m3fn else 1
+                value = torch.full(shape, fill, dtype=dtype, device="cuda")
             layer.register_parameter(
                 f"{sublayer_name}_{tensor_name}",
-                Parameter(
-                    torch.ones(
-                        attrs["shape"],
-                        dtype=attrs["dtype"],
-                        device="cuda",
-                    ),
-                    requires_grad=False,
-                ),
+                Parameter(value, requires_grad=False),
             )
 
     humming_utils.convert_to_humming_moe_kernel_format(
@@ -1671,7 +1819,7 @@ def _make_humming_indexed_experts(activation: MoEActivation):
     layer.hidden_size = hidden_size
     layer.intermediate_size_per_partition = intermediate_size
     quant_config = humming_utils.get_humming_moe_quant_config(layer)
-    experts = HummingIndexedExperts(
+    experts = getattr(fused_humming_moe, experts_cls_name)(
         moe_config=moe_config,
         quant_config=quant_config,
     )
@@ -1898,6 +2046,7 @@ def test_humming_grouped_apply_forwards_valid_prefix(
             )
         ),
         humming_forward=Mock(),
+        _uses_post_gemm2_hook=lambda _: False,
         compute_config_str="",
         w13_tuning_config_str="",
         w2_tuning_config_str="",
@@ -1968,6 +2117,7 @@ def test_batched_marlin_activation_uses_expert_token_counts(
         activation_config=ApplyMoEActivationConfig(
             clamp_limit=3.0, alpha=1.3, beta=0.5
         ),
+        _maybe_emulate_act_quant=lambda x: x,
     )
     hidden_states = torch.empty(2, 3, 4)
     expert_num_tokens = torch.tensor([1, 2], dtype=torch.int32)
@@ -2027,7 +2177,7 @@ def test_batched_marlin_activation_uses_expert_token_counts(
 def test_humming_gated_non_gated_shape_contract(activation: MoEActivation):
     from vllm.utils import humming
 
-    experts, layer = _make_humming_indexed_experts(activation)
+    experts, layer = _make_humming_experts(activation)
     moe_config = experts.moe_config
     top_k = moe_config.experts_per_token
     num_experts = moe_config.num_experts
@@ -2066,40 +2216,31 @@ def test_humming_gated_non_gated_shape_contract(activation: MoEActivation):
     assert batched_metas["quanted_gate_up_input"]["shape"][0] == num_experts * 17 * 2
 
 
-def test_humming_indexed_writes_supplied_output_buffer():
+def _apply_humming_experts(
+    experts,
+    layer,
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run `experts.apply` into a NaN-filled output buffer."""
     from vllm.forward_context import set_forward_context
 
-    activation = MoEActivation.SILU
-    experts, layer = _make_humming_indexed_experts(activation)
     moe_config = experts.moe_config
-    num_tokens = 1
-    top_k = moe_config.experts_per_token
-    hidden_size = moe_config.hidden_dim
-    num_experts = moe_config.num_experts
+    num_tokens, top_k = topk_ids.shape
     workspace13_shape, workspace2_shape, _ = experts.workspace_shapes(
         M=num_tokens,
         N=moe_config.intermediate_size,
-        K=hidden_size,
+        K=moe_config.hidden_dim,
         topk=top_k,
-        global_num_experts=num_experts,
-        local_num_experts=num_experts,
+        global_num_experts=moe_config.num_experts,
+        local_num_experts=moe_config.num_experts,
         expert_tokens_meta=None,
-        activation=activation,
+        activation=MoEActivation.SILU,
     )
-
-    device = torch.device("cuda")
-    dtype = layer.params_dtype
-    workspace13 = torch.empty(workspace13_shape, dtype=dtype, device=device)
-    workspace2 = torch.empty(workspace2_shape, dtype=dtype, device=device)
-    hidden_states = torch.ones((num_tokens, hidden_size), dtype=dtype, device=device)
+    dtype, device = hidden_states.dtype, hidden_states.device
     output = torch.full_like(hidden_states, torch.nan)
-    topk_weights = torch.full(
-        (num_tokens, top_k),
-        1 / top_k,
-        dtype=dtype,
-        device=device,
-    )
-    topk_ids = torch.arange(top_k, dtype=torch.int32, device=device).unsqueeze(0)
     with set_forward_context(None, vllm_config, num_tokens=num_tokens):
         experts.apply(
             output=output,
@@ -2108,18 +2249,82 @@ def test_humming_indexed_writes_supplied_output_buffer():
             w2=layer.w2_weight,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
-            activation=activation,
-            global_num_experts=num_experts,
-            expert_map=None,
+            activation=MoEActivation.SILU,
+            global_num_experts=moe_config.num_experts,
+            expert_map=expert_map,
             a1q_scale=None,
             a2_scale=None,
-            workspace13=workspace13,
-            workspace2=workspace2,
+            workspace13=torch.empty(workspace13_shape, dtype=dtype, device=device),
+            workspace2=torch.empty(workspace2_shape, dtype=dtype, device=device),
             expert_tokens_meta=None,
             apply_router_weight_on_input=False,
         )
+    return output
+
+
+def test_humming_indexed_writes_supplied_output_buffer():
+    experts, layer = _make_humming_experts(MoEActivation.SILU)
+    moe_config = experts.moe_config
+    top_k = moe_config.experts_per_token
+    hidden_states = torch.ones(
+        (1, moe_config.hidden_dim), dtype=layer.params_dtype, device="cuda"
+    )
+    topk_weights = torch.full(
+        (1, top_k), 1 / top_k, dtype=layer.params_dtype, device="cuda"
+    )
+    topk_ids = torch.arange(top_k, dtype=torch.int32, device="cuda").unsqueeze(0)
+
+    output = _apply_humming_experts(
+        experts, layer, hidden_states, topk_weights, topk_ids
+    )
 
     assert torch.isfinite(output).all()
+
+
+@pytest.mark.parametrize(
+    "experts_cls_name", ["HummingIndexedExperts", "HummingGroupedExperts"]
+)
+@pytest.mark.parametrize("use_expert_map", [False, True])
+def test_humming_post_gemm2_hook_matches_topk_reduce(
+    experts_cls_name: str, use_expert_map: bool
+):
+    """The hook gets unweighted rows that it can reduce to the stock output."""
+    set_random_seed(0)
+    experts, layer = _make_humming_experts(MoEActivation.SILU, experts_cls_name)
+    num_tokens, top_k = 37, experts.moe_config.experts_per_token
+    num_experts = experts.moe_config.num_experts
+    expert_map = None
+    if use_expert_map:
+        # Every other expert is remote.
+        expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device="cuda")
+        expert_map[::2] = torch.arange(num_experts // 2, dtype=torch.int32)
+    hidden_states = torch.randn(
+        num_tokens,
+        experts.moe_config.hidden_dim,
+        dtype=layer.params_dtype,
+        device="cuda",
+    )
+    topk_weights = torch.rand(num_tokens, top_k, device="cuda")
+    topk_ids = torch.rand(num_tokens, num_experts, device="cuda").argsort(dim=1)
+    topk_ids = topk_ids[:, :top_k].to(torch.int32)
+    args = (experts, layer, hidden_states, topk_weights, topk_ids, expert_map)
+
+    expected = _apply_humming_experts(*args)
+
+    def reduce_routes(unfinalized, output):
+        idx = unfinalized.expanded_idx_to_permuted_idx.long()
+        rows = unfinalized.gemm2_permuted[idx.clamp(min=0)].float()
+        weights = unfinalized.expert_weights.float() * (idx >= 0)
+        output.copy_((rows * weights.unsqueeze(-1)).sum(dim=1))
+
+    experts.post_gemm2_hook = reduce_routes
+    actual = _apply_humming_experts(*args)
+
+    assert torch.isfinite(expected).all()
+    # Humming's GEMMs differ by up to 1 bf16 ulp from run to run, so allow 2 ulp
+    # of the largest output; a misrouted row is off by the output's magnitude.
+    ulp = torch.finfo(layer.params_dtype).eps * expected.abs().max().item()
+    torch.testing.assert_close(actual, expected, atol=2 * ulp, rtol=0)
 
 
 @pytest.mark.parametrize("ep_size", [1, 2])
@@ -2513,6 +2718,8 @@ def test_deepep_v2_padded_scale_ignores_padding_tail():
     )
 
     prepare_finalize = object.__new__(DeepEPV2PrepareAndFinalize)
+    prepare_finalize.do_expand = False
+    prepare_finalize.do_cpu_sync = False
     prepare_finalize.defer_globalize = False
     prepare_finalize.rank_expert_offset = 0
     prepare_finalize.num_experts = 8
@@ -2525,13 +2732,16 @@ def test_deepep_v2_padded_scale_ignores_padding_tail():
     )
     # Per-rank prefix sums; the last entry is the received token count.
     psum_recv_per_rank = torch.tensor([3, m_valid], dtype=torch.int32, device="cuda")
+    handle = SimpleNamespace(
+        psum_num_recv_tokens_per_scaleup_rank=psum_recv_per_rank,
+    )
 
     x_q, scale, meta, topk_ids, _ = prepare_finalize._receiver(
         SimpleNamespace(event=None),
         expert_x,
         recv_topk_idx,
         recv_topk_weights,
-        psum_recv_per_rank,
+        handle,
         None,
         quant_config,
         False,
@@ -2850,3 +3060,98 @@ def test_unquantized_bf16_flashinfer_trtllm_backend(
 
     close = torch.isclose(trtllm_output, baseline_output, atol=1e-1, rtol=0.85)
     assert close.float().mean() > 0.925
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="requires CUDA or ROCm"
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("per_out_ch_quant", [False, True])
+@pytest.mark.parametrize("weight_on_input", [False, True])
+def test_static_int8_modular_matches_legacy(
+    workspace_init, dtype, per_out_ch_quant, weight_on_input
+):
+    """Match legacy static scales, bias and router order for both GEMMs."""
+    # TODO: Replace the legacy comparison with a high-precision torch reference
+    # that preserves static quantization and router-weight application order.
+    experts, hidden, tokens = 3, 128, 4
+    moe = make_dummy_moe_config(
+        num_experts=experts, hidden_dim=hidden, intermediate_size=hidden, in_dtype=dtype
+    )
+    rng = torch.Generator(device="cuda").manual_seed(7)
+
+    def weights(rows):
+        return torch.randint(
+            -3,
+            4,
+            (experts, rows, hidden),
+            generator=rng,
+            device="cuda",
+            dtype=torch.int8,
+        )
+
+    def scales(rows, low, high):
+        channels = rows if per_out_ch_quant else 1
+        return torch.linspace(low, high, experts * channels, device="cuda").reshape(
+            experts, channels, 1
+        )
+
+    w1, w2 = weights(2 * hidden), weights(hidden)
+    qc = FusedMoEQuantConfig.make(
+        torch.int8,
+        w1_scale=scales(2 * hidden, 0.002, 0.018),
+        w2_scale=scales(hidden, 0.003, 0.021),
+        a1_scale=torch.tensor(0.035, device="cuda"),
+        a2_scale=torch.tensor(0.02, device="cuda"),
+        w1_bias=torch.linspace(
+            -0.25, 0.25, experts * 2 * hidden, device="cuda"
+        ).reshape(experts, 2 * hidden),
+        w2_bias=torch.linspace(-0.125, 0.125, experts * hidden, device="cuda").reshape(
+            experts, hidden
+        ),
+        per_out_ch_quant=per_out_ch_quant,
+    )
+    kernel = mk.FusedMoEKernel(
+        MoEPrepareAndFinalizeNoDPEPModular(),
+        TritonExperts(moe, qc, activation_key=kInt8StaticTensorSym),
+    )
+    x = torch.randn((tokens, hidden), device="cuda", dtype=dtype, generator=rng)
+    ids = torch.tensor([[0], [2], [1], [2]], device="cuda", dtype=torch.int32)
+    router = torch.tensor([[0.0], [0.37], [0.9], [1.0]], device="cuda")
+
+    def modular(inputs, topk_weights, topk_ids):
+        return kernel.apply(
+            hidden_states=inputs,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=experts,
+            expert_map=None,
+            apply_router_weight_on_input=weight_on_input,
+        )
+
+    with set_current_vllm_config(VllmConfig()):
+        expected = fused_moe_module.fused_experts(
+            x,
+            w1,
+            w2,
+            router,
+            ids,
+            apply_router_weight_on_input=weight_on_input,
+            quant_config=qc,
+        )
+        actual = modular(x, router, ids)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        empty = modular(x[:0], router[:0], ids[:0])
+        assert empty.shape == (0, hidden)
+        assert empty.dtype == dtype
+
+        if dtype == torch.bfloat16 and per_out_ch_quant and weight_on_input:
+            torch.accelerator.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = modular(x, router, ids)
+            graph.replay()
+            torch.testing.assert_close(captured, actual, rtol=0, atol=0)

@@ -11,7 +11,6 @@ import pybase64
 import torch
 
 import vllm.envs as envs
-from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.audio import resample_audio_pyav
 from vllm.utils.import_utils import PlaceholderModule
@@ -20,7 +19,7 @@ from vllm.utils.mem_constants import MiB_bytes
 from vllm.utils.serial_utils import tensor2base64
 from vllm.utils.sparse_utils import (
     check_sparse_tensor_invariants_threadsafe,
-    check_torch_archive_size,
+    load_torch_payload,
     safe_to_dense,
 )
 
@@ -442,8 +441,9 @@ def load_audio_torchcodec(
 
     if mono and audio.ndim > 1:
         # Same reduction as load_audio_pyav, so both backends agree at the
-        # native sample rate, which is what AudioMediaIO requests.
-        audio = np.mean(audio, axis=0)
+        # native sample rate, which is what AudioMediaIO requests. The mean
+        # over a single channel is that channel, so skip the pass over it.
+        audio = audio[0] if audio.shape[0] == 1 else np.mean(audio, axis=0)
 
     return audio, out_sr
 
@@ -573,9 +573,19 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
     """
 
     def __init__(
-        self, *, decoded_budget: MediaDecodedBudget | None = None, **kwargs
+        self,
+        *,
+        decoded_budget: MediaDecodedBudget | None = None,
+        max_filesize_mb: int | float | None = None,
+        **kwargs,
     ) -> None:
-        super().__init__()
+        super().__init__(
+            max_filesize_mb=(
+                envs.VLLM_MAX_AUDIO_CLIP_FILESIZE_MB
+                if max_filesize_mb is None
+                else max_filesize_mb
+            )
+        )
         self.decoded_budget = decoded_budget
 
         # Allow per-server override of the audio decoding backend, e.g.:
@@ -597,18 +607,6 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
         # media loaders (e.g. custom implementations)
         # for flexible control.
         self.kwargs = kwargs
-
-    def get_max_bytes(self) -> int:
-        return int(envs.VLLM_MAX_AUDIO_CLIP_FILESIZE_MB * MiB_bytes)
-
-    def _validate_encoded_size(self, size: int) -> None:
-        max_bytes = self.get_max_bytes()
-        if size > max_bytes:
-            raise VLLMValidationError(
-                "Maximum file size exceeded",
-                parameter="audio_filesize_mb",
-                value=size / MiB_bytes,
-            )
 
     def load_bytes(self, data: bytes) -> tuple[npt.NDArray, float]:
         self._validate_encoded_size(len(data))
@@ -653,6 +651,7 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
                 audio = load_audio(
                     source,
                     sr=None,
+                    mono=False,
                     max_duration_s=envs.VLLM_MAX_AUDIO_DECODE_DURATION_S,
                     max_decode_bytes=reserved,
                     backend=self.audio_backend,
@@ -666,8 +665,14 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
                         "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES."
                     ) from exc
                 raise
+            # Count the PCM the decoder allocated, before reducing channels:
+            # a multi-channel clip peaks at the channel count times the mono
+            # waveform the caller receives.
             decoded_bytes = audio[0].nbytes
-            return audio
+            waveform, sample_rate = audio
+            if waveform.ndim > 1:
+                waveform = np.mean(waveform, axis=tuple(range(waveform.ndim - 1)))
+            return waveform, sample_rate
         finally:
             budget.settle(reserved, decoded_bytes)
 
@@ -676,13 +681,7 @@ class AudioMediaIO(MediaIO[tuple[npt.NDArray, float]]):
         media_type: str,
         data: str,
     ) -> tuple[npt.NDArray, float]:
-        max_encoded_chars = 4 * ((self.get_max_bytes() + 2) // 3)
-        if len(data) > max_encoded_chars:
-            raise VLLMValidationError(
-                "Maximum file size exceeded",
-                parameter="audio_filesize_mb",
-                value=(len(data) * 3 / 4) / MiB_bytes,
-            )
+        self._validate_base64_size(data)
         return self.load_bytes(pybase64.b64decode(data, validate=True))
 
     def load_file(self, filepath: Path) -> tuple[npt.NDArray, float]:
@@ -714,11 +713,7 @@ class AudioEmbeddingMediaIO(MediaIO[torch.Tensor]):
         super().__init__()
 
     def load_bytes(self, data: bytes) -> torch.Tensor:
-        check_torch_archive_size(data, parameter="audio_embeds")
-        buffer = BytesIO(data)
-        with check_sparse_tensor_invariants_threadsafe():
-            tensor = torch.load(buffer, weights_only=True)
-            return safe_to_dense(tensor, parameter="audio_embeds")
+        return load_torch_payload(data, parameter="audio_embeds")
 
     def load_base64(self, media_type: str, data: str) -> torch.Tensor:
         return self.load_bytes(pybase64.b64decode(data, validate=True))

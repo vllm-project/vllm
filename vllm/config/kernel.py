@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import asdict, fields
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, get_args
 
 from pydantic import Field, field_validator
 
-from vllm.config.utils import CompileFactors, config, get_compile_factors
+from vllm.config.utils import (
+    CompileFactors,
+    RuntimeDefault,
+    config,
+    get_compile_factors,
+)
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -125,7 +130,7 @@ class IrOpPriorityConfig:
         return cls(**kwargs)
 
 
-MoEBackend = Literal[
+InTreeMoEBackend = Literal[
     "auto",
     "triton",
     "batched_triton",
@@ -146,11 +151,31 @@ MoEBackend = Literal[
     "aiter_mega_moe",
     "aiter_triton_mxfp4_bf16",
     "aiter_triton_mxfp4_mxfp4",
+    "aiter_flydsl_mxfp4_bf16",
+    "aiter_triton_mxfp8_mxfp8",
     "flydsl",
     "hpc",
     "emulation",
     "rdna3",
+    "rdna3_int4_int8",
 ]
+# Out-of-tree platforms add names via `Platform.get_moe_backends`.
+MoEBackend = InTreeMoEBackend | str
+
+
+def validate_moe_backend(moe_backend: str) -> None:
+    """Reject names that neither vLLM nor the platform plugin provides."""
+    in_tree = get_args(InTreeMoEBackend)
+    if moe_backend in in_tree:
+        return
+    from vllm.platforms import current_platform
+
+    oot = current_platform.get_moe_backends()
+    if moe_backend not in oot:
+        raise ValueError(
+            f"Unknown moe_backend={moe_backend!r}. Expected one of {[*in_tree, *oot]}."
+        )
+
 
 FLASHINFER_MOE_EP_CUTEDSL = "flashinfer_moe_ep_cutedsl"
 FLASHINFER_MOE_EP_DEEP_GEMM = "flashinfer_moe_ep_mega_deep_gemm"
@@ -237,6 +262,26 @@ def bind_passthrough_all2all_backend(
         )
 
 
+def validate_deepep_v2_cpu_sync(
+    *,
+    do_cpu_sync: bool,
+    use_all2all: bool,
+    all2all_backend: str,
+    enforce_eager: bool,
+) -> None:
+    if (
+        do_cpu_sync
+        and use_all2all
+        and all2all_backend == "deepep_v2"
+        and not enforce_eager
+    ):
+        raise ValueError(
+            "KernelConfig.deepep_v2_do_cpu_sync requires eager execution because "
+            "DeepEP v2 CPU count synchronization cannot be CUDA graph captured. "
+            "Pass --enforce-eager."
+        )
+
+
 def validate_flashinfer_moe_ep_model(
     moe_backend: str, architectures: Iterable[str]
 ) -> None:
@@ -280,6 +325,70 @@ RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
 
 
 @config
+class AmdKernelsConfig:
+    """Routes that run `amd_kernels` (FlyDSL kernels for ROCm gfx950,
+    https://github.com/Inferact/amd-kernels) in place of the stock kernels.
+    Each model that uses the package declares its own routes; see
+    `vllm.model_executor.amd_kernels_routes`."""
+
+    enabled: bool = True
+    """Use `amd_kernels` where the package is installed, the platform is
+    gfx950 and the model has routes for the call's shapes."""
+
+    serving_transient_gib: float | None = Field(default=None, ge=0)
+    """Torch memory growth (GiB) the profile-based KV cache sizing (without the
+    extensible KV cache) keeps free for serving transients while routes are
+    on. None: the largest the models with routes on declare."""
+
+    disabled_routes: list[str] = Field(default_factory=list)
+    """Routes that keep the stock kernels, by name. A route whose prerequisite
+    is disabled is off too. Names of routes no loaded model declares are
+    ignored with a warning."""
+
+    indexer_max_ctx: int = 0
+    """DeepSeek-V4.1 `indexer` route: the longest row (compressed entries) the
+    kernel is sized for. 0 derives it from `max_model_len` and each layer's
+    compress ratio; a layer whose bound exceeds the kernel's limit stays on the
+    stock indexer."""
+
+    prefill_warmup: bool = True
+    """DeepSeek-V4.1: before CUDA graph capture, run every linear layer at each
+    AITER tuned-GEMM token bucket above the captured sizes plus a few
+    prefill-sized dummy steps, so that the kernel variants only prefill steps
+    select are built at startup instead of stalling every DP rank while
+    serving."""
+
+    @field_validator("disabled_routes", mode="before")
+    @classmethod
+    def _split_disabled_routes(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [r.strip() for r in value.split(",") if r.strip()]
+        return value
+
+    def compile_factors(self) -> CompileFactors:
+        """The routes decide which kernels the compiled graphs call, and so does
+        the installed `amd_kernels` revision."""
+        factors = get_compile_factors(
+            self, {"disabled_routes", "prefill_warmup", "serving_transient_gib"}
+        )
+        factors["disabled_routes"] = sorted(set(self.disabled_routes))
+        factors["amd_kernels"] = _amd_kernels_version() if self.enabled else None
+        return factors
+
+
+def _amd_kernels_version() -> str | None:
+    import importlib.metadata
+    import importlib.util
+
+    if importlib.util.find_spec("amd_kernels") is None:
+        return None
+    try:
+        return importlib.metadata.version("amd-kernels")
+    except importlib.metadata.PackageNotFoundError:
+        return "unversioned"
+
+
+@config
 class KernelConfig:
     """Configuration for kernel selection and warmup behavior."""
 
@@ -292,7 +401,7 @@ class KernelConfig:
     v0.34.0. Kernels will be selected by the platform, as for other custom ops.
     """
 
-    enable_flashinfer_autotune: bool = None  # type: ignore[assignment]
+    enable_flashinfer_autotune: bool = RuntimeDefault()
     """Benchmark FlashInfer kernel implementations during warmup and use the
     fastest. Enabled by default except at `-O0`; disable for faster startup."""
 
@@ -320,37 +429,48 @@ class KernelConfig:
     enable_jit_warmup: bool = True
     """If True, run JIT compile warmup during kernel warmup."""
 
-    monokernel: bool = False
-    """If True, run the eligible layers of decode steps on the model's
-    MonoKernel: a persistent kernel that runs most or all of one decoder layer
-    in a single launch (DeepSeek-V4.1 on MI355X, DeepSeek-V4-Pro at TP8 on
-    MI355X; Muse Spark MXFP4 on MI355X with tensor parallel size 8, expert
-    parallelism and a 7-token DSpark draft, for speculative verify steps of 1-16
-    requests, with bf16 MoE activations instead of the checkpoint's MXFP4). A
-    deployment that cannot run it is refused at startup.
+    deepep_v2_do_expand: bool = False
+    """Expand DeepEP v2 dispatch into one row per token/expert pair."""
 
-    Same switch as `--additional-config '{"decode_backend":
-    "latency_specialized"}'`, the specialized decode of RFC #60904: setting
-    either one enables the model's specialized decode, whichever it reads."""
+    deepep_v2_do_cpu_sync: bool = False
+    """Wait for DeepEP v2 receive counts to reduce unused capacity.
+
+    Requires eager execution; CPU count polling cannot be CUDA graph captured.
+    """
+
+    monokernel: bool = False
+    """If True, run decode steps on the model's specialized decode (RFC #60904),
+    e.g. a persistent kernel covering most or all of a decoder layer. Equivalent
+    to `--additional-config '{"decode_backend": "latency_specialized"}'`. Which
+    models, hardware and parallel layouts support it is model-specific; an
+    unsupported deployment is refused at startup."""
+
+    amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
+    """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see
+    `AmdKernelsConfig`."""
 
     moe_backend: MoEBackend = "auto"
-    """Backend for MoE expert computation kernels. Available options:
+    """Backend for MoE expert computation kernels. Out-of-tree platforms can
+    add names to the in-tree options:
 
     - "auto": Automatically select the best backend based on model and hardware
     - "triton": Use Triton-based fused MoE kernels
     - "batched_triton": Use batched Triton experts (moe_mmk) on the batched
       activation format ([E_local, max_num_tokens, K])
     - "deep_gemm": Use DeepGEMM kernels (FP8 block-quantized only)
-    - "deep_gemm_mega_moe": Use DeepGEMM mega MoE kernels
+    - "deep_gemm_mega_moe": Use DeepGEMM mega MoE kernels with MXFP4, MXFP8,
+      NVFP4 or BF16 experts on SM100, or MXFP4 or 128x128 block-FP8 on SM90
     - "cutlass": Use vLLM CUTLASS kernels
     - "flashinfer_trtllm": Use FlashInfer with TRTLLM-GEN kernels
     - "flashinfer_cutlass": Use FlashInfer with CUTLASS kernels
-    - "flashinfer_cutedsl": Use FlashInfer with CuteDSL kernels (FP4 only)
+    - "flashinfer_cutedsl": Use FlashInfer with CuteDSL kernels (NVFP4, and
+      MXFP8 with `--all2all-backend deepep_low_latency` or `nixl_ep`, on
+      Blackwell; unquantized bf16/fp16 on Hopper)
     - "flashinfer_moe_ep_cutedsl": Use FlashInfer's CuTeDSL MoE-EP
       mega-kernel with NVFP4 or MXFP4 weights on Blackwell (SM100/SM103,
       where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
       where MXFP4 runs with MXFP8 activations), or with block-FP8 (128x128)
-      weights on Hopper; requires expert parallelism and NVSHMEM
+      or MXFP4 weights on Hopper; requires expert parallelism and NVSHMEM
     - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
       (RTX Pro 6000 / DGX Spark)
     - "b12x": Use b12x FP4 MoE kernels on SM12x
@@ -369,8 +489,16 @@ class KernelConfig:
       (moe_gemm_a16w4) MoE kernel (ROCm gfx942/gfx950/gfx1250)
     - "aiter_triton_mxfp4_mxfp4": Use the AITER Triton/Gluon MXFP4 W4A4
       (moe_gemm_a4w4) MoE kernel (ROCm gfx1250)
+    - "aiter_flydsl_mxfp4_bf16": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
+      (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
+    - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
+      (moe_gemm_a8w8) MoE kernel (ROCm gfx942)
     - "flydsl": Use AMD FlyDSL kernels (ROCm only)
     - "rdna3": Use the fused RDNA3 W4A16 HIP kernel (ROCm gfx1100 only)
+    - "rdna3_int4_int8": Int4 MoE decode with int8 activations per 32 values
+      on RDNA3/RDNA3.5 (ROCm gfx11) for up to 64 tokens, Triton WNA16
+      otherwise; auto-selected for `quantization_config.moe.activation`
+      `int8_per_group_32`
     - "hpc": Use HPC kernels (FP8 and Hopper only)
     - "emulation": use BF16/FP16 GEMM, dequantizing weights and
                    running QDQ on activations.
@@ -384,10 +512,12 @@ class KernelConfig:
     """
 
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = "auto"
-    """Backend for the DSA sparse indexer decode top-k kernel. Available options:
+    """Backend for the DSA sparse indexer top-k kernel. Available options:
 
-    - "auto": The pre-existing chain (cooperative -> persistent -> per_row)
-      on CUDA and per_row on ROCm; the other backends are opt-in
+    - "auto": Decode uses the pre-existing chain (cooperative -> persistent ->
+      per_row) on CUDA and per_row on ROCm; prefill ranks BF16 logits with
+      DeepSelect on SM100a/SM103a (except under VLLM_BATCH_INVARIANT) and uses
+      top_k_per_row_prefill elsewhere. The other backends are opt-in
     - "deep_select": Use DeepSelect kernels (SM100a/SM103a only)
     - "cooperative": Use vLLM's cooperative_topk kernel
     - "persistent": Use vLLM's persistent_topk kernel (CUDA and ROCm)
@@ -485,6 +615,12 @@ class KernelConfig:
             return value.lower().replace("-", "_")
         return value
 
+    @field_validator("moe_backend")
+    @classmethod
+    def _validate_moe_backend(cls, value: str) -> str:
+        validate_moe_backend(value)
+        return value
+
     @field_validator("linear_backend", mode="before")
     @classmethod
     def _normalize_linear_backend(cls, value: Any) -> Any:
@@ -506,7 +642,7 @@ class KernelConfig:
             return value.lower().replace("-", "_")
         return value
 
-    def compile_factors(self) -> CompileFactors:
+    def compile_factors(self, *, include_ir_impls: bool = True) -> CompileFactors:
         """Produces a hash unique to the pass configuration.
         Any new fields that affect compilation should be added to the hash.
         Any future fields that don't affect compilation should be excluded.
@@ -521,28 +657,29 @@ class KernelConfig:
         }
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
-        return get_compile_factors(self, ignored_factors)
-
-    @field_validator(
-        "enable_flashinfer_autotune",
-        "enable_cutedsl_warmup",
-        "enable_jit_warmup",
-        mode="wrap",
-    )
-    @classmethod
-    def _skip_none_validation(cls, value: Any, handler: Callable) -> Any:
-        """Skip validation if the value is `None` when initialization is delayed."""
-        if value is None:
-            return value
-        return handler(value)
+        if include_ir_impls:
+            return get_compile_factors(self, ignored_factors)
+        # Eager dispatch depends on provider priority, but has no compiled
+        # artifact to invalidate when the provider source changes.
+        factors = get_compile_factors(self, ignored_factors | {"ir_op_priority"})
+        factors["ir_op_priority"] = get_compile_factors(self.ir_op_priority, set())
+        return factors
 
     def set_platform_defaults(self, vllm_config: "VllmConfig") -> None:
         """Set platform-specific defaults for the kernel config."""
         from vllm.platforms import current_platform
 
+        # `EngineArgs` assigns the field after construction.
+        validate_moe_backend(self.moe_backend)
         if vllm_config.model_config is not None:
             validate_flashinfer_moe_ep_model(
                 self.moe_backend, vllm_config.model_config.architectures
+            )
+            validate_deepep_v2_cpu_sync(
+                do_cpu_sync=self.deepep_v2_do_cpu_sync,
+                use_all2all=vllm_config.parallel_config.use_all2all,
+                all2all_backend=vllm_config.parallel_config.all2all_backend,
+                enforce_eager=vllm_config.model_config.enforce_eager,
             )
         bind_passthrough_all2all_backend(self.moe_backend, vllm_config.parallel_config)
 

@@ -27,9 +27,13 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 if TYPE_CHECKING:
+    from vllm.distributed.aux_output_connector.connector import (
+        AuxOutputConnectorMetadata,
+    )
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 else:
+    AuxOutputConnectorMetadata = object
     SchedulerOutput = object
     GrammarOutput = object
     AsyncModelRunnerOutput = object
@@ -111,6 +115,10 @@ class WorkerBase:
         """Get specifications for KV cache implementation."""
         raise NotImplementedError
 
+    def set_mamba_block_size(self, mamba_block_size: int) -> None:
+        """Assign the Mamba block size resolved by the core."""
+        self.vllm_config.cache_config.mamba_block_size = mamba_block_size
+
     def get_supported_kv_cache_layouts(self) -> list[str]:
         """Layout names every attention backend supports, most preferred first."""
         backends = get_current_attn_backends(self.vllm_config)
@@ -152,6 +160,27 @@ class WorkerBase:
         """Basic health check (override for device-specific checks)."""
         return
 
+    def next_kv_transfer_poll_time(self) -> float | None:
+        """When `poll_kv_transfers()` is next due between RPCs
+        (`time.monotonic()`), or None if it isn't needed."""
+        return None
+
+    def poll_kv_transfers(self) -> None:
+        """Collect finished KV transfers for the next model output."""
+        return
+
+    def probe_forward(self) -> str | None:
+        """Readiness probe for `/health_generate`: run a dummy forward pass and
+        wait for it to complete on the device.
+
+        Returns:
+            None if the probe passed, else the error. Errors are returned, not
+            raised, so the executor reads every worker's reply and its reply
+            queues stay in step.
+
+        """
+        return f"{type(self).__name__} does not implement probe_forward"
+
     def notify_kv_cache_ready(self) -> None:
         """Finish startup device work before notifying the worker connector."""
         if has_kv_transfer_group():
@@ -174,6 +203,11 @@ class WorkerBase:
         reset_fn = getattr(self.model_runner, "reset_mm_cache", None)
         if callable(reset_fn):
             reset_fn()
+
+    def flush_aux_output(self, metadata: AuxOutputConnectorMetadata) -> None:
+        connector = getattr(self.model_runner, "aux_output_connector", None)
+        if connector is not None:
+            connector.begin_step(metadata)
 
     def release_late_interaction_query_cache(self, query_keys: list[str]) -> None:
         release_fn = getattr(
@@ -382,19 +416,19 @@ class WorkerWrapperBase:
         kv_cache_config = kv_cache_configs[self.global_rank]
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
-            self.worker.initialize_from_config(kv_cache_config)  # type: ignore
+            self.worker.initialize_from_config(kv_cache_config)
 
     def extend_kv_cache(self, num_blocks: int) -> None:
         # The KV connector created here reads the current config.
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
-            self.worker.extend_kv_cache(num_blocks)  # type: ignore
+            self.worker.extend_kv_cache(num_blocks)
 
     def init_device(self):
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
             # To make vLLM config available during device initialization
-            self.worker.init_device()  # type: ignore
+            self.worker.init_device()
             hook = getattr(self._worker_extension_cls, "init_worker_extension", None)
             if callable(hook):
                 hook(self.worker)

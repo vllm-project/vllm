@@ -6,7 +6,8 @@ the real per-layer shapes, TP4, with random weights (no checkpoint): layers
 handshake. Engines load dummy weights, so vLLM's real MXFP4 / AITER post-load
 path runs; every rank then overwrites them in place at sensible scales,
 distinct per layer and per TP shard, the experts generated in the checkpoint's
-MXFP4 format and converted by that same path.
+MXFP4 format and converted by that same path. Native's experts run as the
+FP32 A16W4 reference (`_reference.py`) on those weights, routed natively.
 
 - layer: each sparse `MiniMaxM3DecoderLayer`'s FFN half (seam all-reduce and
   residual, post-attention norm, MoE) on captured decode-step inputs, native
@@ -16,7 +17,9 @@ MXFP4 format and converted by that same path.
   native eager;
 - fail-stop: a late rank fault under FULL graphs returns no token."""
 
+import tempfile
 import zlib
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -119,9 +122,10 @@ def model_dir(tmp_path_factory):
 
 
 @torch.no_grad()
-def _randomize(worker):
+def _randomize(worker, reference=False):
     """Weights at unit-activation scales; TP shards seeded per rank, replicated
-    tensors (norms, router, bias) alike on every rank."""
+    tensors (norms, router, bias) alike on every rank. `reference`: the sparse
+    layers' experts then run as the FP32 A16W4 reference on those weights."""
     from vllm.distributed import get_tensor_model_parallel_rank
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
@@ -131,6 +135,7 @@ def _randomize(worker):
 
     rank = get_tensor_model_parallel_rank()
     model = worker.model_runner.get_model()
+    worker._expert_codes = {}
 
     def generator(name, sharded=True):
         key = f"{SEED}/{name}/{rank if sharded else 0}"
@@ -166,26 +171,58 @@ def _randomize(worker):
             )
         experts = moe.experts.routed_experts
         g = generator(f"experts.{layer.layer_id}")
-        new = {}
+        codes = {}
         for key in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
-            dst = getattr(experts, key)
             # e8m0 2^-9..2^-7: unit gate/up pre-activations, MoE outputs on the
-            # residual's scale (native's BF16 atomic sums round to its size)
+            # residual's scale
             lo, hi = (118, 121) if "scale" in key else (0, 256)
-            new[key] = torch.nn.Parameter(
-                torch.randint(
-                    lo, hi, dst.shape, dtype=torch.uint8, device="cuda", generator=g
-                ),
-                requires_grad=False,
+            shape = getattr(experts, key).shape
+            codes[key] = torch.randint(
+                lo, hi, shape, dtype=torch.uint8, device="cuda", generator=g
             )
         converted = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
             mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
             layer=torch.nn.Module(),
-            **new,
+            **{
+                key: torch.nn.Parameter(t.clone(), requires_grad=False)
+                for key, t in codes.items()
+            },
         )
-        for key, src in zip(new, converted):
+        for key, src in zip(codes, converted):
             getattr(experts, key).view(torch.uint8).copy_(src.view(torch.uint8))
+        if reference:
+            worker._expert_codes[experts.w13_weight.data_ptr()] = SimpleNamespace(
+                w13=codes["w13_weight"],
+                w2=codes["w2_weight"],
+                s13=codes["w13_weight_scale"],
+                s2=codes["w2_weight_scale"],
+            )
+            kernel = experts.quant_method.moe_kernel.impl.fused_experts
+            kernel.apply = partial(_reference_apply, worker._expert_codes)
     torch.accelerator.synchronize()
+
+
+def _reference_apply(
+    codes,
+    output,
+    hidden_states,
+    w1,
+    w2,
+    topk_weights,
+    topk_ids,
+    expert_map,
+    apply_router_weight_on_input,
+    **_,
+):
+    """`FusedMoEExpertsModular.apply` as the FP32 A16W4 reference, routed by
+    the layer's own router (the fused shared expert included)."""
+    from tests.models.minimax_m3.amd_specialized_decode._reference import (
+        reference_experts,
+    )
+
+    assert expert_map is None and not apply_router_weight_on_input
+    raw = codes[w1.data_ptr()]
+    output.copy_(reference_experts(hidden_states, raw, topk_ids, topk_weights))
 
 
 def _requests():
@@ -320,7 +357,9 @@ def _replay(worker):
     return results, failed
 
 
-def _engine(vllm_runner, model_dir, mono, graphs=False, **extra):
+def _engine(
+    vllm_runner, model_dir, mono, graphs=False, enable_prefix_caching=False, **extra
+):
     return vllm_runner(
         model_dir,
         load_format="dummy",
@@ -338,7 +377,7 @@ def _engine(vllm_runner, model_dir, mono, graphs=False, **extra):
         },
         enforce_eager=not graphs,
         compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY" if graphs else "NONE"},
-        enable_prefix_caching=False,
+        enable_prefix_caching=enable_prefix_caching,
         enable_trace_replay=True,
         max_logprobs=-1,
         gpu_memory_utilization=0.1,
@@ -366,9 +405,10 @@ def no_gpu_coredump():
 
 @pytest.fixture(scope="module")
 def native(vllm_runner, model_dir):
-    """Native eager: the reference logprobs and the layer replays."""
+    """Native eager with the reference experts: the reference logprobs and the
+    layer replays."""
     with _engine(vllm_runner, model_dir, mono=False) as runner:
-        runner.llm.collective_rpc(_randomize)
+        runner.llm.collective_rpc(_randomize, args=(True,))
         logprobs = _decode(runner.llm, capture=True)
         layers = runner.llm.collective_rpc(_replay)
     return SimpleNamespace(logprobs=logprobs, layers=layers)
@@ -400,6 +440,217 @@ def _reset_state(worker):
     return executor.resets, executor.health().failed
 
 
+@pytest.mark.parametrize(
+    "connector, children, accepted",
+    [
+        ("UMBPStoreConnector", None, True),
+        ("ExampleConnector", None, False),
+        ("MultiConnector", ["UMBPStoreConnector"], True),
+        ("MultiConnector", ["UMBPStoreConnector", "ExampleConnector"], False),
+        ("MultiConnector", [], False),
+    ],
+)
+def test_monokernel_accepts_only_canonical_kv_connectors(
+    model_dir, connector, children, accepted
+):
+    from vllm.config import KVTransferConfig
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.models.minimax_m3.amd.specialized_decode.runtime.spec import (
+        specialized_decode_config,
+    )
+
+    extra = {}
+    if children is not None:
+        extra["connectors"] = [
+            {"kv_connector": child, "kv_role": "kv_both"} for child in children
+        ]
+    config = EngineArgs(
+        model=model_dir,
+        skip_tokenizer_init=True,
+        tensor_parallel_size=4,
+        kv_cache_dtype="fp8",
+        block_size=128,
+        attention_config={"indexer_kv_dtype": "fp8"},
+        monokernel=True,
+        moe_backend="aiter",
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=connector,
+            kv_role="kv_both",
+            kv_connector_extra_config=extra,
+        ),
+    ).create_engine_config()
+    if accepted:
+        decode = specialized_decode_config(config)
+        assert decode is not None and decode.last_layer == LAYERS - 1
+    else:
+        with pytest.raises(ValueError, match="KV connector with noncanonical KV"):
+            specialized_decode_config(config)
+
+
+def _mono_coverage(worker):
+    decode = worker.model_runner.model_state.backbone.specialized_decode
+    return decode.mono_steps, decode.health().failed
+
+
+def _whole_layer_decode_active(worker):
+    from vllm.models.minimax_m3.amd.model import MiniMaxM3Model
+
+    backbone = next(
+        m for m in worker.get_model().modules() if isinstance(m, MiniMaxM3Model)
+    )
+    mono = backbone._mono
+    return (
+        mono is not None
+        and mono._enabled
+        and mono._runner is not None
+        and mono._slots_verified
+    )
+
+
+@pytest.fixture
+def umbp_lookup_dir():
+    """Keep AF_UNIX paths short regardless of CI's TMPDIR or pytest basetemp."""
+    with tempfile.TemporaryDirectory(prefix="umbp-", dir="/tmp") as directory:
+        yield directory
+
+
+def test_m31_umbp_restore_keeps_whole_layer_decode(
+    vllm_runner, monkeypatch, umbp_lookup_dir
+):
+    """M3.1 keeps its whole-layer runner after an external prefix restore."""
+    from tests.models.utils import check_logprobs_close
+    from tests.v1.kv_connector.umbp_integration.test_mori_token_e2e import (
+        _external_tokens,
+        _reset_gpu_prefix_cache,
+    )
+    from vllm import SamplingParams
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "0")
+    with vllm_runner(
+        "MiniMaxAI/MiniMax-M3.1-Flash",
+        skip_tokenizer_init=True,
+        tensor_parallel_size=4,
+        quantization_config={"moe": "mxfp4"},
+        kernel_config={"moe_backend": "aiter", "monokernel": True},
+        kv_cache_dtype="fp8",
+        block_size=128,
+        attention_backend="ROCM_AITER_FA",
+        attention_config={"indexer_kv_dtype": "fp8"},
+        enforce_eager=True,
+        disable_hybrid_kv_cache_manager=True,
+        enable_prefix_caching=True,
+        disable_log_stats=False,
+        language_model_only=True,
+        max_model_len=4096,
+        max_num_seqs=1,
+        kv_transfer_config={
+            "kv_connector": "UMBPStoreConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "mode": "embedded",
+                "capacity_bytes": 1 << 30,
+                "lookup_dir": umbp_lookup_dir,
+                "dram_prefault": False,
+                "load_async": True,
+            },
+        },
+    ) as runner:
+        llm = runner.llm
+        prompt = {"prompt_token_ids": [1 + (i * 37) % (VOCAB - 1) for i in range(2307)]}
+        params = SamplingParams(
+            temperature=0,
+            max_tokens=STEPS,
+            logprobs=5,
+            detokenize=False,
+            ignore_eos=True,
+        )
+        expected = llm.generate(prompt, params, use_tqdm=False)
+        assert all(llm.collective_rpc(_whole_layer_decode_active))
+        _reset_gpu_prefix_cache(llm)
+        before = _external_tokens(llm)
+        restored = llm.generate(prompt, params, use_tqdm=False)
+        assert _external_tokens(llm) - before == 2304
+        assert restored[0].num_cached_tokens == 2304
+        assert all(llm.collective_rpc(_whole_layer_decode_active))
+        check_logprobs_close(
+            outputs_0_lst=[
+                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in expected
+            ],
+            outputs_1_lst=[
+                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in restored
+            ],
+            name_0="M3.1 recompute",
+            name_1="M3.1 UMBP restore",
+            always_check_logprobs=True,
+        )
+
+
+@pytest.mark.parametrize("graphs", [False, True], ids=["eager", "full_graphs"])
+def test_umbp_restore_keeps_monokernel(vllm_runner, model_dir, umbp_lookup_dir, graphs):
+    """Restore attention and indexer KV, then decode through the fused FFN."""
+    from tests.models.utils import check_logprobs_close
+    from tests.v1.kv_connector.umbp_integration.test_mori_token_e2e import (
+        _external_tokens,
+        _reset_gpu_prefix_cache,
+    )
+    from vllm import SamplingParams
+    from vllm.config import KVTransferConfig
+
+    with _engine(
+        vllm_runner,
+        model_dir,
+        mono=True,
+        graphs=graphs,
+        enable_prefix_caching=True,
+        disable_log_stats=False,
+        max_model_len=4096,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="UMBPStoreConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "mode": "embedded",
+                "capacity_bytes": 1 << 30,
+                "lookup_dir": umbp_lookup_dir,
+                "dram_prefault": False,
+                "load_async": True,
+            },
+        ),
+    ) as runner:
+        llm = runner.llm
+        llm.collective_rpc(_randomize)
+        prompt = {"prompt_token_ids": [1 + (i * 37) % (VOCAB - 1) for i in range(2307)]}
+        params = SamplingParams(
+            temperature=0,
+            max_tokens=STEPS,
+            logprobs=5,
+            detokenize=False,
+            ignore_eos=True,
+        )
+        llm.generate(prompt, params, use_tqdm=False)
+        expected = llm.generate(prompt, params, use_tqdm=False)
+        assert expected[0].num_cached_tokens == 2304
+        _reset_gpu_prefix_cache(llm)
+        before = _external_tokens(llm)
+        restored = llm.generate(prompt, params, use_tqdm=False)
+        assert _external_tokens(llm) - before == 2304
+        assert restored[0].num_cached_tokens == 2304
+        assert all(
+            steps > 0 and not failed
+            for steps, failed in llm.collective_rpc(_mono_coverage)
+        )
+        check_logprobs_close(
+            outputs_0_lst=[
+                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in expected
+            ],
+            outputs_1_lst=[
+                (o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in restored
+            ],
+            name_0="GPU prefix hit",
+            name_1="UMBP restore",
+            always_check_logprobs=True,
+        )
+
+
 @pytest.mark.parametrize("graphs", [False, True], ids=["eager", "full_graphs"])
 def test_model_matches_native(vllm_runner, model_dir, native, graphs):
     """Teacher-forced decode with --monokernel against native eager. Under
@@ -421,8 +672,8 @@ def test_model_matches_native(vllm_runner, model_dir, native, graphs):
     cos, rows = _logit_errors(logprobs, native.logprobs)
     close = (rows < 3e-2).float().mean().item()
     print(f"cos {cos:.5f}, median row {rows.median():.2e}, within 3e-2 {close:.3f}")
-    # native's MoE sums in BF16 atomics: native reruns differ by ~1e-2 a row,
-    # and by ~0.2 on the 4-13% of rows where that flips a near-tie expert
+    # rows where the fused launch's rounding flips a near-tie expert differ by
+    # ~0.2
     assert cos > 0.99 and close > 0.8
     assert not any(failed for _, failed in after)
     if graphs:
@@ -563,7 +814,7 @@ def test_eagle3_verify_steps_match_native(
     native_rows = []
     with _engine(vllm_runner, model_dir, mono=False) as runner:
         llm = runner.llm
-        llm.collective_rpc(_randomize)
+        llm.collective_rpc(_randomize, args=(True,))
         for prompts, traces in zip(_spec_requests(), tokens):
             params = [
                 SamplingParams(

@@ -30,6 +30,8 @@ from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
 from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
@@ -42,14 +44,18 @@ from vllm.model_executor.models.interfaces import (
     SupportsReplaySSM,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
-from vllm.model_executor.models.nemotron_h import NemotronHForCausalLM
 from vllm.model_executor.models.parakeet import ParakeetExtractor, ProjectedParakeet
-from vllm.model_executor.models.radio import RadioModel, calc_seq_lens
+from vllm.model_executor.models.radio import (
+    RadioModel,
+    calc_seq_lens,
+    radio_config_from_args,
+)
 from vllm.model_executor.models.utils import (
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
 )
+from vllm.models.nemotron_h import NemotronHForCausalLM
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     AudioItem,
@@ -88,7 +94,6 @@ from vllm.multimodal.video_prune.evs import (
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
-from vllm.transformers_utils.configs.radio import RadioConfig
 from vllm.transformers_utils.processors.internvl import get_internvl_target_ratios
 from vllm.transformers_utils.processors.nano_nemotron_vl import (
     AUDIO_CONTEXT,
@@ -102,6 +107,7 @@ from vllm.transformers_utils.processors.nano_nemotron_vl import (
     get_video_target_size_and_feature_size,
 )
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 from .utils import _merge_multimodal_embeddings
 
@@ -141,12 +147,13 @@ class NanoNemotronVLImagePixelInputs(TensorSchema):
 class NanoNemotronVLImagePixelInputsDynamic(TensorSchema):
     """Dynamic-resolution image inputs.
 
+    pixel_values_flat: `[1, total_patches, 3 * patch_size**2]`.
     imgs_sizes: per-image (height, width) in pixels.
     num_tokens_per_image: per-image number of embedding tokens (post downsample).
     """
 
     type: Literal["pixel_values_dynamic"] = "pixel_values_dynamic"
-    pixel_values_flat: Annotated[torch.Tensor, TensorShape("bn", "h", "w")]
+    pixel_values_flat: Annotated[torch.Tensor, TensorShape("bn", "np", "pp")]
     imgs_sizes: list[tuple[int, int]]
     num_tokens_per_image: list[int]
 
@@ -388,13 +395,10 @@ class NanoNemotronVLMultiModalProcessor(
         return hf_inputs
 
     def _get_image_fields_config(self, hf_inputs: BatchFeature):
-        if self.info.is_dynamic_tiler:
-            pixel_values_flat = MultiModalFieldConfig.batched("image")
-        else:
-            image_num_patches = hf_inputs.get("image_num_patches", torch.empty(0))
-            pixel_values_flat = MultiModalFieldConfig.flat_from_sizes(
-                "image", image_num_patches
-            )
+        image_num_patches = hf_inputs.get("image_num_patches", torch.empty(0))
+        pixel_values_flat = MultiModalFieldConfig.flat_from_sizes(
+            "image", image_num_patches
+        )
 
         return dict(
             pixel_values_flat=pixel_values_flat,
@@ -409,12 +413,8 @@ class NanoNemotronVLMultiModalProcessor(
         )
 
     def _get_video_fields_config(self, hf_inputs: BatchFeature):
-        video_num_patches = hf_inputs.get("video_num_patches", torch.empty(0))
-
         return dict(
-            pixel_values_flat_video=MultiModalFieldConfig.flat_from_sizes(
-                "video", video_num_patches
-            ),
+            pixel_values_flat_video=MultiModalFieldConfig.batched("video"),
             pixel_values_raw_video=MultiModalFieldConfig.batched(
                 "video", keep_on_cpu=True
             ),
@@ -581,6 +581,9 @@ class NanoNemotronVLMultiModalProcessor(
                 img_end_token_ids=hf_processor._img_end_token_ids,
                 img_context_token_ids=hf_processor._img_context_token_ids,
                 video_temporal_patch_size=T,
+                select_token_ids=(
+                    video_pruning_rate is None or video_pruning_rate <= 0.0
+                ),
             )
 
         return PromptReplacement(
@@ -931,6 +934,14 @@ class NanoNemotronVLDummyInputsBuilder(
         return {**dummy_image, **dummy_video, **dummy_audio}
 
 
+def _has_vision_final_layernorm(config: PreTrainedConfig) -> bool:
+    """Whether the vision projector starts with a LayerNorm, as in the HF model:
+    the config enables it, and checkpoints trained with MTP always have it."""
+    return bool(getattr(config, "vision_final_layernorm", False)) or (
+        (getattr(config.text_config, "num_nextn_predict_layers", 0) or 0) > 0
+    )
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     NanoNemotronVLMultiModalProcessor,
     info=NanoNemotronVLProcessingInfo,
@@ -947,8 +958,6 @@ class NemotronH_Nano_VL_V2(
     SupportsReplaySSM,
 ):
     supports_mm_device_do_normalize = True
-    requires_sequential_video_encoding = True
-    """Temporarily needed for dynamic res video w/ conv3d, doesn't support bs>1 yet"""
 
     # LoRA covers the language model only
     is_non_gated_moe = NemotronHForCausalLM.is_non_gated_moe
@@ -956,10 +965,18 @@ class NemotronH_Nano_VL_V2(
     embedding_modules = NemotronHForCausalLM.embedding_modules
     lora_skip_prefixes = NemotronHForCausalLM.lora_skip_prefixes
 
+    # Maps checkpoint layer names in quantization configs onto module paths;
+    # `load_weights` maps the weights.
     hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_substr={".attn.": ".attention."},
         orig_to_new_prefix={
             "language_model.backbone": "language_model.model",
+            "vision_model.radio_model.model.blocks.": "vision_model.encoder.layer.",
+            # Nano 12B v2 VL exports list these excludes under `model.layers.`.
+            "model.layers.vision_model": "vision_model",
+            "model.layers.mlp1": "mlp1",
         },
+        orig_to_new_suffix={".attn": ".attention"},
     )
 
     @classmethod
@@ -1014,10 +1031,6 @@ class NemotronH_Nano_VL_V2(
                 if multimodal_config.mm_device_do_normalize
                 else None
             )
-            self.vision_model = self.get_vit_model_from_radio_config(config).to(
-                llm_dtype
-            )
-
             # Construct the vision projection.
             vit_hidden_size = getattr(config, "vision_hidden_size", None)
             if vit_hidden_size is None:
@@ -1025,31 +1038,45 @@ class NemotronH_Nano_VL_V2(
             vision_projection_hidden_size = config.projector_hidden_size
             llm_hidden_size = config.text_config.hidden_size
 
-            # Match the HF vision projector for checkpoints trained with MTP.
-            self.vision_final_layernorm = (
-                nn.LayerNorm(
-                    vit_hidden_size,
-                    eps=getattr(vision_config, "layer_norm_eps", 1e-6),
-                ).to(llm_dtype)
-                if (getattr(config.text_config, "num_nextn_predict_layers", 0) or 0) > 0
-                else None
-            )
+            quant_config = vllm_config.quant_config
+            # Build in the model dtype: a cast afterwards would also cast
+            # quantized weights and their scales.
+            with set_default_torch_dtype(llm_dtype):
+                self.vision_model = self.get_vit_model_from_radio_config(
+                    config, quant_config, prefix=maybe_prefix(prefix, "vision_model")
+                )
+                self.vision_final_layernorm = (
+                    nn.LayerNorm(
+                        vit_hidden_size,
+                        eps=getattr(vision_config, "layer_norm_eps", 1e-6),
+                    )
+                    if _has_vision_final_layernorm(config)
+                    else None
+                )
 
-            mlp1 = nn.Sequential(
-                RMSNorm(
-                    hidden_size=vit_hidden_size
-                    * int(round(1 / self.downsample_ratio)) ** 2,
-                    eps=1e-5,
-                ),
-                nn.Linear(
-                    vit_hidden_size * int(round(1 / self.downsample_ratio)) ** 2,
-                    vision_projection_hidden_size,
-                    bias=False,
-                ),
-                ReLUSquaredActivation(),
-                nn.Linear(vision_projection_hidden_size, llm_hidden_size, bias=False),
-            )
-            self.mlp1 = mlp1.to(llm_dtype)
+                mlp1_input_size = (
+                    vit_hidden_size * int(round(1 / self.downsample_ratio)) ** 2
+                )
+                self.mlp1 = nn.Sequential(
+                    RMSNorm(hidden_size=mlp1_input_size, eps=1e-5),
+                    ReplicatedLinear(
+                        mlp1_input_size,
+                        vision_projection_hidden_size,
+                        bias=False,
+                        quant_config=quant_config,
+                        prefix=maybe_prefix(prefix, "mlp1.1"),
+                        return_bias=False,
+                    ),
+                    ReLUSquaredActivation(),
+                    ReplicatedLinear(
+                        vision_projection_hidden_size,
+                        llm_hidden_size,
+                        bias=False,
+                        quant_config=quant_config,
+                        prefix=maybe_prefix(prefix, "mlp1.3"),
+                        return_bias=False,
+                    ),
+                )
             self.sound_encoder: ProjectedParakeet | None = None
             if getattr(config, "sound_config", None) is not None:
                 logger.info_once(
@@ -1226,9 +1253,14 @@ class NemotronH_Nano_VL_V2(
 
         if self.dynamic_resolution:
             assert isinstance(pixel_values_flat, (list, torch.Tensor))
-            pixel_values_flat = DynamicResolutionImageTiler.stack(
-                pixel_values_flat, self.patch_size
-            )
+            if isinstance(pixel_values_flat, torch.Tensor):
+                # CPU and Rust processors already return one tensor of patches.
+                pixel_values_flat = pixel_values_flat.unsqueeze(0)
+            else:
+                # device_resize still supplies resized whole images.
+                pixel_values_flat = DynamicResolutionImageTiler.stack(
+                    pixel_values_flat, self.patch_size
+                )
             imgs_sizes = kwargs.pop("imgs_sizes")
             num_tokens_per_image = kwargs.pop("num_tokens_per_image")
             assert isinstance(imgs_sizes, list)
@@ -1284,14 +1316,18 @@ class NemotronH_Nano_VL_V2(
     def _process_video_input(
         self, video_input: NanoNemotronVLVideoPixelInputs
     ) -> tuple[torch.Tensor, ...]:
-        """Process video input and create final embeddings with video content
-        and indicator tokens."""
+        """Process video input, merging indicator-token embeddings only for EVS."""
         T = self.video_temporal_patch_size
 
         if T > 1:
             video_embeddings = self._extract_video_embeddings_temporal(video_input)
         else:
             video_embeddings = self._process_image_input(video_input)
+
+        video_pruning_rate = self.video_pruning_rate
+        if video_pruning_rate is None or video_pruning_rate <= 0.0:
+            return video_embeddings
+        assert video_pruning_rate is not None
 
         final_video_embeddings: tuple[torch.Tensor, ...] = ()
 
@@ -1301,7 +1337,6 @@ class NemotronH_Nano_VL_V2(
         frame_h, frame_w = pixel_values.shape[-2], pixel_values.shape[-1]
         rows = int(frame_h * downsample_ratio // patch_size)
         cols = int(frame_w * downsample_ratio // patch_size)
-        video_pruning_rate = self.video_pruning_rate
         video_num_frames = video_input["num_patches"].tolist()
         video_frames_indices = video_input["frames_indices"].split(video_num_frames)
         # Calculate video feature dimensions (number of frames and
@@ -1314,27 +1349,19 @@ class NemotronH_Nano_VL_V2(
             num_tubelets = math.ceil(num_frames / T) if T > 1 else num_frames
             assert single_video_embeddings.shape[0] % num_tubelets == 0
 
-            if video_pruning_rate is not None and video_pruning_rate > 0.0:
-                # Start of EVS-specific code
-                retention_mask = compute_retention_mask(
-                    single_video_embeddings,
-                    video_size_thw=(num_tubelets, rows, cols),
-                    spatial_merge_size=1,
-                    q=video_pruning_rate,
-                )
+            retention_mask = compute_retention_mask(
+                single_video_embeddings,
+                video_size_thw=(num_tubelets, rows, cols),
+                spatial_merge_size=1,
+                q=video_pruning_rate,
+            )
 
-                # apply retention mask
-                single_video_embeddings = single_video_embeddings[retention_mask]
+            # apply retention mask
+            single_video_embeddings = single_video_embeddings[retention_mask]
 
-                # calculate the actual number of retained tokens per frame
-                retention_mask_thw = retention_mask.reshape(num_tubelets, rows, cols)
-                num_tokens_per_frame = (
-                    retention_mask_thw.sum(dim=(1, 2)).long().tolist()
-                )
-                # End of EVS-specific code
-            else:
-                feature_size = single_video_embeddings.shape[0] // num_tubelets
-                num_tokens_per_frame = [feature_size] * num_tubelets
+            # calculate the actual number of retained tokens per frame
+            retention_mask_thw = retention_mask.reshape(num_tubelets, rows, cols)
+            num_tokens_per_frame = retention_mask_thw.sum(dim=(1, 2)).long().tolist()
 
             final_video_embeddings += (
                 self._create_final_video_embeddings(
@@ -1524,13 +1551,16 @@ class NemotronH_Nano_VL_V2(
                 and pixel_values_flat_video.ndim == 5
             ):
                 # batched._reduce_data stacked same-shape videos into
-                # [num_videos, nf, 3, H, W]; unstack back to a list so the
-                # same-H,W cat path below handles it uniformly.
-                pixel_values_flat_video = list(pixel_values_flat_video)
+                # [num_videos, nf, 3, H, W]: join them without a copy.
+                pixel_values_flat_video = pixel_values_flat_video.flatten(0, 1)
 
             if not isinstance(pixel_values_flat_video, torch.Tensor):
                 assert isinstance(pixel_values_flat_video, (list, tuple))
-                pixel_values_flat_video = torch.cat(pixel_values_flat_video, dim=0)
+                pixel_values_flat_video = (
+                    pixel_values_flat_video[0]
+                    if len(pixel_values_flat_video) == 1
+                    else torch.cat(pixel_values_flat_video, dim=0)
+                )
 
             assert isinstance(video_num_patches, torch.Tensor)
             expected_h = pixel_values_flat_video.shape[-2]
@@ -1594,8 +1624,8 @@ class NemotronH_Nano_VL_V2(
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         sizes = kwargs.get("video_frame_sizes")
         if isinstance(sizes, torch.Tensor) and len(sizes.unique(dim=0)) > 1:
-            # device_resize videos of different frame sizes cannot share one
-            # frame tensor: embed them one at a time (all fields are per video).
+            # Videos of different frame sizes cannot share one frame tensor:
+            # embed them one at a time (all fields are per video).
             return [
                 embedding
                 for i in range(len(sizes))
@@ -1767,53 +1797,47 @@ class NemotronH_Nano_VL_V2(
             for trimmed_name, w in adapter_weights:
                 # Load vision-language adapter weights directly
                 param = adapter_dict[trimmed_name]
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 with torch.no_grad():
-                    default_weight_loader(param, w)
+                    weight_loader(param, w)
             self.vision_model.load_weights(vision_weights)
             if self.sound_encoder is not None and len(sound_weights) > 0:
                 self.sound_encoder.load_weights(sound_weights)
 
-    def get_vit_model_from_radio_config(self, hf_config):
+    def get_vit_model_from_radio_config(
+        self,
+        hf_config,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ):
         hf_config_vision = hf_config.vision_config
-        model_name = hf_config_vision.args.get("model")
-        if model_name is None:
-            raise ValueError(f"Unsupported vit model type: {model_name}")
-
         preferred_resolution = getattr(hf_config_vision, "preferred_resolution", None)
         image_size = preferred_resolution[0] if preferred_resolution else 224
         patch_size = getattr(hf_config_vision, "patch_size", 16)
 
         # video_temporal_patch_size and separate_video_embedder are
         # top-level vision_config attributes, not inside args.
-        video_temporal_patch_size = getattr(
-            hf_config_vision, "video_temporal_patch_size", 1
+        video_temporal_patch_size = (
+            getattr(hf_config_vision, "video_temporal_patch_size", None) or 1
         )
-        separate_video_embedder = getattr(
+        if video_temporal_patch_size > 1 and not getattr(
             hf_config_vision, "separate_video_embedder", True
-        )
+        ):
+            raise NotImplementedError(
+                "Only separate_video_embedder=True is supported for"
+                " temporal compression (video_temporal_patch_size > 1)"
+            )
 
-        radio_config = RadioConfig(
-            model_name=model_name,
+        radio_config = radio_config_from_args(
+            hf_config_vision.args,
             image_size=image_size,
             patch_size=patch_size,
             norm_mean=hf_config.norm_mean,
             norm_std=hf_config.norm_std,
             video_temporal_patch_size=video_temporal_patch_size,
-            separate_video_embedder=separate_video_embedder,
-            **hf_config_vision.args,
         )
 
-        return RadioModel(config=radio_config)
-
-    def copy_inputs_before_cuda_graphs(self, input_buffers, **kwargs):
-        return self.language_model.mamba_cache.copy_inputs_before_cuda_graphs(
-            input_buffers, **kwargs
-        )
-
-    def get_seqlen_agnostic_capture_inputs(self, batch_size: int):
-        return self.language_model.mamba_cache.get_seqlen_agnostic_capture_inputs(
-            batch_size
-        )
+        return RadioModel(config=radio_config, quant_config=quant_config, prefix=prefix)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: "VllmConfig"):

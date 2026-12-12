@@ -61,7 +61,7 @@ CHECK_STRINGS = {
             "vllm/distributed/weight_transfer/ipc_engine.py",
             "vllm/distributed/weight_transfer/clients.py",
             "examples/rl/rlhf_http_ipc_no_vllm.py",
-            "vllm/model_executor/model_loader/weight_cache/protocol.py",
+            "vllm/preload/ipc_backends/serial_utils.py",
             "tests/distributed/test_shm_broadcast.py",
             "tests/distributed/test_weight_transfer.py",
             "vllm/utils/hashing.py",
@@ -76,6 +76,8 @@ CHECK_STRINGS = {
             "benchmarks/kernels/benchmark_machete.py",
             "benchmarks/fused_kernels/layernorm_rms_benchmarks.py",
             # cloudpickle
+            # Only a trusted, inherited pipe connects the worker and planner.
+            "vllm/distributed/eplb/policy_process.py",
             "vllm/v1/executor/multiproc_executor.py",
             "vllm/entrypoints/llm.py",
             "tests/utils.py",
@@ -164,6 +166,27 @@ CHECK_STRINGS = {
             "normalised by `patch_rope_parameters` in "
             "vllm/transformers_utils/config.py."
         ),
+    ),
+    # Platform.__getattr__ forwards this to torch.cuda.mem_get_info.
+    "current_platform.mem_get_info": ForbiddenString(
+        pattern=r"\bcurrent_platform\.mem_get_info\(",
+        tip="Use torch.accelerator.get_memory_info() instead.",
+        allowed_files={
+            "tests/distributed/test_packed_tensor.py",
+            "vllm/distributed/weight_transfer/ipc_engine.py",
+            "vllm/distributed/weight_transfer/sharded_rdt_engine.py",
+            "vllm/v1/conf_compute_utils.py",
+            # Predate this check; migrate to torch.accelerator.get_memory_info
+            # and drop from this list.
+            "tests/kernels/core/test_mrope.py",
+            "tests/kernels/fla/test_chunk_int64_offsets.py",
+            "tests/kernels/fla/test_fla_layernorm_guard.py",
+            "tests/kernels/fla/test_fused_gdn_post_conv.py",
+            "tests/kernels/mamba/test_checkpoint_exporter.py",
+            "tests/kernels/test_fused_qk_norm_rope_gate.py",
+            "tests/kernels/turboquant/test_flydsl_turboquant_decode.py",
+        },
+        allowed_dirs={"vllm/platforms/", "vllm/device_allocator/"},
     ),
 }
 
@@ -354,6 +377,9 @@ def test_regex():
             f"rope_scaling case {i} failed: {content!r} "
             f"(expected {should_match}, got {result})"
         )
+
+    assert matches("current_platform.mem_get_info", "current_platform.mem_get_info()")
+    assert not matches("current_platform.mem_get_info", "def mem_get_info(self):")
 
     print("All regex tests passed.")
 

@@ -32,6 +32,7 @@ from .interface import DeviceCapability, Platform, PlatformEnum, in_wsl
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.cache import CacheDType
+    from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.selector import AttentionSelectorConfig
@@ -636,9 +637,27 @@ class CudaPlatformBase(Platform):
     def opaque_attention_op(cls) -> bool:
         return True
 
+    def get_cudagraph_capture_defaults(
+        self, vllm_config: VllmConfig
+    ) -> CUDAGraphCaptureDefaults:
+        from vllm.config.compilation import CUDAGraphCaptureDefaults
+
+        if self.is_device_capability_family(100):
+            return CUDAGraphCaptureDefaults(
+                legacy_max_tokens=1024,
+                max_prefill_tokens=8192,
+                max_decode_requests=vllm_config.scheduler_config.max_num_seqs,
+                max_decode_tokens=8192,
+            )
+        return super().get_cudagraph_capture_defaults(vllm_config)
+
     @classmethod
     def get_static_graph_wrapper_cls(cls) -> str:
         return "vllm.compilation.cuda_graph.CUDAGraphWrapper"
+
+    @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.cuda.is_current_stream_capturing()
 
     @classmethod
     def stateless_init_device_torch_dist_pg(
@@ -738,6 +757,7 @@ class CudaPlatformBase(Platform):
         )
 
     @classmethod
+    @cache
     def is_integrated_gpu(cls, device_id: int | None = 0) -> bool:
         return bool(torch.cuda.get_device_properties(device_id).is_integrated)
 
@@ -783,12 +803,13 @@ class CudaPlatformBase(Platform):
     @classmethod
     @cache
     def is_arch_support_pdl(cls) -> bool:
-        try:
-            device = torch.cuda.current_device()
-            major, _ = torch.cuda.get_device_capability(device)
-        except Exception:
-            return False
-        return major >= 9
+        return cls.has_device_capability(90)
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(
+        cls, cpu_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)
 
 
 # NVML utils

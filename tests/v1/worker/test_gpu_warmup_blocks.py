@@ -73,13 +73,13 @@ def _circular_group() -> KVCacheGroup:
     )
 
 
-def _mamba_group(mamba_cache_mode: str) -> KVCacheGroup:
-    # Name carries the mode so several groups can coexist in one config.
+def _mamba_group(enable_prefix_caching: bool) -> KVCacheGroup:
+    # Name carries the flag so several groups can coexist in one config.
     return new_kv_cache_group(
-        [f"mamba_{mamba_cache_mode}"],
+        [f"mamba_prefix_caching_{enable_prefix_caching}"],
         MambaManager.layer_config(
             MambaSpec(block_size=BLOCK_SIZE, shapes=((1,),), dtypes=(torch.float32,)),
-            mamba_cache_mode=mamba_cache_mode,
+            enable_prefix_caching=enable_prefix_caching,
             num_speculative_blocks=NUM_SPEC_STEPS,
         ),
     )
@@ -111,14 +111,14 @@ def _make_runner(
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
         model_state=SimpleNamespace(max_encoder_len=0),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=2048),
-        kv_cache_config=SimpleNamespace(
-            kv_cache_groups=kv_cache_groups, num_blocks=1024
+        kv_cache_config=KVCacheConfig(
+            num_blocks=1024, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
         ),
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=num_lookahead_tokens,
             num_scheduled_spec_tokens=num_spec_steps,
             is_mm_encoder_only=False,
-            cache_config=SimpleNamespace(mamba_cache_mode="none"),
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
         kv_block_zeroer=None,
@@ -367,12 +367,12 @@ def test_context_prefill_warmup_is_capped_by_the_committable_blocks():
     assert recorder.steps == []
 
 
-@pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
-def test_warmup_reserves_mamba_speculative_blocks(mamba_cache_mode):
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+def test_warmup_reserves_mamba_speculative_blocks(enable_prefix_caching):
     """Mamba groups hold the running-state block plus the speculative tail.
 
     `MambaManager` reserves `num_speculative_blocks` blocks past the token
-    range in every cache mode, and the mamba kernels read all
+    range with or without prefix caching, and the mamba kernels read all
     `1 + num_speculative_blocks` of those block-table columns (see
     `mamba_get_block_table_tensor`).
     """
@@ -380,7 +380,7 @@ def test_warmup_reserves_mamba_speculative_blocks(mamba_cache_mode):
 
     warmup_kernels(
         _make_runner(
-            [_attention_group(), _mamba_group(mamba_cache_mode)], NUM_SPEC_STEPS
+            [_attention_group(), _mamba_group(enable_prefix_caching)], NUM_SPEC_STEPS
         ),
         recorder.execute_model,
         recorder.sample_tokens,
@@ -388,19 +388,20 @@ def test_warmup_reserves_mamba_speculative_blocks(mamba_cache_mode):
 
     assert recorder.steps, "warmup ran no steps"
     for num_blocks, num_computed, num_scheduled in recorder.steps:
-        # `MambaManager` drops the lookahead tokens in align mode to keep the
-        # allocation block-aligned, and keeps them otherwise. Pin the token
+        # `MambaManager` drops the lookahead tokens with prefix caching to keep
+        # the allocation block-aligned, and keeps them otherwise. Pin the token
         # range and the speculative tail separately, so an implementation that
         # returned a flat `1 + num_speculative_blocks` would fail.
-        if mamba_cache_mode == "align":
-            # Align mode sizes from the uncapped main-model range.
+        if enable_prefix_caching:
+            # Prefix caching sizes from the uncapped main-model range.
             lookahead, num_tokens = 0, num_computed + num_scheduled
         else:
             lookahead = NUM_SPEC_STEPS
             num_tokens = min(num_computed + num_scheduled + lookahead, MAX_MODEL_LEN)
         assert num_blocks[1] == cdiv(num_tokens, BLOCK_SIZE) + NUM_SPEC_STEPS, (
-            f"{mamba_cache_mode}: {num_blocks[1]} mamba blocks for "
-            f"{num_computed}+{num_scheduled} tokens and {lookahead} lookahead"
+            f"prefix_caching={enable_prefix_caching}: {num_blocks[1]} mamba "
+            f"blocks for {num_computed}+{num_scheduled} tokens and {lookahead} "
+            "lookahead"
         )
 
 
@@ -412,8 +413,8 @@ def _hybrid_kv_cache_config(num_blocks: int) -> KVCacheConfig:
         kv_cache_groups=[
             _attention_group(),
             _circular_group(),
-            _mamba_group("none"),
-            _mamba_group("align"),
+            _mamba_group(False),
+            _mamba_group(True),
         ],
     )
 
@@ -422,7 +423,7 @@ def _row_length_config(dcp_world_size: int = 1) -> SimpleNamespace:
     """What `max_num_blocks_per_req` reads; align-mode Mamba specs return
     before the row clamp."""
     return SimpleNamespace(
-        cache_config=SimpleNamespace(mamba_cache_mode="none"),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
         parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_world_size),
     )
 
@@ -482,9 +483,11 @@ def test_reserved_block_count_matches_real_kv_cache_manager():
                 max_model_len=MAX_MODEL_LEN,
                 max_encoder_len=0,
             )
-            mode = getattr(group.manager_config, "mamba_cache_mode", None)
+            params = group.manager_config.params
+            prefix_caching = getattr(params, "enable_prefix_caching", None)
             assert len(group_held) == expected, (
-                f"{group.manager_cls.__name__} mode={mode}: real manager "
+                f"{group.manager_cls.__name__} prefix_caching={prefix_caching}: "
+                "real manager "
                 f"holds {len(group_held)} blocks for {num_tokens} tokens, "
                 f"_reserved_block_count predicts {expected}"
             )
@@ -564,6 +567,15 @@ def _config_without_post_init(
         ("draft_model", None, NUM_SPEC_STEPS),
         # DFlash's in-fill decoding adds a query for the last sampled token.
         ("dflash", None, NUM_SPEC_STEPS + 1),
+        (
+            "dflash",
+            {"dflash_config": {"sample_from_anchor": False}},
+            NUM_SPEC_STEPS + 1,
+        ),
+        # Anchor-first DFlash drafts have no separate bonus query.
+        ("dflash", {"dflash_config": {"sample_from_anchor": True}}, NUM_SPEC_STEPS),
+        # Some checkpoints set the flag at the top level, as DSpark does.
+        ("dflash", {"sample_from_anchor": True}, NUM_SPEC_STEPS),
         ("ngram", None, 0),
         ("ngram_gpu", None, 0),
         ("suffix", None, 0),
@@ -704,10 +716,190 @@ def test_sizing_warmup_fills_token_budget_beyond_max_model_len(
         runner, outputs.append, lambda grammar_output: None
     )
 
-    step = max(outputs, key=lambda o: o.total_num_scheduled_tokens)
+    # The step whose prompts run up to max_model_len - 1.
+    step = max(
+        outputs,
+        key=lambda o: max(
+            (len(r.prompt_token_ids) for r in o.scheduled_new_reqs), default=0
+        ),
+    )
     prefill_lens = [len(r.prompt_token_ids) for r in step.scheduled_new_reqs]
     assert prefill_lens == expected_prefill_lens
     num_decode_reqs = len(step.scheduled_cached_reqs.req_ids)
     assert num_decode_reqs == (1 if max_num_reqs > 2 else 0)
     assert step.total_num_scheduled_tokens == num_decode_reqs + sum(prefill_lens)
     assert step.total_num_scheduled_tokens == sum(step.num_scheduled_tokens.values())
+
+
+@pytest.mark.parametrize(
+    "max_num_reqs, max_model_len, num_draft_slots, expected_step",
+    [
+        # A prompt in each of the 4 slots, the rest of the 2048-token budget
+        # on the first ones, up to max_model_len - 1 each.
+        (4, MAX_MODEL_LEN, 0, ([1023, 1023, 1, 1], 0)),
+        # Each request also takes its draft slots from the budget.
+        (4, MAX_MODEL_LEN, 3, ([1023, 1011, 1, 1], 0)),
+        # Draft slots leave room for 510 one-token prompts next to the decode
+        # request, as the scheduler would admit; the last token goes first.
+        (1024, MAX_MODEL_LEN, 3, ([2] + [1] * 509, 1)),
+        # The full-budget step already holds a prompt in every slot.
+        (4, 514, 0, None),
+    ],
+)
+def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
+    monkeypatch,
+    max_num_reqs,
+    max_model_len,
+    num_draft_slots,
+    expected_step,
+):
+    """Per-sequence or per-chunk state peaks with a prompt in every request
+    slot, so the sizing warmup also measures a step of as many prompts
+    as the scheduler could admit, the rest of the budget on the first ones,
+    unless the full-budget step holds as many already."""
+    runner = _make_runner([_attention_group()], num_lookahead_tokens=0)
+    runner.model_config = SimpleNamespace(
+        get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
+    )
+    runner.max_num_reqs = max_num_reqs
+    runner.max_model_len = max_model_len
+    runner.speculative_config.max_num_new_slots_for_drafting = num_draft_slots
+    measuring = False
+
+    @contextlib.contextmanager
+    def measure_sizing_step(runner):
+        nonlocal measuring
+        measuring = True
+        yield
+        measuring = False
+
+    monkeypatch.setattr(warmup, "_measure_sizing_step", measure_sizing_step)
+    measured_steps: list[SchedulerOutput] = []
+
+    def execute_model(scheduler_output) -> None:
+        if measuring:
+            measured_steps.append(scheduler_output)
+
+    warmup.run_kv_cache_sizing_warmup(
+        runner,
+        execute_model,
+        lambda grammar_output: None,
+    )
+
+    if expected_step is None:
+        assert len(measured_steps) == 1
+        return
+    assert len(measured_steps) == 2
+    step = measured_steps[-1]
+    prefill_lens, num_decodes = expected_step
+    assert [len(r.prompt_token_ids) for r in step.scheduled_new_reqs] == prefill_lens
+    assert len(step.scheduled_cached_reqs.req_ids) == num_decodes
+
+
+def test_pack_prefill_lens_fewest_prompts_matches_full_length_split():
+    """With the fewest prompts that hold the tokens, packing gives the
+    full-length prompts and then the remainder, as the mixed warmup always
+    split them."""
+    for max_len in range(1, 40):
+        for num_tokens in range(1, 300):
+            expected = [
+                min(max_len, num_tokens - i) for i in range(0, num_tokens, max_len)
+            ]
+            assert (
+                warmup._pack_prefill_lens(
+                    num_tokens, cdiv(num_tokens, max_len), max_len
+                )
+                == expected
+            )
+
+
+def _host_group(block_size: int = BLOCK_SIZE) -> KVCacheGroup:
+    return new_kv_cache_group(
+        ["host_layer"],
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+        ),
+        host_resident=True,
+    )
+
+
+def _block_ids_per_group(outputs: list[SchedulerOutput], num_groups: int):
+    block_ids: list[list[int]] = [[] for _ in range(num_groups)]
+    for output in outputs:
+        new_block_ids = [req.block_ids for req in output.scheduled_new_reqs]
+        new_block_ids += [
+            ids for ids in output.scheduled_cached_reqs.new_block_ids if ids is not None
+        ]
+        for req_block_ids in new_block_ids:
+            for group_ids, ids in zip(block_ids, req_block_ids):
+                group_ids.extend(ids)
+    return block_ids
+
+
+@pytest.mark.parametrize(
+    ("entry_point", "num_pool1_blocks"),
+    [
+        (
+            lambda runner, execute: warmup._warmup_kernels(
+                runner, execute, lambda grammar_output: None
+            ),
+            8,
+        ),
+        (
+            lambda runner, execute: run_mixed_prefill_decode_warmup(
+                runner, execute, lambda grammar_output: None, num_tokens=128
+            ),
+            12,
+        ),
+        (
+            lambda runner, execute: run_context_prefill_warmup(
+                runner, execute, lambda grammar_output: None, 4 * MAX_MODEL_LEN
+            ),
+            200,
+        ),
+    ],
+    ids=["kernels", "mixed", "context"],
+)
+def test_warmup_block_ids_stay_in_their_pool(
+    entry_point, num_pool1_blocks, monkeypatch
+):
+    runner = _make_runner([_attention_group(), _host_group()], num_lookahead_tokens=0)
+    runner.kv_cache_config.hisparse_host_num_blocks = num_pool1_blocks
+    outputs: list[SchedulerOutput] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    entry_point(runner, outputs.append)
+
+    pool0_ids, pool1_ids = _block_ids_per_group(outputs, num_groups=2)
+    assert pool1_ids, "warmup allocated no pool-1 blocks"
+    assert len(set(pool1_ids)) == len(pool1_ids)
+    assert min(pool1_ids) > 0 and max(pool1_ids) < num_pool1_blocks
+    assert len(set(pool0_ids)) == len(pool0_ids)
+    assert min(pool0_ids) > 0 and max(pool0_ids) < 1024
+
+
+def test_kernel_warmup_wraps_block_ids_in_pools_too_small_for_a_request(
+    monkeypatch,
+):
+    """Kernel warmup runs one request even when no pool can hold it; its IDs
+    must wrap within each pool, and it must commit only the committable blocks."""
+    device_group = new_kv_cache_group(
+        ["layer"],
+        AttentionSpec(block_size=1, num_kv_heads=1, head_size=1, dtype=torch.float32),
+    )
+    runner = _make_runner(
+        [device_group, _host_group(block_size=1)], num_lookahead_tokens=0
+    )
+    runner.kv_cache_config.hisparse_host_num_blocks = 3
+    cache = _StubExtensibleCache(4)
+    runner.extensible_kv_cache = cache
+    outputs: list[SchedulerOutput] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
+
+    assert {len(o.scheduled_new_reqs) for o in outputs if o.scheduled_new_reqs} == {1}
+    device_ids, host_ids = _block_ids_per_group(outputs, num_groups=2)
+    assert len(device_ids) > 3 and set(device_ids) == {1, 2, 3}
+    assert len(host_ids) > 2 and set(host_ids) == {1, 2}
+    assert cache.commits == [4]

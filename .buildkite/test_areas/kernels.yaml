@@ -11,6 +11,7 @@ steps:
   source_file_dependencies:
     - vllm/ir
     - vllm/kernels
+    - vllm/logging_utils/torch_tensor.py
   commands:
     - pytest -v -s tests/ir
     - pytest -v -s tests/kernels/ir
@@ -29,6 +30,7 @@ steps:
       - tests/kernels/ir/
       - vllm/ir
       - vllm/kernels
+      - vllm/logging_utils/torch_tensor.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
 
@@ -38,19 +40,22 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 120
   source_file_dependencies:
+  - tests/kernels/test_hierarchical_lm_head.py
   - csrc/
   - tests/kernels/core
   - vllm/kernels/triton/
   - tests/kernels/test_concat_mla_q.py
   - tests/kernels/test_fused_qk_norm_rope_gate.py
   - vllm/model_executor/layers/fused_qk_norm_rope.py
+  working_dir: "/vllm-workspace/"
   commands:
     - >-
       pytest -v -s
-      kernels/core
-      --ignore=kernels/core/test_minimax_reduce_rms.py
-      kernels/test_concat_mla_q.py
-      kernels/test_fused_qk_norm_rope_gate.py
+      tests/kernels/core
+      --ignore=tests/kernels/core/test_minimax_reduce_rms.py
+      tests/kernels/test_concat_mla_q.py
+      tests/kernels/test_fused_qk_norm_rope_gate.py
+      tests/kernels/test_hierarchical_lm_head.py
   mirror:
     amd:
       label: ":amd: (MI300) Core Operation Kernels"
@@ -58,7 +63,7 @@ steps:
       automatic_shard: true
       device: mi300_1
       timeout_in_minutes: 90
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -77,15 +82,17 @@ steps:
       - vllm/platforms/rocm.py
       - tests/kernels/test_fused_qk_norm_rope_gate.py
       - vllm/model_executor/layers/fused_qk_norm_rope.py
+      - tests/kernels/test_hierarchical_lm_head.py
       commands:
       - >-
         pytest -v -s
-        kernels/core
-        --ignore=kernels/core/test_minimax_reduce_rms.py
-        kernels/test_fused_qk_norm_rope_gate.py
-        kernels/test_concat_mla_q.py
-        kernels/test_top_k_per_row.py
-        kernels/test_rocm_fp32_router_gemm.py
+        tests/kernels/core
+        --ignore=tests/kernels/core/test_minimax_reduce_rms.py
+        tests/kernels/test_fused_qk_norm_rope_gate.py
+        tests/kernels/test_concat_mla_q.py
+        tests/kernels/test_top_k_per_row.py
+        tests/kernels/test_rocm_fp32_router_gemm.py
+        tests/kernels/test_hierarchical_lm_head.py
 
 - label: ":nvidia: (H100) MiniMax Reduce RMS Kernels"
   key: kernels-minimax-reduce-rms-test-2-gpus
@@ -99,10 +106,10 @@ steps:
   - csrc/ops.h
   - csrc/torch_bindings.cpp
   - vllm/model_executor/layers/minimax_rms_norm/
-  - vllm/model_executor/layers/mamba/linear/minimax_linear_attn.py
   - tests/kernels/core/test_minimax_reduce_rms.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/core/test_minimax_reduce_rms.py
+    - pytest -v -s tests/kernels/core/test_minimax_reduce_rms.py
   mirror:
     amd:
       automatic_shard: true
@@ -110,7 +117,7 @@ steps:
       dind: false
       device: mi355_2
       timeout_in_minutes: 45
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -124,7 +131,7 @@ steps:
       - tests/kernels/core/test_fused_allreduce_gemma_rms_norm.py
       - tests/utils.py
       commands:
-      - pytest -v -s kernels/core/test_minimax_reduce_rms.py kernels/core/test_fused_allreduce_gemma_rms_norm.py
+      - pytest -v -s tests/kernels/core/test_minimax_reduce_rms.py tests/kernels/core/test_fused_allreduce_gemma_rms_norm.py
 
 - label: ":nvidia: (H100) DeepSeek V4 Kernels"
   key: deepseek-v4-kernel-test-h100
@@ -146,13 +153,14 @@ steps:
   - vllm/v1/attention/backends/mla/indexer.py
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
   - tests/models/deepseek_v41/nvidia/test_candidate_indexer.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
-    - pytest -v -s kernels/test_top_k_per_row.py
+    - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
+    - pytest -v -s tests/kernels/test_top_k_per_row.py
     - >-
       pytest -v -s
-      model_executor/layers/test_mla_short_prefill_indexer.py
-      models/deepseek_v41/nvidia/test_candidate_indexer.py
+      tests/model_executor/layers/test_mla_short_prefill_indexer.py
+      tests/models/deepseek_v41/nvidia/test_candidate_indexer.py
       -k "candidate_logits or candidate_indexer"
   mirror:
     amd:
@@ -162,25 +170,25 @@ steps:
       device: mi355_dpx
       num_devices: 1
       timeout_in_minutes: 60
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
       - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
       - vllm/models/deepseek_v4/common/ops/
       - tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
-      - csrc/topk.cu
-      - csrc/persistent_topk.cuh
-      - csrc/sampled_topk.cuh
-      - csrc/topk_histogram_4096.cuh
-      - csrc/topk_histogram_4096_overflow.cuh
+      - csrc/attention/dsa/topk/topk.cu
+      - csrc/attention/dsa/topk/persistent_topk.cuh
+      - csrc/attention/dsa/topk/sampled_topk.cuh
+      - csrc/attention/dsa/topk/topk_histogram_4096.cuh
+      - csrc/attention/dsa/topk/topk_histogram_4096_overflow.cuh
       - vllm/model_executor/layers/indexer_topk.py
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
       - tests/kernels/test_top_k_per_row.py
       - vllm/platforms/rocm.py
       commands:
-      - pytest -v -s kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
-      - pytest -v -s kernels/test_top_k_per_row.py -k "persistent or sparse_indexer"
+      - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
+      - pytest -v -s tests/kernels/test_top_k_per_row.py -k "persistent or sparse_indexer or gfx950 or aiter"
 
 - label: ":nvidia: (H100) BF16x3 Router GEMM Kernels"
   key: kernels-bf16x3-router-gemm-h100
@@ -191,8 +199,9 @@ steps:
   - vllm/model_executor/layers/fused_moe/router/bf16x3_router_gemm_sm90.py
   - vllm/model_executor/layers/fused_moe/router/gate_linear.py
   - tests/kernels/test_bf16x3_router_gemm_cutedsl.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/test_bf16x3_router_gemm_cutedsl.py
+    - pytest -v -s tests/kernels/test_bf16x3_router_gemm_cutedsl.py
   mirror:
     amd:
       automatic_shard: true
@@ -200,7 +209,7 @@ steps:
       dind: false
       device: mi355_1
       timeout_in_minutes: 20
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -208,7 +217,21 @@ steps:
       - vllm/platforms/rocm.py
       - tests/kernels/test_bf16x3_router_gemm_rocm.py
       commands:
-      - pytest -v -s kernels/test_bf16x3_router_gemm_rocm.py
+      - pytest -v -s tests/kernels/test_bf16x3_router_gemm_rocm.py
+
+- label: ":nvidia: (H200 MIG 18GB) FlashInfer CuTe-DSL SM90 MoE"
+  key: kernels-flashinfer-cutedsl-sm90-moe-h100
+  automatic_shard: true
+  timeout_in_minutes: 30
+  device: h200_18gb
+  source_file_dependencies:
+  - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_sm90_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/unquantized.py
+  - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
+  - tests/kernels/moe/test_flashinfer_cutedsl_sm90_moe.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/kernels/moe/test_flashinfer_cutedsl_sm90_moe.py
 
 - label: ":nvidia: (B200) DeepSeek V4 Kernels"
   key: deepseek-v4-kernel-test-b200
@@ -219,6 +242,7 @@ steps:
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
   - vllm/models/deepseek_v4/common/ops/
   - vllm/models/deepseek_v4/nvidia/
+  - vllm/models/ergo/nvidia/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/model_executor/layers/fused_moe/prepare_megamoe.py
   - vllm/utils/deep_gemm.py
@@ -227,13 +251,16 @@ steps:
   - tests/models/test_deepseek_v4_mega_moe.py
   - vllm/model_executor/kernels/attention/dsa/
   - vllm/model_executor/layers/sparse_mqa_indexer.py
+  - vllm/model_executor/layers/sparse_attn_indexer.py
+  - vllm/model_executor/layers/indexer_topk.py
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
-    - pytest -v -s kernels/moe/test_deep_gemm_mega_moe.py
-    - pytest -v -s models/test_deepseek_v4_mega_moe.py
+    - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
+    - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py
+    - pytest -v -s tests/models/test_deepseek_v4_mega_moe.py
     # DeepSeek V4.1 sparse MQA logits (MXFP4 and FP8 indexer cache); SM100 only.
-    - pytest -v -s model_executor/layers/test_mla_short_prefill_indexer.py -k sparse_mqa_logits
+    - pytest -v -s tests/model_executor/layers/test_mla_short_prefill_indexer.py -k "sparse_mqa_logits or prefill_top_k_backend or bounds_nan_rows"
   mirror:
     amd:
       automatic_shard: true
@@ -242,14 +269,21 @@ steps:
       device: mi355_1
       num_devices: 1
       timeout_in_minutes: 20
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
       - tests/models/test_deepseek_v4_vl_rocm.py
       - tests/models/test_deepseek_v4_aiter_mega_moe.py
+      - tests/models/deepseek_v41/amd/
       - vllm/models/deepseek_v4/amd/
+      - vllm/models/deepseek_v41/amd/expert_counts.py
+      - vllm/models/deepseek_v41/amd/expert_placement_plan.py
+      - vllm/distributed/eplb/plans/
+      - vllm/distributed/eplb/initial_placement.py
       - vllm/models/deepseek_v4/common/
+      - vllm/models/deepseek_v41/amd/
+      - vllm/model_executor/amd_kernels_routes.py
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/layers/activation.py
       - vllm/model_executor/layers/linear.py
@@ -262,8 +296,10 @@ steps:
       commands:
       # Common qnorm/RoPE/cache kernels already run in the H100 AMD mirror.
       # Pin the tested BF16 Triton routing and shared-expert path before imports.
-      - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s models/test_deepseek_v4_vl_rocm.py
-      - pytest -v -s models/test_deepseek_v4_aiter_mega_moe.py
+      - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s tests/models/test_deepseek_v4_vl_rocm.py
+      - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
 
 # Own job so mHC never shares a process with FlashInfer's import-time
 # ptxas override.
@@ -277,8 +313,9 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/kernels/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/mhc
+    - pytest -v -s tests/kernels/mhc
   mirror:
     amd:
       automatic_shard: true
@@ -286,7 +323,7 @@ steps:
       dind: false
       device: mi355_1
       timeout_in_minutes: 50
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -305,8 +342,9 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/kernels/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/fla
+    - pytest -v -s tests/kernels/fla
   mirror:
     amd:
       automatic_shard: true
@@ -314,7 +352,7 @@ steps:
       dind: false
       device: mi355_1
       timeout_in_minutes: 50
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -333,8 +371,25 @@ steps:
   - vllm/models/minimax_m3/nvidia/
   - vllm/utils/deep_gemm.py
   - tests/models/test_minimax_m3_mega_moe.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/test_minimax_m3_mega_moe.py
+    - pytest -v -s tests/models/test_minimax_m3_mega_moe.py
+
+- label: ":nvidia: (B200) Ergo MegaMoE"
+  key: ergo-mega-moe-test-b200
+  timeout_in_minutes: 30
+  device: b200-k8s
+  num_devices: 4
+  source_file_dependencies:
+  - cmake/external_projects/deepgemm.cmake
+  - vllm/models/ergo/nvidia/
+  - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+  - vllm/models/common/ops/sequence_parallel.py
+  - vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py
+  - tests/models/ergo/test_mega_moe.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/ergo/test_mega_moe.py
 
 - label: ":nvidia: (B200) MiniMax-M3 Model Tests"
   key: minimax-m3-model-tests-b200
@@ -346,8 +401,9 @@ steps:
   - vllm/cute_utils/
   - vllm/utils/flashinfer.py
   - tests/models/minimax_m3/
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/minimax_m3 --ignore=models/minimax_m3/amd_specialized_decode
+    - pytest -v -s tests/models/minimax_m3 --ignore=tests/models/minimax_m3/amd_specialized_decode
   mirror:
     amd:
       label: ":amd: (MI355) MiniMax-M3 Model Tests"
@@ -355,7 +411,7 @@ steps:
       dind: false
       device: mi355_1
       timeout_in_minutes: 20
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -381,27 +437,29 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/kernels/
+  - tests/single_rank_group.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/
-        --ignore=kernels/attention
-        --ignore=kernels/core
-        --ignore=kernels/fla
-        --ignore=kernels/helion
-        --ignore=kernels/ir
-        --ignore=kernels/mamba
-        --ignore=kernels/mhc
-        --ignore=kernels/moe
-        --ignore=kernels/quantization
-        --ignore=kernels/test_concat_mla_q.py
-        --ignore=kernels/test_fused_qk_norm_rope_gate.py
-        --ignore=kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
-        --ignore=kernels/test_top_k_per_row.py
-        --ignore=kernels/test_cpu_fused_sampling.py
-        --ignore=kernels/test_bf16x3_router_gemm_cutedsl.py
-        --ignore=kernels/test_bf16x3_router_gemm_rocm.py
-        --ignore=kernels/test_ll_bf16_gemm.py
-        --ignore=kernels/test_ll_fp32w_gemm.py
-        --ignore=kernels/test_shuffle_rows.py
+    - pytest -v -s tests/kernels/
+        --ignore=tests/kernels/attention
+        --ignore=tests/kernels/core
+        --ignore=tests/kernels/fla
+        --ignore=tests/kernels/helion
+        --ignore=tests/kernels/ir
+        --ignore=tests/kernels/mamba
+        --ignore=tests/kernels/mhc
+        --ignore=tests/kernels/moe
+        --ignore=tests/kernels/quantization
+        --ignore=tests/kernels/test_concat_mla_q.py
+        --ignore=tests/kernels/test_fused_qk_norm_rope_gate.py
+        --ignore=tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
+        --ignore=tests/kernels/test_top_k_per_row.py
+        --ignore=tests/kernels/test_cpu_fused_sampling.py
+        --ignore=tests/kernels/test_bf16x3_router_gemm_cutedsl.py
+        --ignore=tests/kernels/test_bf16x3_router_gemm_rocm.py
+        --ignore=tests/kernels/test_ll_bf16_gemm.py
+        --ignore=tests/kernels/test_ll_fp32w_gemm.py
+        --ignore=tests/kernels/test_shuffle_rows.py
     # BROKEN on main, pending kernel fixes (B200):
     #   test_shuffle_rows.py (1: test_shuffle_rows_edge_cases)
   mirror:
@@ -411,44 +469,48 @@ steps:
       dind: false
       device: mi355_1
       timeout_in_minutes: 55
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
       - csrc/
       - vllm/
       - tests/kernels/
+      - tests/single_rank_group.py
       - vllm/platforms/rocm.py
       # Keep the ROCm exclusions from #50519: incompatible FlyDSL TurboQuant
       # and a CUDA source check whose files are absent from the AMD test image.
       commands:
       - pytest -v -s
-          kernels/test_apply_repetition_penalties.py
-          kernels/test_awq_int4_to_int8.py
-          kernels/test_bf16_skinny_gemm.py
-          kernels/test_cache_kernels.py
-          kernels/test_compressor_kv_cache.py
-          kernels/test_cp_gather_fp8.py
-          kernels/test_deepseek_v4_cpu_kernels.py
-          kernels/test_dsv41_mega_attn_layouts.py
-          kernels/test_engram.py
-          kernels/test_flashinfer_bf16_gemm.py
-          kernels/test_flex_attention.py
-          kernels/test_fp32_router_gemm.py
-          kernels/test_fused_deepseek_v32_norm_rope.py
-          kernels/test_fused_indexer_q_rope_quant.py
-          kernels/test_fused_inv_rope_fp8_quant.py
-          kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
-          kernels/test_fused_quant_activation.py
-          kernels/test_gemm_rs_ar.py
-          kernels/test_kpool_decode_update_batched.py
-          kernels/test_minimax_m3_amd_ops.py
-          kernels/test_minimax_m3_sparse_attn_fp8_scale.py
-          kernels/test_muse_spark_router_bf16x3.py
-          kernels/test_onednn.py
-          kernels/test_relu2_fp8_quant.py
+          tests/kernels/test_apply_repetition_penalties.py
+          tests/kernels/test_awq_int4_to_int8.py
+          tests/kernels/test_bf16_skinny_gemm.py
+          tests/kernels/test_cache_kernels.py
+          tests/kernels/test_compressor_kv_cache.py
+          tests/kernels/test_cp_gather_fp8.py
+          tests/kernels/test_deepseek_v4_cpu_kernels.py
+          tests/kernels/test_dsv41_mega_attn_layouts.py
+          tests/kernels/test_engram.py
+          tests/kernels/test_flashinfer_bf16_gemm.py
+          tests/kernels/test_flex_attention.py
+          tests/kernels/test_fp32_router_gemm.py
+          tests/kernels/test_fused_deepseek_v32_norm_rope.py
+          tests/kernels/test_fused_indexer_q_rope_quant.py
+          tests/kernels/test_fused_inv_rope_fp8_quant.py
+          tests/kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
+          tests/kernels/test_fused_quant_activation.py
+          tests/kernels/test_gemm_rs_ar.py
+          tests/kernels/test_hy_v4_flash_kernels.py
+          tests/kernels/test_kpool_decode_update_batched.py
+          tests/kernels/test_minimax_m3_amd_ops.py
+          tests/kernels/test_minimax_m3_sparse_attn_fp8_scale.py
+          tests/kernels/test_muse_spark_rocm_decode_moe.py
+          tests/kernels/test_muse_spark_router_bf16x3.py
+          tests/kernels/test_onednn.py
+          tests/kernels/test_relu2_fp8_quant.py
+          tests/kernels/ultraquant
           --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
-      - pytest -v -s kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
+      - pytest -v -s tests/kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
 
 - label: ":nvidia: (L4) Attention Kernels"
   key: kernels-attention-test
@@ -464,8 +526,9 @@ steps:
   - vllm/model_executor/layers/attention
   - vllm/utils/flashinfer.py
   - tests/kernels/attention
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/attention
+    - pytest -v -s tests/kernels/attention
   mirror:
     amd:
       label: ":amd: (MI300) Attention Kernels"
@@ -491,27 +554,28 @@ steps:
       commands:
       - >-
         pytest -v -s
-        kernels/attention
-        --ignore=kernels/attention/test_triton_unified_attention_diffkv.py
-        --ignore=kernels/attention/test_rocm_aiter_mla_decode.py
-        --ignore=kernels/attention/test_rocm_aiter_mla_decode_metadata.py
-        --ignore=kernels/attention/test_rocm_aiter_mla_fp8_support.py
-        --ignore=kernels/attention/test_rocm_aiter_mla_op_registration.py
-        kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
+        tests/kernels/attention
+        --ignore=tests/kernels/attention/test_triton_unified_attention_diffkv.py
+        --ignore=tests/kernels/attention/test_rocm_aiter_mla_decode.py
+        --ignore=tests/kernels/attention/test_rocm_aiter_mla_decode_metadata.py
+        --ignore=tests/kernels/attention/test_rocm_aiter_mla_fp8_support.py
+        --ignore=tests/kernels/attention/test_rocm_aiter_mla_op_registration.py
+        tests/kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
 
-- label: ":nvidia: (H100) Attention DiffKV Kernels"
+- label: ":nvidia: (H200 MIG 18GB) Attention DiffKV Kernels"
   key: kernels-attention-diffkv-test-h100
   automatic_shard: true
   timeout_in_minutes: 20
-  device: h100
+  device: h200_18gb
   num_devices: 1
   source_file_dependencies:
   - vllm/v1/attention/ops/triton_unified_attention_diffkv.py
   - vllm/v1/attention/backends/triton_attn_diffkv.py
   - vllm/v1/attention/backends/flash_attn_diffkv.py
   - tests/kernels/attention/test_triton_unified_attention_diffkv.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/attention/test_triton_unified_attention_diffkv.py
+    - pytest -v -s tests/kernels/attention/test_triton_unified_attention_diffkv.py
   mirror:
     amd:
       automatic_shard: true
@@ -520,7 +584,7 @@ steps:
       device: mi355_dpx
       num_devices: 1
       timeout_in_minutes: 35
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -530,7 +594,7 @@ steps:
       - tests/kernels/attention/test_triton_unified_attention_diffkv.py
       - vllm/platforms/rocm.py
       commands:
-      - pytest -v -s kernels/attention/test_triton_unified_attention_diffkv.py
+      - pytest -v -s tests/kernels/attention/test_triton_unified_attention_diffkv.py
 
 - label: ":nvidia: (H100) MLA Kernel Test"
   key: kernels-flashmla-test-h100
@@ -549,11 +613,12 @@ steps:
   - tests/kernels/attention/test_flashmla.py
   - tests/kernels/attention/test_flashmla_sparse.py
   - tests/kernels/attention/test_mla_cross_layer_kernel_equivalence.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/attention/test_flashmla.py
-    - pytest -v -s kernels/attention/test_flashmla_sparse.py
-    - pytest -v -s kernels/attention/test_flashinfer_mla_decode.py
-    - pytest -v -s kernels/attention/test_mla_cross_layer_kernel_equivalence.py
+    - pytest -v -s tests/kernels/attention/test_flashmla.py
+    - pytest -v -s tests/kernels/attention/test_flashmla_sparse.py
+    - pytest -v -s tests/kernels/attention/test_flashinfer_mla_decode.py
+    - pytest -v -s tests/kernels/attention/test_mla_cross_layer_kernel_equivalence.py
   mirror:
     amd:
       automatic_shard: true
@@ -617,14 +682,15 @@ steps:
   - vllm/model_executor/kernels/linear/
   - tests/kernels/quantization
   - tests/models/quantization/test_mxfp8.py
+  working_dir: "/vllm-workspace/"
   commands:
     # test_cutlass_scaled_mm.py and test_fp8_quant.py each run in their own
     # pytest: test_fp8_quant.py ran 2.4x slower after test_cutlass_scaled_mm.py
     # in one process.
-    - pytest -v -s kernels/quantization --ignore=kernels/quantization/test_cutlass_scaled_mm.py --ignore=kernels/quantization/test_fp8_quant.py
-    - pytest -v -s kernels/quantization/test_cutlass_scaled_mm.py
-    - pytest -v -s kernels/quantization/test_fp8_quant.py
-    - pytest -v -s models/quantization/test_mxfp8.py::test_quark_mxfp8_weight_only_checkpoint
+    - pytest -v -s tests/kernels/quantization --ignore=tests/kernels/quantization/test_cutlass_scaled_mm.py --ignore=tests/kernels/quantization/test_fp8_quant.py
+    - pytest -v -s tests/kernels/quantization/test_cutlass_scaled_mm.py
+    - pytest -v -s tests/kernels/quantization/test_fp8_quant.py
+    - pytest -v -s tests/models/quantization/test_mxfp8.py::test_quark_mxfp8_weight_only_checkpoint
   mirror:
     amd:
       automatic_shard: true
@@ -651,7 +717,7 @@ steps:
       depends_on:
       - image-build-amd
       commands:
-      - pytest -v -s kernels/quantization -k "not test_nvfp4_dense_emulation"
+      - pytest -v -s tests/kernels/quantization -k "not test_nvfp4_dense_emulation"
 
 - label: ":nvidia: (L4) MoE Kernels"
   key: kernels-moe-test
@@ -660,6 +726,9 @@ steps:
   num_devices: 1
   timeout_in_minutes: 50
   source_file_dependencies:
+  - csrc/ops.h
+  - csrc/torch_bindings.cpp
+  - csrc/quantization/activation_kernels.cu
   - csrc/quantization/w8a8/cutlass/moe/
   - csrc/moe/
   - tests/kernels/moe
@@ -671,15 +740,17 @@ steps:
   - vllm/distributed/device_communicators/
   - vllm/envs.py
   - vllm/config
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/moe --ignore=kernels/moe/test_modular_oai_triton_moe.py
-    - pytest -v -s kernels/moe/test_modular_oai_triton_moe.py
+    # test_modular_oai_triton_moe.py requires SM90+ and runs in
+    # kernels-fp8-moe-test-1xh100.
+    - pytest -v -s tests/kernels/moe --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
   mirror:
     amd:
-      label: ":amd: (MI300) MoE Kernels"
+      label: ":amd: (MI300 DPX) MoE Kernels"
       automatic_shard: true
       dind: false
-      device: mi300_1
+      device: mi300_dpx
       timeout_in_minutes: 55
       source_file_dependencies:
       - csrc/quantization/w8a8/cutlass/moe/
@@ -700,6 +771,17 @@ steps:
       - vllm/model_executor/layers/quantization/utils/quant_utils.py
       depends_on:
       - image-build-amd
+      # AITER experts only join the modular kernel combinations when AITER MoE
+      # is enabled at collection time.
+      commands:
+      - >-
+        pytest -v -s tests/kernels/moe
+        --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
+        --ignore=tests/kernels/moe/test_modular_kernel_combinations.py
+      - pytest -v -s tests/kernels/moe/test_modular_oai_triton_moe.py
+      - >-
+        VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1
+        pytest -v -s tests/kernels/moe/test_modular_kernel_combinations.py -k "not multigpu"
 
 - label: ":nvidia: (H200 MIG 35GB) Mamba Kernels"
   device: h200_35gb
@@ -707,17 +789,20 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 60
   source_file_dependencies:
+  - csrc/gdn/
   - csrc/mamba/
   - tests/kernels/mamba
   - vllm/model_executor/layers/mamba/checkpoint.py
   - vllm/model_executor/layers/mamba/gdn
   - vllm/models/qwen3_5/
   - vllm/model_executor/layers/mamba/ops
+  - vllm/third_party/flash_linear_attention/ops/fused_recurrent_replayssm.py
   - vllm/triton_utils/allocation.py
   - vllm/triton_utils/tensor_descriptor.py
   - vllm/v1/attention/backends/gdn_attn.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/mamba
+    - pytest -v -s tests/kernels/mamba
   mirror:
     amd:
       label: ":amd: (MI250) Mamba Kernels"
@@ -738,6 +823,9 @@ steps:
   device: h100
   num_devices: 1
   source_file_dependencies:
+  - csrc/ops.h
+  - csrc/torch_bindings.cpp
+  - csrc/quantization/activation_kernels.cu
   - cmake/external_projects/deepgemm.cmake
   - tools/build_deepgemm_C.py
   - tools/setup_deepgemm_pythons.sh
@@ -745,18 +833,24 @@ steps:
   - vllm/utils/deep_gemm.py
   - vllm/model_executor/layers/fused_moe
   - vllm/model_executor/layers/quantization
+  - vllm/model_executor/warmup/deep_gemm_warmup.py
   - tests/kernels/quantization/test_block_fp8.py
   - tests/kernels/moe/test_deepgemm.py
   - tests/kernels/moe/test_batched_deepgemm.py
   - tests/kernels/attention/test_deepgemm_attention.py
   - tests/quantization/test_cutlass_w4a16.py
+  - tests/model_executor/test_deep_gemm_warmup.py
+  - tests/kernels/moe/test_deep_gemm_mega_moe.py
+  working_dir: "/vllm-workspace/"
   commands:
-    - python3 ../tools/check_wheel_deepgemm.py
-    - pytest -v -s kernels/quantization/test_block_fp8.py
-    - pytest -v -s kernels/moe/test_deepgemm.py
-    - pytest -v -s kernels/moe/test_batched_deepgemm.py
-    - pytest -v -s kernels/attention/test_deepgemm_attention.py
-    - pytest -v -s quantization/test_cutlass_w4a16.py
+    - python3 tools/check_wheel_deepgemm.py
+    - pytest -v -s tests/kernels/quantization/test_block_fp8.py
+    - pytest -v -s tests/kernels/moe/test_deepgemm.py
+    - pytest -v -s tests/kernels/moe/test_batched_deepgemm.py
+    - pytest -v -s tests/kernels/attention/test_deepgemm_attention.py
+    - pytest -v -s tests/quantization/test_cutlass_w4a16.py
+    - pytest -v -s tests/model_executor/test_deep_gemm_warmup.py
+    - pytest -v -s tests/kernels/moe/test_deep_gemm_mega_moe.py -k fp8_block_sm90_matches_reference
   mirror:
     amd:
       automatic_shard: true
@@ -764,7 +858,7 @@ steps:
       dind: false
       device: mi355_1
       timeout_in_minutes: 35
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -785,15 +879,15 @@ steps:
       - tests/kernels/quantization/test_triton_w4a16.py
       - tests/kernels/quantization/test_rocm_compressed_tensors_w4a16.py
       commands:
-      - pytest -v -s kernels/moe/test_rocm_aiter_moe.py
-      - pytest -v -s kernels/quantization/test_block_fp8.py
-      - pytest -v -s kernels/quantization/test_rocm_aiter_grouped_quant.py
-      - pytest -v -s kernels/attention/test_rocm_triton_attn_dsv4.py -k mqa_logits
+      - pytest -v -s tests/kernels/moe/test_rocm_aiter_moe.py
+      - pytest -v -s tests/kernels/quantization/test_block_fp8.py
+      - pytest -v -s tests/kernels/quantization/test_rocm_aiter_grouped_quant.py
+      - pytest -v -s tests/kernels/attention/test_rocm_triton_attn_dsv4.py -k mqa_logits
       - >-
         pytest -v -s
-        kernels/quantization/test_w4a16_kernel_selection.py
-        kernels/quantization/test_triton_w4a16.py
-        kernels/quantization/test_rocm_compressed_tensors_w4a16.py
+        tests/kernels/quantization/test_w4a16_kernel_selection.py
+        tests/kernels/quantization/test_triton_w4a16.py
+        tests/kernels/quantization/test_rocm_compressed_tensors_w4a16.py
 
 - label: ":nvidia: (B200) MiniMax-M3 Attention Kernels"
   key: kernels-minimax-m3-attention-b200
@@ -830,12 +924,12 @@ steps:
           tests/kernels/attention/test_minimax_m3_nvfp4_index.py
           tests/kernels/attention/test_minimax_m3_nvfp4_sparse_decode.py
 
-- label: ":nvidia: (H100) MiniMax-M3 Sparse Prefill Kernels"
+- label: ":nvidia: (H200 MIG 18GB) MiniMax-M3 Sparse Prefill Kernels"
   key: kernels-minimax-m3-sparse-prefill-h100
   automatic_shard: true
   timeout_in_minutes: 15
   working_dir: "/vllm-workspace/"
-  device: h100
+  device: h200_18gb
   num_devices: 1
   source_file_dependencies:
   - vllm/models/minimax_m3/common/indexer.py
@@ -865,12 +959,18 @@ steps:
   - csrc/quantization/w8a8/cutlass/moe/
   - vllm/model_executor/layers/fusion/
   - vllm/model_executor/kernels/linear/nvfp4/
+  - vllm/model_executor/kernels/linear/mxfp8/flashinfer.py
   - vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_batched_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
   - vllm/model_executor/layers/fused_moe/experts/trtllm_nvfp4_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
   - vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_nvlink_one_sided.py
   - vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_nvlink_two_sided.py
+  - vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/
+  - vllm/model_executor/layers/quantization/inc/schemes/inc_mxfp4_moe.py
+  - vllm/model_executor/layers/quantization/mxfp4.py
   - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
   - vllm/v1/attention/backends/flashinfer.py
   - vllm/v1/attention/backends/mla/cutlass_mla.py
@@ -897,13 +997,21 @@ steps:
   - tests/kernels/mamba/test_gdn_prefill_cutedsl.py
   - tests/kernels/test_bf16x3_router_gemm_cutedsl.py
   - tests/kernels/test_top_k_per_row.py
-  - csrc/fused_mqa_topk/
+  - csrc/attention/dsa/fused_mqa_topk/
   - tests/kernels/attention/test_fused_mqa_topk.py
   - tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
   - tests/kernels/quantization/test_block_fp8.py
+  - tests/kernels/quantization/test_flashinfer_mxfp8_unaligned_n.py
+  - tests/kernels/quantization/test_flashinfer_mxfp8_trtllm.py
+  - tests/kernels/moe/test_cutedsl_moe.py
+  - tests/kernels/moe/test_deepgemm.py
+  - tests/kernels/moe/test_ocp_mx_moe.py
   - tests/models/quantization/test_nvfp4.py
   - vllm/model_executor/kernels/linear/nvfp4/
   - vllm/model_executor/layers/quantization/compressed_tensors/transform/
+  - vllm/models/muse_spark/nvidia/muse_moe_runner.py
+  - tests/kernels/moe/muse_spark_utils.py
+  - tests/kernels/moe/test_muse_spark_trtllm_moe.py
   commands:
     - nvidia-smi
     - python3 examples/basic/offline_inference/chat.py
@@ -916,19 +1024,23 @@ steps:
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py
     - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py
+    - pytest -v -s tests/kernels/moe/test_deepgemm.py::test_compressed_tensors_mxfp4_uses_deepgemm_weight_format
     - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py
     - pytest -v -s tests/kernels/test_bf16x3_router_gemm_cutedsl.py
     - pytest -v -s tests/kernels/attention/test_minimax_m3_msa_cutlass_sparse_decode.py
     - pytest -v -s tests/kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py
+    - pytest -v -s tests/kernels/quantization/test_flashinfer_mxfp8_unaligned_n.py
+    - pytest -v -s tests/kernels/quantization/test_flashinfer_mxfp8_trtllm.py
     - pytest -v -s tests/kernels/moe/test_mxfp4_moe.py
     - pytest -v -s tests/kernels/moe/test_flashinfer_moe.py
+    - pytest -v -s tests/kernels/moe/test_muse_spark_trtllm_moe.py
     - pytest -v -s tests/kernels/moe/test_cutedsl_moe.py
     - pytest -v -s tests/models/quantization/test_nvfp4.py
     - pytest -v -s tests/kernels/attention/test_flashinfer.py -k 'not num_heads2'
     - pytest -v -s tests/kernels/attention/test_cutlass_mla_decode.py
     - pytest -v -s tests/kernels/quantization/test_cutlass_scaled_mm.py -k 'fp8 or cutlass_subset'
-    - pytest -v -s tests/kernels/quantization/test_block_fp8.py::test_w8a8_block_fp8_cutlass_matmul
+    - pytest -v -s tests/kernels/quantization/test_block_fp8.py -k "cutlass or trtllm"
     - pytest -v -s tests/kernels/quantization/test_nvfp4_quant.py
     - pytest -v -s tests/kernels/quantization/test_nvfp4_scaled_mm.py
     - pytest -v -s tests/kernels/moe/test_flashinfer.py
@@ -937,12 +1049,12 @@ steps:
   mirror:
     amd:
       automatic_shard: true
-      label: ":amd: (MI355) NVFP4 Dense Emulation"
+      label: ":amd: (MI355) NVFP4 Emulation"
       dind: false
       device: mi355_1
       num_devices: 1
       timeout_in_minutes: 10
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -950,17 +1062,64 @@ steps:
       - tests/kernels/quantization/nvfp4_utils.py
       - tests/conftest.py
       - vllm/model_executor/kernels/linear/
+      - vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py
+      - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+      - vllm/model_executor/layers/fused_moe/utils.py
+      - vllm/model_executor/layers/quantization/modelopt.py
       - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
       - vllm/config/kernel.py
       - vllm/platforms/
       - vllm/envs.py
       - vllm/utils/torch_utils.py
       - requirements/test/rocm.txt
-      # W4A4 format numerics and replay via emulation. TODO: native packed
-      # activation/KV-cache layouts and CUDA-only kernels need AMD backends.
       commands:
       - amd-smi
-      - pytest -v -s kernels/quantization/test_nvfp4_emulation.py -k test_nvfp4_dense_emulation
+      - >-
+        pytest -v -s
+        tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_dense_emulation
+        tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_moe_correctness
+        tests/kernels/quantization/test_nvfp4_emulation.py::test_nvfp4_per_token_quant_dequant
+        tests/kernels/quantization/test_nvfp4_emulation.py::test_modelopt_per_token_nvfp4_backend
+
+- label: ":nvidia: (DGX Spark) [Nightly] Kernels (sm_12x subset)"
+  key: kernels-dgx-spark
+  automatic_shard: true
+  timeout_in_minutes: 20
+  working_dir: "/vllm-workspace/"
+  device: dgx-spark
+  optional: true
+  num_devices: 1
+  depends_on:
+  - arm64-image-build
+  source_file_dependencies:
+  - csrc/quantization/fp4/
+  - vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
+  - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
+  - vllm/model_executor/kernels/linear/
+  - vllm/utils/flashinfer.py
+  - vllm/platforms/cuda.py
+  - vllm/_custom_ops.py
+  - csrc/ops.h
+  - csrc/torch_bindings.cpp
+  - tests/kernels/utils.py
+  - tests/kernels/moe/utils.py
+  - tests/kernels/quantization/nvfp4_utils.py
+  - tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
+  - tests/kernels/quantization/test_nvfp4_scaled_mm.py
+  - tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py
+  - tests/kernels/moe/test_nvfp4_moe.py
+  - tests/kernels/moe/test_flashinfer_moe.py
+  commands:
+    # Only cases that run sm_12x-specific FP4 kernels; B200 runs these files in full.
+    - nvidia-smi
+    - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py -k "shape8 or shape10"
+    - pytest -v -s tests/kernels/quantization/test_nvfp4_scaled_mm.py -k "(test_nvfp4_gemm and (shape4 or shape5 or shape6)) or FlashInferB12xNvFp4LinearKernel-144-150-token_shape2"
+    - pytest -v -s tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py -k "(cutlass or b12x or w4a16) and (shape4 or shape5 or shape6)"
+    - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py -k "dtype0-1-256-2-1024-1024 or dtype0-8-40-224-1024-1536 or dtype0-6-64-64-3072-1024 or dtype0-1-64-2-1280-4096 or dtype0-8-288-224-1280-4096"
+    - pytest -v -s tests/kernels/moe/test_flashinfer_moe.py -k "SILU and (dtype0-1-40-2-1024-1024 or dtype0-8-256-224-1024-1536)"
 
 - label: ":nvidia: (B200) Gate Linear CuTeDSL Kernels"
   key: kernels-gate-linear-cutedsl-b200
@@ -1071,23 +1230,54 @@ steps:
 #       - vllm/platforms/rocm.py
 #       - tools/benchmark_helion_kernels.py
 
-- label: ":nvidia: (H100) [Nightly] FP8 MoE Kernels"
+- label: ":nvidia: (DGX Spark) MoE Kernels"
+  key: kernels-moe-test-dgx-spark
+  automatic_shard: true
+  timeout_in_minutes: 25
+  device: dgx-spark
+  optional: true
+  num_devices: 1
+  depends_on:
+  - arm64-image-build
+  source_file_dependencies:
+  - vllm/model_executor/layers/fused_moe/fused_moe.py
+  - tests/kernels/moe/test_moe.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -v -s tests/kernels/moe/test_moe.py
+
+# test_cutlass_moe.py LARGE_MNK_FACTORS allocates ~75 GiB simultaneously (needs
+# 80GB H100), and test_modular_oai_triton_moe.py queries NVML memory directly
+# (fails with NVMLError_NoPermission on MIG); the other 6 files fit on 35GB MIG.
+- label: ":nvidia: (H100) [Nightly] FP8 MoE Kernels (Large Cutlass & OAI Triton)"
   key: kernels-fp8-moe-test-1xh100
   automatic_shard: true
-  timeout_in_minutes: 40
+  timeout_in_minutes: 30
   device: h100
   num_devices: 1
   optional: true
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/moe/test_cutlass_moe.py
-    - pytest -v -s kernels/moe/test_flashinfer.py
-    - pytest -v -s kernels/moe/test_gpt_oss_triton_kernels.py
-    - pytest -v -s kernels/moe/test_modular_oai_triton_moe.py
-    - pytest -v -s kernels/moe/test_moe.py
+    - pytest -v -s tests/kernels/moe/test_cutlass_moe.py
+    - pytest -v -s tests/kernels/moe/test_modular_oai_triton_moe.py
+
+# No AMD mirror: ROCm FP8 MoE coverage runs in standalone amd-fp8-moe-kernels-mi355 (test_flashinfer is CUDA-only).
+- label: ":nvidia: (H200 MIG 35GB) [Nightly] FP8 MoE Kernels"
+  key: kernels-fp8-moe-test-h200-35gb
+  automatic_shard: true
+  timeout_in_minutes: 45
+  device: h200_35gb
+  num_devices: 1
+  optional: true
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/kernels/moe/test_flashinfer.py
+    - pytest -v -s tests/kernels/moe/test_gpt_oss_triton_kernels.py
+    - pytest -v -s tests/kernels/moe/test_moe.py
     # - pytest -v -s kernels/moe/test_block_fp8.py - failing on main
-    - pytest -v -s kernels/moe/test_block_int8.py
-    - pytest -v -s kernels/moe/test_triton_moe_no_act_mul.py
-    - pytest -v -s kernels/moe/test_triton_moe_ptpc_fp8.py
+    - pytest -v -s tests/kernels/moe/test_block_int8.py
+    - pytest -v -s tests/kernels/moe/test_triton_moe_no_act_mul.py
+    - pytest -v -s tests/kernels/moe/test_triton_moe_ptpc_fp8.py
 
 - label: ":nvidia: (H100) [Nightly] DeepEP FP8 MoE Kernels"
   key: kernels-fp8-moe-test-2xh100
@@ -1096,9 +1286,10 @@ steps:
   device: h100
   num_devices: 2
   optional: true
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/moe/test_deepep_deepgemm_moe.py
-    - pytest -v -s kernels/moe/test_deepep_moe.py
+    - pytest -v -s tests/kernels/moe/test_deepep_deepgemm_moe.py
+    - pytest -v -s tests/kernels/moe/test_deepep_moe.py
   mirror:
     amd:
       label: ":amd: (MI355) DeepEP FP8 MoE Kernels"
@@ -1106,7 +1297,7 @@ steps:
       dind: false
       device: mi355_2
       timeout_in_minutes: 55
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1118,7 +1309,7 @@ steps:
       - vllm/platforms/rocm.py
       - vllm/envs.py
       commands:
-      - pytest -v -s kernels/moe/test_deepep_moe.py
+      - pytest -v -s tests/kernels/moe/test_deepep_moe.py
 
 - label: ":nvidia: (B200) [Nightly] FP4 MoE Kernels"
   key: kernels-fp4-moe-test-b200
@@ -1127,11 +1318,12 @@ steps:
   device: b200-k8s
   num_devices: 1
   optional: true
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/moe/test_cutedsl_moe.py
-    - pytest -v -s kernels/moe/test_flashinfer_moe.py
-    - pytest -v -s kernels/moe/test_nvfp4_moe.py
-    - pytest -v -s kernels/moe/test_ocp_mx_moe.py
+    - pytest -v -s tests/kernels/moe/test_cutedsl_moe.py
+    - pytest -v -s tests/kernels/moe/test_flashinfer_moe.py
+    - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py
+    - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py
   mirror:
     amd:
       automatic_shard: true
@@ -1141,7 +1333,7 @@ steps:
       num_devices: 1
       timeout_in_minutes: 40
       optional: false
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1158,15 +1350,18 @@ steps:
       - tests/kernels/moe/utils.py
       - tests/kernels/utils.py
       commands:
-      - pytest -v -s kernels/moe/test_ocp_mx_moe.py::test_rocm_mxfp4_moe_oracle -k AITER_MXFP4
-      - pytest -v -s kernels/moe/test_flydsl_moe.py
+      - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_rocm_mxfp4_moe_oracle -k AITER_MXFP4
+      - pytest -v -s tests/kernels/moe/test_flydsl_moe.py
+      - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_ct_w4a8_mxfp4_emulation_falls_back_only_for_checkpoint_default
 
-- label: ":nvidia: (H100) FusedMoE Layer Kernels"
-  key: kernels-fusedmoe-layer-test-2-h100s
+# Single-GPU SM90 FusedMoE layer tests (<1 GiB VRAM, ~90% of test_moe_layer.py
+# runtime) run on 18GB H200 MIG instead of idling a second H100.
+- label: ":nvidia: (H200 MIG 18GB) FusedMoE Layer Kernels (1 GPU)"
+  key: kernels-fusedmoe-layer-test-1-gpu
   automatic_shard: true
-  timeout_in_minutes: 30
-  device: h100
-  num_devices: 2
+  timeout_in_minutes: 60
+  device: h200_18gb
+  num_devices: 1
   source_file_dependencies:
   - csrc/quantization/w8a8/cutlass/moe/
   - csrc/moe/
@@ -1175,16 +1370,19 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/distributed/device_communicators/
   - vllm/config
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/moe/test_moe_layer.py
+    - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_moe_layer_no_parallel
+    - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_group_configs_by_buffer_requirements
+    - pytest -v -s 'tests/kernels/moe/test_moe_layer.py::test_moe_layer_tp_expert_bias[1]'
   mirror:
     amd:
-      label: ":amd: (MI355) FusedMoE Layer Kernels"
+      label: ":amd: (MI355 DPX) FusedMoE Layer Kernels (1 GPU)"
       dind: false
       automatic_shard: true
-      device: mi355_2
-      timeout_in_minutes: 35
-      working_dir: "/vllm-workspace/tests"
+      device: mi355_dpx
+      timeout_in_minutes: 30
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1202,9 +1400,71 @@ steps:
       - vllm/utils/torch_utils.py
       - vllm/platforms/
       - vllm/_aiter_ops.py
-      commands:
-      # MoRI graph cases run in the Fault Tolerance group's healthy EP baseline.
-      - pytest -v -s kernels/moe/test_moe_layer.py -k "not test_moe_layer_mori_graph"
+
+- label: ":nvidia: (H100) FusedMoE Layer Kernels (2 GPUs)"
+  key: kernels-fusedmoe-layer-test-2-h100s
+  automatic_shard: true
+  timeout_in_minutes: 40
+  device: h100
+  num_devices: 2
+  source_file_dependencies:
+  - csrc/quantization/w8a8/cutlass/moe/
+  - csrc/moe/
+  - tests/kernels/moe
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/model_executor/layers/quantization/
+  - vllm/distributed/device_communicators/
+  - vllm/config
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/kernels/moe/test_moe_layer.py::test_moe_layer
+    - pytest -v -s 'tests/kernels/moe/test_moe_layer.py::test_moe_layer_tp_expert_bias[2]'
+  mirror:
+    amd:
+      label: ":amd: (MI355) FusedMoE Layer Kernels (2 GPUs)"
+      dind: false
+      automatic_shard: true
+      device: mi355_2
+      timeout_in_minutes: 35
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
+      source_file_dependencies:
+      - csrc/moe/
+      - csrc/rocm/
+      - tests/kernels/moe
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/model_executor/layers/quantization/
+      - vllm/distributed/
+      - vllm/config/
+      - vllm/forward_context.py
+      - vllm/v1/worker/workspace.py
+      - vllm/utils/import_utils.py
+      - vllm/utils/math_utils.py
+      - vllm/utils/torch_utils.py
+      - vllm/platforms/
+      - vllm/_aiter_ops.py
+      - csrc/core/
+      - csrc/activation_kernels.cu
+      - csrc/async_util.cuh
+      - csrc/cub_helpers.h
+      - csrc/cuda_vec_utils.cuh
+      - csrc/custom_all_reduce.cu
+      - csrc/custom_all_reduce.cuh
+      - csrc/custom_collective_common.cuh
+      - csrc/dispatch_utils.h
+      - csrc/quantization/fused_kernels/fused_silu_mul_block_quant.cu
+      - csrc/quantization/fused_kernels/quant_conversions.cuh
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cu
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/quantization/w8a8/fp8/per_token_group_quant.cu
+      - csrc/torch_utils.h
 
 - label: ":nvidia: (B200) FusedMoE Layer Kernels"
   key: kernels-fusedmoe-layer-test-2-b200s
@@ -1220,10 +1480,12 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/distributed/device_communicators/
   - vllm/config
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s kernels/moe/test_moe_layer.py
-    - pytest -v -s kernels/moe/test_deepep_v2_moe.py
-    - pytest -v -s kernels/moe/test_deepep_v2_async_finalize.py
+    - pytest -v -s tests/kernels/moe/test_moe_layer.py
+    - pytest -v -s tests/kernels/moe/test_deepep_v2_moe.py
+    - pytest -v -s tests/kernels/moe/test_deepep_v2_async_finalize.py
+    - pytest -v -s tests/kernels/moe/test_expert_substitution.py
   mirror:
     amd:
       automatic_shard: true
@@ -1232,11 +1494,14 @@ steps:
       device: mi355_2
       num_devices: 2
       timeout_in_minutes: 20
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      amd_run_all_exclude_patterns:
+      - csrc/
       source_file_dependencies:
       - tests/kernels/moe/test_mori_moe.py
+      - tests/kernels/moe/test_mori_mxfp8_dispatch.py
       - tests/kernels/moe/utils.py
       - tests/kernels/moe/modular_kernel_tools/parallel_utils.py
       - tests/kernels/utils.py
@@ -1245,6 +1510,7 @@ steps:
       - vllm/utils/torch_utils.py
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/layers/quantization/
+      - vllm/models/deepseek_v41/quant_config.py
       - vllm/distributed/
       - vllm/config/
       - vllm/forward_context.py
@@ -1252,11 +1518,23 @@ steps:
       - vllm/platforms/
       - vllm/_aiter_ops.py
       - requirements/test/rocm.txt
-      # Same-node MoRI/AITER BF16 and per-token/channel FP8. TODO: the
+      - csrc/core/
+      - csrc/cub_helpers.h
+      - csrc/dispatch_utils.h
+      - csrc/quantization/utils.cuh
+      - csrc/quantization/vectorization.cuh
+      - csrc/quantization/vectorization_utils.cuh
+      - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+      - csrc/quantization/w8a8/fp8/common.cu
+      - csrc/quantization/w8a8/fp8/common.cuh
+      - csrc/torch_utils.h
+      # Same-node MoRI/AITER BF16 and per-token/channel FP8, plus the MXFP8
+      # dispatch selection for AITER's gfx950-only MXFP4 experts. TODO: the
       # DeepEP v2 FlashInfer backend matrix has no direct AMD implementation.
       commands:
       - amd-smi
-      - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0 pytest -v -s kernels/moe/test_mori_moe.py
+      - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0 pytest -v -s tests/kernels/moe/test_mori_moe.py
+      - pytest -v -s tests/kernels/moe/test_mori_mxfp8_dispatch.py
 
 - label: ":amd: (MI355 DPX) Native Quantization Kernels"
   key: amd-native-quantization-kernels-mi355
@@ -1265,7 +1543,7 @@ steps:
   device: mi355_dpx
   num_devices: 1
   timeout_in_minutes: 40
-  working_dir: /vllm-workspace/tests
+  working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
   source_file_dependencies:
@@ -1283,9 +1561,9 @@ steps:
   - tests/kernels/quant_utils.py
   - tests/kernels/utils.py
   commands:
-  - pytest -v -s kernels/quantization/test_rocm_mxfp4.py
-  - pytest -v -s kernels/quantization/test_rocm_mxfp8_linear.py
-  - pytest -v -s kernels/quantization/test_rocm_skinny_gemms.py -k wvsplitkrc
+  - pytest -v -s tests/kernels/quantization/test_rocm_mxfp4.py
+  - pytest -v -s tests/kernels/quantization/test_rocm_mxfp8_linear.py
+  - pytest -v -s tests/kernels/quantization/test_rocm_skinny_gemms.py -k wvsplitkrc
 
 - label: ":amd: (MI355 DPX) FP8 MoE Kernels"
   key: amd-fp8-moe-kernels-mi355
@@ -1294,7 +1572,7 @@ steps:
   device: mi355_dpx
   num_devices: 1
   timeout_in_minutes: 40
-  working_dir: /vllm-workspace/tests
+  working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
   source_file_dependencies:
@@ -1311,12 +1589,12 @@ steps:
   - tests/kernels/moe/test_triton_moe_no_act_mul.py
   - tests/kernels/moe/test_triton_moe_ptpc_fp8.py
   commands:
-  - pytest -v -s kernels/moe/test_gpt_oss_triton_kernels.py
-  - pytest -v -s kernels/moe/test_modular_oai_triton_moe.py
-  - pytest -v -s kernels/moe/test_moe.py
-  - pytest -v -s kernels/moe/test_block_int8.py
-  - pytest -v -s kernels/moe/test_triton_moe_no_act_mul.py
-  - pytest -v -s kernels/moe/test_triton_moe_ptpc_fp8.py
+  - pytest -v -s tests/kernels/moe/test_gpt_oss_triton_kernels.py
+  - pytest -v -s tests/kernels/moe/test_modular_oai_triton_moe.py
+  - pytest -v -s tests/kernels/moe/test_moe.py
+  - pytest -v -s tests/kernels/moe/test_block_int8.py
+  - pytest -v -s tests/kernels/moe/test_triton_moe_no_act_mul.py
+  - pytest -v -s tests/kernels/moe/test_triton_moe_ptpc_fp8.py
 
 - label: ":amd: (MI355 DPX) Kernels"
   key: amd-kernels-mi355
@@ -1356,7 +1634,7 @@ steps:
   device: mi355_1
   num_devices: 1
   timeout_in_minutes: 30
-  working_dir: /vllm-workspace/tests
+  working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
   source_file_dependencies:
@@ -1368,4 +1646,4 @@ steps:
   - tests/kernels/mamba/test_replayssm_standard_decode_mamba2.py
   - tests/kernels/mamba/utils.py
   commands:
-  - pytest -v -s kernels/mamba/test_mamba_ssm.py kernels/mamba/test_replayssm_standard_decode_mamba2.py
+  - pytest -v -s tests/kernels/mamba/test_mamba_ssm.py tests/kernels/mamba/test_replayssm_standard_decode_mamba2.py

@@ -58,6 +58,7 @@ def test_numa_bind_cli_start_method(monkeypatch, start_method, numa_args, force_
     for check in (
         "is_in_ray_actor",
         "cuda_is_initialized",
+        "cuda_is_in_bad_fork",
         "xpu_is_initialized",
         "in_wsl",
     ):

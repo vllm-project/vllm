@@ -52,12 +52,14 @@ _VLLM_TOKENIZERS = {
     "deepseek_v32": ("deepseek_v32", "DeepseekV32Tokenizer"),
     "deepseek_v4": ("deepseek_v4", "DeepseekV4Tokenizer"),
     "deepseek_v41": ("deepseek_v41", "DeepseekV41Tokenizer"),
+    "ergo": ("ergo", "ErgoTokenizer"),
     "hf": ("hf", "CachedHfTokenizer"),
     "glm5_next": ("hf", "CachedHfTokenizer"),
     "hy_v4": ("hf", "CachedHfTokenizer"),
     "kimi_audio": ("kimi_audio", "KimiAudioTokenizer"),
     "kimi_k3": ("hf", "CachedHfTokenizer"),
     "mistral": ("mistral", "MistralTokenizer"),
+    "qwen4": ("hf", "CachedHfTokenizer"),
     # Inkling uses the plain HF tokenizer for token operations; the "inkling"
     # mode exists to select the InklingRenderer, which renders chat to
     # token ids natively (Inkling has no Jinja chat template).
@@ -211,7 +213,7 @@ _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
 def get_tokenizer(
     tokenizer_name: str | Path,
     *args,
-    tokenizer_cls: type[_T] = TokenizerLike,  # type: ignore[assignment]
+    tokenizer_cls: type[_T] | None = None,
     trust_remote_code: bool = False,
     revision: str | None = None,
     download_dir: str | None = None,
@@ -235,7 +237,7 @@ def get_tokenizer(
         **kwargs,
     )
 
-    if tokenizer_cls == TokenizerLike:
+    if tokenizer_cls is None or tokenizer_cls == TokenizerLike:
         tokenizer_cls_ = TokenizerRegistry.load_tokenizer_cls(tokenizer_mode)
     else:
         tokenizer_cls_ = tokenizer_cls
@@ -296,7 +298,7 @@ def get_tokenizer(
             "slowdown. Consider using a fast tokenizer instead."
         )
 
-    return tokenizer  # type: ignore
+    return tokenizer
 
 
 cached_get_tokenizer = lru_cache(get_tokenizer)
