@@ -2217,11 +2217,13 @@ def get_samples(
             or args.hf_name in MultiModalConversationDataset.SUPPORTED_DATASET_PATHS
         ):
             dataset_class = MultiModalConversationDataset
+            args.hf_split = args.hf_split if args.hf_split else "train"
         elif (
             args.dataset_path in ConversationDataset.SUPPORTED_DATASET_PATHS
             or args.hf_name in ConversationDataset.SUPPORTED_DATASET_PATHS
         ):
             dataset_class = ConversationDataset
+            args.hf_split = args.hf_split if args.hf_split else "train"
         elif (
             args.dataset_path in AIMODataset.SUPPORTED_DATASET_PATHS
             or args.hf_name in AIMODataset.SUPPORTED_DATASET_PATHS
@@ -2513,14 +2515,19 @@ class CustomDataset(BenchmarkDataset):
 
         # Load the JSONL file
         if self.dataset_path.endswith(".jsonl"):
-            # Keep prompts like "00123" as strings instead of inferring numbers.
+            # Preserve both numeric-looking strings and structured pooling prompts.
             jsonl_data = pd.read_json(
-                path_or_buf=self.dataset_path, lines=True, dtype={"prompt": str}
+                path_or_buf=self.dataset_path, lines=True, dtype={"prompt": object}
             )
 
             # check if the JSONL file has a 'prompt' column
             if "prompt" not in jsonl_data.columns:
                 raise ValueError("JSONL file must contain a 'prompt' column.")
+
+            # Pooling accepts request objects. Other prompts are consumed as text.
+            prompts = jsonl_data["prompt"]
+            text_mask = prompts.map(lambda prompt: not isinstance(prompt, dict))
+            jsonl_data.loc[text_mask, "prompt"] = prompts[text_mask].astype(str)
 
             # Convert each row to a dictionary and append to self.data
             # This will convert the DataFrame to a list of dictionaries
@@ -3806,9 +3813,9 @@ class AIMODataset(HuggingFaceDataset):
     """Dataset class for processing a AIMO dataset with reasoning questions."""
 
     SUPPORTED_DATASET_PATHS = {
-        "AI-MO/aimo-validation-aime",
-        "AI-MO/NuminaMath-1.5",
-        "AI-MO/NuminaMath-CoT",
+        "project-numina/aimo-validation-aime",
+        "project-numina/NuminaMath-1.5",
+        "project-numina/NuminaMath-CoT",
     }
 
     def sample(

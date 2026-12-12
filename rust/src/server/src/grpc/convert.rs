@@ -15,9 +15,7 @@ use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
-use vllm_engine_core_client::protocol::structured_outputs::{
-    StructuredOutputConstraint, StructuredOutputsParams,
-};
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_llm::PromptCacheUsage;
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
@@ -330,37 +328,18 @@ fn legacy_structured_output(
     pb::StructuredOutput { kind: Some(kind) }
 }
 
-/// The inverse of [`structured_output_from_proto`]. Constraint options are
-/// not carried: the engine reads them from its own config.
-pub(super) fn structured_output_to_proto(params: &StructuredOutputsParams) -> pb::StructuredOutput {
-    use pb::structured_output::{Kind, StringChoices};
-
-    let kind = match &params.constraint {
-        StructuredOutputConstraint::Json(serde_json::Value::String(schema)) => {
-            Kind::Json(schema.clone())
-        }
-        StructuredOutputConstraint::Json(schema) => Kind::Json(schema.to_string()),
-        StructuredOutputConstraint::Regex(regex) => Kind::Regex(regex.clone()),
-        StructuredOutputConstraint::Choice(choices) => Kind::Choice(StringChoices {
-            choices: choices.clone(),
-        }),
-        StructuredOutputConstraint::Grammar(grammar) => Kind::Grammar(grammar.clone()),
-        StructuredOutputConstraint::JsonObject => Kind::JsonObject(true),
-        StructuredOutputConstraint::StructuralTag(tag) => Kind::StructuralTag(tag.clone()),
-    };
-    pb::StructuredOutput { kind: Some(kind) }
-}
-
 // ========================================================================================
 // Response conversion
 // ========================================================================================
 
 /// Convert a `DecodedTextEvent::Start` into the prompt info portion of a gRPC
-/// response.
+/// response. `media` holds the prompt's media with only the CPU kwargs, built
+/// when `opts.prompt_media` is set.
 pub fn to_prompt_info(
     prompt_token_ids: &[u32],
     prompt_logprobs: Option<&DecodedPromptLogprobs>,
     cache_usage: PromptCacheUsage,
+    media: Vec<pb::MediaItem>,
     opts: &ResponseOpts,
 ) -> pb::PromptInfo {
     let token_ids = if opts.prompt_token_ids {
@@ -382,6 +361,7 @@ pub fn to_prompt_info(
         candidate_tokens,
         num_cached_tokens: Some(cache_usage.cached_token_count as u32),
         num_cache_creation_tokens: Some(cache_usage.cache_creation_token_count as u32),
+        media,
     }
 }
 
@@ -645,6 +625,7 @@ fn json_to_proto_value(v: &serde_json::Value) -> prost_types::Value {
 pub struct ResponseOpts {
     pub prompt_token_ids: bool,
     pub prompt_logprobs: bool,
+    pub prompt_media: bool,
     pub output_text: bool,
     pub output_token_ids: bool,
     pub output_logprobs: bool,
@@ -656,6 +637,7 @@ impl ResponseOpts {
             Some(r) => Self {
                 prompt_token_ids: r.prompt_token_ids,
                 prompt_logprobs: r.prompt_logprobs,
+                prompt_media: r.prompt_media,
                 output_text: r.output_text.unwrap_or(true),
                 output_token_ids: r.output_token_ids,
                 output_logprobs: r.output_logprobs,
@@ -1320,6 +1302,7 @@ mod tests {
             spec_decode_metrics: None,
             weight_versions: None,
             routed_experts: None,
+            aux_objects: None,
             timestamps: Default::default(),
         }
     }
