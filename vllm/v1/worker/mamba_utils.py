@@ -671,14 +671,21 @@ def get_mamba_group_params(
     kv_cache_config: KVCacheConfig, mamba_group_ids: list[int]
 ) -> tuple[int, int]:
     """Return the block size and speculative block count shared by the mamba
-    groups."""
+    groups' block tables."""
     groups = [kv_cache_config.kv_cache_groups[i] for i in mamba_group_ids]
     params = [cast(MambaManager.Params, g.manager_config.params) for g in groups]
-    scheduling = {(p.num_speculative_blocks, p.enable_prefix_caching) for p in params}
+    # A group without draft states reserves none, but keeps the table width.
+    scheduling = {
+        (
+            max(p.num_speculative_blocks, p.num_block_table_speculative_blocks),
+            p.enable_prefix_caching,
+        )
+        for p in params
+    }
     assert len({g.block_size for g in groups}) == 1 and len(scheduling) == 1, (
         "all mamba groups must share cache scheduling parameters"
     )
-    return groups[0].block_size, params[0].num_speculative_blocks
+    return groups[0].block_size, next(iter(scheduling))[0]
 
 
 def get_mamba_groups(kv_cache_config: KVCacheConfig) -> dict[MambaSpec, list[int]]:

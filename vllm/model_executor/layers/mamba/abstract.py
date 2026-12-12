@@ -43,6 +43,10 @@ class MambaBase(AttentionLayerBase):
     use_replayssm_trackers: bool = False
     replayssm_buffer_len: int | None = None
     requires_grid_checkpoint_alignment: bool = False
+    # Whether speculative decoding keeps a state per draft token in extra
+    # blocks. A layer whose draft rows live in a widened conv window of its
+    # running block sets False and reserves no draft blocks.
+    uses_speculative_state_blocks: bool = True
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """View a raw `[B, 1, 1, C]` int8 page view as the layer's states
@@ -142,7 +146,14 @@ class MambaBase(AttentionLayerBase):
         return MambaManager.layer_config(
             spec,
             enable_prefix_caching=vllm_config.cache_config.enable_prefix_caching,
-            num_speculative_blocks=get_mamba_num_speculative_blocks(vllm_config),
+            num_speculative_blocks=(
+                get_mamba_num_speculative_blocks(vllm_config)
+                if self.uses_speculative_state_blocks
+                else 0
+            ),
+            num_block_table_speculative_blocks=get_mamba_num_speculative_blocks(
+                vllm_config
+            ),
             num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
             prefill_checkpoint_alignment=checkpoint_alignment,
         )
