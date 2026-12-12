@@ -321,8 +321,6 @@ class KVChecksumCopy:
         main_stream: torch.Stream,
         copy_stream: torch.Stream,
     ):
-        # Holds the device values until the copy is done.
-        self.pending = pending
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
         with stream(copy_stream, main_stream):

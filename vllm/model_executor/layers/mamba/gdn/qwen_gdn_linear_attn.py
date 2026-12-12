@@ -1051,6 +1051,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self._checkpoint_alignment = FLA_CHUNK_SIZE
             elif (
                 current_platform.is_cpu()
+                and vllm_config.model_config.dtype == torch.bfloat16
                 and not self.num_spec
                 and not self.cache_config.use_replayssm
             ):
