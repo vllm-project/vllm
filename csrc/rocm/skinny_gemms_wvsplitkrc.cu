@@ -254,5 +254,9 @@ torch::Tensor wvSplitKrc(const at::Tensor& in_a, const at::Tensor& in_b,
             std::to_string(K_in) + "," + std::to_string(N_in));
     }
   });
+  // out_c is uninitialised until the kernel writes it. The earlier
+  // cudaStreamSynchronize only zeroes the split-K pool; it runs before
+  // these launches and does not check them.
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out_c;
 }

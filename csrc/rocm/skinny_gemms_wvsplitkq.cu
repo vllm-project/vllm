@@ -96,4 +96,7 @@ void wvSplitKQ(const at::Tensor& in_b, const at::Tensor& in_a,
       }
     });
   });
+  // out_c is a caller-allocated torch.empty (vllm/_custom_ops.py), so an
+  // unchecked launch failure hands back uninitialised memory.
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
