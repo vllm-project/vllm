@@ -15,7 +15,7 @@ from vllm import LLM
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
-from vllm.v1.worker import gpu_worker, startup_plan
+from vllm.v1.worker import extensible_kv_cache, gpu_worker, startup_plan
 from vllm.v1.worker.gpu_worker import maybe_rocm_profiling_fallback
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
@@ -777,6 +777,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
         ),
         _maybe_activate_jit_monitor=lambda: None,
+        _maybe_cap_torch_memory=lambda: None,
     )
 
     gpu_worker.Worker._compile_or_warm_up_model(worker)
@@ -1049,6 +1050,85 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
 
 
 GiB = GiB_bytes
+
+
+@pytest.mark.parametrize(
+    ("free", "prior_fraction", "limit", "empty_cache_calls"),
+    [
+        # Within the fraction the host process set.
+        (6 * GiB, 0.05, 5 * GiB, 0),
+        # Short of the memory kept free: torch hands back 3 GiB of cached
+        # segments first, then may hold 1 GiB plus the 3.25 GiB free, less
+        # 1 GiB for multimodal IPC and the reserve for allocations outside it.
+        (
+            GiB // 4,
+            1.0,
+            3 * GiB + GiB // 4 - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES,
+            1,
+        ),
+    ],
+)
+def test_fixed_kv_cache_caps_torch_memory(
+    monkeypatch: pytest.MonkeyPatch,
+    free: int,
+    prior_fraction: float,
+    limit: int,
+    empty_cache_calls: int,
+):
+    """Without the extensible KV cache, warmup caps torch's caching allocator,
+    taking the multimodal IPC reservation from the config (elastic EP scale-up
+    skips profiling); shutdown restores the fraction the cap replaced."""
+    device = SimpleNamespace(free=free, reserved=4 * GiB, empty_cache_calls=0)
+    fractions: list[float] = []
+
+    def empty_cache():
+        device.empty_cache_calls += 1
+        device.free += 3 * GiB
+        device.reserved -= 3 * GiB
+
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(
+        extensible_kv_cache.current_platform,
+        "free_device_memory",
+        lambda *args: device.free,
+    )
+    monkeypatch.setattr(
+        torch.accelerator, "memory_reserved", lambda *args: device.reserved
+    )
+    monkeypatch.setattr(torch.accelerator, "empty_cache", empty_cache)
+    monkeypatch.setattr(
+        torch.accelerator, "get_memory_info", lambda *args: (0, 100 * GiB)
+    )
+    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(
+        torch.cuda, "get_per_process_memory_fraction", lambda device: prior_fraction
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "set_per_process_memory_fraction",
+        lambda fraction, device: fractions.append(fraction),
+    )
+    monkeypatch.setattr(
+        gpu_worker,
+        "reserve_mm_ipc_gpu_memory",
+        lambda available, *args: available - GiB,
+    )
+    worker = object.__new__(gpu_worker.Worker)
+    worker.device = torch.device("cpu")
+    worker.model_config = SimpleNamespace(
+        enable_sleep_mode=False, multimodal_config=SimpleNamespace()
+    )
+    worker.parallel_config = SimpleNamespace()
+
+    worker._maybe_cap_torch_memory()
+
+    assert worker._torch_memory_limit == limit
+    assert device.empty_cache_calls == empty_cache_calls
+
+    worker._restore_torch_memory_fraction()
+
+    assert fractions == [limit / (100 * GiB), prior_fraction]
+    assert worker._torch_memory_limit is None
 
 
 def _weight_update_worker(

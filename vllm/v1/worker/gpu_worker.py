@@ -125,6 +125,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.extensible_kv_cache import (
+    cap_torch_memory,
     extend_kv_cache,
     kv_cache_export_handle_types,
     kv_cache_lent_for_weight_update,
@@ -250,6 +251,10 @@ class Worker(WorkerBase):
         self._kv_cache_reclaimable = False
         # Keeps the KV cache lent to the active weight update until it ends.
         self._weight_update_kv_cache_loan = ExitStack()
+        # Cap set on torch's caching allocator beside a non-extensible KV cache,
+        # and the per-process memory fraction it replaced.
+        self._torch_memory_limit: int | None = None
+        self._prior_torch_memory_fraction = 1.0
 
         # Worker profiler. Enabled and configured through profiler_config.
         # Profiler wrapper is created lazily in profile() when start is called,
@@ -1321,12 +1326,61 @@ class Worker(WorkerBase):
                     requested_memory=int(self.requested_memory),
                 )
             )
+        else:
+            self._maybe_cap_torch_memory()
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,
             num_kv_blocks=num_kv_blocks,
         )
+
+    def _maybe_cap_torch_memory(self) -> None:
+        """Cap torch's caching allocator beside a KV cache that is not
+        extensible, as `measure_kv_cache_blocks` does beside an extensible one.
+
+        Without the cap (a connector registering the KV cache on ROCm,
+        kv_cache_memory_bytes, ...), serving steps larger or more varied than
+        the profiled ones grow torch's cache until the device is full, and
+        allocations outside it fail, such as the kernel scratch ROCr maps when a
+        kernel first needs it.
+        """
+        # Sleep mode frees memory torch still counts as reserved, so a cap
+        # would keep colocated code from using it. cudaMallocAsync checks the
+        # fraction against live allocations, not against what it reserves.
+        if (
+            not current_platform.is_cuda_alike()
+            or self.model_config.enable_sleep_mode
+            or torch.cuda.memory.get_allocator_backend() != "native"
+        ):
+            return
+        # The fraction applies to the whole process: stay within one the host
+        # process set, and restore it at shutdown.
+        self._prior_torch_memory_fraction = torch.cuda.get_per_process_memory_fraction(
+            self.device
+        )
+        total = torch.accelerator.get_memory_info(self.device)[1]
+        # From the config rather than from profiling, which ranks added by an
+        # elastic EP scale-up skip.
+        mm_ipc_bytes = total - reserve_mm_ipc_gpu_memory(
+            total,
+            self.model_config.multimodal_config,
+            getattr(self.parallel_config, "_api_process_count", 1),
+        )
+        self._torch_memory_limit = cap_torch_memory(
+            self.device,
+            keep_free_bytes=mm_ipc_bytes,
+            max_bytes=int(self._prior_torch_memory_fraction * total),
+        )
+
+    def _restore_torch_memory_fraction(self) -> None:
+        """Lift the cap, back to the fraction it replaced."""
+        if getattr(self, "_torch_memory_limit", None) is None:
+            return
+        torch.cuda.set_per_process_memory_fraction(
+            self._prior_torch_memory_fraction, self.device
+        )
+        self._torch_memory_limit = None
 
     def _maybe_activate_jit_monitor(self) -> None:
         # When JIT warmup is disabled (e.g. enforce_eager), runtime JIT
@@ -1922,6 +1976,8 @@ class Worker(WorkerBase):
         if model_runner := getattr(self, "model_runner", None):
             unbind_model_loader(getattr(model_runner, "model", None))
             model_runner.shutdown()
+        # The process may start another engine, which must not inherit the cap.
+        self._restore_torch_memory_fraction()
 
         # Release kept-alive cumem pools while the pluggable allocator wrappers
         # and callbacks are still alive, so MemPool teardown is not deferred to

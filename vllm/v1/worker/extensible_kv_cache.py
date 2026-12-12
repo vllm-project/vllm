@@ -410,13 +410,7 @@ class ExtensibleKVCache:
         `expandable_segments` setting in the environment is left alone.
         """
         self.torch_memory_limit = num_bytes
-        total = torch.accelerator.get_memory_info(self.buffer.device)[1]
-        fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
-        # torch.accelerator has no per-process memory fraction.
-        if current_platform.is_xpu():
-            torch.xpu.set_per_process_memory_fraction(fraction, self.buffer.device)
-        else:
-            torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
+        set_torch_memory_limit(self.buffer.device, num_bytes)
         if current_platform.is_rocm():
             self._set_expandable_segments(num_bytes is not None)
 
@@ -439,6 +433,59 @@ class ExtensibleKVCache:
             self.set_torch_memory_limit(None)
         self.buffer.free()
         self.num_committed_blocks = 0
+
+
+def set_torch_memory_limit(device: torch.device, num_bytes: int | None) -> None:
+    """Cap what torch's caching allocator reserves on device, or lift the cap
+    (None). At the cap it releases cached segments before growing, rather than
+    taking memory other allocations need."""
+    total = torch.accelerator.get_memory_info(device)[1]
+    fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
+    # torch.accelerator has no per-process memory fraction.
+    if current_platform.is_xpu():
+        torch.xpu.set_per_process_memory_fraction(fraction, device)
+    else:
+        torch.cuda.set_per_process_memory_fraction(fraction, device)
+
+
+def cap_torch_memory(
+    device: torch.device, *, keep_free_bytes: int = 0, max_bytes: int | None = None
+) -> int:
+    """Cap torch's caching allocator beside a KV cache allocated at its final
+    size, i.e. not extensible, as `measure_kv_cache_blocks` caps it beside an
+    extensible one: torch may grow into the memory free on device, less
+    keep_free_bytes (e.g. multimodal IPC memory) and
+    KV_CACHE_NON_TORCH_RESERVE_BYTES for allocations outside it, and no further
+    than max_bytes. Returns the limit."""
+    keep_free = keep_free_bytes + KV_CACHE_NON_TORCH_RESERVE_BYTES
+    free = current_platform.free_device_memory(device)
+    if free < keep_free:
+        # Free segments torch caches count as reserved, not free: hand them
+        # back so the memory kept free exists.
+        torch.accelerator.empty_cache()
+        free = current_platform.free_device_memory(device)
+        if free < keep_free:
+            logger.warning(
+                "Only %s GiB is free after warmup, %s GiB short of the %s GiB "
+                "kept for allocations outside torch's caching allocator; lower "
+                "the KV cache size to keep it.",
+                format_gib(free),
+                format_gib(keep_free - free),
+                format_gib(keep_free),
+            )
+    torch_memory_limit = torch.accelerator.memory_reserved(device) + max(
+        free - keep_free, 0
+    )
+    if max_bytes is not None:
+        torch_memory_limit = min(torch_memory_limit, max_bytes)
+    set_torch_memory_limit(device, torch_memory_limit)
+    logger.info(
+        "Torch may reserve up to %s GiB, keeping %s GiB free for allocations "
+        "outside its caching allocator.",
+        format_gib(torch_memory_limit),
+        format_gib(keep_free),
+    )
+    return torch_memory_limit
 
 
 def registers_kv_cache_memory(vllm_config: "VllmConfig") -> bool:
