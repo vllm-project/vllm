@@ -288,6 +288,7 @@ fn render_args_build_config_with_tls() {
         "/tmp/cert.pem",
         "--ssl-keyfile",
         "/tmp/key.pem",
+        "--enable-ssl-refresh",
     ])
     .unwrap();
 
@@ -299,6 +300,7 @@ fn render_args_build_config_with_tls() {
     let tls = config.tls.expect("TLS should be enabled");
     assert_eq!(tls.cert_file.as_deref(), Some("/tmp/cert.pem"));
     assert_eq!(tls.key_file.as_deref(), Some("/tmp/key.pem"));
+    assert!(tls.enable_ssl_refresh);
 }
 
 #[test]
@@ -488,6 +490,7 @@ fn serve_args_forward_python_flags_with_separator() {
                             ssl_ca_certs: None,
                             ssl_cert_reqs: 0,
                             ssl_ciphers: None,
+                            enable_ssl_refresh: false,
                         },
                         root_path: None,
                         profiler_config: None,
@@ -611,7 +614,6 @@ fn serve_args_accept_python_bool_flag_inverses() {
         "--no-data-parallel-external-lb",
         "--no-enforce-eager",
         "--disable-ssl-refresh",
-        "--no-enable-ssl-refresh",
         "--no-enable-flash-late-interaction",
         "--no-hf-token",
     ])
@@ -626,14 +628,13 @@ fn serve_args_accept_python_bool_flag_inverses() {
     assert!(!args.runtime.trust_request_chat_template);
     assert_eq!(args.runtime.log_error_stack, Some(false));
     assert!(!args.runtime.disable_access_log);
+    assert!(!args.runtime.ssl.enable_ssl_refresh);
     assert_eq!(args.runtime.enable_scale_out, Some(false));
     // Undeclared flags, and the off spellings of flags the frontend does not
     // implement, go to Python unchanged.
     expect![[r#"
         [
             "--no-enforce-eager",
-            "--disable-ssl-refresh",
-            "--no-enable-ssl-refresh",
             "--no-enable-flash-late-interaction",
             "--no-hf-token",
         ]
@@ -2204,6 +2205,7 @@ fn serve_passes_tls_into_config() {
     assert_eq!(tls.key_file.as_deref(), Some("/tmp/key.pem"));
     assert_eq!(tls.ca_certs.as_deref(), Some("/tmp/ca.pem"));
     assert_eq!(tls.cert_reqs, 2);
+    assert!(!tls.enable_ssl_refresh);
 }
 
 #[test]
@@ -2277,7 +2279,7 @@ fn frontend_args_json_passes_tls_into_config() {
         "--output-listener-fd",
         "999998",
         "--args-json",
-        r#"{"model_tag":"Qwen/Qwen3-0.6B","ssl_certfile":"/tmp/cert.pem","ssl_keyfile":"/tmp/key.pem"}"#,
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","ssl_certfile":"/tmp/cert.pem","ssl_keyfile":"/tmp/key.pem","enable_ssl_refresh":true}"#,
     ])
     .unwrap();
 
@@ -2288,6 +2290,7 @@ fn frontend_args_json_passes_tls_into_config() {
     let tls = config.server.tls.expect("tls configured");
     assert_eq!(tls.cert_file.as_deref(), Some("/tmp/cert.pem"));
     assert_eq!(tls.key_file.as_deref(), Some("/tmp/key.pem"));
+    assert!(tls.enable_ssl_refresh);
 }
 
 #[test]
@@ -4443,6 +4446,7 @@ fn serve_args_accept_handshake_aliases() {
                             ssl_ca_certs: None,
                             ssl_cert_reqs: 0,
                             ssl_ciphers: None,
+                            enable_ssl_refresh: false,
                         },
                         root_path: None,
                         profiler_config: None,
