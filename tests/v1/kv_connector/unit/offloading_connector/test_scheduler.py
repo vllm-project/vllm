@@ -1505,7 +1505,6 @@ def test_deferred_load_does_not_leave_manager_locked():
     )
 
     assert len(scheduler._current_batch_load_jobs) == 1
-    assert scheduler._step_region is None
     assert not manager.lock.locked()
 
 

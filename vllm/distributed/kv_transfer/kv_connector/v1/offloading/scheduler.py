@@ -3,7 +3,7 @@
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -398,22 +398,6 @@ class OffloadingConnectorScheduler:
             self._release_step()
         with self.manager.lock:
             yield
-
-    @contextmanager
-    def _manager_region(self) -> Generator[None]:
-        """Join the step region when schedule() holds it, else hold the
-        manager for this call only.
-
-        update_state_after_alloc runs inside schedule() except for a deferred
-        async load, which the core scheduler issues from update_from_output()
-        (Scheduler._drain_deferred_loads). Opening the step region there would
-        leave the manager locked until the next build_connector_meta().
-        """
-        if self._step_region is not None:
-            yield
-        else:
-            with self.manager.lock:
-                yield
 
     def _maybe_observe_lookup_async_delay(
         self, req_status: RequestOffloadState
@@ -1274,7 +1258,10 @@ class OffloadingConnectorScheduler:
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
-        with self._manager_region():
+        # A deferred async load arrives from update_from_output(), outside
+        # schedule(): hold the manager for this call only.
+        in_step = self._step_region is not None
+        with nullcontext() if in_step else self.manager.lock:
             self._update_state_after_alloc(request, blocks, num_external_tokens)
 
     def _update_state_after_alloc(
@@ -1301,9 +1288,7 @@ class OffloadingConnectorScheduler:
             return
 
         # prepare_load() below pins keys that get_num_new_matched_tokens()
-        # already saw as HIT. Inside schedule() the caller's _manager_region()
-        # joins the step region that lookup opened; a deferred load relies on
-        # the pins commit_hits() took instead.
+        # already saw as HIT, so both must sit inside the same region.
 
         sync_load = request.request_id in self._current_batch_sync_loads
 
