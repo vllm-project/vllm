@@ -35,7 +35,12 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.config.compilation import CompilationMode
-from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
+from vllm.lora.layers import (
+    MergedColumnParallelLinearWithLoRA,
+    MergedQKVParallelLinearWithLoRA,
+)
+from vllm.lora.lora_model import LoRAModel
+from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
 from vllm.model_executor.layers.linear import (
@@ -57,6 +62,7 @@ from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_I
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
+    PPMissingLayer,
     ShardId,
     StageMissingLayer,
     WeightsMapper,
@@ -1409,18 +1415,24 @@ def test_init_parameters_keeps_declared_dtype_and_requires_grad():
 
 
 class _LoadPathStub(nn.Module):
-    """A module with the `Base` methods that its weight loading calls."""
+    """A module with the `Base` methods that its weight and LoRA loading call."""
 
     _apply_conversion_mapping = Base._apply_conversion_mapping
     _drop_ignored_unexpected = Base._drop_ignored_unexpected
+    _split_weight_names = Base._split_weight_names
+    _loaded_by = Base._loaded_by
+    _output_size = Base._output_size
+    lora_split_rows = Base.lora_split_rows
 
 
-def _stub_for(model: nn.Module, *conversions) -> _LoadPathStub:
+def _stub_for(
+    model: nn.Module, *conversions, base_model_prefix: str = "model"
+) -> _LoadPathStub:
     """A stub whose `self.model` is `model`, loading with `conversions`."""
     stub = _LoadPathStub()
     stub.config = PreTrainedConfig()
     stub.model = model
-    model.base_model_prefix = "model"
+    model.base_model_prefix = base_model_prefix
     if not hasattr(model, "_keys_to_ignore_on_load_unexpected"):
         model._keys_to_ignore_on_load_unexpected = None
     stub._weight_conversions = lambda: list(conversions)
@@ -1786,3 +1798,128 @@ def test_convert_weights_rejects_quantized_tensors_that_dont_split(
 
     with pytest.raises(ValueError, match=f"Cannot split '{module}.weight_scale'"):
         list(convert([(f"{module}.weight_scale", torch.rand(5, 1))]))
+
+
+@pytest.mark.skipif(
+    not hasattr(core_model_loading, "Split"), reason="`Split` needs Transformers 5.20"
+)
+@pytest.mark.parametrize("source", ["safetensors", "bin", "memory"])
+def test_lora_is_split_like_converted_weights(
+    source, tmp_path, monkeypatch, dist_init, default_vllm_config
+):
+    """A LoRA for a fused checkpoint module (Molmo2's `att_proj` and `ff_proj`, here
+    under a base model prefix other than `model`) loads into the modules its weight is
+    split into: `lora_B` by rows, with its `lora_A`, rank and scaling (here from
+    `alpha_pattern` and `rank_pattern`). A renamed module's LoRA loads as before, a
+    split module's on another pipeline rank isn't split, and one without the pieces'
+    rows is rejected."""
+    model = nn.Module()
+    model.language_model = text = nn.Module()
+    text.layers = nn.ModuleList([nn.Module(), PPMissingLayer()])
+    layer = text.layers[0]
+    # Wrapped, as when LoRA is enabled
+    layer.qkv_proj = MergedQKVParallelLinearWithLoRA(
+        QKVParallelLinear(4, head_size=2, total_num_heads=2, total_num_kv_heads=1)
+    )
+    layer.o_proj = ReplicatedLinear(4, 4, bias=False)
+    layer.gate_up_proj = MergedColumnParallelLinearWithLoRA(
+        MergedColumnParallelLinear(4, [3, 3])
+    )
+    split = WeightConverter(
+        source_patterns="att_proj",
+        target_patterns=["q_proj", "k_proj", "v_proj"],
+        operations=[core_model_loading.Split(dim=0)],
+    )
+    chunk = WeightConverter(
+        source_patterns="ff_proj.weight",
+        target_patterns=["up_proj.weight", "gate_proj.weight"],
+        operations=[core_model_loading.Chunk(dim=0)],
+    )
+    for converter in (split, chunk):
+        converter.scope_prefix, converter.base_model_prefix = "language_model", "llm"
+    renamings = [
+        WeightRenaming(r"transformer\.", "language_model."),
+        WeightRenaming(r"attn_out", "o_proj"),
+    ]
+    stub = _stub_for(model, *renamings, split, chunk, base_model_prefix="llm")
+    stacked: dict[str, tuple[str, ShardId]] = {
+        f".{p}_proj": (".qkv_proj", p) for p in "qkv"
+    }
+    stacked |= {".gate_proj": (".gate_up_proj", 0), ".up_proj": (".gate_up_proj", 1)}
+    stub.hf_to_vllm_mapper |= WeightsMapper(orig_to_new_stacked=stacked)
+    # Missing layers are cached by `id`, which a later model may reuse
+    monkeypatch.setattr(
+        "vllm.model_executor.models.utils._model_to_pp_missing_layer_names", {}
+    )
+    lora = {
+        "att_proj": (torch.rand(2, 4), torch.rand(8, 2)),
+        "attn_out": (torch.rand(2, 4), torch.rand(4, 2)),
+        "ff_proj": (torch.rand(3, 4), torch.rand(6, 3)),
+    }
+    tensors = {}
+    for i in range(2):
+        for module, (lora_a, lora_b) in lora.items():
+            prefix = f"base_model.model.llm.transformer.layers.{i}.{module}"
+            tensors[f"{prefix}.lora_A.weight"] = lora_a.clone()
+            tensors[f"{prefix}.lora_B.weight"] = lora_b.clone()
+    peft_helper = PEFTHelper.from_dict(
+        {
+            "r": 2,
+            "lora_alpha": 2,
+            "target_modules": list(lora),
+            "alpha_pattern": {"att_proj": 4},
+            "rank_pattern": {"ff_proj": 3},
+        }
+    )
+    kwargs = dict(
+        peft_helper=peft_helper,
+        device="cpu",
+        weights_mapper=stub.hf_to_vllm_mapper.get_rename_mapper(),
+        split_rows=stub.lora_split_rows,
+    )
+    expected = {"q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "gate_proj"}
+
+    if source == "safetensors":
+        save_file(tensors, tmp_path / "adapter_model.safetensors")
+    elif source == "bin":
+        torch.save(tensors, tmp_path / "adapter_model.bin")
+    if source != "memory":
+        lora_model = LoRAModel.from_local_checkpoint(
+            str(tmp_path), expected, lora_model_id=1, **kwargs
+        )
+    else:
+        lora_model = LoRAModel.from_lora_tensors(
+            1, tensors, expected_lora_modules=expected, **kwargs
+        )
+
+    loras = {
+        name.removeprefix("model.language_model.layers."): weights
+        for name, weights in lora_model.loras.items()
+    }
+    layer_1 = {"1.att_proj", "1.o_proj", "1.ff_proj"}
+    assert loras.keys() == {f"0.{target}" for target in expected} | layer_1
+    for module, rows, rank, scaling in [
+        ("att_proj", {"q_proj": 4, "k_proj": 2, "v_proj": 2}, 2, 2.0),
+        ("attn_out", {"o_proj": 4}, 2, 1.0),
+        ("ff_proj", {"up_proj": 3, "gate_proj": 3}, 3, 2 / 3),
+    ]:
+        lora_a, lora_b = lora[module]
+        for target, piece in zip(rows, lora_b.split(list(rows.values()))):
+            assert loras[f"0.{target}"].rank == rank
+            assert loras[f"0.{target}"].scaling == pytest.approx(scaling)
+            torch.testing.assert_close(
+                loras[f"0.{target}"].lora_a, lora_a, rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                loras[f"0.{target}"].lora_b, piece, rtol=0, atol=0
+            )
+
+    # A `lora_B` without the pieces' rows, e.g. from an adapter for another size. The
+    # split runs in `from_lora_tensors` for every source, so one source checks it.
+    if source == "memory":
+        key = "base_model.model.llm.transformer.layers.0.att_proj.lora_B.weight"
+        tensors[key] = torch.rand(7, 2)
+        with pytest.raises(ValueError, match="Cannot split the LoRA of '.*att_proj'"):
+            LoRAModel.from_lora_tensors(
+                1, tensors, expected_lora_modules=expected, **kwargs
+            )
