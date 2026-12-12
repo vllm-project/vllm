@@ -3,11 +3,14 @@
 import copy
 import hashlib
 import importlib
+import json
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, get_args, get_type_hints
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -35,6 +38,12 @@ from vllm.config import (
 from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_events import KVEventsConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.distributed.kv_events import (
+    AllBlocksCleared,
+    BlockRemoved,
+    BlockStored,
+    KVEventBatch,
+)
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -70,9 +79,9 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
+    HiSparseDeviceManager,
+    HiSparseHostManager,
     HiSparseHotManager,
-    HiSparseResidentManager,
-    HiSparseSourceManager,
     MambaManager,
     SinkFullAttentionManager,
     SlidingWindowManager,
@@ -106,8 +115,8 @@ from vllm.v1.request import Request
 pytestmark = pytest.mark.cpu_test
 
 
-def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():
-    """Running requests pin only their resident tail; the newest still needs its
+def test_hisparse_steady_state_concurrency_excludes_released_device_pages():
+    """Running requests pin only their device tail; the newest still needs its
     full in-flight window to be admitted."""
     block_size = 16
     config = SimpleNamespace(
@@ -125,13 +134,13 @@ def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():
         kv_cache_groups=[
             new_kv_cache_group(
                 ["source"],
-                HiSparseSourceManager.layer_config(attn_spec),
+                HiSparseHostManager.layer_config(attn_spec),
                 host_resident=True,
             ),
             new_kv_cache_group(["indexer"], attn_spec),
             new_kv_cache_group(
-                ["resident"],
-                HiSparseResidentManager.layer_config(page),
+                ["device"],
+                HiSparseDeviceManager.layer_config(page),
             ),
             new_kv_cache_group(
                 ["hot"],
@@ -141,10 +150,10 @@ def test_hisparse_steady_state_concurrency_excludes_spilled_resident_pages():
         hisparse_host_num_blocks=100,
     )
 
-    # Admission takes indexer 10 + resident 10 + hot 4 = 24 blocks and steady
+    # Admission takes indexer 10 + device 10 + hot 4 = 24 blocks and steady
     # state 16, so 3 fit (2 x 16 + 24 <= 64) but not 4 (3 x 16 + 24 > 64).
     assert get_hisparse_steady_state_concurrency(config, kv_cache_config) == 3.5
-    # The worst-case bound charges all 10 resident pages.
+    # The worst-case bound charges all 10 device pages.
     assert get_max_concurrency_for_kv_cache_config(
         config, kv_cache_config
     ) == pytest.approx(64 / 24)
@@ -198,7 +207,7 @@ def test_hisparse_host_pool_must_fit_max_model_len(monkeypatch, extra_blocks, ok
 
 
 def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
-    """Workers report HiSparse's resident/hot caches, which lay out their own raw
+    """Workers report HiSparse's device/hot caches, which lay out their own raw
     backing; KV cache layout resolution must skip them."""
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     specs: dict[str, KVCacheLayerConfig] = {
@@ -228,7 +237,7 @@ def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
     reported = specs | {
         name: KVCacheLayerConfig(group.manager_config, spec)
         for group in get_hisparse_kv_cache_groups(config, specs) or []
-        if issubclass(group.manager_cls, (HiSparseResidentManager, HiSparseHotManager))
+        if issubclass(group.manager_cls, (HiSparseDeviceManager, HiSparseHotManager))
         for name, spec in group.kv_cache_specs.items()
     }
     assert len(reported) > len(specs)
@@ -245,11 +254,11 @@ def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("source_alignment", "hot_alignment"),
+    ("host_alignment", "hot_alignment"),
     [(None, 576 * 2), (MultipleOf(64), 64 * 576 * 2), (MultipleOf(32), 32 * 576 * 2)],
 )
 def test_hisparse_packs_hot_layers_up_to_largest_device_page(
-    source_alignment, hot_alignment
+    host_alignment, hot_alignment
 ):
     """Hybrid models share the device pool with larger non-MLA pages; hot
     layers must pack up to that page, not one group per index group, and
@@ -262,7 +271,7 @@ def test_hisparse_packs_hot_layers_up_to_largest_device_page(
             head_size=576,
             cache_role=SparseCacheRole.SPARSE,
             is_index_group_leader=True,
-            block_stride_alignment=source_alignment,
+            block_stride_alignment=host_alignment,
             **mla,
         )
         specs[f"model.layers.{layer}.self_attn.indexer"] = MLAAttentionSpec(
@@ -1216,6 +1225,87 @@ def test_to_event_extra_keys_keeps_untagged_event_format():
     assert to_event_extra_keys([extra_keys, None]) == [event_keys, None]
     assert to_event_extra_keys([]) is None
     assert to_event_extra_keys(None) is None
+
+
+def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
+    """The Rust frontend decodes KV events field by field to serve them over
+    gRPC, so it does not forward an event type or field it does not know."""
+    (events,) = get_args(get_type_hints(KVEventBatch)["events"])
+    fields = {
+        struct.__name__: [field.encode_name for field in msgspec.structs.fields(struct)]
+        for struct in (KVEventBatch, *get_args(events))
+    }
+    assert fields == {
+        "KVEventBatch": ["ts", "events", "data_parallel_rank"],
+        "BlockStored": [
+            "block_hashes",
+            "parent_block_hash",
+            "token_ids",
+            "block_size",
+            "lora_id",
+            "medium",
+            "lora_name",
+            "extra_keys",
+            "group_idx",
+            "kv_cache_spec_kind",
+            "kv_cache_spec_sliding_window",
+            "locality",
+            "ownership",
+            "session_id",
+            "lookahead_token_ids",
+        ],
+        "BlockRemoved": [
+            "block_hashes",
+            "medium",
+            "group_idx",
+            "locality",
+            "ownership",
+        ],
+        "AllBlocksCleared": [],
+    }, (
+        "KV cache events changed: update the decoder in "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and the messages "
+        "in rust/proto/kv_events.proto, then this list."
+    )
+
+
+def test_kv_event_batch_matches_rust_frontend_vector():
+    """Keep the Rust frontend's KV event decoder fixture pinned to the real
+    Python `msgspec` wire encoding."""
+    vector_path = (
+        Path(__file__).resolve().parents[3]
+        / "rust"
+        / "src"
+        / "engine-core-client"
+        / "src"
+        / "tests"
+        / "kv_event_batch_vector.json"
+    )
+    batch = KVEventBatch(
+        1.5,
+        [
+            BlockStored(
+                [2**64 - 1, -7, b"\xab\xcd"],
+                None,
+                [1, 70000],
+                1,
+                None,
+                "GPU",
+                None,
+                [("salt", b"digest", ("img", 3)), None, None],
+            ),
+            BlockRemoved([7], "GPU"),
+            AllBlocksCleared(),
+        ],
+        0,
+    )
+    assert json.loads(vector_path.read_text()) == {
+        "msgpack_hex": msgspec.msgpack.encode(batch).hex()
+    }, (
+        "KVEventBatch wire encoding changed: update "
+        "rust/src/engine-core-client/src/protocol/kv_events.rs and "
+        "rust/src/engine-core-client/src/tests/kv_event_batch_vector.json."
+    )
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
