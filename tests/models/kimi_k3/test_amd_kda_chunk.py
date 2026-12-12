@@ -547,34 +547,57 @@ def _slice_inputs(inp: dict, start: int, end: int, h0: torch.Tensor) -> dict:
     return part
 
 
-def test_gluon_hands_checkpoint_steps_to_fused() -> None:
-    """A chunked prefill can switch backends on the step that checkpoints.
-
-    The layer runs Gluon by default and the fused kernel only on the steps that
-    carry a checkpoint, since AITER's chunk_kda cannot export one. Each backend
-    resumes from the state the other left, so the output, the final state and
-    the checkpoint must all match a Triton prefill of the whole prompt.
-    """
-    _requires_kernel()
+def test_gluon_prefill_is_unavailable_with_flash_kda_disabled(monkeypatch) -> None:
     from vllm._aiter_ops import rocm_aiter_ops
 
     if not rocm_aiter_ops.is_kda_gluon_prefill_available():
-        pytest.skip("AITER Gluon chunk_kda is not available here")
+        pytest.skip("AITER FlashKDA is not available here")
+    from aiter.ops.triton._triton_kernels.kimi_delta_attn import flash_kda
+
+    importable = rocm_aiter_ops._kda_gluon_prefill_importable
+    monkeypatch.setattr(flash_kda, "AITER_FDA_ENABLE", False)
+    importable.cache_clear()
+    try:
+        assert not rocm_aiter_ops.is_kda_gluon_prefill_available()
+    finally:
+        monkeypatch.undo()
+        importable.cache_clear()
+
+
+def test_gluon_exports_the_checkpoint() -> None:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not rocm_aiter_ops.is_kda_gluon_prefill_available():
+        pytest.skip("AITER FlashKDA is not available here")
 
     inp = _inputs([1024], seed=31)
     o_ref, state_ref = _run(inp, use_fused=False)
     _, ckpt_ref = _run(_prefix_inputs(inp, 0, 512), use_fused=False)
 
-    # Three steps of one prompt: Gluon, fused with a checkpoint at token 512,
-    # then Gluon again.
-    o1, s1 = _run(_slice_inputs(inp, 0, 256, inp["h0"]), False, backend="gluon")
-    ckpt, (o2, s2) = _run_with_checkpoints(_slice_inputs(inp, 256, 768, s1), [256])
-    o3, s3 = _run(_slice_inputs(inp, 768, 1024, s2), False, backend="gluon")
-
-    o = torch.cat([o1, o2, o3], dim=1)
+    cache, idx, warm = _paged_cache(inp, [True], [3], slots=8)
+    ckpt = _checkpoint_buffer(2)
+    o, _ = _run_paged(
+        inp,
+        cache,
+        idx,
+        warm,
+        use_fused=False,
+        backend="gluon",
+        checkpoint_state=ckpt,
+        checkpoint_offsets=torch.tensor([512], device="cuda", dtype=torch.int32),
+        checkpoint_state_indices=torch.ones(1, device="cuda", dtype=torch.int32),
+    )
     torch.testing.assert_close(o.float(), o_ref.float(), rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(s3, state_ref, rtol=5e-3, atol=5e-3)
-    torch.testing.assert_close(ckpt[0], ckpt_ref[0], rtol=5e-3, atol=5e-3)
+    torch.testing.assert_close(cache[3], state_ref[0], rtol=5e-3, atol=5e-3)
+    torch.testing.assert_close(ckpt[1], ckpt_ref[0], rtol=5e-3, atol=5e-3)
+
+    o_tail, state_tail = _run(
+        _slice_inputs(inp, 512, 1024, ckpt[1:2].clone()), False, backend="gluon"
+    )
+    torch.testing.assert_close(
+        o_tail.float(), o_ref[:, 512:].float(), rtol=2e-2, atol=2e-2
+    )
+    torch.testing.assert_close(state_tail, state_ref, rtol=5e-3, atol=5e-3)
 
 
 @pytest.mark.parametrize("offset", [100, 63, 65, 1024])
@@ -720,7 +743,7 @@ def _run_paged(inp: dict, cache, idx, warm, use_fused: bool, **kw):
         has_initial_state=warm,
         use_qk_l2norm_in_kernel=True,
         cu_seqlens=inp["cu"],
-        backend="fused" if use_fused else "triton",
+        backend=kw.pop("backend", "fused" if use_fused else "triton"),
         **kw,
     )
 
@@ -1078,3 +1101,32 @@ def test_padded_checkpoint_stride_is_honoured(dtype: torch.dtype) -> None:
     assert torch.equal(raw[touched, row:], before[touched, row:]), (
         "the kernel wrote into the inter-row padding"
     )
+
+
+@pytest.mark.parametrize("seqlens", [[64], [4096], [513, 64, 1, 1200]])
+def test_gluon_fused_norm_matches_separate_norm(
+    seqlens: list[int], default_vllm_config
+) -> None:
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
+
+    if not rocm_aiter_ops.is_kda_gluon_prefill_available():
+        pytest.skip("AITER FlashKDA is not available here")
+
+    inp = _inputs(seqlens, seed=len(seqlens))
+    gate = torch.randn_like(inp["q"])
+    norm = FusedRMSNormGated(HEAD_DIM, activation="sigmoid", device="cuda")
+    torch.nn.init.normal_(norm.weight)
+
+    o_ref, _ = _run(inp, use_fused=False, backend="gluon")
+    o_ref = norm.forward_native(o_ref, gate)
+    o_fused, _ = _run(
+        inp,
+        use_fused=False,
+        backend="gluon",
+        out_gate=gate,
+        norm_weight=norm.weight,
+        norm_eps=norm.eps,
+    )
+
+    torch.testing.assert_close(o_fused.float(), o_ref.float(), rtol=2e-2, atol=2e-2)
