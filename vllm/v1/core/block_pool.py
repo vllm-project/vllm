@@ -203,6 +203,11 @@ class BlockPool:
             )
             if not block:
                 return None
+            # A block whose contents are being copied out is not a usable hit:
+            # the copy is still reading it, so re-owning it would race. Its
+            # hash stays so whoever copied it out can still record the store.
+            if self._is_held(block):
+                return None
             cached_blocks.append(block)
         return cached_blocks
 
@@ -715,6 +720,8 @@ class BlockPool:
         """
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+        if num_blocks == 0:
+            return []
 
         ret: list[KVCacheBlock] = self._pop_free_blocks(num_blocks)
 
@@ -1024,7 +1031,10 @@ class BlockPool:
         `get_new_blocks` hands out before any cached prefix block."""
         count = 0
         for block in self.free_block_queue.iter_blocks_after(None):
-            if count >= limit or block.block_hash is not None:
+            # A held block is not handed out, so it cannot be part of the run
+            # `get_new_blocks` will actually return; counting it made this
+            # exceed `get_num_free_blocks`, which does subtract holds.
+            if count >= limit or block.block_hash is not None or self._is_held(block):
                 break
             count += 1
         return count
