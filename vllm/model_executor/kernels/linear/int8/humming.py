@@ -10,6 +10,7 @@ from vllm.model_executor.layers.quantization.utils.humming import (
     prepare_humming_linear_layer_config,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
 from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
@@ -53,12 +54,14 @@ class HummingInt8LinearKernel(Int8LinearKernel):
         name_map = {"weight": weight_name, "weight_scale": weight_scale_name}
         quant_config = {"quant_method": "humming", "dtype": "int8"}
         weight = getattr(layer, weight_name)
-        weight.data = weight.data + 128
+        weight.data.add_(128)  # in place: a rerun keeps its address
 
         convert_linear_layer_to_humming_standard(layer=layer, name_map=name_map)
         self.layer_config = prepare_humming_linear_layer_config(layer, quant_config)
         self.compute_config = get_humming_linear_compute_config()
-        self.locks = create_humming_locks(layer.weight.device)
+        self.locks = refill_derived(
+            self, "locks", create_humming_locks(layer.weight.device)
+        )
 
     def apply_weights(
         self,

@@ -15,6 +15,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Static,
 )
+from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
 from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
@@ -107,7 +108,9 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
             allow_input_schema_fallback=self._allows_input_schema_fallback(act_key),
         )
         self.compute_config = get_humming_linear_compute_config()
-        self.locks = create_humming_locks(layer.weight.device)
+        self.locks = refill_derived(
+            self, "locks", create_humming_locks(layer.weight.device)
+        )
 
     def apply_weights(
         self,

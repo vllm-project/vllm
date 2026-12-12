@@ -3,6 +3,7 @@
 """Prepare and execute Humming linear layers."""
 
 import json
+import weakref
 from typing import TYPE_CHECKING
 
 import torch
@@ -13,6 +14,7 @@ from vllm.model_executor.layers.quantization.utils.humming.schema import (
     check_and_fallback_input_schema,
 )
 from vllm.model_executor.utils import (
+    _in_own_storage,
     get_live_param,
     kernel_parameters,
     move_parameter,
@@ -34,6 +36,45 @@ def _nbytes(t: torch.Tensor) -> int:
     return t.numel() * t.element_size()
 
 
+_FLAGS = ("runtime_name", "retired")
+
+
+def _flags(p: torch.Tensor | None) -> dict:
+    return {} if p is None else {k: p.__dict__[k] for k in _FLAGS if k in p.__dict__}
+
+
+def restore_source_parameters(layer: torch.nn.Module) -> None:
+    """Show a rerun of the conversion (direct reload) the parameters the first
+    run saw: same names, objects and flags. Parameters it created are set aside
+    until `replace_layer_parameters` writes them again, keeping their addresses."""
+    params = layer._parameters
+    record = layer.__dict__.get("_humming_params", {})
+    source = {n: ref and ref() for n, (ref, _) in record.items()}
+    if not record or any(
+        ref is not None and (source[n] is None or params.get(n) is not source[n])
+        for n, (ref, _) in record.items()
+    ):
+        # first run, or the parameters were recreated (layerwise reload)
+        layer._humming_params = {
+            n: (p if p is None else weakref.ref(p), _flags(p))
+            for n, p in params.items()
+        }
+        layer._humming_created = {}
+        return
+    kept = {id(p) for p in source.values()}
+    # merged with those still set aside, in case the last rerun failed
+    layer._humming_created |= {
+        n: p for n, p in params.items() if p is not None and id(p) not in kept
+    }
+    for n, p in source.items():
+        if p is not None:
+            for k in _FLAGS:
+                p.__dict__.pop(k, None)
+            p.__dict__.update(record[n][1])
+    params.clear()
+    params.update(source)
+
+
 def replace_layer_parameters(
     layer: torch.nn.Module, tensors: dict[str, torch.Tensor], names: list[str]
 ) -> None:
@@ -44,6 +85,10 @@ def replace_layer_parameters(
     one, is also registered under a new name (see `move_parameter`); any other
     keeps its data, retired."""
     params = layer._parameters
+    created = layer.__dict__.get("_humming_created", {})
+    for name in tensors:
+        if params.get(name) is None and name in created:
+            params[name] = created[name]  # a rerun keeps its object and address
     replaced = {id(p) for name in tensors if (p := params.get(name)) is not None}
     leftovers = {
         name: p
@@ -84,6 +129,18 @@ def replace_layer_parameters(
     for name in leftovers:
         retire_parameter(layer, name)
     for name, tensor in tensors.items():
+        p = params.get(name)
+        if (
+            p is not None
+            and p is created.get(name)
+            and tensor.untyped_storage().data_ptr() != p.untyped_storage().data_ptr()
+        ):
+            # a later step may grow it again: write into its whole storage,
+            # contiguous if its strided layout does not fit there
+            for t in (tensor, tensor.contiguous()):
+                if (view := _in_own_storage(p, t, whole_storage=True)) is not t:
+                    tensor = p.data = view
+                    break
         set_kernel_parameter(layer, name, tensor)
 
 
@@ -159,6 +216,7 @@ def prepare_humming_linear_layer_config(
     shape_n_stacks = layer.output_partition_sizes
 
     # Step 1: convert weight and input schemas to humming standard format
+    restore_source_parameters(layer)
     source_tensors = kernel_parameters(layer)
     weight_schema, tensors = weight_schema.convert_humming(
         tensors=source_tensors,
@@ -214,8 +272,10 @@ def prepare_humming_linear_layer_config(
     )
     tensors.update(input_tensors)
     if "bias" in tensors:
-        zero_bias = torch.zeros_like(tensors["bias"])
-        layer.register_buffer("zero_bias", zero_bias)
+        if (zero_bias := getattr(layer, "zero_bias", None)) is None:
+            layer.register_buffer("zero_bias", torch.zeros_like(tensors["bias"]))
+        else:
+            zero_bias.zero_()  # a rerun keeps the address captured graphs read
     replace_layer_parameters(layer, tensors, list(layer._parameters))
 
     return config

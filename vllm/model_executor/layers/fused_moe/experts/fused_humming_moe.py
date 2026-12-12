@@ -214,6 +214,7 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         )
 
     quant_config: "HummingMoEQuantConfig"
+    kept_constants: tuple[str, ...] = ("locks",)
 
     @staticmethod
     def prepare_fp8_weights(

@@ -129,6 +129,7 @@ steps:
   - vllm/model_executor/layers/quantization/online/
   - vllm/model_executor/layers/quantization/quark/
   - vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
+  - vllm/model_executor/layers/quantization/utils/humming/
   - vllm/model_executor/utils.py
   - vllm/model_executor/model_loader/reload/
   - vllm/distributed/localization.py

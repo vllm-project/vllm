@@ -509,6 +509,7 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
             routing_tables=layer._expert_routing_tables(),
         )
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        self.moe_kernel.fused_experts.keep_constants(layer)
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
@@ -1345,6 +1346,7 @@ class QuarkW8A8Int8MoEMethod(QuarkMoEMethod):
                 else None
             ),
         )
+        self.moe_kernel.fused_experts.keep_constants(layer)
 
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
