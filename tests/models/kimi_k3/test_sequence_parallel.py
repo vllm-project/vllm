@@ -7,6 +7,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.nn.functional as F
 from torch import nn
 
 from vllm.config import ParallelConfig
@@ -14,6 +16,7 @@ from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.models.common.ops import sequence_parallel as sp_ops
 from vllm.models.kimi_k3.nvidia import model as kimi_model
 from vllm.models.kimi_k3.nvidia import mtp as kimi_mtp
+from vllm.models.kimi_k3.nvidia.dsa import _ShardedDSAInputs
 from vllm.platforms import current_platform
 
 
@@ -235,6 +238,42 @@ def test_kimi_pipeline_stage_sends_aux_hidden_states_unsharded(monkeypatch):
     torch.testing.assert_close(output["residual"], torch.ones(2, 2))
     torch.testing.assert_close(
         output["aux_hidden_states_0"], torch.cat([local_aux, local_aux + 100])[:3]
+    )
+
+
+def _check_sharded_dsa_inputs(rank: int, init_method: str):
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2)
+    try:
+        hidden = torch.arange(10, dtype=torch.bfloat16, device="cpu").view(5, 2)
+        local_hidden = F.pad(hidden, (0, 0, 0, 1)).chunk(2)[rank]
+        checkpoint = torch.arange(14, dtype=hidden.dtype, device="cpu").view(7, 2)
+        qkv, index, gates = checkpoint.split((2, 1, 4))
+        reference = (qkv, index, gates.chunk(2)[rank])
+        params = tuple(nn.Parameter(w.clone(), requires_grad=False) for w in reference)
+        inputs = _ShardedDSAInputs(*params, dist.group.WORLD)
+        address = inputs.weight.data_ptr()
+
+        def check_projections():
+            expected = tuple(F.linear(hidden, w) for w in reference)
+            torch.testing.assert_close(
+                inputs.project(local_hidden, hidden.shape[0]), expected, atol=0, rtol=0
+            )
+
+        check_projections()
+        for _ in range(2):
+            checkpoint.add_(1)
+            for param, weight in zip(params, reference):
+                param.copy_(weight)
+            inputs.refresh_weights(*params)
+            assert inputs.weight.data_ptr() == address
+            check_projections()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sharded_dsa_projections_match_before_and_after_weight_reload(tmp_path):
+    torch.multiprocessing.spawn(
+        _check_sharded_dsa_inputs, args=((tmp_path / "gloo").as_uri(),), nprocs=2
     )
 
 

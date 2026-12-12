@@ -813,6 +813,14 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.
 
 !!! note
+    Kimi-K3.1 on NVIDIA GPUs can project sequence-sharded prefill inputs before
+    exchanging them across tensor-parallel ranks. Enable this option with
+    `--additional-config '{"kimi_shardq_a_proj": true}'` when using sequence
+    parallelism and decode context parallelism across multiple ranks. It is off
+    by default and applies to eligible BF16 DSA projections in batches of at
+    least 1,024 tokens.
+
+!!! note
     To use `allenai/MolmoWeb-4B` or `allenai/MolmoWeb-8B`, serve the checkpoint
     with the Molmo2 architecture and disable multimodal-prefix attention:
     `--hf-overrides '{"architectures": ["Molmo2ForConditionalGeneration"], "is_mm_prefix_lm": false}'`.
