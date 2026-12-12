@@ -85,6 +85,7 @@ from vllm.logprobs import LogprobsOnePosition, SampleLogprobs
 from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput
 from vllm.parser import Parser, ParserManager
+from vllm.reasoning import ReasoningParser
 from vllm.renderers import TokenizeParams
 from vllm.renderers.online_renderer import (
     OnlineRenderer,
@@ -97,6 +98,35 @@ from vllm.utils import random_uuid
 from vllm.utils.collection_utils import as_list
 
 logger = init_logger(__name__)
+
+
+def _content_logprobs(
+    logprobs: list[Logprob],
+    token_ids: Sequence[int],
+    reasoning_parser: ReasoningParser,
+    content: str | None,
+    tokenizer: TokenizerLike,
+) -> list[Logprob]:
+    """Keep the logprobs of the tokens after the reasoning, as streaming does.
+
+    Some parsers can't locate the content by token ids: they raise, return `[]`
+    or every id, or return only the ids after a repeated end token. So the
+    logprobs are only trimmed when the content ids are a proper suffix of the
+    output whose text starts with the message text.
+    """
+    token_ids = list(token_ids)
+    try:
+        content_ids = reasoning_parser.extract_content_ids(token_ids) or []
+    except NotImplementedError:
+        return logprobs
+    num_content = len(content_ids)
+    if not 0 < num_content < len(token_ids) or token_ids[-num_content:] != content_ids:
+        return logprobs
+    # Some parsers strip the whitespace before the content.
+    text = tokenizer.decode(content_ids)
+    if content and not (text.startswith(content) or text.lstrip().startswith(content)):
+        return logprobs
+    return logprobs[-num_content:]
 
 
 class OpenAIServingResponses(GenerateBaseServing):
@@ -1070,6 +1100,14 @@ class OpenAIServingResponses(GenerateBaseServing):
             if not request.include_reasoning:
                 reasoning = None
                 logprobs = None
+            elif logprobs and reasoning is not None and parser.reasoning_parser:
+                logprobs = _content_logprobs(
+                    logprobs,
+                    final_output.token_ids,
+                    parser.reasoning_parser,
+                    content,
+                    tokenizer,
+                )
             return build_response_output_items(
                 reasoning=reasoning,
                 content=content,
