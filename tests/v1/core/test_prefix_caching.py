@@ -7642,7 +7642,8 @@ def test_mamba_deprioritize_superseded_state():
     """States two or more turns behind the latest tip are deprioritized across
     all Mamba groups (evicted after uncached blocks but before normal
     LRU-cached blocks), while the immediate predecessor stays in normal LRU as
-    a rollback fallback."""
+    a rollback fallback. The base of the chain of continuations (the first
+    turn's state, each turn extends the previous one) is exempt."""
     block_size = 16
     manager = make_kv_cache_manager(
         _make_hybrid_kv_cache_config(block_size, 60, ["full", "mamba", "mamba"]),
@@ -7667,10 +7668,15 @@ def test_mamba_deprioritize_superseded_state():
     assert t1_block is not None and older_block is not None
     assert free_blocks.index(t1_block[0]) > free_blocks.index(older_block[0])
 
-    # A third turn makes turn1 two turns behind (superseded) and promotes turn2
-    # to the one-turn fallback.
+    # A third turn makes turn1 two turns behind, but turn1 holds the chain
+    # base, so it is not deprioritized; turn2 becomes the one-turn fallback.
     turn3 = make_request("t3", [1] * 40 + [2] * 40 + [3] * 40, block_size, sha256)
     assert _run_mamba_finished_request(manager, turn3, [112, 120]) == 80
+    # A fourth turn makes turn2 two turns behind (superseded).
+    turn4 = make_request(
+        "t4", [1] * 40 + [2] * 40 + [3] * 40 + [4] * 40, block_size, sha256
+    )
+    assert _run_mamba_finished_request(manager, turn4, [144, 160]) == 112
 
     free_blocks = pool.free_block_queue.get_all_free_blocks()
     num_uncached = sum(b.block_hash is None for b in free_blocks)
@@ -7678,14 +7684,16 @@ def test_mamba_deprioritize_superseded_state():
 
     # Consuming all uncached blocks keeps the deprioritized states alive.
     pool.get_new_blocks(num_uncached)
-    assert pool.get_cached_block(turn1.block_hashes[1], [1, 2]) is not None
-
-    # The first 2 cached evictions take turn1's superseded states across both
-    # Mamba groups while keeping turn2's fallback and older's prefix intact.
-    pool.get_new_blocks(2)
-    assert pool.get_cached_block(turn1.block_hashes[1], [1]) is None
-    assert pool.get_cached_block(turn1.block_hashes[1], [2]) is None
     assert pool.get_cached_block(turn2.block_hashes[4], [1, 2]) is not None
+
+    # The first 2 cached evictions take turn2's superseded states across both
+    # Mamba groups while keeping the chain base, turn3's fallback and older's
+    # prefix intact.
+    pool.get_new_blocks(2)
+    assert pool.get_cached_block(turn2.block_hashes[4], [1]) is None
+    assert pool.get_cached_block(turn2.block_hashes[4], [2]) is None
+    assert pool.get_cached_block(turn1.block_hashes[1], [1, 2]) is not None
+    assert pool.get_cached_block(turn3.block_hashes[6], [1, 2]) is not None
     assert pool.get_cached_block(older.block_hashes[1], [0, 1, 2]) is not None
 
 
@@ -7767,6 +7775,108 @@ def test_mamba_refresh_keeps_replayed_hits_and_deprioritization():
     superseded = pool.get_cached_block(turns[0].block_hashes[3], [1])
     assert superseded is not None
     assert next(b for b in free_blocks if b.block_hash is not None) is superseded[0]
+
+
+def _make_chain_base_manager(num_blocks: int = 120) -> KVCacheManager:
+    return make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, num_blocks, ["full", "mamba"]),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=16,
+        retention_interval=0,
+    )
+
+
+def _free_position(manager: KVCacheManager, req: Request, num_tokens: int) -> int:
+    """Position in the free queue (higher = evicted later) of the Mamba state
+    cached by `req` at `num_tokens`."""
+    pool = manager.block_pool
+    block_hash = req.block_hashes[num_tokens // 16 - 1]
+    cached = pool.get_cached_block(block_hash, [1])
+    assert cached is not None
+    return pool.free_block_queue.get_all_free_blocks().index(cached[0])
+
+
+def test_mamba_refresh_follows_continuations_to_chain_base():
+    """A request whose prompt continues the previous request (prompt + output)
+    refreshes the chain's first prompt state, where a template that drops
+    reasoning at the next user message resumes."""
+    manager = _make_chain_base_manager()
+    first = make_request("r1", [1] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
+    other = make_request("o", [9] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
+    second = make_request("r2", list(first.all_token_ids) + [2] * 8, 16, sha256)
+    # Resumes from the first request's decode state at 64.
+    assert _run_mamba_finished_request(manager, second, [72, 80], 32) == 64
+
+    # The base (the first prompt state, at 32) now outlives the states of a
+    # conversation that finished after the first request but before the second.
+    assert _free_position(manager, first, 32) > _free_position(manager, other, 32)
+    assert _free_position(manager, first, 32) > _free_position(manager, other, 64)
+
+
+def test_mamba_refresh_chain_base_with_short_outputs():
+    """Outputs shorter than a block cache no decode state, so each request
+    resumes from the previous prompt state. The continuation check still links
+    the chain, and the base is neither left to age nor deprioritized as a
+    superseded tip."""
+    manager = _make_chain_base_manager()
+    first = make_request("r1", [1] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, first, [32, 40], 4) == 0
+    others = []
+    prev = first
+    for i, hit in enumerate((32, 48)):
+        other = make_request(f"o{i}", [9 - i] * 40, 16, sha256)
+        assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
+        others.append(other)
+        tokens = list(prev.all_token_ids) + [2 + i] * 12
+        req = make_request(f"r{i + 2}", tokens, 16, sha256)
+        end = req.num_prompt_tokens
+        assert _run_mamba_finished_request(manager, req, [end - 8, end], 4) == hit
+        prev = req
+
+    base = _free_position(manager, first, 32)
+    for other in others:
+        assert base > _free_position(manager, other, 32)
+        assert base > _free_position(manager, other, 64)
+
+
+def test_mamba_refresh_own_prompt_state_when_output_rewritten():
+    """A request that resumes from the previous prompt state but does not
+    replay the previous output is not a continuation: it refreshes its own
+    prompt state, as without the continuation check."""
+    manager = _make_chain_base_manager()
+    first = make_request("r1", [1] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
+    other = make_request("o", [9] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
+    # Same prompt, rewritten output.
+    second = make_request("r2", [1] * 40 + [7] * 20, 16, sha256)
+    assert _run_mamba_finished_request(manager, second, [48, 60], 32) == 32
+
+    assert _free_position(manager, second, 48) > _free_position(manager, other, 64)
+
+
+def test_mamba_refresh_stripped_turn_starts_new_chain():
+    """A user turn that drops the chain's outputs resumes from the chain base,
+    is not a continuation, and starts a new chain at its own prompt state."""
+    manager = _make_chain_base_manager()
+    first = make_request("r1", [1] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
+    second = make_request("r2", list(first.all_token_ids) + [2] * 8, 16, sha256)
+    assert _run_mamba_finished_request(manager, second, [72, 80], 32) == 64
+    # Stripped: the chain's outputs are gone, the next user message follows.
+    user = make_request("u", [1] * 40 + [4] * 24, 16, sha256)
+    assert _run_mamba_finished_request(manager, user, [48, 64], 32) == 32
+    other = make_request("o", [9] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
+    nxt = make_request("u2", list(user.all_token_ids) + [5] * 8, 16, sha256)
+    assert _run_mamba_finished_request(manager, nxt, [104], 32) == 96
+
+    # The new chain's base is the user turn's prompt state at 64, not 32.
+    assert _free_position(manager, user, 64) > _free_position(manager, other, 64)
+    assert _free_position(manager, first, 32) < _free_position(manager, other, 32)
 
 
 def test_mamba_deprioritize_keeps_shared_prefix_junction():

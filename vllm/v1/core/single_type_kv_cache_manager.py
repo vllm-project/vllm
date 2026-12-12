@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
@@ -43,6 +43,26 @@ if TYPE_CHECKING:
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
 # been extended once (retained as a one-turn rollback fallback).
 _FALLBACK_TIP: Final = BlockHash(b"")
+
+# Records kept per cached Mamba state, newest last (several requests can resume
+# from one state, e.g. sub-agents sharing a system prompt).
+_MAX_CONTINUATIONS_PER_STATE: Final = 4
+
+
+class _Continuation(NamedTuple):
+    """What a finished request leaves for the continuation check: a later
+    request continues it if its prompt starts with the first `num_tokens`
+    tokens of the finished request (prompt + output)."""
+
+    num_tokens: int
+    # Number of full hash blocks within `num_tokens`, and the hash of the last
+    # one. Block hashes are chained, so an equal hash means an equal prefix.
+    num_hashed_blocks: int
+    last_block_hash: BlockHash | None
+    # Python hash of the tokens past the hashed blocks, up to `num_tokens`.
+    tail_hash: int
+    # First prompt state of the chain of continuations the request belongs to.
+    base: BlockHash | None
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -2198,6 +2218,10 @@ class MambaManager(SingleTypeKVCacheManager):
             self._tips: dict[BlockHash, BlockHash | None] = {}
             self._req_hit: dict[str, BlockHash] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
+            # Cached state hash -> continuation records of the finished
+            # requests that cached it (or resumed from it, if they cached
+            # nothing).
+            self._continuations: dict[BlockHash, list[_Continuation]] = {}
 
     def add_local_computed_blocks(
         self,
@@ -2878,29 +2902,38 @@ class MambaManager(SingleTypeKVCacheManager):
         return idx
 
     def cache_blocks_on_free(self, request: Request) -> None:
-        """Refresh the latest prompt state, cache the held latest decode-crossed
-        boundary state and deprioritize superseded states."""
+        """Refresh the chain base, cache the held latest decode-crossed boundary
+        state and deprioritize superseded states."""
+        base = None
         if self.keep_decode_resume_state:
-            if request.is_finished():
+            rid = request.request_id
+            finished = request.is_finished()
+            tip = self._req_tip.get(rid)
+            own = tip[1] if tip else None
+            if finished:
                 # The prompt state was freed early in decode; give it the age of
                 # the decode state, as the next turn may not replay the output.
-                tip = self._req_tip.get(request.request_id)
-                prompt_hash = tip[1] if tip else self._req_hit.get(request.request_id)
-                if prompt_hash is not None and (
+                # Refresh the base of the request's chain of continuations
+                # rather than its own prompt state: a template that drops
+                # reasoning at a new user message makes that turn diverge right
+                # after the chain's first prompt.
+                base = self._chain_base(request, own)
+                if base is not None and (
                     cached := self.block_pool.get_cached_block(
-                        prompt_hash, [self.kv_cache_group_id]
+                        base, [self.kv_cache_group_id]
                     )
                 ):
                     self.block_pool.refresh_blocks(cached)
-            blocks = self.req_to_blocks.get(request.request_id, [])
+            blocks = self.req_to_blocks.get(rid, [])
             idx = self._decode_resume_block_idx(
-                request.request_id,
+                rid,
                 max(0, request.num_computed_tokens - request.num_in_flight_tokens),
                 request.num_prompt_tokens,
             )
             num_hashed_tokens = (
                 len(request.block_hashes) * self.block_pool.hash_block_size
             )
+            decode_hash = None
             if (
                 idx is not None
                 and idx < len(blocks)
@@ -2917,9 +2950,85 @@ class MambaManager(SingleTypeKVCacheManager):
                     kv_cache_group_id=self.kv_cache_group_id,
                     materialized=True,
                 )
-                self._record_tip(request.request_id, blocks[idx])
+                self._record_tip(rid, blocks[idx])
+                assert blocks[idx].block_hash is not None
+                decode_hash = get_block_hash(blocks[idx].block_hash)
+            if finished:
+                self._record_continuation(request, base, own, decode_hash)
         if self.enable_caching:
-            self._deprioritize_superseded_state(request)
+            self._deprioritize_superseded_state(request, keep=base)
+
+    def _chain_base(self, request: Request, own: BlockHash | None) -> BlockHash | None:
+        """The chain base of a finishing request: the recorded base if it
+        continues a request that cached (or resumed from) the state it resumed
+        from, else its own latest prompt state."""
+        hit = self._req_hit.get(request.request_id)
+        if hit is not None:
+            for record in reversed(self._continuations.get(hit, ())):
+                if self._continues(request, record):
+                    if record.base is not None and self.block_pool.get_cached_block(
+                        record.base, [self.kv_cache_group_id]
+                    ):
+                        return record.base
+                    break
+        return own if own is not None else hit
+
+    def _continues(self, request: Request, record: _Continuation) -> bool:
+        """Whether the request's prompt starts with the recorded tokens."""
+        prompt = request.prompt_token_ids
+        n = record.num_tokens
+        if prompt is None or request.num_prompt_tokens < n:
+            return False
+        k = record.num_hashed_blocks
+        if k and (
+            len(request.block_hashes) < k
+            or request.block_hashes[k - 1] != record.last_block_hash
+        ):
+            return False
+        start = k * self.block_pool.hash_block_size
+        return hash(tuple(prompt[start:n])) == record.tail_hash
+
+    def _record_continuation(
+        self,
+        request: Request,
+        base: BlockHash | None,
+        own: BlockHash | None,
+        decode_hash: BlockHash | None,
+    ) -> None:
+        """Save the continuation record of a finished request under the states
+        a continuing request can resume from."""
+        if request.prompt_token_ids is None or request.prompt_embeds is not None:
+            return
+        keys = [h for h in (own, decode_hash) if h is not None]
+        if not keys and (hit := self._req_hit.get(request.request_id)) is not None:
+            keys.append(hit)
+        if not keys:
+            return
+        # A stop token may be rendered differently when the output is replayed
+        # (e.g. an end-of-message token instead of the end-of-turn one).
+        n = request.num_tokens
+        if request.status == RequestStatus.FINISHED_STOPPED:
+            n -= 1
+        hash_block_size = self.block_pool.hash_block_size
+        k = min(len(request.block_hashes), n // hash_block_size)
+        record = _Continuation(
+            num_tokens=n,
+            num_hashed_blocks=k,
+            last_block_hash=request.block_hashes[k - 1] if k else None,
+            tail_hash=hash(tuple(request.all_token_ids[k * hash_block_size : n])),
+            base=base,
+        )
+        records = self._continuations
+        for key in keys:
+            entries = records.setdefault(key, [])
+            entries.append(record)
+            if len(entries) > _MAX_CONTINUATIONS_PER_STATE:
+                del entries[0]
+        pool, gids = self.block_pool, [self.kv_cache_group_id]
+        if len(records) > pool.num_gpu_blocks:
+            self._continuations = {
+                h: r for h, r in records.items() if pool.get_cached_block(h, gids)
+            }
 
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:
@@ -2931,7 +3040,11 @@ class MambaManager(SingleTypeKVCacheManager):
                 get_block_hash(block.block_hash),
             )
 
-    def _deprioritize_superseded_state(self, request: Request) -> None:
+    def _deprioritize_superseded_state(
+        self, request: Request, keep: BlockHash | None = None
+    ) -> None:
+        """Deprioritize the tip two turns behind, unless it is `keep` (the
+        chain base just refreshed)."""
         hit_hash = self._req_hit.pop(request.request_id, None)
         tip = self._req_tip.pop(request.request_id, None)
         if request.status not in (
@@ -2973,6 +3086,7 @@ class MambaManager(SingleTypeKVCacheManager):
             if (
                 prev is not None
                 and tips.pop(prev, None) is not None
+                and prev != keep
                 and (stale := pool.get_cached_block(prev, gids))
             ):
                 pool.deprioritize_blocks(stale)
@@ -2989,6 +3103,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self._tips.clear()
             self._req_hit.clear()
             self._req_tip.clear()
+            self._continuations.clear()
 
     def new_step_starts(self) -> None:
         super().new_step_starts()
