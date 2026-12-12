@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the zentorch DA8W4 (W4A8) int4 linear and MoE paths on Zen CPUs,
-plus the zentorch int8 (W8A8) scaled-mm weight-scale contract.
+"""Tests for the zentorch int4 linear (DA8W4 and W4A16) and DA8W4 MoE paths on
+Zen CPUs, plus the zentorch int8 (W8A8) linear kernel.
 
 The zentorch ops are mocked with reference implementations when zentorch is not
-installed, so the layout and dispatch contracts are covered in CI.
+installed, so the layout and dispatch contracts are covered in CI; with zentorch
+installed the numerics tests check the real kernels.
 """
 
 import dataclasses
@@ -95,6 +96,16 @@ def _dynamic_quant_matmul(
     return out
 
 
+@pytest.fixture(autouse=True)
+def _fresh_zentorch_weight_caches():
+    """Drop zentorch's weight-pack caches. They are keyed by data pointer, so a
+    test weight landing on an earlier test's freed address would read a stale
+    pack."""
+    for name in ("zentorch_flush_moe_weight_cache", "zentorch_clear_weight_cache"):
+        if hasattr(torch.ops.zentorch, name):
+            getattr(torch.ops.zentorch, name)()
+
+
 @pytest.fixture
 def mock_zentorch_ops():
     """Register reference zentorch ops when zentorch is not installed."""
@@ -106,12 +117,37 @@ def mock_zentorch_ops():
 
     def _dynamic_qlinear(input, weight, weight_scales, bias=None, zentorch_op_name=""):
         calls["dynamic_qlinear"] = (input, weight, weight_scales, bias)
-        in_features = weight.view(torch.int32).shape[1] * 8
+        if weight_scales.dim() == 1:
+            # W8A8: int8 [N, K] weight with per-channel (N,) scales.
+            weight_deq = weight.float() * weight_scales.float().unsqueeze(-1)
+        else:
+            in_features = weight.view(torch.int32).shape[1] * 8
+            group_size = in_features // weight_scales.shape[0]
+            # DA8W4: weight_scales is [G, N]; expand to a [N, K] dequantized weight.
+            scales = weight_scales.float().t().repeat_interleave(group_size, dim=1)
+            weight_deq = _unpack_s4(weight, in_features) * scales
+        flat = input.reshape(-1, input.shape[-1])
+        out = _dynamic_quant_matmul(flat, weight_deq, bias)
+        return out.reshape(*input.shape[:-1], -1).to(input.dtype)
+
+    def _woq_linear(
+        input,
+        qweight,
+        weight_scales,
+        weight_zero_point=None,
+        bias=None,
+        zentorch_op_name="",
+    ):
+        # Symmetric only: the tests pass no zero point.
+        calls["woq_linear"] = (input, qweight, weight_scales, weight_zero_point, bias)
+        # qweight is the int32 [N, K/8] repack, transposed; weight_scales is [G, N].
+        in_features = qweight.shape[0] * 8
         group_size = in_features // weight_scales.shape[0]
-        # weight_scales is [G, N]; expand to a [N, K] dequantized weight.
         scales = weight_scales.float().t().repeat_interleave(group_size, dim=1)
-        weight_deq = _unpack_s4(weight, in_features) * scales
-        out = _dynamic_quant_matmul(input, weight_deq, bias)
+        weight_deq = _unpack_s4(qweight.t().contiguous(), in_features) * scales
+        out = input.float() @ weight_deq.t()
+        if bias is not None:
+            out = out + bias.float()
         return out.to(input.dtype)
 
     def _fused_moe(
@@ -145,13 +181,14 @@ def mock_zentorch_ops():
     lib_def = torch.library.Library("zentorch", "DEF")
     lib_def.define("zentorch_woq_repack_weight(Tensor unpacked_weight) -> Tensor")
     lib_def.define(
-        "zentorch_woq_linear(Tensor input, Tensor weight, Tensor weight_scales, "
-        "Tensor? weight_zero_point, Tensor? bias) -> Tensor"
-    )
-    lib_def.define(
         "zentorch_dynamic_qlinear(Tensor input, Tensor weight, "
         "Tensor weight_scales, Tensor? bias=None, *, "
         "str zentorch_op_name='zentorch::zentorch_dynamic_qlinear') -> Tensor"
+    )
+    lib_def.define(
+        "zentorch_woq_linear(Tensor input, Tensor qweight, Tensor weight_scales, "
+        "Tensor? weight_zero_point=None, Tensor? bias=None, *, "
+        "str zentorch_op_name='zentorch::zentorch_woq_linear') -> Tensor"
     )
     lib_def.define(
         "zentorch_fused_moe(Tensor(a!) output, Tensor input, Tensor w13, "
@@ -164,6 +201,7 @@ def mock_zentorch_ops():
     lib_impl = torch.library.Library("zentorch", "IMPL", "CPU")
     lib_impl.impl("zentorch_woq_repack_weight", _repack_s4)
     lib_impl.impl("zentorch_dynamic_qlinear", _dynamic_qlinear)
+    lib_impl.impl("zentorch_woq_linear", _woq_linear)
     lib_impl.impl("zentorch_fused_moe", _fused_moe)
 
     yield calls
@@ -311,6 +349,36 @@ def test_da8w4_apply_weights_matches_dequantized_reference(
     expected = _dynamic_quant_matmul(x, weight_deq, bias)
     assert out.dtype == torch.bfloat16
     torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+
+
+def test_w4a16_apply_weights_matches_dequantized_reference(
+    mock_zentorch_ops, monkeypatch
+):
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.mixed_precision.zentorch."
+        "current_platform.is_zen_cpu",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.mixed_precision.zentorch."
+        "envs.VLLM_CPU_INT4_W4A8",
+        False,
+    )
+    layer, weight_deq = _make_layer()
+    kernel = _make_kernel(_make_config())
+    kernel.process_weights_after_loading(layer)
+    assert layer._zentorch_kind == "compressed_tensors_w4a16_gptq"
+
+    x = torch.randn(4, IN_FEATURES, dtype=torch.bfloat16)
+    bias = torch.randn(OUT_FEATURES, dtype=torch.bfloat16)
+    out = kernel.apply_weights(layer, x, bias)
+
+    # W4A16 keeps the activations in bf16, so only the weight is quantized.
+    expected = x.float() @ weight_deq.t() + bias.float()
+    assert out.dtype == torch.bfloat16
+    # zentorch dequantizes the weight to bf16, which moves outputs by up to 0.08
+    # here.
+    torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=1e-1)
 
 
 def test_da8w4_falls_back_to_w4a16_when_op_missing(monkeypatch):
@@ -465,6 +533,79 @@ def test_zentorch_int8_weight_scale_is_f32(monkeypatch, trailing_one, scale_dtyp
     assert layer.weight.dtype == torch.int8
     assert tuple(layer.weight.shape) == (n, k)
     assert layer.weight.is_contiguous()
+
+
+def test_zentorch_int8_supported_only_on_zen(mock_zentorch_ops, monkeypatch):
+    is_zen_cpu = (
+        "vllm.model_executor.kernels.linear.int8.zentorch.current_platform.is_zen_cpu"
+    )
+    monkeypatch.setattr(is_zen_cpu, lambda: False)
+    assert not ZentorchInt8LinearKernel.is_supported()[0]
+    monkeypatch.setattr(is_zen_cpu, lambda: True)
+    assert ZentorchInt8LinearKernel.is_supported()[0]
+
+
+@pytest.mark.parametrize(
+    ("static", "symmetric", "channelwise", "expected"),
+    [
+        (False, True, True, True),
+        (True, True, True, False),
+        (False, False, True, False),
+        (False, True, False, False),
+    ],
+)
+def test_zentorch_int8_can_implement_only_dynamic_symmetric_channelwise(
+    static, symmetric, channelwise, expected
+):
+    config = Int8LinearLayerConfig(
+        is_channelwise=channelwise,
+        is_static_input_scheme=static,
+        input_symmetric=symmetric,
+    )
+    assert ZentorchInt8LinearKernel.can_implement(config)[0] is expected
+
+
+@pytest.mark.parametrize("leading_shape", [(1,), (7,), (64,), (2, 5)])
+@pytest.mark.parametrize("bias", [False, True])
+def test_zentorch_int8_apply_weights_matches_reference(
+    mock_zentorch_ops, monkeypatch, leading_shape, bias
+):
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.int8.zentorch.current_platform.is_zen_cpu",
+        lambda: True,
+    )
+    torch.manual_seed(0)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.randint(-127, 128, (OUT_FEATURES, IN_FEATURES), dtype=torch.int8),
+        requires_grad=False,
+    )
+    # Loaded per-channel scales come in as [N, 1] float32.
+    layer.weight_scale = torch.nn.Parameter(
+        torch.rand(OUT_FEATURES, 1) * 0.01 + 1e-3, requires_grad=False
+    )
+    kernel = ZentorchInt8LinearKernel(
+        Int8LinearLayerConfig(
+            is_channelwise=True, is_static_input_scheme=False, input_symmetric=True
+        ),
+        ["weight", "weight_scale", "input_scale", "input_zero_point", "azp_adj"],
+    )
+    kernel.process_weights_after_loading(layer)
+
+    x = torch.randn(*leading_shape, IN_FEATURES, dtype=torch.bfloat16)
+    b = torch.randn(OUT_FEATURES, dtype=torch.bfloat16) if bias else None
+    out = kernel.apply_weights(layer, x, b)
+
+    assert out.shape == (*leading_shape, OUT_FEATURES)
+    assert out.dtype == torch.bfloat16
+    weight_deq = layer.weight.float() * layer.weight_scale.float().unsqueeze(-1)
+    expected = _dynamic_quant_matmul(x.reshape(-1, IN_FEATURES), weight_deq, b)
+    # zentorch divides by the activation scale where the reference multiplies by
+    # its reciprocal, so a few near-tie activations round one int8 step apart.
+    # One step moves an output by up to absmax(x) * max(weight_scale), ~0.05 here.
+    torch.testing.assert_close(
+        out.reshape(-1, OUT_FEATURES).float(), expected, rtol=2e-2, atol=1e-1
+    )
 
 
 # ---------------------------------------------------------------------------

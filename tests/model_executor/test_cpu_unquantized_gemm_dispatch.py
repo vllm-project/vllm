@@ -61,6 +61,16 @@ def test_dispatch_does_not_pack_3d_expert_weight(monkeypatch):
     assert pack_calls == []
 
 
+@pytest.fixture(autouse=True)
+def _fresh_zentorch_weight_caches():
+    """Drop zentorch's weight-pack caches. They are keyed by data pointer, so a
+    test weight landing on an earlier test's freed address would read a stale
+    pack."""
+    for name in ("zentorch_flush_moe_weight_cache", "zentorch_clear_weight_cache"):
+        if hasattr(torch.ops.zentorch, name):
+            getattr(torch.ops.zentorch, name)()
+
+
 @pytest.fixture(scope="module")
 def _mock_zentorch_linear_unary():
     """Register a mock zentorch_linear_unary op when zentorch is not installed.
@@ -94,6 +104,14 @@ def _mock_zentorch_linear_unary():
 
     lib_impl._destroy()
     lib_def._destroy()
+
+
+def _zentorch_lacks_fp16() -> bool:
+    # fp16 zentorch matmul needs AVX512-FP16 (AMD Venice / 6th Gen EPYC onwards)
+    return (
+        hasattr(torch.ops.zentorch, "zentorch_is_fp16_supported")
+        and not torch.ops.zentorch.zentorch_is_fp16_supported()
+    )
 
 
 @pytest.mark.usefixtures("_mock_zentorch_linear_unary")
@@ -148,12 +166,7 @@ def test_dispatch_cpu_unquantized_gemm_logs_zentorch_dispatch(monkeypatch):
 def test_dispatch_cpu_unquantized_gemm_remove_weight_keeps_dtype(
     monkeypatch, weight_dtype
 ):
-    # fp16 zentorch matmul needs AVX512-FP16 (AMD Venice / 6th Gen EPYC onwards)
-    if (
-        weight_dtype is torch.float16
-        and hasattr(torch.ops.zentorch, "zentorch_is_fp16_supported")
-        and not torch.ops.zentorch.zentorch_is_fp16_supported()
-    ):
+    if weight_dtype is torch.float16 and _zentorch_lacks_fp16():
         pytest.skip("fp16 zentorch matmul needs AVX512-FP16 (Venice+); CPU lacks it")
 
     monkeypatch.setattr(current_platform, "is_zen_cpu", lambda: True)
@@ -171,3 +184,56 @@ def test_dispatch_cpu_unquantized_gemm_remove_weight_keeps_dtype(
     x = torch.randn(4, 16, dtype=weight_dtype)
     output = layer.cpu_linear(x, layer.weight, None)
     assert not output.isnan().any()
+
+
+# Room for a different accumulation order (fp32) and output rounding (bf16, fp16).
+_LINEAR_TOLERANCES = {
+    torch.float32: dict(rtol=1e-4, atol=1e-4),
+    torch.bfloat16: dict(rtol=1.6e-2, atol=1e-2),
+    torch.float16: dict(rtol=2e-3, atol=2e-3),
+}
+
+
+@pytest.mark.usefixtures("_mock_zentorch_linear_unary")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    ("input_shape", "out_features", "sliced"),
+    [
+        ((1, 64), 48, False),
+        ((7, 1000), 130, False),
+        ((2, 5, 256), 64, False),
+        ((7, 1000), 130, True),
+    ],
+)
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("prepack", [False, True])
+def test_dispatch_cpu_unquantized_gemm_zentorch_matches_linear(
+    monkeypatch, dtype, input_shape, out_features, sliced, bias, prepack
+):
+    """zentorch_linear_unary matches F.linear across shapes, dtypes and layouts."""
+    if dtype is torch.float16 and _zentorch_lacks_fp16():
+        pytest.skip("fp16 zentorch matmul needs AVX512-FP16 (Venice+); CPU lacks it")
+    if prepack and not hasattr(
+        torch.ops.zentorch, "zentorch_weight_prepack_for_linear"
+    ):
+        pytest.skip("zentorch_weight_prepack_for_linear is not registered")
+    monkeypatch.setattr(current_platform, "is_zen_cpu", lambda: True)
+    monkeypatch.setattr(utils.envs, "VLLM_ZENTORCH_WEIGHT_PREPACK", prepack)
+
+    torch.manual_seed(0)
+    in_features = input_shape[-1]
+    layer = torch.nn.Linear(in_features, out_features, bias=bias, dtype=dtype)
+    # A column slice of a wider tensor, as left by splitting a fused output.
+    padding = 16 if sliced else 0
+    x = torch.randn(*input_shape[:-1], in_features + padding, dtype=dtype)
+    x = x[..., :in_features]
+    expected = torch.nn.functional.linear(
+        x.float(), layer.weight.float(), layer.bias.float() if bias else None
+    )
+
+    utils.dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
+    output = layer.cpu_linear(x, layer.weight, layer.bias)
+
+    assert output.dtype is dtype
+    assert output.shape == (*input_shape[:-1], out_features)
+    torch.testing.assert_close(output.float(), expected, **_LINEAR_TOLERANCES[dtype])

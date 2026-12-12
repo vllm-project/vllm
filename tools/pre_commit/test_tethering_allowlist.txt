@@ -146,7 +146,6 @@ tests/test_tensorizer_revision_pin.py  # CI jobs disabled pending locked cmake i
 tests/test_triton_utils.py  # CI jobs disabled pending locked cmake installation
 tests/test_uvicorn_logging.py  # CI jobs disabled pending locked cmake installation
 tests/test_version.py  # CI jobs disabled pending locked cmake installation
-tests/test_zen_cpu_platform_detection.py  # CI jobs disabled pending locked cmake installation
 tests/tokenizers_/test_basic.py  # CI jobs disabled pending locked cmake installation
 tests/tokenizers_/test_deepseek_v4.py  # CI jobs disabled pending locked cmake installation
 tests/tokenizers_/test_deepseek_v41.py  # CI jobs disabled pending locked cmake installation
