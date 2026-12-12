@@ -252,10 +252,10 @@ class ErgoMoE(nn.Module):
         self.n_physical_experts = num_experts + self.n_redundant_experts
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
-        if user_activation_override("moe", vllm_config)[1]:
+        if user_activation_override("moe", vllm_config)[0] is not None:
             raise NotImplementedError(
                 "Ergo's ROCm experts always run on BF16 activations; "
-                "quantization_config.moe.activation is not supported."
+                "quantization_config.moe.activation must be null."
             )
         is_prequant_experts = isinstance(
             vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)

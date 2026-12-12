@@ -90,7 +90,7 @@ def test_aiter_mxfp4_matches_triton_experts(
         "ErgoAiterMxfp4Experts": dict(
             moe_backend="aiter",
             quantization="online",
-            quantization_config={"moe": "mxfp4"},
+            quantization_config={"moe": {"weight": "mxfp4", "activation": None}},
         ),
     }
     bf16_args = {k: v for k, v in ENGINE_ARGS.items() if "quantization" not in k}
