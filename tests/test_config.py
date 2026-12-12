@@ -5632,6 +5632,15 @@ def test_draft_temperature_scale_from_drafter_config(
 
 
 @pytest.mark.skip_global_cleanup
+def test_zero_draft_temperature_scale_rejects_explicit_probabilistic(
+    draft_temperature_config, tmp_path
+):
+    _set_drafter_temperature_scale(tmp_path, 0.0)
+    with pytest.raises(ValueError, match="draft_temperature_scale=0"):
+        draft_temperature_config(draft_sample_method="probabilistic")
+
+
+@pytest.mark.skip_global_cleanup
 def test_zero_draft_temperature_scale_from_drafter_config(
     draft_temperature_config, tmp_path
 ):

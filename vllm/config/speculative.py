@@ -1534,10 +1534,10 @@ class SpeculativeConfig:
 
         if scale == 0.0:
             if explicit_draft_sample_method == "probabilistic":
-                logger.info(
+                raise ValueError(
                     "draft_temperature_scale=0 in the drafter config selects "
-                    "greedy drafting; overriding "
-                    "draft_sample_method='probabilistic'."
+                    "greedy drafting; pass a positive draft_temperature_scale "
+                    "in the speculative config to use probabilistic drafting."
                 )
             self.draft_sample_method = "greedy"
         elif explicit_draft_sample_method == "greedy":
