@@ -13,9 +13,13 @@ from typing import Protocol, runtime_checkable
 import torch
 
 from vllm.config import VllmConfig
+from vllm.distributed.aux_output_connector.routed_experts_codec import EliasFanoFormat
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.routed_experts_encoder import (
+    RoutedExpertsRowEncoder,
+)
 from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
@@ -66,10 +70,23 @@ def _routed_experts_dtype_name(num_experts: int) -> str:
     return "uint8" if num_experts <= 256 else "uint16"
 
 
+def _elias_fano_format(vllm_config: VllmConfig) -> EliasFanoFormat | None:
+    aux_output_config = getattr(vllm_config, "aux_output_config", None)
+    if getattr(aux_output_config, "routed_experts_encoding", "ids") != "elias_fano":
+        return None
+    model_config = vllm_config.model_config
+    return EliasFanoFormat.create(
+        model_config.get_num_experts(), model_config.get_num_experts_per_tok()
+    )
+
+
 def get_routed_experts_bytes_per_token(vllm_config: VllmConfig) -> int:
     num_layers, num_experts, num_experts_per_tok = _get_routed_experts_shape(
         vllm_config
     )
+    if (fmt := _elias_fano_format(vllm_config)) is not None:
+        # An upper bound: records cover only the MoE layers the worker binds.
+        return fmt.record_bytes(num_layers)
     itemsize = getattr(torch, _routed_experts_dtype_name(num_experts)).itemsize
     return num_layers * num_experts_per_tok * itemsize
 
@@ -83,11 +100,18 @@ class RoutedExpertsCapturer:
     The device buffer uses `int32`. Stable snapshots use the narrowest dtype
     that can represent every logical expert ID.
 
+    With the `elias_fano` encoding, each capture writes its layer's rows
+    straight into a `uint8` buffer of one record per token, over the MoE
+    layers only, and a snapshot is a copy of it.
+
     Invariants:
-        - One instance per worker; shape is fixed at init and covers the
-          worst-case step (`max_num_batched_tokens` tokens).
+        - One instance per worker; shape covers the worst-case step
+          (`max_num_batched_tokens` tokens), fixed once the binder reports the
+          captured layers (`set_capture_layers`).
         - Every routed layer overwrites the current step's token rows.
     """
+
+    ef_format: EliasFanoFormat | None = None
 
     def __init__(
         self,
@@ -97,6 +121,29 @@ class RoutedExpertsCapturer:
         num_layers, num_experts, num_experts_per_tok = _get_routed_experts_shape(
             vllm_config
         )
+        self.dp_rank = vllm_config.parallel_config.data_parallel_rank
+        self.tp_size = vllm_config.parallel_config.tensor_parallel_size
+        self.restore_rows: Callable[[torch.Tensor, ForwardContext], torch.Tensor] = (
+            self._restore_local_topk_ids
+        )
+        self._max_num_batched_tokens = max_num_batched_tokens
+        self._num_layers = num_layers
+        # Elias-Fano: byte offset of each captured layer's row in a record.
+        self._row_offsets: dict[int, int] = {}
+        self.ef_format = _elias_fano_format(vllm_config)
+        if self.ef_format is not None:
+            self.output_dtype_name = "uint8"
+            self.output_dtype = torch.uint8
+            # Sized for the MoE layers once the binder reports them.
+            self.shape_per_token: tuple[int, ...] = (
+                self.ef_format.record_bytes(num_layers),
+            )
+            self.device_buffer = torch.empty(
+                (0, *self.shape_per_token),
+                dtype=torch.uint8,
+                device=current_platform.device_type,
+            )
+            return
         self.shape_per_token = (num_layers, num_experts_per_tok)
         self.output_dtype_name = _routed_experts_dtype_name(num_experts)
         self.output_dtype = getattr(torch, self.output_dtype_name)
@@ -114,13 +161,47 @@ class RoutedExpertsCapturer:
             dtype=torch.int32,
             device=current_platform.device_type,
         )
-        self.dp_rank = vllm_config.parallel_config.data_parallel_rank
-        self.tp_size = vllm_config.parallel_config.tensor_parallel_size
-        self.restore_rows: Callable[[torch.Tensor, ForwardContext], torch.Tensor] = (
-            self._restore_local_topk_ids
+
+    def set_capture_layers(self, layer_ids: list[int]) -> None:
+        """Size the Elias-Fano record for the layers the binder hooked: one row
+        per distinct layer, in hidden-layer order. No-op for the `ids`
+        encoding, whose buffer covers every hidden layer."""
+        fmt = self.ef_format
+        if fmt is None:
+            return
+        layers = sorted(set(layer_ids))
+        if not layers or layers[0] < 0 or layers[-1] >= self._num_layers:
+            raise ValueError(
+                f"Routed-experts capture layers {layers} are not hidden layers "
+                f"in [0, {self._num_layers})."
+            )
+        self._row_offsets = {
+            layer: slot * fmt.row_bytes for slot, layer in enumerate(layers)
+        }
+        self.shape_per_token = (fmt.record_bytes(len(layers)),)
+        self.device_buffer = torch.zeros(
+            (self._max_num_batched_tokens, *self.shape_per_token),
+            dtype=torch.uint8,
+            device=current_platform.device_type,
+        )
+        self._encode_rows = RoutedExpertsRowEncoder(fmt, self.device_buffer.device)
+        logger.info(
+            "RoutedExpertsCapturer: Elias-Fano records of %d bytes per token "
+            "(%d MoE layers of %d hidden, %d experts, top-%d, %d bytes per "
+            "layer); buffer of %d tokens.",
+            self.shape_per_token[0],
+            len(layers),
+            self._num_layers,
+            fmt.num_experts,
+            fmt.topk,
+            fmt.row_bytes,
+            self._max_num_batched_tokens,
         )
 
     def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
+        if self.ef_format is not None:
+            self._capture_elias_fano(layer_id, topk_ids)
+            return
         if not 0 <= layer_id < self.device_buffer.shape[1]:
             raise IndexError(
                 f"routed-experts layer {layer_id} exceeds capture buffer "
@@ -133,6 +214,23 @@ class RoutedExpertsCapturer:
         self.device_buffer[offset : offset + len(local_topk_ids), layer_id] = (
             local_topk_ids
         )
+
+    def _capture_elias_fano(self, layer_id: int, topk_ids: torch.Tensor) -> None:
+        fmt = self.ef_format
+        assert fmt is not None
+        row_offset = self._row_offsets.get(layer_id)
+        if row_offset is None:
+            raise IndexError(
+                f"routed-experts layer {layer_id} is not a captured MoE layer "
+                f"{list(self._row_offsets)}"
+            )
+        local_topk_ids = self.restore_rows(topk_ids, get_forward_context())
+        offset = dbo_current_ubatch_token_offset()
+        rows = self.device_buffer[
+            offset : offset + len(local_topk_ids),
+            row_offset : row_offset + fmt.row_bytes,
+        ]
+        self._encode_rows(local_topk_ids, rows)
 
     def _restore_local_topk_ids(
         self, topk_ids: torch.Tensor, ctx: ForwardContext
@@ -195,6 +293,8 @@ class RoutedExpertsCapturer:
 
     def snapshot_routing_data(self, num_tokens: int) -> torch.Tensor:
         """Return a stable snapshot of the current routing data."""
+        if self.ef_format is not None:
+            return self.device_buffer[:num_tokens].clone()
         return self.device_buffer[:num_tokens].to(self.output_dtype)
 
 
@@ -228,12 +328,14 @@ def bind_routed_experts_capturer(
 
     num_bound = 0
     restorer_bound = False
+    layer_ids: set[int] = set()
     for module in model.modules():
         if not isinstance(module, (MoERunner, RoutedExpertsCaptureSource)):
             continue
         if not restorer_bound and isinstance(module, RoutedExpertsRowRestorer):
             capturer.restore_rows = module.restore_routed_experts_rows
             restorer_bound = True
+        layer_ids.add(module.layer_id)
         if isinstance(module, RoutedExpertsCaptureSource):
             module.capture_fn = partial(capturer.capture, module.layer_id)
             num_bound += 1
@@ -267,3 +369,6 @@ def bind_routed_experts_capturer(
 
     if num_bound == 0:
         raise ValueError("No supported MoE router found for routed-experts capture.")
+    set_capture_layers = getattr(capturer, "set_capture_layers", None)
+    if set_capture_layers is not None:
+        set_capture_layers(sorted(layer_ids))
