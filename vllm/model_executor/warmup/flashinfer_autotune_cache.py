@@ -6,11 +6,10 @@ import os
 import tempfile
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import vllm.envs as envs
 from vllm.config import (
-    CacheConfig,
     EPLBConfig,
     MultiModalConfig,
     ParallelConfig,
@@ -25,15 +24,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
-
-
-def _normalize_cache_config_for_hash(cache_config: CacheConfig) -> CacheConfig:
-    """Normalize cache config for hashing"""
-    if cache_config.mamba_block_size is None and cache_config.kv_cache_layout is None:
-        return cache_config
-    normalized = replace(cache_config, mamba_block_size=None)
-    assert normalized.kv_cache_layout is None
-    return normalized
 
 
 def _normalize_parallel_config_for_hash(
@@ -57,6 +47,47 @@ def _normalize_parallel_config_for_hash(
     if eplb_config == norm_eplb_config:
         return parallel_config
     return replace(parallel_config, eplb_config=norm_eplb_config)
+
+
+def _flashinfer_identity() -> object:
+    try:
+        from flashinfer.autotuner.autotuner import _collect_metadata
+    except ImportError:
+        try:
+            from flashinfer import __version__ as flashinfer_version
+        except ImportError:
+            flashinfer_version = ""
+        from vllm.platforms import current_platform
+
+        return flashinfer_version, current_platform.get_device_capability()
+    return _collect_metadata()
+
+
+def flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
+    if envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS is not None:
+        return set(envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS) or None
+
+    from vllm.model_executor.kernels.linear import FlashInferCuteDslNvFp4LinearKernel
+
+    skip_ops: set[str] = set()
+    model_config = runner.vllm_config.model_config
+    if (
+        runner.vllm_config.cache_config.enable_extensible_kv_cache
+        and model_config is not None
+        and model_config.use_mla
+    ):
+        # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
+        # an extensible KV cache has not committed yet.
+        skip_ops.add("trtllm_batch_decode_mla")
+    for module in runner.get_model().modules():
+        for holder_name in ("quant_method", "scheme"):
+            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
+            # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
+            # fallback is already the heuristic; all mm_fp4 backends share
+            # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
+            if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
+                skip_ops.add("fp4_gemm")
+    return skip_ops or None
 
 
 def _flashinfer_mm_encoder_autotune_hash(
@@ -91,20 +122,33 @@ def get_flashinfer_mm_encoder_autotune_config(
     return mm_config
 
 
+def _normalize_config_factors_for_hash(
+    vllm_config: VllmConfig, factors: dict[str, object]
+) -> None:
+    cache_factors = cast(dict[str, object], factors["cache"])
+    cache_factors["mamba_block_size"] = None
+    cache_factors["kv_cache_layout"] = None
+    if vllm_config.model_config is not None:
+        model_factors = cast(dict[str, object], factors["model"])
+        for name in (
+            "enable_sleep_mode",
+            "enable_cumem_allocator",
+            "language_model_only",
+            "mm_limit_per_prompt",
+            "mm_enable_mm_embeds",
+        ):
+            model_factors.pop(name, None)
+
+
 def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
     vllm_config: VllmConfig = runner.vllm_config
-    cache_config = _normalize_cache_config_for_hash(vllm_config.cache_config)
     parallel_config = _normalize_parallel_config_for_hash(vllm_config.parallel_config)
-    updates: dict[str, object] = {}
-    if cache_config is not vllm_config.cache_config:
-        updates["cache_config"] = cache_config
     if parallel_config is not vllm_config.parallel_config:
-        updates["parallel_config"] = parallel_config
-    if updates:
-        vllm_config = replace(vllm_config, **updates)
+        vllm_config = replace(vllm_config, parallel_config=parallel_config)
     factors = vllm_config.compile_factors(include_version=False)
+    _normalize_config_factors_for_hash(vllm_config, factors)
     mm_config = get_flashinfer_mm_encoder_autotune_config(vllm_config)
     if mm_config is not None:
         factors["flashinfer_mm_encoder_autotune"] = (
@@ -126,6 +170,11 @@ def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
         )
     ):
         factors = {**factors, "moe_routed": True}
+    factors = {
+        **factors,
+        "flashinfer": _flashinfer_identity(),
+        "skip_ops": sorted(flashinfer_autotune_skip_ops(runner) or ()),
+    }
     return hash_factors(factors)
 
 
