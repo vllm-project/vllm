@@ -101,10 +101,18 @@ vllm serve /home/meta-llama/Llama-3.2-3B-Instruct \
 
 ## Sharded Model Loading
 
-vLLM also supports loading sharded models using Run:ai Model Streamer. This is particularly useful for large models that are split across multiple files. To use this feature, use the `--load-format runai_streamer_sharded` flag:
+vLLM also supports loading sharded models using Run:ai Model Streamer from local storage, AWS S3 (`s3://`), Google Cloud Storage (`gs://`), or Azure Blob Storage (`az://`). This is particularly useful for large models that are split across multiple files. To use this feature, use the `--load-format runai_streamer_sharded` flag:
 
 ```bash
 vllm serve /path/to/sharded/model --load-format runai_streamer_sharded
+```
+
+For example, to stream a pre-sharded checkpoint from Azure Blob Storage (the same applies to `s3://` and `gs://`):
+
+```bash
+AZURE_STORAGE_ACCOUNT_NAME=myaccount \
+vllm serve az://core-llm/Llama-3-8b-sharded \
+    --load-format runai_streamer_sharded
 ```
 
 The sharded loader expects model files to follow the same naming pattern as the regular sharded state loader: `model-rank-{rank}-part-{part}.safetensors`. You can customize this pattern using the `pattern` parameter in `--model-loader-extra-config`:
