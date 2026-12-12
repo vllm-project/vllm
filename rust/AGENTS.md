@@ -117,7 +117,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 - For behavior that crosses crates, assert on the final consumer's output.
 - A useful test fails on a naive or broken implementation and keeps passing when only the internals are restructured. Prove a regression test by reverting the fix and watching it fail.
 - Prefer snapshot testing with the `expect-test` crate over writing multiple `assert_eq!` statements on individual fields. Use `expect_test::expect![[...]].assert_debug_eq(...)` to snapshot the `Debug` output of the entire struct.
-    - Write `expect![[""]]` as a placeholder first, then run `UPDATE_EXPECT=1 cargo test` to auto-fill the snapshot content.
+    - Write `expect![[""]]` as a placeholder first, then run the affected tests with `UPDATE_EXPECT=1` to fill in the snapshot.
     - For values containing non-deterministic data (e.g., UUIDs), set them to a fixed value like `"<placeholder>"` before snapshotting.
     - Use `expect_file!` for large outputs, and read every generated snapshot before committing it. Identical snapshots across variants that should differ mean the test misses the distinction.
 - In tests, avoid hand-writing full request struct literals when only a few fields matter. Prefer test fixtures such as `for_test()` with struct update syntax, so newly added fields do not force mechanical edits across many tests.
@@ -127,7 +127,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 - The synthetic test tokenizer does not model checkpoint facts such as special flags or added-token boundaries. Behavior that depends on them, such as whether decoding keeps a marker or how client text tokenizes, needs a test against the real tokenizer.
 - Do not vendor large real corpora such as collections of chat templates; distill each real failure class into a minimal synthetic fixture.
 - When Python server tests run against the Rust frontend, loosen a test to accept both behaviors only for differences both sides accept (field presence, error wording), never on the behavior under test.
-- Always run test with `cargo nextest run` instead of `cargo test`, if available, as it's much faster.
+- Use `cargo nextest run` for unit and integration tests when available. Use `cargo test` as the fallback and `cargo test --doc` for doctests.
 
 ## Validation
 
