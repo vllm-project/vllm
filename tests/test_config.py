@@ -163,6 +163,7 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
         ),
         target_model_config=SimpleNamespace(hf_config=hf_config, architectures=[]),
         dspark_draft_topk=None,
+        use_confidence_head=None,
         quantization=None,
         draft_lm_head_quantization=None,
         num_speculative_tokens=7,
@@ -3627,6 +3628,25 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
         draft_enable_eplb=False,
     )
     assert not speculative_config.draft_enable_eplb
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("use_confidence_head", "expected"), [(None, "unset"), (False, False)]
+)
+def test_use_confidence_head_false_disables_draft_head(
+    tmp_path: Path, use_confidence_head: bool | None, expected
+):
+    speculative_config = SpeculativeConfig(
+        method="dspark",
+        num_speculative_tokens=1,
+        target_model_config=_write_deepseek_v41_config(tmp_path / "target"),
+        target_parallel_config=ParallelConfig(),
+        use_confidence_head=use_confidence_head,
+    )
+
+    hf_config = speculative_config.draft_model_config.hf_config
+    assert getattr(hf_config, "enable_confidence_head", "unset") == expected
 
 
 @pytest.mark.skip_global_cleanup
