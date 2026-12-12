@@ -18,8 +18,11 @@ if current_platform.is_rocm() and torch.cuda.is_available():
     _CDNA_VERSION = get_cdna_version()
 else:
     _CDNA_VERSION = 0
+_HAS_BF16_GPU = torch.cuda.is_available() and (
+    current_platform.is_rocm() or torch.cuda.get_device_capability()[0] >= 8
+)
 pytestmark = pytest.mark.skipif(
-    _CDNA_VERSION not in (3, 4), reason="mxfp4_mla needs CDNA 3 or 4 (gfx942 or gfx950)"
+    not _HAS_BF16_GPU, reason="mxfp4_mla requires ROCm or CUDA sm_80+ for bf16"
 )
 
 LATENT, ROW, GROUP, BLOCK_K = 512, 272, 32, 16
@@ -33,7 +36,10 @@ def _dequantize(rows: torch.Tensor) -> torch.Tensor:
     codes = torch.stack([data & 0x0F, data >> 4], dim=-1).reshape(len(rows), LATENT)
     sign = torch.where(codes & 0x08 != 0, -1.0, 1.0)
     values = _E2M1_VALUES[(codes & 0x07).long()] * sign
-    scales = torch.exp2(rows[:, LATENT // 2 :].float() - 127.0)
+    raw_scales = rows[:, LATENT // 2 :]
+    scales = torch.where(
+        raw_scales == 255, float("nan"), torch.exp2(raw_scales.float() - 127.0)
+    )
     return values * scales.repeat_interleave(GROUP, dim=1)
 
 
@@ -104,6 +110,74 @@ def test_load_rows_matches_reference(hw_unpack: bool):
     assert torch.equal(out.float().cpu(), want)
 
 
+@pytest.mark.parametrize(
+    "hw_unpack",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(_CDNA_VERSION != 4, reason="needs gfx950"),
+        ),
+    ],
+    ids=["software", "gfx950"],
+)
+def test_load_rows_extreme_e8m0_scales(hw_unpack: bool):
+    """Boundary E8M0 scales (0, 1, 253, 254, 255) across all 16 E2M1 codes must
+    underflow to subnormals, saturate to +/-inf, or propagate NaN without
+    wrapping across the fp32 exponent/sign bit boundary."""
+    num_rows = BLOCK_K
+    cache = torch.zeros((num_rows, ROW), dtype=torch.uint8)
+    # Pack all 16 E2M1 codes (0..15) into 8 bytes, repeated across LATENT // 2.
+    pairs = torch.tensor(
+        [(2 * i) | ((2 * i + 1) << 4) for i in range(8)], dtype=torch.uint8
+    )
+    cache[:, : LATENT // 2] = pairs.repeat(LATENT // 16)[None, :]
+    boundary_scales = [0, 1, 2, 127, 252, 253, 254, 255]
+    for row_idx, scale_byte in enumerate(boundary_scales):
+        cache[row_idx, LATENT // 2 :] = scale_byte
+    # Put NaN scale in row 0's remaining unused slot check too, and include
+    # invalid slots to ensure masked rows stay zero even when row 0 has NaN.
+    cache[len(boundary_scales) :, LATENT // 2 :] = 255
+
+    slots = torch.arange(BLOCK_K, dtype=torch.int64)
+    slots[0] = 7  # scale=255 (NaN)
+    slots[1] = 0  # scale=0 (2^-127)
+    slots[2] = 1  # scale=1 (2^-126)
+    slots[3] = 5  # scale=253 (2^126)
+    slots[4] = 6  # scale=254 (2^127)
+    slots[5] = 2  # scale=2
+    slots[6] = 3  # scale=127
+    slots[7] = 4  # scale=252
+    slots[8] = -1  # padded slot -> must return 0.0
+    slots[9] = num_rows + 5  # out-of-range slot -> must return 0.0
+
+    out = torch.empty(len(slots), LATENT, dtype=torch.bfloat16, device="cuda")
+    _gather_kernel[(1,)](
+        cache.cuda(),
+        slots.cuda(),
+        out,
+        num_rows,
+        ROW,
+        BLOCK_K=BLOCK_K,
+        LATENT=LATENT,
+        HW_UNPACK=hw_unpack,
+    )
+
+    valid = (slots >= 0) & (slots < num_rows)
+    want = torch.zeros(len(slots), LATENT, dtype=torch.bfloat16)
+    want[valid] = _dequantize(cache[slots[valid]]).to(torch.bfloat16)
+    got = out.cpu()
+    assert torch.equal(got.isnan(), want.isnan())
+    non_nan = ~want.isnan()
+    assert torch.equal(
+        got.view(torch.uint16)[non_nan], want.view(torch.uint16)[non_nan]
+    )
+
+
+@pytest.mark.skipif(
+    _CDNA_VERSION not in (3, 4),
+    reason="mxfp4_mla attention needs CDNA 3 or 4 (gfx942 or gfx950)",
+)
 @pytest.mark.parametrize("num_splits", [1, 4], ids=["ragged", "split_k"])
 def test_attention_matches_dequantized_cache(num_splits: int):
     """Attention over the packed cache equals attention over the same values
