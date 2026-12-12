@@ -34,6 +34,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     )
     supported_options = DFlashSpeculatorConfig.supported_options | {
         "dspark_draft_topk",
+        "dspark_fused_topk_walk",
         "draft_lm_head_quantization",
     }
     uses_separate_workspace_lane = True
@@ -161,6 +162,8 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                     "Qwen3DSparkModel and Qwen3OmniDSparkModel"
                 )
             hf_config.dspark_draft_topk = dspark_draft_topk
+        elif spec.dspark_fused_topk_walk:
+            raise ValueError("dspark_fused_topk_walk requires dspark_draft_topk")
 
         if spec.quantization and "MuseSparkDSparkModel" in draft.architectures:
             # Only the ROCm Muse Spark drafter reads its quantized weights
