@@ -1,0 +1,78 @@
+meta:
+  title: "Llama-3.1-405B-Instruct"
+  slug: "llama-3.1-405b-instruct"
+  provider: "Meta"
+  description: "Meta's Llama 3.1 405B dense instruction-tuned language model with 128K context"
+  date_added: 2026-12-02
+  date_updated: 2026-12-02
+  tasks:
+    - text
+  related_recipes:
+    - meta-llama/Llama-3.3-70B-Instruct
+    - meta-llama/Llama-3.1-8B-Instruct
+  default_hardware: mi355x
+  default_variant:
+    amd: amd_mxfp4
+  hardware:
+    mi355x: verified
+
+model:
+  model_id: "meta-llama/Llama-3.1-405B-Instruct"
+  min_vllm_version: "0.34.1"
+  nightly_required: true
+  architecture: dense
+  parameter_count: "405B"
+  active_parameters: "405B"
+  context_length: 131072
+  base_args: []
+  base_env: {}
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 972
+    description: "Full precision BF16"
+  amd_mxfp4:
+    model_id: "amd/Llama-3.1-405B-Instruct-MXFP4-Preview"
+    precision: mxfp4
+    label: "MXFP4 (AMD)"
+    vram_minimum_gb: 267
+    description: "AMD Quark MXFP4 weights and activations for MI355X"
+    supported_hardware: [mi355x]
+    tp:
+      mi355x: 8
+    hardware_overrides:
+      mi355x:
+        extra_args:
+          - "--attention-backend"
+          - "ROCM_AITER_UNIFIED_ATTN"
+        extra_env:
+          VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: "INT4"
+          VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: "65"
+
+compatible_strategies:
+  - single_node_tp
+
+hardware_overrides:
+  amd:
+    extra_args: []
+    extra_env:
+      VLLM_ROCM_USE_AITER: "1"
+
+guide: |
+  ## Overview
+
+  Llama 3.1 405B Instruct is Meta's largest dense Llama 3.1 model.
+
+  ## AMD MI355X (MXFP4)
+
+  Verified on one 8x MI355X node (TP8) with the AMD MXFP4 checkpoint and vLLM nightly
+  `0.34.0rc1.dev1014+g8586ccbcf`. BF16 was not run. INT4 QuickReduce handles only
+  allreduces above 64 MiB (prefill chunks above 2048 tokens), which cuts time to first
+  token on long prompts; remove the two `VLLM_ROCM_QUICK_REDUCE_*` variables for exact
+  allreduce.
+
+  ## References
+
+  - [Model card](https://huggingface.co/meta-llama/Llama-3.1-405B-Instruct)
+  - [AMD MXFP4 checkpoint](https://huggingface.co/amd/Llama-3.1-405B-Instruct-MXFP4-Preview)
