@@ -439,6 +439,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 and request.logprobs is None
                 and not request.return_token_ids
                 and not request.return_weight_versions
+                and not request.return_activation_scores
                 and not include_continuous_usage
             ):
                 delta_template = _delta_frame_template(
@@ -619,6 +620,11 @@ class OpenAIServingCompletion(GenerateBaseServing):
                                 weight_versions=(
                                     output.weight_versions
                                     if request.return_weight_versions
+                                    else None
+                                ),
+                                activation_scores=(
+                                    output.activation_scores.tolist()
+                                    if output.activation_scores is not None
                                     else None
                                 ),
                             )
@@ -825,6 +831,11 @@ class OpenAIServingCompletion(GenerateBaseServing):
                     logprobs=logprobs,
                     finish_reason=output.finish_reason,
                     stop_reason=output.stop_reason,
+                    activation_scores=(
+                        output.activation_scores.tolist()
+                        if output.activation_scores is not None
+                        else None
+                    ),
                     prompt_logprobs=final_res.prompt_logprobs,
                     prompt_token_ids=(
                         prompt_token_ids if request.return_token_ids else None

@@ -269,6 +269,34 @@ def test_batch_rejects_kv_transfer_prompt_token_ids():
         )
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("value", [True, "true"])
+def test_batch_rejects_activation_scores(value):
+    """Batch choices carry no activation scores, so the flag is rejected
+    instead of running the probe for nothing."""
+    with pytest.raises(
+        VLLMValidationError, match=r"parameter=return_activation_scores"
+    ):
+        BatchChatCompletionRequest(
+            model="test-model",
+            messages=[[{"role": "user", "content": "first"}]],
+            return_activation_scores=value,
+        )
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("value", [False, "false"])
+def test_batch_accepts_activation_scores_off(value):
+    """The rejection reads the parsed boolean, so an explicit off is fine."""
+    request = BatchChatCompletionRequest(
+        model="test-model",
+        messages=[[{"role": "user", "content": "first"}]],
+        return_activation_scores=value,
+    )
+    single = request.to_chat_completion_request(request.messages[0])
+    assert not single.return_activation_scores
+
+
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
 async def test_batched_parser_receives_each_prompt_prefix() -> None:

@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 import torch.cuda
 
 from vllm import LLM, SamplingParams
+from vllm.config import VllmConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.platforms import current_platform
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine.input_processor import InputProcessor
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
@@ -60,3 +66,47 @@ def test_preprocess_error_handling(monkeypatch: pytest.MonkeyPatch):
     assert len(outputs) == 1
     assert len(outputs[0].outputs[0].token_ids) > 0
     assert outputs[0].outputs[0].finish_reason in ("stop", "length")
+
+
+def test_preprocess_rejects_activation_scores_without_monitor():
+    """Clients that bypass the frontends' checks get a validation error rather
+    than a request that fails after its prefill."""
+    core = object.__new__(EngineCore)
+    core.vllm_config = VllmConfig()
+    core.mm_receiver_cache = None
+    core.request_block_hasher = None
+    core.prefix_hash_config = None
+
+    def request(**kwargs) -> EngineCoreRequest:
+        return EngineCoreRequest(
+            request_id="r",
+            prompt_token_ids=[1, 2, 3],
+            mm_features=None,
+            sampling_params=SamplingParams(max_tokens=4, **kwargs),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+
+    with pytest.raises(VLLMValidationError, match="--activation-monitor-config"):
+        core.preprocess_add_request(request(return_activation_scores=True))
+    core.preprocess_add_request(request())
+
+
+def test_input_processor_rejects_activation_scores_without_monitor():
+    processor = SimpleNamespace(
+        model_config=SimpleNamespace(is_diffusion=False),
+        vllm_config=VllmConfig(),
+        speculative_config=None,
+        structured_outputs_config=None,
+        tokenizer=None,
+        validate_logits_processors_params=lambda params: None,
+    )
+    params = SamplingParams(return_activation_scores=True)
+    with (
+        patch.object(SamplingParams, "verify"),
+        pytest.raises(VLLMValidationError, match="--activation-monitor-config"),
+    ):
+        InputProcessor._validate_params(processor, params, ("generate",))

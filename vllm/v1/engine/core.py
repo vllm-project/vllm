@@ -1316,6 +1316,17 @@ class EngineCore:
         params = request.sampling_params
         if lora_config is not None and params is not None:
             lora_config.validate_prompt_logprobs(params)
+        # Like the input processor's check, for clients that bypass it.
+        if (
+            params is not None
+            and params.return_activation_scores
+            and self.vllm_config.activation_monitor_config is None
+        ):
+            raise VLLMValidationError(
+                "return_activation_scores requires the server to be started "
+                "with --activation-monitor-config",
+                parameter="return_activation_scores",
+            )
 
         watermark_config = self.vllm_config.watermark_config
         # Greedy decoding and trace replay cannot be watermarked; leave their

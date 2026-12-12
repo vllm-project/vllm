@@ -153,6 +153,10 @@ class ChatCompletionResponseChoice(OpenAIBaseModel):
     # not part of the OpenAI spec but is useful for tracing the tokens
     # in agent scenarios
     token_ids: list[int] | None = None
+    # [num_tokens][num_outputs] activation monitor scores, when requested.
+    activation_scores: list[list[float]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Per-token expert routing decisions, base64-encoded ``.npy`` bytes
     # (numpy serialization). Shape after decode:
     #   (num_tokens - 1, num_layers, num_experts_per_tok) dtype uint8/uint16/int32
@@ -204,6 +208,10 @@ class ChatCompletionResponseStreamChoice(OpenAIBaseModel):
     stop_reason: int | str | None = None
     # not part of the OpenAI spec but for tracing the tokens
     token_ids: list[int] | None = None
+    # [num_tokens][num_outputs] activation monitor scores, when requested.
+    activation_scores: list[list[float]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Set on the final chunk only; covers the whole output.
     weight_versions: list[WeightVersionSpan] | None = None
 
@@ -563,6 +571,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    return_activation_scores: bool = Field(
+        default=False,
+        description=(
+            "If true, return activation monitor scores for each generated token. "
+            "Requires the server to be started with --activation-monitor-config."
+        ),
+    )
+
     vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = Field(
         default=None,
         description=(
@@ -836,6 +852,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             skip_clone=True,  # Created fresh per request, safe to skip clone
             repetition_detection=self.repetition_detection,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
+            return_activation_scores=self.return_activation_scores,
         )
 
     @model_validator(mode="before")
@@ -883,6 +900,15 @@ class ChatCompletionRequest(OpenAIBaseModel):
             )
 
         return data
+
+    @model_validator(mode="after")
+    def check_activation_scores(self) -> "ChatCompletionRequest":
+        if self.return_activation_scores and self.use_beam_search:
+            raise VLLMValidationError(
+                "`return_activation_scores` is not supported with beam search.",
+                parameter="return_activation_scores",
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -1150,6 +1176,8 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     - Streaming is not supported (`stream` must be False or omitted).
     - Tool use is not supported (`tools` must be omitted).
     - Beam search is not supported (`use_beam_search` must be False or omitted).
+    - Activation scores are not supported (`return_activation_scores` must be
+      False or omitted).
     - The `n` parameter must be 1 (or omitted).
     """
 
@@ -1210,6 +1238,16 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     # matching ChatCompletionRequest.return_tokens_as_token_ids.
     return_tokens_as_token_ids: bool | None = None
     return_token_ids: bool = False
+    return_activation_scores: bool = False
+
+    @model_validator(mode="after")
+    def check_activation_scores(self) -> "BatchChatCompletionRequest":
+        if self.return_activation_scores:
+            raise VLLMValidationError(
+                "Batch chat completions do not support `return_activation_scores`.",
+                parameter="return_activation_scores",
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod
