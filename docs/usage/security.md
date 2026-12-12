@@ -718,6 +718,10 @@ Scope the salt to the isolation boundary you need:
 - **Single-tenant deployments**: Cache salting is unnecessary and can be omitted to maximize cache hit rates.
 - Salting reduces cache efficiency, since cached blocks are only reusable by requests with the same salt. Choose the granularity of your salt values to balance privacy against performance.
 
+### Structured-Output Grammar Caches
+
+The salt also scopes the caches that structured-output backends keep for compiled grammars. In the xgrammar backend, each salt gets its own grammar compiler, and therefore its own compiled-grammar cache (bounded per salt by `VLLM_XGRAMMAR_CACHE_MB`, with a cap on the number of salts kept); the outlines backend includes the salt in its index cache keys. Without this scoping, a cache hit on another tenant's schema would show up as a small time-to-first-token difference, revealing that the tenant recently used that exact schema. The scoping is controlled by `grammar_cache_salt_isolation` in the structured outputs config and is enabled by default; disable it to share compiled grammars across salts, as before.
+
 ## Multimodal Media UUID Security
 
 ### Background
