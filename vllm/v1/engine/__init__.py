@@ -5,7 +5,7 @@ import enum
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import msgspec
 import numpy as np
@@ -32,6 +32,26 @@ from vllm.v1.serial_utils import UtilityResult
 # - "keep": Freeze requests in queue; they resume on resume_generation().
 PauseMode = Literal["abort", "wait", "keep"]
 WeightCheckerModel = Literal["target", "draft", "both"]
+
+
+class WeightCheckerConflict(TypedDict):
+    status: Literal["conflict"]
+    error: str
+
+
+class WeightChecksumsOk(TypedDict):
+    status: Literal["ok"]
+    checksums: dict[str, str]
+
+
+WeightChecksumsResult = WeightChecksumsOk | WeightCheckerConflict
+
+
+class WeightResetOk(TypedDict):
+    status: Literal["ok"]
+
+
+WeightResetResult = WeightResetOk | WeightCheckerConflict
 
 # These are possible values of RequestOutput.finish_reason,
 # so form part of the external API.

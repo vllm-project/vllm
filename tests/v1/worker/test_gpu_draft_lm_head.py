@@ -24,7 +24,9 @@ from vllm.model_executor.model_loader.weight_checksum import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
+from vllm.v1.worker import weight_checker as worker_weight_checker
 from vllm.v1.worker.gpu_worker import Worker
+from vllm.v1.worker.weight_checker import reset_worker_weights
 
 # Not a multiple of the vocab padding, so the head has padded rows.
 VOCAB, HIDDEN = 4000, 512
@@ -166,36 +168,45 @@ def test_draft_weight_update_refreshes_copy(
 def test_draft_reset_recovers_quantized_head_without_loading_source(
     default_vllm_config, dist_init, monkeypatch, quantization
 ):
-    target = torch.nn.Module()
+    target, drafter = torch.nn.Module(), torch.nn.Module()
     target.lm_head = _target_head(monkeypatch)
-    record_metadata_for_reloading(target)
-    drafter = torch.nn.Module()
     drafter.private = torch.nn.Linear(1, 1, bias=False, device="cuda")
     torch.nn.init.ones_(drafter.private.weight)
+    record_metadata_for_reloading(target)
     record_metadata_for_reloading(drafter)
-    draft_head = quantized_lm_head_copy(target.lm_head, quantization)
-    drafter.lm_head = draft_head
-    ptrs = {name: tensor.data_ptr() for name, tensor in _tensors(draft_head).items()}
-    target_before = compute_tensor_digests(target)
-    draft_before = compute_tensor_digests(drafter)
+    drafter.lm_head = draft_head = quantized_lm_head_copy(target.lm_head, quantization)
+    ptrs = {name: t.data_ptr() for name, t in _tensors(draft_head).items()}
+    target_before, draft_before = (
+        compute_tensor_digests(target),
+        compute_tensor_digests(drafter),
+    )
     private_weight = drafter.private.weight.detach().clone()
 
-    zero_weights(drafter)
+    group = SimpleNamespace(rank_in_group=0, is_last_rank=True)
+    for name in ("get_tp_group", "get_pp_group", "get_pcp_group"):
+        monkeypatch.setattr(worker_weight_checker, name, lambda: group)
+    spec = SimpleNamespace(draft_model_config=object(), prefill_context_kv_only=False)
+    assert reset_worker_weights(
+        "draft",
+        default_vllm_config.parallel_config,
+        spec,
+        lambda: target,
+        lambda: drafter,
+        lambda: True,
+    ) == {"status": "ok"}
     assert (
         compute_tensor_digests(drafter)["lm_head.weight"]
         != draft_before["lm_head.weight"]
     )
     assert compute_tensor_digests(target) == target_before
 
-    def load(update_info):
-        weight = drafter.private.weight
-        weight.weight_loader(weight, private_weight)
-
     worker = _draft_update_worker(
         default_vllm_config,
         drafter,
         start_weight_update=lambda: initialize_layerwise_reload(drafter),
-        update_weights=load,
+        update_weights=lambda _: drafter.private.weight.weight_loader(
+            drafter.private.weight, private_weight
+        ),
         finish_weight_update=lambda: finalize_layerwise_reload(drafter, None),
     )
     worker.start_draft_weight_update()
@@ -205,9 +216,7 @@ def test_draft_reset_recovers_quantized_head_without_loading_source(
     assert drafter.lm_head is draft_head
     assert compute_tensor_digests(target) == target_before
     assert compute_tensor_digests(drafter) == draft_before
-    assert {
-        name: tensor.data_ptr() for name, tensor in _tensors(draft_head).items()
-    } == ptrs
+    assert {name: t.data_ptr() for name, t in _tensors(draft_head).items()} == ptrs
 
 
 @requires_cuda

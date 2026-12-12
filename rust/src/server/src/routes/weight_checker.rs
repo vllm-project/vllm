@@ -51,10 +51,17 @@ pub(crate) struct WeightCheckerRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(tag = "status", rename_all = "snake_case")]
 enum WorkerChecksums {
-    Checksums(BTreeMap<String, String>),
-    Conflict(String),
+    Ok { checksums: BTreeMap<String, String> },
+    Conflict { error: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum WeightResetResult {
+    Ok,
+    Conflict { error: String },
 }
 
 #[derive(Serialize)]
@@ -95,12 +102,14 @@ pub async fn weight_checker(
             }
         }
         WeightCheckerAction::Reset => {
-            let errors: Vec<Option<String>> = client
+            let results: Vec<WeightResetResult> = client
                 .call_utility("reset_weights", (body.model.as_str(),))
                 .await
                 .map_err(|error| utility_call_error("reset_weights", error))?;
-            if let Some(message) = errors.into_iter().flatten().next() {
-                return Err(ApiError::Conflict { message });
+            for result in results {
+                if let WeightResetResult::Conflict { error } = result {
+                    return Err(ApiError::Conflict { message: error });
+                }
             }
             WeightCheckerResponse::Reset { status: "reset" }
         }
@@ -120,8 +129,10 @@ pub(crate) async fn weight_checksums(
     let mut checksums = BTreeMap::new();
     for worker in results.into_iter().flatten() {
         let worker = match worker {
-            WorkerChecksums::Checksums(checksums) => checksums,
-            WorkerChecksums::Conflict(message) => return Err(ApiError::Conflict { message }),
+            WorkerChecksums::Ok { checksums } => checksums,
+            WorkerChecksums::Conflict { error } => {
+                return Err(ApiError::Conflict { message: error });
+            }
         };
         for (key, digest) in worker {
             if checksums.contains_key(&key) {

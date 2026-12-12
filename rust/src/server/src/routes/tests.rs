@@ -13523,24 +13523,34 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
         (
             "compute_weight_checksums",
             json!(["target"]),
-            json!([{"tp0:a":"1"}, {"tp1:a":"2"}]),
+            json!([
+                {"status": "ok", "checksums": {"tp0:a": "1"}},
+                {"status": "ok", "checksums": {"tp1:a": "2"}}
+            ]),
         ),
         (
             "compute_weight_checksums",
             json!(["draft"]),
-            json!([{"draft:tp0:a":"1"}]),
+            json!([{"status": "ok", "checksums": {"draft:tp0:a": "1"}}]),
         ),
         (
             "compute_weight_checksums",
             json!(["both"]),
-            json!([{"target:tp0:a":"1", "draft:tp0:a":"2"}]),
+            json!([{"status": "ok", "checksums": {"tp0:a": "1", "draft:tp0:a": "2"}}]),
         ),
-        ("reset_weights", json!(["draft"]), json!(null)),
-        ("reset_weights", json!(["both"]), json!(conflict)),
+        ("reset_weights", json!(["draft"]), json!({"status": "ok"})),
+        (
+            "reset_weights",
+            json!(["both"]),
+            json!({"status": "conflict", "error": conflict}),
+        ),
         (
             "compute_weight_checksums",
             json!(["both"]),
-            json!([{"target:tp0:a":"1"}, conflict]),
+            json!([
+                {"status": "ok", "checksums": {"tp0:a": "1"}},
+                {"status": "conflict", "error": conflict}
+            ]),
         ),
     ])
     .await;
@@ -13563,7 +13573,7 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"checksums": {"draft:tp0:a": "1"}}));
 
-    let baseline = json!({"target:tp0:a": "1", "draft:tp0:a": "9", "draft:tp2:a": "3"});
+    let baseline = json!({"tp0:a": "1", "draft:tp0:a": "9", "draft:tp2:a": "3"});
     let (status, body) = post_json(
         &mut app,
         "/weight_checker",
@@ -13609,7 +13619,7 @@ async fn finish_weight_update_compares_weights_against_baseline() {
         (
             "compute_weight_checksums",
             json!(["target"]),
-            json!([{"tp0:a":"1"}]),
+            json!([{"status": "ok", "checksums": {"tp0:a": "1"}}]),
         ),
     ])
     .await;
