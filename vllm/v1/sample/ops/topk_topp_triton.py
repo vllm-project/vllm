@@ -766,7 +766,12 @@ def _tier(
         total = tl.where(
             use_k, kept_mass, row_sum.to(tl.float32) * tl.exp(row_max - best)
         )
-        keep = keep & (tl.cumsum(weight, 0) - weight < p * total)
+        # Two tied leaders cannot reach half the mass with one token when a
+        # third finite token survives top-k, even if its weight rounds away.
+        second_needed = (
+            (p == 0.5) & (k >= 3) & (count0 >= 3) & (rank == 1) & (value == best)
+        )
+        keep = keep & ((tl.cumsum(weight, 0) - weight < p * total) | second_needed)
         # A refined pick is complete only for the best need logits.
         nucleus = tl.sum(keep.to(tl.int32))
         ok = ok & (use_k | ((kept_mass >= p * total) & (nucleus <= need)))
