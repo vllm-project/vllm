@@ -45,6 +45,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.simple_kv_offload.evict_diag import VALID_MODES as EVICT_DIAG_MODES
+from vllm.v1.simple_kv_offload.evict_diag import EvictionDiagnostics
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
@@ -87,6 +89,67 @@ class TransferMeta:
     gpu_block_ids: list[int]
     cpu_block_ids: list[int]
     block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None
+    # Lazy stores: GPU block ids in eviction order (first = evicted first).
+    # Kept apart from the copy submission order in gpu_block_ids.
+    release_order: list[int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LazyOffloadOrdering:
+    """Lazy-mode ordering options (`kv_connector_extra_config`).
+
+    `lazy_preserve_order` (default True) sets all three; each can be
+    overridden individually:
+      reverse_submission   `lazy_reverse_store_order`: submit a store batch's
+                           copies in reverse eviction order;
+      whole_batches        `lazy_store_whole_batches`: when the scan selects a
+                           block, also select the rest of its release batch;
+      ordered_reinsertion  `lazy_ordered_reinsertion`: on store completion,
+                           put blocks back next to their release batch instead
+                           of at the head of the GPU free queue.
+    """
+
+    reverse_submission: bool = True
+    whole_batches: bool = True
+    ordered_reinsertion: bool = True
+
+    @classmethod
+    def from_extra_config(cls, extra: dict[str, Any]) -> "LazyOffloadOrdering":
+        default = bool(extra.get("lazy_preserve_order", True))
+        return cls(
+            reverse_submission=bool(extra.get("lazy_reverse_store_order", default)),
+            whole_batches=bool(extra.get("lazy_store_whole_batches", default)),
+            ordered_reinsertion=bool(extra.get("lazy_ordered_reinsertion", default)),
+        )
+
+    @classmethod
+    def disabled(cls) -> "LazyOffloadOrdering":
+        return cls(False, False, False)
+
+
+@dataclass(frozen=True, slots=True)
+class EvictDiagConfig:
+    """`evict_diag` ("off" | "counters" | "events", default "counters"),
+    `evict_diag_path`, `evict_diag_log_interval_s`, `evict_diag_max_events`."""
+
+    mode: str = "counters"
+    path: str | None = None
+    log_interval_s: float = 60.0
+    max_events: int = 100_000
+
+    @classmethod
+    def from_extra_config(cls, extra: dict[str, Any]) -> "EvictDiagConfig":
+        mode = str(extra.get("evict_diag", "counters"))
+        if mode not in EVICT_DIAG_MODES:
+            raise ValueError(
+                f"evict_diag must be one of {EVICT_DIAG_MODES}, got {mode!r}"
+            )
+        return cls(
+            mode=mode,
+            path=extra.get("evict_diag_path") or None,
+            log_interval_s=float(extra.get("evict_diag_log_interval_s", 60.0)),
+            max_events=int(extra.get("evict_diag_max_events", 100_000)),
+        )
 
 
 @dataclass(slots=True)
@@ -154,9 +217,58 @@ class SimpleCPUOffloadScheduler:
         disk_capacity_bytes: int = 0,
         use_page_cache: bool = False,
         num_cpu_blocks: int | None = None,
+        lazy_ordering: LazyOffloadOrdering | None = None,
+        evict_diag: EvictDiagConfig | None = None,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
+        self._ordering = (
+            (lazy_ordering or LazyOffloadOrdering())
+            if lazy_offload
+            else LazyOffloadOrdering.disabled()
+        )
+        self._evict_diag_config = evict_diag or EvictDiagConfig()
+        self.evict_diag: EvictionDiagnostics | None = None
+        # Scheduler steps seen by build_connector_meta (for diagnostics).
+        self._num_steps = 0
+        # GPU block id -> primary hash it had when selected for a lazy store.
+        self._offload_selected: dict[int, BlockHashWithGroupId] = {}
+        self._lazy_release_order: list[int] | None = None
+        # Lazy-store GPU pressure and lost-CPU-copy diagnostics (cumulative;
+        # collected in lazy mode, with the ordering switches on or off).
+        self.store_pressure_stats: dict[str, Any] = {
+            "store_events": 0,
+            "store_blocks_pinned_now": 0,
+            "store_blocks_pinned_max": 0,
+            "gpu_free_before_pin_sum": 0,
+            "gpu_free_after_pin_sum": 0,
+            "gpu_free_after_pin_min": None,
+            "gpu_free_min": None,
+            "store_batch_size_hist": {},
+            "alloc_failures": 0,
+            "alloc_failures_while_store_pinned": 0,
+            "alloc_failures_store_pressure_confirmed": 0,
+            "alloc_failures_non_capacity": 0,
+            "preemptions": 0,
+            "preemptions_while_store_pinned": 0,
+            "preemptions_with_confirmed_store_pressure": 0,
+            "cpu_copies_lost_store_events": 0,
+            "cpu_copies_lost_blocks": 0,
+            "cpu_copies_lost_keys": 0,
+            "cpu_copies_lost_keys_per_group": {},
+        }
+        self._step_alloc_failure_while_pinned = False
+        self._step_alloc_failure_confirmed = False
+        # Lazy ordering counters (cumulative).
+        self.lazy_order_stats: dict[str, int] = {
+            "store_events": 0,
+            "store_blocks": 0,
+            "batch_extensions": 0,
+            "batch_extension_blocks": 0,
+            "batch_extension_beyond_target": 0,
+            "batch_split_cpu_capacity": 0,
+            "batch_split_blocks_left": 0,
+        }
         # When disk mode is active, the offload pool size is disk-based.
         offload_capacity = (
             disk_capacity_bytes if disk_capacity_bytes > 0 else cpu_capacity_bytes
@@ -355,6 +467,189 @@ class SimpleCPUOffloadScheduler:
         """Bind GPU block pool so that we can touch blocks during stores.
         Called by Scheduler after kv_cache_manager is ready."""
         self._gpu_block_pool = gpu_block_pool
+        if self._lazy_mode and (
+            self._ordering.whole_batches or self._ordering.ordered_reinsertion
+        ):
+            gpu_block_pool.enable_release_batch_tracking()
+        if self._lazy_mode:
+            gpu_block_pool.allocation_failure_observer = self._on_allocation_failure
+        cfg = self._evict_diag_config
+        if cfg.mode != "off":
+            groups = self.cpu_kv_cache_config.kv_cache_groups
+            labels = {
+                g: self._group_label(groups[g]) for g in self.prefix_cacheable_group_ids
+            }
+            self.evict_diag = EvictionDiagnostics(
+                cfg.mode,
+                gpu_pool=gpu_block_pool,
+                cpu_pool=self.cpu_block_pool,
+                group_labels=labels,
+                context_fn=self._evict_diag_context,
+                selected_fn=self._was_selected_for_offload,
+                path=cfg.path,
+                log_interval_s=cfg.log_interval_s,
+                max_events=cfg.max_events,
+            )
+            gpu_block_pool.eviction_observer = self.evict_diag
+
+    @staticmethod
+    def _group_label(group: Any) -> str:
+        """Group type for diagnostics: manager, distinct spec kinds (with the
+        Mamba backend, which tells GDN from other state types such as a short
+        conv) and layer count, e.g. "FullAttentionManager/FullAttentionSpec x26"
+        or "MambaManager/MambaSpec(GDN_ATTENTION) x12"."""
+        kinds = []
+        for spec in group.distinct_specs:
+            name = type(spec).__name__
+            mamba_type = getattr(spec, "mamba_type", None)
+            if mamba_type is not None:
+                name = f"{name}({getattr(mamba_type, 'name', mamba_type)})"
+            if name not in kinds:
+                kinds.append(name)
+        return (
+            f"{group.manager_cls.__name__}/{'+'.join(kinds)} "
+            f"x{len(group.kv_cache_specs)}"
+        )
+
+    def _was_selected_for_offload(self, block: "KVCacheBlock") -> bool:
+        selected = self._offload_selected.pop(block.block_id, None)
+        return selected is not None and selected == block.block_hash
+
+    def _evict_diag_context(self) -> dict[str, Any]:
+        assert self._gpu_block_pool is not None
+        return {
+            "step": self._num_steps,
+            "target_free": self._target_free,
+            "gpu_free_blocks": self._gpu_block_pool.get_num_free_blocks(),
+            "cpu_free_blocks": self.cpu_block_pool.get_num_free_blocks(),
+            "inflight_store_blocks": sum(
+                len(t.gpu_block_ids) for t in self._store_event_to_blocks.values()
+            ),
+        }
+
+    # ------------------------------------------------------------------
+    # Lazy-store pressure diagnostics
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _size_bucket(n: int) -> str:
+        """Power-of-two bucket label: "1", "2", "3-4", "5-8", ..."""
+        if n <= 2:
+            return str(n)
+        hi = 1 << (n - 1).bit_length()
+        return f"{hi // 2 + 1}-{hi}"
+
+    def _observe_gpu_free(self, free: int) -> None:
+        sp = self.store_pressure_stats
+        if sp["gpu_free_min"] is None or free < sp["gpu_free_min"]:
+            sp["gpu_free_min"] = free
+
+    def _record_store_pins(self, n: int, free_before: int, free_after: int) -> None:
+        sp = self.store_pressure_stats
+        sp["store_events"] += 1
+        sp["store_blocks_pinned_now"] += n
+        sp["store_blocks_pinned_max"] = max(
+            sp["store_blocks_pinned_max"], sp["store_blocks_pinned_now"]
+        )
+        sp["gpu_free_before_pin_sum"] += free_before
+        sp["gpu_free_after_pin_sum"] += free_after
+        if (
+            sp["gpu_free_after_pin_min"] is None
+            or free_after < sp["gpu_free_after_pin_min"]
+        ):
+            sp["gpu_free_after_pin_min"] = free_after
+        self._observe_gpu_free(free_after)
+        hist = sp["store_batch_size_hist"]
+        b = self._size_bucket(n)
+        hist[b] = hist.get(b, 0) + 1
+
+    def _release_store_pins(self, n: int) -> None:
+        sp = self.store_pressure_stats
+        sp["store_blocks_pinned_now"] = max(0, sp["store_blocks_pinned_now"] - n)
+
+    def _on_allocation_failure(self, required: int, deficit: int) -> None:
+        """allocate_slots refused `required` blocks; `deficit` more free blocks
+        would have made it fit. Confirmed store pressure: the GPU blocks pinned
+        by in-flight lazy stores would have covered the deficit. Merely
+        correlated: some store blocks were pinned but could not have covered
+        it. Requests deferred for non-capacity reasons (Mamba same-step hits
+        report an impossible block count) are counted apart."""
+        sp = self.store_pressure_stats
+        sp["alloc_failures"] += 1
+        assert self._gpu_block_pool is not None
+        if required > self._gpu_block_pool.num_gpu_blocks:
+            sp["alloc_failures_non_capacity"] += 1
+            return
+        self._observe_gpu_free(self._gpu_block_pool.get_num_free_blocks())
+        pinned = sp["store_blocks_pinned_now"]
+        if pinned > 0:
+            sp["alloc_failures_while_store_pinned"] += 1
+            self._step_alloc_failure_while_pinned = True
+            if deficit <= pinned:
+                sp["alloc_failures_store_pressure_confirmed"] += 1
+                self._step_alloc_failure_confirmed = True
+
+    def _observe_preemptions(self, num_preempted: int) -> None:
+        sp = self.store_pressure_stats
+        if num_preempted:
+            sp["preemptions"] += num_preempted
+            if self._step_alloc_failure_while_pinned:
+                sp["preemptions_while_store_pinned"] += num_preempted
+            if self._step_alloc_failure_confirmed:
+                sp["preemptions_with_confirmed_store_pressure"] += num_preempted
+        self._step_alloc_failure_while_pinned = False
+        self._step_alloc_failure_confirmed = False
+
+    def _count_lost_cpu_copies(
+        self,
+        protected: set[BlockHashWithGroupId],
+        skipped: Iterable["KVCacheBlock"],
+    ) -> None:
+        """Count keys of blocks skipped as already on the CPU whose last CPU
+        copy was just evicted to make room for this store's destinations."""
+        cpu_map = self.cpu_block_pool.cached_block_hash_to_block
+        lost = {k for k in protected if cpu_map.get_one_block(k) is None}
+        if not lost:
+            return
+        sp = self.store_pressure_stats
+        sp["cpu_copies_lost_store_events"] += 1
+        sp["cpu_copies_lost_keys"] += len(lost)
+        per_group = sp["cpu_copies_lost_keys_per_group"]
+        for k in lost:
+            g = get_group_id(k)
+            per_group[g] = per_group.get(g, 0) + 1
+        sp["cpu_copies_lost_blocks"] += sum(
+            1
+            for blk in skipped
+            if blk.block_hash in lost
+            or any(
+                k in lost
+                for k in self._gpu_block_pool.cached_block_hashes_by_block.get(
+                    blk.block_id, ()
+                )
+            )
+        )
+
+    def get_store_pressure_stats(self) -> dict[str, Any]:
+        sp = dict(self.store_pressure_stats)
+        n = sp["store_events"]
+        sp["gpu_free_before_pin_mean"] = (
+            sp["gpu_free_before_pin_sum"] / n if n else None
+        )
+        sp["gpu_free_after_pin_mean"] = sp["gpu_free_after_pin_sum"] / n if n else None
+        return sp
+
+    def shutdown(self) -> None:
+        """Log the final eviction counters and flush buffered events."""
+        if self.evict_diag is not None:
+            self.evict_diag.maybe_log(force=True)
+        if self._lazy_mode:
+            logger.info(
+                "SimpleCPUOffload lazy store pressure: %s",
+                self.get_store_pressure_stats(),
+            )
+
+    def get_evict_diag_summary(self, reason: str = "alloc") -> dict[str, Any] | None:
+        return None if self.evict_diag is None else self.evict_diag.summary(reason)
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -559,8 +854,22 @@ class SimpleCPUOffloadScheduler:
         self,
         scheduler_output: SchedulerOutput,
     ) -> SimpleCPUOffloadMetadata:
+        self._num_steps += 1
+        if self._lazy_mode and self._gpu_block_pool is not None:
+            self._observe_gpu_free(self._gpu_block_pool.get_num_free_blocks())
+            self._observe_preemptions(len(scheduler_output.preempted_req_ids or ()))
+        if (
+            self.evict_diag is not None
+            and self.evict_diag.maybe_log()
+            and self._lazy_mode
+        ):
+            logger.info(
+                "SimpleCPUOffload lazy store pressure: %s",
+                self.get_store_pressure_stats(),
+            )
         # --- Stores ---
         store_event = -1
+        self._lazy_release_order = None
         store_gpu, store_cpu, store_req_ids, store_meta = self.prepare_store_specs(
             scheduler_output
         )
@@ -577,7 +886,10 @@ class SimpleCPUOffloadScheduler:
             store_event = self._store_event_counter
             self._store_event_counter += 1
             self._store_event_to_blocks[store_event] = TransferMeta(
-                store_gpu, store_cpu, store_meta
+                store_gpu,
+                store_cpu,
+                store_meta,
+                release_order=self._lazy_release_order,
             )
             if store_req_ids:  # For eager mode only, track req->blocks mapping
                 self._store_event_to_reqs[store_event] = store_req_ids
@@ -647,6 +959,17 @@ class SimpleCPUOffloadScheduler:
         Walks the GPU free queue from its head, counting blocks that are
         free-or-offloaded (safe for the allocator to evict). Stops when
         target_free blocks are covered or CPU capacity is reached.
+
+        With `whole_batches`, a selected block brings the other eligible blocks
+        of its release batch (the cached blocks one request released together),
+        even past target_free, so the scan boundary does not split a request's
+        prefix between the tiers. If the CPU cannot take the whole batch, only
+        the blocks inside the scan window are selected (the old behavior) and
+        the split is counted, so an oversized batch never blocks other stores.
+
+        With `reverse_submission`, the copies are submitted in reverse eviction
+        order; the eviction order itself is kept in `_lazy_release_order` for
+        the completion path.
         """
         gpu_pool = self._gpu_block_pool
         if gpu_pool is None or self._target_free <= 0:
@@ -654,32 +977,110 @@ class SimpleCPUOffloadScheduler:
 
         free_queue = gpu_pool.free_block_queue
         cpu_pool = self.cpu_block_pool
+        cpu_map = cpu_pool.cached_block_hash_to_block
         num_cpu_free = cpu_pool.get_num_free_blocks()
+        whole_batches = self._ordering.whole_batches
+        stats = self.lazy_order_stats
+
+        # Blocks skipped because their content is already on the CPU: their
+        # CPU copies may be evicted by this store's destination allocation.
+        skipped_on_cpu: dict[int, KVCacheBlock] = {}
+        track_skipped = self.evict_diag is not None
+
+        def eligible(node: "KVCacheBlock") -> bool:
+            bhash = node.block_hash
+            if bhash is None or node.is_null:
+                return False
+            if cpu_map.get_one_block(bhash) is None:
+                return True
+            if track_skipped:
+                skipped_on_cpu[node.block_id] = node
+            return False
 
         gpu_ids: list[int] = []
+        selected: set[int] = set()
 
         for covered, node in enumerate(free_queue.iter_blocks_after(None)):
             if covered >= self._target_free or len(gpu_ids) >= num_cpu_free:
                 break
-
-            bhash = node.block_hash
-
-            if (
-                bhash is not None
-                and not node.is_null
-                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
-            ):
+            if node.block_id in selected or not eligible(node):
+                continue
+            if not whole_batches:
                 gpu_ids.append(node.block_id)
+                selected.add(node.block_id)
+                continue
+            # The rest of the node's release batch that is still free,
+            # unpinned, cached and not on the CPU yet. Members touched by a
+            # request (ref_cnt > 0) or pinned by another transfer are skipped.
+            batch = [
+                m
+                for m in gpu_pool.get_release_batch(node)
+                if m is node
+                or (
+                    m.block_id not in selected
+                    and m.ref_cnt == 0
+                    and m.prev_free_block is not None
+                    and eligible(m)
+                )
+            ] or [node]
+            if len(gpu_ids) + len(batch) <= num_cpu_free:
+                if len(batch) > 1:
+                    stats["batch_extensions"] += 1
+                    stats["batch_extension_blocks"] += len(batch) - 1
+                for m in batch:
+                    gpu_ids.append(m.block_id)
+                    selected.add(m.block_id)
+            else:
+                # Not enough CPU room for the whole batch: take this block only.
+                stats["batch_split_cpu_capacity"] += 1
+                stats["batch_split_blocks_left"] += len(batch) - 1
+                logger.warning_once(
+                    "SimpleCPUOffloadScheduler: lazy store cannot fit a whole "
+                    "release batch (%d blocks, %d CPU blocks available); "
+                    "storing the scan-window part only. Counted in "
+                    "lazy_order_stats['batch_split_cpu_capacity'].",
+                    len(batch),
+                    num_cpu_free - len(gpu_ids),
+                )
+                gpu_ids.append(node.block_id)
+                selected.add(node.block_id)
+
+        if not gpu_ids:
+            return [], [], [], None
+        if len(gpu_ids) > self._target_free:
+            stats["batch_extension_beyond_target"] += 1
+        stats["store_events"] += 1
+        stats["store_blocks"] += len(gpu_ids)
+        if self.evict_diag is not None:
+            # Consumed by the eviction observer when the block is evicted.
+            for bid in gpu_ids:
+                self._offload_selected[bid] = gpu_pool.blocks[bid].block_hash
+
+        # Keys of skipped blocks that are on the CPU before the allocation.
+        protected: set[BlockHashWithGroupId] = set()
+        for blk in skipped_on_cpu.values():
+            protected.add(blk.block_hash)
+            protected.update(
+                gpu_pool.cached_block_hashes_by_block.get(blk.block_id, ())
+            )
+        protected = {k for k in protected if cpu_map.get_one_block(k) is not None}
 
         # Batch-allocate CPU blocks.
-        if gpu_ids:
-            cpu_blocks = cpu_pool.get_new_blocks(len(gpu_ids))
-            cpu_ids = [blk.block_id for blk in cpu_blocks]
-            # Touch GPU blocks to prevent eviction during async copy.
-            gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
-        else:
-            cpu_ids = []
-
+        cpu_blocks = cpu_pool.get_new_blocks(len(gpu_ids))
+        cpu_ids = [blk.block_id for blk in cpu_blocks]
+        if protected:
+            self._count_lost_cpu_copies(protected, skipped_on_cpu.values())
+        # Touch GPU blocks to prevent eviction during async copy.
+        free_before = gpu_pool.get_num_free_blocks()
+        gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
+        self._record_store_pins(
+            len(gpu_ids), free_before, gpu_pool.get_num_free_blocks()
+        )
+        # Eviction order for the completion path, independent of submission.
+        self._lazy_release_order = list(gpu_ids)
+        if self._ordering.reverse_submission:
+            gpu_ids.reverse()
+            cpu_ids.reverse()
         return gpu_ids, cpu_ids, [], None
 
     def _prepare_eager_store_specs(
@@ -1098,8 +1499,12 @@ class SimpleCPUOffloadScheduler:
             transfer = self._abandoned_store_event_to_blocks.pop(event_idx, None)
             if transfer is None:
                 return  # guard stale events from before a reset() call
+            if self._lazy_mode:
+                self._release_store_pins(len(transfer.gpu_block_ids))
             self._release_transfer_refs(transfer)
             return
+        if self._lazy_mode:
+            self._release_store_pins(len(transfer.gpu_block_ids))
 
         if not self._lazy_mode:
             self._in_flight_store_gpu_blocks.difference_update(transfer.gpu_block_ids)
@@ -1108,6 +1513,7 @@ class SimpleCPUOffloadScheduler:
             transfer.gpu_block_ids,
             transfer.cpu_block_ids,
             transfer.block_meta,
+            release_order=transfer.release_order,
         )
         logger.debug(
             "Store event %d completed: cached %d blocks to CPU",
@@ -1135,8 +1541,13 @@ class SimpleCPUOffloadScheduler:
         gpu_block_ids: list[int],
         cpu_block_ids: list[int],
         block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None,
+        release_order: list[int] | None = None,
     ) -> None:
-        """Register copied blocks in the CPU prefix cache and release refs."""
+        """Register copied blocks in the CPU prefix cache and release refs.
+
+        `release_order` (lazy stores): the GPU block ids in eviction order. The
+        whole store event completes at once, so blocks are released in this
+        order whatever order their copies were submitted in."""
         assert len(cpu_block_ids) == len(gpu_block_ids)
         assert block_meta is None or len(block_meta) == len(gpu_block_ids)
 
@@ -1231,12 +1642,20 @@ class SimpleCPUOffloadScheduler:
                     )
 
         # Free CPU and GPU blocks' ref counts to turn them into prefix cache.
-        # Lazy stores come from the GPU eviction end; return them there.
+        if release_order is not None:
+            # Eviction order on both tiers (first = evicted first).
+            cpu_of = dict(zip(gpu_block_ids, cpu_blocks))
+            cpu_blocks = [cpu_of[bid] for bid in release_order]
+            gpu_block_ids = release_order
         self.cpu_block_pool.free_blocks(cpu_blocks)
-        self._gpu_block_pool.free_blocks(
-            (self._gpu_block_pool.blocks[bid] for bid in gpu_block_ids),
-            evict_first=self._lazy_mode,
-        )
+        gpu_blocks = [self._gpu_block_pool.blocks[bid] for bid in gpu_block_ids]
+        if self._lazy_mode and self._ordering.ordered_reinsertion:
+            # Back next to the surviving blocks of each block's release batch,
+            # keeping the request's tail-first eviction order.
+            self._gpu_block_pool.free_blocks_in_release_order(gpu_blocks)
+        else:
+            # Lazy stores come from the GPU eviction end; return them there.
+            self._gpu_block_pool.free_blocks(gpu_blocks, evict_first=self._lazy_mode)
 
     def _release_transfer_refs(self, transfer: TransferMeta) -> None:
         """Release transfer refs without making copied data cacheable."""

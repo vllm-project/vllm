@@ -389,9 +389,11 @@ class KVCacheCoordinator(ABC):
             request: The request.
 
         """
-        for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
-            manager.free(request.request_id)
+        # One release batch for all groups (used by lazy CPU offloading).
+        with self.block_pool.release_batch():
+            for manager in self.single_type_managers:
+                manager.cache_blocks_on_free(request)
+                manager.free(request.request_id)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Pop the request's bookkeeping from all single-type managers and

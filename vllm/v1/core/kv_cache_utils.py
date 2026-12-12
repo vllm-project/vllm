@@ -500,6 +500,38 @@ class FreeKVCacheBlockQueue:
 
         self.num_free_blocks += len(blocks)
 
+    def insert_after(self, anchor: KVCacheBlock, block: KVCacheBlock) -> None:
+        """Insert a free block right after `anchor`, which must be in the queue."""
+        nxt = anchor.next_free_block
+        assert nxt is not None and anchor.prev_free_block is not None, (
+            "insert_after() anchor is not in the free queue"
+        )
+        assert block.prev_free_block is None and block.next_free_block is None
+        anchor.next_free_block = block
+        block.prev_free_block = anchor
+        block.next_free_block = nxt
+        nxt.prev_free_block = block
+        self.num_free_blocks += 1
+
+    def insert_before(self, anchor: KVCacheBlock, block: KVCacheBlock) -> None:
+        """Insert a free block right before `anchor`, which must be in the queue.
+
+        If `anchor` heads the appended (cached, evict-last) part of the queue,
+        `block` joins that part and becomes its head.
+        """
+        prev = anchor.prev_free_block
+        assert prev is not None and anchor.next_free_block is not None, (
+            "insert_before() anchor is not in the free queue"
+        )
+        assert block.prev_free_block is None and block.next_free_block is None
+        prev.next_free_block = block
+        block.prev_free_block = prev
+        block.next_free_block = anchor
+        anchor.prev_free_block = block
+        if anchor is self._cached_head:
+            self._cached_head = block
+        self.num_free_blocks += 1
+
     def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
         """Insert blocks right before the first appended block (or at the tail
         if none exist), preserving FIFO order among inserted blocks."""
