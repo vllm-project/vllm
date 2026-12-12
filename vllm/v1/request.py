@@ -29,6 +29,7 @@ from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.utils import ConstantList
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
     from vllm.lora.request import LoRARequest
     from vllm.v1.core.kv_cache_utils import BlockHash
 
@@ -84,6 +85,7 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        kv_connector: "KVConnectorBase_V1 | None" = None,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -197,6 +199,9 @@ class Request:
         self.spec_token_ids: list[int] = []
         self.num_computed_tokens = 0
         self.cache_salt: str | None = cache_salt
+        # Tag of the KV a connector supplies for this request when it is not
+        # the model's own (`KVProvenance`); part of the first block's hash.
+        self.kv_provenance: str | None = None
 
         # Multi-modal related
         self.mm_features = mm_features or []
@@ -239,16 +244,6 @@ class Request:
         # add_request, then observed each verify step); stays None otherwise.
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 
-        # Prompt block hashes precomputed by the frontend; the hasher continues
-        # from the first block they don't cover. Hidden from the cyclic GC: it
-        # only holds bytes, one per block.
-        self.block_hashes: list[BlockHash] = gc_untrack(block_hashes or [])
-        # Store the block hasher without binding self to avoid creating a
-        # reference cycle (Request -> partial -> Request) that prevents
-        # immediate garbage collection via reference counting.
-        self._block_hasher: Callable[[Request], list[BlockHash]] | None = block_hasher
-        self.update_block_hashes()
-
         self.prefix_cache_hit_limit = self.get_prefix_cache_hit_limit()
 
         # Used for streaming
@@ -260,12 +255,30 @@ class Request:
         # the scheduler so the connector's request_finished hook runs.
         self.abort_immediately = abort_immediately
 
+        if (
+            kv_connector is not None
+            and (provenance := kv_connector.get_kv_provenance(self)) is not None
+        ):
+            self.kv_provenance = provenance.tag
+            # Frontend hashes leave the tag out.
+            block_hashes = None
+        # Prompt block hashes precomputed by the frontend; the hasher continues
+        # from the first block they don't cover. Hidden from the cyclic GC: it
+        # only holds bytes, one per block.
+        self.block_hashes: list[BlockHash] = gc_untrack(block_hashes or [])
+        # Store the block hasher without binding self to avoid creating a
+        # reference cycle (Request -> partial -> Request) that prevents
+        # immediate garbage collection via reference counting.
+        self._block_hasher: Callable[[Request], list[BlockHash]] | None = block_hasher
+        self.update_block_hashes()
+
     @classmethod
     def from_engine_core_request(
         cls,
         request: EngineCoreRequest,
         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
         block_hashes: list["BlockHash"] | None = None,
+        kv_connector: "KVConnectorBase_V1 | None" = None,
     ) -> "Request":
         return cls(
             request_id=request.request_id,
@@ -289,6 +302,7 @@ class Request:
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
             block_hashes=block_hashes,
+            kv_connector=kv_connector,
         )
 
     def append_output_token_ids(

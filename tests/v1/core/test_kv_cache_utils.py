@@ -1226,6 +1226,15 @@ def test_to_event_extra_keys_keeps_untagged_event_format():
     assert to_event_extra_keys([]) is None
     assert to_event_extra_keys(None) is None
 
+    # A KV provenance changes the block hash, not the published keys.
+    request.kv_provenance = "translated:a"
+    tagged_keys, _ = generate_block_hash_extra_keys(request, 0, 5, 0)
+    assert tagged_keys == extra_keys + (("kv_provenance", "translated:a"),)
+    assert to_event_extra_keys([tagged_keys]) == [event_keys]
+    assert to_event_extra_keys([(("kv_provenance", "translated:a"),)]) == [None]
+    # Like `cache_salt`, it keys only the first block; later ones chain from it.
+    assert generate_block_hash_extra_keys(request, 5, 10, 1)[0] == extra_keys[:1]
+
 
 def test_kv_event_fields_are_the_ones_the_rust_frontend_forwards():
     """The Rust frontend decodes KV events field by field to serve them over
