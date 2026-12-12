@@ -284,6 +284,9 @@ class SecondaryTierManager(ABC):
     # Cache tier reported for hits served from this tier. Derived from
     # ``medium`` unless a subclass sets it; ``None`` medium means unknown.
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.EXTERNAL_UNSPECIFIED
+    # Number of independent reads a staged window may issue in parallel.
+    # Zero keeps the tier on the eager, pre-allocation promotion path.
+    load_window_parallelism: int = 0
 
     # Opt-in tiers must defer primary-memory access until workers finish pinning.
     allows_deferred_primary: ClassVar[bool] = False

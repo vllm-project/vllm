@@ -36,6 +36,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
+    LoadFailed,
+    LoadWindow,
     Locality,
     LookupResult,
     Medium,
@@ -1121,6 +1123,66 @@ class TestTieringOffloadingManager:
 
         # Lookup should find all chunks in primary
         assert count_hits(self.manager, chunks) == 3
+
+    def _start_windowed_load(self, keys, ctx=_CTX):
+        self._start_request(ctx)
+        self.manager.load_window_chunks = 3
+        self.secondary_tier1.load_window_parallelism = 2
+        self.secondary_tier1.chunks.update(dict.fromkeys(keys, True))
+        assert all(self.manager.lookup(k, ctx) is LookupResult.HIT for k in keys)
+        assert self.manager.commit_hits(keys, ctx) is not None
+        assert not self.manager._pending_load_submissions
+        assert self.manager.prepare_load(keys, ctx) is None
+
+    @pytest.mark.parametrize("hot", [0, 5])
+    def test_windowed_load_recycles_capacity(self, manager_setup, hot):
+        keys = to_keys(range(13))
+        if hot:
+            assert self.primary_tier.prepare_write(keys[-hot:], _CTX) is not None
+            self.primary_tier.complete_write(keys[-hot:], _CTX)
+        self._start_windowed_load(keys)
+        restored = []
+        for _ in range(24):
+            window = self.manager.poll_load(_CTX)
+            self._simulate_on_schedule_end()
+            if window is None:
+                continue
+            assert isinstance(window, LoadWindow)
+            batch = keys[window.start : window.stop]
+            assert 0 < len(batch) <= 3
+            if hot and not restored:
+                assert window.start == len(keys) - hot
+            assert all(self.primary_tier.is_evictable(k) is False for k in batch)
+            restored.extend(range(window.start, window.stop))
+            self.manager.on_step_end(
+                StepEndContext(transfers=[CompletedTransfer(batch, _CTX, trigger=None)])
+            )
+            if window.last:
+                break
+        assert sorted(restored) == list(range(len(keys)))
+        assert self.primary_tier.get_num_available_chunks() == 5
+
+    def test_windowed_load_late_miss_releases_pins(self, manager_setup):
+        keys = to_keys(range(8))
+        self._start_windowed_load(keys)
+        del self.secondary_tier1.chunks[keys[4]]
+        assert self.manager.poll_load(_CTX) is None
+        self._simulate_on_schedule_end()
+        first = self.manager.poll_load(_CTX)
+        assert isinstance(first, LoadWindow) and not first.last
+        self._simulate_on_schedule_end()
+        self.manager.complete_load(keys[: first.stop], _CTX)
+        assert isinstance(self.manager.poll_load(_CTX), LoadFailed)
+        assert self.primary_tier.get_num_available_chunks() == 5
+
+    def test_windowed_load_abort_releases_rows(self, manager_setup):
+        keys = to_keys(range(8))
+        self._start_windowed_load(keys)
+        assert self.manager.poll_load(_CTX) is None
+        self._simulate_on_schedule_end()
+        self.manager.on_request_finished(_CTX)
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.get_num_available_chunks() == 5
 
     def test_promotion_batch_larger_than_primary_capacity(self, manager_setup):
         """A promotion batch larger than the primary capacity shrinks to the
