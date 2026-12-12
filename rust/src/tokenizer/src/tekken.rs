@@ -6,7 +6,7 @@ use std::path::Path;
 use tekken::Tekkenizer;
 use tracing::info;
 
-use crate::{Result, Tokenizer};
+use crate::{AddedTokens, Result, Tokenizer};
 
 /// Mistral Tekken tokenizer from a `tekken.json` file.
 pub struct TekkenTokenizer {
@@ -29,15 +29,16 @@ impl TekkenTokenizer {
 }
 
 impl Tokenizer for TekkenTokenizer {
-    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
+    fn encode_with(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+        _added_tokens: AddedTokens,
+    ) -> Result<Vec<u32>> {
+        // Tekken never matches control tokens in input text, so every policy
+        // encodes the same.
         self.inner
             .encode(text, add_special_tokens, false)
-            .map_err(|error| backend!("encoding failed: {error}"))
-    }
-
-    fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
-        self.inner
-            .encode(text, false, false)
             .map_err(|error| backend!("encoding failed: {error}"))
     }
 
