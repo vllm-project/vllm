@@ -999,6 +999,82 @@ def test_flash_attn_fa4_unit_fp8_descale_is_exact(default_vllm_config):
     assert impl._descale(per_head, 1.0, shape) is not None
 
 
+@pytest.mark.parametrize("fa_version", [2, 3, 4])
+def test_flash_attn_unquantized_skips_descale(
+    default_vllm_config, monkeypatch, fa_version
+):
+    """Unquantized FlashAttention skips descale expansion on all FA versions,
+    while quantized KV cache preserves descales (including fa_version=2 for XPU)."""
+    from vllm.v1.attention.backends import flash_attn as fa_mod
+
+    captured: list[dict] = []
+    monkeypatch.setattr(fa_mod, "get_flash_attn_version", lambda **_: fa_version)
+    monkeypatch.setattr(
+        fa_mod, "flash_attn_supports_kv_cache_dtype", lambda *a, **k: True
+    )
+    monkeypatch.setattr(
+        fa_mod,
+        "flash_attn_varlen_func",
+        lambda *a, **kw: captured.append(kw) or kw["out"],
+    )
+
+    def make_impl(kv_cache_dtype: str):
+        return fa_mod.FlashAttentionImpl(
+            num_heads=4,
+            head_size=64,
+            scale=64**-0.5,
+            num_kv_heads=2,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype=kv_cache_dtype,
+        )
+
+    batch, heads, kv_heads, dim, shape = 2, 4, 2, 64, (2, 2)
+    unit = torch.ones(1, dtype=torch.float32)
+    layer = torch.nn.Module()
+    layer.use_mm_prefix = False
+    for name in ("_q_scale", "_k_scale", "_v_scale"):
+        layer.register_buffer(name, unit.clone())
+        setattr(layer, f"{name}_float", 1.0)
+
+    q = torch.empty(batch, heads, dim, dtype=torch.bfloat16)
+    k = torch.empty(batch, kv_heads, dim, dtype=torch.bfloat16)
+    v, out = torch.empty_like(k), torch.empty_like(q)
+    kv_cache = torch.empty(batch, kv_heads, 16, 2 * dim, dtype=torch.bfloat16)
+    meta = fa_mod.FlashAttentionMetadata(
+        num_actual_tokens=batch,
+        max_query_len=1,
+        query_start_loc=torch.arange(batch + 1, dtype=torch.int32),
+        max_seq_len=1,
+        seq_lens=torch.ones(batch, dtype=torch.int32),
+        block_table=torch.arange(batch, dtype=torch.int32).unsqueeze(1),
+        slot_mapping=torch.arange(batch, dtype=torch.int64),
+        causal=True,
+    )
+
+    impl = make_impl("auto")
+    assert impl._descale(unit, 1.0, shape) is None
+    impl.forward(layer, q, k, v, kv_cache, meta, output=out)
+    impl._forward_encoder_attention(q, k, v, out, meta, layer)
+
+    quant_impl = make_impl("fp8")
+    expected = 0.5 * unit.expand(shape)
+    for name in ("_q_scale", "_k_scale", "_v_scale"):
+        getattr(layer, name).fill_(0.5)
+        setattr(layer, f"{name}_float", 0.5)
+    quant_impl.forward(layer, q, k, v, kv_cache.to(torch.uint8), meta, output=out)
+
+    assert len(captured) == 3
+    keys = ("q_descale", "k_descale", "v_descale")
+    assert all(kw.get(key) is None for kw in captured[:2] for key in keys)
+    for key in keys:
+        got = captured[2][key]
+        if key == "q_descale" and not quant_impl.supports_quant_query_input:
+            assert got is None
+        else:
+            assert got is not None and torch.equal(got, expected)
+
+
 @pytest.mark.skipif(
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
     reason="FlashInfer is not available.",

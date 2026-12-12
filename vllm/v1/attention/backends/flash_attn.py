@@ -1272,6 +1272,7 @@ class FlashAttentionImpl(AttentionImpl):
         else:
             self.sliding_window = (sliding_window - 1, 0)
         self.kv_cache_dtype = kv_cache_dtype
+        self.is_quantized_kv_cache = is_quantized_kv_cache(self.kv_cache_dtype)
         if logits_soft_cap is None:
             # In flash-attn, setting logits_soft_cap as 0 means no soft cap.
             logits_soft_cap = 0
@@ -1296,9 +1297,7 @@ class FlashAttentionImpl(AttentionImpl):
         # Cache the batch invariant result for use in forward passes
         self.batch_invariant_enabled = envs.VLLM_BATCH_INVARIANT
 
-        if is_quantized_kv_cache(
-            self.kv_cache_dtype
-        ) and not flash_attn_supports_kv_cache_dtype(
+        if self.is_quantized_kv_cache and not flash_attn_supports_kv_cache_dtype(
             self.kv_cache_dtype,
             requires_alibi=alibi_slopes is not None,
             head_size=head_size,
@@ -1357,6 +1356,8 @@ class FlashAttentionImpl(AttentionImpl):
     def _descale(
         self, scale: torch.Tensor, scale_float: float, shape: tuple[int, int]
     ) -> torch.Tensor | None:
+        if not self.is_quantized_kv_cache:
+            return None
         # FA4 reads a missing descale as 1.0. Except on the SM90 native FP8 path
         # (FP8 Q), which reads broadcast descales in place, the FA4 wrapper copies
         # every expanded view into a contiguous tensor: three copy kernels per
@@ -1469,11 +1470,6 @@ class FlashAttentionImpl(AttentionImpl):
             )
         key_cache, value_cache = fixed_k, fixed_v
 
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            # queries are quantized in the attention layer
-            key_cache = key_cache.view(current_platform.fp8_dtype())
-            value_cache = value_cache.view(current_platform.fp8_dtype())
-
         cu_seqlens_q = attn_metadata.query_start_loc
         seqused_k = attn_metadata.seq_lens
         max_seqlen_q = attn_metadata.max_query_len
@@ -1481,14 +1477,24 @@ class FlashAttentionImpl(AttentionImpl):
         block_table = attn_metadata.block_table
         scheduler_metadata = attn_metadata.scheduler_metadata
 
-        descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
-        q_descale = (
-            self._descale(layer._q_scale, layer._q_scale_float, descale_shape)
-            if self.supports_quant_query_input
-            else None
-        )
-        k_descale = self._descale(layer._k_scale, layer._k_scale_float, descale_shape)
-        v_descale = self._descale(layer._v_scale, layer._v_scale_float, descale_shape)
+        if self.is_quantized_kv_cache:
+            # queries are quantized in the attention layer
+            key_cache = key_cache.view(current_platform.fp8_dtype())
+            value_cache = value_cache.view(current_platform.fp8_dtype())
+            descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
+            q_descale = (
+                self._descale(layer._q_scale, layer._q_scale_float, descale_shape)
+                if self.supports_quant_query_input
+                else None
+            )
+            k_descale = self._descale(
+                layer._k_scale, layer._k_scale_float, descale_shape
+            )
+            v_descale = self._descale(
+                layer._v_scale, layer._v_scale_float, descale_shape
+            )
+        else:
+            q_descale = k_descale = v_descale = None
 
         if self.dcp_world_size > 1:
             self._forward_with_dcp(
@@ -1860,7 +1866,7 @@ class FlashAttentionImpl(AttentionImpl):
         )
 
         # For encoder attention, process FP8 quantization if needed
-        if is_quantized_kv_cache(self.kv_cache_dtype):
+        if self.is_quantized_kv_cache:
             raise NotImplementedError(
                 "quantization is not supported for encoder attention"
             )
@@ -1870,11 +1876,6 @@ class FlashAttentionImpl(AttentionImpl):
         cu_seqlens_k = attn_metadata.query_start_loc
         max_seqlen_q = attn_metadata.max_query_len
         max_seqlen_k = attn_metadata.max_query_len
-
-        descale_shape = (
-            cu_seqlens_q.shape[0] - 1,  # type: ignore[union-attr]
-            self.num_kv_heads,
-        )
 
         # Call flash attention directly on Q, K, V tensors
         sliding_window_size = (
@@ -1895,11 +1896,6 @@ class FlashAttentionImpl(AttentionImpl):
             window_size=sliding_window_size,
             softcap=self.logits_soft_cap,
             fa_version=self.vllm_flash_attn_version,
-            q_descale=layer._q_scale.expand(descale_shape)  # type: ignore[operator]
-            if self.supports_quant_query_input
-            else None,
-            k_descale=layer._k_scale.expand(descale_shape),  # type: ignore[operator]
-            v_descale=layer._v_scale.expand(descale_shape),  # type: ignore[operator]
             num_splits=1 if self.batch_invariant_enabled else 0,
             s_aux=self.sinks,
         )
