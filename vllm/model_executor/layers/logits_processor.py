@@ -222,6 +222,8 @@ class LogitsProcessor(PluggableLayer):
         lm_head: VocabParallelEmbedding,
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None = None,
+        *,
+        nan_as_neg_inf: bool = False,
     ) -> torch.Tensor:
         """Vocab-parallel argmax without all-gathering full logits.
 
@@ -245,6 +247,9 @@ class LogitsProcessor(PluggableLayer):
 
         self._mask_outside_vocab(logits, lm_head)
 
+        if nan_as_neg_inf:
+            # Match the standalone drafter's greedy_argmax, including all-NaN rows.
+            logits.nan_to_num_(nan=-torch.inf, posinf=torch.inf, neginf=-torch.inf)
         local_max_vals, local_max_indices = logits.max(dim=-1)
 
         # Convert shard-local indices to global vocab indices.
@@ -255,15 +260,17 @@ class LogitsProcessor(PluggableLayer):
             return global_indices
 
         # All-gather (value, index) pairs, then reduce to global argmax.
-        # Use float32 to avoid bf16 precision loss on large vocab indices.
+        # Keep token ids as integers, since float32 only represents them exactly
+        # through 2**24. All-gather copies the floating-point score bits unchanged.
         local_pair = torch.stack(
-            [local_max_vals.float(), global_indices.float()], dim=-1
+            [local_max_vals.float().view(torch.int32), global_indices.int()], dim=-1
         )
         # [batch, 2] -> [batch, 2 * tp_size]
         gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
         # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
         gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
-        max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+        scores = gathered[:, :, 0].view(torch.float32)
+        max_rank_idx = scores.argmax(dim=-1, keepdim=True)
         top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
         return top_tokens.squeeze(-1).to(torch.int64)
 

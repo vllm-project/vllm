@@ -323,6 +323,15 @@ class CausalMixin(VllmModelForTextGeneration, Base):
                 self.compute_logits_local = lambda hidden_states: self.logits_processor(
                     self.lm_head, hidden_states, self.lm_head.bias, skip_gather=True
                 )
+                if (
+                    self.pp_group.is_last_rank
+                    # MTP callers pass the draft step to their logits methods.
+                    and type(self).compute_logits is CausalMixin.compute_logits
+                    and vllm_config.lora_config is None
+                    and type(self.logits_processor) is LogitsProcessor
+                    and self.logits_processor.scale > 0
+                ):
+                    self.get_top_tokens = self._get_lm_head_top_tokens
             case HeadKind.PRE_HEAD:
                 assert spec.pre_head is not None
                 self._init_pre_head(spec.pre_head)
@@ -447,6 +456,11 @@ class CausalMixin(VllmModelForTextGeneration, Base):
         flat = hidden_states.flatten(0, -2)
         logits = self.logits_processor(self.lm_head, flat, self.lm_head.bias)
         return logits.unflatten(0, hidden_states.shape[:-1])
+
+    def _get_lm_head_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor.get_top_tokens(
+            self.lm_head, hidden_states, self.lm_head.bias, nan_as_neg_inf=True
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, "torch.Tensor"]]) -> set[str]:
         """A thin wrapper around `Base.load_weights` to handle the lm_head bias."""

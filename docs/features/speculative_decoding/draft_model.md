@@ -37,6 +37,10 @@ vllm serve Qwen/Qwen3-4B-Thinking-2507 \
     --speculative-config '{"model": "Qwen/Qwen3-0.6B", "num_speculative_tokens": 5, "method": "draft_model"}'
 ```
 
+For greedy draft sampling, the Transformers backend supports local argmax reduction with standard Llama and Qwen2.5 output heads when LoRA is disabled.
+To run the target and draft on two tensor-parallel ranks, set `--tensor-parallel-size 2` and add `"draft_tensor_parallel_size": 2` and `"use_local_argmax_reduction": true` to `--speculative-config`.
+Each rank contributes its highest logit and the corresponding global token ID for each draft position, avoiding an all-gather of the full vocabulary logits.
+
 The code used to request completions as a client remains unchanged:
 
 ??? code

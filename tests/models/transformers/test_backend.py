@@ -26,6 +26,7 @@ from transformers import (
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 
+from vllm import SamplingParams
 from vllm.compilation.counter import compilation_counter
 from vllm.config import (
     ModelConfig,
@@ -43,6 +44,8 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
 )
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.model_executor.models.transformers import causal
 from vllm.model_executor.models.transformers.base import Base
@@ -1210,6 +1213,7 @@ def test_output_head_calling_base_model_submodule():
 @pytest.mark.parametrize(
     ("model_type", "arch", "overrides"),
     [
+        ("llama", "LlamaForCausalLM", {}),
         # A kept head whose checkpoint names its output embeddings `decoder`
         ("modernbert-decoder", "ModernBertDecoderForCausalLM", {}),
         # The checkpoint only holds `lm_head.bias`, the source of a tie to `decoder`
@@ -1246,6 +1250,68 @@ def test_output_head_loads_checkpoint(model_type, arch, overrides, tmp_path, tp_
     with torch.no_grad():
         logits = vllm_model.compute_logits(hidden_states.to(device))
     torch.testing.assert_close(logits.cpu(), expected)
+    if model_type == "llama":
+        # The standalone drafter probes for this method on the loaded model.
+        # Bias may be registered after the output head is constructed.
+        head = vllm_model.lm_head
+        head.bias = nn.Parameter(torch.zeros_like(head.weight[:, 0]))
+        with torch.no_grad():
+            head.bias[7] = logits.abs().max() * 3 + 1
+            top = vllm_model.get_top_tokens(hidden_states.to(device))
+            torch.testing.assert_close(
+                top, vllm_model.compute_logits(hidden_states.to(device)).argmax(-1)
+            )
+        assert top.tolist() == [7] * len(hidden_states)
+    else:
+        assert not hasattr(vllm_model, "get_top_tokens")
+
+
+def _large_vocab_draft_ids(worker):
+    # A width-one output head makes a real token ID above 2**24 inexpensive.
+    high_id = 2**24 + 1
+    with set_current_vllm_config(worker.vllm_config), torch.device(worker.device):
+        head = ParallelLMHead(high_id + 2, 1, params_dtype=torch.float16)
+        processor = LogitsProcessor(high_id + 2)
+        start = head.shard_indices.org_vocab_start_index
+        head.weight.zero_()
+        head.weight[0] = torch.nan
+        head.weight[2] = -1  # Tied minimum across both shards.
+        if start:
+            head.weight[high_id - start] = 1
+            head.weight[-1] = 2  # Padding past the logical vocabulary.
+        hidden = head.weight.new_tensor([[1], [-1]])
+        return processor.get_top_tokens(head, hidden, nan_as_neg_inf=True).tolist()
+
+
+@multi_gpu_test(num_gpus=2)
+def test_standalone_draft_local_argmax(vllm_runner, tmp_path):
+    model = build_causal_lm("llama", "LlamaForCausalLM", "cpu", num_key_value_heads=2)
+    model.save_pretrained(tmp_path)
+    with vllm_runner(
+        str(tmp_path),
+        skip_tokenizer_init=True,
+        tensor_parallel_size=2,
+        speculative_config=dict(
+            method="draft_model",
+            model=str(tmp_path),
+            draft_tensor_parallel_size=2,
+            num_speculative_tokens=2,
+            use_local_argmax_reduction=True,
+        ),
+        enforce_eager=True,
+        disable_log_stats=False,
+        max_model_len=64,
+        max_num_seqs=2,
+        gpu_memory_utilization=0.25,
+    ) as runner:
+        params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+        runner.llm.generate({"prompt_token_ids": [1, 3, 5]}, params)
+        assert any(
+            m.value > 0
+            for m in runner.llm.get_metrics()
+            if m.name == "vllm:spec_decode_num_accepted_tokens"
+        )
+        assert runner.collective_rpc(_large_vocab_draft_ids) == [[2**24 + 1, 2]] * 2
 
 
 # The smallest sizes the fused MoE kernels accept
@@ -1328,6 +1394,7 @@ def test_mtp_draft_loads_mtp_weights(model_type, tmp_path, tp_init, monkeypatch)
         model = model_loader.get_model(vllm_config=vllm_config, model_config=draft)
 
     assert len(model.model.layers) == num_mtp_layers
+    assert not hasattr(model, "get_top_tokens")
     for k, layer in enumerate(model.model.layers):
         mtp = f"model.layers.{num_hidden_layers + k}"
         for ckpt_name, param_name in {
@@ -1383,6 +1450,7 @@ def test_mtp_draft_for_multimodal_model(tmp_path, tp_init):
     with set_current_vllm_config(vllm_config):
         model = model_loader.get_model(vllm_config=vllm_config, model_config=draft)
     assert len(model.model.layers) == num_mtp_layers
+    assert not hasattr(model, "get_top_tokens")
 
 
 def test_init_parameters_keeps_declared_dtype_and_requires_grad():
