@@ -85,7 +85,11 @@ def _rotary_embedding_fake(
     cos_sin_cache: Tensor,
     is_neox: bool,
 ) -> tuple[Tensor, Tensor]:
-    return torch.empty_like(query), torch.empty_like(key)
+    # The impls return contiguous outputs, also for permuted query/key.
+    return (
+        torch.empty_like(query, memory_format=torch.contiguous_format),
+        torch.empty_like(key, memory_format=torch.contiguous_format),
+    )
 
 
 @register_op(activations=["query"], allow_inplace=True)
@@ -113,7 +117,7 @@ def _rotary_embedding_query_only_fake(
     cos_sin_cache: Tensor,
     is_neox: bool,
 ) -> Tensor:
-    return torch.empty_like(query)
+    return torch.empty_like(query, memory_format=torch.contiguous_format)
 
 
 def _cos_sin_cache(
