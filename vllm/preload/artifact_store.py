@@ -42,8 +42,8 @@ class ArtifactStore(Protocol):
         """Fetch the artifact, or None on a miss."""
         ...
 
-    def put(self, key: str, data: bytes) -> None:
-        """Publish the artifact under the key."""
+    def put(self, key: str, data: bytes) -> bool:
+        """Publish the artifact under the key; whether this call wrote it."""
         ...
 
 
@@ -85,8 +85,9 @@ class DiskArtifactStore(ArtifactStore):
         path = self._path(key)
         return path.read_bytes() if path.is_file() else None
 
-    def put(self, key: str, data: bytes) -> None:
+    def put(self, key: str, data: bytes) -> bool:
         atomic_write_bytes(self._path(key), data)
+        return True
 
 
 class MooncakeArtifactStore(ArtifactStore):
@@ -104,13 +105,17 @@ class MooncakeArtifactStore(ArtifactStore):
         """Fetch the artifact; a miss or a native error reads as empty."""
         return self._store.get(key) or None
 
-    def put(self, key: str, data: bytes) -> None:
+    def put(self, key: str, data: bytes) -> bool:
         """Publish the artifact; first writer wins, so publishers are idempotent."""
         if self._store.is_exist(key) == 1:
-            return
+            return False
         ret = self._store.put(key, data)
-        if ret != 0 and self._store.is_exist(key) != 1:
+        if ret == 0:
+            return True
+        # A concurrent writer winning the key is not a failure to report.
+        if self._store.is_exist(key) != 1:
             logger.warning("Mooncake artifact put %s failed (ret=%d)", key, ret)
+        return False
 
 
 # Shared backends for preload --warmup-cache-stores; a new backend is one entry.
