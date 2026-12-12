@@ -1774,3 +1774,568 @@ def test_reset_running_requests_resumes_in_reporting_step():
     assert isinstance(resumed.kv_connector_metadata, MooncakeStoreConnectorMetadata)
     (meta,) = resumed.kv_connector_metadata.requests
     assert meta.can_save
+
+
+def _make_hybrid_swa_vllm_and_kv_config(
+    *,
+    kv_role: str = "kv_both",
+    save_decode_cache: bool = True,
+    enable_kv_events: bool = False,
+    full_block_size: int = 64,
+    swa_block_size: int = 4,
+    sliding_window: int = 128,
+    num_blocks: int = 1024,
+) -> tuple:
+    from tests.v1.kv_connector.unit.offloading_connector.utils import (
+        sliding_window_layer,
+    )
+
+    config = _make_role_vllm_config(
+        kv_role, enable_lookup=True, save_decode_cache=save_decode_cache
+    )
+    config.cache_config.block_size = full_block_size
+    config.cache_config.prefix_match_unit = swa_block_size
+    config.cache_config.enable_prefix_caching = True
+    if enable_kv_events:
+        config.kv_events_config = KVEventsConfig(
+            enable_kv_cache_events=True, publisher="null"
+        )
+    full_spec = AttentionSpec(
+        block_size=full_block_size, num_kv_heads=2, head_size=64, dtype=torch.float16
+    )
+    swa_spec = sliding_window_layer(
+        block_size=swa_block_size,
+        sliding_window=sliding_window,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    kv_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        cache_hit_alignment_tokens=swa_block_size,
+        kv_cache_groups=[
+            make_kv_cache_group(["full"], full_spec),
+            make_kv_cache_group(["swa"], swa_spec),
+        ],
+    )
+    return config, kv_config
+
+
+def _make_connector_pair(
+    config,
+    kv_config: KVCacheConfig,
+    store: MagicMock,
+):
+    """Build real scheduler & worker MooncakeStoreConnectors with fake store SDK."""
+    import sys
+    import types
+
+    store.setup.return_value = 0
+    fake_mooncake_store = types.SimpleNamespace(
+        MooncakeDistributedStore=lambda: store,
+        ReplicateConfig=MagicMock,
+    )
+    with (
+        patch.object(scheduler, "LookupKeyClient"),
+        patch.dict(sys.modules, {"mooncake.store": fake_mooncake_store}),
+        patch.object(worker, "MooncakeStoreConfig") as mock_cfg,
+        patch.object(worker, "LookupKeyServer"),
+        patch.object(worker, "get_pp_group"),
+        patch.object(worker, "get_tensor_model_parallel_rank", return_value=0),
+        patch.object(worker, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(worker, "get_pcp_group") as mock_pcp,
+        patch.object(worker, "get_dcp_group") as mock_dcp,
+        patch.object(worker, "get_ip", return_value="127.0.0.1"),
+    ):
+        sc = mock_cfg.load_from_config.return_value
+        sc.metadata_server = ""
+        sc.global_segment_size = 1 << 20
+        sc.local_buffer_size = 1 << 20
+        sc.protocol = "tcp"
+        sc.device_name = ""
+        sc.device_name_per_gpu = None
+        sc.master_server_address = ""
+        sc.mode = "embedded"
+        sc.enable_offload = False
+        sc.tenant_id = ""
+        mock_pcp.return_value.world_size = 1
+        mock_dcp.return_value.world_size = 1
+        sched_conn = mooncake_store_connector.MooncakeStoreConnector(
+            config, KVConnectorRole.SCHEDULER, kv_config
+        )
+        worker_conn = mooncake_store_connector.MooncakeStoreConnector(
+            config, KVConnectorRole.WORKER, kv_config
+        )
+    return sched_conn, worker_conn
+
+
+class _CountingRemoteSocket:
+    def __init__(self, socket):
+        self._socket = socket
+        self.last_bytes = 0
+
+    def send_multipart(self, buffers, *args, **kwargs):
+        self.last_bytes = sum(len(b) for b in buffers)
+        return self._socket.send_multipart(buffers, *args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._socket, name)
+
+
+class _MessageQueueWire:
+    """Loopback `MessageQueue` remote-reader pair measuring exact wire bytes."""
+
+    def __init__(self) -> None:
+        from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+
+        self._writer = MessageQueue(
+            n_reader=1, n_local_reader=0, connect_ip="127.0.0.1"
+        )
+        self._reader = MessageQueue.create_from_handle(
+            self._writer.export_handle(), rank=1
+        )
+        t = threading.Thread(target=self._reader.wait_until_ready, daemon=True)
+        t.start()
+        self._writer.wait_until_ready()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        self._counting = _CountingRemoteSocket(self._writer.remote_socket)
+        self._writer.remote_socket = self._counting
+
+    def roundtrip(
+        self, meta: MooncakeStoreConnectorMetadata
+    ) -> tuple[int, MooncakeStoreConnectorMetadata]:
+        self._writer.enqueue(meta)
+        return self._counting.last_bytes, self._reader.dequeue(timeout=5.0)
+
+    def __enter__(self) -> "_MessageQueueWire":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self._reader.shutdown()
+
+
+@pytest.fixture
+def mq_wire():
+    with _MessageQueueWire() as wire:
+        yield wire
+
+
+@pytest.mark.cpu_test
+def test_decode_save_metadata_wire_size_stays_bounded(mq_wire: _MessageQueueWire):
+    """Subsequent decode-boundary saves send only incremental hashes and
+    block-table deltas rather than resending the full request history."""
+    config, kv_config = _make_hybrid_swa_vllm_and_kv_config(
+        full_block_size=64, swa_block_size=4, sliding_window=128, num_blocks=4096
+    )
+    sched_conn, worker_conn = _make_connector_pair(config, kv_config, MagicMock())
+    pool = BlockPool(num_gpu_blocks=4096, enable_caching=True, hash_block_size=4)
+    sched_conn.bind_gpu_block_pool(pool)
+    init_none_hash(sha256)
+
+    prompt_len = 8192
+    request = Request(
+        "long-decode",
+        list(range(prompt_len)),
+        SamplingParams(max_tokens=256),
+        None,
+        block_hasher=get_request_block_hasher(4, sha256, 0),
+    )
+    # Full group: 128 blocks; SWA group (bs=4, window=128): 2016 NULLs + 32 live.
+    full_blocks = pool.get_new_blocks(prompt_len // 64)
+    swa_live = pool.get_new_blocks(32)
+    full_ids = [b.block_id for b in full_blocks]
+    swa_ids = [0] * (prompt_len // 4 - 32) + [b.block_id for b in swa_live]
+    sched_conn.update_state_after_alloc(
+        request, KVCacheBlocks((full_blocks, swa_live)), 0
+    )
+
+    out1 = SchedulerOutput.make_empty()
+    out1.scheduled_new_reqs = [
+        NewRequestData.from_request(
+            request, (full_ids.copy(), swa_ids.copy()), request.prefill_token_ids
+        )
+    ]
+    out1.num_scheduled_tokens = {request.request_id: prompt_len}
+    out1.total_num_scheduled_tokens = prompt_len
+    out1.kv_connector_block_state = KVConnectorBlockState(
+        {request.request_id}, lambda _: (full_ids, swa_ids), {}
+    )
+    meta1 = sched_conn.build_connector_meta(out1)
+    assert isinstance(meta1, MooncakeStoreConnectorMetadata)
+    wire1, recv1 = mq_wire.roundtrip(meta1)
+    worker_conn.bind_connector_metadata(recv1)
+    assert len(recv1.requests) == 1
+    assert list(recv1.requests[0].block_hashes) == request.block_hashes
+    assert recv1.requests[0].block_ids == (full_ids, swa_ids)
+
+    # Advance decode by one 64-token save boundary; SWA retires 16 old blocks to NULL.
+    request.num_computed_tokens = prompt_len
+    request.append_output_token_ids(list(range(prompt_len, prompt_len + 64)))
+    new_full = pool.get_new_blocks(1)
+    new_swa = pool.get_new_blocks(16)
+    next_full_ids = full_ids + [b.block_id for b in new_full]
+    next_swa_ids = (
+        [0] * (prompt_len // 4 - 16)
+        + swa_ids[prompt_len // 4 - 16 :]
+        + [b.block_id for b in new_swa]
+    )
+    out2 = SchedulerOutput.make_empty()
+    out2.scheduled_cached_reqs.req_ids = [request.request_id]
+    out2.scheduled_cached_reqs.new_block_ids = [
+        ([b.block_id for b in new_full], [b.block_id for b in new_swa])
+    ]
+    out2.scheduled_cached_reqs.num_computed_tokens = [prompt_len]
+    out2.scheduled_cached_reqs.num_output_tokens = [64]
+    out2.num_scheduled_tokens = {request.request_id: 64}
+    out2.total_num_scheduled_tokens = 64
+    out2.kv_connector_block_state = KVConnectorBlockState(
+        {request.request_id}, lambda _: (next_full_ids, next_swa_ids), {}
+    )
+    meta2 = sched_conn.build_connector_meta(out2)
+    assert isinstance(meta2, MooncakeStoreConnectorMetadata)
+    wire2, recv2 = mq_wire.roundtrip(meta2)
+    worker_conn.bind_connector_metadata(recv2)
+
+    assert len(recv2.requests) == 1
+    assert list(recv2.requests[0].block_hashes) == request.block_hashes
+    assert recv2.requests[0].block_ids == (next_full_ids, next_swa_ids)
+    # 16 new 32B hashes (~512B) + 17 block IDs (~100B) vs full 2064 hashes (~66 KiB).
+    assert wire2 < 4096
+    assert wire2 * 10 < wire1
+
+
+@pytest.mark.cpu_test
+def test_incremental_wire_metadata_handles_retry_swa_retirement_and_cow(
+    mq_wire: _MessageQueueWire,
+):
+    """After a failed save, the next incremental update reconstructs the full
+    hash prefix and current SWA/CoW block table so retry skips retired NULL
+    blocks and reads the updated CoW block."""
+    from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
+        _make_store_sending_thread,
+        _run_store_req,
+    )
+
+    config, kv_config = _make_hybrid_swa_vllm_and_kv_config(
+        full_block_size=16,
+        swa_block_size=4,
+        sliding_window=16,
+        enable_kv_events=True,
+        num_blocks=256,
+    )
+    store = MagicMock()
+    sched_conn, worker_conn = _make_connector_pair(config, kv_config, store)
+    pool = BlockPool(num_gpu_blocks=256, enable_caching=True, hash_block_size=4)
+    sched_conn.bind_gpu_block_pool(pool)
+    init_none_hash(sha256)
+
+    request = Request(
+        "retry-req",
+        list(range(32)),
+        SamplingParams(max_tokens=16),
+        None,
+        block_hasher=get_request_block_hasher(4, sha256, 0),
+    )
+    full_blocks = pool.get_new_blocks(2)
+    swa_blocks = pool.get_new_blocks(8)
+    full_ids_1 = [full_blocks[0].block_id]
+    swa_ids_1 = [b.block_id for b in swa_blocks[:4]]
+    sched_conn.update_state_after_alloc(
+        request, KVCacheBlocks((full_blocks[:1], swa_blocks[:4])), 0
+    )
+
+    # Step 1: chunked prefill [0..16). Store PUT fails so worker _saved_offset stays 0.
+    out1 = SchedulerOutput.make_empty()
+    out1.scheduled_new_reqs = [
+        NewRequestData.from_request(
+            request, (full_ids_1.copy(), swa_ids_1.copy()), request.prefill_token_ids
+        )
+    ]
+    out1.num_scheduled_tokens = {request.request_id: 16}
+    out1.total_num_scheduled_tokens = 16
+    out1.kv_connector_block_state = KVConnectorBlockState(
+        {request.request_id}, lambda _: (full_ids_1, swa_ids_1), {}
+    )
+    meta1 = sched_conn.build_connector_meta(out1)
+    assert isinstance(meta1, MooncakeStoreConnectorMetadata)
+    _, recv1 = mq_wire.roundtrip(meta1)
+    worker_conn.bind_connector_metadata(recv1)
+    # Chunked prefill only transmits hashes up to token_len_chunk (16 -> 4 hashes).
+    assert len(recv1.requests[0].block_hashes) == 4
+
+    # Step 2: chunked prefill [16..32); block 0 of full group replaced via CoW,
+    # and SWA retires blocks 0..3 to NULL_BLOCK_ID.
+    cow_full = pool.get_new_blocks(1)[0]
+    full_ids_2 = [cow_full.block_id, full_blocks[1].block_id]
+    swa_ids_2 = [0, 0, 0, 0] + [b.block_id for b in swa_blocks[4:]]
+    out2 = SchedulerOutput.make_empty()
+    out2.scheduled_cached_reqs.req_ids = [request.request_id]
+    out2.scheduled_cached_reqs.new_block_ids = [
+        ([full_blocks[1].block_id], [b.block_id for b in swa_blocks[4:]])
+    ]
+    out2.scheduled_cached_reqs.num_computed_tokens = [16]
+    out2.scheduled_cached_reqs.num_output_tokens = [0]
+    out2.num_scheduled_tokens = {request.request_id: 16}
+    out2.total_num_scheduled_tokens = 16
+    out2.kv_connector_block_state = KVConnectorBlockState(
+        {request.request_id}, lambda _: (full_ids_2, swa_ids_2), {}
+    )
+    meta2 = sched_conn.build_connector_meta(out2)
+    assert isinstance(meta2, MooncakeStoreConnectorMetadata)
+    _, recv2 = mq_wire.roundtrip(meta2)
+    worker_conn.bind_connector_metadata(recv2)
+
+    req2 = recv2.requests[0]
+    assert list(req2.block_hashes) == request.block_hashes
+    assert req2.block_ids == (full_ids_2, swa_ids_2)
+
+    # Execute both steps on a real KVCacheStoreSendingThread: step 1 fails,
+    # step 2 retries from offset 0 using the CoW full block and skipping SWA NULLs.
+    w = worker_conn.connector_worker
+    assert w is not None
+    full_buf = torch.zeros(256, 256, dtype=torch.int8)
+    swa_buf = torch.zeros(256, 256, dtype=torch.int8)
+    for group_tensors, db in zip(([full_buf], [swa_buf]), w.token_dbs, strict=True):
+        db.store_layout.register_kv_caches(
+            group_tensors,
+            256,
+            layer_names=list(
+                kv_config.kv_cache_groups[db.metadata.group_id].layer_names
+            ),
+        )
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    put_calls: list[tuple[list[str], list[list[int]]]] = []
+
+    def fake_put(keys, addrs, sizes, *_args, **_kwargs):
+        put_calls.append((list(keys), list(addrs)))
+        if len(put_calls) == 1:
+            return [-1] * len(keys)
+        return [0] * len(keys)
+
+    store.batch_put_from_multi_buffers.side_effect = fake_put
+    send_thread = _make_store_sending_thread(
+        store,
+        coord=w.coord,
+        token_databases=w.token_dbs,
+        block_size=w.block_size,
+        enable_kv_event=True,
+    )
+    _run_store_req(send_thread, recv1.requests[0])
+    assert send_thread._saved_offset.get(request.request_id, 0) == 0
+    _run_store_req(send_thread, req2)
+
+    # Step 1 failed; step 2 emits partial-tail boundary puts plus positional retry.
+    assert len(put_calls) == 3
+    retry_keys, retry_addrs = put_calls[-1]
+    full_base = full_buf.data_ptr()
+    swa_base = swa_buf.data_ptr()
+    # Full group retried block 0 using the CoW block_id (not the original block 0).
+    assert [full_base + cow_full.block_id * 256] in retry_addrs
+    assert [full_base + full_blocks[0].block_id * 256] not in retry_addrs
+    # Retired SWA blocks 0..3 (NULL_BLOCK_ID) were skipped, never read from block 0.
+    assert [swa_base] not in retry_addrs
+    assert len(retry_keys) == 6  # 2 full blocks + 4 live SWA blocks
+    from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+
+    events = send_thread.get_kv_events()
+    # Second full block event still has the exact parent hash from chunk 1.
+    full_block1_events = [
+        e
+        for e in events
+        if e.group_idx == 0
+        and e.block_hashes == [maybe_convert_block_hash(request.block_hashes[7])]
+    ]
+    assert len(full_block1_events) == 1
+    assert full_block1_events[0].parent_block_hash == maybe_convert_block_hash(
+        request.block_hashes[3]
+    )
+
+
+@pytest.mark.cpu_test
+def test_incremental_wire_metadata_resets_and_evicts_on_lifecycle(
+    mq_wire: _MessageQueueWire,
+):
+    """Preemption (including same-step re-admission) and hash truncation cleanly
+    reset wire state; request finish decodes final handoffs and evicts state."""
+    config = _make_role_vllm_config(
+        "kv_both", enable_lookup=True, save_decode_cache=True
+    )
+    config.cache_config.block_size = 16
+    config.cache_config.enable_prefix_caching = True
+    kv_config = _make_kv_cache_config()
+    kv_config.num_blocks = 128
+    sched_conn, worker_conn = _make_connector_pair(config, kv_config, MagicMock())
+    pool = BlockPool(num_gpu_blocks=128, enable_caching=True, hash_block_size=16)
+    sched_conn.bind_gpu_block_pool(pool)
+    init_none_hash(sha256)
+
+    request = Request(
+        "lifecycle-req",
+        list(range(32)),
+        SamplingParams(max_tokens=32),
+        None,
+        block_hasher=get_request_block_hasher(16, sha256, 0),
+    )
+    b1 = pool.get_new_blocks(2)
+    ids1 = [b.block_id for b in b1]
+    sched_conn.update_state_after_alloc(request, KVCacheBlocks((b1,)), 0)
+
+    out1 = SchedulerOutput.make_empty()
+    out1.scheduled_new_reqs = [
+        NewRequestData.from_request(request, (ids1,), request.prefill_token_ids)
+    ]
+    out1.num_scheduled_tokens = {request.request_id: 32}
+    out1.total_num_scheduled_tokens = 32
+    out1.kv_connector_block_state = KVConnectorBlockState(
+        {request.request_id}, lambda _: (ids1,), {}
+    )
+    _, recv1 = mq_wire.roundtrip(sched_conn.build_connector_meta(out1))
+    worker_conn.bind_connector_metadata(recv1)
+    assert list(recv1.requests[0].block_hashes) == request.block_hashes
+
+    # Same-step preemption + re-admission with brand new block IDs.
+    b2 = pool.get_new_blocks(2)
+    ids2 = [b.block_id for b in b2]
+    sched_conn.update_state_after_alloc(request, KVCacheBlocks((b2,)), 0)
+    out2 = SchedulerOutput.make_empty()
+    out2.preempted_req_ids = {request.request_id}
+    out2.scheduled_new_reqs = [
+        NewRequestData.from_request(request, (ids2,), request.prefill_token_ids)
+    ]
+    out2.num_scheduled_tokens = {request.request_id: 32}
+    out2.total_num_scheduled_tokens = 32
+    out2.kv_connector_block_state = KVConnectorBlockState(
+        {request.request_id}, lambda _: (ids2,), {}
+    )
+    meta2 = sched_conn.build_connector_meta(out2)
+    assert isinstance(meta2, MooncakeStoreConnectorMetadata)
+    assert meta2.requests[0].block_hashes_start == 0
+    _, recv2 = mq_wire.roundtrip(meta2)
+    worker_conn.bind_connector_metadata(recv2)
+    assert list(recv2.requests[0].block_hashes) == request.block_hashes
+    assert recv2.requests[0].block_ids == (ids2,)
+
+    # Simulate hash truncation + replacement (e.g., streaming rollback), then advance.
+    request.append_output_token_ids(list(range(32, 48)))
+    request.block_hashes[:] = [bytes([i + 10]) * 32 for i in range(3)]
+    b3 = pool.get_new_blocks(1)
+    ids3 = ids2 + [b3[0].block_id]
+    out3 = SchedulerOutput.make_empty()
+    out3.scheduled_cached_reqs.req_ids = [request.request_id]
+    out3.scheduled_cached_reqs.new_block_ids = [([b3[0].block_id],)]
+    out3.scheduled_cached_reqs.num_computed_tokens = [32]
+    out3.scheduled_cached_reqs.num_output_tokens = [16]
+    out3.num_scheduled_tokens = {request.request_id: 16}
+    out3.total_num_scheduled_tokens = 16
+    out3.kv_connector_block_state = KVConnectorBlockState(
+        {request.request_id}, lambda _: (ids3,), {}
+    )
+    meta3 = sched_conn.build_connector_meta(out3)
+    assert isinstance(meta3, MooncakeStoreConnectorMetadata)
+    assert meta3.requests[0].block_hashes_start == 0
+    _, recv3 = mq_wire.roundtrip(meta3)
+    worker_conn.bind_connector_metadata(recv3)
+    assert list(recv3.requests[0].block_hashes) == request.block_hashes[:3]
+    assert recv3.requests[0].block_ids == (ids3,)
+
+    # Finish the request and verify both scheduler and worker evict wire state.
+    out4 = SchedulerOutput.make_empty()
+    out4.finished_req_ids = {request.request_id}
+    meta4 = sched_conn.build_connector_meta(out4)
+    assert isinstance(meta4, MooncakeStoreConnectorMetadata)
+    assert meta4.evicted_req_ids == (request.request_id,)
+    _, recv4 = mq_wire.roundtrip(meta4)
+    worker_conn.bind_connector_metadata(recv4)
+    assert sched_conn.connector_scheduler._wire_state == {}
+    assert worker_conn.connector_worker._wire_state == {}
+
+
+@pytest.mark.cpu_test
+def test_load_reuses_wire_state_for_save_and_load_only_consumer_stays_stateless(
+    mq_wire: _MessageQueueWire,
+):
+    """`kv_both` carries wire state from a load into subsequent saves, while a
+    load-only `kv_consumer` slices hashes to the hit length without caching."""
+    init_none_hash(sha256)
+
+    # 1) kv_both: load 32 tokens of a 64-token prompt, then save remaining 32 tokens.
+    both_cfg = _make_role_vllm_config(
+        "kv_both", enable_lookup=True, save_decode_cache=True
+    )
+    both_cfg.cache_config.block_size = 16
+    both_cfg.cache_config.enable_prefix_caching = True
+    kv_cfg = _make_kv_cache_config()
+    kv_cfg.num_blocks = 128
+    sched_conn, worker_conn = _make_connector_pair(both_cfg, kv_cfg, MagicMock())
+    pool = BlockPool(num_gpu_blocks=128, enable_caching=True, hash_block_size=16)
+    sched_conn.bind_gpu_block_pool(pool)
+    sched_conn.connector_scheduler.client.lookup.return_value = MooncakeLookupResult(32)
+
+    req = Request(
+        "load-then-save",
+        list(range(64)),
+        SamplingParams(max_tokens=16),
+        None,
+        block_hasher=get_request_block_hasher(16, sha256, 0),
+    )
+    matched, _ = sched_conn.get_num_new_matched_tokens(req, 0)
+    assert matched == 32
+    blks = pool.get_new_blocks(4)
+    all_ids = [b.block_id for b in blks]
+    sched_conn.update_state_after_alloc(req, KVCacheBlocks((blks[:2],)), 32)
+
+    out_load = SchedulerOutput.make_empty()
+    meta_load = sched_conn.build_connector_meta(out_load)
+    assert isinstance(meta_load, MooncakeStoreConnectorMetadata)
+    assert len(meta_load.requests) == 1
+    assert len(meta_load.requests[0].block_hashes) == 2  # only 32 hit tokens, not 64
+    _, recv_load = mq_wire.roundtrip(meta_load)
+    worker_conn.bind_connector_metadata(recv_load)
+    assert list(recv_load.requests[0].block_hashes) == req.block_hashes[:2]
+
+    req.num_computed_tokens = 32
+    out_save = SchedulerOutput.make_empty()
+    out_save.scheduled_new_reqs = [
+        NewRequestData.from_request(req, (all_ids,), req.prefill_token_ids)
+    ]
+    out_save.num_scheduled_tokens = {req.request_id: 32}
+    out_save.total_num_scheduled_tokens = 32
+    out_save.kv_connector_block_state = KVConnectorBlockState(
+        {req.request_id}, lambda _: (all_ids,), {}
+    )
+    meta_save = sched_conn.build_connector_meta(out_save)
+    assert isinstance(meta_save, MooncakeStoreConnectorMetadata)
+    assert meta_save.requests[0].block_hashes_start == 2
+    assert len(meta_save.requests[0].block_hashes) == 2
+    _, recv_save = mq_wire.roundtrip(meta_save)
+    worker_conn.bind_connector_metadata(recv_save)
+    assert list(recv_save.requests[0].block_hashes) == req.block_hashes
+    assert recv_save.requests[0].block_ids == (all_ids,)
+
+    # 2) kv_consumer (save_decode_cache=False): stateless load retains zero wire state.
+    cons_cfg = _make_role_vllm_config(
+        "kv_consumer", enable_lookup=True, save_decode_cache=False
+    )
+    cons_cfg.cache_config.block_size = 16
+    cons_cfg.cache_config.enable_prefix_caching = True
+    c_sched, c_worker = _make_connector_pair(cons_cfg, kv_cfg, MagicMock())
+    c_sched.connector_scheduler.client.lookup.return_value = MooncakeLookupResult(32)
+    req2 = Request(
+        "consumer-load",
+        list(range(64)),
+        SamplingParams(max_tokens=16),
+        None,
+        block_hasher=get_request_block_hasher(16, sha256, 0),
+    )
+    assert c_sched.get_num_new_matched_tokens(req2, 0)[0] == 32
+    c_sched.update_state_after_alloc(req2, KVCacheBlocks((blks[:2],)), 32)
+    meta_cons = c_sched.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta_cons, MooncakeStoreConnectorMetadata)
+    assert meta_cons.track_wire_state is False
+    assert len(meta_cons.requests[0].block_hashes) == 2
+    _, recv_cons = mq_wire.roundtrip(meta_cons)
+    c_worker.bind_connector_metadata(recv_cons)
+    assert c_sched.connector_scheduler._wire_state == {}
+    assert c_worker.connector_worker._wire_state == {}

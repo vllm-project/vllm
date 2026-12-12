@@ -6,6 +6,7 @@
 """Scheduler-side logic for MooncakeStoreConnector."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
@@ -13,12 +14,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator imp
     MooncakeStoreCoordinator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  # noqa: E501
+    BlockIdsDelta,
     BoundaryPut,
     LoadSpec,
     MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     ReqMeta,
     RequestTracker,
+    count_leading_nulls,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -29,6 +32,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     is_mamba_group,
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
@@ -42,6 +46,62 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+
+
+@dataclass(slots=True)
+class _SchedulerWireState:
+    num_hashes: int
+    last_hash: BlockHash | None
+    block_ids: tuple[list[int], ...]
+    null_prefixes: tuple[int, ...]
+
+
+def _required_hash_count(req_meta: ReqMeta, hash_block_size: int) -> int:
+    max_tokens = req_meta.token_len_chunk
+    if req_meta.load_spec is not None and req_meta.load_spec.can_load:
+        max_tokens = max(max_tokens, req_meta.load_spec.kvpool_cached_tokens)
+        for boundary in req_meta.load_spec.tail_key_boundaries:
+            max_tokens = max(max_tokens, boundary.num_tokens)
+    if req_meta.boundary_puts:
+        for put in req_meta.boundary_puts:
+            max_tokens = max(max_tokens, put.num_tokens)
+    return min(len(req_meta.block_hashes), max_tokens // hash_block_size)
+
+
+def _diff_and_update_block_ids(
+    prev: list[int],
+    curr: list[int],
+    prev_null_prefix: int,
+) -> tuple[BlockIdsDelta, int]:
+    """Compute a `BlockIdsDelta` turning `prev` into `curr`, updating `prev`."""
+    curr_len = len(curr)
+    null_prefix = count_leading_nulls(curr)
+
+    common_end = min(len(prev), curr_len)
+    if common_end <= null_prefix:
+        prefix_len = null_prefix
+    elif prev[null_prefix:common_end] == curr[null_prefix:common_end]:
+        prefix_len = common_end
+    elif (
+        common_end - 1 >= null_prefix
+        and prev[null_prefix : common_end - 1] == curr[null_prefix : common_end - 1]
+    ):
+        prefix_len = common_end - 1
+    else:
+        prefix_len = null_prefix
+        while prefix_len < common_end and prev[prefix_len] == curr[prefix_len]:
+            prefix_len += 1
+
+    tail = curr[prefix_len:]
+    if null_prefix > prev_null_prefix:
+        end_zero = min(null_prefix, len(prev))
+        prev[prev_null_prefix:end_zero] = [NULL_BLOCK_ID] * (
+            end_zero - prev_null_prefix
+        )
+        if null_prefix > len(prev):
+            prev.extend([NULL_BLOCK_ID] * (null_prefix - len(prev)))
+    prev[prefix_len:] = tail
+    return BlockIdsDelta(null_prefix, prefix_len, tail), null_prefix
 
 
 def _partial_tail_non_mamba_puts(
@@ -197,6 +257,7 @@ class MooncakeStoreScheduler:
         self._load_failed_req_ids: set[str] = set()
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
         self._finished_lookahead_metas: dict[str, ReqMeta] = {}
+        self._wire_state: dict[str, _SchedulerWireState] = {}
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         self._gpu_block_pool = gpu_block_pool
@@ -508,7 +569,103 @@ class MooncakeStoreScheduler:
 
         if not self._capacity_only:
             self._reference_save_blocks(meta.requests)
+        self._compact_wire_metadata(
+            meta,
+            scheduler_output.finished_req_ids,
+            track_wire_state=can_process_cached and not self._capacity_only,
+        )
         return meta
+
+    def _compact_wire_metadata(
+        self,
+        meta: MooncakeStoreConnectorMetadata,
+        finished_req_ids: set[str],
+        *,
+        track_wire_state: bool,
+    ) -> None:
+        """Replace repeated per-request history with incremental wire deltas."""
+        if not track_wire_state:
+            for req_meta in meta.requests:
+                needed_end = _required_hash_count(req_meta, self._hash_block_size)
+                req_meta.block_hashes = list(req_meta.block_hashes[:needed_end])
+            return
+
+        wire_state = getattr(self, "_wire_state", None)
+        if wire_state is None:
+            wire_state = {}
+            self._wire_state = wire_state
+
+        meta.track_wire_state = True
+        for req_id in meta.preempted_req_ids:
+            wire_state.pop(req_id, None)
+
+        for req_meta in meta.requests:
+            req_id = req_meta.req_id
+            prev = wire_state.get(req_id)
+
+            hashes = req_meta.block_hashes
+            needed_end = _required_hash_count(req_meta, self._hash_block_size)
+            if (
+                prev is not None
+                and len(hashes) >= prev.num_hashes
+                and (
+                    prev.num_hashes == 0
+                    or hashes[prev.num_hashes - 1] == prev.last_hash
+                )
+            ):
+                req_meta.block_hashes_start = prev.num_hashes
+                if needed_end > prev.num_hashes:
+                    req_meta.block_hashes = list(hashes[prev.num_hashes : needed_end])
+                    new_num_hashes = needed_end
+                    new_last_hash = hashes[needed_end - 1]
+                else:
+                    req_meta.block_hashes = []
+                    new_num_hashes = prev.num_hashes
+                    new_last_hash = prev.last_hash
+            else:
+                req_meta.block_hashes_start = 0
+                req_meta.block_hashes = list(hashes[:needed_end])
+                new_num_hashes = needed_end
+                new_last_hash = hashes[needed_end - 1] if needed_end else None
+
+            curr_block_ids = req_meta.block_ids
+            if prev is not None and len(prev.block_ids) == len(curr_block_ids):
+                deltas: list[BlockIdsDelta] = []
+                new_nulls: list[int] = []
+                for prev_group, curr_group, prev_null in zip(
+                    prev.block_ids,
+                    curr_block_ids,
+                    prev.null_prefixes,
+                    strict=True,
+                ):
+                    delta, new_null = _diff_and_update_block_ids(
+                        prev_group, curr_group, prev_null
+                    )
+                    deltas.append(delta)
+                    new_nulls.append(new_null)
+                req_meta.block_ids_deltas = tuple(deltas)
+                req_meta.block_ids = ()
+                prev.num_hashes = new_num_hashes
+                prev.last_hash = new_last_hash
+                prev.null_prefixes = tuple(new_nulls)
+            else:
+                req_meta.block_ids_deltas = None
+                req_meta.block_ids = tuple(group.copy() for group in curr_block_ids)
+                wire_state[req_id] = _SchedulerWireState(
+                    num_hashes=new_num_hashes,
+                    last_hash=new_last_hash,
+                    block_ids=tuple(group.copy() for group in curr_block_ids),
+                    null_prefixes=tuple(
+                        count_leading_nulls(group) for group in curr_block_ids
+                    ),
+                )
+
+        if finished_req_ids:
+            meta.evicted_req_ids = tuple(
+                req_id
+                for req_id in finished_req_ids
+                if wire_state.pop(req_id, None) is not None
+            )
 
     def _apply_current_save_block_ids(
         self,
