@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Multi-GPU equivalence tests for Qwen4Exp HC and MoE sequence parallelism."""
+"""Multi-GPU equivalence tests for Qwen4Exp sequence sharding."""
 
 from dataclasses import MISSING, fields
 from types import SimpleNamespace
@@ -26,6 +26,7 @@ from vllm.config import (
 )
 from vllm.distributed import (
     cleanup_dist_env_and_memory,
+    get_tp_group,
     init_distributed_environment,
     initialize_model_parallel,
     tensor_model_parallel_all_reduce,
@@ -277,3 +278,173 @@ def test_moe_sp_equivalence(monkeypatch) -> None:
     """Native MoE SP preserves outputs with unequal DP batches and padding."""
     monkeypatch.setenv("VLLM_MOE_SKIP_PADDING", "1")
     mp.spawn(_run_sp, args=(get_open_port(), True), nprocs=4)
+
+
+def _run_qsa_prefill(rank: int, port: int) -> None:
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_grouped_prefill import QSAKVGroupPrefill
+
+    device = torch.device(f"cuda:{rank}")
+    torch.accelerator.set_device_index(rank)
+    config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4, disable_custom_all_reduce=True
+        )
+    )
+    init_distributed_environment(
+        world_size=4,
+        rank=rank,
+        local_rank=rank,
+        distributed_init_method=f"tcp://127.0.0.1:{port}",
+    )
+    try:
+        with set_current_vllm_config(config), device, torch.inference_mode():
+            initialize_model_parallel(tensor_model_parallel_size=4)
+            plan = QSAKVGroupPrefill(get_tp_group(), replicas=2)
+            torch.manual_seed(rank // 2)
+            key = torch.randn(4, 576, 1, 256, dtype=torch.bfloat16)
+            value = torch.randn_like(key)
+            torch.manual_seed(rank + 4)
+            for num_rows in (8, 7):
+                query = torch.randn(num_rows, 6, 256, dtype=torch.bfloat16)
+                gate = torch.randn_like(query)
+                rows = torch.arange(num_rows, dtype=torch.int32)
+                indices = rows[:, None] + torch.arange(32, dtype=torch.int32)
+                table = torch.arange(4, dtype=torch.int32).view(2, 2)
+                requests = rows // 4
+                positions = 600 + rows.to(torch.int64)
+                expected = qsa_sparse_paged_attention(
+                    query,
+                    key,
+                    value,
+                    indices,
+                    table,
+                    requests,
+                    True,
+                    output_gate=gate,
+                    positions=positions,
+                    compress_ratio=4,
+                )
+                for overlap in (False, True):
+                    result = query.new_full((num_rows + 1, *query.shape[1:]), 17)
+                    output = result[1:]
+                    exchange = (
+                        plan.launch_query_exchange(query, gate) if overlap else None
+                    )
+                    plan.run(
+                        query,
+                        key,
+                        value,
+                        indices,
+                        table,
+                        requests,
+                        output,
+                        gate,
+                        positions,
+                        4,
+                        exchange=exchange,
+                    )
+                    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+                    assert torch.all(result[0] == 17)
+    finally:
+        cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="QSA prefill uses NCCL")
+@multi_gpu_test(num_gpus=4)
+def test_qsa_grouped_prefill_equivalence() -> None:
+    """Grouped attention returns packed prefill rows to their original head owners."""
+    mp.spawn(_run_qsa_prefill, args=(get_open_port(),), nprocs=4)
+
+
+def _run_qsa_tp_prefill(rank: int, port: int, tp_size: int = 4) -> None:
+    """Check real collectives, ragged rows, offset views and exact score ties."""
+    from vllm.distributed import get_tp_group
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as ops
+
+    torch.accelerator.set_device_index(rank)
+    torch.set_num_threads(1)
+    init_distributed_environment(
+        world_size=tp_size,
+        rank=rank,
+        local_rank=rank,
+        distributed_init_method=f"tcp://127.0.0.1:{port}",
+    )
+    try:
+        config = VllmConfig(
+            parallel_config=ParallelConfig(tensor_parallel_size=tp_size)
+        )
+        with set_current_vllm_config(config):
+            initialize_model_parallel(tensor_model_parallel_size=tp_size)
+            device = torch.device(f"cuda:{rank}")
+            gen = torch.Generator().manual_seed(37)
+            cache = torch.randn(32, 208, 1, 128, generator=gen).bfloat16().to(device)
+            table = torch.randperm(32, generator=gen).int().reshape(2, 16).to(device)
+            q = torch.randn(44, 4, 128, generator=gen).bfloat16().to(device)[7:]
+            starts = torch.tensor([7, 10, 44], dtype=torch.int32, device=device)
+            visible = torch.cat((torch.arange(254, 257), torch.arange(2015, 2049)))
+            visible = visible.int().to(device)
+            for tied in (False, True):
+                if tied:
+                    q.zero_()
+                for force_chunk in (False, True):
+                    with pytest.MonkeyPatch.context() as m:
+                        m.setenv(
+                            "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB",
+                            "0" if force_chunk else "4",
+                        )
+                        expected = torch.empty(
+                            (37, 512), dtype=torch.int32, device=device
+                        )
+                        backing = torch.full(
+                            (44, 512), -99, dtype=torch.int32, device=device
+                        )
+                        actual = backing[7:]
+                        args = (q, cache, table, starts, visible, 2048, 4, 34)
+                        ops.qsa_select_paged_prefill(*args, expected, 8192)
+                        ops.qsa_select_paged_prefill(
+                            *args, actual, 8192, tp_group=get_tp_group()
+                        )
+                        assert (backing[:7] == -99).all()
+                        workspace = torch.empty(
+                            37 * 2048, dtype=torch.float32, device=device
+                        )
+                        logits = ops._prefill_logits(
+                            q, cache, table, starts, visible, workspace, 34, 2048, 0, 37
+                        )
+                        columns = torch.arange(2048, device=device)[None, :]
+                        assert torch.isfinite(
+                            logits[columns.expand_as(logits) < visible[:, None]]
+                        ).all()
+                        logits.masked_fill_(columns >= visible[:, None], -torch.inf)
+                        scores = []
+                        for indices in (expected, actual):
+                            assert (
+                                (indices >= -1) & (indices < visible[:, None])
+                            ).all()
+                            ordered = indices.sort().values
+                            assert not (
+                                (ordered[:, 1:] == ordered[:, :-1])
+                                & (ordered[:, 1:] >= 0)
+                            ).any()
+                            values = logits.gather(1, indices.clamp_min(0).long())
+                            scores.append(
+                                values.masked_fill(indices < 0, -torch.inf)
+                                .sort()
+                                .values
+                            )
+                        torch.testing.assert_close(scores[1], scores[0], atol=0, rtol=0)
+                        torch.testing.assert_close(
+                            scores[1],
+                            logits.topk(512).values.sort().values,
+                            atol=0,
+                            rtol=0,
+                        )
+    finally:
+        cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA QSA indexer")
+@multi_gpu_test(num_gpus=4)
+def test_qsa_tp_prefill_preserves_selection() -> None:
+    mp.spawn(_run_qsa_tp_prefill, args=(get_open_port(),), nprocs=4)

@@ -2,13 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp weight-free QSA indexer."""
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -88,6 +92,43 @@ def _supports_fused_pre_indexer(
     )
 
 
+def _tp_prefill_sharding_supported(vllm_config: VllmConfig) -> bool:
+    parallel = vllm_config.parallel_config
+    graph = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
+    return (
+        vllm_config.attention_config.qsa_prefill_indexer_sharding
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(89)
+        and parallel.tensor_parallel_size == 4
+        and parallel.nnodes == 1
+        and parallel.distributed_executor_backend == "mp"
+        and parallel.decode_context_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and not envs.VLLM_DISABLE_PYNCCL
+        and not envs.VLLM_USE_NCCL_SYMM_MEM
+        and not envs.VLLM_BATCH_INVARIANT
+        and graph.mixed_mode() != CUDAGraphMode.FULL
+    )
+
+
+def _use_tp_prefill_sharding(
+    enabled: bool,
+    q: torch.Tensor,
+    max_seq_len: int,
+    token_topk: int,
+    compress_ratio: int,
+) -> bool:
+    return (
+        enabled
+        and q.dtype == torch.bfloat16
+        and q.shape[1:] == (4, 128)
+        and token_topk == 2048
+        and compress_ratio == 4
+        and q.shape[0] >= 4096
+        and max_seq_len >= 65536
+    )
+
+
 class QSAIndexer(nn.Module):
     """QSA projection weights, indexer caches, and paged, weight-free selection.
 
@@ -112,6 +153,7 @@ class QSAIndexer(nn.Module):
         if vllm_config.model_config.dtype != torch.bfloat16:
             raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
 
+        self.tp_prefill_sharding = _tp_prefill_sharding_supported(vllm_config)
         self.layer_id = int(layer_id)
         self.index_n_heads = int(config.indexer_n_heads)
         self.index_kv_heads = int(config.indexer_kv_heads)
@@ -236,6 +278,7 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         main_kv_cache: torch.Tensor | None = None,
+        on_main_q_ready: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Update indexer caches and select compressed blocks from pre-projected Q/K.
 
@@ -248,7 +291,8 @@ class QSAIndexer(nn.Module):
         `attn`'s K/V into `main_kv_cache` at `slot_mapping` and prepares
         its Q and gate from `qkv`, returned as the second element (None
         otherwise). `qkv`, `slot_mapping` and `main_kv_cache` are only
-        read in that mode.
+        read in that mode. `on_main_q_ready` can start transferring those
+        queries and gates before Top-K selection.
         """
         metadata = self._metadata()
         if metadata is None:
@@ -399,6 +443,9 @@ class QSAIndexer(nn.Module):
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, main_outputs
 
+        if on_main_q_ready is not None and main_outputs is not None:
+            on_main_q_ready(*main_outputs)
+
         if out is None:
             out = torch.empty(
                 num_tokens, self.block_topk, dtype=torch.int32, device=q.device
@@ -432,8 +479,18 @@ class QSAIndexer(nn.Module):
         if num_decode_tokens < num_tokens:
             num_decodes = compressed_metadata.num_decodes
             prefill_slice = slice(num_decode_tokens, num_tokens)
+            prefill_q = q[prefill_slice]
+            tp_group = None
+            if _use_tp_prefill_sharding(
+                self.tp_prefill_sharding,
+                prefill_q,
+                compressed_metadata.max_seq_len,
+                self.token_topk,
+                self.compress_ratio,
+            ):
+                tp_group = get_tp_group()
             qsa_select_paged_prefill(
-                q[prefill_slice],
+                prefill_q,
                 compressed_key_cache,
                 compressed_metadata.block_table[num_decodes:],
                 compressed_metadata.query_start_loc[num_decodes:],
@@ -444,6 +501,7 @@ class QSAIndexer(nn.Module):
                 block_indices[prefill_slice],
                 compressed_metadata.max_seq_len,
                 self.topk_backend,
+                tp_group=tp_group,
             )
         return out, main_outputs
 

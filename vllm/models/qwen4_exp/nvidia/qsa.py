@@ -17,7 +17,7 @@ from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
@@ -74,6 +74,7 @@ from .ops.qsa_flashinfer import (
     is_flashinfer_qsa_supported,
     qsa_sparse_paged_prefill,
 )
+from .ops.qsa_grouped_prefill import QSAInputExchange, QSAKVGroupPrefill
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
@@ -185,6 +186,7 @@ class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
     nvfp4_primts: QSAPrimTSMetadata | None = None
     seq_lens: torch.Tensor | None = None
+    max_seq_len: int = 0
 
 
 class Qwen4ExpQSANvidiaMetadataBuilder(
@@ -295,6 +297,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             num_decode_tokens=num_decode_tokens,
             flashinfer_prefill=None,
             seq_lens=cm.seq_lens[: cm.num_reqs],
+            max_seq_len=cm.max_seq_len,
         )
         if self.is_nvfp4 and cm.num_actual_tokens:
             spec = cast(AttentionSpec, self.kv_cache_spec)
@@ -430,6 +433,7 @@ class Qwen4ExpQSAImpl(
         num_kv_heads: int,
         kv_cache_dtype: str,
         index_group: HiSparseMLAIndexGroup | None = None,
+        prefill_sharding: QSAKVGroupPrefill | None = None,
     ) -> None:
         if self.dcp_world_size != 1:
             raise NotImplementedError(
@@ -455,6 +459,7 @@ class Qwen4ExpQSAImpl(
             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
         )
         self.index_group = index_group
+        self.prefill_sharding = prefill_sharding
         if self.is_nvfp4 and index_group is not None:
             raise NotImplementedError("QSA NVFP4 does not support HiSparse")
 
@@ -490,6 +495,22 @@ class Qwen4ExpQSAImpl(
             layer._v_scale,
         )
 
+    def can_shard_prefill(
+        self,
+        metadata: Qwen4ExpQSANvidiaMetadata | Qwen4ExpQSAHiSparseMetadata,
+        output: torch.Tensor,
+    ) -> bool:
+        sharding = self.prefill_sharding
+        if sharding is None or not isinstance(metadata, Qwen4ExpQSANvidiaMetadata):
+            return False
+        prefill_tokens = metadata.num_actual_tokens - metadata.num_decode_tokens
+        return (
+            metadata.flashinfer_prefill is None
+            and prefill_tokens >= 4096
+            and metadata.max_seq_len >= 65536
+            and output.is_contiguous()
+        )
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -503,6 +524,7 @@ class Qwen4ExpQSAImpl(
         output_gate: torch.Tensor,
         block_indices: torch.Tensor,
         positions: torch.Tensor,
+        prefill_exchange: QSAInputExchange | None = None,
     ) -> torch.Tensor:
         """Run sparse attention over the owner's indexer-selected K/V rows."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -618,6 +640,8 @@ class Qwen4ExpQSAImpl(
                     out[prefill_rows],
                     output_gate[prefill_rows],
                     positions=positions[prefill_rows],
+                    shard_prefill=self.can_shard_prefill(nvidia_metadata, out),
+                    prefill_exchange=prefill_exchange,
                 )
             else:
                 k_scale = v_scale = 1.0
@@ -674,6 +698,8 @@ class Qwen4ExpQSAImpl(
         output_gate: torch.Tensor,
         positions: torch.Tensor | None = None,
         valid_counts: torch.Tensor | None = None,
+        shard_prefill: bool = False,
+        prefill_exchange: QSAInputExchange | None = None,
     ) -> None:
         if query.shape[0] == 0:
             return
@@ -698,6 +724,28 @@ class Qwen4ExpQSAImpl(
             raise NotImplementedError(
                 "Qwen4Exp QSA requires BF16 Q and K/V, or FP8-e4m3 Q and K/V"
             )
+
+        if (
+            shard_prefill
+            and self.prefill_sharding is not None
+            and key_cache.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and positions is not None
+        ):
+            self.prefill_sharding.run(
+                query,
+                key_cache,
+                value_cache,
+                selected_indices,
+                block_table,
+                token_to_req,
+                output,
+                output_gate,
+                positions,
+                layer.indexer.compress_ratio,
+                exchange=prefill_exchange,
+            )
+            return
 
         from .ops.qsa import qsa_sparse_paged_attention
 
@@ -882,6 +930,20 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.attn_backend = (
             Qwen4ExpQSAHiSparseBackend if index_group else Qwen4ExpQSABackend
         )
+        parallel = vllm_config.parallel_config
+        prefill_sharding = None
+        if (
+            vllm_config.attention_config.qsa_prefill_token_sharding
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(89)
+            and tp_size == 4
+            and self.total_num_kv_heads == 2
+            and index_group is None
+            and self.kv_cache_torch_dtype == torch.bfloat16
+            and parallel.nnodes == 1
+            and parallel.prefill_context_parallel_size == 1
+        ):
+            prefill_sharding = QSAKVGroupPrefill(get_tp_group(), replicas=2)
         self.impl: Qwen4ExpQSAImpl = Qwen4ExpQSAImpl(  # type: ignore[assignment]
             self.num_heads,
             self.head_dim,
@@ -889,6 +951,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.num_kv_heads,
             self.kv_cache_dtype,
             index_group=index_group,
+            prefill_sharding=prefill_sharding,
         )
         self.indexer = QSAIndexer(
             vllm_config=vllm_config,
@@ -1030,6 +1093,18 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     block_size, self.indexer.compress_ratio
                 )
                 logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
+                if (
+                    self.impl.prefill_sharding is not None
+                    and self.use_fused_qsa_prepare
+                ):
+                    # Q and gate send/receive buffers live alongside the selector.
+                    logits_bytes += (
+                        4
+                        * cfg.scheduler_config.max_num_batched_tokens
+                        * self.num_heads
+                        * self.head_dim
+                        * output.element_size()
+                    )
                 if self.flashinfer_qsa_supported:
                     logits_bytes += get_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,
@@ -1071,53 +1146,77 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 num_tokens, slot_mapping.shape[0]
             )
             main_kv_cache = self.impl.kv_view(device_view)
-        selected, main_outputs = self.indexer(
-            projected_qk,
-            positions,
-            self.topk_indices_buffer[:num_tokens],
-            attn=self,
-            qkv=qkv,
-            slot_mapping=slot_mapping,
-            main_kv_cache=main_kv_cache,
-        )
-        if selected.shape != (num_tokens, self.indexer.block_topk):
-            raise RuntimeError("QSA indexer returned an invalid selection shape")
-        positions_buffer = self.topk_positions_buffer
-        if positions_buffer is None:
-            selected_positions = indexer_metadata.logical_positions[:num_tokens]
-        else:
-            if not self.indexer.skip_topk:
-                positions_buffer[:num_tokens].copy_(
-                    indexer_metadata.logical_positions[:num_tokens]
+        prefill_exchange = None
+        on_main_q_ready = None
+        if self.use_fused_qsa_prepare and self.impl.can_shard_prefill(
+            main_metadata, output[:num_tokens]
+        ):
+            sharding = self.impl.prefill_sharding
+            assert sharding is not None
+            prefill_rows = slice(main_metadata.num_decode_tokens, num_tokens)
+
+            def start_prefill_exchange(query: torch.Tensor, gate: torch.Tensor) -> None:
+                nonlocal prefill_exchange
+                prefill_exchange = sharding.launch_query_exchange(
+                    query[prefill_rows], gate[prefill_rows]
                 )
-            selected_positions = positions_buffer[:num_tokens]
-        if main_outputs is None:
-            assert key is not None and value is not None
-            num_rows = slot_mapping.shape[0]
-            self.impl.do_kv_cache_update(
-                self, key[:num_rows], value[:num_rows], main_kv_cache, slot_mapping
+
+            on_main_q_ready = start_prefill_exchange
+
+        try:
+            selected, main_outputs = self.indexer(
+                projected_qk,
+                positions,
+                self.topk_indices_buffer[:num_tokens],
+                attn=self,
+                qkv=qkv,
+                slot_mapping=slot_mapping,
+                main_kv_cache=main_kv_cache,
+                on_main_q_ready=on_main_q_ready,
             )
-            assert query is not None
-            if query.dtype != self.q_dtype:
-                # Unit scale, as in qsa_prepare.
-                query = query[:num_tokens].to(self.q_dtype)
-        else:
-            query, output_gate = main_outputs
-        if self.index_group is not None:
-            self.index_group.cache(0).finish_kv_update()
-        assert query is not None and output_gate is not None
-        self.impl.forward(
-            self,
-            query,
-            self.kv_cache,
-            main_metadata,
-            output,
-            token_to_req=indexer_metadata.token_to_req,
-            use_prefill_config=main_metadata.max_query_len > self._max_decode_query_len,
-            output_gate=output_gate,
-            block_indices=selected,
-            positions=selected_positions,
-        )
+            if selected.shape != (num_tokens, self.indexer.block_topk):
+                raise RuntimeError("QSA indexer returned an invalid selection shape")
+            positions_buffer = self.topk_positions_buffer
+            if positions_buffer is None:
+                selected_positions = indexer_metadata.logical_positions[:num_tokens]
+            else:
+                if not self.indexer.skip_topk:
+                    positions_buffer[:num_tokens].copy_(
+                        indexer_metadata.logical_positions[:num_tokens]
+                    )
+                selected_positions = positions_buffer[:num_tokens]
+            if main_outputs is None:
+                assert key is not None and value is not None
+                num_rows = slot_mapping.shape[0]
+                self.impl.do_kv_cache_update(
+                    self, key[:num_rows], value[:num_rows], main_kv_cache, slot_mapping
+                )
+                assert query is not None
+                if query.dtype != self.q_dtype:
+                    # Unit scale, as in qsa_prepare.
+                    query = query[:num_tokens].to(self.q_dtype)
+            else:
+                query, output_gate = main_outputs
+            if self.index_group is not None:
+                self.index_group.cache(0).finish_kv_update()
+            assert query is not None and output_gate is not None
+            self.impl.forward(
+                self,
+                query,
+                self.kv_cache,
+                main_metadata,
+                output,
+                token_to_req=indexer_metadata.token_to_req,
+                use_prefill_config=main_metadata.max_query_len
+                > self._max_decode_query_len,
+                output_gate=output_gate,
+                block_indices=selected,
+                positions=selected_positions,
+                prefill_exchange=prefill_exchange,
+            )
+        finally:
+            if prefill_exchange is not None:
+                prefill_exchange.wait()
 
     def forward(
         self,
