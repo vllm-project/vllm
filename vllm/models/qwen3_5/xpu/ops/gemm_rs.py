@@ -22,9 +22,9 @@ class GemmRs:
 
     @classmethod
     def can_implement(cls, linear: LinearBase) -> tuple[bool, str]:
-        if not isinstance(linear, RowParallelLinear):
-            return False, "requires a RowParallelLinear"
-        return True, ""
+        if isinstance(linear, RowParallelLinear) and linear.input_is_parallel:
+            return True, ""
+        return False, "requires a RowParallelLinear with input_is_parallel"
 
     def _can_fuse(self, x: torch.Tensor) -> bool:
         """Whether `_fused` applies to this input; the base has no fused path."""
