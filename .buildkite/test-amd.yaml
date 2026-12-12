@@ -729,11 +729,11 @@ steps:
   - vllm/v1/worker/
   - tests/compile/fullgraph/test_basic_correctness.py
   - tests/compile/test_wrapper.py
-  - tests/entrypoints/llm/test_collective_rpc.py
+  - tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   - vllm/platforms/rocm.py
   optional: true
   commands:
-  - pytest -v -s tests/entrypoints/llm/test_collective_rpc.py
+  - pytest -v -s tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   - pytest -v -s tests/compile/test_wrapper.py
 
 #-----------------------------------------------------------  mi300 · cuda  ------------------------------------------------------------#
@@ -1009,16 +1009,18 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/entrypoints
-  - tests/entrypoints/unit_tests
-  - tests/entrypoints/rl/weight_transfer
-  - tests/entrypoints/launchers
-  - tests/entrypoints/common
+  - tests/entrypoints/unit_tests/misc
+  - tests/entrypoints/unit_tests/rl/weight_transfer
+  - tests/entrypoints/unit_tests/launchers
+  - tests/entrypoints/e2e/launchers
+  - tests/entrypoints/unit_tests/common
   - vllm/platforms/rocm.py
   commands:
-  - pytest -v -s tests/entrypoints/unit_tests
-  - pytest -v -s tests/entrypoints/rl/weight_transfer
-  - pytest -v -s tests/entrypoints/launchers
-  - pytest -v -s tests/entrypoints/common
+  - export VLLM_USE_RUST_FRONTEND=0
+  - pytest -v -s tests/entrypoints/unit_tests/misc
+  - pytest -v -s tests/entrypoints/unit_tests/rl/weight_transfer
+  - pytest -v -s tests/entrypoints/unit_tests/launchers tests/entrypoints/e2e/launchers
+  - pytest -v -s tests/entrypoints/unit_tests/common
 
 - label: ":amd: (MI300 DPX) Entrypoints Integration (Responses API)" # TBD
   timeout_in_minutes: 50
@@ -1030,9 +1032,11 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/openai/responses
+  - tests/entrypoints/unit_tests/openai/responses
+  - tests/entrypoints/e2e/openai/responses
   commands:
-  - pytest -v -s tests/entrypoints/openai/responses
+  - export VLLM_USE_RUST_FRONTEND=0
+  - pytest -v -s tests/entrypoints/unit_tests/openai/responses tests/entrypoints/e2e/openai/responses
 
 - label: ":amd: (MI300 DPX) Entrypoints Integration (Multimodal)"
   timeout_in_minutes: 55
@@ -1044,10 +1048,12 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/multimodal
+  - tests/entrypoints/unit_tests/multimodal
+  - tests/entrypoints/e2e/multimodal
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/multimodal
+  - pytest -v -s tests/entrypoints/unit_tests/multimodal tests/entrypoints/e2e/multimodal
 
 - label: ":amd: (MI300) Scale-out EC Connector E2E"
   timeout_in_minutes: 60
@@ -1060,11 +1066,11 @@ steps:
   source_file_dependencies:
   - vllm/distributed/ec_transfer/
   - vllm/entrypoints/scale_out/
-  - tests/entrypoints/scale_out/ec_integration/
+  - tests/entrypoints/e2e/scale_out/ec_integration/
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - bash tests/entrypoints/scale_out/ec_integration/run_scale_out_ec_e2e_test.sh
+  - bash tests/entrypoints/e2e/scale_out/ec_integration/run_scale_out_ec_e2e_test.sh
 
 #-----------------------------------------------------------  mi300 · evals  -----------------------------------------------------------#
 
@@ -1595,7 +1601,7 @@ steps:
   - vllm/preload/
   - vllm/models/nemotron_h
   - tests/model_executor
-  - tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
+  - tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
   - vllm/model_executor/warmup
@@ -1606,7 +1612,7 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTHONFAULTHANDLER=1
   - pytest -v -s tests/model_executor -m '(not slow_test) and (not distributed)' --timeout=900 --timeout-method=thread -o faulthandler_timeout=600
-  - pytest -v -s tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
+  - pytest -v -s tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
 
 #------------------------------------------------------  mi300 · models / basic  -------------------------------------------------------#
 
@@ -1890,26 +1896,24 @@ steps:
   - vllm/v1/sample/
   - tests/utils.py
   - tests/benchmarks/test_serve_cli.py
-  - tests/entrypoints/openai/chat_completion/test_chat_completion.py
-  - tests/entrypoints/openai/chat_completion/test_chat_logit_bias_validation.py
-  - tests/entrypoints/launchers/test_shutdown.py
-  - tests/entrypoints/openai/test_return_token_ids.py
-  - tests/entrypoints/serve/instrumentator/test_uds.py
+  - tests/entrypoints/e2e/openai/chat_completion/test_chat_completion.py
+  - tests/entrypoints/e2e/openai/chat_completion/test_chat_logit_bias_validation.py
+  - tests/entrypoints/e2e/launchers/test_shutdown.py
+  - tests/entrypoints/e2e/openai/test_return_token_ids.py
+  - tests/entrypoints/e2e/serve/instrumentator/test_uds.py
   - tests/v1/sample/test_logprobs_e2e.py
   - vllm/platforms/rocm.py
-  - tests/entrypoints/openai/chat_completion/test_include_reasoning.py
-  - tests/entrypoints/openai/chat_completion/test_serving_chat.py
+  - tests/entrypoints/e2e/openai/chat_completion/test_include_reasoning.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/benchmarks/test_serve_cli.py -k "not insecure and not (test_bench_serve and not test_bench_serve_chat)"
-  - pytest -v -s tests/entrypoints/openai/chat_completion/test_chat_completion.py -k "not test_invalid_json_schema and not test_invalid_regex and not test_kv_transfer_prompt_token_ids_round_trip and not test_kv_transfer_prompt_token_ids_streaming"
-  - pytest -v -s tests/entrypoints/openai/chat_completion/test_include_reasoning.py
-  - pytest -v -s tests/entrypoints/openai/chat_completion/test_chat_logit_bias_validation.py -k "not multiple"
-  - pytest -v -s tests/entrypoints/openai/chat_completion/test_serving_chat.py -k "test_chat_per_request_metrics_follow_server_flag or test_streaming_reasoning_usage_counts_across_deltas or test_completion_tokens_details"
-  - pytest -v -s tests/entrypoints/launchers/test_shutdown.py -k "not engine_failure and not test_abort_timeout_exits_quickly"
-  - pytest -v -s tests/entrypoints/openai/test_return_token_ids.py -k "not test_comparison"
-  - pytest -v -s tests/entrypoints/serve/instrumentator/test_uds.py
+  - pytest -v -s tests/entrypoints/e2e/openai/chat_completion/test_chat_completion.py -k "not test_invalid_json_schema and not test_invalid_regex and not test_kv_transfer_prompt_token_ids_round_trip and not test_kv_transfer_prompt_token_ids_streaming"
+  - pytest -v -s tests/entrypoints/e2e/openai/chat_completion/test_include_reasoning.py
+  - pytest -v -s tests/entrypoints/e2e/openai/chat_completion/test_chat_logit_bias_validation.py -k "not multiple"
+  - pytest -v -s tests/entrypoints/e2e/launchers/test_shutdown.py -k "not engine_failure and not test_abort_timeout_exits_quickly"
+  - pytest -v -s tests/entrypoints/e2e/openai/test_return_token_ids.py -k "not test_comparison"
+  - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/test_uds.py
   - pytest -v -s tests/v1/sample/test_logprobs_e2e.py -k "test_prompt_logprobs_e2e_server"
 
 - label: ":amd: (MI300 DPX) Rust Frontend Serve/Admin Coverage"
@@ -1925,20 +1929,20 @@ steps:
   - vllm/entrypoints/serve/
   - vllm/v1/engine/
   - tests/utils.py
-  - tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
-  - tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py
-  - tests/entrypoints/serve/instrumentator/test_basic.py
-  - tests/entrypoints/serve/instrumentator/test_metrics.py
-  - tests/entrypoints/serve/tokenize/test_tokenization.py
+  - tests/entrypoints/e2e/serve/dev/rpc/test_collective_rpc.py
+  - tests/entrypoints/e2e/scale_out/token_in_token_out/test_serving_tokens.py
+  - tests/entrypoints/e2e/serve/instrumentator/test_basic.py
+  - tests/entrypoints/e2e/serve/instrumentator/test_metrics.py
+  - tests/entrypoints/e2e/serve/tokenize/test_tokenization.py
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc/test_collective_rpc.py
-  - pytest -v -s tests/entrypoints/serve/instrumentator/test_basic.py -k "not server_load"
-  - pytest -v -s tests/entrypoints/scale_out/token_in_token_out/test_serving_tokens.py -k "not stream and not lora and not test_generate_logprobs and not stop_string_workflow"
-  - pytest -v -s tests/entrypoints/serve/instrumentator/test_metrics.py -k "text and not show and not run_batch and not test_metrics_counts and not test_metrics_exist"
-  - pytest -v -s tests/entrypoints/serve/tokenize/test_tokenization.py -k "not tokenizer_info"
+  - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/e2e/serve/dev/rpc/test_collective_rpc.py
+  - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/test_basic.py -k "not server_load"
+  - pytest -v -s tests/entrypoints/e2e/scale_out/token_in_token_out/test_serving_tokens.py -k "not stream and not lora and not test_generate_logprobs and not stop_string_workflow"
+  - pytest -v -s tests/entrypoints/e2e/serve/instrumentator/test_metrics.py -k "text and not show and not test_metrics_counts and not test_metrics_exist"
+  - pytest -v -s tests/entrypoints/e2e/serve/tokenize/test_tokenization.py -k "not tokenizer_info"
 
 - label: ":amd: (MI300 DPX) Rust Frontend Core Correctness" # TBD
   timeout_in_minutes: 25
@@ -1951,12 +1955,12 @@ steps:
   - rust/
   - vllm/entrypoints/openai/
   - tests/utils.py
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
+  - pytest -s tests/entrypoints/e2e/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
 
 - label: ":amd: (MI300 DPX) Rust Frontend Tool Use" # TBD
   timeout_in_minutes: 30
@@ -1970,15 +1974,15 @@ steps:
   - vllm/entrypoints/openai/
   - vllm/tool_parsers/
   - tests/utils.py
-  - tests/tool_use/
+  - tests/entrypoints/e2e/tool_use/
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_USE_RUST_FRONTEND=1
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    tests/tool_use
-    --ignore=tests/tool_use/mistral
+    tests/entrypoints/e2e/tool_use
+    --ignore=tests/entrypoints/e2e/tool_use/mistral
     --models llama3.2 -k "not test_response_format_with_tool_choice_required and not test_parallel_tool_calls_false and not test_tool_call_and_choice"
 
 #-------------------------------------------------------  mi300 · quantization  --------------------------------------------------------#
@@ -2938,7 +2942,7 @@ steps:
   - vllm/v1/engine/
   - vllm/v1/worker/
   - tests/v1/distributed
-  - tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+  - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - vllm/platforms/rocm.py
   - tests/v1/e2e/general/test_sharded_sampling.py
   - tests/v1/e2e/spec_decode/test_sharded_sampling.py
@@ -2948,7 +2952,7 @@ steps:
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_async_llm_dp.py
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_eagle_dp.py
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_external_lb_dp.py
-  - DP_SIZE=2 pytest -v -s tests/entrypoints/launchers/api_server/test_multi_api_servers.py
+  - DP_SIZE=2 pytest -v -s tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - pytest -v -s tests/v1/e2e/general/test_sharded_sampling.py
   - pytest -v -s tests/v1/e2e/spec_decode/test_sharded_sampling.py
 
@@ -3399,17 +3403,17 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/llm
+  - tests/entrypoints/unit_tests/llm
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    tests/entrypoints/llm
-    --ignore=tests/entrypoints/llm/test_generate.py
-    --ignore=tests/entrypoints/llm/test_collective_rpc.py
-    --ignore=tests/entrypoints/llm/offline_mode
-  - pytest -v -s tests/entrypoints/llm/test_generate.py # it needs a clean process
-  - pytest -v -s tests/entrypoints/llm/offline_mode # Needs to avoid interference with other tests
+    tests/entrypoints/unit_tests/llm
+    --ignore=tests/entrypoints/unit_tests/llm/test_generate.py
+    --ignore=tests/entrypoints/unit_tests/llm/test_collective_rpc.py
+    --ignore=tests/entrypoints/unit_tests/llm/offline_mode
+  - pytest -v -s tests/entrypoints/unit_tests/llm/test_generate.py # it needs a clean process
+  - pytest -v -s tests/entrypoints/unit_tests/llm/offline_mode # Needs to avoid interference with other tests
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (API Server) Shard %N"
   timeout_in_minutes: 65
@@ -3422,22 +3426,28 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/serve
-  - tests/entrypoints/scale_out
-  - tests/entrypoints/rl
+  - tests/entrypoints/unit_tests/serve
+  - tests/entrypoints/e2e/serve
+  - tests/entrypoints/unit_tests/scale_out
+  - tests/entrypoints/e2e/scale_out
+  - tests/entrypoints/unit_tests/rl
+  - tests/entrypoints/e2e/rl
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    tests/entrypoints/serve
-    --ignore=tests/entrypoints/serve/dev/rpc
+    tests/entrypoints/unit_tests/serve
+    tests/entrypoints/e2e/serve
+    --ignore=tests/entrypoints/e2e/serve/dev/rpc
     --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
-  - if [ "$$BUILDKITE_PARALLEL_JOB" = "1" ]; then PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc; fi
-  - pytest -v -s tests/entrypoints/scale_out --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
+  - if [ "$$BUILDKITE_PARALLEL_JOB" = "1" ]; then PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/e2e/serve/dev/rpc; fi
+  - pytest -v -s tests/entrypoints/unit_tests/scale_out tests/entrypoints/e2e/scale_out --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
   - >-
     pytest -v -s
-    tests/entrypoints/rl
-    --ignore=tests/entrypoints/rl/weight_transfer
+    tests/entrypoints/unit_tests/rl
+    tests/entrypoints/e2e/rl
+    --ignore=tests/entrypoints/unit_tests/rl/weight_transfer
     --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (OpenAI API completion)" # TBD
@@ -3450,20 +3460,27 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/openai
+  - tests/entrypoints/unit_tests/openai
+  - tests/entrypoints/e2e/openai
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    tests/entrypoints/openai/completion
-    --ignore=tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
+    tests/entrypoints/unit_tests/openai/completion
+    tests/entrypoints/e2e/openai/completion
+    --ignore=tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
   - >-
     pytest -v -s
-    tests/entrypoints/openai
-    --ignore=tests/entrypoints/openai/completion
-    --ignore=tests/entrypoints/openai/chat_completion
-    --ignore=tests/entrypoints/openai/responses
-    --ignore=tests/entrypoints/openai/correctness
+    tests/entrypoints/unit_tests/openai
+    tests/entrypoints/e2e/openai
+    --ignore=tests/entrypoints/unit_tests/openai/completion
+    --ignore=tests/entrypoints/e2e/openai/completion
+    --ignore=tests/entrypoints/unit_tests/openai/chat_completion
+    --ignore=tests/entrypoints/e2e/openai/chat_completion
+    --ignore=tests/entrypoints/unit_tests/openai/responses
+    --ignore=tests/entrypoints/e2e/openai/responses
+    --ignore=tests/entrypoints/e2e/openai/correctness
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (OpenAI API chat_completion)" # TBD
   timeout_in_minutes: 70
@@ -3475,10 +3492,12 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/openai
+  - tests/entrypoints/unit_tests/openai
+  - tests/entrypoints/e2e/openai
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/openai/chat_completion
+  - pytest -v -s tests/entrypoints/unit_tests/openai/chat_completion tests/entrypoints/e2e/openai/chat_completion
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (API Server Generate)" # TBD
   timeout_in_minutes: 65
@@ -3490,17 +3509,22 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/tool_use
-  - tests/entrypoints/tool_parsers
-  - tests/entrypoints/anthropic
-  - tests/entrypoints/cohere
-  - tests/entrypoints/generate
+  - tests/entrypoints/unit_tests/tool_use
+  - tests/entrypoints/e2e/tool_use
+  - tests/entrypoints/e2e/tool_parsers
+  - tests/entrypoints/unit_tests/anthropic
+  - tests/entrypoints/e2e/anthropic
+  - tests/entrypoints/unit_tests/cohere
+  - tests/entrypoints/e2e/cohere
+  - tests/entrypoints/unit_tests/generate
+  - tests/entrypoints/e2e/generate
   commands:
-  - pytest -v -s tests/tool_use
-  - pytest -v -s tests/entrypoints/tool_parsers
-  - pytest -v -s tests/entrypoints/generate
-  - pytest -v -s tests/entrypoints/anthropic
-  - pytest -v -s tests/entrypoints/cohere
+  - export VLLM_USE_RUST_FRONTEND=0
+  - pytest -v -s tests/entrypoints/unit_tests/tool_use tests/entrypoints/e2e/tool_use
+  - pytest -v -s tests/entrypoints/e2e/tool_parsers
+  - pytest -v -s tests/entrypoints/unit_tests/generate tests/entrypoints/e2e/generate
+  - pytest -v -s tests/entrypoints/unit_tests/anthropic tests/entrypoints/e2e/anthropic
+  - pytest -v -s tests/entrypoints/unit_tests/cohere tests/entrypoints/e2e/cohere
 
 - label: ":amd: (MI355 DPX) OpenAI API Correctness" # TBD
   timeout_in_minutes: 30
@@ -3519,8 +3543,9 @@ steps:
   - vllm/platforms/rocm.py
   - vllm/model_executor/model_loader/
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - bash tools/install_torchcodec_rocm.sh || exit 1
-  - pytest -s tests/entrypoints/openai/correctness/
+  - pytest -s tests/entrypoints/e2e/openai/correctness/
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (Speech to Text)" # TBD
   timeout_in_minutes: 60
@@ -3531,11 +3556,13 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/speech_to_text
+  - tests/entrypoints/unit_tests/speech_to_text
+  - tests/entrypoints/e2e/speech_to_text
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/speech_to_text
+  - pytest -v -s tests/entrypoints/unit_tests/speech_to_text tests/entrypoints/e2e/speech_to_text
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (Multimodal)"
   timeout_in_minutes: 55
@@ -3546,11 +3573,13 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/multimodal
+  - tests/entrypoints/unit_tests/multimodal
+  - tests/entrypoints/e2e/multimodal
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/multimodal
+  - pytest -v -s tests/entrypoints/unit_tests/multimodal tests/entrypoints/e2e/multimodal
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (Pooling) Shard %N" # TBD
   timeout_in_minutes: 65
@@ -3562,11 +3591,13 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
-  - tests/entrypoints/pooling
+  - tests/entrypoints/unit_tests/pooling
+  - tests/entrypoints/e2e/pooling
   optional: true
   commands:
+  - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/pooling --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
+  - pytest -v -s tests/entrypoints/unit_tests/pooling tests/entrypoints/e2e/pooling --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
 
 #-----------------------------------------------------------  mi355 · evals  -----------------------------------------------------------#
 
@@ -5606,7 +5637,7 @@ steps:
   - tests/v1/kv_connector/unit
   - tests/v1/ec_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/
   - vllm/distributed/
   - vllm/engine/
@@ -5647,7 +5678,7 @@ steps:
   - tests/v1/kv_connector/unit
   - tests/v1/ec_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/
   - vllm/distributed/
   - vllm/engine/
@@ -5689,7 +5720,7 @@ steps:
   - tests/v1/kv_connector/unit
   - tests/v1/ec_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/
   - vllm/distributed/
   - vllm/engine/
@@ -5732,7 +5763,7 @@ steps:
   - tests/v1/kv_connector/unit
   - tests/v1/ec_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/
   - vllm/distributed/
   - vllm/engine/
@@ -5865,7 +5896,7 @@ steps:
   - tests/v1/kv_connector/unit
   - tests/v1/ec_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/
   - vllm/distributed/
   - vllm/engine/
@@ -5891,7 +5922,7 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s -m 'not cpu_test' tests/v1/metrics
   - pip install -U git+https://github.com/vllm-project/lm-evaluation-harness.git@streaming-api
-  - pytest -v -s tests/entrypoints/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
+  - pytest -v -s tests/entrypoints/e2e/openai/correctness/test_lmeval.py::test_lm_eval_accuracy_v1_engine
   optional: true
 
 
@@ -6091,7 +6122,7 @@ steps:
   - tests/v1/cudagraph
   - tests/v1/kv_connector/unit
   - tests/v1/metrics
-  - tests/entrypoints/openai/correctness/test_lmeval.py
+  - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   - vllm/config/compilation.py
   - vllm/compilation
   - vllm/platforms/rocm.py
@@ -6333,6 +6364,7 @@ steps:
   - vllm/distributed/eplb/plans/
   - vllm/models/deepseek_v4/common/
   - vllm/models/deepseek_v41/amd/
+  - vllm/model_executor/amd_kernels_routes.py
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/layers/activation.py
   - vllm/model_executor/layers/linear.py
@@ -6345,8 +6377,7 @@ steps:
   commands:
   - VLLM_ROCM_USE_AITER_MOE=0 pytest -v -s tests/models/test_deepseek_v4_vl_rocm.py
   - pytest -v -s tests/models/test_deepseek_v4_aiter_mega_moe.py
-  - pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
-  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes_gpu.py
+  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_amd_kernels_routes.py
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/deepseek_v41/amd/test_expert_placement.py
   dind: false
   working_dir: "/vllm-workspace/"

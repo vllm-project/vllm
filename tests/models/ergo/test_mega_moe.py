@@ -176,6 +176,16 @@ def _mega_moe_layout(model) -> tuple[bool, list[bool]]:
     ]
 
 
+def _fused_shared_dtypes(model) -> set[torch.dtype]:
+    from vllm.models.ergo.nvidia.mega_moe import ErgoMegaMoE
+
+    return {
+        m.feed_forward.experts.shared_l1_weight.dtype
+        for m in model.model.layers
+        if isinstance(m.feed_forward, ErgoMegaMoE)
+    }
+
+
 def _binds_gemm_rs(model) -> list[bool]:
     """Per layer, whether attention's `wo` is bound to the GEMM-RS kernel."""
     return [layer.attention.gemm_rs is not None for layer in model.model.layers]
@@ -232,10 +242,12 @@ def _prompt_logprobs(request_outputs) -> torch.Tensor:
     )
 
 
-def _assert_close(expected: torch.Tensor, actual: torch.Tensor) -> None:
+def _assert_close(
+    expected: torch.Tensor, actual: torch.Tensor, max_gap: float = MAX_GAP
+) -> None:
     gap = (actual - expected).abs()
     print(f"prompt logprob gap: mean {gap.mean():.4f}, max {gap.max():.4f}")
-    assert gap.mean() <= MEAN_GAP and gap.max() <= MAX_GAP, gap
+    assert gap.mean() <= MEAN_GAP and gap.max() <= max_gap, gap
 
 
 def _spawned(f):
@@ -254,15 +266,33 @@ def _spawned_multi_gpu_test(num_gpus: int):
 
 
 @pytest.mark.parametrize(
+    "quantization_config,max_gap",
+    [
+        ({"moe": "mxfp8"}, MAX_GAP),
+        # The fused shared expert quantizes its L1 output from FP32, FusedMoE's
+        # MXFP8 linear from BF16: on B300 single positions reach 2.4.
+        (
+            {
+                "targets": {
+                    "*feed_forward.experts": "mxfp8",
+                    "*shared_expert.*": "mxfp8",
+                }
+            },
+            3.0,
+        ),
+    ],
+    ids=["bf16_shared", "mxfp8_shared"],
+)
+@pytest.mark.parametrize(
     "tp_size", [1, pytest.param(2, marks=multi_gpu_marks(num_gpus=2))]
 )
 @_spawned
 def test_mega_moe_matches_deep_gemm_experts(
-    vllm_runner, tmp_path: Path, monkeypatch, tp_size
+    vllm_runner, tmp_path: Path, monkeypatch, tp_size, quantization_config, max_gap
 ):
-    """MegaMoE with the fused BF16 shared expert, and under TP the token-sharded
-    residual stream, scores prompts like DeepGEMM FusedMoE on the same MXFP8
-    experts."""
+    """MegaMoE with the fused BF16 or online MXFP8 shared expert, and under TP
+    the token-sharded residual stream, scores prompts like DeepGEMM FusedMoE on
+    the same MXFP8 experts."""
     # `apply_model` sends a function to the workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     prompts = [TokensPrompt(prompt_token_ids=p) for p in _write_checkpoint(tmp_path)]
@@ -273,16 +303,21 @@ def test_mega_moe_matches_deep_gemm_experts(
             tensor_parallel_size=tp_size,
             enable_expert_parallel=True,
             moe_backend=backend,
-            **ENGINE_ARGS,
+            **(ENGINE_ARGS | {"quantization_config": quantization_config}),
         ) as llm:
             mega_moe = backend == "deep_gemm_mega_moe"
             expected = (mega_moe and tp_size > 1, [mega_moe] * 3)
             layouts = llm.llm.apply_model(_mega_moe_layout)
             assert all(layout == expected for layout in layouts), layouts
+            if mega_moe:
+                shared = "targets" in quantization_config
+                dtype = torch.float8_e4m3fn if shared else torch.bfloat16
+                dtypes = llm.llm.apply_model(_fused_shared_dtypes)
+                assert all(d == {dtype} for d in dtypes), dtypes
             outputs[backend] = _prompt_logprobs(
                 llm.llm.generate(prompts, SAMPLING_PARAMS)
             )
-    _assert_close(outputs["deep_gemm"], outputs["deep_gemm_mega_moe"])
+    _assert_close(outputs["deep_gemm"], outputs["deep_gemm_mega_moe"], max_gap)
 
 
 @_spawned_multi_gpu_test(num_gpus=2)
