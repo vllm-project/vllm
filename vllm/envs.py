@@ -1875,6 +1875,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Forbid kernels that run a different activation quantization than the
     # checkpoint or quantization config requests (e.g. Marlin running FP8 W8A8
     # layers as W8A16). Otherwise such fallbacks are allowed with a warning.
+    # Also refuses filling uncalibrated NVFP4 MoE activation scales.
     "VLLM_STRICT_QUANT_SCHEME": lambda: bool(
         int(os.getenv("VLLM_STRICT_QUANT_SCHEME", "0"))
     ),
