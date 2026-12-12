@@ -6,7 +6,8 @@ use std::fmt::Write;
 
 use tracing::info;
 use vllm_metrics::{
-    EngineLabels, HistogramMetric, METRICS, RequestMetrics, SchedulerMetrics, SchedulerStatsHandles,
+    EngineLabels, HistogramMetric, METRICS, RequestMetrics, SchedulerMetrics,
+    SchedulerSeriesConfig, SchedulerStatsHandles,
 };
 
 use crate::protocol::stats::{SchedulerIterationDetails, SchedulerStats};
@@ -73,8 +74,13 @@ impl SchedulerStatsRecorder {
         let engines = engines
             .iter()
             .filter_map(|engine| {
+                let ready = &engine.ready_response;
+                let config = SchedulerSeriesConfig {
+                    kv_connectors: &ready.kv_connectors,
+                    kv_cache_metrics: ready.kv_cache_metrics,
+                };
                 let engine = engine.engine_id.engine_index()?;
-                Some((engine, metrics.resolve_handles(model_name, engine)))
+                Some((engine, metrics.resolve_handles(model_name, engine, config)))
             })
             .collect();
 
@@ -154,7 +160,9 @@ impl SchedulerStatsRecorder {
             );
         }
 
-        handles.kv_cache_residency.record(&stats.kv_cache_eviction_events);
+        if let Some(kv_cache_residency) = &handles.kv_cache_residency {
+            kv_cache_residency.record(&stats.kv_cache_eviction_events);
+        }
 
         if let Some(kv_connector_stats) = &stats.kv_connector_stats {
             handles.kv_connector.record(kv_connector_stats);
@@ -210,8 +218,13 @@ mod tests {
     use expect_test::expect;
     use vllm_metrics::METRICS;
 
+    use itertools::Itertools as _;
+
     use super::SchedulerStatsRecorder;
+    use crate::mock_engine::default_ready_response;
+    use crate::protocol::handshake::EngineCoreReadyResponse;
     use crate::protocol::stats::{SchedulerIterationDetails, SchedulerStats};
+    use crate::transport::{ConnectedEngine, EngineId};
 
     /// Captures formatted log output in memory.
     #[derive(Clone, Default)]
@@ -226,6 +239,42 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Each engine's ready response decides its startup series: the
+    /// configured connector's at zero, and `vllm:kv_block_*` only with
+    /// `--kv-cache-metrics`.
+    #[test]
+    fn startup_series_follow_each_engine_ready_response() {
+        let metrics = vllm_metrics::Metrics::new();
+        let engine = |index, kv_connectors: &[&str], kv_cache_metrics| ConnectedEngine {
+            engine_id: EngineId::from_engine_index(index),
+            ready_response: EngineCoreReadyResponse {
+                kv_connectors: kv_connectors.iter().map(|name| name.to_string()).collect(),
+                kv_cache_metrics,
+                ..default_ready_response()
+            },
+        };
+        SchedulerStatsRecorder::new(
+            &metrics.scheduler,
+            "model",
+            &[engine(0, &["NixlConnector"], true), engine(1, &[], false)],
+        );
+        let series = metrics
+            .render()
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                line.starts_with("vllm:nixl_xfer_time_seconds_count")
+                    || line.starts_with("vllm:kv_block_lifetime_seconds_count")
+            })
+            .sorted()
+            .join("\n");
+
+        expect![[r#"
+            vllm:kv_block_lifetime_seconds_count{model_name="model",engine="0"} 0
+            vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 0"#]]
+        .assert_eq(&series);
     }
 
     #[test]
@@ -269,7 +318,7 @@ mod tests {
         let recorder = SchedulerStatsRecorder {
             engines: [(
                 3,
-                METRICS.scheduler.resolve_handles("iteration-log-test", 3),
+                METRICS.scheduler.resolve_handles("iteration-log-test", 3, Default::default()),
             )]
             .into(),
         };

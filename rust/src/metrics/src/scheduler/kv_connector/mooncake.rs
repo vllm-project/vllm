@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn mooncake_transfer_stats_are_recorded_into_mooncake_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
 
         let kv_connector_stats: KvConnectorStats = serde_json::from_value(serde_json::json!({
             "transfer_duration": [0.01, 0.02],

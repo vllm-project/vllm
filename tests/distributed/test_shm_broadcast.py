@@ -32,6 +32,7 @@ from vllm.distributed.device_communicators.shm_tensor_arena import (
     _ArenaPickler,
 )
 from vllm.distributed.utils import StatelessProcessGroup
+from vllm.utils import host_memory
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.system_utils import update_environment_variables
 
@@ -1331,8 +1332,9 @@ def test_arena_unregisters_pinned_memory_on_del(monkeypatch):
     monkeypatch.setattr(
         shm_tensor_arena,
         "current_platform",
-        SimpleNamespace(is_cuda_alike=lambda: True, cudart=lambda: cudart),
+        SimpleNamespace(is_cuda_alike=lambda: True),
     )
+    monkeypatch.setattr(host_memory, "_cudart", lambda: cudart)
     reader._ensure_pinned()
     assert reader._pinned
     ptr = cudart.cudaHostRegister.call_args.args[0]
@@ -1340,6 +1342,25 @@ def test_arena_unregisters_pinned_memory_on_del(monkeypatch):
     cudart.cudaHostUnregister.assert_called_once_with(ptr)
     del writer  # never pinned -> no unregister
     cudart.cudaHostUnregister.assert_called_once()
+
+
+def test_arena_failed_registration_drains_error(monkeypatch):
+    """A failed cudaHostRegister leaves the arena pageable and clears the
+    pending error, which the next kernel launch check would otherwise raise."""
+    writer, (reader,) = _make_arena(n_reader=1)
+    cudart = mock.MagicMock()
+    cudart.cudaHostRegister.return_value = 712
+    monkeypatch.setattr(
+        shm_tensor_arena,
+        "current_platform",
+        SimpleNamespace(is_cuda_alike=lambda: True),
+    )
+    monkeypatch.setattr(host_memory, "_cudart", lambda: cudart)
+    reader._ensure_pinned()
+    assert not reader._pinned
+    cudart.cudaGetLastError.assert_called_once_with()
+    del reader, writer
+    cudart.cudaHostUnregister.assert_not_called()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

@@ -27,6 +27,7 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.deepseek_v4_utils import get_compress_ratios
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
+    get_num_sms,
     get_paged_mqa_logits_metadata,
     get_paged_mqa_page_sizes,
     has_deep_gemm,
@@ -225,8 +226,9 @@ class DeepseekV32IndexerBackend(AttentionBackend):
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         # Only the varlen paged MQA logits kernel takes per-request query
-        # lengths from device tensors natively. Hopper can instead flatten each
-        # query into a single-token row using device-built metadata.
+        # lengths from device tensors natively. Hopper and SM120 can instead
+        # flatten each query into a single-token row using device-built
+        # metadata.
         return _supports_varlen_paged_mqa_logits() or (
             _supports_flattened_device_query_lens()
         )
@@ -939,9 +941,15 @@ def _supports_varlen_paged_mqa_logits() -> bool:
 
 
 def _supports_flattened_device_query_lens() -> bool:
+    # SM120 shares Hopper's fp32-scale MQA logits path (see
+    # `mqa_logits_use_mx_scales`, which is SM100-only), and DeepGEMM schedules
+    # any `next_n` on SM120 via multi-atom tiles (see `native_next_n_supported`).
     return (
         current_platform.is_cuda()
-        and current_platform.is_device_capability_family(90)
+        and (
+            current_platform.is_device_capability_family(90)
+            or current_platform.is_device_capability_family(120)
+        )
         and has_deep_gemm()
     )
 
@@ -1036,6 +1044,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.use_shardq = self.dcp_world_size == 1 and any(
             getattr(layers.get(name), "use_shardq", False) for name in self.layer_names
         )
+        self.use_sp_shardq = all(
+            getattr(layers.get(name), "use_sp_shardq", False)
+            for name in self.layer_names
+        )
         # KV compression (DeepseekV4). Default to 1 for no compression.
         self.compress_ratio = 1
         if isinstance(self.kv_cache_spec, MLAAttentionSpec):
@@ -1088,9 +1100,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             next_n,
             self.indexer_uses_fp4,
         )
-
-        sm_count = num_compute_units(self.device.index)
-        self.num_sms = sm_count
 
         self.offsets_buffer = torch.arange(
             next_n, device=self.device, dtype=torch.int32
@@ -1152,7 +1161,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # See: DeepGMM/csrc/apis/attention.hpp. Sized for one slot per SM;
         # build() narrows it to whatever the kernel actually schedules.
         self.scheduler_metadata_buffer = torch.empty(
-            (self.num_sms + 1, 2), dtype=torch.int32, device=self.device
+            (num_compute_units(self.device.index) + 1, 2),
+            dtype=torch.int32,
+            device=self.device,
         )
 
         # Each compressed state must live on a single rank, so the DCP
@@ -1585,6 +1596,18 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
 
+        split = (
+            build_shardq_split(
+                common_attn_metadata, self.vllm_config, self.use_sp_shardq
+            )
+            if self.use_shardq
+            else None
+        )
+        if split is not None and split.sequence_parallel:
+            # Score local decode rows through the same causal prefill chunks.
+            num_decodes = num_decode_tokens = 0
+            num_prefills, num_prefill_tokens = num_reqs, num_tokens
+
         prefill_metadata = None
         if num_prefills > 0:
             compressed_seq_lens = (
@@ -1600,10 +1623,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 if self.compress_ratio > 1
                 else seq_lens_cpu
             )
-            positions = shardq_gather_indices = split = None
-            if self.use_shardq and (
-                split := build_shardq_split(common_attn_metadata, self.vllm_config)
-            ):
+            positions = shardq_gather_indices = None
+            if split is not None:
                 # Tokens this builder counts as decodes stay in place there.
                 assert num_decode_tokens <= split.num_decode_tokens
                 # Every rank scores every decode token in place, then its own
@@ -1623,6 +1644,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     - query_start_loc[token_to_req + 1]
                 )
                 query_start_loc = async_tensor_h2d(query_start_loc_cpu, self.device)
+                if split.sequence_parallel:
+                    # Q and head weights already arrive in the local row order.
+                    shardq_gather_indices = None
             prefill_query_lens_cpu = torch.diff(
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )
@@ -1882,7 +1906,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 metadata = get_paged_mqa_logits_metadata(
                     seq_lens,
                     self.kv_cache_spec.num_states,
-                    self.num_sms,
+                    get_num_sms(),
                     indices=decode_indices,
                 )
                 schedule_metadata = self.scheduler_metadata_buffer[: metadata.shape[0]]
@@ -1962,10 +1986,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         decode.decode_lens.fill_(1)
 
         if current_platform.is_cuda() and has_deep_gemm():
+            # One slot per SM: drafts decode one token, so no KV multicast.
             schedule_metadata = get_paged_mqa_logits_metadata(
                 decode.seq_lens,
                 self.kv_cache_spec.num_states,
-                self.num_sms,
+                decode.schedule_metadata.shape[0] - 1,
                 indices=decode.indices,
             )
             assert schedule_metadata.shape == decode.schedule_metadata.shape

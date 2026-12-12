@@ -6,7 +6,7 @@ import os
 import threading
 import weakref
 from collections.abc import Callable, Generator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from multiprocessing import connection
 from multiprocessing.process import BaseProcess
@@ -113,6 +113,9 @@ class EngineZmqAddresses:
     # Not used by engine, just relayed to front-end in handshake response.
     # Only required for external DP LB case.
     frontend_stats_publish_address: str | None = None
+    # Private KV event address of the Rust frontend, which the KV event
+    # publisher binds in addition to its configured endpoint.
+    kv_events: str | None = None
 
 
 @dataclass(slots=True)
@@ -1217,6 +1220,9 @@ class CoreEngineLaunch:
     # Frontend processes to watch during engine startup; may be assigned by
     # the caller before the startup barrier runs on context manager exit.
     watched_frontend_processes: Sequence[FrontendProcess] = ()
+    # Whether to give each engine a private KV event address for the Rust
+    # frontend; may be set like `watched_frontend_processes`.
+    assign_kv_event_addresses: bool = False
 
 
 @contextlib.contextmanager
@@ -1285,19 +1291,22 @@ def launch_core_engines(
             enable_wave_coordination=vllm_config.model_config.is_moe,
             logging_config=vllm_config.logging_config,
         )
-
-        addresses.coordinator_input, addresses.coordinator_output = (
-            coordinator.get_engine_socket_addresses()
-        )
-        addresses.frontend_stats_publish_address = (
-            coordinator.get_stats_publish_address()
-        )
-
         logger.info("Started DP Coordinator process (PID: %d)", coordinator.proc.pid)
         if coord_store is not None:
             coordinator._coord_store = coord_store
     else:
         coordinator = None
+
+    def wait_for_coordinator() -> None:
+        # Called after starting the engines, so they overlap coordinator startup.
+        if coordinator is not None:
+            coordinator.wait_for_startup()
+            addresses.coordinator_input, addresses.coordinator_output = (
+                coordinator.get_engine_socket_addresses()
+            )
+            addresses.frontend_stats_publish_address = (
+                coordinator.get_stats_publish_address()
+            )
 
     # Hold a coordination TCPStore (alive for this frame) so engines pick DP
     # master ports at bind time; pre-allocated ports can be taken before use.
@@ -1317,6 +1326,7 @@ def launch_core_engines(
 
     if parallel_config.data_parallel_backend == "ray":
         logger.info("Starting ray-based data parallel backend")
+        wait_for_coordinator()
 
         engine_actor_manager = CoreEngineActorManager(
             vllm_config=vllm_config,
@@ -1395,6 +1405,13 @@ def launch_core_engines(
             )
         else:
             local_engine_manager = None
+
+        try:
+            wait_for_coordinator()
+        except BaseException:
+            if local_engine_manager is not None:
+                local_engine_manager.shutdown()
+            raise
 
         if (
             coord_store is not None
@@ -1560,9 +1577,13 @@ def wait_for_engine_startup(
                         "Elastic EP startup requires a coordination TCPStore "
                         "port before engine handshake."
                     )
+            addresses = launch.addresses
+            if launch.assign_kv_event_addresses:
+                kv_events = get_open_zmq_ipc_path() if local else "tcp://*:0"
+                addresses = replace(addresses, kv_events=kv_events)
             init_message = msgspec.msgpack.encode(
                 EngineHandshakeMetadata(
-                    addresses=launch.addresses,
+                    addresses=addresses,
                     parallel_config=parallel_config_payload,
                 )
             )

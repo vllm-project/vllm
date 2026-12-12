@@ -193,3 +193,27 @@ async def test_audio_connector_threads_byte_limit_to_http_reader(
     connector = MediaConnector(connection=_Connection(), download_budget=budget)
     with pytest.raises(VLLMValidationError, match="Maximum file size exceeded"):
         await connector.fetch_audio_async("https://example.test/audio")
+
+
+@pytest.mark.asyncio
+async def test_audio_max_filesize_mb_overrides_env_var(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(envs, "VLLM_MAX_AUDIO_CLIP_FILESIZE_MB", 25)
+    assert AudioMediaIO(max_filesize_mb=0).get_max_bytes() is None
+
+    with pytest.raises(VLLMValidationError, match="max_filesize_mb") as exc_info:
+        AudioMediaIO(max_filesize_mb=1).load_bytes(b"\x00" * (MiB_bytes + 1))
+    assert exc_info.value.parameter == "max_filesize_mb"
+
+    class _Connection:
+        async def async_get_bytes(self, _url: str, **kwargs):
+            assert kwargs["max_bytes"] == MiB_bytes
+            raise VLLMValidationError("Maximum file size exceeded")
+
+    connector = MediaConnector(
+        media_io_kwargs={"audio": {"max_filesize_mb": 1}},
+        connection=_Connection(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(VLLMValidationError, match="Maximum file size exceeded"):
+        await connector.fetch_audio_async("https://example.test/audio")

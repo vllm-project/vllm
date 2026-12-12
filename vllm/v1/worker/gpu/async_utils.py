@@ -23,6 +23,7 @@ from vllm.v1.worker.utils import raise_if_nan_logits
 
 if TYPE_CHECKING:
     from vllm.distributed.aux_output_connector.worker import PendingAuxOutput
+    from vllm.distributed.kv_transfer.kv_checksum.worker import PendingKVChecksums
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
@@ -134,6 +135,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         # the one where the tensors were created.
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
+        self.copy_stream = copy_stream
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
@@ -191,6 +193,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
             self.copy_event.record(copy_stream)
 
+    def wait_for_stream(self, main_stream: torch.Stream) -> None:
+        """Delay output readiness until work queued on main_stream completes."""
+        self.copy_stream.wait_stream(main_stream)
+        self.copy_event.record(self.copy_stream)
+
     def get_output(self) -> ModelRunnerOutput:
         try:
             self.copy_event.synchronize()
@@ -237,6 +244,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
         if self.pending_aux_output is not None:
             self.model_runner_output.aux_output_connector_output = (
                 self.pending_aux_output.process_output()
+            )
+            self.model_runner_output.aux_dropped_objects = (
+                self.pending_aux_output.take_dropped_objects()
             )
 
         if self._has_fault is not None and self._has_fault.item():
@@ -300,6 +310,49 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         """Get the KV connector output for this async output."""
         return self.model_runner_output.kv_connector_output
+
+
+class KVChecksumCopy:
+    """A step's KV checksums on their way to host memory."""
+
+    def __init__(
+        self,
+        pending: "PendingKVChecksums",
+        main_stream: torch.Stream,
+        copy_stream: torch.Stream,
+    ):
+        # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
+        self.copy_event = torch.Event(blocking=True)
+        with stream(copy_stream, main_stream):
+            copy_stream.wait_stream(main_stream)
+            self.record = pending.enqueue_async_cpu_copy()
+            self.copy_event.record(copy_stream)
+
+
+class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
+    """An output carrying the record of `kv_checksums`, which are copied to host
+    memory on their own event so that the output's own copy need not wait for
+    them."""
+
+    def __init__(
+        self,
+        output: ModelRunnerOutput | AsyncModelRunnerOutput,
+        kv_checksums: KVChecksumCopy,
+    ):
+        self.output = output
+        self.kv_checksums = kv_checksums
+
+    def get_output(self) -> ModelRunnerOutput:
+        try:
+            if isinstance(self.output, AsyncModelRunnerOutput):
+                return self.output.get_output()
+            return self.output
+        finally:
+            # Also on failure, as the KV output is then salvaged.
+            self.kv_checksums.copy_event.synchronize()
+
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.output.get_kv_connector_output()
 
 
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:

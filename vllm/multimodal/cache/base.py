@@ -122,7 +122,7 @@ class MultiModalCache:
             leaf,
             (MultiModalKwargsItems, MultiModalKwargsItem, MultiModalFieldElem),
         ):
-            return cls.get_item_size(leaf.data)  # type: ignore
+            return cls.get_item_size(leaf.data)
 
         # sys.getsizeof doesn't work for tensors
         if isinstance(leaf, torch.Tensor):
@@ -219,7 +219,7 @@ class BaseMultiModalCache(ABC, Generic[_I, _O]):
         self,
         mm_items: Sequence[_I],
         mm_hashes: list[str],
-    ) -> list[_O]:
+    ) -> Sequence[_O]:
         """Possibly update a sequence of multi-modal items based on whether they
         are in the underlying cache.
 

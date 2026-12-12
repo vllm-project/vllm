@@ -4,7 +4,8 @@
 import contextlib
 import os
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -15,11 +16,13 @@ import vllm_xpu_kernels._xpu_C  # noqa
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils import pyzes_utils
 from vllm.v1.attention.backends.registry import (
     AttentionBackendEnum,
     register_backend,
 )
 
+from . import interface as platform_interface
 from .interface import DeviceCapability, Platform, PlatformEnum
 
 if TYPE_CHECKING:
@@ -39,15 +42,6 @@ register_backend(
     AttentionBackendEnum.FLASH_ATTN_MLA,
     "vllm.v1.attention.backends.mla.flashattn_mla.XPUFlashAttnMLABackend",
 )
-_TRITON_XPU_KERNEL_HEURISTICS = {
-    # A large BLOCK_SIZE loses precision in the single-pass pivot
-    # approximation on XPU; smaller tiles give accurate top-p results.
-    "vllm.v1.sample.ops.topk_topp_triton._topk_topp_kernel": {
-        "BLOCK_SIZE": 4096,
-        "BLOCK_SIZE_TRUNC": 2048,
-        "num_warps": 4,
-    },
-}
 
 
 def get_mem_info_wrapper(
@@ -122,7 +116,7 @@ def get_mem_info_wrapper(
 torch.accelerator.get_memory_info = get_mem_info_wrapper
 
 
-class XPUPlatform(Platform):
+class XPUPlatformBase(Platform):
     _enum = PlatformEnum.XPU
     device_name: str = "xpu"
     device_type: str = "xpu"
@@ -158,14 +152,6 @@ class XPUPlatform(Platform):
         # Do not import vllm._C
         with contextlib.suppress(ImportError):
             import vllm._moe_C  # noqa: F401
-
-    @classmethod
-    def register_triton_kernel_overrides(cls) -> None:
-        from vllm.triton_utils import HAS_TRITON
-        from vllm.triton_utils.dispatcher import override_kernel_heuristics
-
-        if HAS_TRITON:
-            override_kernel_heuristics(_TRITON_XPU_KERNEL_HEURISTICS)
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
@@ -243,6 +229,9 @@ class XPUPlatform(Platform):
         if selected_backend == AttentionBackendEnum.TRITON_ATTN:
             logger.debug_once("Using Triton backend.")
             return AttentionBackendEnum.TRITON_ATTN.get_path()
+        elif selected_backend == AttentionBackendEnum.XPU_ATTN:
+            logger.debug_once("Using XPU_ATTN backend.")
+            return AttentionBackendEnum.XPU_ATTN.get_path()
         elif attn_selector_config.use_batch_invariant:
             # Flash Attention on XPU has not been validated for batch
             # invariance. Honor an explicit Flash Attention request;
@@ -312,7 +301,7 @@ class XPUPlatform(Platform):
             return AttentionBackendEnum.TRITON_ATTN.get_path()
         elif selected_backend == AttentionBackendEnum.FLASH_ATTN:
             return cls._get_flash_attn_path(attn_selector_config.block_size)
-        elif selected_backend:
+        elif selected_backend is not None:
             raise ValueError(
                 f"Invalid attention backend for {cls.device_name}, "
                 f"with use_mla: {attn_selector_config.use_mla}"
@@ -335,7 +324,10 @@ class XPUPlatform(Platform):
         dtype: torch.dtype,
         backend: "AttentionBackendEnum | None" = None,
     ) -> "AttentionBackendEnum":
-        if dtype == torch.float32:
+        if dtype == torch.float32 and backend in (
+            None,
+            AttentionBackendEnum.FLASH_ATTN,
+        ):
             logger.warning_once(
                 "Flash Attention on XPU does not support float32 dtype. "
                 "Falling back to Triton Attention backend for vit attention."
@@ -380,7 +372,9 @@ class XPUPlatform(Platform):
 
     @classmethod
     def get_punica_wrapper(cls) -> str:
-        xpu_use_triton_kernel = os.getenv("XPU_USE_TRITON_KERNEL", "0") == "1"
+        xpu_use_triton_kernel = (
+            envs.VLLM_BATCH_INVARIANT or os.getenv("XPU_USE_TRITON_KERNEL", "0") == "1"
+        )
         if not xpu_use_triton_kernel:
             return "vllm.lora.punica_wrapper.punica_xpu.PunicaWrapperXPU"
         else:
@@ -414,11 +408,24 @@ class XPUPlatform(Platform):
                 model_config.quantization is not None
                 or vllm_config.quant_config is not None
             ):
-                raise ValueError(
-                    "XPU batch invariance currently supports only unquantized "
-                    f"models; got quantization={model_config.quantization!r}. "
-                    "Use an unquantized model or disable VLLM_BATCH_INVARIANT."
+                from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+                quant_config = vllm_config.quant_config
+                # Without online overrides, block FP8 uses the W8A8 BI path.
+                # Overrides can change the activation scheme or execution kernel.
+                supported_fp8 = (
+                    isinstance(quant_config, Fp8Config)
+                    and quant_config.weight_block_size is not None
+                    and quant_config.online_quantization_config is None
                 )
+                if not supported_fp8:
+                    raise ValueError(
+                        "XPU batch invariance currently supports only unquantized "
+                        "models or block-wise FP8 models without online overrides; "
+                        f"got quantization={model_config.quantization!r}. "
+                        "Use a supported configuration or disable "
+                        "VLLM_BATCH_INVARIANT."
+                    )
 
             cache_dtype = vllm_config.cache_config.cache_dtype
             if cache_dtype not in ("auto", "float16", "bfloat16"):
@@ -428,6 +435,10 @@ class XPUPlatform(Platform):
                     "Use an unquantized KV cache dtype or disable "
                     "VLLM_BATCH_INVARIANT."
                 )
+
+        cache_config = vllm_config.cache_config
+        if cache_config.enable_extensible_kv_cache is None:
+            cache_config.enable_extensible_kv_cache = False
 
         compilation_config = vllm_config.compilation_config
         if compilation_config.compile_sizes is None:
@@ -455,6 +466,12 @@ class XPUPlatform(Platform):
             "fuse_rope_kvcache_cat_mla": "RoPE + KV cache + MLA fusion",
         }
         if compilation_config.mode != CompilationMode.NONE:
+            if envs.VLLM_BATCH_INVARIANT and pass_config.fuse_norm_quant:
+                logger.warning_once(
+                    "Disabling RMSNorm + quant fusion on XPU because its "
+                    "token-count-dependent reductions are not batch invariant."
+                )
+                pass_config.fuse_norm_quant = False
             for flag, feature_name in fusion_passes_to_disable.items():
                 if getattr(pass_config, flag):
                     logger.warning_once(
@@ -619,7 +636,7 @@ class XPUPlatform(Platform):
         return torch.float8_e4m3fn
 
     @classmethod
-    def is_data_center_gpu(cls) -> bool:
+    def is_data_center_gpu(cls) -> bool:  # unref: ignore[unused-method]
         device_name = cls.get_device_name().lower()
         return device_name.count("data center gpu") > 0
 
@@ -631,10 +648,9 @@ class XPUPlatform(Platform):
         """
         if envs.VLLM_XPU_SUPPORT_FP8_QUERY is not None:
             return envs.VLLM_XPU_SUPPORT_FP8_QUERY
-        try:
-            return bool(torch.ops._xpu_C.is_xe3p_arch())
-        except (AttributeError, RuntimeError):
-            return False
+        from vllm._xpu_ops import xpu_ops
+
+        return xpu_ops.supports_fp8_compute()
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
@@ -744,3 +760,183 @@ class XPUPlatform(Platform):
     @classmethod
     def use_custom_op_collectives(cls) -> bool:
         return True
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(
+        cls, cpu_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        # TODO: Remove once vllm-xpu-kernels#513
+        # is available in a released package.
+        if cpu_tensor.numel() == 0:
+            return torch.empty(
+                cpu_tensor.shape,
+                dtype=cpu_tensor.dtype,
+                device="xpu",
+            )
+
+        if not cpu_tensor.is_pinned():
+            pinned = torch.empty_strided(
+                cpu_tensor.size(),
+                cpu_tensor.stride(),
+                dtype=cpu_tensor.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+            pinned.copy_(cpu_tensor)
+            cpu_tensor = pinned
+
+        return torch.ops._C.get_xpu_view_from_cpu_tensor(cpu_tensor)
+
+
+# Level Zero Sysman (pyzes) backed XPU platform.
+# Sysman queries device properties, memory, and topology without
+# initializing a SYCL/XPU runtime context.
+class ZesXPUPlatform(XPUPlatformBase):
+    @classmethod
+    def _get_visible_zes_devices(cls) -> list[tuple[Any, int | None]]:
+        """Return visible (handle, subdevice_id) entries honoring ZE_AFFINITY_MASK."""
+        root_gpus = pyzes_utils.get_gpu_devices()
+        physical_entries = pyzes_utils.get_physical_devices(root_gpus)
+        mask = os.environ.get(cls.device_control_env_var, "").strip()
+        if not mask:
+            visible_entries = physical_entries
+        else:
+            visible_entries = []
+            for token in (t.strip() for t in mask.split(",") if t.strip()):
+                if "." in token:
+                    root_str, sub_str = token.split(".", 1)
+                    gpu = root_gpus[int(root_str)]
+                    visible_entries.append(
+                        pyzes_utils.ZesDeviceEntry(
+                            gpu.handle, int(sub_str), gpu.is_integrated
+                        )
+                    )
+                elif "-" in token:
+                    start_str, end_str = token.split("-", 1)
+                    for idx in range(int(start_str), int(end_str) + 1):
+                        visible_entries.append(physical_entries[idx])
+                else:
+                    idx = cls.device_control_id_to_physical_device_id(token)
+                    visible_entries.append(physical_entries[idx])
+
+        # Match PyTorch/SYCL: discrete GPUs take priority when any are visible.
+        dgpu_devices = [
+            (e.handle, e.subdevice_id) for e in visible_entries if not e.is_integrated
+        ]
+        if dgpu_devices:
+            return dgpu_devices
+        return [(e.handle, e.subdevice_id) for e in visible_entries]
+
+    @classmethod
+    def _resolve_zes_device(cls, device_id: int | None) -> tuple[Any, int | None]:
+        if device_id is None:
+            device_id = torch.xpu.current_device() if torch.xpu.is_initialized() else 0
+        if platform_interface._assigned_physical_gpu_ids is not None:
+            physical_id = cls.device_id_to_physical_device_id(device_id)
+            entry = pyzes_utils.get_physical_devices()[physical_id]
+            return entry.handle, entry.subdevice_id
+        return cls._get_visible_zes_devices()[device_id]
+
+    @classmethod
+    def device_control_id_to_physical_device_id(cls, device_id: str) -> int:
+        try:
+            return int(device_id)
+        except ValueError:
+            pass
+        if "." in device_id:
+            return int(device_id.split(".", 1)[0])
+        return pyzes_utils.find_device_index_by_uuid(device_id)
+
+    @classmethod
+    def device_count(cls) -> int:
+        return len(cls._get_visible_zes_devices())
+
+    @classmethod
+    def get_device_name(cls, device_id: int = 0) -> str:
+        handle, _ = cls._resolve_zes_device(device_id)
+        return pyzes_utils.get_device_name(handle)
+
+    @classmethod
+    def get_device_uuid(cls, device_id: int = 0) -> str:
+        handle, subdevice_id = cls._resolve_zes_device(device_id)
+        return pyzes_utils.get_device_uuid(handle, subdevice_id)
+
+    @classmethod
+    def get_device_total_memory(cls, device_id: int = 0) -> int:
+        handle, subdevice_id = cls._resolve_zes_device(device_id)
+        total_bytes = pyzes_utils.get_device_total_memory(handle, subdevice_id)
+        if total_bytes is not None:
+            return total_bytes
+        return super().get_device_total_memory(device_id)
+
+    @classmethod
+    def num_compute_units(cls, device_id: int = 0) -> int:
+        handle, _ = cls._resolve_zes_device(device_id)
+        eus = pyzes_utils.get_device_compute_units(handle)
+        if eus is not None:
+            return eus
+        return super().num_compute_units(device_id)
+
+    @classmethod
+    def get_all_gpu_pci_bus_ids(cls) -> dict[int, str]:
+        """Query pyzes for physical GPU index -> PCI bus ID mapping."""
+        out: dict[int, str] = {}
+        for idx, gpu in enumerate(pyzes_utils.get_gpu_devices()):
+            if gpu.pci_bdf is not None:
+                out[idx] = gpu.pci_bdf
+        if not out:
+            raise RuntimeError("pyzes returned no GPU PCI bus ID rows")
+        return out
+
+    @classmethod
+    def get_device_numa_node(cls, device_id: int = 0) -> int | None:
+        """Get the NUMA node ID for a visible XPU device."""
+        try:
+            handle, _ = cls._resolve_zes_device(device_id)
+            bdf = pyzes_utils.get_pci_bdf(handle)
+            if bdf is None:
+                return None
+            numa_node_path = Path(f"/sys/bus/pci/devices/{bdf}/numa_node")
+            numa_node = int(numa_node_path.read_text().strip())
+            return numa_node if numa_node >= 0 else None
+        except Exception as e:
+            logger.warning("Failed to get NUMA node for XPU %d: %s", device_id, e)
+            return None
+
+    @classmethod
+    def get_all_device_numa_nodes(cls) -> list[int] | None:
+        """Get NUMA nodes for all visible XPU devices."""
+        try:
+            device_count = cls.device_count()
+            if device_count <= 0:
+                return None
+            numa_nodes: list[int] = []
+            for device_id in range(device_count):
+                numa_node = cls.get_device_numa_node(device_id)
+                if numa_node is None:
+                    logger.warning(
+                        "Could not detect NUMA node for XPU %d, "
+                        "disabling automatic NUMA binding",
+                        device_id,
+                    )
+                    return None
+                numa_nodes.append(numa_node)
+            return numa_nodes
+        except Exception as e:
+            logger.warning("Failed to get NUMA nodes for XPUs: %s", e)
+            return None
+
+
+class NonZesXPUPlatform(XPUPlatformBase):
+    @classmethod
+    def get_device_numa_node(cls, device_id: int = 0) -> int | None:
+        return None
+
+    @classmethod
+    def get_all_device_numa_nodes(cls) -> list[int] | None:
+        return None
+
+
+# Autodetect either pyzes-enabled or non-pyzes XPU platform
+# based on whether Level Zero Sysman (pyzes) is available.
+XPUPlatform = ZesXPUPlatform if pyzes_utils.is_zes_available() else NonZesXPUPlatform

@@ -169,6 +169,9 @@ class SimpleCPUOffloadScheduler:
         self.cp_world_size = dcp_world_size
         self.block_size = scheduler_block_size
         self.hash_block_size = hash_block_size
+        self._sparse_retention = (
+            vllm_config.cache_config.prefix_cache_retention_interval is not None
+        )
         assert self.block_size % self.hash_block_size == 0
         # Derive a CPU KVCacheConfig from the GPU config and build a coordinator
         assert kv_cache_config is not None
@@ -213,7 +216,6 @@ class SimpleCPUOffloadScheduler:
             dcp_world_size=dcp_world_size,
             scheduler_block_size=self.block_size,
             hash_block_size=self.hash_block_size,
-            allow_partial_hash_hits=not lazy_offload,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
         self.group_block_sizes = self.cpu_coordinator.group_block_sizes
@@ -407,9 +409,18 @@ class SimpleCPUOffloadScheduler:
         max_hit_len = request.num_tokens - 1 - num_computed_tokens
         if max_hit_len <= 0:
             return 0, False
-        cpu_hit_blocks, hit_length, _ = self.cpu_coordinator.find_longest_cache_hit(
-            remaining_hashes, max_hit_len
+        cpu_hit_blocks, hit_length, num_uncached = (
+            self.cpu_coordinator.find_longest_cache_hit(remaining_hashes, max_hit_len)
         )
+        # Pin the junction where a sparse group cut the CPU hit, matching local
+        # lookup so recomputation retains and offloads state at the fork point.
+        junction = num_computed_tokens + hit_length + num_uncached
+        if (
+            num_uncached
+            and self._sparse_retention
+            and junction > request.shared_prefix_boundary
+        ):
+            request.shared_prefix_boundary = junction
 
         if hit_length > 0:
             pin_blocks = [

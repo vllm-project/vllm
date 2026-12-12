@@ -3532,24 +3532,6 @@ def test_external_lookup_rejects_misaligned_local_prefix(caplog_vllm) -> None:
     assert "requires scheduler-block-aligned local tokens" in caplog_vllm.text
 
 
-def test_fine_grained_external_hits_require_eager_offload() -> None:
-    hash_block_size = BLOCK_SIZE
-    scheduler_block_size = 4 * BLOCK_SIZE
-
-    eager = _make_hybrid_attention_mamba_scheduler(
-        block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
-    )
-    lazy = _make_hybrid_attention_mamba_scheduler(
-        block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
-        lazy=True,
-    )
-
-    assert eager.scheduler.cpu_coordinator.enable_partial_hash_hits
-    assert not lazy.scheduler.cpu_coordinator.enable_partial_hash_hits
-
-
 def test_eager_store_does_not_scan_mamba_blocks_positionally() -> None:
     """Mamba stores must use exact handoffs, not historical block positions."""
     block_size = 4 * BLOCK_SIZE
@@ -3888,3 +3870,80 @@ def test_lazy_target_blocks_ignore_non_prefix_cacheable_groups() -> None:
         without_ring, max_batched
     )
     assert target_with == target_without
+
+
+@pytest.mark.cpu_test
+def test_cpu_shared_prefix_hit_pins_junction() -> None:
+    """A fork sharing a CPU-only prefix past the last Mamba state heals."""
+    config = _make_vllm_config()
+    config.scheduler_config.async_scheduling = False
+    config.cache_config.prefix_match_unit = 4
+    config.cache_config.prefix_cache_retention_interval = 0
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": 64}
+    kv_config = _make_kv_cache_config(64)
+    mamba = MambaSpec(block_size=BLOCK_SIZE, shapes=((1, 1),), dtypes=(torch.float32,))
+    kv_config.kv_cache_groups.append(
+        make_kv_cache_group(
+            ["mamba"],
+            mamba,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        )
+    )
+    kv_config.kv_cache_tensors.append(
+        KVCacheTensor(
+            size=mamba.page_size_bytes * 64,
+            layers=["mamba"],
+            layer_stride=mamba.page_size_bytes * 64,
+            block_stride=mamba.page_size_bytes,
+        )
+    )
+    kv_config.cache_hit_alignment_tokens = 4
+    kv_config.prefix_cache_retention_interval = 0
+    engine = create_scheduler(
+        config, num_blocks=64, kv_cache_config=kv_config, hash_block_size=4
+    )
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert isinstance(sched, SimpleCPUOffloadScheduler)
+    hasher = get_request_block_hasher(4, sha256)
+
+    def make(name: str, tokens: list[int]) -> Request:
+        return Request(
+            name, tokens, SamplingParams(max_tokens=1), None, block_hasher=hasher
+        )
+
+    def run_and_evict(req: Request) -> None:
+        engine.add_request(req)
+        while not req.is_finished():
+            step = engine.schedule()
+            is_final = req.num_computed_tokens == req.num_tokens
+            engine.update_from_output(
+                step,
+                ModelRunnerOutput(
+                    req_ids=[req.request_id],
+                    sampled_token_ids=[[99] if is_final else []],
+                ),
+            )
+            meta = step.kv_connector_metadata
+            assert isinstance(meta, SimpleCPUOffloadMetadata)
+            if meta.store_event >= 0:
+                simulate_store_completion(sched, meta.store_event)
+        final = engine.schedule().kv_connector_metadata
+        assert isinstance(final, SimpleCPUOffloadMetadata)
+        if final.store_event >= 0:
+            simulate_store_completion(sched, final.store_event)
+        assert engine.kv_cache_manager.reset_prefix_cache()
+
+    prompt = list(range(100))
+    run_and_evict(make("turn-a", prompt))
+
+    def fork(name: str, first: int) -> Request:
+        return make(name, prompt[:48] + list(range(first, first + 40)))
+
+    fork_1 = fork("fork-1", 1000)
+    assert sched.get_num_new_matched_tokens(fork_1, 0) == (0, False)
+    assert fork_1.shared_prefix_boundary == 48
+
+    run_and_evict(fork_1)
+    assert sched.get_num_new_matched_tokens(fork("fork-2", 2000), 0) == (48, True)

@@ -50,7 +50,7 @@ def custom_tool_parameters() -> dict[str, Any]:
         "properties": {
             CUSTOM_TOOL_INPUT_KEY: {
                 "type": "string",
-                "description": "The freeform text payload for this tool.",
+                "description": "The text payload for this tool.",
             }
         },
         "required": [CUSTOM_TOOL_INPUT_KEY],
@@ -59,11 +59,24 @@ def custom_tool_parameters() -> dict[str, Any]:
 
 
 def custom_tool_as_function_dict(tool: CustomTool) -> dict[str, Any]:
+    """A `custom` tool shown to the model as a single-string function.
+
+    `format` describes the input to the model, so a grammar is written into
+    the description.
+    """
+    description = tool.description
+    if tool.format is not None and tool.format.type == "grammar":
+        guidance = (
+            f"The `{CUSTOM_TOOL_INPUT_KEY}` argument must match this "
+            f"{tool.format.syntax} grammar:\n{tool.format.definition}"
+        )
+        description = f"{description}\n\n{guidance}" if description else guidance
     return {
         "type": "function",
         "name": tool.name,
-        "description": tool.description,
+        "description": description,
         "parameters": custom_tool_parameters(),
+        "defer_loading": tool.defer_loading,
     }
 
 
@@ -248,7 +261,7 @@ def get_function_tools(
 
     This is the single source for both the chat template's tool list and the
     tools a tool-call grammar constrains, so the two cannot drift apart.
-    Namespace functions are flattened to `<namespace>__<name>`; custom tools
+    Namespace members are flattened to `<namespace>__<name>`; custom tools
     become a single-string function shim, and a client-executed `tool_search`
     tool becomes a `tool_search` function. Other Responses tool types are never
     rendered for the model and are dropped.
@@ -256,18 +269,21 @@ def get_function_tools(
     function_tools: list[ChatCompletionToolsParam | FunctionTool] = []
     for tool in tools:
         if isinstance(tool, NamespaceTool):
-            function_tools.extend(
-                FunctionTool.model_validate(
-                    {
-                        **namespaced_tool.model_dump(by_alias=True),
-                        "name": flat_namespace_tool_name(
-                            tool.name, namespaced_tool.name
-                        ),
-                    }
+            for namespaced_tool in tool.tools:
+                if isinstance(namespaced_tool, CustomTool):
+                    function = custom_tool_as_function_dict(namespaced_tool)
+                else:
+                    function = namespaced_tool.model_dump(by_alias=True)
+                function_tools.append(
+                    FunctionTool.model_validate(
+                        {
+                            **function,
+                            "name": flat_namespace_tool_name(
+                                tool.name, namespaced_tool.name
+                            ),
+                        }
+                    )
                 )
-                for namespaced_tool in tool.tools
-                if namespaced_tool.type == "function"
-            )
         elif isinstance(tool, CustomTool):
             function_tools.append(
                 FunctionTool.model_validate(custom_tool_as_function_dict(tool))
@@ -333,8 +349,6 @@ def build_responses_tool_call_name_map(
             continue
         namespace = tool.name
         for namespaced_tool in tool.tools:
-            if namespaced_tool.type != "function":
-                continue
             flat_name = flat_namespace_tool_name(namespace, namespaced_tool.name)
             name_map[flat_name] = ResponsesToolCallName(
                 name=namespaced_tool.name,
@@ -576,10 +590,7 @@ def get_parameter_value(val: ast.expr) -> Any:
                 ast.dump(val),
             )
             raise UnexpectedAstError("Dict tool call arguments must have literal keys")
-        return {
-            k.value: get_parameter_value(v)  # type: ignore
-            for k, v in zip(val.keys, val.values)
-        }
+        return {k.value: get_parameter_value(v) for k, v in zip(val.keys, val.values)}
     elif isinstance(val, ast.List):
         return [get_parameter_value(v) for v in val.elts]
     elif isinstance(val, ast.Tuple):
@@ -598,10 +609,7 @@ def get_parameter_value(val: ast.expr) -> Any:
         # constant, but Python parses it as JoinedStr rather than Constant;
         # without this branch the whole call is dropped. F-strings with real
         # placeholders still fall through to the raise below.
-        return "".join(
-            str(part.value)  # type: ignore
-            for part in val.values
-        )
+        return "".join(str(part.value) for part in val.values)
     elif isinstance(val, ast.Name) and val.id in _JSON_NAME_LITERALS:
         return _JSON_NAME_LITERALS[val.id]
     elif isinstance(val, ast.UnaryOp) and isinstance(val.op, (ast.USub, ast.UAdd)):
