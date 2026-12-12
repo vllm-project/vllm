@@ -1609,35 +1609,41 @@ def test_varlen_with_paged_kv_amx_fp8(
     )
 
 
-@pytest.mark.skipif(
-    not _amx_fp8_available(), reason="no AMX_FP8 support (requires Diamond Rapids)."
-)
-def test_amx_fp8_qk_covers_full_64_token_group() -> None:
-    head_size = 64
+def _assert_amx_fp8_two_region(
+    *,
+    q_len: int,
+    num_blocks: int,
+    head_size: int,
+    split: int,
+    k_lo: float,
+    k_hi: float,
+    v_lo: float,
+    causal: bool,
+) -> None:
     block_size = 64
-    query = torch.ones((1, 1, head_size), dtype=torch.bfloat16)
-    key = torch.empty((block_size, 1, head_size), dtype=torch.bfloat16)
+    kv_len = num_blocks * block_size
+    query = torch.ones((q_len, 1, head_size), dtype=torch.bfloat16)
+    key = torch.empty((kv_len, 1, head_size), dtype=torch.bfloat16)
     value = torch.empty_like(key)
-    key[:32].fill_(-1)
-    key[32:].fill_(1)
-    value[:32].fill_(-1)
-    value[32:].fill_(1)
+    key[:split].fill_(k_lo)
+    key[split:].fill_(k_hi)
+    value[:split].fill_(v_lo)
+    value[split:].fill_(1.0)
 
-    key_cache = torch.empty((1, 1, block_size, head_size), dtype=torch.uint8)
+    key_cache = torch.empty((num_blocks, 1, block_size, head_size), dtype=torch.uint8)
     value_cache = torch.empty_like(key_cache)
-    slot_mapping = torch.arange(block_size, dtype=torch.int64)
     cpu_attn_reshape_and_cache(
         key=key,
         value=value,
         key_cache=key_cache,
         value_cache=value_cache,
-        slot_mapping=slot_mapping,
+        slot_mapping=torch.arange(kv_len, dtype=torch.int64),
         isa="amx_fp8",
         kv_cache_dtype="fp8_e4m3",
     )
 
-    query_start_loc = torch.tensor([0, 1], dtype=torch.int32)
-    seq_lens = torch.tensor([block_size], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, q_len], dtype=torch.int32)
+    seq_lens = torch.tensor([kv_len], dtype=torch.int32)
     metadata = cpu_attn_get_scheduler_metadata(
         num_reqs=1,
         num_heads=1,
@@ -1646,7 +1652,7 @@ def test_amx_fp8_qk_covers_full_64_token_group() -> None:
         seq_lens=seq_lens,
         dtype=torch.bfloat16,
         query_start_loc=query_start_loc,
-        causal=True,
+        causal=causal,
         sliding_window_size=-1,
         isa="amx_fp8",
         enable_kv_split=False,
@@ -1661,10 +1667,10 @@ def test_amx_fp8_qk_covers_full_64_token_group() -> None:
         query_start_loc=query_start_loc,
         seq_lens=seq_lens,
         scale=head_size**-0.5,
-        causal=True,
+        causal=causal,
         alibi_slopes=None,
         sliding_window=-1,
-        block_table=torch.tensor([[0]], dtype=torch.int32),
+        block_table=torch.arange(num_blocks, dtype=torch.int32).unsqueeze(0),
         softcap=0,
         scheduler_metadata=metadata,
         s_aux=None,
@@ -1672,6 +1678,41 @@ def test_amx_fp8_qk_covers_full_64_token_group() -> None:
     )
 
     torch.testing.assert_close(output, torch.ones_like(output), atol=0.05, rtol=0)
+
+
+@pytest.mark.skipif(
+    not _amx_fp8_available(), reason="no AMX_FP8 support (requires Diamond Rapids)."
+)
+def test_amx_fp8_qk_covers_full_64_token_group() -> None:
+    _assert_amx_fp8_two_region(
+        q_len=1,
+        num_blocks=1,
+        head_size=64,
+        split=32,
+        k_lo=-1.0,
+        k_hi=1.0,
+        v_lo=-1.0,
+        causal=True,
+    )
+
+
+@pytest.mark.skipif(
+    not _amx_fp8_available(), reason="no AMX_FP8 support (requires Diamond Rapids)."
+)
+def test_amx_fp8_multi_tile_rescale() -> None:
+    # Spans >=2 KV tiles even on 4 MiB L2 (one_round tile_size <= 16256) with a
+    # later-tile max jump of 7.5 in (0, 8), verifying prequantized FP8
+    # probabilities rescale instead of overflowing FP16/FP8 to NaN.
+    _assert_amx_fp8_two_region(
+        q_len=1,
+        num_blocks=260,
+        head_size=64,
+        split=16256,
+        k_lo=-0.125,
+        k_hi=0.8125,
+        v_lo=0.0,
+        causal=True,
+    )
 
 
 def _select_attn_backend(kv_cache_dtype: str, use_mla: bool = False) -> str:

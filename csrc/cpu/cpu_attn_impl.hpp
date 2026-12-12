@@ -1219,6 +1219,9 @@ class AttentionMainLoop {
       const int32_t end_block_idx =
           (kv_tile_start_pos + kv_tile_token_num - 1) / block_size + 1;
 
+      const bool deferred_scale = scale_on_logits && softcap_scale == 0.0f &&
+                                  alibi_slopes == nullptr && scale > 0.0f;
+
       // compute Q@K logits
       {
         int32_t curr_group_offset =
@@ -1251,18 +1254,21 @@ class AttentionMainLoop {
                 block_size, head_dim, false);
 
             if constexpr (scale_on_logits) {
-              float* __restrict__ scale_curr_logits_buffer = curr_logits_buffer;
-              vec_op::FP32Vec16 scale_vec(scale);
-              for (int32_t i = 0; i < q_head_num; ++i) {
-                static_assert(blocksize_alignment % 16 == 0);
-                constexpr int32_t vec_num = blocksize_alignment / 16;
-                vec_op::unroll_loop<int32_t, vec_num>([&](int32_t vec_idx) {
-                  vec_op::FP32Vec16 vec(scale_curr_logits_buffer +
-                                        vec_idx * 16);
-                  vec = vec * scale_vec;
-                  vec.save(scale_curr_logits_buffer + vec_idx * 16);
-                });
-                scale_curr_logits_buffer += kv_tile_token_num;
+              if (!deferred_scale) {
+                float* __restrict__ scale_curr_logits_buffer =
+                    curr_logits_buffer;
+                vec_op::FP32Vec16 scale_vec(scale);
+                for (int32_t i = 0; i < q_head_num; ++i) {
+                  static_assert(blocksize_alignment % 16 == 0);
+                  constexpr int32_t vec_num = blocksize_alignment / 16;
+                  vec_op::unroll_loop<int32_t, vec_num>([&](int32_t vec_idx) {
+                    vec_op::FP32Vec16 vec(scale_curr_logits_buffer +
+                                          vec_idx * 16);
+                    vec = vec * scale_vec;
+                    vec.save(scale_curr_logits_buffer + vec_idx * 16);
+                  });
+                  scale_curr_logits_buffer += kv_tile_token_num;
+                }
               }
             }
 
@@ -1309,7 +1315,7 @@ class AttentionMainLoop {
 
         apply_softmax(logits_buffer, partial_q_buffer, max_buffer, sum_buffer,
                       kv_tile_token_num, q_head_num, kv_tile_token_num,
-                      is_first_iter, use_sink);
+                      is_first_iter, use_sink, deferred_scale ? scale : 1.0f);
       }
 
       // compute P@V
@@ -1433,23 +1439,29 @@ class AttentionMainLoop {
                        float* __restrict__ sum_buffer,
                        const int64_t logits_buffer_stride, int32_t q_head_num,
                        int32_t kv_tile_token_num, bool is_first_iter,
-                       bool use_sink) {
-#ifdef DEFINE_FAST_EXP
-      DEFINE_FAST_EXP
-      bool constexpr IsReducedPrecision =
-          std::is_same_v<query_t, c10::BFloat16> ||
-          std::is_same_v<query_t, c10::Half>;
-#endif
-
+                       bool use_sink, const float logit_scale = 1.0f) {
       constexpr bool prequantize_probabilities = []() {
         if constexpr (requires { tile_gemm_t::prequantize_probabilities; }) {
           return tile_gemm_t::prequantize_probabilities;
         }
         return false;
       }();
+      constexpr bool has_custom_softmax_exp_row = []() {
+        if constexpr (requires { tile_gemm_t::softmax_exp_and_store_row; }) {
+          return true;
+        }
+        return false;
+      }();
       using softmax_prob_buffer_t =
           std::conditional_t<prequantize_probabilities, uint8_t, prob_buffer_t>;
       static_assert(sizeof(prob_buffer_t) <= sizeof(logits_buffer_t));
+      static_assert(!prequantize_probabilities || has_custom_softmax_exp_row,
+                    "prequantize_probabilities requires "
+                    "softmax_exp_and_store_row");
+      static_assert(
+          !has_custom_softmax_exp_row || probability_token_stride == 1,
+          "custom softmax_exp_and_store_row requires "
+          "TokenStride == 1");
 
       logits_buffer_t* __restrict__ curr_logits_buffer = logits_buffer;
       softmax_prob_buffer_t* __restrict__ curr_prob_buffer =
@@ -1457,28 +1469,51 @@ class AttentionMainLoop {
       float* __restrict__ curr_partial_q_buffer = partial_q_buffer;
       const int32_t vec_num = kv_tile_token_num / 16;
       const int32_t head_vec_num = head_dim / 16;
+      constexpr float neg_inf_val = -std::numeric_limits<float>::infinity();
       for (int32_t i = 0; i < q_head_num; ++i) {
         float init_max_val = max_buffer[i];
         float init_sum_val = sum_buffer[i];
 
-        // apply scale and compute max
-        vec_op::FP32Vec16 max_vec(init_max_val);
+        // Compute row max (4x unrolled for ILP)
+        vec_op::FP32Vec16 max_vec0(neg_inf_val);
+        vec_op::FP32Vec16 max_vec1(neg_inf_val);
+        vec_op::FP32Vec16 max_vec2(neg_inf_val);
+        vec_op::FP32Vec16 max_vec3(neg_inf_val);
         {
           logits_buffer_t* __restrict__ curr_logits_buffer_iter =
               curr_logits_buffer;
-          for (int32_t j = 0; j < vec_num; ++j) {
-            vec_op::FP32Vec16 vec(curr_logits_buffer_iter);
-            max_vec = vec.max(max_vec);
-
+          int32_t j = 0;
+          for (; j + 3 < vec_num; j += 4) {
+            vec_op::FP32Vec16 v0(curr_logits_buffer_iter);
+            vec_op::FP32Vec16 v1(curr_logits_buffer_iter + 16);
+            vec_op::FP32Vec16 v2(curr_logits_buffer_iter + 32);
+            vec_op::FP32Vec16 v3(curr_logits_buffer_iter + 48);
+            max_vec0 = v0.max(max_vec0);
+            max_vec1 = v1.max(max_vec1);
+            max_vec2 = v2.max(max_vec2);
+            max_vec3 = v3.max(max_vec3);
+            curr_logits_buffer_iter += 64;
+          }
+          for (; j < vec_num; ++j) {
+            vec_op::FP32Vec16 v0(curr_logits_buffer_iter);
+            max_vec0 = v0.max(max_vec0);
             curr_logits_buffer_iter += 16;
           }
         }
-        float new_max_val = max_vec.reduce_max();
+        float raw_max =
+            max_vec0.max(max_vec1).max(max_vec2.max(max_vec3)).reduce_max();
+        float scaled_max =
+            (logit_scale == 1.0f) ? raw_max : (raw_max * logit_scale);
+        float new_max_val = std::max(init_max_val, scaled_max);
         float rescale_factor = init_max_val - new_max_val;
 
         // use same rescale threshold with FA4.
         // https://github.com/Dao-AILab/flash-attention/blob/1b8e1e641c6a179be9a0538b7f40fd595050b735/flash_attn/cute/flash_fwd_sm100.py#L1271
-        bool need_rescale = rescale_factor < -8.0;
+        // For prequantized FP8 probabilities, exp(logit - new_max) must stay
+        // <= 1.0 so prob * fp8_max never overflows FP16/FP8 to Inf/NaN.
+        bool need_rescale = prequantize_probabilities
+                                ? (rescale_factor < 0.0f)
+                                : (rescale_factor < -8.0f);
         if (!need_rescale) {
           new_max_val = init_max_val;
         } else {
@@ -1486,15 +1521,30 @@ class AttentionMainLoop {
         }
 
         // sub max, compute exp and sum
-        max_vec = vec_op::FP32Vec16(new_max_val);
-        vec_op::FP32Vec16 sum_vec(0.0);
-        {
+        float new_sum_val = 0.0f;
+        if constexpr (has_custom_softmax_exp_row) {
+          new_sum_val = tile_gemm_t::softmax_exp_and_store_row(
+              curr_logits_buffer, curr_prob_buffer, kv_tile_token_num,
+              logit_scale, new_max_val);
+        } else {
+#ifdef DEFINE_FAST_EXP
+          DEFINE_FAST_EXP
+          bool constexpr IsReducedPrecision =
+              std::is_same_v<query_t, c10::BFloat16> ||
+              std::is_same_v<query_t, c10::Half>;
+#endif
           logits_buffer_t* __restrict__ curr_logits_buffer_iter =
               curr_logits_buffer;
           softmax_prob_buffer_t* __restrict__ curr_prob_buffer_iter =
               curr_prob_buffer;
+          vec_op::FP32Vec16 scale_vec(logit_scale);
+          vec_op::FP32Vec16 max_vec(new_max_val);
+          vec_op::FP32Vec16 sum_vec(0.0);
           for (int32_t j = 0; j < vec_num; ++j) {
             vec_op::FP32Vec16 vec(curr_logits_buffer_iter);
+            if (logit_scale != 1.0f) {
+              vec = vec * scale_vec;
+            }
             vec = vec - max_vec;
 
             // compute exp
@@ -1517,26 +1567,18 @@ class AttentionMainLoop {
             vec = vec_op::FP32Vec16(curr_logits_buffer_iter);
 #endif
 
-            if constexpr (prequantize_probabilities) {
-              vec.save(curr_logits_buffer_iter);
-            } else {
-              probability_token_store_t::store_probabilities(
-                  curr_prob_buffer_iter, vec, i,
-                  logits_buffer_stride * sizeof(logits_buffer_t) /
-                      sizeof(prob_buffer_t));
-            }
+            probability_token_store_t::store_probabilities(
+                curr_prob_buffer_iter, vec, i,
+                logits_buffer_stride * sizeof(logits_buffer_t) /
+                    sizeof(prob_buffer_t));
 
             sum_vec = sum_vec + vec;
 
             curr_logits_buffer_iter += 16;
             curr_prob_buffer_iter += 16 * probability_token_stride;
           }
-          if constexpr (prequantize_probabilities) {
-            tile_gemm_t::quantize_probability_row(
-                curr_logits_buffer, curr_prob_buffer, kv_tile_token_num);
-          }
+          new_sum_val = sum_vec.reduce_sum();
         }
-        float new_sum_val = sum_vec.reduce_sum();
 
         // rescale sum and partial outputs
         if (need_rescale) {
