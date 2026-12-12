@@ -291,6 +291,7 @@ if TYPE_CHECKING:
         "FP", "INT8", "INT6", "INT4", "INT3", "NONE"
     ] = "NONE"
     VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16: bool = True
+    VLLM_ROCM_QUICK_REDUCE_DRAFT_FULL_PRECISION: bool = False
     VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
@@ -1561,6 +1562,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If environment variable is set to 1, the input is converted to fp16
     "VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16": lambda: (
         os.getenv("VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16", "True").lower()
+        in ("true", "1")
+    ),
+    # If set, the draft model's all-reduces (speculative decoding) skip
+    # QuickReduce, whose FP16 math saturates on drafts with activations
+    # beyond the FP16 range and drops their acceptance
+    "VLLM_ROCM_QUICK_REDUCE_DRAFT_FULL_PRECISION": lambda: (
+        os.getenv("VLLM_ROCM_QUICK_REDUCE_DRAFT_FULL_PRECISION", "False").lower()
         in ("true", "1")
     ),
     # Custom quick allreduce kernel for MI3* cards.
