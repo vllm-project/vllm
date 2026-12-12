@@ -608,7 +608,8 @@ class ResponsesRequest(OpenAIBaseModel):
         description=(
             "The request_id related to this request. If the caller does "
             "not set it, a random_uuid will be generated. This id is used "
-            "through out the inference process and return in response."
+            "throughout the inference process. The response ID is generated "
+            "by the server."
         ),
     )
     session_id: str | None = Field(
@@ -787,6 +788,12 @@ class ResponsesRequest(OpenAIBaseModel):
     know them, but are left out of the chat template's tool list (see
     `template_tools`). The model sees their schemas in the tool messages.
     """
+
+    _response_id: str = PrivateAttr(default_factory=lambda: f"resp_{random_uuid()}")
+
+    @property
+    def response_id(self) -> str:
+        return self._response_id
 
     def template_tools(self) -> list[Tool]:
         """`tools` as the chat template should list them.
@@ -1415,7 +1422,7 @@ class ResponsesResponse(OpenAIBaseModel):
         # which is content_filter
         # incomplete_details = IncompleteDetails(reason='content_filter')
         return cls(
-            id=request.request_id,
+            id=request.response_id,
             created_at=created_time,
             incomplete_details=incomplete_details,
             instructions=request.instructions,
