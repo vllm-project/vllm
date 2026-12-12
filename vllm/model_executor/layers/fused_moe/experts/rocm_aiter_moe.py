@@ -262,7 +262,7 @@ def aiter_moe_pads(
     So both stage 1 kernels expect the undoubled pad. Recheck these lines on an
     AITER bump.
     """
-    if activation == MoEActivation.SITU:
+    if activation in (MoEActivation.SITU, MoEActivation.RELU2_NO_MUL):
         return hidden_pad, intermediate_pad
     double = (
         tp_size == 1
@@ -281,6 +281,7 @@ _AITER_ACTIVATION_NAMES = {
     MoEActivation.SWIGLUOAI: "swiglu",
     MoEActivation.SWIGLUOAI_UNINTERLEAVE: "swiglu",
     MoEActivation.SITU: "situ",
+    MoEActivation.RELU2_NO_MUL: "relu2",
 }
 
 
@@ -459,6 +460,8 @@ def rocm_aiter_fused_experts(
             if rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
             else GateMode.SEPARATED.value
         )
+    elif activation == MoEActivation.RELU2_NO_MUL:
+        gate_mode = GateMode.SEPARATED.value
     elif gate_mode_override is not None:
         gate_mode = gate_mode_override
     elif activation_interleave is not None:
@@ -591,6 +594,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             MoEActivation.SITU,
             MoEActivation.SWIGLUOAI,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+            MoEActivation.RELU2_NO_MUL,
         ]
 
     @staticmethod
@@ -926,6 +930,10 @@ class AiterMxfp4Experts(AiterExperts):
     _AITER_QUANT_TYPE = AiterQuantType.BLOCK_1X32
 
     @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
@@ -962,11 +970,26 @@ class AiterMxfp4Experts(AiterExperts):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
+        is_relu2 = moe_config.activation == MoEActivation.RELU2_NO_MUL
+        if is_relu2 and activation_key == kMxfp4Dynamic:
+            return False, (
+                "kernel does not support fp4-activation relu2 (no AITER "
+                "GEMM kernel backs this combination; use AITER_MXFP4_BF16 "
+                "instead)"
+            )
         supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
         if not supported:
             return supported, reason
+        if is_relu2:
+            if cls.executed_activation_key(weight_key, activation_key) == kMxfp8Dynamic:
+                return False, (
+                    "kernel does not support mxfp8-activation relu2 (no AITER "
+                    "GEMM kernel backs this combination; use AITER_MXFP4_BF16 "
+                    "instead)"
+                )
+            return True, None
         executed_key = cls.executed_activation_key(weight_key, activation_key)
         # This class also implements the distinct MXFP4-activation backend.
         if executed_key != kMxfp4Dynamic:
