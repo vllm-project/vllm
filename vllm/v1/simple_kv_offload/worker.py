@@ -25,7 +25,7 @@ from vllm.v1.simple_kv_offload.metadata import (
 from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCaches
 
 logger = init_logger(__name__)
 
@@ -93,86 +93,32 @@ class SimpleCPUOffloadWorker:
         # Completed store events to report via build_connector_worker_meta
         self._completed_store_events: dict[int, int] = {}
 
-    def register_kv_caches(
-        self,
-        kv_caches: dict[str, torch.Tensor],
-    ) -> None:
+    def register_kv_caches(self, kv_caches: "KVCaches") -> None:
         """Register GPU KV caches and allocate pinned CPU tensors.
-        The worker will infer the underlying raw storage from the kv_caches.
 
         Args:
-            kv_caches: Per-layer GPU KV caches. Values are either a single
-                tensor (attention layers) or a list of tensors (Mamba layers
-                in hybrid models). All values are included for offloading
-                by resolving to their underlying raw storage.
+            kv_caches: Per-layer GPU KV caches, offloaded whole: every segment
+                of the device pool, whichever layers it holds.
 
         """
-        if not kv_caches:
+        memory = kv_caches.memory
+        if not memory.allocations:
             logger.warning("No KV caches to offload.")
             return
 
-        self.device = next(iter(kv_caches.values())).device
-
-        assert self.kv_cache_config is not None
-        num_blocks = self.kv_cache_config.num_blocks
-        assert self.kv_cache_config.kv_cache_tensors
+        self.device = memory.allocations[0].device
 
         # The DMA backend copies blocks as base + block_id * stride(0), so every
-        # region is a [num_blocks, block_bytes] view. Block bytes come from each
-        # tensor's placement -- layers in one allocation can differ in page size.
-        unique_gpu_caches: dict[str, torch.Tensor] = {}
-        seen: set[tuple[torch.device, int]] = set()
-        for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
-            name = next((n for n in kv_cache_tensor.layers if n in kv_caches), None)
-            if name is None:
-                continue
-            num_layers = len(kv_cache_tensor.layers)
-            block_bytes = kv_cache_tensor.block_stride
-            blocks_span = num_blocks * block_bytes
-            layer_outermost = kv_cache_tensor.layer_stride >= blocks_span
-            if layer_outermost:
-                # One region per layer, or per KV head group under LHBNC.
-                start = kv_cache_tensor.offset
-                span = num_layers * kv_cache_tensor.layer_stride
-                layer_names = kv_cache_tensor.layers
-            else:
-                start = 0
-                span = blocks_span
-                layer_names = kv_cache_tensor.layers[:1]
+        # region is a [num_blocks, block_bytes] view of one segment.
+        assert self.kv_cache_config is not None
+        num_blocks = self.kv_cache_config.pool_num_blocks(0)
+        device_segments = [s for s in memory.placement.segments if s.pool == 0]
+        unique_gpu_caches = {
+            str(index): memory.region_view(segment, num_blocks)
+            for index, segment in enumerate(device_segments)
+        }
 
-            cache = kv_caches[name]
-            raw = torch.empty(0, dtype=torch.int8, device=cache.device).set_(
-                cache.untyped_storage()
-            )
-            assert raw.numel() >= start + span, (
-                f"KV cache {name!r} storage has {raw.numel()} bytes, smaller than "
-                f"the {span} bytes it places at offset {start}"
-            )
-            regions = raw[start : start + span].view(-1, num_blocks, block_bytes)
-            groups_per_layer, remainder = divmod(len(regions), len(layer_names))
-            assert remainder == 0, (
-                f"KV cache {name!r} places {len(layer_names)} layers in "
-                f"{len(regions)} block-strided regions"
-            )
-            for idx, region in enumerate(regions):
-                key = (region.device, region.data_ptr())
-                if key in seen:
-                    continue
-                seen.add(key)
-                layer_name = layer_names[idx // groups_per_layer]
-                key_name = (
-                    layer_name
-                    if groups_per_layer == 1
-                    else f"{layer_name}.{idx % groups_per_layer}"
-                )
-                unique_gpu_caches[key_name] = region
-
-        # Compute per-tensor bytes_per_block. Tensors may have different
-        # page_size_bytes (e.g., layers of one group with varying head_size).
-        per_tensor_bpb = [
-            t.stride(0) * t.element_size() for t in unique_gpu_caches.values()
-        ]
-        total_bytes_per_block = sum(per_tensor_bpb)
+        total_bytes_per_block = sum(s.block_stride for s in device_segments)
 
         self.num_cpu_blocks = self._resolve_num_cpu_blocks(
             self.disk_capacity_bytes if self.disk_mode else self.cpu_capacity_bytes,

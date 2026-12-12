@@ -53,6 +53,7 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler, SchedulerOutput
@@ -68,6 +69,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
+    KVCaches,
     KVCacheSpec,
     MambaSpec,
     ManagerConfig,
@@ -78,6 +80,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker.utils import allocate_kv_cache
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
@@ -145,6 +148,25 @@ def assert_scheduler_empty(scheduler: Scheduler):
     # value, etc will remain since we lazily evict for prefix cache.
     for block in scheduler.kv_cache_manager.block_pool.blocks:
         assert block.ref_cnt == 0
+
+
+def allocate_kv_caches(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    num_blocks: int,
+    device: str | None = None,
+) -> tuple[KVCacheConfig, KVCaches]:
+    """Place `kv_cache_groups` as the engine core does and allocate them as a
+    worker does, with the resolved layout of `vllm_config`."""
+    kv_cache_config = get_kv_cache_config_from_groups(
+        vllm_config, kv_cache_groups, num_blocks
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device(device or current_platform.device_type),
+        vllm_config.cache_config.get_resolved_kv_cache_layout(),
+    )
+    return kv_cache_config, kv_caches
 
 
 def create_vllm_config(

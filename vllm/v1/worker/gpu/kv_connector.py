@@ -25,6 +25,7 @@ from vllm.forward_context import (
 )
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import current_stream
+from vllm.v1.kv_cache_interface import KVCaches
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -137,7 +138,7 @@ class ActiveKVConnector(KVConnector):
         self,
         vllm_config: VllmConfig,
         kv_cache_config: "KVCacheConfig",
-        kv_caches_dict: dict[str, torch.Tensor],
+        kv_caches_dict: KVCaches,
         output_copy_stream: torch.Stream,
     ):
         self.vllm_config = vllm_config
@@ -479,7 +480,7 @@ NO_OP_KV_CONNECTOR = KVConnector()
 def get_kv_connector(
     vllm_config: VllmConfig,
     kv_cache_config: "KVCacheConfig",
-    kv_caches_dict: dict[str, torch.Tensor],
+    kv_caches_dict: KVCaches,
     output_copy_stream: torch.Stream,
 ) -> KVConnector:
     if not has_kv_transfer_group():

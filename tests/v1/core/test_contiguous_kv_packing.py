@@ -16,7 +16,13 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.v1.core.utils import full_layer, new_kv_cache_group, sliding_window_layer
+from tests.v1.core.utils import (
+    element_byte_addrs,
+    full_layer,
+    new_kv_cache_group,
+    region_bytes,
+    sliding_window_layer,
+)
 from vllm.config import CacheConfig
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.utils.math_utils import round_up
@@ -247,6 +253,83 @@ def test_mamba_grouping_allows_different_state_shapes_with_equal_page_size():
     other = replace(spec, shapes=(*spec.shapes[:2], (1, 4), *spec.shapes[3:]))
     assert other.page_size_bytes == spec.page_size_bytes
     assert MambaManager.can_share_block_table([spec, other])
+
+
+def _placement_cases():
+    """(Case, groups, layouts) for the placement test: every layout that can
+    express the groups."""
+    gqa = AttentionSpec(block_size=16, num_kv_heads=4, head_size=8, dtype=torch.float16)
+    padded_mla = replace(_mla(64), alignment=1000)
+    assert padded_mla.page_size_bytes > padded_mla.unpadded_page_size_bytes
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((3, 8), (2, 4, 4)),
+        dtypes=(torch.bfloat16, torch.float32),
+        page_size_padded=gqa.page_size_bytes,
+    )
+    every = list(KVCacheLayout)
+    block_outer = [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC]
+    return [
+        ("gqa", [_uniform_group({f"a.{i}": gqa for i in range(3)})], every),
+        (
+            "overlaid",
+            [
+                _uniform_group({f"full.{i}": gqa for i in range(2)}),
+                new_kv_cache_group(["swa.0"], sliding_window_layer(gqa, 32)),
+            ],
+            every,
+        ),
+        ("padded_mla", [_uniform_group({"mla.0": padded_mla})], every),
+        (
+            "mamba",
+            [
+                _uniform_group({"attn.0": gqa}),
+                new_kv_cache_group(["ssm.0", "ssm.1"], mamba),
+            ],
+            [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC, *block_outer],
+        ),
+        ("mixed_pages", _mixed_page_groups()[0], block_outer),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("groups", "layout"),
+    [
+        pytest.param(groups, layout, id=f"{case}-{layout.name}")
+        for case, groups, layouts in _placement_cases()
+        for layout in layouts
+    ],
+)
+@pytest.mark.parametrize("num_blocks", [NUM_BLOCKS, 1])
+def test_placement_covers_exactly_what_the_views_address(groups, layout, num_blocks):
+    """Each layer's regions hold exactly its view's bytes in every block, plus
+    the padding of a padded page, and lie in one segment's block slots, for any
+    number of blocks."""
+    config = get_kv_cache_config_from_groups(
+        _mock_vllm_config(layout.name), groups, num_blocks
+    )
+    kv_caches = _bind(config, layout.name)
+    placement = kv_caches.memory.placement
+    pages = _pages(groups)
+    assert placement.layers.keys() == pages.keys()
+    for name, regions in placement.layers.items():
+        for block in (0, num_blocks - 1):
+            viewed = set(element_byte_addrs(kv_caches[name][block]))
+            held = region_bytes(kv_caches.memory, regions, block)
+            assert min(held) == min(viewed) and viewed <= held
+            assert len(held) == pages[name]
+        for region in regions:
+            segment = placement.segment_of(region)
+            assert (
+                region.offset + region.length <= segment.offset + segment.block_stride
+            )
+    # Segments are disjoint runs of whole block slots.
+    end = 0
+    for segment in placement.segments:
+        assert segment.length == segment.block_stride
+        assert segment.offset >= end
+        end = segment.offset + num_blocks * segment.block_stride
+    assert end <= kv_caches.memory.allocations[0].numel()
 
 
 MAIN_KV_PAGE_BYTES = 2_048

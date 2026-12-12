@@ -74,9 +74,9 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
-    create_kv_cache_views,
 )
 from vllm.v1.request import RequestStatus
+from vllm.v1.worker.utils import allocate_kv_cache
 
 from .utils import (
     create_model_runner_output,
@@ -188,8 +188,7 @@ def _make_packed_mla_view_worker(
 
     Each layer is a cache group of its own unless `one_group`."""
     block_size = 16
-    raw = torch.zeros(num_blocks * block_stride, dtype=torch.int8)
-    tensors, groups, caches = [], [], {}
+    tensors, groups = [], []
     for name, (offset, page_size) in layouts.items():
         spec = (
             MambaSpec(
@@ -210,7 +209,7 @@ def _make_packed_mla_view_worker(
             )
         )
         tensor = KVCacheTensor(
-            size=raw.nbytes,
+            size=num_blocks * block_stride,
             layers=[name],
             layer_stride=page_size,
             block_stride=block_stride,
@@ -218,12 +217,13 @@ def _make_packed_mla_view_worker(
         )
         tensors.append(tensor)
         groups.append(KVCacheGroupSpec([name], spec))
-        (caches[name],) = create_kv_cache_views(
-            raw, spec, num_blocks, KVCacheLayout.BLHNC, tensor
-        )
 
     if one_group:
         groups = [KVCacheGroupSpec(list(layouts), spec)]
+    kv_cache_config = KVCacheConfig(num_blocks, tensors, groups)
+    caches = allocate_kv_cache(
+        kv_cache_config, torch.device("cpu"), KVCacheLayout.BLHNC
+    )
     config = create_vllm_config(block_size=block_size)
     config.parallel_config.pipeline_parallel_size = pp_size
     assert config.kv_transfer_config is not None
@@ -258,13 +258,11 @@ def _make_packed_mla_view_worker(
         patch("threading.Thread"),
     ):
         worker = worker_cls(
-            config,
-            "producer" if pp_size > 1 else "consumer",
-            KVCacheConfig(num_blocks, tensors, groups),
+            config, "producer" if pp_size > 1 else "consumer", kv_cache_config
         )
         worker.use_mla = True
         worker.register_kv_caches(caches)
-    return worker, raw
+    return worker, caches.memory.allocations[0]
 
 
 def _stage_descs(worker, engine_id="remote", rank=0):
@@ -493,14 +491,11 @@ def test_local_descriptors_follow_each_region_pool_capacity():
     assert starts == {(0, 0, 16, 1): 0, (1, 0, 16, 1): 2}
 
 
-def _register_overlaid_mla_worker(
-    *, push_pp: bool = False, tail_bytes: int = 0, page_covers_view: bool = True
-):
+def _register_overlaid_mla_worker(*, push_pp: bool = False, tail_bytes: int = 0):
     """Register two MLA layers overlaid on one allocation.
 
     `tail_bytes` leaves spare bytes past the last block, the way an allocation
-    rounded up to a page boundary does. Clearing `page_covers_view` narrows
-    each layer's view below its page, leaving the block interior non-contiguous.
+    rounded up to a page boundary does.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
@@ -525,14 +520,24 @@ def _register_overlaid_mla_worker(
     )
     page_size = spec.page_size_bytes
     block_stride = 2 * page_size
-    view_size = page_size if page_covers_view else page_size - 8
-    allocation = torch.zeros(num_blocks * block_stride + tail_bytes, dtype=torch.uint8)
-    backing = allocation[: num_blocks * block_stride].view(num_blocks, block_stride)
-    caches = {
-        "layer.0": backing[:, :view_size],
-        "layer.1": backing[:, :view_size],
-    }
-    groups = [KVCacheGroupSpec([layer_name], spec) for layer_name in caches]
+    layer_names = ["layer.0", "layer.1"]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=num_blocks * block_stride + tail_bytes,
+                layers=[name],
+                layer_stride=page_size,
+                block_stride=block_stride,
+            )
+            for name in layer_names
+        ],
+        kv_cache_groups=[KVCacheGroupSpec([name], spec) for name in layer_names],
+    )
+    caches = allocate_kv_cache(
+        kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC
+    )
+    (allocation,) = caches.memory.allocations
 
     worker_cls = NixlPushConnectorWorker if push_pp else NixlConnectorWorker
     worker = object.__new__(worker_cls)
@@ -589,19 +594,7 @@ def _register_overlaid_mla_worker(
     worker.kv_buffer_device = "cuda"
     worker._layer_specs = {name: spec for name in caches}
     worker._layer_views = {}
-    worker.kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=allocation.nbytes,
-                layers=[name],
-                layer_stride=page_size,
-                block_stride=block_stride,
-            )
-            for name in caches
-        ],
-        kv_cache_groups=groups,
-    )
+    worker.kv_cache_config = kv_cache_config
 
     with (
         patch.object(bw, "TransferTopology", return_value=MagicMock()),
@@ -677,22 +670,16 @@ def _descriptor_geometry(registered) -> dict:
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "page_covers_view", [True, False], ids=["dense-page", "narrow-view"]
-)
-def test_registration_ignores_a_sub_block_padding_tail(page_covers_view):
+def test_registration_ignores_a_sub_block_padding_tail():
     """A tail shorter than one block must not move a single descriptor.
 
     An allocation rounded up to a page boundary keeps a few spare bytes past the
-    last block, which cannot hold another block. The narrow view is the branch
-    DeepSeek-V4-Flash's sliding-window cache lands in.
+    last block, which cannot hold another block.
     """
-    unpadded = _register_overlaid_mla_worker(page_covers_view=page_covers_view)
+    unpadded = _register_overlaid_mla_worker()
     # More spare bytes than blocks, so dividing the padded length by the block
     # count overshoots the stride and would shift every descriptor.
-    padded = _register_overlaid_mla_worker(
-        tail_bytes=2 * unpadded.num_blocks, page_covers_view=page_covers_view
-    )
+    padded = _register_overlaid_mla_worker(tail_bytes=2 * unpadded.num_blocks)
 
     assert _descriptor_geometry(padded) == _descriptor_geometry(unpadded)
 
@@ -758,7 +745,7 @@ def _make_mla_hybrid_worker(
         num_blocks=num_logical_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=len(names) * layer_stride,
+                size=num_tensors * layer_stride,
                 layers=names,
                 layer_stride=layer_stride,
                 block_stride=unified_page,
@@ -811,32 +798,21 @@ def _make_mla_hybrid_worker(
         # Attention caches are kernel-block granular on dim 0, as the
         # receive post-process assumes.
         ppl = local_block_size // kernel_block_size
-        tensors = [
-            torch.zeros(
-                num_logical_blocks * ppl, unified_page // ppl, dtype=torch.uint8
-            )
-            for _ in range(num_tensors)
-        ]
-        # MLA caches are [B, 1, N, C] kernel blocks, tokens on dim 2; KDA
-        # caches are [B, 1, 1, C] state blocks, one per logical block.
-        mla_views = [t.view(t.shape[0], 1, kernel_block_size, -1) for t in tensors]
-        state_bytes = kda_spec.state_content_size_bytes
-        kda_views = [
-            t.view(-1).as_strided(
-                (num_logical_blocks, 1, 1, state_bytes),
-                (unified_page, state_bytes, state_bytes, 1),
-            )
-            for t in tensors
-        ]
-        worker.register_kv_caches(
-            {
-                name: (mla_views if prefix == "mla" else kda_views)[
-                    int(name.rsplit(".", 1)[1])
-                ]
-                for prefix, names in layer_names.items()
-                for name in names
-            }
+        caches = allocate_kv_cache(
+            kv_cache_config,
+            torch.device("cpu"),
+            KVCacheLayout.LBNHC,
+            [kernel_block_size, local_block_size, local_block_size],
         )
+        worker.register_kv_caches(caches)
+    # Layer i of every group: [B * ppl, page / ppl] kernel blocks.
+    allocation = caches.memory.allocations[0].view(torch.uint8)
+    tensors = [
+        allocation[i * layer_stride : (i + 1) * layer_stride].view(
+            num_logical_blocks * ppl, unified_page // ppl
+        )
+        for i in range(num_tensors)
+    ]
     # `_make_remote_meta` derives an identical peer's page geometry from the
     # tensors this fixture allocated. They are test-only data, not worker state.
     worker._test_unified_page = unified_page  # type: ignore[union-attr]
@@ -1001,13 +977,11 @@ def _register_kernel_rows_worker(layer, layout, transfer_block_size):
         layer_stride=layer_stride,
         block_stride=spec.page_size_bytes,
     )
-    caches = create_kv_cache_views(
-        torch.zeros(tensor.size, dtype=torch.int8),
-        spec,
-        num_blocks,
-        layout,
-        tensor,
-        kernel_block_size=transfer_block_size,
+    kv_cache_config = KVCacheConfig(
+        num_blocks, [tensor], [make_kv_cache_group(layer_names, layer)]
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config, torch.device("cpu"), layout, [transfer_block_size]
     )
     vllm_config = create_vllm_config(block_size=spec.block_size)
     vllm_config.cache_config.kv_cache_layout = layout.name
@@ -1024,19 +998,13 @@ def _register_kernel_rows_worker(layer, layout, transfer_block_size):
         patch("threading.Thread"),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlPullConnectorWorker(
-            vllm_config,
-            "local-engine",
-            KVCacheConfig(
-                num_blocks, [tensor], [make_kv_cache_group(layer_names, layer)]
-            ),
-        )
+        worker = NixlPullConnectorWorker(vllm_config, "local-engine", kv_cache_config)
         worker.use_mla = isinstance(spec, MLAAttentionSpec)
         # Stage through host buffers as an accelerator does; a CPU platform
         # would not.
         worker.use_host_buffer = True
-        worker.register_kv_caches(dict(zip(layer_names, caches)))
-    return worker, caches
+        worker.register_kv_caches(kv_caches)
+    return worker, [kv_caches[name] for name in layer_names]
 
 
 @pytest.mark.cpu_test
@@ -1155,7 +1123,6 @@ def _whole_row_draft_worker(
         NixlConnectorWorker,
     )
 
-    ratio = _ROW_BLOCK // _ROW_KERNEL_BLOCK
     target = MLAAttentionSpec(
         block_size=_ROW_BLOCK,
         num_kv_heads=1,
@@ -1170,27 +1137,19 @@ def _whole_row_draft_worker(
         dtype=torch.uint8,
         page_size_padded=_ROW_PAGE,
     )
-    raw = {
-        name: torch.zeros(num_blocks * _ROW_PAGE, dtype=torch.uint8) for name in layers
-    }
-    views = {
-        "target": lambda t: t.view(num_blocks * ratio, 1, _ROW_KERNEL_BLOCK, -1),
-        "draft": lambda t: t.as_strided(
-            (num_blocks, _ROW_DRAFT_HEADS, _ROW_BLOCK, _ROW_DRAFT_WIDTH),
-            (_ROW_PAGE, _ROW_DRAFT_WIDTH, _ROW_DRAFT_HEADS * _ROW_DRAFT_WIDTH, 1),
-        ),
-    }
-    caches = {name: views[name](t) for name, t in raw.items()}
+    # Each layer has a region of its own, so rows of the two groups never alias.
+    layer_stride = num_blocks * _ROW_PAGE
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=t.nbytes,
+                size=len(layers) * layer_stride,
                 layers=[name],
-                layer_stride=t.nbytes,
+                layer_stride=layer_stride,
                 block_stride=_ROW_PAGE,
+                offset=index * layer_stride,
             )
-            for name, t in raw.items()
+            for index, name in enumerate(layers)
         ],
         kv_cache_groups=[
             KVCacheGroup(
@@ -1228,7 +1187,18 @@ def _whole_row_draft_worker(
     ):
         worker = NixlConnectorWorker(vllm_config, engine_id, kv_cache_config)
         worker.use_mla = True
+        caches = allocate_kv_cache(
+            kv_cache_config,
+            torch.device("cpu"),
+            KVCacheLayout.LBNHC,
+            [_ROW_KERNEL_BLOCK, _ROW_BLOCK],
+        )
         worker.register_kv_caches(caches)
+    allocation = caches.memory.allocations[0].view(torch.uint8)
+    raw = {
+        name: allocation[index * layer_stride : (index + 1) * layer_stride]
+        for index, name in enumerate(layers)
+    }
     return worker, raw
 
 
@@ -2100,17 +2070,8 @@ def _make_csa_linear_ple_worker(
         set_current_vllm_config(vllm_config),
     ):
         worker = NixlConnectorWorker(vllm_config, "local-engine", kv_cache_config)
-        tensors = [
-            torch.zeros((2, stride), dtype=torch.uint8) for stride in block_strides
-        ]
         worker.register_kv_caches(
-            {
-                layer_name: tensors[region_index][
-                    :, : (ple_page_size if layer_name == "mamba.ple" else page_size)
-                ]
-                for region_index, layer_names in enumerate(tensor_regions)
-                for layer_name in layer_names
-            }
+            allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
         )
     return worker
 
@@ -2218,10 +2179,12 @@ def _make_ring_worker():
 
     # Both rings overlay the second paged region, so the scratch group must
     # address only that region while the paged group spans both. The rings'
-    # distinct page geometry keeps them in their own transfer region rather
-    # than folding into the paged region they alias.
+    # distinct page geometry (384-byte pages in the 512-byte paged blocks)
+    # keeps them in their own transfer region rather than folding into the
+    # paged region they alias.
     tensor_regions = (("paged.0",), ("paged.1", "ring.0", "ring.1"))
-    region_size, page_size = 512, 256
+    page_size = 512
+    region_size = 2 * page_size
     kv_cache_config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[
@@ -2262,13 +2225,8 @@ def _make_ring_worker():
         set_current_vllm_config(vllm_config),
     ):
         worker = NixlConnectorWorker(vllm_config, "local-engine", kv_cache_config)
-        tensors = [torch.zeros((2, 256), dtype=torch.uint8) for _ in range(2)]
         worker.register_kv_caches(
-            {
-                layer_name: tensors[region_index]
-                for region_index, layer_names in enumerate(tensor_regions)
-                for layer_name in layer_names
-            }
+            allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
         )
     return worker
 
@@ -2306,8 +2264,7 @@ def _make_shared_base_ring_worker():
     # Every 256-byte block holds one 128-byte MLA swa page (4 tokens x 32B)
     # and a 256-byte compressor ring page (8 tokens x 32B) aliased at the
     # same base address.
-    block_stride, swa_page, ring_page = 256, 128, 256
-    raw = torch.zeros(num_blocks * block_stride, dtype=torch.uint8)
+    block_stride = 256
 
     swa_spec = MLAAttentionSpec(
         block_size=4, num_kv_heads=1, head_size=32, dtype=torch.uint8
@@ -2328,9 +2285,9 @@ def _make_shared_base_ring_worker():
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=raw.nbytes,
+                size=num_blocks * block_stride,
                 layers=[name],
-                layer_stride=raw.nbytes,
+                layer_stride=num_blocks * block_stride,
                 block_stride=block_stride,
             )
             for name in (swa_name, ring_name)
@@ -2362,11 +2319,9 @@ def _make_shared_base_ring_worker():
         set_current_vllm_config(vllm_config),
     ):
         worker = NixlConnectorWorker(vllm_config, "local-engine", kv_cache_config)
-        swa_cache = raw.as_strided((num_blocks, swa_page), (block_stride, 1))
-        ring_cache = raw.as_strided(
-            (num_blocks, 1, ring_page), (block_stride, block_stride, 1)
+        worker.register_kv_caches(
+            allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
         )
-        worker.register_kv_caches({swa_name: swa_cache, ring_name: ring_cache})
     return worker
 
 
@@ -2625,7 +2580,6 @@ def _real_model_side(model, layout, stage_starts=(0,)):
         get_global_kv_cache_groups,
         get_kv_cache_configs,
     )
-    from vllm.v1.worker.utils import allocate_kv_cache
 
     block_size, layers = _REAL_MODELS[model]
     pp_size = len(stage_starts)
@@ -2917,9 +2871,11 @@ def _make_pp_attn_worker(
 
     With `hma` the draft layer is sliding-window, in a cache group of its own
     that a PP stage keeps without layers. Each group's layers get their own
-    allocation, unless `shared` overlays the groups on one, as one block pool
-    does: the draft layer then aliases the first target layer the worker holds.
-    `pp_stage=(pp_rank, pp_size)` makes the worker that prefill PP stage.
+    region of the allocation, unless `shared` overlays the groups, as the
+    planner does: the draft layer then aliases the first target layer the
+    worker holds. Block-outermost layouts always overlay the groups in shared
+    block slots. `pp_stage=(pp_rank, pp_size)` makes the worker that prefill
+    PP stage.
     """
     kwargs = dict(
         block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16
@@ -2947,34 +2903,32 @@ def _make_pp_attn_worker(
     else:
         groups = [make_group(target + draft, full)]
     page = spec.page_size_bytes
-    raw: torch.Tensor | None = None
-    tensors: list[KVCacheTensor] = []
-    caches: dict[str, torch.Tensor] = {}
-    for group in groups:
-        if not group.layer_names:
-            continue
-        if raw is None or not shared:
-            raw = torch.zeros(
-                num_blocks * page * len(group.layer_names), dtype=torch.int8
-            )
-        tensor = KVCacheTensor(
-            size=raw.nbytes,
-            layers=list(group.layer_names),
+    placed = [list(group.layer_names) for group in groups if group.layer_names]
+    if layout.is_block_outermost:
+        block_stride = page * max(map(len, placed))
+        offsets = [0] * len(placed)
+        size = num_blocks * block_stride
+    else:
+        sizes = [num_blocks * page * len(names) for names in placed]
+        offsets = [0 if shared else sum(sizes[:i]) for i in range(len(sizes))]
+        size = max(sizes) if shared else sum(sizes)
+    tensors = [
+        KVCacheTensor(
+            size=size,
+            layers=names,
             layer_stride=page if layout.is_block_outermost else num_blocks * page,
-            block_stride=page * len(group.layer_names)
-            if layout.is_block_outermost
-            else page,
+            block_stride=block_stride if layout.is_block_outermost else page,
+            offset=offset,
         )
-        tensors.append(tensor)
-        views = create_kv_cache_views(
-            raw,
-            spec,
-            num_blocks,
-            layout,
-            tensor,
-            kernel_block_size,
-        )
-        caches.update(zip(group.layer_names, views))
+        for names, offset in zip(placed, offsets)
+    ]
+    kv_cache_config = KVCacheConfig(num_blocks, tensors, groups)
+    caches = allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        layout,
+        [kernel_block_size] * len(groups),
+    )
 
     config = create_vllm_config(
         block_size=block_size, kv_role="kv_producer" if pp_stage else "kv_consumer"
@@ -3004,9 +2958,7 @@ def _make_pp_attn_worker(
         patch.object(bw, "current_platform", platform),
         patch("threading.Thread"),
     ):
-        worker = NixlPullConnectorWorker(
-            config, engine_id, KVCacheConfig(num_blocks, tensors, groups)
-        )
+        worker = NixlPullConnectorWorker(config, engine_id, kv_cache_config)
         worker.register_kv_caches(caches)
     return worker
 

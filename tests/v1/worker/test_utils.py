@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import mmap
+import weakref
 from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -39,6 +40,7 @@ from vllm.v1.hisparse.backend import CUDAHiSparseBackend, HiSparseBackend
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
     MambaSpec,
@@ -1551,6 +1553,26 @@ class _TestReplaySSMMixer(MambaMixer2):
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         return (torch.float32,) * 5 + (torch.int32,)
+
+
+def test_clearing_kv_caches_releases_their_allocation():
+    """Shutdown clears the runner's KV caches: their memory must not keep the
+    allocation alive."""
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    config = SimpleNamespace(
+        cache_config=CacheConfig(),
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
+    config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC.name
+    kv_config = get_kv_cache_config_from_groups(
+        config, [new_kv_cache_group(["layer"], spec)], num_blocks=4
+    )
+    kv_caches = allocate_kv_cache(kv_config, torch.device("cpu"), KVCacheLayout.LBNHC)
+    allocation = weakref.ref(kv_caches.memory.allocations[0])
+    kv_caches.clear()
+    assert allocation() is None
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLHNC])

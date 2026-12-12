@@ -34,11 +34,14 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCaches,
     KVCacheSpec,
-    KVCacheTensor,
+    KVMemory,
     MambaSpec,
     create_kv_cache_views,
     get_block_table_width,
+    get_kv_cache_placement,
+    layer_spec_for_tensor,
 )
 
 logger = init_logger(__name__)
@@ -599,7 +602,7 @@ def allocate_kv_cache(
     layout: KVCacheLayout,
     kernel_block_sizes: list[int] | None = None,
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, torch.Tensor]:
+) -> KVCaches:
     """Allocate the KV cache and view it as `[B, H, N, C]` per layer.
 
     Every KVCacheTensor places its layers in the same backing allocation: layer `l` of
@@ -609,8 +612,13 @@ def allocate_kv_cache(
     allocate replaces the default zeroed backing allocation: it takes the
     size in bytes and returns a one-byte-per-element tensor.
     """
+    placement = get_kv_cache_placement(kv_cache_config, layout)
+    group_kernel_block_sizes = tuple(
+        layer_kernel_block_size(group_id, kernel_block_sizes) or group.block_size
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+    )
     if not kv_cache_config.kv_cache_tensors:
-        return {}
+        return KVCaches({}, KVMemory((), (), placement, group_kernel_block_sizes))
 
     sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
     assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
@@ -636,23 +644,12 @@ def allocate_kv_cache(
             kv_cache_config.num_blocks_of(tensor),
             layout,
             tensor,
-            kernel_block_size=layer_kernel_block_size(group_id, kernel_block_sizes),
+            kernel_block_size=group_kernel_block_sizes[group_id],
         )
         kv_caches.update(zip(tensor.layers, views))
-    return kv_caches
-
-
-def layer_spec_for_tensor(
-    kv_cache_config: KVCacheConfig, tensor: KVCacheTensor
-) -> tuple[int, KVCacheSpec]:
-    """Cache group index and per-layer spec of the layers tensor places."""
-    layer_name = tensor.layers[0]
-    group_id, group = next(
-        (group_id, group)
-        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
-        if layer_name in group.layer_names
+    return KVCaches(
+        kv_caches, KVMemory((buf,), ((buf,),), placement, group_kernel_block_sizes)
     )
-    return group_id, group.kv_cache_specs[layer_name]
 
 
 def layer_kernel_block_size(

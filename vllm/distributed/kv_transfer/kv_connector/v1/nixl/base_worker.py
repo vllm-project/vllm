@@ -105,6 +105,7 @@ from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
+    KVCaches,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
@@ -1454,30 +1455,17 @@ class NixlBaseConnectorWorker:
 
         fut.add_done_callback(request_ready)
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCaches):
         """Register the KV Cache data in nixl."""
-        # The allocator views each layer's cache in the blocks its kernels
-        # use, which may split a logical block; read how many per cache group.
-        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
+        # Regions are arrays of the kernel blocks the attention kernels split a
+        # cache group's blocks into (hybrid MLA+SSM splits attention, not SSM).
         config = self.kv_cache_config
-        group_num_blocks = [
-            (config.hisparse_host_num_blocks if group.host_resident else 0)
-            or config.num_blocks
-            for group in config.transfer_groups
+        memory = kv_caches.memory
+        self._physical_blocks_per_group = [
+            config.kv_cache_groups[group_id].block_size
+            // memory.kernel_block_sizes[group_id]
+            for group_id in config.transfer_group_ids
         ]
-        physical_blocks_per_group = [1] * len(group_num_blocks)
-        for name, cache in kv_caches.items():
-            group_id = group_by_layer.get(name)
-            if group_id is not None and name in self._layer_specs and cache.ndim > 1:
-                physical_blocks_per_group[group_id] = max(
-                    1, cache.shape[0] // group_num_blocks[group_id]
-                )
-        # Per-group ratios come from #65232 (needed for hybrid MLA+SSM where
-        # attention is kernel-split and SSM is not). Scalar block_size /
-        # num_blocks / _physical_blocks_per_logical_kv_block are already set
-        # by #61452's _sync_block_size_with_kernel in __init__ — do not
-        # re-divide here (that double-applies and collapses block_size).
-        self._physical_blocks_per_group = physical_blocks_per_group
         self.transfer_topo = TransferTopology(
             tp_rank=self.transfer_tp_rank,
             tp_size=self.transfer_tp_size,
@@ -1528,7 +1516,7 @@ class NixlBaseConnectorWorker:
             self.use_host_buffer,
         )
 
-        registration_ranges: dict[tuple[int, str], tuple[int, int, int]] = {}
+        registration_ranges: dict[str, dict[int, tuple[int, int, int, str]]] = {}
         layout = KVCacheLayout[self.kv_cache_layout].layer_view_order
         region_mem_types: list[str] = []
         base_addrs: list[int] = []
@@ -1556,10 +1544,6 @@ class NixlBaseConnectorWorker:
         )
         for layer_name in layer_names:
             cache = xfer_buffers[layer_name]
-            # NOTE (NickLucche) Hybrid SSM mamba/FA physical page_size may differ when
-            # kernel requires a specific block size. This leads to SSM and FA layers
-            # having different num_blocks.
-            # `_physical_blocks_per_group` ratio is used to adjust for this.
             layer_spec = self._layer_specs.get(layer_name)
             if layer_spec is None:
                 logger.debug(
@@ -1569,14 +1553,33 @@ class NixlBaseConnectorWorker:
                 )
                 continue
             group_id = self.kv_cache_config.transfer_group_index_by_layer[layer_name]
-            group = self.kv_cache_config.transfer_groups[group_id]
             physical_blocks = self._physical_blocks_per_group[group_id]
-            block_len = layer_spec.page_size_bytes // physical_blocks
-            num_blocks = group_num_blocks[group_id] * physical_blocks
             logger.debug(
                 "Registering layer %s with cache shape: %s", layer_name, cache.shape
             )
-            storage = cache.untyped_storage()
+            if self.use_host_buffer:
+                # Our own staging copy of the layer: compact blocks.
+                storage = cache.untyped_storage()
+                memory_ptr, memory_len = storage.data_ptr(), storage.nbytes()
+                base_addr = cache.data_ptr()
+                block_stride = block_len = cache.stride(0) * cache.element_size()
+                num_blocks = cache.shape[0]
+                contiguous = True
+            else:
+                # A page of several runs (heads apart) starts at its first.
+                page_regions = memory.placement.layers[layer_name]
+                pool = page_regions[0].pool
+                base_addr = memory.address(page_regions[0])
+                registered = next(
+                    r
+                    for r in memory.registration_ranges[pool]
+                    if 0 <= base_addr - r.data_ptr() < r.nbytes
+                )
+                memory_ptr, memory_len = registered.data_ptr(), registered.nbytes
+                block_stride = page_regions[0].block_stride // physical_blocks
+                block_len = sum(r.length for r in page_regions) // physical_blocks
+                num_blocks = config.pool_num_blocks(pool) * physical_blocks
+                contiguous = len(page_regions) == 1
             if cache.device.type == "cpu":
                 mem_type = "DRAM"
                 region_device_id = 0
@@ -1584,69 +1587,25 @@ class NixlBaseConnectorWorker:
                 mem_type = self.nixl_memory_type
                 region_device_id = max(cache.get_device(), 0)
                 self.device_id = region_device_id
-            if group.host_resident:
-                registration_base = cache.data_ptr()
-                registration_len = cache.nbytes
-            else:
-                registration_base = storage.data_ptr()
-                registration_len = storage.nbytes()
-            registration_ranges.setdefault(
-                (registration_base, mem_type),
-                (
-                    registration_base,
-                    registration_base + registration_len,
-                    region_device_id,
-                ),
+            registration_ranges.setdefault(mem_type, {}).setdefault(
+                memory_ptr, (memory_ptr, memory_len, region_device_id, "")
             )
-
-            # When there's a mismatch between kbs<>bs, we rely on HMA to ensure
-            # caches are either [NB, PS] or [NB*r, PS/r] where r is bs/kbs.
-            if physical_blocks == 1 and cache.shape[0] < num_blocks:
-                raise AssertionError(
-                    "KV cache tensor has too few "
-                    f"blocks; layer={layer_name}, "
-                    f"expected_num_blocks={num_blocks}, "
-                    f"cache_shape={tuple(cache.shape)}, "
-                    f"cache_stride={tuple(cache.stride())}, "
-                    f"layer_spec={type(layer_spec).__name__}, "
-                    f"backend={self.backend_name}, "
-                    "all_backends="
-                    f"{[backend.get_name() for backend in self.attn_backends]}, "
-                    f"kv_cache_layout={self.kv_cache_layout}"
-                )
-
-            if cache.ndim == 1:
-                # Flat byte view: HMA tensors shared between layer types carry
-                # no block dimension, so stride(0) is 1 byte. Blocks abut.
-                block_stride = block_len
-            else:
-                block_stride = cache.stride(0) * cache.element_size()
-                if self.use_host_buffer:
-                    # Host staging allocates compact blocks, dropping page
-                    # padding, so a block holds its stride, not the padded page.
-                    block_len = block_stride
             if cache.ndim == 4 and layer_spec.has_layer_views:
                 block = byte_view(cache)
-                # A block is one run of bytes unless its heads are apart in
-                # memory (LHBNC or BHLNC with several heads): its last byte
-                # is then past its `numel`-th.
-                last_byte = block[0, -1, -1, -1].storage_offset()
-                contiguous = last_byte + 1 == block[0].numel()
             else:
                 block = self._transfer_block(layer_spec, group_id, block_len, layout)
-                contiguous = True
             self._layer_views[layer_name] = (
                 layer_spec.slice_for_tp_transfer(block),
                 contiguous,
             )
             # Layers that view the same blocks are one region.
-            region = (cache.data_ptr(), block_len, block_stride, group_id, mem_type)
+            region = (base_addr, block_len, block_stride, group_id, mem_type)
             if region in regions:
                 region_layers[regions.index(region)].append(layer_name)
                 continue
             regions.append(region)
             region_layers.append([layer_name])
-            base_addrs.append(cache.data_ptr())
+            base_addrs.append(base_addr)
             self.block_len_per_layer.append(block_len)
             self.block_stride_per_layer.append(block_stride)
             self.region_group_ids.append(group_id)
@@ -1668,16 +1627,8 @@ class NixlBaseConnectorWorker:
                 "models without Mamba layers."
             )
         self._registration_ranges = {
-            mem_type: [
-                (start, end - start, device_id, "")
-                for (_, cache_mem_type), (
-                    start,
-                    end,
-                    device_id,
-                ) in registration_ranges.items()
-                if cache_mem_type == mem_type
-            ]
-            for mem_type in sorted(set(region_mem_types))
+            mem_type: list(ranges.values())
+            for mem_type, ranges in sorted(registration_ranges.items())
             if not (mem_type == "DRAM" and self._skip_dram_xfer)
         }
 

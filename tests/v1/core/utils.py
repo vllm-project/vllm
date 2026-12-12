@@ -42,7 +42,9 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
+    KVCacheRegion,
     KVCacheSpec,
+    KVMemory,
     KVQuantMode,
     MambaSpec,
     ManagerConfig,
@@ -515,3 +517,27 @@ def get_kv_cache_configs(
         available_memory,
         kv_cache_planning.get_global_kv_cache_groups(vllm_config, layer_configs),
     )
+
+
+def element_byte_addrs(view: torch.Tensor) -> list[int]:
+    """Absolute byte addresses of every element of a (possibly strided) view."""
+    offsets = torch.zeros(view.shape, dtype=torch.int64)
+    for dim, (size, stride) in enumerate(zip(view.shape, view.stride())):
+        shape = [1] * view.ndim
+        shape[dim] = size
+        offsets = offsets + torch.arange(size, dtype=torch.int64).view(shape) * stride
+    esize = view.element_size()
+    byte_offsets = (offsets.flatten() * esize).tolist()
+    base = view.data_ptr()
+    return [base + offset + i for offset in byte_offsets for i in range(esize)]
+
+
+def region_bytes(
+    memory: KVMemory, regions: tuple[KVCacheRegion, ...], block: int
+) -> set[int]:
+    """Absolute byte addresses `regions` hold in `block`."""
+    return {
+        memory.address(region) + block * region.block_stride + i
+        for region in regions
+        for i in range(region.length)
+    }

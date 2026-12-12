@@ -968,6 +968,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
     whose storage does not move, so they are left as bound. A layer sharing one's
     KV (a DSpark draft) stays bound to it, while one sharing a device layer's KV
     follows the new view (#68561)."""
+    from vllm.v1.kv_cache_interface import KVCachePlacement, KVCaches, KVMemory
     from vllm.v1.worker import extensible_kv_cache
     from vllm.v1.worker.gpu import attn_utils
 
@@ -1003,6 +1004,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
             physical_bytes=0,
             commit=lambda num_blocks, defragment, shrink: None,
             committed_views=lambda config, layout, sizes: {"device": new_device},
+            committed_memory=lambda memory: memory,
         ),
         kv_cache_config=SimpleNamespace(
             num_blocks=4,
@@ -1025,12 +1027,15 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
         speculator=None,
         device=torch.device("cpu"),
         output_copy_stream=None,
-        kv_caches_by_layer={
-            "host": host,
-            "host_reader": host,
-            "device": old_device,
-            "device_reader": old_device,
-        },
+        kv_caches_by_layer=KVCaches(
+            {
+                "host": host,
+                "host_reader": host,
+                "device": old_device,
+                "device_reader": old_device,
+            },
+            KVMemory((), (), KVCachePlacement(segments=(), layers={}), ()),
+        ),
     )
 
     extensible_kv_cache.extend_kv_cache(

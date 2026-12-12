@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import defaultdict
-from dataclasses import replace
+from collections import Counter, defaultdict
 
 import torch
 
@@ -20,8 +19,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheRegion,
+    KVCaches,
     MambaSpec,
-    group_kernel_blocks,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
@@ -76,132 +76,79 @@ class OffloadingConnectorWorker:
         self.worker = self.spec.get_worker(kv_caches)
         self.worker.start_deferred_setup()
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCaches):
         kv_cache_config = self.kv_cache_config
+        memory = kv_caches.memory
         selected_group_ids = get_offloading_group_ids(kv_cache_config)
-        selected_groups = tuple(
-            kv_cache_config.kv_cache_groups[group_id] for group_id in selected_group_ids
-        )
         mappings = derive_canonical_mappings(
             self.vllm_config, kv_cache_config, kv_caches
         )
 
-        # layer_name -> (num_blocks, page_size_bytes) tensor
+        # layer_name -> each region of its page, as a (num_blocks, bytes) tensor
         tensors_per_block: dict[str, tuple[torch.Tensor, ...]] = {}
-        # layer_name -> size of (un-padded) page in bytes
+        # layer_name -> size of the (un-padded) page in bytes, per region
         unpadded_page_size_bytes: dict[str, int] = {}
-        # layer_name -> size of page in bytes
-        page_size_bytes: dict[str, int] = {}
-        for kv_cache_group in selected_groups:
+        for group_id in selected_group_ids:
+            kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
             assert not kv_cache_group.host_resident
-            num_blocks = kv_cache_config.num_blocks
-            per_layer_specs = kv_cache_group.kv_cache_specs
-            for layer_name, layer_kv_cache_spec in per_layer_specs.items():
-                ref = group_kernel_blocks(kv_caches[layer_name], num_blocks)
-                page = layer_kv_cache_spec.page_size_bytes
+            split = memory.kernel_block_sizes[group_id] != kv_cache_group.block_size
+            for layer_name, spec in kv_cache_group.kv_cache_specs.items():
+                if not isinstance(spec, (AttentionSpec, MambaSpec)):
+                    raise NotImplementedError
+                unpadded = spec.unpadded_page_size_bytes
                 # A padded page split into kernel blocks spreads its padding
                 # over them, but offloading copies the payload from page start.
-                if (
-                    isinstance(layer_kv_cache_spec, AttentionSpec)
-                    and page > layer_kv_cache_spec.unpadded_page_size_bytes
-                    and kv_caches[layer_name].shape[0] != num_blocks
-                ):
+                if split and spec.page_size_bytes > unpadded:
                     raise NotImplementedError(
                         "KV offloading does not support padded KV pages split "
                         f"into kernel blocks (layer {layer_name}). Use an "
                         "attention backend that takes the full block size."
                     )
-                elem_size = ref.element_size()
-                byte_offset = ref.storage_offset() * elem_size
-                # Packed layouts (e.g. DSv4) interleave layers per block, so the
-                # attention tensor's stride(0) (the manager-block stride) exceeds
-                # page_size_bytes; other layouts have stride(0) == page_size_bytes.
-                block_stride_bytes = (
-                    ref.stride(0) * elem_size
-                    if isinstance(layer_kv_cache_spec, AttentionSpec)
-                    else page
-                )
-                # LHBNC keeps the head dim outside the block dim, so a block is
-                # contiguous only within a head: register one tensor per head.
-                num_heads = 1
-                head_stride_bytes = 0
-                if block_stride_bytes < page:
-                    num_heads = kv_caches[layer_name].shape[1]
-                    head_stride_bytes = kv_caches[layer_name].stride(1) * elem_size
-                    assert block_stride_bytes * num_heads == page
+                regions = memory.placement.layers[layer_name]
                 tensors_per_block[layer_name] = tuple(
-                    torch.tensor([], dtype=torch.int8, device=ref.device).set_(
-                        ref.untyped_storage(),
-                        byte_offset + head * head_stride_bytes,
-                        (num_blocks, page // num_heads),
-                        (block_stride_bytes, 1),
+                    memory.region_view(
+                        region, kv_cache_config.pool_num_blocks(region.pool)
                     )
-                    for head in range(num_heads)
+                    for region in regions
                 )
-                page_size_bytes[layer_name] = page // num_heads
+                unpadded_page_size_bytes[layer_name] = unpadded // len(regions)
 
-                if isinstance(layer_kv_cache_spec, AttentionSpec):
-                    unpadded_page_size_bytes[layer_name] = (
-                        layer_kv_cache_spec.unpadded_page_size_bytes // num_heads
-                    )
-                elif isinstance(layer_kv_cache_spec, MambaSpec):
-                    unpadded_page_size_bytes[layer_name] = replace(
-                        layer_kv_cache_spec, page_size_padded=None
-                    ).page_size_bytes
-                else:
-                    raise NotImplementedError
-
-        # Packed layouts (e.g. DSv4) interleave all layers within each manager
-        # block: a layer view's block stride exceeds its page size. Offload the
-        # whole packed block as a single transfer region.
-        packed_layer_name = next(
-            (
-                layer_name
-                for layer_name, tensors in tensors_per_block.items()
-                if tensors[0].stride(0) != tensors[0].shape[1]
-            ),
+        # Packed layouts (e.g. DSv4) place several layers' pages in each block
+        # slot of a segment. Offload the whole slot as a single transfer region.
+        pages = {r for n in tensors_per_block for r in memory.placement.layers[n]}
+        regions_per_segment = Counter(map(memory.placement.segment_of, pages))
+        packed_segment = next(
+            (segment for segment, count in regions_per_segment.items() if count > 1),
             None,
         )
         if (
-            packed_layer_name is not None
+            packed_segment is not None
             and kv_cache_config.hisparse_host_num_blocks is None
         ):
-            (tensor,) = tensors_per_block[packed_layer_name]
-            num_blocks = tensor.shape[0]
-            block_stride = tensor.stride(0)
-            packed_tensor = tensor.as_strided(
-                (num_blocks, block_stride),
-                (block_stride, 1),
-                storage_offset=0,
+            stride = packed_segment.block_stride
+            packed = memory.region_view(
+                packed_segment, kv_cache_config.pool_num_blocks(packed_segment.pool)
             )
             self._init_worker(
                 CanonicalKVCaches(
-                    [CanonicalKVCacheTensor(packed_tensor, block_stride)],
-                    [[CanonicalKVCacheRef(0, block_stride)] for _ in selected_groups],
+                    [CanonicalKVCacheTensor(packed, stride)],
+                    [[CanonicalKVCacheRef(0, stride)] for _ in selected_group_ids],
                 )
             )
             return
 
         block_tensors: list[CanonicalKVCacheTensor] = []
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
-        # Layers that alias the same bytes (cache groups overlay each other) share
-        # one transfer region: exactly the views with equal address and strides.
-        aliased_layers: dict[tuple[int, tuple[int, ...]], list[str]] = defaultdict(list)
-        for layer_name, layer_tensors in tensors_per_block.items():
-            view = layer_tensors[0]
-            aliased_layers[(view.data_ptr(), view.stride())].append(layer_name)
+        # Layers that alias the same bytes (cache groups overlay each other) have
+        # equal regions and share one transfer region.
+        aliased_layers: dict[tuple[KVCacheRegion, ...], list[str]] = defaultdict(list)
+        for layer_name in tensors_per_block:
+            aliased_layers[memory.placement.layers[layer_name]].append(layer_name)
 
         for tensor_layer_names in aliased_layers.values():
-            assert len({len(tensors_per_block[n]) for n in tensor_layer_names}) == 1
-
             first_layer_name = tensor_layer_names[0]
             for tensor in tensors_per_block[first_layer_name]:
-                block_tensors.append(
-                    CanonicalKVCacheTensor(
-                        tensor=tensor,
-                        page_size_bytes=page_size_bytes[first_layer_name],
-                    )
-                )
+                block_tensors.append(CanonicalKVCacheTensor(tensor, tensor.shape[1]))
 
                 curr_tensor_idx = len(block_tensors) - 1
                 for layer_name in tensor_layer_names:
@@ -224,9 +171,9 @@ class OffloadingConnectorWorker:
                     )
 
         group_data_refs: list[list[CanonicalKVCacheRef]] = []
-        for kv_cache_group in selected_groups:
+        for group_id in selected_group_ids:
             group_refs: list[CanonicalKVCacheRef] = []
-            for layer_name in kv_cache_group.layer_names:
+            for layer_name in kv_cache_config.kv_cache_groups[group_id].layer_names:
                 group_refs += block_data_refs[layer_name]
             group_data_refs.append(group_refs)
 

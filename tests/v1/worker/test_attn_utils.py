@@ -1154,21 +1154,25 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
         ],
     )
     host_buffers: list[torch.Tensor] = []
+    host_pool = SimpleNamespace(registered=None)
 
     def host_allocator(size: int) -> torch.Tensor:
-        host_buffers.append(torch.zeros(size, dtype=torch.int8))
+        # The registered range starts at the backing and may extend past it.
+        host_pool.registered = torch.zeros(size + page, dtype=torch.int8)
+        host_buffers.append(host_pool.registered[:size])
         return host_buffers[-1]
 
+    host_pool.allocate = host_allocator
     caches = allocate_hisparse_kv_caches(
-        config,
-        torch.device("cpu"),
-        KVCacheLayout.LBHNC,
-        [2, 2, 2],
-        SimpleNamespace(allocate=host_allocator),
+        config, torch.device("cpu"), KVCacheLayout.LBHNC, [2, 2, 2], host_pool
     )
     assert len(config.kv_cache_tensors) == 3
 
     assert [buf.numel() for buf in host_buffers] == [3 * page]
+    # Transports register the host pool's own range, not the views' bytes.
+    (host_range,) = caches.memory.registration_ranges[1]
+    assert host_range is host_pool.registered
+    assert caches.memory.allocations[1] is host_buffers[0]
     assert caches["source"].shape[0] == 3
     assert (
         caches["source"].untyped_storage().data_ptr()

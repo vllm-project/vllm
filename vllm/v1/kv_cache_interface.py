@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
 from functools import cached_property
+from itertools import product
 from math import prod
 from typing import TYPE_CHECKING, NamedTuple, Self
 
@@ -1109,3 +1110,160 @@ class KVCacheConfig:
                 if isinstance(spec, AttentionSpec)
             )
         return len(kv_cache_precisions) > 1
+
+
+def layer_spec_for_tensor(
+    kv_cache_config: KVCacheConfig, tensor: KVCacheTensor
+) -> tuple[int, KVCacheSpec]:
+    """Cache group index and per-layer spec of the layers tensor places."""
+    layer_name = tensor.layers[0]
+    group_id, group = next(
+        (group_id, group)
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        if layer_name in group.layer_names
+    )
+    return group_id, group.kv_cache_specs[layer_name]
+
+
+class KVCacheRegion(NamedTuple):
+    """`length` bytes at `offset + b * block_stride` in the allocation of block
+    pool `pool`, for each block `b` of the pool. `length` is at most
+    `block_stride`."""
+
+    pool: int
+    offset: int
+    block_stride: int
+    length: int
+
+
+@dataclass(frozen=True)
+class KVCachePlacement:
+    """Where the blocks of a worker's KV cache are in its block pools'
+    allocations, by the block IDs the scheduler allocates."""
+
+    segments: tuple[KVCacheRegion, ...]
+    """The allocations as runs of whole block slots (`length == block_stride`),
+    by pool and offset. A segment holds every block of its pool once, and each
+    layer region lies in one segment's slots."""
+
+    layers: dict[str, tuple[KVCacheRegion, ...]]
+    """Each layer's page, as one region per gapless byte run: one unless the
+    layout puts its heads apart (LHBNC, BHLNC). A padded page is one run,
+    padding included. Layers sharing another layer's KV cache are absent."""
+
+    def segment_of(self, region: KVCacheRegion) -> KVCacheRegion:
+        """The segment whose block slots hold `region`."""
+        return next(
+            segment
+            for segment in self.segments
+            if segment.pool == region.pool
+            and segment.block_stride == region.block_stride
+            and 0 <= region.offset - segment.offset < segment.block_stride
+        )
+
+
+def get_kv_cache_placement(
+    kv_cache_config: KVCacheConfig, layout: KVCacheLayout
+) -> KVCachePlacement:
+    """The placement of `kv_cache_config`'s tensors in memory allocated for its
+    block counts, from the strides that `create_kv_cache_views` views them with."""
+    segments: set[KVCacheRegion] = set()
+    layers: dict[str, tuple[KVCacheRegion, ...]] = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+        pool = kv_cache_config.block_pool_ids[group_id]
+        num_blocks = kv_cache_config.num_blocks_of(tensor)
+        runs = _page_runs(spec, num_blocks, layout, tensor)
+        stride = tensor.block_stride
+        # Block-outermost tensors place their layers inside the slots of one
+        # segment from the allocation's start; otherwise each run of a layer
+        # starts a segment of its own.
+        in_block = stride > tensor.layer_stride
+        for layer_idx, layer_name in enumerate(tensor.layers):
+            start = tensor.offset + layer_idx * tensor.layer_stride
+            layers[layer_name] = regions = tuple(
+                KVCacheRegion(pool, start + offset, stride, length)
+                for offset, length in runs
+            )
+            segments.update(
+                region._replace(offset=0 if in_block else region.offset, length=stride)
+                for region in regions
+            )
+    return KVCachePlacement(tuple(sorted(segments)), layers)
+
+
+def _page_runs(
+    spec: KVCacheSpec, num_blocks: int, layout: KVCacheLayout, tensor: KVCacheTensor
+) -> list[tuple[int, int]]:
+    """(Offset, length) of each gapless byte run of a layer's page within its
+    block slot, from the start of its block 0."""
+    if not spec.has_layer_views:
+        return [(0, spec.page_size_bytes)]
+    _, _, *page_strides = compute_layout_strides(
+        spec,
+        num_blocks,
+        len(tensor.layers),
+        layout,
+        fixed_strides=(tensor.layer_stride, tensor.block_stride, None, None, None),
+    )
+    page_shape = compute_layer_kv_cache_shape_bytes(spec, num_blocks)[1:]
+    run_length, outer_offsets = 1, []
+    for stride, size in sorted(zip(page_strides, page_shape)):
+        if size == 1:
+            continue
+        if stride == run_length and run_length * size <= tensor.block_stride:
+            run_length *= size
+        else:
+            outer_offsets.append(range(0, size * stride, stride))
+    if not outer_offsets:
+        return [(0, spec.page_size_bytes)]
+    return sorted((sum(offsets), run_length) for offsets in product(*outer_offsets))
+
+
+@dataclass(frozen=True, eq=False)
+class KVMemory:
+    """The memory a worker's KV cache is in, and where each layer's pages are
+    in it. Its addresses stay fixed until shutdown, across sleep and wake-up."""
+
+    allocations: tuple[torch.Tensor, ...]
+    """Each block pool's allocation, by pool ID: the bytes that placement
+    offsets start from."""
+
+    registration_ranges: tuple[tuple[torch.Tensor, ...], ...]
+    """Each block pool's separately backed byte ranges, by pool ID: what a
+    transport registers, one memory region each. Each of the pool's segments
+    lies in one range."""
+
+    placement: KVCachePlacement
+
+    kernel_block_sizes: tuple[int, ...]
+    """Tokens per kernel block of each cache group: a page of the group splits
+    into `block_size // kernel_block_size` equal kernel pages."""
+
+    def address(self, region: KVCacheRegion) -> int:
+        """The address of block 0's bytes of `region`."""
+        return self.allocations[region.pool].data_ptr() + region.offset
+
+    def region_view(self, region: KVCacheRegion, num_blocks: int) -> torch.Tensor:
+        """The first `num_blocks` blocks of `region` as a `[num_blocks, length]`
+        int8 tensor."""
+        allocation = self.allocations[region.pool].view(torch.int8)
+        return allocation.as_strided(
+            (num_blocks, region.length),
+            (region.block_stride, 1),
+            allocation.storage_offset() + region.offset,
+        )
+
+
+class KVCaches(dict[str, torch.Tensor]):
+    """A worker's per-layer `[B, H, N, C]` KV cache views by layer name, and the
+    memory they view."""
+
+    def __init__(self, views: Mapping[str, torch.Tensor], memory: KVMemory):
+        super().__init__(views)
+        self.memory = memory
+
+    def clear(self) -> None:
+        """Drop the views and the memory they view."""
+        super().clear()
+        self.memory = replace(self.memory, allocations=(), registration_ranges=())

@@ -17,7 +17,7 @@ from collections import defaultdict
 from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import msgspec
@@ -27,10 +27,10 @@ import ray
 import torch
 from transformers import DeepseekV2Config
 
-from tests.v1.attention.utils import dense_kv_cache_views
-from tests.v1.core.utils import new_kv_cache_group, uniform_spec
+from tests.v1.core.utils import element_byte_addrs, new_kv_cache_group, uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
+    allocate_kv_caches,
     make_kv_cache_group,
 )
 from tests.v1.spec_decode.utils import fake_speculative_config
@@ -484,29 +484,12 @@ def test_kv_transfer_handshake(dist_init):
                 ),
             )
         ]
-        kv_cache_config = KVCacheConfig(
-            num_blocks=2, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+        kv_cache_config, kv_caches = allocate_kv_caches(
+            vllm_config, kv_cache_groups, num_blocks=2, device="cpu"
         )
         prefill_connector = NixlConnector(
             vllm_config, KVConnectorRole.WORKER, kv_cache_config
         )
-        kv_cache_spec = cast(
-            AttentionSpec, uniform_spec(kv_cache_config.kv_cache_groups[0])
-        )
-        raw = torch.zeros(
-            kv_cache_spec.page_size_bytes * kv_cache_config.num_blocks * 3,
-            dtype=torch.int8,
-        )
-        caches = dense_kv_cache_views(
-            raw,
-            kv_cache_spec,
-            kv_cache_config.num_blocks,
-            num_layers=3,
-            layout=KVCacheLayout.BLHNC,
-        )
-        kv_caches = {
-            f"layer{layer_idx}": cache for layer_idx, cache in enumerate(caches)
-        }
         prefill_connector.register_kv_caches(kv_caches)
 
         # Simulate EngineCore initialization that would gather connector
@@ -2754,19 +2737,6 @@ def test_hisparse_shared_host_pool_dram_reader_per_node(nnodes):
     assert dram_readers == list(range(0, tp_size, tp_size // nnodes))
 
 
-def element_byte_addrs(view: torch.Tensor) -> list[int]:
-    """Absolute byte addresses of every element of a (possibly strided) view."""
-    offsets = torch.zeros(view.shape, dtype=torch.int64)
-    for dim, (size, stride) in enumerate(zip(view.shape, view.stride())):
-        shape = [1] * view.ndim
-        shape[dim] = size
-        offsets = offsets + torch.arange(size, dtype=torch.int64).view(shape) * stride
-    esize = view.element_size()
-    byte_offsets = (offsets.flatten() * esize).tolist()
-    base = view.data_ptr()
-    return [base + offset + i for offset in byte_offsets for i in range(esize)]
-
-
 @pytest.mark.parametrize(
     "attn_backend",
     [
@@ -2840,14 +2810,10 @@ def test_register_kv_caches(
             if separate_kv_head_groups
             else None,
         )
-        kv_cache_config = KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["layer0", "layer1", "layer2", "layer3"], kv_cache_spec
-                )
-            ],
+        kv_cache_config, kv_caches = allocate_kv_caches(
+            vllm_config,
+            [KVCacheGroupSpec(["layer0", "layer1", "layer2", "layer3"], kv_cache_spec)],
+            num_blocks,
         )
         # Create connector
         connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
@@ -2868,49 +2834,14 @@ def test_register_kv_caches(
         # Reassure the shutdown() check that the thread is terminated
         mock_thread.return_value.is_alive.return_value = False
 
-        raw0 = torch.zeros(
-            kv_cache_spec.page_size_bytes * kv_cache_config.num_blocks * 2,
-            dtype=torch.int8,
-            device=current_platform.device_type,
-        )
-        raw1 = torch.zeros(
-            kv_cache_spec.page_size_bytes * kv_cache_config.num_blocks,
-            dtype=torch.int8,
-            device=current_platform.device_type,
-        )
-        tensor0, tensor1 = dense_kv_cache_views(
-            raw0,
-            kv_cache_spec,
-            kv_cache_config.num_blocks,
-            num_layers=2,
-            layout=KVCacheLayout[layout],
-        )
-        (tensor2,) = dense_kv_cache_views(
-            raw1,
-            kv_cache_spec,
-            kv_cache_config.num_blocks,
-            num_layers=1,
-            layout=KVCacheLayout[layout],
-        )
-        kv_caches = {
-            "layer0": tensor0,
-            "layer1": tensor1,
-            "layer2": tensor2,
-            "layer3": tensor0,
-        }
-
-        # Execute register_kv_caches
         connector.register_kv_caches(kv_caches)
 
-        # Verify get_reg_descs was called with caches_data
+        # The worker registers the one allocation, whole.
         assert mock_wrapper_instance.get_reg_descs.called
         caches_data, _ = mock_wrapper_instance.get_reg_descs.call_args[0]
-        assert len(caches_data) == 2
-
-        for cache_entry, raw in zip(caches_data, (raw0, raw1)):
-            base_addr, size, _tp_rank, _ = cache_entry
-            assert size == raw.nbytes
-            assert base_addr == raw.data_ptr()
+        ((base_addr, size, _tp_rank, _),) = caches_data
+        (allocation,) = kv_caches.memory.allocations
+        assert (base_addr, size) == (allocation.data_ptr(), allocation.nbytes)
 
         # Every contiguous byte run a block of each region holds, expanded to
         # per-block windows for the layout-blind checks below.
@@ -2923,7 +2854,7 @@ def test_register_kv_caches(
         # require every descriptor window to hold bytes of a single block and
         # the windows of block b to cover exactly block b's bytes.
         owner: dict[int, int] = {}
-        for cache in (tensor0, tensor1, tensor2):
+        for cache in kv_caches.values():
             for blk in range(num_blocks):
                 for addr in element_byte_addrs(cache[blk]):
                     assert owner.setdefault(addr, blk) == blk
@@ -2945,7 +2876,7 @@ def test_register_kv_caches(
             connector.connector_worker.engine_id
         ][0]
         if layout == "BLHNC":
-            assert len(base_addrs) == 3
+            assert len(base_addrs) == len(kv_caches)
         assert set(base_addrs) <= {
             start for start, _len, _tp in blocks_data if owner[start] == 0
         }
@@ -3015,17 +2946,17 @@ def test_register_block_outermost_dsv4_mla_cache_one_region_per_layer(
             [f"group{group_idx}.layer{idx}" for idx in range(num_layers)]
             for group_idx, (_, num_layers) in enumerate(groups)
         ]
-        kv_cache_config = KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(layer_names, layer)
-                for layer_names, (layer, _) in zip(group_layers, groups)
-            ],
-        )
         vllm_config = create_vllm_config(attention_backend="TRITON_ATTN")
         vllm_config.cache_config.block_size = 256
         vllm_config.cache_config.kv_cache_layout = "BLHNC"
+        kv_cache_config, kv_caches = allocate_kv_caches(
+            vllm_config,
+            [
+                make_kv_cache_group(layer_names, layer)
+                for layer_names, (layer, _) in zip(group_layers, groups)
+            ],
+            num_blocks,
+        )
         connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
@@ -3045,17 +2976,8 @@ def test_register_block_outermost_dsv4_mla_cache_one_region_per_layer(
             len(layer_names) * spec.page_size_bytes
             for layer_names, spec in zip(group_layers, specs)
         }
-        raw = torch.zeros(
-            packed_block_len * num_blocks,
-            dtype=torch.int8,
-            device=current_platform.device_type,
-        )
-        kv_caches: dict[str, torch.Tensor] = {}
-        for layer_names, spec in zip(group_layers, specs):
-            views = dense_kv_cache_views(
-                raw, spec, num_blocks, len(layer_names), KVCacheLayout.BLHNC
-            )
-            kv_caches.update(zip(layer_names, views))
+        (segment,) = kv_caches.memory.placement.segments
+        assert segment.block_stride == packed_block_len
         connector.register_kv_caches(kv_caches)
 
         # Each layer is a region of its own pages, whichever groups alias them.
@@ -3230,18 +3152,12 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     spec = AttentionSpec(
         block_size=block_size, num_kv_heads=4, head_size=16, dtype=torch.float16
     )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=2,
-        kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(["layer0"], spec)],
-    )
-    raw = torch.zeros(spec.page_size_bytes * 2, dtype=torch.int8)
-    (cache,) = dense_kv_cache_views(
-        raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
+    kv_cache_config, kv_caches = allocate_kv_caches(
+        vllm_config, [KVCacheGroupSpec(["layer0"], spec)], num_blocks=2, device="cpu"
     )
     with set_current_vllm_config(vllm_config):
         connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
-        connector.register_kv_caches({"layer0": cache})
+        connector.register_kv_caches(kv_caches)
     worker = connector.connector_worker
     assert worker is not None
     nixl = worker.nixl_wrapper = MagicMock(wraps=worker.nixl_wrapper)
@@ -3283,18 +3199,12 @@ def test_checkpoint_restore_creates_the_agent_under_a_new_engine_id(
     spec = AttentionSpec(
         block_size=block_size, num_kv_heads=4, head_size=16, dtype=torch.float16
     )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=2,
-        kv_cache_tensors=[],
-        kv_cache_groups=[new_kv_cache_group(["layer0"], spec)],
-    )
-    raw = torch.zeros(spec.page_size_bytes * 2, dtype=torch.int8)
-    (cache,) = dense_kv_cache_views(
-        raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
+    kv_cache_config, kv_caches = allocate_kv_caches(
+        vllm_config, [new_kv_cache_group(["layer0"], spec)], num_blocks=2, device="cpu"
     )
     with set_current_vllm_config(vllm_config):
         connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
-        connector.register_kv_caches({"layer0": cache})
+        connector.register_kv_caches(kv_caches)
     worker = connector.connector_worker
     assert worker is not None
     assert bool(worker._registered_descs) != prepare_on_startup
@@ -5143,29 +5053,17 @@ def test_compatibility_hash_validation(
             "enforce_handshake_compat": enforce_handshake_compat
         },
     )
-    kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=2)
+    kv_cache_config, kv_caches = allocate_kv_caches(
+        local_vllm_config,
+        make_kv_cache_config(block_size=block_size).kv_cache_groups,
+        num_blocks=2,
+        device="cpu",
+    )
     decode_connector = NixlConnector(
         local_vllm_config, KVConnectorRole.WORKER, kv_cache_config
     )
     decode_worker = decode_connector.connector_worker
     assert decode_worker is not None
-    kv_cache_spec = cast(
-        AttentionSpec, uniform_spec(kv_cache_config.kv_cache_groups[0])
-    )
-    shape = compute_layer_kv_cache_shape_bytes(
-        kv_cache_spec, kv_cache_config.num_blocks
-    )
-    shared_tensor = torch.zeros(*shape, dtype=torch.int8).view(kv_cache_spec.dtype)
-    unique_tensor = torch.zeros(*shape, dtype=torch.int8).view(kv_cache_spec.dtype)
-    # Build kv_caches from the actual layer names in kv_cache_config so that
-    # _layer_specs lookups in register_kv_caches always find a matching key.
-    layer_names = [
-        name for group in kv_cache_config.kv_cache_groups for name in group.layer_names
-    ]
-    kv_caches = {
-        name: shared_tensor if i % 2 == 0 else unique_tensor
-        for i, name in enumerate(layer_names)
-    }
     decode_connector.register_kv_caches(kv_caches)
 
     remote_config_params: dict[str, Any] = {
@@ -5377,21 +5275,15 @@ def test_mla_broadcast_notif_uses_remote_request_id(
         head_size=vllm_config.model_config.get_head_size(),
         dtype=vllm_config.model_config.dtype,
     )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=16,
-        kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+    kv_cache_config, kv_caches = allocate_kv_caches(
+        vllm_config, [make_kv_cache_group(["layer0"], spec)], num_blocks=16
     )
     with contextlib.ExitStack() as cleanup:
         if current_platform.is_cpu() and sys.platform == "linux":
             cleanup.callback(os.sched_setaffinity, 0, os.sched_getaffinity(0))
         worker = NixlConnectorWorker(vllm_config, "decode_engine", kv_cache_config)
         cleanup.callback(worker.shutdown)
-        shape = compute_layer_kv_cache_shape_bytes(spec, kv_cache_config.num_blocks)
-        cache = torch.zeros(
-            *shape, dtype=torch.int8, device=current_platform.device_type
-        ).view(spec.dtype)
-        worker.register_kv_caches({"layer0": cache})
+        worker.register_kv_caches(kv_caches)
         assert worker.use_mla
         assert worker.transfer_topo is not None and worker.transfer_topo.is_mla
         assert worker.world_size == decode_tp_size

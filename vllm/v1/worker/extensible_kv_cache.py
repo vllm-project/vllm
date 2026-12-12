@@ -45,13 +45,17 @@ from vllm.utils.vmm_driver import (
 from vllm.v1.hisparse.binding import rebind_hisparse_device_caches
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCaches,
     KVCacheTensor,
+    KVMemory,
     create_kv_cache_views,
+    get_kv_cache_placement,
+    layer_spec_for_tensor,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
-from vllm.v1.worker.utils import layer_kernel_block_size, layer_spec_for_tensor
+from vllm.v1.worker.utils import layer_kernel_block_size
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -118,7 +122,9 @@ class ExtensibleKVCache:
         if self.capacity_blocks <= 0:
             raise ValueError(f"Invalid KV cache capacity {self.capacity_blocks}.")
         self._is_block_outermost = layout.is_block_outermost
-        self.segment_offsets, self.segment_strides = self._segments(tensors, layout)
+        self.segment_offsets, self.segment_strides = self._segments(
+            kv_cache_config, layout
+        )
         self.bytes_per_block = sum(self.segment_strides)
         self.num_committed_blocks = 0
         # Memory to keep free while committing before the final sizing, e.g.
@@ -145,53 +151,23 @@ class ExtensibleKVCache:
         )
 
     def _segments(
-        self, tensors: list[KVCacheTensor], layout: KVCacheLayout
+        self, kv_cache_config: KVCacheConfig, layout: KVCacheLayout
     ) -> tuple[list[int], list[int]]:
-        """Segment offsets and block strides covering the allocation.
-
-        Block-compact layer-outermost layouts give each layer a num_blocks-block
-        region, which may be padded apart. Otherwise the segments are implied by
-        the one block stride.
-        """
-        if not layout.is_block_compact or layout.is_block_outermost:
-            block_strides = {tensor.block_stride for tensor in tensors}
-            if len(block_strides) != 1:
-                raise ValueError(
-                    "KV cache tensors with different block strides need a "
-                    "block-compact layer-outermost layout for the extensible KV "
-                    "cache."
-                )
-            stride = block_strides.pop()
-            segment_bytes = self.capacity_blocks * stride
-            if self.size % segment_bytes != 0:
-                raise ValueError(
-                    f"KV cache allocation of {self.size} bytes is not a whole "
-                    f"number of {self.capacity_blocks}-block segments."
-                )
-            num_segments = self.size // segment_bytes
-            return [i * segment_bytes for i in range(num_segments)], [
-                stride
-            ] * num_segments
-        segments: dict[int, int] = {}
-        for tensor in tensors:
-            for layer_idx in range(len(tensor.layers)):
-                offset = tensor.offset + layer_idx * tensor.layer_stride
-                stride = segments.setdefault(offset, tensor.block_stride)
-                if stride != tensor.block_stride:
-                    raise ValueError(
-                        f"KV cache tensors alias offset {offset} with different "
-                        "block strides."
-                    )
-        offsets = sorted(segments)
-        strides = [segments[offset] for offset in offsets]
-        end = offsets[0]
-        for offset, stride in zip(offsets, strides):
-            if offset < end:
-                raise ValueError("KV cache tensors overlap.")
-            end = offset + self.capacity_blocks * stride
-        if offsets[0] != 0 or end > self.size:
-            raise ValueError("KV cache tensors do not tile the allocation.")
-        return offsets, strides
+        """Offsets and block strides of the device pool's segments, which must
+        tile the allocation, possibly padded apart."""
+        segments = [
+            segment
+            for segment in get_kv_cache_placement(kv_cache_config, layout).segments
+            if segment.pool == 0
+        ]
+        end = 0
+        for segment in segments:
+            if segment.offset < end:
+                raise ValueError("KV cache segments overlap.")
+            end = segment.offset + self.capacity_blocks * segment.block_stride
+        if segments[0].offset != 0 or end > self.size:
+            raise ValueError("KV cache segments do not tile the allocation.")
+        return [s.offset for s in segments], [s.block_stride for s in segments]
 
     @property
     def min_committed_blocks(self) -> int:
@@ -277,6 +253,15 @@ class ExtensibleKVCache:
                 )
                 kv_caches[layer_name] = view
         return kv_caches
+
+    def committed_memory(self, memory: KVMemory) -> KVMemory:
+        """`memory`, whose device pool `allocate` returned, once committed:
+        each segment's committed bytes back the device pool."""
+        segments = map(self.buffer.segment_view, range(self.buffer.num_segments))
+        return replace(
+            memory,
+            registration_ranges=(tuple(segments), *memory.registration_ranges[1:]),
+        )
 
     def record_transient_peak(self) -> dict[str, Any]:
         """Fold the allocated transient since peak tracking last restarted
@@ -547,14 +532,13 @@ def extend_kv_cache(
     """
     kv_cache = runner.extensible_kv_cache
     assert kv_cache is not None
+    layout = runner.cache_config.get_resolved_kv_cache_layout()
     kv_cache_config = copy.copy(kv_cache_config)
     kv_cache_config.num_blocks = num_blocks
     # Connectors that derive geometry from the config must see the committed
     # storages the rebuilt views will have.
     kv_cache_config.kv_cache_tensors = kv_cache.committed_kv_cache_tensors(
-        kv_cache_config,
-        runner.cache_config.get_resolved_kv_cache_layout(),
-        num_blocks,
+        kv_cache_config, layout, num_blocks
     )
     ensure_kv_transfer_initialized(runner.vllm_config, kv_cache_config)
     # Config resolution rejects `custom_mem_pool`; a connector that wants the
@@ -588,11 +572,11 @@ def extend_kv_cache(
         kv_cache.physical_bytes / (1 << 30),
     )
     forward_context = runner.compilation_config.static_forward_context
+    memory = kv_cache.committed_memory(runner.kv_caches_by_layer.memory)
     committed = kv_cache.committed_views(
-        runner.kv_cache_config,
-        runner.cache_config.get_resolved_kv_cache_layout(),
-        runner.kernel_block_sizes,
+        runner.kv_cache_config, layout, runner.kernel_block_sizes
     )
+    views: dict[str, torch.Tensor] = runner.kv_caches_by_layer
     if committed is not None:
         if runner.vllm_config.attention_config.hisparse_config is not None:
             rebind_hisparse_device_caches(
@@ -618,18 +602,17 @@ def extend_kv_cache(
             for name, layer in forward_context.items()
             if name not in host_resident_layers
         }
-        runner.kv_caches_by_layer = bind_kv_caches(
-            runner.kv_caches_by_layer | committed,
+        views = bind_kv_caches(
+            views | committed,
             layers_to_rebind,
             runner.kv_cache_config,
             runner.vllm_config,
             attn_groups,
         )
         runner.kv_caches = [
-            cache
-            for cache in runner.kv_caches_by_layer.values()
-            if cache.device == runner.device
+            cache for cache in views.values() if cache.device == runner.device
         ]
+    runner.kv_caches_by_layer = KVCaches(views, memory)
     runner.kv_connector = get_kv_connector(
         runner.vllm_config,
         runner.kv_cache_config,

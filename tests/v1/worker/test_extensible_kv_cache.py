@@ -3,12 +3,18 @@
 
 import copy
 import functools
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from tests.v1.core.utils import full_layer, new_kv_cache_group
+from tests.v1.core.utils import (
+    element_byte_addrs,
+    full_layer,
+    new_kv_cache_group,
+    region_bytes,
+)
 from vllm.config import ModelConfig, VllmConfig
 from vllm.device_allocator.alloc_conf import expandable_segments_enabled
 from vllm.platforms import current_platform
@@ -117,6 +123,41 @@ def test_views_stay_valid_across_commits(vmm, layout):
         # Grow-only and clamped to capacity.
         kv_cache.commit(NUM_BLOCKS + 5)
         assert kv_cache.num_committed_blocks == NUM_BLOCKS
+    finally:
+        kv_cache.free()
+
+
+@requires_vmm_device
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LHBNC])
+def test_committed_memory_backs_the_device_pool_with_committed_segments(vmm, layout):
+    """Connectors register each segment's committed bytes rather than the
+    reservation, and every other pool's own registration range. The regions
+    still hold the bytes the views address, also where a layer's heads are a
+    capacity of blocks apart (LHBNC)."""
+    config, _ = _make_config(layout)
+    device = DEVICE
+    kv_cache = ExtensibleKVCache(config, device, layout)
+    try:
+        kv_caches = allocate_kv_cache(
+            config, device, layout, allocate=kv_cache.allocate
+        )
+        kv_cache.commit(2)
+        host = torch.empty(64, dtype=torch.int8)
+        memory = replace(
+            kv_caches.memory,
+            allocations=(*kv_caches.memory.allocations, host[:32]),
+            registration_ranges=(*kv_caches.memory.registration_ranges, (host,)),
+        )
+        committed = kv_cache.committed_memory(memory)
+        segments, (host_range,) = committed.registration_ranges
+        assert host_range is host
+        base = memory.allocations[0].data_ptr()
+        assert [s.data_ptr() - base for s in segments] == kv_cache.segment_offsets
+        assert [s.nbytes for s in segments] == [2 * n for n in kv_cache.segment_strides]
+        for name, regions in committed.placement.layers.items():
+            for block in range(2):
+                viewed = set(element_byte_addrs(kv_caches[name][block]))
+                assert region_bytes(committed, regions, block) == viewed
     finally:
         kv_cache.free()
 

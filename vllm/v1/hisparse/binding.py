@@ -38,11 +38,13 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCaches,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
     create_kv_cache_views,
+    get_kv_cache_placement,
 )
 from vllm.v1.worker.utils import allocate_kv_cache, select_common_block_size
 
@@ -177,7 +179,7 @@ def allocate_hisparse_kv_caches(
     kernel_block_sizes: list[int],
     host_pool: HiSparseHostPool,
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, torch.Tensor]:
+) -> KVCaches:
     """Allocate the host pool separately from the shared device backing."""
     device_config = copy(kv_cache_config)
     device_config.kv_cache_tensors = [
@@ -206,6 +208,15 @@ def allocate_hisparse_kv_caches(
             kernel_block_size=kernel_block_sizes[host_group_id],
         )
         kv_caches.update(zip(tensor.layers, views))
+    (device_allocation,) = kv_caches.memory.allocations
+    (device_ranges,) = kv_caches.memory.registration_ranges
+    assert host_pool.registered is not None
+    kv_caches.memory = replace(
+        kv_caches.memory,
+        allocations=(device_allocation, backing),
+        registration_ranges=(device_ranges, (host_pool.registered,)),
+        placement=get_kv_cache_placement(kv_cache_config, layout),
+    )
     return kv_caches
 
 
@@ -217,7 +228,7 @@ def init_hisparse_kv_cache(
     forward_context: dict[str, Any],
     block_tables: "BlockTables",
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, Any]:
+) -> KVCaches:
     """Allocate and bind HiSparse caches within the caller's allocation context."""
     backend = get_hisparse_backend()
     backend.validate_kv_cache_config(kv_cache_config)
