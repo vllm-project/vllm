@@ -6,7 +6,7 @@ import inspect
 from dataclasses import dataclass, fields
 from enum import Enum
 from functools import partial
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import torch
@@ -213,11 +213,12 @@ class NVFP4AttentionSpec(AttentionSpec, MultiComponentSpec):
         plain = {f.name: getattr(self, f.name) for f in fields(AttentionSpec) if f.init}
         plain |= {"num_head_slots": None, "page_size_padded": None}
         # Packed fp4 data and one fp8 scale per 16 elements.
-        return {
-            f"{side}_{part}": AttentionSpec(**plain | {"state_content_bytes": size})
-            for side, head_size in (("k", self.head_size), ("v", self.head_size_v))
-            for part, size in (("data", head_size // 2), ("scale", head_size // 16))
-        }
+        components: dict[str, KVCacheSpec] = {}
+        for side, head_size in (("k", self.head_size), ("v", self.head_size_v)):
+            for part, size in (("data", head_size // 2), ("scale", head_size // 16)):
+                spec_kwargs: dict[str, Any] = plain | {"state_content_bytes": size}
+                components[f"{side}_{part}"] = AttentionSpec(**spec_kwargs)
+        return components
 
 
 def _get_trtllm_workspace_buffer():
