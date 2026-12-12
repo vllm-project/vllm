@@ -19,6 +19,7 @@ from vllm.model_executor.kernels.linear import (
     _POSSIBLE_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
     AiterInt8LinearKernel,
+    ChannelWiseTorchFp8LinearKernel,
     CPUInt8LinearKernel,
     CutlassFp8BlockLinearKernel,
     Fp8BlockLinearKernel,
@@ -27,6 +28,8 @@ from vllm.model_executor.kernels.linear import (
     HummingFp8LinearKernel,
     Int8LinearKernel,
     Int8LinearLayerConfig,
+    MarlinFp8LinearKernel,
+    PerTensorTorchFp8LinearKernel,
     TritonInt8LinearKernel,
     XPUFp8BlockLinearKernel,
     XPUFp8W8A16BlockLinearKernel,
@@ -41,7 +44,9 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
 )
 from vllm.platforms import PlatformEnum, current_platform
@@ -119,6 +124,71 @@ def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
                 init_kernel()
         else:
             assert type(init_kernel()) is HummingFp8LinearKernel
+
+
+_KERNELS_BEFORE_TORCH_FP8 = (
+    "FlashInferFp8LinearKernel,CutlassFp8LinearKernel,B12xTensorFp8LinearKernel"
+)
+
+
+@pytest.mark.parametrize(
+    ("weight_quant_key", "activation_quant_key", "torch_kernel"),
+    [
+        (
+            kFp8StaticTensorSym,
+            kFp8StaticTensorSym,
+            PerTensorTorchFp8LinearKernel,
+        ),
+        (
+            kFp8StaticChannelSym,
+            kFp8DynamicTokenSym,
+            ChannelWiseTorchFp8LinearKernel,
+        ),
+    ],
+    ids=["per_tensor", "channel_wise"],
+)
+@pytest.mark.parametrize(
+    ("weight_shape", "torch_fits"),
+    [((32, 5120), True), ((24, 5120), False), ((32, 24), False)],
+    ids=str,
+)
+@patch.object(MarlinFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.fp8.pytorch.current_platform")
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_cuda_torch_fp8_kernels_need_dims_divisible_by_16(
+    platform_mock,
+    torch_platform_mock,
+    _,
+    default_vllm_config,
+    monkeypatch,
+    weight_shape,
+    torch_fits,
+    weight_quant_key,
+    activation_quant_key,
+    torch_kernel,
+):
+    """torch._scaled_mm on CUDA rejects N or K not divisible by 16, so such
+    layers (Qwen3.5 GDN in_proj_ba at TP4 has N=24) must fall through to
+    Marlin instead of failing at the first forward."""
+    monkeypatch.setenv("VLLM_DISABLED_KERNELS", _KERNELS_BEFORE_TORCH_FP8)
+    platform_mock._enum = PlatformEnum.CUDA
+    torch_platform_mock.is_cpu.return_value = False
+    torch_platform_mock.is_xpu.return_value = False
+    torch_platform_mock.is_rocm.return_value = False
+    torch_platform_mock.is_cuda.return_value = True
+    torch_platform_mock.is_cuda_alike.return_value = True
+    torch_platform_mock.supports_fp8.return_value = True
+
+    kernel = init_fp8_linear_kernel(
+        activation_quant_key=activation_quant_key,
+        weight_quant_key=weight_quant_key,
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        weight_shape=weight_shape,
+    )
+
+    expected = torch_kernel if torch_fits else MarlinFp8LinearKernel
+    assert type(kernel) is expected
 
 
 def test_is_supported_is_abstract():
