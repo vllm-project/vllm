@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Configure peer sharing."""
+
+import hashlib
+import ipaddress
+import math
+import os
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlsplit
+
+from .native import IPC_LEASE_MS
+from .transport import transport_loader
+
+# Bound inactivity after the first RDMA post.
+_DEFAULT_READ_TIMEOUT_S = 1.0
+RDMA_LEASE_MS = 30000
+MIN_GAIN_BLOCKS = 4
+
+# Leave room above the configured base for per-rank port pairs.
+_MAX_BASE_PORT = 65000
+# Reserve the next TCP port for subscriptions.
+_MAX_CONTROL_PORT = 65535
+_MAX_SEEDS = 128
+
+
+def tcp_address(endpoint: str) -> tuple[str, int]:
+    parsed = urlsplit(endpoint)
+    host, port = parsed.hostname or "", parsed.port
+    ip = ipaddress.ip_address(host)
+    authority = f"[{host}]" if ip.version == 6 else host
+    if (
+        ip.is_unspecified
+        or port is None
+        or not 0 < port < _MAX_CONTROL_PORT
+        or endpoint != f"tcp://{authority}:{port}"
+    ):
+        raise ValueError("Expected a numeric TCP endpoint with room for a feed port.")
+    return host, port
+
+
+@dataclass(frozen=True)
+class PeerL1Config:
+    """An empty instance ID selects IPC within the local DP group."""
+
+    instance_id: str = ""
+    kv_compatibility_id: str = ""
+    host: str = ""
+    port: int = 0
+    seeds: tuple[str, ...] = ()
+    credential: bytes = field(default=b"", repr=False)
+    rdma_transport: str | None = None
+    timeout_s: float = _DEFAULT_READ_TIMEOUT_S
+    index_endpoint: str = ""
+
+    @property
+    def lease_ms(self) -> int:
+        return RDMA_LEASE_MS if self.instance_id else IPC_LEASE_MS
+
+    @classmethod
+    def from_options(cls, options: dict[str, Any]) -> "PeerL1Config":
+        allowed = {
+            "instance_id",
+            "kv_compatibility_id",
+            "control_host",
+            "index_endpoint",
+            "control_port",
+            "peer_seeds",
+            "shared_secret_env",
+            "rdma_transport",
+            "read_timeout_s",
+        }
+        unknown = options.keys() - allowed
+        if unknown:
+            raise ValueError(
+                "PeerL1Connector does not support the following options: "
+                f"{', '.join(sorted(unknown))}."
+            )
+        secret = ""
+        secret_env = str(options.get("shared_secret_env", ""))
+        if secret_env:
+            secret = os.environ.get(secret_env, "")
+            if not secret:
+                raise ValueError(
+                    "shared_secret_env must name an environment variable with a "
+                    "nonempty value."
+                )
+        if options.get("control_host") and not secret_env:
+            raise ValueError("control_host requires shared_secret_env.")
+        result = cls(
+            index_endpoint=options.get("index_endpoint", ""),
+            instance_id=str(options.get("instance_id", "")),
+            kv_compatibility_id=str(options.get("kv_compatibility_id", "")),
+            host=str(options.get("control_host", "")),
+            port=int(options.get("control_port", 0)),
+            seeds=tuple(options.get("peer_seeds", ())),
+            credential=hashlib.sha256(secret.encode()).digest() if secret else b"",
+            rdma_transport=options.get("rdma_transport"),
+            timeout_s=float(options.get("read_timeout_s", _DEFAULT_READ_TIMEOUT_S)),
+        )
+        if not math.isfinite(result.timeout_s) or result.timeout_s <= 0:
+            raise ValueError("read_timeout_s must be finite and positive.")
+        if result.rdma_transport is not None:
+            transport_loader(result.rdma_transport)
+        cross_instance = bool(result.instance_id or result.kv_compatibility_id)
+        if "index_endpoint" in options:
+            if not isinstance(result.index_endpoint, str) or not result.index_endpoint:
+                raise ValueError("index_endpoint must be a nonempty TCP endpoint.")
+            tcp_address(result.index_endpoint)
+            if result.rdma_transport and not cross_instance:
+                raise ValueError(
+                    "An indexed RDMA transport requires cross-instance IDs."
+                )
+            if result.seeds:
+                raise ValueError("Omit peer_seeds when using index_endpoint.")
+        elif result.host or result.port or result.seeds:
+            cross_instance = True
+        if cross_instance or result.index_endpoint:
+            if cross_instance and not (
+                result.instance_id and result.kv_compatibility_id
+            ):
+                raise ValueError(
+                    "PeerL1Connector requires instance_id, kv_compatibility_id, "
+                    f"control_host and a control_port from 1 to {_MAX_BASE_PORT - 1} "
+                    "for cross-instance sharing."
+                )
+            if not result.host or not 0 < result.port < _MAX_BASE_PORT:
+                raise ValueError(
+                    "Peer L1 TCP requires control_host and a valid control_port."
+                )
+            if ipaddress.ip_address(result.host).is_unspecified:
+                raise ValueError(
+                    "control_host must be a numeric IP address reachable by peers."
+                )
+            if len(result.seeds) > _MAX_SEEDS or not all(
+                isinstance(seed, str) and seed.startswith("tcp://")
+                for seed in result.seeds
+            ):
+                raise ValueError("peer_seeds must contain at most 128 TCP endpoints.")
+        return result
+
+    def endpoint(self, rank: int) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        port = self.port + 2 * rank
+        if not 0 < port < _MAX_CONTROL_PORT:
+            raise ValueError(
+                "control_port must leave room for each rank's control and "
+                "subscription ports."
+            )
+        return f"tcp://{host}:{port}"
