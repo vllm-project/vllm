@@ -12,19 +12,19 @@ import regex as re
 DEFAULT_GLOBAL_SEGMENT_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_TENANT_ID = "default"
+DEFAULT_CLIENT_SERVER_ADDRESS = "127.0.0.1:50052"
 
 
-MooncakeMode = Literal["embedded", "standalone-store"]
+MooncakeMode = Literal["embedded", "standalone-store", "dummy-client"]
 
 
 @dataclass
 class MooncakeStoreConfig:
     """Configuration for MooncakeDistributedStore.
 
-    ``mode`` selects the topology: ``embedded`` (each rank contributes
-    ``global_segment_size`` in-process) or ``standalone-store`` (rank
-    contributes 0; an external ``mooncake_client`` process owns the pool
-    and the SSD tier).
+    `embedded` ranks contribute storage. `standalone-store` ranks run
+    a RealClient without contributing storage. `dummy-client` ranks
+    forward Store requests to a local `mooncake_client` process.
     """
 
     metadata_server: str
@@ -36,35 +36,43 @@ class MooncakeStoreConfig:
     local_buffer_size: int = DEFAULT_LOCAL_BUFFER_SIZE
     enable_offload: bool = False
     tenant_id: str = DEFAULT_TENANT_ID
+    client_server_address: str = DEFAULT_CLIENT_SERVER_ADDRESS
 
     def __post_init__(self) -> None:
-        if self.mode not in ("embedded", "standalone-store"):
+        if self.mode not in ("embedded", "standalone-store", "dummy-client"):
             raise ValueError(f"unknown Mooncake mode: {self.mode!r}")
         if self.local_buffer_size <= 0:
             raise ValueError("local_buffer_size must be > 0")
         if self.mode == "embedded" and self.global_segment_size == 0:
             raise ValueError("embedded mode requires global_segment_size > 0")
-        if self.mode == "standalone-store" and self.global_segment_size != 0:
-            raise ValueError("standalone-store mode requires global_segment_size == 0")
+        if self.mode != "embedded" and self.global_segment_size != 0:
+            raise ValueError(f"{self.mode} mode requires global_segment_size == 0")
 
     @staticmethod
     def from_file(file_path: str) -> "MooncakeStoreConfig":
         with open(file_path) as file:
             config = json.load(file)
+        mode = config.get("mode", "embedded")
+        default_segment_size = (
+            0 if mode == "dummy-client" else DEFAULT_GLOBAL_SEGMENT_SIZE
+        )
         return MooncakeStoreConfig(
             metadata_server=config.get("metadata_server", ""),
             master_server_address=config.get("master_server_address", ""),
             protocol=config.get("protocol", "rdma"),
             device_name=config.get("device_name", ""),
-            mode=config.get("mode", "embedded"),
+            mode=mode,
             global_segment_size=_parse_size(
-                config.get("global_segment_size", DEFAULT_GLOBAL_SEGMENT_SIZE)
+                config.get("global_segment_size", default_segment_size)
             ),
             local_buffer_size=_parse_size(
                 config.get("local_buffer_size", DEFAULT_LOCAL_BUFFER_SIZE)
             ),
             enable_offload=bool(config.get("enable_offload", False)),
             tenant_id=_normalize_tenant_id(config.get("tenant_id", DEFAULT_TENANT_ID)),
+            client_server_address=config.get(
+                "client_server_address", DEFAULT_CLIENT_SERVER_ADDRESS
+            ),
         )
 
     @staticmethod
@@ -127,6 +135,8 @@ def setup_mooncake_store(
     store: Any, config: MooncakeStoreConfig, local_hostname: str
 ) -> None:
     """Initialize a native Store, preserving explicit tenant configuration."""
+    if config.mode == "dummy-client":
+        raise ValueError("dummy-client mode requires MooncakeStoreConnector")
     setup_kwargs: dict[str, str] = {}
     if config.tenant_id != DEFAULT_TENANT_ID:
         setup_kwargs["tenant_id"] = config.tenant_id
