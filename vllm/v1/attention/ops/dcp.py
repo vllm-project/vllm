@@ -118,6 +118,7 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
         lses_stride_h: int
         lse_idx: int
         head_dim: int
+        n: int
         n_rounded: int
         is_base_e: bool
 
@@ -136,6 +137,8 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
         lses_stride_H,
         lse_idx,
         HEAD_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        N: tl.constexpr,
         N_ROUNDED: tl.constexpr,
         IS_BASE_E: tl.constexpr,
     ):
@@ -160,51 +163,57 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
             lses_stride_H (int): Head stride of `lses_ptr`
             lse_idx (int): Index of this rank's lse within the all-gathered tensor
             HEAD_DIM: Head dimension, as a constexpr
+            BLOCK_D: Power-of-two padded head dimension, as a constexpr
+            N: Rank count, as a constexpr
             N_ROUNDED: Rank count rounded to a power of two, as a constexpr
             IS_BASE_E: Whether the lses are natural-log based, as a constexpr
 
         """
         batch_idx = tl.program_id(axis=0).to(tl.int64)
         head_idx = tl.program_id(axis=1).to(tl.int64)
-        d_offsets = tl.arange(0, HEAD_DIM)
+        d_offsets = tl.arange(0, BLOCK_D)
+        d_mask = d_offsets < HEAD_DIM
+        d_offsets_i64 = d_offsets.to(tl.int64)
         num_n_offsets = tl.arange(0, N_ROUNDED)
+        n_mask = num_n_offsets < N
 
-        # shape = [N]
+        # shape = [N_ROUNDED]
         lse_offsets = (
-            num_n_offsets * lses_stride_N
+            num_n_offsets.to(tl.int64) * lses_stride_N
             + batch_idx * lses_stride_B
             + head_idx * lses_stride_H
         )
 
         # calc final lse
-        lse = tl.load(lses_ptr + lse_offsets).to(tl.float32)
+        lse = tl.load(
+            lses_ptr + lse_offsets, mask=n_mask, other=-float("inf")
+        ).to(tl.float32)
         lse = tl.where((lse != lse) | (lse == float("inf")), -float("inf"), lse)
         lse_max = tl.max(lse, axis=0)
-        lse_max = tl.where(lse_max == -float("inf"), 0, lse_max)
+        lse_max = tl.where(lse_max == -float("inf"), 0.0, lse_max)
         lse -= lse_max
         if IS_BASE_E:
             lse_exp = tl.exp(lse)
             lse_acc = tl.sum(lse_exp, axis=0)
-            lse = tl.log(lse_acc)
+            lse = tl.where(lse_acc > 0.0, tl.log(lse_acc) + lse_max, -float("inf"))
         else:
             lse_exp = tl.exp2(lse)
             lse_acc = tl.sum(lse_exp, axis=0)
-            lse = tl.log2(lse_acc)
-        lse += lse_max
+            lse = tl.where(lse_acc > 0.0, tl.log2(lse_acc) + lse_max, -float("inf"))
 
         lse_offsets = batch_idx * lses_stride_B + head_idx * lses_stride_H
-        tl.store(vlse_ptr + lse_offsets, lse)
+        tl.store(vlse_ptr + lse_offsets, lse.to(vlse_ptr.dtype.element_ty))
 
-        # shape = [D]
+        # shape = [BLOCK_D]
         output_offsets = (
             batch_idx * outputs_stride_B
             + head_idx * outputs_stride_H
-            + d_offsets * outputs_stride_D
+            + d_offsets_i64 * outputs_stride_D
         )
 
         # correct output
         lse_offset = (
-            lse_idx * lses_stride_N
+            tl.cast(lse_idx, tl.int64) * lses_stride_N
             + batch_idx * lses_stride_B
             + head_idx * lses_stride_H
         )
@@ -216,11 +225,14 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
             lse_finally,
         )
         factor = tl.exp(lse_finally) if IS_BASE_E else tl.exp2(lse_finally)
-        output = tl.load(outputs_ptr + output_offsets)
-        output = output * factor
-        output = tl.where(factor == 0.0, 0.0, output)
+        output = tl.load(outputs_ptr + output_offsets, mask=d_mask, other=0.0)
+        output = tl.where(factor == 0.0, 0.0, output * factor)
 
-        tl.store(new_output_ptr + output_offsets, output)
+        tl.store(
+            new_output_ptr + output_offsets,
+            output.to(new_output_ptr.dtype.element_ty),
+            mask=d_mask,
+        )
 
     def dispatch(
         self,
@@ -230,7 +242,7 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
         num_tokens: int,
         num_heads: int,
         head_dim: int,
-        n_rounded: int,
+        n: int,
         lse_idx: int,
         is_base_e: bool,
     ) -> CompileKey:
@@ -255,7 +267,8 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
             lses_stride_h=triton_scalar_specialization_rep(lses_stride_h),
             lse_idx=triton_scalar_specialization_rep(lse_idx),
             head_dim=head_dim,
-            n_rounded=n_rounded,
+            n=n,
+            n_rounded=max(1, triton.next_power_of_2(n)),
             is_base_e=is_base_e,
         )
 
@@ -295,7 +308,7 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
             num_tokens=WarmupIntRange(1, max_tokens + 1),
             num_heads=num_heads,
             head_dim=head_dim,
-            n_rounded=dcp_world_size,
+            n=dcp_world_size,
             lse_idx=WarmupIntRange(0, dcp_world_size),
             is_base_e=is_base_e,
         )
@@ -312,7 +325,7 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
         )
         lse_ptr = TritonWarmupTensor(
             compile_key.lse_dtype,
-            shape=(compile_key.n_rounded, 1, 1),
+            shape=(compile_key.n, 1, 1),
             strides=(
                 compile_key.lses_stride_n,
                 compile_key.lses_stride_b,
@@ -342,7 +355,9 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
         is_base_e: bool,
     ) -> LaunchSpec:
         num_tokens, num_heads, head_dim = outputs.shape
-        n_rounded = lses.shape[0]
+        n = lses.shape[0]
+        n_rounded = max(1, triton.next_power_of_2(n))
+        block_d = max(1, triton.next_power_of_2(head_dim))
         outputs_stride_b, outputs_stride_h, outputs_stride_d = outputs.stride()
         lses_stride_n, lses_stride_b, lses_stride_h = lses.stride()
         grid = (num_tokens, num_heads, 1)
@@ -354,6 +369,8 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
             lses_stride_B=lses_stride_b,
             lses_stride_H=lses_stride_h,
             HEAD_DIM=head_dim,
+            BLOCK_D=block_d,
+            N=n,
             N_ROUNDED=n_rounded,
             IS_BASE_E=is_base_e,
             _runtime_launcher=None if self._warming else ctx.call_kernel,
@@ -659,6 +676,7 @@ def _dcp_a2a_pack_send_kernel(
     send_stride_D,
     N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     H_PER_RANK: tl.constexpr,
     LSE_PACK_DIM: tl.constexpr,
     HAS_MASK: tl.constexpr,
@@ -666,7 +684,9 @@ def _dcp_a2a_pack_send_kernel(
 ):
     batch_idx = tl.program_id(0).to(tl.int64)
     local_head_idx = tl.program_id(1).to(tl.int64)
-    d_offsets = tl.arange(0, HEAD_DIM)
+    d_offsets = tl.arange(0, BLOCK_D)
+    d_mask = d_offsets < HEAD_DIM
+    d_offsets_i64 = d_offsets.to(tl.int64)
 
     # Empty-shard masking, fused in to avoid a separate per-layer pass over the
     # LSE. Rows that belong to a request with no local KV shard, and rows past
@@ -689,9 +709,10 @@ def _dcp_a2a_pack_send_kernel(
         row_is_empty = (batch_idx >= num_rows) | (seq_len == 0)
 
     for rank_idx in tl.static_range(N):
-        src_head_idx = rank_idx * H_PER_RANK + local_head_idx
+        rank_i64 = tl.full([], rank_idx, dtype=tl.int64)
+        src_head_idx = rank_i64 * H_PER_RANK + local_head_idx
         send_base = (
-            rank_idx * send_stride_N
+            rank_i64 * send_stride_N
             + batch_idx * send_stride_B
             + local_head_idx * send_stride_H
         )
@@ -699,11 +720,12 @@ def _dcp_a2a_pack_send_kernel(
         out_offsets = (
             batch_idx * out_stride_B
             + src_head_idx * out_stride_H
-            + d_offsets * out_stride_D
+            + d_offsets_i64 * out_stride_D
         )
         tl.store(
-            send_ptr + send_base + d_offsets * send_stride_D,
-            tl.load(out_ptr + out_offsets),
+            send_ptr + send_base + d_offsets_i64 * send_stride_D,
+            tl.load(out_ptr + out_offsets, mask=d_mask, other=0.0),
+            mask=d_mask,
         )
 
         lse_val = tl.load(
@@ -746,18 +768,22 @@ def _dcp_a2a_unpack_combine_kernel(
     out_lse_stride_H,
     N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
     IS_BASE_E: tl.constexpr,
     RETURN_LSE: tl.constexpr,
     LSE_PACK_DIM: tl.constexpr,
 ):
     batch_idx = tl.program_id(0).to(tl.int64)
     head_idx = tl.program_id(1).to(tl.int64)
-    d_offsets = tl.arange(0, HEAD_DIM)
+    d_offsets = tl.arange(0, BLOCK_D)
+    d_mask = d_offsets < HEAD_DIM
+    d_offsets_i64 = d_offsets.to(tl.int64)
 
     lse_max = -float("inf")
     for rank_idx in tl.static_range(N):
+        rank_i64 = tl.full([], rank_idx, dtype=tl.int64)
         recv_base = (
-            rank_idx * recv_stride_N
+            rank_i64 * recv_stride_N
             + batch_idx * recv_stride_B
             + head_idx * recv_stride_H
         )
@@ -782,8 +808,9 @@ def _dcp_a2a_unpack_combine_kernel(
 
     lse_sum = 0.0
     for rank_idx in tl.static_range(N):
+        rank_i64 = tl.full([], rank_idx, dtype=tl.int64)
         recv_base = (
-            rank_idx * recv_stride_N
+            rank_i64 * recv_stride_N
             + batch_idx * recv_stride_B
             + head_idx * recv_stride_H
         )
@@ -808,14 +835,19 @@ def _dcp_a2a_unpack_combine_kernel(
             lse_sum += tl.exp2(lse_val - lse_max)
 
     if IS_BASE_E:  # noqa: SIM108
-        global_lse = tl.log(lse_sum) + lse_max
+        global_lse = tl.where(
+            lse_sum > 0.0, tl.log(lse_sum) + lse_max, -float("inf")
+        )
     else:
-        global_lse = tl.log2(lse_sum) + lse_max
+        global_lse = tl.where(
+            lse_sum > 0.0, tl.log2(lse_sum) + lse_max, -float("inf")
+        )
 
-    acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_D], dtype=tl.float32)
     for rank_idx in tl.static_range(N):
+        rank_i64 = tl.full([], rank_idx, dtype=tl.int64)
         recv_base = (
-            rank_idx * recv_stride_N
+            rank_i64 * recv_stride_N
             + batch_idx * recv_stride_B
             + head_idx * recv_stride_H
         )
@@ -839,20 +871,27 @@ def _dcp_a2a_unpack_combine_kernel(
         else:
             weight = tl.exp2(lse_val - global_lse)
         weight = tl.where(weight != weight, 0.0, weight)
-        partial = tl.load(recv_ptr + recv_base + d_offsets * recv_stride_D).to(
-            tl.float32
-        )
-        partial = tl.where(weight == 0.0, 0.0, partial)
+        active = weight > 0.0
+        partial = tl.load(
+            recv_ptr + recv_base + d_offsets_i64 * recv_stride_D,
+            mask=d_mask & active,
+            other=0.0,
+        ).to(tl.float32)
         acc += partial * weight
 
     final_offsets = (
-        batch_idx * out_stride_B + head_idx * out_stride_H + d_offsets * out_stride_D
+        batch_idx * out_stride_B
+        + head_idx * out_stride_H
+        + d_offsets_i64 * out_stride_D
     )
-    tl.store(out_ptr + final_offsets, acc)
+    tl.store(out_ptr + final_offsets, acc.to(out_ptr.dtype.element_ty), mask=d_mask)
 
     if RETURN_LSE:
         out_lse_offset = batch_idx * out_lse_stride_B + head_idx * out_lse_stride_H
-        tl.store(out_lse_ptr + out_lse_offset, global_lse)
+        tl.store(
+            out_lse_ptr + out_lse_offset,
+            global_lse.to(out_lse_ptr.dtype.element_ty),
+        )
 
 
 def _next_num_seqs_specialization(num_seqs: int) -> int:
@@ -946,6 +985,7 @@ def _dcp_a2a_pack_send(
         send_stride_D=send_buffer.stride(3),
         N=world_size,
         HEAD_DIM=head_dim,
+        BLOCK_D=max(1, triton.next_power_of_2(head_dim)),
         H_PER_RANK=h_per_rank,
         LSE_PACK_DIM=lse_pack_dim,
         HAS_MASK=has_mask,
@@ -1018,6 +1058,7 @@ def _dcp_a2a_unpack_combine(
         out_lse_stride_H=out_lse.stride(1),
         N=world_size,
         HEAD_DIM=head_dim,
+        BLOCK_D=max(1, triton.next_power_of_2(head_dim)),
         IS_BASE_E=is_lse_base_on_e,
         RETURN_LSE=return_lse,
         LSE_PACK_DIM=lse_pack_dim,
