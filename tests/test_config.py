@@ -6513,6 +6513,10 @@ def test_layer_range_with_prefill_context_parallel(monkeypatch):
         ("gqa", 32, 8, 16, 1, 4, r"exceeds the maximum supported value \(2\)"),
         ("gqa", 32, 2, 8, 2, 16, r"exceeds the maximum supported value \(8\)"),
         ("gqa", 72, 8, 24, 1, 2, r"number of query heads per KV head \(9\)"),
+        # DCP must divide the TP ranks that share a KV head: at TP 6 with 2 KV
+        # heads (3 ranks per head), a group of 2 would hold both heads.
+        ("gqa", 12, 2, 6, 1, 2, r"TP ranks that share each KV head \(3\)"),
+        ("gqa", 12, 2, 6, 1, 3, None),
         ("multi_kv", 32, 8, 16, 1, 8, None),
         ("multi_kv", 32, 8, 16, 2, 32, None),
         ("multi_kv", 32, 8, 8, 1, 8, None),
