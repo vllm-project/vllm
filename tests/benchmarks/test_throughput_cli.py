@@ -537,3 +537,27 @@ def test_get_requests_custom_audio_output_len(
     requests = get_requests(args, hf_tokenizer)
 
     assert [r.expected_output_len for r in requests] == [expected]
+
+
+@pytest.mark.benchmark
+def test_burstgpt_throughput_output_len_override(
+    hf_tokenizer: PreTrainedTokenizerBase, tmp_path
+) -> None:
+    trace = tmp_path / "burst.csv"
+    trace.write_text(
+        "Timestamp,Model,Request tokens,Response tokens,Total tokens,Log Type\n"
+        "0,GPT-4,32,96,128,ChatGPT\n"
+    )
+    args = _parse_throughput_args(
+        "--dataset-name",
+        "burstgpt",
+        "--dataset-path",
+        str(trace),
+        "--num-prompts",
+        "1",
+        "--output-len",
+        "16",
+    )
+    requests = get_requests(args, hf_tokenizer)
+
+    assert [r.expected_output_len for r in requests] == [16]
