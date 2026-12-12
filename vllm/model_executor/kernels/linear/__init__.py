@@ -118,9 +118,6 @@ from vllm.model_executor.kernels.linear.mixed_precision.cutlass import (
 from vllm.model_executor.kernels.linear.mixed_precision.dynamic_4bit import (
     Dynamic4bitLinearKernel,
 )
-from vllm.model_executor.kernels.linear.mixed_precision.exllama import (
-    ExllamaLinearKernel,
-)
 from vllm.model_executor.kernels.linear.mixed_precision.humming import (
     HummingLinearKernel,
 )
@@ -415,9 +412,6 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "conch": {
         ConchLinearKernel,
     },
-    "exllama": {
-        ExllamaLinearKernel,
-    },
     "emulation": {
         EmulationMxfp8LinearKernel,
         EmulationNvFp4LinearKernel,
@@ -592,9 +586,8 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
         MacheteLinearKernel,
         MarlinLinearKernel,
         ConchLinearKernel,
-        ExllamaLinearKernel,
-        TritonW4A16LinearKernel,
         HummingLinearKernel,
+        TritonW4A16LinearKernel,
     ],
     PlatformEnum.ROCM: [
         RDNA3W4A16LinearKernel,
@@ -602,7 +595,6 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
         RDNAW8A16LinearKernel,
         TritonW4A16LinearKernel,
         ConchLinearKernel,
-        ExllamaLinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUW4A8IntLinearKernel,
@@ -1557,7 +1549,6 @@ __all__ = [
     "CPUWNA16LinearKernel",
     "CutlassW4A8LinearKernel",
     "Dynamic4bitLinearKernel",
-    "ExllamaLinearKernel",
     "RDNAHybridW4A16LinearKernel",
     "RDNAW8A16LinearKernel",
     "MacheteLinearKernel",

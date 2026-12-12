@@ -20,9 +20,6 @@ namespace MARLIN_NAMESPACE_NAME {
 // we want relatively few warps to have many registers per warp and small tiles.
 static constexpr int default_threads = 256;
 
-static constexpr int pipe_stages =
-    4;  // 4 pipeline stages fit into shared memory
-
 static constexpr int min_thread_n = 64;
 static constexpr int min_thread_k = 64;
 static constexpr int max_thread_n = 256;

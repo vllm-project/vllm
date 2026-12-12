@@ -504,7 +504,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/quantization/w8a8/int8/scaled_quant.cu"
     "csrc/quantization/w8a8/fp8/common.cu"
     "csrc/quantization/w8a8/fp8/per_token_group_quant.cu"
-    "csrc/quantization/gptq/q_gemm.cu"
+    "csrc/quantization/gptq/shuffle.cu"
     "csrc/pos_encoding_kernels.cu"
     # Fused MUSE-Spark qknorm/rope/kv-insert is instantiated one unit per
     # head_dim: with the whole op in one unit it is one of the longest compiles
