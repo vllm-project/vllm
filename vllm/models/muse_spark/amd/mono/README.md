@@ -80,3 +80,27 @@ activations). The stock W4A4 path quantizes the expert inputs and the SwiGLU
 output to MXFP4, so `--monokernel` outputs differ from the stock path (and
 prefill, which runs stock, uses W4A4). Other differences are reduction order
 (router, GEMVs, all-reduces in rank order) and the bf16 norm multipliers.
+
+## TP8 deployments (`fused_layer.py`, `kernels/fused_layer/`)
+
+Without `--enable-expert-parallel`, `--monokernel` runs a different build:
+one FlyDSL launch a decoder layer for one-request verify steps (8 rows), from
+layer L's attention output to layer L+1's attention output, all-reduces
+included. Deployment: gfx950 with 256 CUs, TP 8 (all experts on every rank),
+`--kv-cache-dtype fp8_e4m3` (block size 16 or 32, `max_model_len` up to 2M
+with block 32), `ROCM_AITER_FA`, DSpark with 7 draft tokens, no LoRA or
+`ulysses_prefill`. Layer 0's BF16 experts run two route kernels and its tail
+joins layer 1's attention in one launch; layer 61's FFN stays stock.
+
+- Weights: the pooler, unpooler and QKV weights are repacked in place at load
+  time (no copy); the stock path of those linears unpacks a temporary copy.
+  Each rank computes its 1/8 slice of the pooler, router and unpooler and
+  all-gathers it.
+- Numerics: the stock rounding points (W4A4 experts, bf16 KV insert values
+  rounded to e4m3 as the stock insert, fp32 accumulation); the reduction
+  order of the sharded unpooler, of the router of the layer launch
+  (`layer.run_full`) and of the boundary-layer route kernels
+  differs from the stock kernels.
+- At load time every rank compiles every build and checks one launch of each
+  kind against the stock layer pieces on the real weights; a failure raises on
+  every rank.
