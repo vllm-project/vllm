@@ -86,10 +86,21 @@ def create_ec_shared_region(vllm_config: "VllmConfig") -> ECSharedRegion:
     block_size_bytes = hidden_dim * element_size
 
     cpu_bytes = ec_config.ec_connector_extra_config.get("ec_cpu_bytes")
-    if not cpu_bytes:
-        raise ValueError("ec_cpu_bytes must be specified in ec_connector_extra_config")
-    cpu_bytes = int(cpu_bytes)
+    try:
+        cpu_bytes = int(cpu_bytes)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            "ec_cpu_bytes must be specified as an integer byte count in "
+            "ec_connector_extra_config"
+        ) from error
+    if cpu_bytes <= 0:
+        raise ValueError(f"ec_cpu_bytes must be positive, got {cpu_bytes}")
     num_blocks = cpu_bytes // block_size_bytes
+    if num_blocks < 1:
+        raise ValueError(
+            f"ec_cpu_bytes ({cpu_bytes}) is smaller than one encoder block "
+            f"({block_size_bytes} bytes)"
+        )
 
     return ECSharedRegion(
         engine_id=engine_id,
