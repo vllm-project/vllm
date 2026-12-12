@@ -70,7 +70,6 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_fuse_shared_experts,
     maybe_prefix,
-    spec_decode_needs_target_embed,
 )
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -506,7 +505,7 @@ class Qwen4ExpModel(nn.Module):
         else:
             self.topk_indices_buffer = None
         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
-        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+        if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size, config.hidden_size
             )
@@ -795,6 +794,11 @@ class Qwen4ExpForCausalLM(
     IsHybrid,
     SupportsReplaySSM,
 ):
+    # Maps PEFT lm_head LoRA targets onto vLLM embedding wrappers.
+    embedding_modules = {
+        "embed_tokens": "input_embeddings",
+        "lm_head": "output_embeddings",
+    }
     # The QSA indexer is not listed: quant configs read this mapping before the
     # model is built, and `Qwen4ExpQSAAttention` fuses `indexer.index_qk_proj`
     # into `qkv_proj` only when it is quantized like q/k/v.

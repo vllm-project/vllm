@@ -78,15 +78,18 @@ llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "f23bf087be
 memchr = "2.8"
 memmap2 = "0.9"
 mimalloc = "0.1.52"
+mime = "0.3.17"
 minijinja = { version = "2.24", features = ["unstable_machinery", "json", "builtins", "loader", "loop_controls", "preserve_order", "fuel"] }
 minijinja-contrib = { version = "2.24", features = ["pycompat"] }
 native-tls-vendored = { package = "native-tls", version = "0.2.18", features = ["vendored"] }
 ndarray = { version = "0.17", features = ["serde"] }
+notify = "9"
 openssl = "0.10"
 parking_lot = "0.12.5"
 parquet = { version = "59.2.0", default-features = false, features = ["json", "snap", "zstd", "flate2", "flate2-rust_backend", "lz4", "brotli"] }
 paste = "1.0.15"
 pcre2 = "0.2.11"
+pin-project-lite = "0.2.17"
 prometheus-client = "0.24.0"
 prometheus-client-derive-encode = "0.5.0"
 prost = "0.14.3"
@@ -155,7 +158,6 @@ tower-http = { version = "0.6.8", features = [
     "trace",
 ] }
 tracing = { version = "0.1.44", features = ["release_max_level_debug"] }
-tracing-futures = { version = "0.2.5", features = ["futures-03"] }
 tracing-log = "0.2.0"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 trait-set = "0.3.0"

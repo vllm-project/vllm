@@ -251,9 +251,8 @@ class BailingLinearAttentionMetadataBuilder(LinearAttentionMetadataBuilder):
             num_accepted_tokens = None
 
         legacy_state_indices_tensor = state_indices_tensor[:, 0]
-        cudagraph_mode = self.compilation_config.cudagraph_mode
         use_full_cudagraph = (
-            cudagraph_mode is not None and cudagraph_mode.has_full_cudagraphs()
+            self.compilation_config.cudagraph_mode.has_full_cudagraphs()
         )
         if (
             num_prefills == 0

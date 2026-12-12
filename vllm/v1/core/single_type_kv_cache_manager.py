@@ -280,6 +280,20 @@ class SingleTypeKVCacheManager(ABC):
             and num_local_computed_tokens % self.block_size != 0
         )
 
+    def has_unmaterialized_hit(
+        self,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+    ) -> bool:
+        """Whether adopting `new_computed_blocks` would read a block whose
+        contents are not yet materialized on device before forward()."""
+        # Full-block attention hits can share blocks written later in the same
+        # step (reshape_and_cache runs before attention), but partial hits
+        # trigger pre-forward CoW and require an already-materialized source.
+        return self._has_partial_local_hit(
+            new_computed_blocks, num_local_computed_tokens
+        ) and self.block_pool.is_block_unmaterialized(new_computed_blocks[-1])
+
     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int | None:
         """Return a reservation, or None to use the allocation-based admission check."""
         return None
@@ -611,6 +625,9 @@ class SingleTypeKVCacheManager(ABC):
         assert block_idx < len(req_blocks)
         assert req_blocks[block_idx] is source_block
         assert not source_block.is_null and source_block.ref_cnt > 0
+        assert not self.block_pool.is_block_unmaterialized(source_block), (
+            "CoW source block is not yet materialized on device"
+        )
         req_blocks[block_idx] = cow_block
         self._pending_cow_copies.append((source_block, cow_block))
         cow_block.ref_cnt += 1
@@ -867,7 +884,12 @@ class SingleTypeKVCacheManager(ABC):
         return 0
 
     def new_step_starts(self) -> None:
-        return None
+        self.block_pool.new_step_starts()
+
+    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
+        """Whether a hit must wait a step because this step's forward fills
+        a block this group cannot read in the same step."""
+        return False
 
 
 class FullAttentionManager(SingleTypeKVCacheManager):
@@ -1079,6 +1101,12 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         """Left out of prefix caching without a replay window of its own:
         another group's bounded replay recomputes enough tokens to rebuild it
         (e.g. the DeepSeek-V4 compressor states under the SWA replay)."""
+        same_step_hits: bool = True
+        """Whether a request may hit blocks that a request scheduled earlier
+        in the same step fills in this step's forward. Attention can: a layer
+        writes its KV in one launch and reads it in a later one. A state one
+        launch both writes and reads across requests (Inkling's short-conv
+        taps) cannot: such a request waits a step, as with Mamba."""
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
@@ -1148,6 +1176,72 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         params = self.manager_config.params
         assert isinstance(params, SlidingWindowManager.Params)
         self.num_retained_tokens = self.sliding_window_reach(self.manager_config)
+        self.same_step_hits = params.same_step_hits
+        self.cached_block_ids_this_step: set[int] = set()
+
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        num_cached_before = self.num_cached_block.get(request.request_id, 0)
+        super().cache_blocks(
+            request,
+            num_tokens,
+            retention_interval,
+            replay_boundaries=replay_boundaries,
+        )
+        if self.same_step_hits:
+            return
+        num_cached_after = self.num_cached_block.get(request.request_id, 0)
+        if num_cached_after <= num_cached_before:
+            return
+        blocks = self.req_to_blocks[request.request_id]
+        for block in blocks[num_cached_before:num_cached_after]:
+            if not block.is_null and block.block_hash is not None:
+                self.cached_block_ids_this_step.add(block.block_id)
+
+    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
+        if not self.cached_block_ids_this_step or not new_computed_blocks:
+            return False
+        for block in reversed(new_computed_blocks):
+            if block.is_null:
+                break
+            if block.block_id in self.cached_block_ids_this_step:
+                return True
+        return False
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        if self.defers_hit(new_computed_blocks):
+            # Backstop for direct allocate_slots callers that bypass the
+            # scheduler's defers_hit check.
+            return self.block_pool.num_gpu_blocks + 1
+        return super().get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+        )
+
+    def new_step_starts(self) -> None:
+        self.cached_block_ids_this_step.clear()
 
     @classmethod
     def find_longest_cache_hit(
@@ -1957,7 +2051,6 @@ class MambaManager(SingleTypeKVCacheManager):
         self.keep_decode_resume_state = (
             self.enable_caching and self.retention_interval == 0
         )
-        self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
@@ -2249,6 +2342,18 @@ class MambaManager(SingleTypeKVCacheManager):
             default=0,
         )
 
+    def has_unmaterialized_hit(
+        self,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+    ) -> bool:
+        # Mamba reads its initial state before other requests in the same step
+        # write theirs, so neither full nor partial hits can consume a block
+        # cached in the current step.
+        return bool(new_computed_blocks) and self.block_pool.is_block_unmaterialized(
+            new_computed_blocks[-1]
+        )
+
     def get_num_blocks_to_allocate(
         self,
         request_id: str,
@@ -2262,15 +2367,6 @@ class MambaManager(SingleTypeKVCacheManager):
         num_prompt_tokens: int | None = None,
         retention_interval: int | None = None,
     ) -> int:
-        if (
-            len(new_computed_blocks) > 0
-            and new_computed_blocks[-1].block_hash in self.cached_blocks_this_step
-        ):
-            # Mamba can't rely on blocks generated by other requests in the current step
-            # To put it in the next step, we return num_gpu_blocks + 1 so
-            # that kv_cache_manager will think there is no enough blocks to allocate now
-            # and don't schedule it in the current step.
-            return self.block_pool.num_gpu_blocks + 1
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
             # speculative decoding (MTP/EAGLE) with linear attention.
@@ -2455,10 +2551,6 @@ class MambaManager(SingleTypeKVCacheManager):
                                 boundary_tokens,
                             )
                         )
-                    if cow_block.block_hash is not None:
-                        # The moved entry is only filled by this step's
-                        # copy, so defer same-step hits on it.
-                        self.cached_blocks_this_step.add(cow_block.block_hash)
                 else:
                     self._apply_cow(request_id, block_idx, source_block, cow_block)
                     returned_blocks = [cow_block] + returned_blocks
@@ -2610,7 +2702,6 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def _record_cached_boundary(self, request_id: str, block: KVCacheBlock) -> None:
         assert block.block_hash is not None and block.block_hash_num_tokens is not None
-        self.cached_blocks_this_step.add(block.block_hash)
         self._record_tip(request_id, block)
         self._pending_boundary_state_offloads.append(
             (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
@@ -2633,23 +2724,18 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
-            partial_hash = self._cache_partial_tail_block(request, num_tokens)
-            if partial_hash is not None:
-                self.cached_blocks_this_step.add(partial_hash)
-        if num_cached_blocks_after > num_cached_blocks_before:
-            blocks = self.req_to_blocks[request.request_id]
-            for idx in range(num_cached_blocks_before, num_cached_blocks_after):
-                block = blocks[idx]
-                # Skip null blocks (skipped mamba states) and blocks that
-                # were not cached this step — with sparse retention
-                # (reachable_block_mask) the intermediate state snapshots carry
-                # no hash and must not be recorded as cached-this-step.
-                if block.is_null or block.block_hash is None:
-                    continue
-                if self.prefix_caching:
+            self._cache_partial_tail_block(request, num_tokens)
+            if num_cached_blocks_after > num_cached_blocks_before:
+                blocks = self.req_to_blocks[request.request_id]
+                for idx in range(num_cached_blocks_before, num_cached_blocks_after):
+                    block = blocks[idx]
+                    # Skip null blocks (skipped mamba states) and blocks that
+                    # were not cached this step — with sparse retention
+                    # (reachable_block_mask) the intermediate state snapshots
+                    # carry no hash.
+                    if block.is_null or block.block_hash is None:
+                        continue
                     self._record_cached_boundary(request.request_id, block)
-                else:
-                    self.cached_blocks_this_step.add(block.block_hash)
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -2694,6 +2780,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     num_full_blocks=idx + 1,
                     block_size=self.block_size,
                     kv_cache_group_id=self.kv_cache_group_id,
+                    materialized=True,
                 )
                 self._record_tip(request.request_id, blocks[idx])
         if self.enable_caching:
@@ -2769,7 +2856,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self._req_tip.clear()
 
     def new_step_starts(self) -> None:
-        self.cached_blocks_this_step.clear()
+        super().new_step_starts()
         if self._pending_prefill_checkpoints:
             self.block_pool.free_blocks(
                 [blk for _, blk in self._pending_prefill_checkpoints.values()]

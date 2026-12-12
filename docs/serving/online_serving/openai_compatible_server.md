@@ -189,6 +189,13 @@ of the text, so they appear in the echo only if they survive truncation. Model i
 IDs, prompt-token usage and `return_token_ids` responses retain the full truncated
 token sequence.
 
+#### Echo with `return_token_ids`
+
+With `echo=true` and `return_token_ids=true`, the prompt is returned as
+`prompt_token_ids` and left out of `text`, so `token_ids` and `logprobs` cover
+the generated tokens only. Non-streaming responses still return the prompt
+logprobs in `prompt_logprobs`.
+
 ### Chat API
 
 Our Chat API is compatible with [OpenAI's Chat Completions API](https://platform.openai.com/docs/api-reference/chat);

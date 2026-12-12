@@ -775,7 +775,7 @@ class HYV4MLAAttention(nn.Module):
                     attn_out = attn_out * torch.sigmoid(gate_score)
                     attn_out = attn_out.reshape(*attn_out.shape[:-2], -1)
                 else:
-                    attn_out = fused_sigmoid_gate_mul(attn_out, gate_score)
+                    attn_out, _ = fused_sigmoid_gate_mul(attn_out, gate_score)
 
         out, _ = self.o_proj(attn_out)
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out

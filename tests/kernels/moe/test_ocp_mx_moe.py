@@ -770,14 +770,17 @@ def test_trtllm_mxfp4_deferred_finalize(
         )
     )
     backend = Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
+    experts_cls = (
+        TrtLlmMxfp4ExpertsMonolithic if monolithic else TrtLlmMxfp4ExpertsModular
+    )
     w13, w2, w13_scale, w2_scale, _, _ = convert_weight_to_mxfp4_moe_kernel_format(
         backend,
+        experts_cls,
         torch.nn.Module(),
         w13,
         w2,
         w13_scale,
         w2_scale,
-        _cache_permute_indices={},
     )
     # One rank of a TP group, which deferral needs.
     moe_config = FusedMoEConfig(
@@ -798,7 +801,7 @@ def test_trtllm_mxfp4_deferred_finalize(
     kernel = make_mxfp4_moe_kernel(
         make_mxfp4_moe_quant_config(backend, w1_scale=w13_scale, w2_scale=w2_scale),
         moe_config,
-        TrtLlmMxfp4ExpertsMonolithic if monolithic else TrtLlmMxfp4ExpertsModular,
+        experts_cls,
         backend,
     )
 
@@ -923,6 +926,7 @@ def test_trtllm_mxfp4_modular_padding_robust(
     w2_q_ref, w2_scale_ref = w2_q.clone(), w2_scale.clone()
     w13, w2, w13_scale, w2_scale, _, _ = convert_weight_to_mxfp4_moe_kernel_format(
         backend,
+        experts_cls,
         torch.nn.Module(),
         w13_q,
         w2_q,
@@ -930,7 +934,6 @@ def test_trtllm_mxfp4_modular_padding_robust(
         w2_scale,
         None,
         None,
-        _cache_permute_indices={},
     )
     quant_config = make_mxfp4_moe_quant_config(
         backend, w1_scale=w13_scale, w2_scale=w2_scale
@@ -1406,6 +1409,9 @@ def test_flashinfer_cutlass_mxfp4_mxfp8_fused_moe(
 def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
     monkeypatch, backend_name, interleaves_weights
 ):
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutlass_moe import (
+        FlashInferExperts,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
         convert_weight_to_mxfp4_moe_kernel_format,
@@ -1440,6 +1446,7 @@ def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
     )
     converted = convert_weight_to_mxfp4_moe_kernel_format(
         getattr(Mxfp4MoeBackend, backend_name),
+        FlashInferExperts,
         types.SimpleNamespace(),
         w13,
         w2,
@@ -2272,26 +2279,6 @@ def _minimax_aiter_triton_mxfp4_bf16_layer(
     act = swiglu(gate_up, alpha=alpha, beta=beta, limit=limit)
     ref = torch.einsum("bshn,bsn,bs->bh", w2_dq[ids], act, topk_weights.float())
 
-    w13_conv, w2_conv, w13_scale, w2_scale, _, _ = (
-        convert_weight_to_mxfp4_moe_kernel_format(
-            mxfp4_backend=backend,
-            layer=types.SimpleNamespace(activation=activation),
-            w13_weight=w13_q,
-            w2_weight=w2_q,
-            w13_weight_scale=w13_s,
-            w2_weight_scale=w2_s,
-            activation=activation,
-        )
-    )
-    quant_config = make_mxfp4_moe_quant_config(
-        mxfp4_backend=backend,
-        w1_scale=w13_scale,
-        w2_scale=w2_scale,
-        gemm1_alpha=quant_swiglu[0],
-        gemm1_beta=quant_swiglu[1],
-        swiglu_limit=quant_swiglu[2],
-    )
-    assert quant_config is not None
     moe_config = FusedMoEConfig(
         num_experts=num_experts,
         experts_per_token=topk,
@@ -2309,6 +2296,28 @@ def _minimax_aiter_triton_mxfp4_bf16_layer(
         swiglu_beta=model_swiglu[1],
         swiglu_limit=model_swiglu[2],
     )
+    layer = torch.nn.Module()
+    layer.moe_config = moe_config
+    w13_conv, w2_conv, w13_scale, w2_scale, _, _ = (
+        convert_weight_to_mxfp4_moe_kernel_format(
+            mxfp4_backend=backend,
+            experts_cls=AiterW4A16ExpertsMonolithic,
+            layer=layer,
+            w13_weight=w13_q,
+            w2_weight=w2_q,
+            w13_weight_scale=w13_s,
+            w2_weight_scale=w2_s,
+        )
+    )
+    quant_config = make_mxfp4_moe_quant_config(
+        mxfp4_backend=backend,
+        w1_scale=w13_scale,
+        w2_scale=w2_scale,
+        gemm1_alpha=quant_swiglu[0],
+        gemm1_beta=quant_swiglu[1],
+        swiglu_limit=quant_swiglu[2],
+    )
+    assert quant_config is not None
     with set_current_vllm_config(VllmConfig()):
         kernel = make_mxfp4_moe_kernel(
             moe_quant_config=quant_config,
@@ -3586,6 +3595,7 @@ def test_convert_weight_to_mxfp4_cutlass_swizzles_scales_per_expert():
     while leaving the packed weights in their checkpoint form.
     """
     from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
+        CutlassExpertsMxfp4,
         swizzle_mxfp4_scales,
     )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
@@ -3608,6 +3618,7 @@ def test_convert_weight_to_mxfp4_cutlass_swizzles_scales_per_expert():
     out_w13, out_w2, out_w13_scale, out_w2_scale, w13_bias, w2_bias = (
         convert_weight_to_mxfp4_moe_kernel_format(
             mxfp4_backend=Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4,
+            experts_cls=CutlassExpertsMxfp4,
             layer=torch.nn.Module(),
             w13_weight=w13,
             w2_weight=w2,
@@ -3712,6 +3723,16 @@ def test_inc_mxfp4_moe_uses_checkpoint_activation(
     with skip_checkpoint_backend_selection():
         layer = _make_packed_mxfp4_layer(packed_mxfp4_quant_config, "auto")
     assert layer.quant_method.activation_key == expected
+
+
+def test_inc_mxfp4_moe_rejects_unsupported_act_bits():
+    """Only act_bits=4 selects MXFP4 activations; others must not run as MXFP4."""
+    from vllm.model_executor.layers.quantization.inc.schemes.inc_mxfp4_moe import (
+        INCMxfp4MoEMethod,
+    )
+
+    with pytest.raises(ValueError, match="act_bits=8"):
+        INCMxfp4MoEMethod(make_dummy_moe_config(), act_bits=8)
 
 
 @pytest.mark.parametrize("packed_mxfp4_quant_config", ["inc"], indirect=True)
@@ -3967,6 +3988,13 @@ def test_packed_mxfp4_layer_activation_survives_weight_processing(
     """Post-load processing must retain the layer's targeted activation override."""
     from vllm.config.quantization import QuantSpec
 
+    if activation == "mxfp8" and current_platform.is_device_capability_family(90):
+        # Hopper's WGMMA kernels need FP32 activation scales, not E8M0.
+        with pytest.raises(ValueError, match="'humming' does not support activation="):
+            _make_packed_mxfp4_layer(
+                packed_mxfp4_quant_config, "humming", QuantSpec(activation=activation)
+            )
+        return
     with torch.device("cuda"):
         layer = _make_packed_mxfp4_layer(
             packed_mxfp4_quant_config, "humming", QuantSpec(activation=activation)

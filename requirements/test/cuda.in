@@ -95,7 +95,6 @@ black>=26.10.1
 msgpack>=1.2.1
 lxml>=6.1.0
 pyarrow>=23.0.1
-orjson>=3.11.6
 hpack>=4.2.0
 h2>=4.4.1
 pydantic-settings>=2.14.2
