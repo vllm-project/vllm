@@ -361,6 +361,25 @@ vllm bench serve --port 9001 --save-result --save-detailed \
 
 You can skip applying chat template if your data already has it by using `--skip-chat-template`.
 
+A row may instead carry an OpenAI Chat Completions `messages` list, so captured chat traffic can be replayed. A row has either a `prompt` or a `messages` list; a file may mix both:
+
+```json
+{"messages": [{"role": "user", "content": "What is the capital of India?"}]}
+{"messages": [{"role": "system", "content": "Be terse."}, {"role": "user", "content": "Name three colors."}]}
+```
+
+```bash
+# run benchmarking script against the chat endpoint
+vllm bench serve --port 9001 --backend openai-chat \
+  --endpoint /v1/chat/completions \
+  --model meta-llama/Llama-3.1-8B-Instruct \
+  --dataset-name custom \
+  --dataset-path <path-to-your-chat-jsonl> \
+  --num-prompts 80
+```
+
+`messages` rows are sent as they are, so use a chat backend; the server applies the chat template, and `--skip-chat-template` only affects `prompt` rows. When `--custom-output-len` is not set, each row still needs an `output_tokens` field. Tool definitions are not read from the JSONL; pass them for every request with `--extra-body`.
+
 #### Custom Audio Dataset
 
 If the audio dataset you want to benchmark is not supported yet in vLLM, then you can benchmark on it using `CustomAudioDataset`. At inference time, use the option `--dataset-name custom_audio`. Your data needs to be in the `.jsonl` format and needs to have "prompt" and "audio" fields per entry, e.g., `audio_data.jsonl`:
