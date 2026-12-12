@@ -1,10 +1,14 @@
 #ifndef UTILS_HPP
 #define UTILS_HPP
 
+#include <algorithm>
 #include <atomic>
 #include <string>
 #include <unistd.h>
 #include <ATen/cpu/Utils.h>
+#if defined(VLLM_HAVE_CPUINFO)
+  #include <cpuinfo.h>
+#endif
 
 #include "cpu/cpu_types.hpp"
 
@@ -59,34 +63,45 @@ struct Counter {
 };
 
 inline int64_t get_available_l2_size() {
-#if defined(__s390x__) || defined(__powerpc__)
   static int64_t size = []() {
-    uint32_t l2_cache_size = 0;
-    auto caps = at::cpu::get_cpu_capabilities();
-    auto it = caps.find("l2_cache_size");
-    if (it != caps.end()) {
-      l2_cache_size = static_cast<uint32_t>(it->second.toInt());
+    int64_t l2_cache_size = 0;
+#if defined(VLLM_HAVE_CPUINFO)
+    if (cpuinfo_initialize()) {
+      const auto* proc = cpuinfo_get_current_processor();
+      if (!proc) {
+        proc = cpuinfo_get_processor(0);
+      }
+      if (proc && proc->cache.l2 && proc->cache.l2->size > 0 && proc->core &&
+          proc->core->processor_count > 0) {
+        const int64_t cores_per_l2 = std::max<int64_t>(
+            1, proc->cache.l2->processor_count / proc->core->processor_count);
+        l2_cache_size = proc->cache.l2->size / cores_per_l2;
+      }
     }
+#endif
+    if (l2_cache_size == 0) {
+      auto caps = at::cpu::get_cpu_capabilities();
+      auto it = caps.find("l2_cache_size");
+      if (it != caps.end()) {
+        l2_cache_size = it->second.toInt();
+      }
+    }
+#if defined(__s390x__) || defined(__powerpc__)
     if (l2_cache_size == 0) {
       long sys_l2 = sysconf(_SC_LEVEL2_CACHE_SIZE);
       if (sys_l2 > 0) {
-        l2_cache_size = static_cast<uint32_t>(sys_l2);
+        l2_cache_size = sys_l2;
       }
     }
     if (l2_cache_size == 0) {
       l2_cache_size = 256 * 1024;
     }
-    return static_cast<int64_t>(l2_cache_size) >> 1;
-  }();
-  return size;
 #else
-  static int64_t size = []() {
-    auto caps = at::cpu::get_cpu_capabilities();
-    const uint32_t l2_cache_size = caps.at("l2_cache_size").toInt();
+    TORCH_CHECK(l2_cache_size > 0, "Failed to detect L2 cache size");
+#endif
     return l2_cache_size >> 1;
   }();
   return size;
-#endif
 }
 
 template <int32_t alignment_v, typename T>
