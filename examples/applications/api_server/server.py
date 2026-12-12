@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 import vllm.envs as envs
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.async_llm_engine import AsyncLLMEngine
+from vllm.entrypoints.common.cli_args import resolve_keep_alive_on_engine_death
 from vllm.entrypoints.launchers.launcher import serve_http
 from vllm.entrypoints.serve.utils.api_utils import with_cancellation
 from vllm.logger import init_logger
@@ -118,6 +119,10 @@ async def init_app(
     )
     app.state.engine_client = engine
     app.state.args = args
+    # This minimal example registers engine args only, so the deprecated
+    # VLLM_KEEP_ALIVE_ON_ENGINE_DEATH env var remains its only control.
+    # serve_http's watchdog reads the resolved value from the state.
+    app.state.keep_alive_on_engine_death = resolve_keep_alive_on_engine_death(False)
     return app
 
 
