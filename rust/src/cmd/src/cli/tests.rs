@@ -429,6 +429,10 @@ fn serve_args_forward_python_flags_with_separator() {
                             video_loader_backend: None,
                             media_connector: None,
                         },
+                        mm_provider: MmProcessorProviderArgs {
+                            mm_processor_provider: None,
+                            mm_processor_provider_config: None,
+                        },
                         lora_modules: [],
                         default_mm_loras: {},
                         chat_template_content_format: Auto,
@@ -4363,6 +4367,10 @@ fn serve_args_accept_handshake_aliases() {
                             video_loader_backend: None,
                             media_connector: None,
                         },
+                        mm_provider: MmProcessorProviderArgs {
+                            mm_processor_provider: None,
+                            mm_processor_provider_config: None,
+                        },
                         lora_modules: [],
                         default_mm_loras: {},
                         chat_template_content_format: Auto,
@@ -4678,6 +4686,10 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                mm_processor_provider: ProviderSelection {
+                    name: "smg",
+                    options: Null,
+                },
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -4843,6 +4855,10 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                },
+                mm_processor_provider: ProviderSelection {
+                    name: "smg",
+                    options: Null,
                 },
                 chat_template_content_format: Auto,
                 max_logprobs: None,
@@ -5115,6 +5131,10 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 media_access: MediaAccess {
                     allowed_domains: None,
                     allowed_local_media_path: None,
+                },
+                mm_processor_provider: ProviderSelection {
+                    name: "smg",
+                    options: Null,
                 },
                 chat_template_content_format: Auto,
                 max_logprobs: None,

@@ -376,6 +376,7 @@ fn qwen_multimodal_model_info(
         &std::collections::HashMap::new(),
         &Default::default(),
         &crate::builtin_registry().multimodal,
+        &Default::default(),
     )
     .expect("load multimodal info")
     .expect("qwen multimodal info is registered");
