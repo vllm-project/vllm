@@ -179,31 +179,6 @@ class MockIndexer:
                 rows.append(row_indices.clamp(min=0, max=kv_len - 1))
             self.topk_indices_buffer[:num_tokens] = torch.cat(rows, dim=0)
             return
-        if pattern in ("ramp", "one"):
-            # Variable valid-key counts: token t attends min(t + 1, topk) keys
-            # for "ramp", or exactly one key for "one". Other slots are -1.
-            device = self.topk_indices_buffer.device
-            counts = (
-                torch.arange(
-                    1, num_tokens + 1, device=device, dtype=torch.int32
-                ).clamp_(max=self.topk_tokens)
-                if pattern == "ramp"
-                else torch.ones(num_tokens, device=device, dtype=torch.int32)
-            )
-            indices = torch.randint(
-                0,
-                max_kv_len,
-                (num_tokens, self.topk_tokens),
-                dtype=torch.int32,
-                device=device,
-            )
-            indices.masked_fill_(
-                torch.arange(self.topk_tokens, device=device)[None, :]
-                >= counts[:, None],
-                -1,
-            )
-            self.topk_indices_buffer[:num_tokens] = indices
-            return
         raise ValueError(f"Unknown sparse MLA topk pattern: {pattern}")
 
 
@@ -332,7 +307,7 @@ class BenchmarkConfig:
     sparse_mla_route: SparseMLAPrefillRoute | None = None
     sparse_mla_dense_mha_max_seq_len: int | None = None
     sparse_mla_masked_mha_max_seq_len: int | None = None
-    # "random", "prefix", "sliding_window", "ramp", "one"
+    # "random", "prefix", "sliding_window"
     sparse_mla_topk_pattern: str = "random"
     num_splits: int | None = None  # FlashAttention split-K (0=auto, 1=disabled)
     # Sparse MLA top-k width. None keeps the runner default (2048). The padded

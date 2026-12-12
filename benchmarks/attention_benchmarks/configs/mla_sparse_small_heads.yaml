@@ -9,8 +9,7 @@
 #       --flashmla-small-head-kernel padded
 #
 # Sweep the top-k width with --index-topk (the padded baseline requires a
-# multiple of 128). Set sparse_mla_topk_pattern to "ramp" or "one" to vary the
-# number of valid keys per query instead of attending to the full top-k.
+# multiple of 128).
 
 description: FlashMLA sparse small-head native vs padded A/B
 
@@ -26,8 +25,8 @@ model:
   v_head_dim: 128
   block_size: 128
 
-# 8/16 heads change dispatch on H20/H100; 32 heads keep the tokens > 2*SM
-# cutoff; 64 heads are the padded sanity anchor.
+# 8/16/32 heads change dispatch on H20/H100/H200; 64 heads run the same
+# kernel in both arms and serve as the sanity anchor.
 model_parameter_sweep:
   param_name: "num_q_heads"
   values: [8, 16, 32, 64]

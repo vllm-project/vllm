@@ -1089,11 +1089,8 @@ def _run_mla_benchmark_batched(
     mla_dims = _extract_mla_dims_from_config(first_config)
 
     # A config-level top-k overrides the runner default (single-config runs).
-    index_topk = getattr(first_config, "index_topk", None) or index_topk
-    if (
-        getattr(first_config, "flashmla_small_head_kernel", None) == "padded"
-        and index_topk % 128
-    ):
+    index_topk = first_config.index_topk or index_topk
+    if first_config.flashmla_small_head_kernel == "padded" and index_topk % 128:
         raise ValueError("The padded FlashMLA baseline requires top-k % 128 == 0")
 
     # If config didn't provide MLA dims, fall back to default model
@@ -1165,7 +1162,7 @@ def _run_mla_benchmark_batched(
         # Force the small-head kernel choice for A/B benchmarking. The
         # production dispatch stays untouched; only this impl instance is
         # overridden. 64 heads take the same path in both arms.
-        small_head_kernel = getattr(first_config, "flashmla_small_head_kernel", None)
+        small_head_kernel = first_config.flashmla_small_head_kernel
         if small_head_kernel is not None:
             if backend.upper() != "FLASHMLA_SPARSE":
                 raise ValueError(

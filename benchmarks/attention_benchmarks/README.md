@@ -175,8 +175,7 @@ python benchmark.py --config configs/mla_sparse_small_heads.yaml \
 
 `--flashmla-small-head-kernel native|padded` forces the kernel choice for
 8/16/32 heads on the benchmarked impl instance. Without it the config follows
-the production dispatch. Set `sparse_mla_topk_pattern: ramp` or `one` in the
-config to vary the number of valid keys per query.
+the production dispatch.
 
 The config sets `cuda_graphs: false`: with CUDA graphs the capture fails for
 `FLASHMLA_SPARSE` in `IndexGroup._convert_once`, which runs the layer-0 index

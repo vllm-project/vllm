@@ -1803,20 +1803,28 @@ def test_triton_convert_rejects_req_id_longer_than_token_indices():
     not current_platform.is_device_capability_family(90),
     reason="Native small-head FlashMLA kernels require SM90",
 )
-@pytest.mark.parametrize("query_batch", ["single", "one_wave", "three_waves"])
+@pytest.mark.parametrize(
+    "query_batch, padded_query, use_cuda_graph",
+    # Graph replay is checked on the single-query padded path that decode
+    # graphs capture; the eager cases cover every batch size.
+    [("single", True, True)]
+    + [
+        (query_batch, padded_query, False)
+        for query_batch in ("single", "one_wave", "three_waves")
+        for padded_query in (False, True)
+    ],
+)
 @pytest.mark.parametrize("actual_num_heads", [4, 8, 16, 32, 64, 128])
 @pytest.mark.parametrize("head_size", [512, 576])
-@pytest.mark.parametrize("padded_query", [False, True])
 @pytest.mark.parametrize("with_sinks", [False, True])
-@pytest.mark.parametrize("use_cuda_graph", [False, True])
 def test_flashmla_bf16_preserves_unused_output_heads(
     default_vllm_config,
     dist_init,
     workspace_init,
     actual_num_heads,
     head_size,
-    padded_query,
     query_batch,
+    padded_query,
     with_sinks,
     use_cuda_graph,
 ):
@@ -1926,18 +1934,7 @@ def test_flashmla_bf16_preserves_unused_output_heads(
         lse, reference_lse[:, :actual_num_heads], atol=2e-4, rtol=2e-4
     )
     if padded_query:
-        if (
-            (
-                query_batch == "three_waves"
-                or (
-                    actual_num_heads in (8, 16)
-                    and (current_platform.get_device_name(), sm_count)
-                    in (("NVIDIA H20", 78), ("NVIDIA H100 80GB HBM3", 132))
-                )
-            )
-            and current_platform.is_device_capability_family(90)
-            and actual_num_heads in (8, 16, 32)
-        ):
+        if impl._should_use_bf16_small_head_kernel(num_tokens, actual_num_heads):
             assert torch.all(out[:, actual_num_heads:] == 123)
         else:
             torch.testing.assert_close(out, reference, atol=0, rtol=0)
