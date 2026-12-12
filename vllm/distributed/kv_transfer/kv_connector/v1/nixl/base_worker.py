@@ -189,7 +189,9 @@ class _RemoteStage:
     #   group 0: [0, 1000][:, None] + [7, 8] -> [7, 8, 1007, 1008]
     #   group 1: [2000, 2100][:, None] + [4] -> [2004, 2104]
     # in one add per group, with nothing computed per request.
-    desc_starts: dict[int, dict[int, tuple[np.ndarray, np.ndarray]]] = field(
+    # Each entry also holds the local and remote block counts of its shortest
+    # range, so block IDs cannot address descriptors from the next range.
+    desc_starts: dict[int, dict[int, tuple[np.ndarray, np.ndarray, int, int]]] = field(
         default_factory=dict
     )
     # Local desc list covering this stage's byte ranges (shared via
@@ -435,10 +437,19 @@ class NixlBaseConnectorWorker:
         for group, local_blocks in enumerate(local_block_ids):
             if not len(local_blocks) or group not in starts:
                 continue
-            local_starts, remote_starts = starts[group]
+            local_starts, remote_starts, local_limit, remote_limit = starts[group]
+            remote_blocks = remote_block_ids[group]
+            if (
+                len(local_blocks) != len(remote_blocks)
+                or min(local_blocks) < 0
+                or max(local_blocks) >= local_limit
+                or min(remote_blocks) < 0
+                or max(remote_blocks) >= remote_limit
+            ):
+                raise ValueError("NIXL block IDs do not match registered descriptors")
             # NIXL takes int32 ids without a conversion copy.
             local_blocks = np.asarray(local_blocks, dtype=np.int32)
-            remote_blocks = np.asarray(remote_block_ids[group], dtype=np.int32)
+            remote_blocks = np.asarray(remote_blocks, dtype=np.int32)
             local_ids.append((local_starts[:, None] + local_blocks).ravel())
             remote_ids.append((remote_starts[:, None] + remote_blocks).ravel())
         if len(local_ids) == 1:
@@ -1928,15 +1939,18 @@ class NixlBaseConnectorWorker:
         )
         # Per cache group, the first desc id of each of its ranges on each
         # side, so a request's desc ids are one add away from its block ids.
-        starts_by_group: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        ranges_by_group = defaultdict(list)
         for group, local_range, remote_range in rank_xfers:
-            starts_by_group[group].append(
-                (local_descs.starts[local_range], remote_starts[remote_range])
-            )
+            ranges_by_group[group].append((local_range, remote_range))
         rank_starts = stage.desc_starts[remote_tp_rank] = {}
-        for group, group_starts in starts_by_group.items():
-            local_ids, remote_ids = np.array(group_starts, dtype=np.int32).T.copy()
-            rank_starts[group] = (local_ids, remote_ids)
+        for group, ranges in ranges_by_group.items():
+            local_ranges, remote_ranges = zip(*ranges)
+            rank_starts[group] = (
+                np.array([local_descs.starts[r] for r in local_ranges], dtype=np.int32),
+                np.array([remote_starts[r] for r in remote_ranges], dtype=np.int32),
+                min(local_regions[r[0]][3] * r[3] for r in local_ranges),
+                min(remote_regions[r[0]][3] * r[3] for r in remote_ranges),
+            )
         paired_mem_types = {remote_mem_types[remote] for remote, _, _ in pairs}
         if len(paired_mem_types) != 1:
             raise NotImplementedError(
