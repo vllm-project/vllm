@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, PrefixCache
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -17,13 +17,15 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
     create_single_type_manager,
+    find_common_state_hit,
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    PrefixLookupGroup,
     get_reusable_prefix_length,
     prefix_lookup_groups,
 )
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 
 def _validate_prefix_cache_retention_interval(
@@ -148,6 +150,24 @@ class KVCacheCoordinator(ABC):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        self._state_managers = []
+        hashes_per_block = {}
+        for manager in self.single_type_managers:
+            if not manager.enable_caching or not manager.prefix_cacheable(
+                manager.manager_config
+            ):
+                continue
+            if manager.get_num_skipped_tokens(max_model_len) > 0:
+                self._state_managers.append(manager)
+            elif manager.block_pool is not self.block_pool:
+                continue
+            hashes_per_block[manager.kv_cache_group_id] = (
+                manager.block_size // hash_block_size
+            )
+        if self._state_managers:
+            self.block_pool.prefix_cache = PrefixCache(
+                self.block_pool, hashes_per_block
+            )
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
@@ -376,11 +396,39 @@ class KVCacheCoordinator(ABC):
         pools = dict.fromkeys(
             manager.block_pool for manager in self.single_type_managers
         )
-        if not all([pool.reset_prefix_cache() for pool in pools]):
-            return False
-        for manager in self.single_type_managers:
-            manager.reset_prefix_cache()
-        return True
+        return all([pool.reset_prefix_cache() for pool in pools])
+
+    def _cache_prefix_on_free(self, request: Request) -> None:
+        prefix_cache = self.block_pool.prefix_cache
+        if prefix_cache is None:
+            return
+
+        num_tokens = min(
+            manager.cache_blocks_on_free(request) for manager in self._state_managers
+        )
+        if not num_tokens or request.status not in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        ):
+            return
+
+        hash_block_size = self.block_pool.hash_block_size
+        shared_prefix_boundary = round_down(
+            request.shared_prefix_boundary,
+            self._state_managers[0].cache_hit_alignment_tokens,
+        )
+        state_start_blocks = {
+            manager.kv_cache_group_id: manager.get_num_skipped_tokens(num_tokens)
+            // manager.block_size
+            for manager in self._state_managers
+        }
+        prefix_cache.insert(
+            request.block_hashes,
+            num_tokens // hash_block_size,
+            shared_prefix_boundary // hash_block_size,
+            state_start_blocks,
+        )
 
     def free(self, request: Request) -> None:
         """Free the blocks for the request.
@@ -389,8 +437,8 @@ class KVCacheCoordinator(ABC):
             request: The request.
 
         """
+        self._cache_prefix_on_free(request)
         for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
             manager.free(request.request_id)
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
@@ -408,8 +456,8 @@ class KVCacheCoordinator(ABC):
 
         """
         blocks: list[KVCacheBlock] = []
+        self._cache_prefix_on_free(request)
         for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
             blocks.extend(manager.pop_blocks_for_free(request.request_id))
         return blocks
 
@@ -706,20 +754,21 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             "HybridKVCacheCoordinator requires at least one cacheable group."
         )
 
-        # Put full attention first: its efficient left-to-right scan provides
-        # a tighter initial bound, reducing work for subsequent groups.
-        self.attention_groups.sort(
-            key=lambda g: not issubclass(g.manager_cls, FullAttentionManager)
-        )
+        self.full_attention_groups: list[PrefixLookupGroup] = []
+        self.state_groups: list[PrefixLookupGroup] = []
+        for group in self.attention_groups:
+            if issubclass(group.manager_cls, FullAttentionManager):
+                self.full_attention_groups.append(group)
+            else:
+                self.state_groups.append(group)
 
         # Dense reference group for per-group lookups (None when the model
         # has no full-attention layers): full attention is downward-closed,
         # so any group reporting a longer per-group hit implies the union of
         # per-group hits is not consistent at a single boundary (#46453).
-        first = self.attention_groups[0]
-        self.full_attention_group_id: int | None = (
-            first.group_ids[0]
-            if issubclass(first.manager_cls, FullAttentionManager)
+        self.full_attention_group_id = (
+            self.full_attention_groups[0].group_ids[0]
+            if self.full_attention_groups
             else None
         )
 
@@ -731,91 +780,62 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             return num_computed_tokens
         return round_down(num_computed_tokens, self.scheduler_block_size)
 
+    def _find_group_cache_hit(
+        self,
+        group: PrefixLookupGroup,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        manager = self.single_type_managers[group.group_ids[0]]
+        return group.manager_cls.find_longest_cache_hit(
+            block_hashes=block_hashes,
+            max_length=max_cache_hit_length,
+            kv_cache_group_ids=group.group_ids,
+            block_pool=manager.block_pool,
+            block_size=group.block_size,
+            manager_config=group.manager_config,
+            alignment_tokens=self._cache_hit_alignment_tokens,
+            dcp_world_size=manager.dcp_world_size,
+            num_request_tokens=num_request_tokens,
+        )
+
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-        """Find the longest cache hit using an iterative fixed-point algorithm.
-
-        Each attention type either accepts the current candidate length or
-        reduces it. If any type reduces the length, restart checks over all
-        types. This converges because length monotonically decreases and is
-        bounded below by 0.
-
-        Args:
-            block_hashes: The block hashes of the request.
-            max_cache_hit_length: The maximum length of the cache hit.
-            num_request_tokens: The request length; see the base class.
-
-        Returns:
-            A tuple containing:
-                - A tuple of the cache hit blocks for each single type manager.
-                - The number of tokens of the reconciled (combined) cache hit.
-                - `num_uncached_common_prefix_tokens`: a shared prefix that a
-                  sparse-retention group has not cached yet (0 unless hybrid).
-
-        """
-        num_groups = len(self.kv_cache_config.kv_cache_groups)
+        """Find the longest prefix shared by full attention and all state groups."""
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
         hit_length = max_cache_hit_length
+        hit_blocks_by_group: list[list[KVCacheBlock]] = [
+            [] for _ in self.single_type_managers
+        ]
         longest_hit_length = 0
-        hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * num_groups
+        for group in self.full_attention_groups:
+            blocks, hit_length = self._find_group_cache_hit(
+                group, block_hashes, hit_length, num_request_tokens
+            )
+            for group_id, group_blocks in zip(group.group_ids, blocks):
+                hit_blocks_by_group[group_id] = group_blocks
+            longest_hit_length = max(longest_hit_length, hit_length)
 
-        # Simple hybrid (1 full attn + 1 other): one iteration suffices.
-        # Full attn is always first if it exists.
-        is_simple_hybrid = len(self.attention_groups) == 2 and issubclass(
-            self.attention_groups[0].manager_cls, FullAttentionManager
-        )
+        if self.state_groups:
+            state_blocks, hit_length, first_hit_length = find_common_state_hit(
+                self.state_groups,
+                self.block_pool,
+                block_hashes,
+                hit_length,
+                self._cache_hit_alignment_tokens,
+                num_request_tokens,
+            )
+            longest_hit_length = max(longest_hit_length, first_hit_length)
+            for group_id, group_blocks in state_blocks.items():
+                hit_blocks_by_group[group_id] = group_blocks
 
-        while True:
-            curr_hit_length = hit_length
-
-            for manager_config, block_size, group_ids in self.attention_groups:
-                manager_cls = manager_config.manager_cls
-                first_group_id = group_ids[0]
-                cached_blocks = hit_blocks_by_group[first_group_id]
-                if (
-                    issubclass(manager_cls, FullAttentionManager)
-                    and cached_blocks is not None
-                ):
-                    # Full attention is downward-closed: we only need to look
-                    # up cached blocks once; on subsequent iterations just trim
-                    # to the (reduced) current hit length.
-                    continue
-
-                hit_blocks, _new_hit_length = manager_cls.find_longest_cache_hit(
-                    block_hashes=block_hashes,
-                    max_length=curr_hit_length,
-                    kv_cache_group_ids=group_ids,
-                    block_pool=self.single_type_managers[first_group_id].block_pool,
-                    block_size=block_size,
-                    manager_config=manager_config,
-                    alignment_tokens=self._cache_hit_alignment_tokens,
-                    dcp_world_size=self.single_type_managers[
-                        first_group_id
-                    ].dcp_world_size,
-                    num_request_tokens=num_request_tokens,
-                )
-                curr_hit_length = _new_hit_length
-                for group_id, blocks in zip(group_ids, hit_blocks):
-                    hit_blocks_by_group[group_id] = blocks
-
-                longest_hit_length = max(longest_hit_length, curr_hit_length)
-
-            if curr_hit_length >= hit_length:
-                break
-            hit_length = curr_hit_length
-            if is_simple_hybrid:
-                break
-
-        # Truncate every full-attention group (target and draft) blocks
-        # to final hit_length.
-        for group in self.attention_groups:
-            if not issubclass(group.manager_cls, FullAttentionManager):
-                continue
+        for group in self.full_attention_groups:
             manager = self.single_type_managers[group.group_ids[0]]
             if manager.retains_longer_hit:
                 continue
@@ -828,30 +848,19 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             )
             block_pool = manager.block_pool
             for group_id in group.group_ids:
-                if (blks := hit_blocks_by_group[group_id]) is not None:
-                    del blks[num_blocks:]
-                    if (
-                        partial_hash is not None
-                        and blks
-                        and block_pool.is_block_unmaterialized(blks[-1])
-                    ):
-                        # Full attention is downward-closed only for
-                        # materialized blocks: an unmaterialized block from
-                        # this step cannot back a pre-forward CoW. Fall back to
-                        # an already-materialized partial block at `hit_length`
-                        # if one is cached.
-                        cached = block_pool.get_cached_block(partial_hash, [group_id])
-                        if cached and not block_pool.is_block_unmaterialized(cached[0]):
-                            blks[-1] = cached[0]
-
-        # Uncached shared prefix detection: if any attn. group cached a longer
-        # prefix than the reconciled hit, it is an uncached common prefix across
-        # requests that a sparse-retention group hasn't cached yet.
-        num_uncached_common_prefix_tokens = longest_hit_length - hit_length
-        cache_hit_blocks = tuple(
-            blocks if blocks is not None else [] for blocks in hit_blocks_by_group
-        )
-        return cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
+                group_blocks = hit_blocks_by_group[group_id]
+                del group_blocks[num_blocks:]
+                if (
+                    partial_hash is not None
+                    and group_blocks
+                    and block_pool.is_block_unmaterialized(group_blocks[-1])
+                ):
+                    # A same-step block cannot be copied before the forward pass.
+                    # Prefer a materialized partial block at the exact hit length.
+                    cached = block_pool.get_cached_block(partial_hash, [group_id])
+                    if cached and not block_pool.is_block_unmaterialized(cached[0]):
+                        group_blocks[-1] = cached[0]
+        return tuple(hit_blocks_by_group), hit_length, longest_hit_length - hit_length
 
     def find_longest_cache_hit_per_group(
         self,
@@ -871,23 +880,13 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
         hit_lengths: list[int] = [0] * num_groups
 
-        for manager_config, block_size, group_ids in self.attention_groups:
-            manager_cls = manager_config.manager_cls
-            manager = self.single_type_managers[group_ids[0]]
-            blocks, group_hit = manager_cls.find_longest_cache_hit(
-                block_hashes=block_hashes,
-                max_length=max_cache_hit_length,
-                kv_cache_group_ids=group_ids,
-                block_pool=manager.block_pool,
-                block_size=block_size,
-                manager_config=manager_config,
-                alignment_tokens=self._cache_hit_alignment_tokens,
-                dcp_world_size=manager.dcp_world_size,
-                num_request_tokens=num_request_tokens,
+        for group in self.attention_groups:
+            blocks, group_hit = self._find_group_cache_hit(
+                group, block_hashes, max_cache_hit_length, num_request_tokens
             )
-            for gid, blks in zip(group_ids, blocks):
-                hit_blocks[gid] = blks
-                hit_lengths[gid] = group_hit
+            for group_id, group_blocks in zip(group.group_ids, blocks):
+                hit_blocks[group_id] = group_blocks
+                hit_lengths[group_id] = group_hit
 
         return tuple(hit_blocks), tuple(hit_lengths)
 

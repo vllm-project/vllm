@@ -164,7 +164,7 @@ For simplicity, we assume `block_size=1` in this section.
 
 ### High level idea
 
-The block pool uses a dict similar to `tuple(block_hash, group_id) -> block` to cache the full blocks. That means the same tokens of different groups are cached and evicted independently.
+The block pool uses a dict similar to `tuple(block_hash, group_id) -> block` to cache the full blocks. Each group can cache a different set of positions for the same request.
 
 When a new request comes in, we check the cache hit prefix of each group, and return the intersection of these groups as the cached prefix of the request. See below for the detailed algorithm for checking the cache hit of one group & performing the intersection.
 
@@ -202,15 +202,21 @@ The first problem is how to find the cache hit prefix. We need to "intersect" th
 
 It can be ensured that the resulting cache hit of sliding window attention layers is also a cache hit of full attention layers. This is more efficient than finding all possible prefixes of each group and doing the intersection, because our approach can exit early if there is no cache hit.
 
-The algorithm applies to models with exactly two attention types full attention + X, where X can be an arbitrary efficient attention algorithm like sliding window, llama 4 local attention, and mamba. It doesn't support models without full attention layers, and models with more than 2 types of attention. This is enough for most hybrid models at the moment of writing this doc.
+### Case 3: multiple state groups
 
-The second question is the cache eviction policy. All KV cache groups share a single `FreeKVCacheBlockQueue` organized into three eviction tiers: uncached blocks at the front, a middle deprioritized tier (FIFO, inserted before `_cached_head`), and normal LRU-cached blocks at the tail. Blocks normally enter the LRU tail when freed, either because the request is finished or the block is out of the sliding window.
+Full attention bounds the search when present. Starting at that bound, or at the request's maximum cache hit length otherwise, the coordinator checks the blocks each group needs at the same position. Mamba needs a checkpoint at that position. Sliding window attention needs every block in the window. If a block is missing, the search moves back to an earlier aligned position and skips any overlapping window blocks it already checked.
 
-### Case 3: mamba models
+![A missing sliding window block at token 48 makes token 32 the longest common hit, even with a Mamba checkpoint at 64.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-lookup.png)
 
-Models with mamba layers + full attention layers support prefix caching via the full attention + X algorithm in case 2, with the Mamba state cached at block boundaries.
+### Eviction of completed prefixes
 
-Because recurrent checkpoints from older turns accumulate across every Mamba KV cache group, vLLM enables superseded-state deprioritization by default whenever prefix caching is active for Mamba groups. When a finished request caches a deeper Mamba tip past an earlier tip, the immediate predecessor (`t-1`) remains in normal LRU as a one-turn rollback fallback (and shared-prefix junctions or multi-branch fork points stay in normal LRU), while states two or more turns behind (`t-2` and older) are moved to the middle deprioritized tier. Deprioritized blocks keep their hashes until reused, so they are evicted after uncached blocks and before normal LRU-cached blocks (such as active full-attention KV blocks). See [Automatic Prefix Caching](../features/automatic_prefix_caching.md).
+When a request finishes, the block pool records the state blocks needed to resume its cached prefix and the full-attention blocks since its nearest cached parent. A block can belong to several prefixes, for example when sliding windows overlap. Lookup still uses the block hashes directly so a running request can supply a cache hit.
+
+Under memory pressure, the allocator can reclaim the free blocks used only by one prefix. Removing an intermediate checkpoint transfers its full-attention dependencies to the surviving children. In the example below, B is a branch point and normally skipped during prefix eviction. Explicitly invalidating its checkpoint still leaves C and D usable.
+
+![After checkpoint B is invalidated, C and D inherit the shared attention blocks between A and B.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-eviction.png)
+
+See [Automatic Prefix Caching](../features/automatic_prefix_caching.md) for the eviction order.
 
 ## Implementation
 
@@ -224,7 +230,7 @@ The `KVCacheManager` is organized into 3 layers:
 - **[KVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.KVCacheCoordinator]**: coordinate per-group SingleTypeKVCacheManagers to generate the allocation result of a request. Depending on the model's configuration, one of these coordinators is chosen:
     - **[KVCacheCoordinatorNoPrefixCache][vllm.v1.core.kv_cache_coordinator.KVCacheCoordinatorNoPrefixCache]**: Used when prefix caching is disabled.
     - **[UnitaryKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.UnitaryKVCacheCoordinator]**: If only one KV cache group. The prefix caching logic is simplified as no intersection is needed.
-    - **[HybridKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator]**: Handles exactly two KV cache groups (must include one full‑attention group plus one other efficient‑attention group). Other cases are not implemented. You can disable prefix caching to use the KVCacheCoordinatorNoPrefixCache.
+    - **[HybridKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator]**: Finds the longest prefix that all cacheable groups can reuse.
 - **[SingleTypeKVCacheManager][vllm.v1.core.single_type_kv_cache_manager.SingleTypeKVCacheManager]**: Each instance manages allocation and prefix caching for one KV cache group, implementing the attention‑type–specific logic (e.g., full attention, sliding window, Mamba).
 
 The blue box in the above figure shows the case with 10 full attention layers and 20 sliding window attention layers, thus:
