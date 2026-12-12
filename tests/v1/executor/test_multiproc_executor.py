@@ -9,6 +9,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import vllm.envs as envs
+from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
 from vllm.v1.outputs import DraftTokenIds
 
@@ -266,6 +268,36 @@ def test_collective_rpc_discards_stale_failure_and_timeout_replies():
     ]
     assert len(worker_mqs[0]) == 0
     assert len(worker_mqs[1]) == 0
+
+
+def test_collective_rpc_reports_closed_worker_queue(monkeypatch):
+    """A worker's shutdown() closes its futex queues; the executor's RPCs then
+    fail with a clear error instead of the queue's BrokenPipeError."""
+    envs.disable_envs_cache()
+    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "futex")
+    rpc_mq, response_writer = (
+        MessageQueue(1, 1, max_chunk_bytes=1024, max_chunks=2) for _ in range(2)
+    )
+    rpc_reader = MessageQueue.create_from_handle(rpc_mq.export_handle(), 0)
+    response_mq = MessageQueue.create_from_handle(response_writer.export_handle(), 0)
+    for mq in (rpc_mq, response_writer, rpc_reader, response_mq):
+        mq.wait_until_ready()
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+    )
+    executor.is_failed = False
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq, executor.response_mqs = rpc_mq, [response_mq]
+
+    response_writer.shutdown()
+    future = executor.collective_rpc("check_health", non_block=True)
+    assert future.poll()
+    with pytest.raises(RuntimeError, match="worker queue closed"):
+        future.result()
+    rpc_reader.shutdown()
+    with pytest.raises(RuntimeError, match="worker queue closed"):
+        executor.collective_rpc("check_health")
 
 
 def test_collective_rpc_poll_discards_stale_without_blocking():

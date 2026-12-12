@@ -514,7 +514,14 @@ class MultiprocExecutor(Executor):
             send_method = cloudpickle.dumps(method, protocol=pickle.HIGHEST_PROTOCOL)
         self._next_rpc_id += 1
         call_id = self._next_rpc_id
-        self.rpc_broadcast_mq.enqueue((call_id, send_method, args, kwargs, output_rank))
+        try:
+            self.rpc_broadcast_mq.enqueue(
+                (call_id, send_method, args, kwargs, output_rank)
+            )
+        except BrokenPipeError as e:
+            raise RuntimeError(
+                f"RPC call to {method} failed: worker queue closed."
+            ) from e
 
         response_mqs: Sequence[MessageQueue] = self.response_mqs
         if output_rank is not None:
@@ -534,6 +541,8 @@ class MultiprocExecutor(Executor):
                         resp_call_id, status, result = mq.dequeue(timeout=0.0)
                     except TimeoutError:
                         break
+                    except BrokenPipeError:
+                        return True  # get_response() raises the error.
                     if resp_call_id < call_id:
                         continue
                     received[i] = (status, result)
@@ -571,6 +580,10 @@ class MultiprocExecutor(Executor):
                         except TimeoutError as e:
                             raise TimeoutError(
                                 f"RPC call to {method} timed out."
+                            ) from e
+                        except BrokenPipeError as e:
+                            raise RuntimeError(
+                                f"RPC call to {method} failed: worker queue closed."
                             ) from e
                         if resp_call_id < call_id:
                             continue

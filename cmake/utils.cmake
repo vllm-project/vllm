@@ -564,13 +564,14 @@ endmacro()
 # LIBRARIES <libraries>      - Extra link libraries.
 # WITH_SOABI                 - Generate library with python SOABI suffix name.
 # USE_SABI <version>         - Use python stable api <version>
+# NO_TORCH                   - Do not link Torch: a pure CPython extension.
 #
 # Note: optimization level/debug info is set via cmake build type.
 #
 function (define_extension_target MOD_NAME)
   cmake_parse_arguments(PARSE_ARGV 1
     ARG
-    "WITH_SOABI"
+    "WITH_SOABI;NO_TORCH"
     "DESTINATION;LANGUAGE;USE_SABI"
     "SOURCES;ARCHITECTURES;COMPILE_FLAGS;INCLUDE_DIRECTORIES;LIBRARIES")
 
@@ -619,14 +620,18 @@ function (define_extension_target MOD_NAME)
   target_compile_definitions(${MOD_NAME} PRIVATE
     "-DTORCH_EXTENSION_NAME=${MOD_NAME}")
 
-  target_link_libraries(${MOD_NAME} PRIVATE torch ${ARG_LIBRARIES})
+  if (NOT ARG_NO_TORCH)
+    target_link_libraries(${MOD_NAME} PRIVATE torch ${ARG_LIBRARIES})
 
-  # Don't use `TORCH_LIBRARIES` for CUDA since it pulls in a bunch of
-  # dependencies that are not necessary and may not be installed.
-  if (ARG_LANGUAGE STREQUAL "CUDA")
-    target_link_libraries(${MOD_NAME} PRIVATE torch CUDA::cudart CUDA::cuda_driver ${ARG_LIBRARIES})
-  else()
-    target_link_libraries(${MOD_NAME} PRIVATE torch ${TORCH_LIBRARIES} ${ARG_LIBRARIES})
+    # Don't use `TORCH_LIBRARIES` for CUDA since it pulls in a bunch of
+    # dependencies that are not necessary and may not be installed.
+    if (ARG_LANGUAGE STREQUAL "CUDA")
+      target_link_libraries(${MOD_NAME} PRIVATE torch CUDA::cudart CUDA::cuda_driver ${ARG_LIBRARIES})
+    else()
+      target_link_libraries(${MOD_NAME} PRIVATE torch ${TORCH_LIBRARIES} ${ARG_LIBRARIES})
+    endif()
+  elseif (ARG_LIBRARIES)
+    target_link_libraries(${MOD_NAME} PRIVATE ${ARG_LIBRARIES})
   endif()
 
   install(TARGETS ${MOD_NAME} LIBRARY DESTINATION ${ARG_DESTINATION} COMPONENT ${MOD_NAME})
