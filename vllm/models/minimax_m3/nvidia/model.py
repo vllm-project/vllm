@@ -142,6 +142,10 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     get_kv_quant_mode,
 )
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 from .specialized_decode import specialized_decode_config
 
@@ -1133,8 +1137,13 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             or self.layer_name not in fwd_slot_mapping
         ):
             # Memory-profiling run: caches not yet bound, slot_mapping is empty.
+            # Not once the workspace is locked (a DBO padding-only microbatch).
             qkv, _ = self.qkv_proj(hidden_states)
-            self.indexer.reserve_workspace()
+            if not (
+                is_workspace_manager_initialized()
+                and current_workspace_manager().is_locked()
+            ):
+                self.indexer.reserve_workspace()
             output = qkv.new_zeros((qkv.shape[0], self.hidden_size))
             return sp_shard(output) if self.use_sequence_parallel else output
 

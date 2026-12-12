@@ -33,7 +33,10 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
-from vllm.v1.worker.workspace import current_workspace_manager
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 if current_platform.is_rocm():
     from vllm.platforms.rocm import (
@@ -1589,60 +1592,68 @@ def rocm_aiter_sparse_attn_indexer(
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
     # assert isinstance(attn_metadata, dict)
     if not isinstance(attn_metadata, dict):
-        # Profiling early-exit: reserve memory to account for runtime
-        # allocations. Must be in the real impl, not the fake impl —
-        # torch.compile calls the fake impl under FakeTensor mode where
-        # workspace manager operations on the locked real workspace
-        # would corrupt PyTorch's dispatch state.
-        workspace_manager = current_workspace_manager()
+        # With the workspace locked this is a DBO microbatch wholly in the
+        # DP padding, not the profile run: do not reserve.
+        if not (
+            is_workspace_manager_initialized()
+            and current_workspace_manager().is_locked()
+        ):
+            # Profiling early-exit: reserve memory to account for runtime
+            # allocations. Must be in the real impl, not the fake impl —
+            # torch.compile calls the fake impl under FakeTensor mode where
+            # workspace manager operations on the locked real workspace
+            # would corrupt PyTorch's dispatch state.
+            workspace_manager = current_workspace_manager()
 
-        # Prefill k_fp8 and k_scale buffers, used by
-        # rocm_aiter_sparse_attn_indexer's prefill path. PCP+DCP adds the
-        # all-gather destination and the de-interleaved result.
-        num_k_buffers = 3 if use_pcp and dcp_world_size > 1 else 1
-        workspace_manager.get_simultaneous(
-            *_prefill_k_workspace_specs(total_seq_lens, head_dim) * num_k_buffers
-        )
-
-        # Decode logits buffer, used by rocm_fp8_paged_mqa_logits.
-        decode_rows = _max_decode_logits_rows(hidden_states.shape[0])
-        if _USE_FUSED_PAGED_MQA_LOGITS:
-            _decode_logits_workspace(decode_rows, decode_max_model_len)
-        else:
+            # Prefill k_fp8 and k_scale buffers, used by
+            # rocm_aiter_sparse_attn_indexer's prefill path. PCP+DCP adds the
+            # all-gather destination and the de-interleaved result.
+            num_k_buffers = 3 if use_pcp and dcp_world_size > 1 else 1
             workspace_manager.get_simultaneous(
-                (
-                    (q_fp8.shape[1], decode_rows, decode_max_model_len),
-                    torch.float32,
-                ),
+                *_prefill_k_workspace_specs(total_seq_lens, head_dim) * num_k_buffers
             )
-        # Transient logits tensor peak memory, produced by
-        # rocm_fp8_mqa_logits (prefill) and rocm_fp8_paged_mqa_logits
-        # (decode). Prefill logits are bounded by
-        # VLLM_SPARSE_INDEXER_MAX_LOGITS_MB via chunking in
-        # split_indexer_prefill_chunks; decode logits are smaller.
-        max_logits_elems = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
-        max_logits = torch.empty(
-            max_logits_elems, dtype=torch.uint8, device=hidden_states.device
-        )
-        # The DCP top-k merge allocates its candidates on top of the live
-        # logits: run it at the largest row count a step can merge.
-        merge_rows = decode_rows if use_pcp else hidden_states.shape[0]
-        if dcp_world_size > 1 and topk_indices_buffer is not None and merge_rows:
-            logits = max_logits.view(torch.float32)
-            logits = logits[: logits.numel() // merge_rows * merge_rows]
-            _merge_dcp_topk_global(
-                logits.view(merge_rows, -1),
-                topk_indices_buffer[:merge_rows, :topk_tokens].fill_(-1),
-                topk_tokens,
-                dcp_rank,
-                dcp_world_size,
-                cp_interleave,
-                row_starts=torch.zeros(
-                    merge_rows, dtype=torch.int32, device=hidden_states.device
-                ),
+
+            # Decode logits buffer, used by rocm_fp8_paged_mqa_logits.
+            decode_rows = _max_decode_logits_rows(hidden_states.shape[0])
+            if _USE_FUSED_PAGED_MQA_LOGITS:
+                _decode_logits_workspace(decode_rows, decode_max_model_len)
+            else:
+                workspace_manager.get_simultaneous(
+                    (
+                        (q_fp8.shape[1], decode_rows, decode_max_model_len),
+                        torch.float32,
+                    ),
+                )
+            # Transient logits tensor peak memory, produced by
+            # rocm_fp8_mqa_logits (prefill) and rocm_fp8_paged_mqa_logits
+            # (decode). Prefill logits are bounded by
+            # VLLM_SPARSE_INDEXER_MAX_LOGITS_MB via chunking in
+            # split_indexer_prefill_chunks; decode logits are smaller.
+            max_logits_elems = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+            max_logits = torch.empty(
+                max_logits_elems, dtype=torch.uint8, device=hidden_states.device
             )
-        if topk_indices_buffer is not None:
-            reserve_shardq_exchange(k_cache_prefix, q_fp8, weights, topk_indices_buffer)
+            # The DCP top-k merge allocates its candidates on top of the live
+            # logits: run it at the largest row count a step can merge.
+            merge_rows = decode_rows if use_pcp else hidden_states.shape[0]
+            if dcp_world_size > 1 and topk_indices_buffer is not None and merge_rows:
+                logits = max_logits.view(torch.float32)
+                logits = logits[: logits.numel() // merge_rows * merge_rows]
+                _merge_dcp_topk_global(
+                    logits.view(merge_rows, -1),
+                    topk_indices_buffer[:merge_rows, :topk_tokens].fill_(-1),
+                    topk_tokens,
+                    dcp_rank,
+                    dcp_world_size,
+                    cp_interleave,
+                    row_starts=torch.zeros(
+                        merge_rows, dtype=torch.int32, device=hidden_states.device
+                    ),
+                )
+            if topk_indices_buffer is not None:
+                reserve_shardq_exchange(
+                    k_cache_prefix, q_fp8, weights, topk_indices_buffer
+                )
 
         return rocm_aiter_sparse_attn_indexer_fake(
             hidden_states,
