@@ -577,6 +577,32 @@ def test_modelopt_nvfp4_leaves_excluded_parallel_lm_head_unquantized():
     assert isinstance(method, UnquantizedLinearMethod)
 
 
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_modelopt_nvfp4_excluded_hy_v3_mtp_head_loads_bf16_lm_head():
+    """The HY-V3 MTP head loads the BF16 lm_head.weight; Hy3 NVFP4 checkpoints
+    exclude the MTP layer, so the head must be built unquantized."""
+    from transformers import PretrainedConfig
+
+    from vllm.model_executor.models.hy_v3_mtp import HYV3SharedHead
+
+    config = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=["lm_head", "model.embed_tokens", "model.layers.80*"],
+    )
+    head = HYV3SharedHead(
+        PretrainedConfig(vocab_size=64, hidden_size=32),
+        quant_config=config,
+        prefix="model.layers.80.shared_head",
+    ).head
+    lm_head = torch.randn(64, 32, dtype=torch.bfloat16)
+    head.weight.weight_loader(head.weight, lm_head)
+
+    assert isinstance(head.quant_method, UnquantizedLinearMethod)
+    torch.testing.assert_close(head.weight.to(lm_head.dtype), lm_head)
+
+
 def test_modelopt_nvfp4_reads_exclude_modules_from_config_json():
     config = ModelOptNvFp4Config.from_config(
         {
