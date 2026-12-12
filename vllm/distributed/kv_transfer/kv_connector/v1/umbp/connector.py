@@ -40,6 +40,7 @@ from .data import (
     UMBPHandshakeMetadata,
     UMBPNamespace,
     tp_replicated_group_ids,
+    tp_replicated_layers,
 )
 from .runtime import UMBPRuntimeConfig, UMBPRuntimeFactory
 from .scheduler import UMBPStoreConnectorScheduler
@@ -201,6 +202,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             runtime, "shares_pool_across_ranks", False
         ) and bool(runtime_config.options.get("dedup_tp_replicated_kv", True))
         self._replicated_groups: frozenset[int] = frozenset()
+        self._replicated_parts: tuple[tuple[int, int], ...] = ()
         self._store_submitted = False
         self._kv_cache_events: UMBPStoreKVEvents | None = None
         self._namespace: UMBPNamespace | None = None
@@ -214,8 +216,23 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             if namespace is not None:
                 self._bind_scheduler_namespace(namespace)
         else:
+            part_layers: dict[str, int] = {}
+            if self._dedup_tp_replicated:
+                self._replicated_groups = tp_replicated_group_ids(
+                    kv_cache_config, topology
+                )
+                num_groups = len(kv_cache_config.kv_cache_groups)
+                for group_id, layers in tp_replicated_layers(
+                    kv_cache_config, topology
+                ).items():
+                    if group_id in self._replicated_groups:
+                        continue
+                    part = num_groups + group_id
+                    self._replicated_parts += ((group_id, part),)
+                    part_layers.update(dict.fromkeys(layers, part))
+                self._replicated_groups |= {part for _, part in self._replicated_parts}
             self._namespace = UMBPNamespace.from_vllm_config(
-                vllm_config, kv_cache_config
+                vllm_config, kv_cache_config, part_layers
             )
             if topology.pp_size > 1:
                 if UMBPNamespace.configured(vllm_config) is None:
@@ -227,11 +244,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 _warn_if_pp_stages_span_nodes()
                 # After the collectives, so that no stage is left waiting in them.
                 _reject_stage_missing_groups(kv_cache_config)
-            layout = KVLayoutPlanner.from_kv_cache_config(kv_cache_config)
-            if self._dedup_tp_replicated:
-                self._replicated_groups = tp_replicated_group_ids(
-                    kv_cache_config, topology
-                )
+            layout = KVLayoutPlanner.from_kv_cache_config(kv_cache_config, part_layers)
             self.connector_worker = UMBPStoreConnectorWorker(
                 runtime.create_worker_handle(
                     self._namespace.value, topology, layout.describe(topology)
@@ -254,6 +267,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             pcp_rank=topology.pcp_rank,
             dcp_rank=topology.dcp_rank,
             replicated_groups=self._replicated_groups,
+            replicated_parts=self._replicated_parts,
         )
 
     def _bind_scheduler_namespace(self, namespace: UMBPNamespace) -> None:
@@ -272,7 +286,9 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_worker is None or self._namespace is None:
             return None
         return UMBPHandshakeMetadata(
-            self._namespace.value, tuple(sorted(self._replicated_groups))
+            self._namespace.value,
+            tuple(sorted(self._replicated_groups)),
+            self._replicated_parts,
         )
 
     def set_xfer_handshake_metadata_pp_aware(
@@ -294,13 +310,16 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         ]
         # Only workers see per-layer specs, so the scheduler adopts their
         # replicated groups even when the namespace is configured.
-        replicated = {report.replicated_groups for report in reports}
+        replicated = {
+            (report.replicated_groups, report.replicated_parts) for report in reports
+        }
         if len(replicated) > 1:
             raise ValueError(
                 "UMBP workers must report the same replicated groups, got "
                 f"{sorted(replicated)}"
             )
-        self._replicated_groups = frozenset(replicated.pop() if replicated else ())
+        groups, self._replicated_parts = replicated.pop() if replicated else ((), ())
+        self._replicated_groups = frozenset(groups)
         if self._namespace is not None:
             if self.connector_scheduler.codec is not None:
                 self.connector_scheduler.codec = self._codec(self._namespace)
