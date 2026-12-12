@@ -213,6 +213,7 @@ class ReadStrategy(ABC):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         """Like read, with questions sharing canvases. Only if joint_reads."""
         raise NotImplementedError
@@ -231,6 +232,7 @@ class ReadStrategy(ABC):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         """One read per question, in order."""
 
@@ -408,6 +410,7 @@ class NextTokenStrategy(ReadStrategy):
         priority: int,
         cache_salt: str | None,
         trace_headers: Mapping[str, str] | None,
+        data_parallel_rank: int | None,
         extra_args: dict[str, Any] | None = None,
     ) -> None:
         """Prefill the tokens every question starts with, before the reads.
@@ -434,6 +437,7 @@ class NextTokenStrategy(ReadStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
         )
         async for _ in generator:
             pass
@@ -500,6 +504,7 @@ class NextTokenStrategy(ReadStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         ctx = self.context
         read_request = self._read_request(chat_template_kwargs, cache_salt)
@@ -525,6 +530,7 @@ class NextTokenStrategy(ReadStrategy):
             priority=priority,
             cache_salt=cache_salt,
             trace_headers=trace_headers,
+            data_parallel_rank=data_parallel_rank,
         )
         label_reads = await next_token_label_reads(
             ctx.engine_client,
@@ -534,6 +540,7 @@ class NextTokenStrategy(ReadStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
         )
 
         return [
@@ -700,6 +707,7 @@ class DiffusionGemmaCanvasStrategy(NextTokenStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         read_request = self._read_request(chat_template_kwargs, cache_salt)
         image_parts = await self._image_parts((media or {}).get("image", ()))
@@ -728,6 +736,7 @@ class DiffusionGemmaCanvasStrategy(NextTokenStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
             slots=slots,
         )
 
@@ -1112,6 +1121,7 @@ class JointSchemaStrategy(ReadStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         if instructions:
             raise StructuredDecisionError(
@@ -1400,6 +1410,7 @@ class D3Strategy(ReadStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         if instructions:
             raise StructuredDecisionError(
@@ -1966,6 +1977,7 @@ class NemotronDecisionStrategy(ReadStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
         read_kwargs: dict[str, Any] | None = None,
     ) -> list[QuestionRead]:
         if instructions or chat_template_kwargs:
@@ -2023,6 +2035,7 @@ class NemotronDecisionStrategy(ReadStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
         )
         reads = []
         for pack, ids, sampling, masks, read in zip(
@@ -2175,6 +2188,7 @@ class SlotLMStrategy(NextTokenStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         fixed = chat_template_kwargs in (None, {}, {"enable_thinking": False})
         if instructions or not fixed:
@@ -2209,6 +2223,7 @@ class SlotLMStrategy(NextTokenStrategy):
             priority=priority,
             cache_salt=cache_salt,
             trace_headers=trace_headers,
+            data_parallel_rank=data_parallel_rank,
             extra_args={PREFIX_LM_LEN: prefix_len},
         )
         slots = [[[i] for i in self.slot_ids[: len(q.options)]] for q in questions]
@@ -2231,6 +2246,7 @@ class SlotLMStrategy(NextTokenStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
         )
         return [
             self._question_read(r.result, groups, r.logprobs)
