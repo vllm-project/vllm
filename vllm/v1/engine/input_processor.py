@@ -181,15 +181,6 @@ class InputProcessor:
                 self.structured_outputs_config,
                 self.tokenizer,
             )
-            if (
-                params.prompt_logprob_token_ids is not None
-                and self.vllm_config.cache_config.kv_sharing_fast_prefill
-            ):
-                raise VLLMValidationError(
-                    "prompt_logprob_token_ids is incorrect with "
-                    "--kv-sharing-fast-prefill; disable it for scoring.",
-                    parameter="prompt_logprob_token_ids",
-                )
 
             self.validate_logits_processors_params(params)
 
