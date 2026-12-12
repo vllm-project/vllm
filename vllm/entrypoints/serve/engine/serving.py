@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Mapping
 from http import HTTPStatus
+from typing import Protocol
 
 from fastapi import Request
 
 from vllm import PromptType, SamplingParams, envs
 from vllm.config import ModelConfig
+from vllm.entrypoints.generate.base.protocol import PRIORITY_MAX, PRIORITY_MIN
 from vllm.entrypoints.openai.models.serving import (
     OpenAIModelRegistry,
     OpenAIServingModels,
@@ -16,7 +18,7 @@ from vllm.entrypoints.serve import create_error_response
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.engine.types import AnyRequest
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
-from vllm.exceptions import VLLMNotFoundError
+from vllm.exceptions import VLLMNotFoundError, VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.lora.request import LoRARequest
 from vllm.renderers.inputs.preprocess import (
@@ -26,6 +28,12 @@ from vllm.renderers.inputs.preprocess import (
 from vllm.sampling_params import BeamSearchParams
 from vllm.tracing import contains_trace_headers, extract_trace_headers
 from vllm.utils import random_uuid
+
+PRIORITY_HEADER = "X-Vllm-Priority"
+
+
+class _PrioritizedRequest(Protocol):
+    priority: int
 
 
 class BaseServing:
@@ -158,6 +166,26 @@ class BaseServing:
             return int(rank_str)
         except ValueError:
             return None
+
+    @staticmethod
+    def _get_priority(request: _PrioritizedRequest, raw_request: Request | None) -> int:
+        if raw_request is not None:
+            priority = raw_request.headers.get(PRIORITY_HEADER)
+            if priority is not None:
+                try:
+                    value = int(priority)
+                except ValueError:
+                    pass
+                else:
+                    if not PRIORITY_MIN <= value <= PRIORITY_MAX:
+                        raise VLLMValidationError(
+                            f"{PRIORITY_HEADER} must be between {PRIORITY_MIN} "
+                            f"and {PRIORITY_MAX}.",
+                            parameter="priority",
+                            value=value,
+                        )
+                    return value
+        return request.priority
 
     def _get_message_types(self, request: AnyRequest | AnyPoolingRequest) -> set[str]:
         """Retrieve the set of types from message content dicts up

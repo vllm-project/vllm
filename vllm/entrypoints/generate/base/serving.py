@@ -10,8 +10,6 @@ from fastapi import Request
 from vllm import RequestOutput
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
-    PRIORITY_MAX,
-    PRIORITY_MIN,
     PerRequestMetrics,
     SpeculativeDecodingMetrics,
 )
@@ -20,11 +18,10 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
-from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateRequest
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.engine.serving import BaseServing
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
-from vllm.exceptions import GenerationError, VLLMValidationError
+from vllm.exceptions import GenerationError
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.tokenizers import TokenizerLike
@@ -35,7 +32,6 @@ logger = init_logger(__name__)
 
 _T = TypeVar("_T")
 SESSION_ID_HEADER = "X-Session-ID"
-PRIORITY_HEADER = "X-Vllm-Priority"
 
 
 def build_per_request_timing_metrics(
@@ -224,34 +220,6 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
             if isinstance(session_id, str) and session_id:
                 return session_id
         return None
-
-    @staticmethod
-    def _get_priority(
-        request: (
-            ChatCompletionRequest
-            | CompletionRequest
-            | ResponsesRequest
-            | GenerateRequest
-        ),
-        raw_request: Request | None,
-    ) -> int:
-        if raw_request is not None:
-            priority = raw_request.headers.get(PRIORITY_HEADER)
-            if priority is not None:
-                try:
-                    value = int(priority)
-                except ValueError:
-                    pass
-                else:
-                    if not PRIORITY_MIN <= value <= PRIORITY_MAX:
-                        raise VLLMValidationError(
-                            f"{PRIORITY_HEADER} must be between {PRIORITY_MIN} "
-                            f"and {PRIORITY_MAX}.",
-                            parameter="priority",
-                            value=value,
-                        )
-                    return value
-        return request.priority
 
     async def _with_kv_transfer_rejection_cleanup(
         self,
