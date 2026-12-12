@@ -1010,15 +1010,13 @@ def test_nccl_weight_transfer_reinit_without_shutdown():
 
 @ray.remote(num_gpus=1)
 class MultiSourceInferenceWorker:
-    def __init__(self, worker_rank: int, num_workers: int):
+    def __init__(self, worker_rank: int, num_workers: int, backend: str):
         import contextlib
 
         device = _set_ray_assigned_device()
 
         from vllm.config.weight_transfer import WeightTransferConfig
-        from vllm.distributed.weight_transfer.nccl_engine import (
-            NCCLWeightTransferEngine,
-        )
+        from vllm.distributed.weight_transfer import WeightTransferEngineFactory
 
         class Recorder(torch.nn.Module):
             def __init__(self):
@@ -1032,8 +1030,8 @@ class MultiSourceInferenceWorker:
                     self.load_counts[name] = self.load_counts.get(name, 0) + 1
 
         self.recorder = Recorder()
-        self.engine = NCCLWeightTransferEngine(
-            WeightTransferConfig(backend="nccl"),
+        self.engine = WeightTransferEngineFactory.create_engine(
+            WeightTransferConfig(backend=backend),
             create_mock_vllm_config(rank=worker_rank, world_size=num_workers),
             device,
             self.recorder,
@@ -1074,6 +1072,7 @@ def trainer_send_from_source(
     tensor_shape: list[int],
     num_tensors_per_source: int,
     packed: bool,
+    backend: str,
 ) -> bool:
     from functools import cached_property
 
@@ -1085,6 +1084,13 @@ def trainer_send_from_source(
         WeightTransferTrainerFactory,
     )
     from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
+    from vllm.distributed.weight_transfer.torch_dist_engine import (
+        TorchDistTrainerInitInfo,
+    )
+
+    init_info_cls = (
+        TorchDistTrainerInitInfo if backend == "torch_dist" else NCCLTrainerInitInfo
+    )
 
     class Source(WeightSource):
         """Rank r owns (and broadcasts) `source_r.*`, like a pipeline stage."""
@@ -1129,7 +1135,7 @@ def trainer_send_from_source(
             pass
 
     engine = WeightTransferTrainerFactory.trainer_init(
-        NCCLTrainerInitInfo(
+        init_info_cls(
             master_address=master_address,
             master_port=master_port,
             world_size=world_size,
@@ -1151,7 +1157,19 @@ def trainer_send_from_source(
     reason="Need 4 GPUs for two NCCL sources and two inference workers.",
 )
 @pytest.mark.parametrize("packed", [False, True], ids=["unpacked", "packed"])
-def test_nccl_weight_transfer_from_multiple_sources(packed):
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param(
+            "nccl",
+            marks=pytest.mark.skipif(
+                not current_platform.is_cuda_alike(), reason="NCCL only"
+            ),
+        ),
+        "torch_dist",
+    ],
+)
+def test_nccl_weight_transfer_from_multiple_sources(packed, backend):
     """Two trainer ranks each own and broadcast half the parameters (like
     pipeline stages); both workers receive all of them, twice (the second
     round reusing metadata)."""
@@ -1167,7 +1185,7 @@ def test_nccl_weight_transfer_from_multiple_sources(packed):
 
     receivers = [
         MultiSourceInferenceWorker.remote(  # type: ignore[attr-defined]
-            worker_rank, num_workers
+            worker_rank, num_workers, backend
         )
         for worker_rank in range(num_workers)
     ]
@@ -1183,6 +1201,7 @@ def test_nccl_weight_transfer_from_multiple_sources(packed):
             tensor_shape,
             num_tensors_per_source,
             packed,
+            backend,
         )
         for rank in range(num_sources)
     ]

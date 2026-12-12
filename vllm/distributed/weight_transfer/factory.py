@@ -201,6 +201,12 @@ WeightTransferEngineFactory.register_engine(
 )
 
 WeightTransferEngineFactory.register_engine(
+    "torch_dist",
+    "vllm.distributed.weight_transfer.torch_dist_engine",
+    "TorchDistWeightTransferEngine",
+)
+
+WeightTransferEngineFactory.register_engine(
     "ipc",
     "vllm.distributed.weight_transfer.ipc_engine",
     "IPCWeightTransferEngine",
@@ -255,6 +261,12 @@ WeightTransferTrainerFactory.register_engine(
     "nccl",
     "vllm.distributed.weight_transfer.nccl_engine",
     "NCCLTrainerWeightTransferEngine",
+)
+
+WeightTransferTrainerFactory.register_engine(
+    "torch_dist",
+    "vllm.distributed.weight_transfer.torch_dist_engine",
+    "TorchDistTrainerWeightTransferEngine",
 )
 
 WeightTransferTrainerFactory.register_engine(

@@ -187,9 +187,14 @@ class NCCLRendezvous(Protocol):
 def _require_usable_communicator(comm: "PyNcclCommunicator") -> "PyNcclCommunicator":
     """A disabled communicator makes every broadcast a no-op (stale weights)."""
     if comm.disabled:
+        hint = (
+            ""
+            if current_platform.is_cuda_alike()
+            else " Use the 'torch_dist' backend on platforms without NCCL."
+        )
         raise RuntimeError(
             f"PyNccl communicator is disabled on {current_platform.device_type}; "
-            "NCCL weight transfer would be a no-op."
+            f"NCCL weight transfer would be a no-op.{hint}"
         )
     return comm
 
