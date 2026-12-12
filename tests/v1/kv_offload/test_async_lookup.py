@@ -81,6 +81,32 @@ class TestAsyncLookupManager:
         assert mgr.lookup(_key(3), healthy_ctx) is True
         assert mgr.lookup(_key(4), later_ctx) is True
 
+    @pytest.mark.parametrize("num_results", [0, 1, 3])
+    def test_wrong_result_count_only_fails_affected_group(self, num_results):
+        class WrongCountLookupManager(AsyncLookupManager):
+            def batch_lookup(
+                self, keys: list[OffloadKey], req_context: ReqContext
+            ) -> Iterable[bool]:
+                count = num_results if req_context.req_id == "bad" else len(keys)
+                return iter([True] * count)
+
+        mgr = WrongCountLookupManager(tier_type="test")
+        bad, healthy = _ctx("bad"), _ctx("healthy")
+        later = _ctx("later")
+        try:
+            assert mgr.lookup(_key(1), bad) is None
+            assert mgr.lookup(_key(2), bad) is None
+            assert mgr.lookup(_key(3), healthy) is None
+            mgr.flush()
+            assert mgr.lookup(_key(4), later) is None
+            mgr.flush()
+        finally:
+            mgr.shutdown()
+
+        assert mgr.lookup(_key(3), healthy) is True
+        assert mgr.lookup(_key(4), later) is True
+        assert [mgr.lookup(_key(i), bad) for i in (1, 2)] == [False, False]
+
     def test_new_key_returns_none(self):
         mgr = InMemoryLookupManager()
         assert mgr.lookup(_key(1), _ctx()) is None
