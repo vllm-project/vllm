@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import cast
+import json
+from typing import Any, cast
 
 from transformers import PreTrainedTokenizerBase
 
@@ -63,6 +64,37 @@ def _reorder_tool_results(
     return normalized
 
 
+def _expand_tool_references(
+    conversation: list[ConversationMessage], tools: list[dict[str, Any]] | None
+) -> list[ConversationMessage]:
+    """Represent tool references as text for Qwen4's native encoder."""
+    definitions = {}
+    for tool in tools or []:
+        function = tool.get("function", tool)
+        if isinstance(function, dict) and isinstance(function.get("name"), str):
+            definitions[function["name"]] = function
+    normalized: list[ConversationMessage] = []
+    for message in conversation:
+        content = message.get("content")
+        if not isinstance(content, list):
+            normalized.append(message)
+            continue
+        parts = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "tool_reference":
+                parts.append(part)
+                continue
+            name = part.get("name")
+            if not isinstance(name, str) or not name:
+                raise VLLMValidationError("tool_reference requires a tool name")
+            data: dict[str, Any] = {"tool_name": name}
+            if name in definitions:
+                data["definition"] = definitions[name]
+            parts.append({"type": "text", "text": json.dumps(data, ensure_ascii=False)})
+        normalized.append({**message, "content": parts})
+    return normalized
+
+
 class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
     """Render prompts with the checkpoint's native Qwen4 chat encoder."""
 
@@ -111,6 +143,7 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
         if kwargs.get("reasoning_effort") == "none":
             kwargs["reasoning_effort"] = "off"
         tools = kwargs.pop("tools", None)
+        conversation = _expand_tool_references(conversation, tools)
         kwargs = {
             key: value
             for key, value in kwargs.items()
