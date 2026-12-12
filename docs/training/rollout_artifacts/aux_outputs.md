@@ -141,7 +141,7 @@ With `object_key_prefix` and `enable_return_routed_experts` set, the engine refu
 
 ## Supported models
 
-MoE models whose routers the capture binds run with the default configuration; DeepSeek-V4 models need `--no-swa-bounded-replay`, and routed experts are refused with adaptive speculative verification. Verified end to end (multi-turn rollouts under group and trajectory scopes, every position compared with its first computation) on Qwen/Qwen3.5-397B-A17B-FP8, openai/gpt-oss-120b, ibm-granite/granite-4.0-tiny-preview (Mamba2 hybrid with partial hash hits) and deepseek-ai/DeepSeek-V4-Pro-DSpark.
+MoE models whose routers the capture binds run with the default configuration. On DeepSeek-V4 models, turn off bounded replay if enabled. Routed experts are refused with adaptive speculative verification. Verified end to end (multi-turn rollouts under group and trajectory scopes, every position compared with its first computation) on Qwen/Qwen3.5-397B-A17B-FP8, openai/gpt-oss-120b, ibm-granite/granite-4.0-tiny-preview (Mamba2 hybrid with partial hash hits) and deepseek-ai/DeepSeek-V4-Pro-DSpark.
 
 ## Limits
 
