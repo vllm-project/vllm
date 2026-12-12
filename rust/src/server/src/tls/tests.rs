@@ -29,7 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{HttpListenerMode, TlsConfig};
 use crate::listener::{Listener, MaybeTlsListener};
-use crate::{ConnectionTimeouts, serve_connections, tls};
+use crate::tls::{self, ReloadableTls};
+use crate::{ConnectionTimeouts, serve_connections};
 
 // ============================================================================
 // Test infrastructure
@@ -239,6 +240,7 @@ pub(crate) fn server_tls(certs: &TestCerts, cert_reqs: i32) -> TlsConfig {
         ca_certs: (cert_reqs != 0).then(|| certs.path("ca.pem")),
         cert_reqs,
         ciphers: None,
+        enable_ssl_refresh: false,
     }
 }
 
@@ -251,11 +253,12 @@ fn build_tls(certs: &TestCerts, cert: &str, key: Option<&str>) -> TlsConfig {
         ca_certs: None,
         cert_reqs: 0,
         ciphers: None,
+        enable_ssl_refresh: false,
     }
 }
 
 /// Generous per-connection timeouts that never fire during the fast tests.
-const TEST_TIMEOUTS: ConnectionTimeouts = ConnectionTimeouts {
+pub(super) const TEST_TIMEOUTS: ConnectionTimeouts = ConnectionTimeouts {
     header_read: Duration::from_secs(5),
     keep_alive_enabled: true,
 };
@@ -289,7 +292,7 @@ async fn spawn_server_with_timeouts(
     let server_shutdown = shutdown.clone();
     tokio::spawn(async move {
         let listener = match server_config {
-            Some(context) => MaybeTlsListener::tls(listener, context),
+            Some(context) => MaybeTlsListener::tls(listener, ReloadableTls::new(context)),
             None => MaybeTlsListener::plain(listener),
         };
         let _ = serve_connections(listener, app, server_shutdown.cancelled_owned(), timeouts).await;
@@ -301,7 +304,7 @@ async fn spawn_server_with_timeouts(
 /// optionally presenting a client identity (`<name>.pem` + `<name>.key`) for
 /// mTLS. Hostname verification is disabled (the IP-SAN match is not under test);
 /// chain verification stays on, so an untrusted server cert is still rejected.
-async fn connect_tls(
+pub(super) async fn connect_tls(
     certs: &TestCerts,
     addr: &str,
     identity: Option<&str>,
@@ -437,6 +440,7 @@ async fn serves_full_certificate_chain() {
         ca_certs: None,
         cert_reqs: 0,
         ciphers: None,
+        enable_ssl_refresh: false,
     };
     let (addr, shutdown) = spawn_server(Some(tls)).await;
     let response = https_get(&certs, &addr, None).await.expect("chained https request");
