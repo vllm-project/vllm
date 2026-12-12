@@ -403,3 +403,29 @@ def test_lightning_attention_prefill_decay(seq_len, with_history):
     )
     if history is not None:
         torch.testing.assert_close(history, original_history, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_linear_decode_forward_triton_with_strided_qkv():
+    """Projection views give the same output and cache update as dense copies."""
+    set_random_seed(42)
+    batch, heads, dim = 3, 4, 64
+    packed = torch.randn(batch + 1, 3, heads, 1, 2 * dim, device=DEVICE)
+    q, k, v = packed[1:, ..., ::2].unbind(dim=1)
+    q = q.contiguous()
+    k = k.transpose(0, 1).contiguous().transpose(0, 1)
+    slope = torch.linspace(0.1, 0.4, heads, device=DEVICE)
+    slots = torch.tensor([2, -1, 0], dtype=torch.int32, device=DEVICE)
+    initial = torch.randn(3, heads, dim, dim, device=DEVICE)
+    expected_cache = initial.clone()
+    actual_cache = initial.clone()
+
+    expected = linear_decode_forward_triton(
+        q.contiguous(), k.contiguous(), v.contiguous(), expected_cache, slope, slots
+    )
+    actual = linear_decode_forward_triton(q, k, v, actual_cache, slope, slots)
+
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual[::2], expected[::2], rtol=0, atol=0)
+    torch.testing.assert_close(actual_cache, expected_cache, rtol=0, atol=0)
+    torch.testing.assert_close(actual_cache[1], initial[1], rtol=0, atol=0)

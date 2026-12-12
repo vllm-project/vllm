@@ -54,9 +54,9 @@ def linear_attention_decode(
     slot_end: int | None = None,
     block_size: int = 32,
 ) -> torch.Tensor:
-    q = q[q_start:q_end].unsqueeze(2).contiguous()
-    k = k[q_start:q_end].unsqueeze(2).contiguous()
-    v = v[q_start:q_end].unsqueeze(2).contiguous()
+    q = q[q_start:q_end].unsqueeze(2)
+    k = k[q_start:q_end].unsqueeze(2)
+    v = v[q_start:q_end].unsqueeze(2)
     slot_id = state_indices_tensor[slot_start:slot_end]
     return linear_decode_forward_triton(
         q, k, v, kv_cache, slope_rate, slot_id, block_size

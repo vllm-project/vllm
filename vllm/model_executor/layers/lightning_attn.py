@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
-from einops import rearrange
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -601,8 +600,10 @@ def _linear_attn_decode_kernel(
     slot_idx,
     output_ptr,
     D: tl.constexpr,
-    qkv_b_stride,
-    qkv_h_stride,
+    H: tl.constexpr,
+    Q_STRIDES: tl.constexpr,
+    K_STRIDES: tl.constexpr,
+    V_STRIDES: tl.constexpr,
     cache_b_stride,
     cache_h_stride,
     cache_d0_stride,
@@ -639,9 +640,9 @@ def _linear_attn_decode_kernel(
     )
 
     # Calculate offsets for the current batch and head
-    q_offset = batch_id * qkv_b_stride + head_id * qkv_h_stride
-    k_offset = batch_id * qkv_b_stride + head_id * qkv_h_stride
-    v_offset = batch_id * qkv_b_stride + head_id * qkv_h_stride
+    q_offset = batch_id * Q_STRIDES[0] + head_id * Q_STRIDES[1]
+    k_offset = batch_id * K_STRIDES[0] + head_id * K_STRIDES[1]
+    v_offset = batch_id * V_STRIDES[0] + head_id * V_STRIDES[1]
 
     cache_offset = slot_id * cache_b_stride + head_id * cache_h_stride
 
@@ -650,9 +651,21 @@ def _linear_attn_decode_kernel(
     v_mask = v_d_offsets < D
 
     # Load query, key, and value tensors
-    q = tl.load(q_ptr + q_offset + qk_d_offsets, mask=qk_mask, other=0.0)
-    k = tl.load(k_ptr + k_offset + qk_d_offsets, mask=qk_mask, other=0.0)
-    v = tl.load(v_ptr + v_offset + v_d_offsets, mask=v_mask, other=0.0)
+    q = tl.load(
+        q_ptr + q_offset + qk_d_offsets * Q_STRIDES[3],
+        mask=qk_mask,
+        other=0.0,
+    )
+    k = tl.load(
+        k_ptr + k_offset + qk_d_offsets * K_STRIDES[3],
+        mask=qk_mask,
+        other=0.0,
+    )
+    v = tl.load(
+        v_ptr + v_offset + v_d_offsets * V_STRIDES[3],
+        mask=v_mask,
+        other=0.0,
+    )
 
     # Compute key-value outer product
     kv_outer = k[:, None] * v[None, :]
@@ -670,7 +683,8 @@ def _linear_attn_decode_kernel(
 
     # Update KV cache and store output
     tl.store(kv_ptr, kv_outer, mask=kv_mask)
-    tl.store(output_ptr + q_offset + v_d_offsets, output, mask=v_mask)
+    output_offset = (batch_id * H + head_id) * D
+    tl.store(output_ptr + output_offset + v_d_offsets, output, mask=v_mask)
 
 
 def linear_decode_forward_triton(
@@ -694,22 +708,17 @@ def linear_decode_forward_triton(
         BLOCK_SIZE: Size of blocks for processing
 
     Returns:
-        output: Attention output tensor
+        output: Contiguous attention output of shape [B, H * D]
 
     """
     B, H, _, D = q.shape
     assert k.shape == (B, H, 1, D)
     assert v.shape == (B, H, 1, D)
 
-    # Initialize output tensor
-    output = torch.empty_like(q)
+    output = torch.empty((B, H * D), dtype=q.dtype, device=q.device)
 
     # Set grid dimensions for the kernel
     grid = (B, H, D // BLOCK_SIZE)
-
-    # Calculate strides for tensors
-    qkv_b_stride = q.stride(0)
-    qkv_h_stride = q.stride(1)
 
     cache_b_stride = kv_caches.stride(0)
     cache_h_stride = kv_caches.stride(1)
@@ -726,8 +735,10 @@ def linear_decode_forward_triton(
         slot_idx,
         output,
         D,
-        qkv_b_stride,
-        qkv_h_stride,
+        H,
+        q.stride(),
+        k.stride(),
+        v.stride(),
         cache_b_stride,
         cache_h_stride,
         cache_d0_stride,
@@ -736,6 +747,4 @@ def linear_decode_forward_triton(
         BLOCK_SIZE=BLOCK_SIZE,
     )
 
-    # Reshape output and return
-    output = rearrange(output, "b h n d -> b n (h d)")
-    return output.squeeze(1).contiguous()
+    return output
