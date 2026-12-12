@@ -2572,6 +2572,11 @@ class FlashInferImpl(AttentionImpl):
         else:
             self.dcp_combine = partial(cp_lse_ag_out_rs, is_lse_base_on_e=False)
 
+    def _get_nvfp4_fp8_out(self) -> torch.Tensor:
+        # Allocated in __init__ only for NVFP4 with TRTLLM.
+        assert self._nvfp4_fp8_out is not None, "NVFP4 FP8 output buffer missing"
+        return self._nvfp4_fp8_out
+
     def fused_output_quant_supported(self, quant_key: QuantKey):
         if quant_key == kNvfp4Dynamic and self.is_kvcache_nvfp4:
             logger.warning_once(
@@ -2943,7 +2948,7 @@ class FlashInferImpl(AttentionImpl):
                         self.nvfp4_trtllm and output.dtype != FP8_DTYPE
                     )
                     if needs_fp8_out_prefill:
-                        out_prefill = self._nvfp4_fp8_out[:num_prefill_tokens]
+                        out_prefill = self._get_nvfp4_fp8_out()[:num_prefill_tokens]
                     else:
                         out_prefill = output[num_decode_tokens:]
 
@@ -3011,7 +3016,7 @@ class FlashInferImpl(AttentionImpl):
                 # Use a pre-allocated FP8 buffer and dequantize afterwards.
                 needs_fp8_out = self.is_kvcache_nvfp4 and output.dtype != FP8_DTYPE
                 if needs_fp8_out:
-                    out = self._nvfp4_fp8_out[:num_prefill_tokens]
+                    out = self._get_nvfp4_fp8_out()[:num_prefill_tokens]
 
                 prefill_kv_block_scales = None
                 if self.is_kvcache_nvfp4:
@@ -3160,7 +3165,7 @@ class FlashInferImpl(AttentionImpl):
                 # Use a pre-allocated FP8 buffer and dequantize afterwards.
                 needs_fp8_out = self.nvfp4_trtllm and output.dtype != FP8_DTYPE
                 if needs_fp8_out:
-                    out_decode = self._nvfp4_fp8_out[:num_decode_tokens]
+                    out_decode = self._get_nvfp4_fp8_out()[:num_decode_tokens]
                 else:
                     out_decode = output[:num_decode_tokens]
 
@@ -3291,7 +3296,7 @@ class FlashInferImpl(AttentionImpl):
                 # Use a pre-allocated FP8 buffer and dequantize afterwards.
                 needs_fp8_out = self.is_kvcache_nvfp4 and output.dtype != FP8_DTYPE
                 if needs_fp8_out:
-                    out = self._nvfp4_fp8_out[:num_decode_tokens]
+                    out = self._get_nvfp4_fp8_out()[:num_decode_tokens]
 
                 q_cu_seq_lens = attn_metadata.decode.q_cu_seq_lens
                 max_q_len = None
