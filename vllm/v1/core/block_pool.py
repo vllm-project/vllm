@@ -55,6 +55,8 @@ class BlockHashToBlockMap:
 
     def __init__(self, blocks: list[KVCacheBlock]):
         self._blocks = blocks
+        self._revision = 0
+        self._changed = False
         # Block id of one block per key.
         # Also untracked explicitly: Python 3.14+ no longer untracks dicts of
         # atomic values by itself.
@@ -62,6 +64,14 @@ class BlockHashToBlockMap:
         # All block ids, in insertion order, of keys cached by several blocks.
         # Kept apart so that `_cache` holds no containers.
         self._dup_ids: dict[BlockHashWithGroupId, dict[int, None]] = {}
+
+    @property
+    def revision(self) -> int:
+        """Coalesce cache changes between probes into a single revision."""
+        if self._changed:
+            self._revision += 1
+            self._changed = False
+        return self._revision
 
     def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         """Gets any block with the given block hash key."""
@@ -78,7 +88,9 @@ class BlockHashToBlockMap:
     def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
         """Inserts the KVCacheBlock to the cache"""
         block_id = self._cache.setdefault(key, block.block_id)
-        if block_id != block.block_id:
+        if block_id == block.block_id:
+            self._changed = True
+        else:
             self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
@@ -88,6 +100,7 @@ class BlockHashToBlockMap:
             if self._cache.get(key) != block_id:
                 return None
             del self._cache[key]
+            self._changed = True
         else:
             if dup_ids.pop(block_id, False) is False:
                 return None
@@ -100,6 +113,7 @@ class BlockHashToBlockMap:
         return len(self._cache)
 
     def clear(self) -> None:
+        self._changed = True
         self._cache.clear()
         self._dup_ids.clear()
 
