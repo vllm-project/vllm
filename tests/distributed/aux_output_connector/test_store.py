@@ -73,6 +73,7 @@ def _kv_cache_manager(
     block_pool = SimpleNamespace(
         get_cached_block=lambda block_hash, _: cached.get(block_hash),
         hash_block_size=_BLOCK_SIZE,
+        num_hash_lookahead_tokens=0,
     )
     manager = SimpleNamespace(
         block_size=hashes_per_block * _BLOCK_SIZE, block_pool=block_pool
@@ -2134,6 +2135,53 @@ def test_connector_keeps_mark_of_partly_loaded_block():
     _finish_empty_request(connector)
     cached[_HASHES[2]] = [Mock()]
     assert connector.max_cache_hit(request) == 8
+
+
+@pytest.mark.parametrize("first_rows_local", [False, True])
+def test_connector_requires_all_rows_of_an_extended_prompt_tail(first_rows_local):
+    cached = {_HASHES[0]: [Mock()], _HASHES[2]: [Mock()]}
+    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(cached, 4), 8)
+    if first_rows_local:
+        first = _SchedulerRequest("first", _HASHES[:1], 5, num_output_tokens=0)
+        connector.build_connector_meta(
+            _step_output(["first"], [0], [5]), {"first": first}
+        )
+        first.num_computed_tokens = 5
+        connector.request_finished(first)
+        assert _kv_cache_metadata(connector)[0] == _HASHES[:1]
+
+    # The client already has the first four rows. This run starts after them.
+    extension = _SchedulerRequest(
+        "extend", _HASHES[:3], 13, num_output_tokens=0, num_computed_tokens=4
+    )
+    extension.sampling_params.routed_experts_prompt_start = 4
+    connector.build_connector_meta(
+        _step_output(["extend"], [4], [9]), {"extend": extension}
+    )
+    extension.num_computed_tokens = 13
+    connector.request_finished(extension)
+    reader = _SchedulerRequest("reader", _HASHES[:3], 13, num_output_tokens=0)
+    assert connector.max_cache_hit(reader) == (12 if first_rows_local else 0)
+
+
+def test_overlapping_whole_block_and_tail_share_capacity():
+    other = [bytes([i + 8]) * 32 for i in range(4)]
+    cached = {other[-1]: [Mock()], _HASHES[2]: [Mock()], _HASHES[3]: [Mock()]}
+    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(cached, 4), 8)
+    for req_id, keys in (("other", other), ("tail", _HASHES[:3]), ("whole", _HASHES)):
+        length = len(keys) * _BLOCK_SIZE + 1
+        req = _SchedulerRequest(req_id, keys, length, num_output_tokens=0)
+        connector.build_connector_meta(
+            _step_output([req_id], [0], [length]), {req_id: req}
+        )
+        req.num_computed_tokens = length
+        connector.request_finished(req)
+        _, released = _kv_cache_metadata(connector)
+        assert released == []
+        if req_id == "other":
+            del cached[other[-1]]
+    reader = _SchedulerRequest("reader", other, 17, num_output_tokens=0)
+    assert connector.max_cache_hit(reader) == 16
 
 
 def test_connector_marks_partly_computed_block_once_its_hash_exists():

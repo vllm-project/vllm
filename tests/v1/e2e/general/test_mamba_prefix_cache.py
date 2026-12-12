@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 
@@ -1122,3 +1123,39 @@ def test_mamba_mid_block_resume_exports_into_resumed_block(
         del engine
         torch.accelerator.empty_cache()
         cleanup_dist_env_and_memory()
+
+
+def test_inline_routed_experts_replay_partial_prompt(vllm_runner):
+    unit = 64
+    boundary = BLOCK_SIZE + unit
+    prompt = TokensPrompt(
+        prompt_token_ids=[(i % 2000) + 3 for i in range(boundary + 1)]
+    )
+    params = SamplingParams(temperature=0, max_tokens=1, detokenize=False)
+    with vllm_runner(
+        "Qwen/Qwen3-Next-80B-A3B-Instruct",
+        load_format="dummy",
+        hf_overrides={"num_hidden_layers": 4, "num_experts": 16},
+        skip_tokenizer_init=True,
+        additional_config={"gdn_prefill_backend": "triton"},
+        enable_flashinfer_autotune=False,
+        enforce_eager=True,
+        async_scheduling=False,
+        max_model_len=2048,
+        max_num_seqs=1,
+        kv_cache_memory_bytes=256 << 20,
+        block_size=BLOCK_SIZE,
+        prefix_match_unit=unit,
+        enable_prefix_caching=True,
+        enable_return_routed_experts=True,
+    ) as runner:
+        llm = runner.get_llm()
+        (cold,) = llm.generate(prompt, params)
+        (warm,) = llm.generate(prompt, params)
+
+    assert cold.num_cached_tokens == 0
+    assert warm.num_cached_tokens == boundary
+    first_rows = cold.outputs[0].routed_experts
+    replayed = warm.outputs[0].routed_experts
+    assert first_rows is not None and replayed is not None
+    np.testing.assert_array_equal(replayed[:boundary], first_rows[:boundary])
