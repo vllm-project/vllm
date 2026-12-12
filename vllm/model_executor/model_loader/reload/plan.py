@@ -130,8 +130,8 @@ def plan_loads(
     Call between `start_reload` and `finish_reload`: the plan traces the
     real tensors in the layout `begin_direct_reload` applied. With
     `in_place=True` (sparse updates), trace the live tensors instead, which
-    `check_sparse_plannable` requires to hold checkpoint bytes; a loader's
-    constant writes then land on live tensors (padding fills). Incoming
+    `check_sparse_plannable` requires to hold checkpoint bytes. Then loaders'
+    constant writes (padding fills) run on the live, serving tensors. Incoming
     tensors are data-free traces, so nothing is loaded. Loaders' constant
     writes land, as on the `load_weights` path; so do writes into
     non-checkpoint GPU tensors fed by a read of a checkpoint tensor (a
@@ -426,8 +426,8 @@ def check_plannable(model: torch.nn.Module) -> None:
 def check_sparse_plannable(model: torch.nn.Module) -> None:
     """Refuse a model whose live tensors are not its checkpoint bytes, beyond
     `check_plannable`: post-load processing changed a layout or loader
-    attribute, quantized, or reordered MoE weights in place (FlashInfer, AITER,
-    MoonEP and out-of-tree backends), so sparse writes would land wrong.
+    attribute, quantized, or repacked MoE weights (FlashInfer, AITER, MoonEP,
+    CPU, XPU and out-of-tree backends), so sparse writes would land wrong.
 
     Raises:
         RuntimeError: the model cannot take sparse in-place writes.
@@ -459,7 +459,17 @@ def check_sparse_plannable(model: torch.nn.Module) -> None:
                 f"sparse load plan: post-load processing changed the loader "
                 f"attributes of {name!r}"
             )
-    in_place = (UnquantizedMoeBackend.TRITON, UnquantizedMoeBackend.BATCHED_TRITON)
+    # These repack, reorder or pad expert weights after loading.
+    repacked = {
+        UnquantizedMoeBackend.FLASHINFER_TRTLLM,
+        UnquantizedMoeBackend.FLASHINFER_CUTLASS,
+        UnquantizedMoeBackend.FLASHINFER_CUTEDSL,
+        UnquantizedMoeBackend.AITER,
+        UnquantizedMoeBackend.MOONEP,
+        UnquantizedMoeBackend.CPU,
+        UnquantizedMoeBackend.XPU,
+        UnquantizedMoeBackend.OOT,
+    }
     for name, module in model.named_modules():
         method = getattr(module, "quant_method", None)
         if getattr(module, "allow_rocm_bf16x3_router_gemm", False):
@@ -469,9 +479,9 @@ def check_sparse_plannable(model: torch.nn.Module) -> None:
         ):
             continue
         elif isinstance(method, UnquantizedFusedMoEMethod):
-            if method.unquantized_backend in in_place:
+            if method.unquantized_backend not in repacked:
                 continue
-            reason = f"MoE backend {method.unquantized_backend} may reorder weights"
+            reason = f"MoE backend {method.unquantized_backend} repacks weights"
         else:
             reason = f"quant method {type(method).__name__}"
         raise RuntimeError(f"sparse load plan: {reason} ({name})")
