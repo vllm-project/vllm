@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal, TypeAlias
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import Annotated, Any, Literal, TypeAlias
 
 import torch
 from torch import nn
@@ -38,6 +38,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -46,6 +47,7 @@ from .module_mapping import MultiModelKeys
 from .siglip import SiglipVisionModel
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -229,7 +231,11 @@ class PaliGemmaMultiModalProcessor(BaseMultiModalProcessor[PaliGemmaProcessingIn
     dummy_inputs=PaliGemmaDummyInputsBuilder,
 )
 class PaliGemmaForConditionalGeneration(
-    nn.Module, SupportsLoRA, SupportsMultiModal, SupportsPP
+    nn.Module,
+    SupportsLoRA,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsEncoderCudaGraph,
 ):
     packed_modules_mapping = {
         "qkv_proj": [
@@ -270,6 +276,9 @@ class PaliGemmaForConditionalGeneration(
         self.config = config
         self.multimodal_config = multimodal_config
         self.quant_config = quant_config
+        self._num_image_tokens = (
+            config.vision_config.image_size // config.vision_config.patch_size
+        ) ** 2
 
         with self._mark_tower_model(vllm_config, "image"):
             self.vision_tower = SiglipVisionModel(
@@ -402,3 +411,157 @@ class PaliGemmaForConditionalGeneration(
     ) -> tuple[int, int | None]:
         del modality, mm_kwargs
         return num_mm_embeds, num_mm_embeds
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        out_hidden_size = int(self.config.vision_config.projection_dim)
+        if isinstance(self.vision_tower, StageMissingLayer) or isinstance(
+            self.multi_modal_projector, StageMissingLayer
+        ):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        weights_on_accelerator = all(
+            p.device.type != "cpu"
+            for module in (self.vision_tower, self.multi_modal_projector)
+            for p in module.parameters()
+        )
+        if not weights_on_accelerator:
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        return EncoderCudaGraphConfig(
+            modalities=["image"],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        min_budget = self._num_image_tokens
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (min_budget, max_budget)
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        pixel_values = mm_kwargs["pixel_values"]
+        num_images = (
+            len(pixel_values)
+            if isinstance(pixel_values, (list, tuple))
+            else pixel_values.shape[0]
+        )
+        return [
+            EncoderItemSpec(
+                input_size=self._num_image_tokens,
+                output_tokens=self._num_image_tokens,
+            )
+            for _ in range(num_images)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        if isinstance(pixel_values, (list, tuple)):
+            if len(indices) == 0:
+                return {"pixel_values": []}
+            return {
+                "pixel_values": torch.stack(
+                    [pixel_values[i] for i in indices], dim=0
+                ).contiguous()
+            }
+
+        if len(indices) == 0:
+            return {"pixel_values": pixel_values[:0]}
+        return {"pixel_values": pixel_values[indices].contiguous()}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ):
+        del max_frames_per_batch, dtype, path, axis_keys
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        num_images = max(1, min(token_budget // self._num_image_tokens, max_batch_size))
+        image_size = self.config.vision_config.image_size
+        num_channels = getattr(self.config.vision_config, "num_channels", 3)
+        target_dtype = self.vision_tower.get_input_embeddings().weight.dtype
+        dummy_pixel_values = torch.zeros(
+            num_images,
+            num_channels,
+            image_size,
+            image_size,
+            device=device,
+            dtype=target_dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": dummy_pixel_values})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        del max_batch_size, max_frames_per_batch, path
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        target_dtype = self.vision_tower.get_input_embeddings().weight.dtype
+        pixel_values = mm_kwargs["pixel_values"]
+        if isinstance(pixel_values, (list, tuple)):
+            pixel_values = torch.stack(list(pixel_values), dim=0)
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": pixel_values.to(dtype=target_dtype)},
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        image_features = self._image_pixels_to_features(
+            self.vision_tower,
+            values["pixel_values"],
+        )
+        return self.multi_modal_projector(image_features).flatten(end_dim=1)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        image_input = self._parse_and_validate_image_input(**mm_kwargs)
+        assert image_input is not None
+        return self._process_image_input(image_input).flatten(end_dim=1)
