@@ -100,6 +100,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       "Tensor? topk_weights, Tensor sorted_token_ids, Tensor expert_ids, "
       "Tensor num_tokens_post_padded, int top_k) -> ()");
   #endif
+  #ifdef VLLM_ENABLE_NVFP4_MOE_W4A16
+  // SM12x NVFP4 MoE with BF16 activations for up to 16 tokens.
+  m.def(
+      "nvfp4_moe_w4a16(Tensor! out, Tensor hidden_states, Tensor topk_ids, "
+      "Tensor topk_weights, Tensor w13, Tensor w13_scale, Tensor w13_alpha, "
+      "Tensor w2, Tensor w2_scale, Tensor w2_alpha, Tensor! workspace) -> ()");
+  #endif
 
   m.def(
       "moe_wna16_marlin_gemm(Tensor! a, Tensor? c_or_none,"
@@ -184,6 +191,9 @@ STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
   m.impl("moe_wna16_gemm", TORCH_BOX(&moe_wna16_gemm));
   #ifdef VLLM_ENABLE_LUT_B_MOE
   m.impl("lut_b_moe_gemm", TORCH_BOX(&lut_b_moe_gemm));
+  #endif
+  #ifdef VLLM_ENABLE_NVFP4_MOE_W4A16
+  m.impl("nvfp4_moe_w4a16", TORCH_BOX(&nvfp4_moe_w4a16));
   #endif
   m.impl("shuffle_rows", TORCH_BOX(&shuffle_rows));
   m.impl("grouped_topk", TORCH_BOX(&grouped_topk));

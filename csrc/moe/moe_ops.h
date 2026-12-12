@@ -114,3 +114,14 @@ void lut_b_moe_gemm(torch::stable::Tensor const& a,
                     torch::stable::Tensor const& num_tokens_post_padded,
                     int64_t top_k);
 #endif
+
+#ifdef VLLM_ENABLE_NVFP4_MOE_W4A16
+void nvfp4_moe_w4a16(
+    torch::stable::Tensor& out, torch::stable::Tensor const& hidden_states,
+    torch::stable::Tensor const& topk_ids,
+    torch::stable::Tensor const& topk_weights, torch::stable::Tensor const& w13,
+    torch::stable::Tensor const& w13_scale,
+    torch::stable::Tensor const& w13_alpha, torch::stable::Tensor const& w2,
+    torch::stable::Tensor const& w2_scale,
+    torch::stable::Tensor const& w2_alpha, torch::stable::Tensor& workspace);
+#endif
