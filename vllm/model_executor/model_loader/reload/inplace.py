@@ -46,7 +46,7 @@ def reload_weights(
     weights_iterator: Iterable[tuple[str, torch.Tensor]] | None,
     weights_path: str | None,
     is_checkpoint_format: bool,
-) -> None:
+) -> set[str] | None:
     """Reload a model's weights in place from a weights iterator, or else
     through the model loader's `reload_model`.
 
@@ -64,6 +64,10 @@ def reload_weights(
         is_checkpoint_format: set to False if weights have already been
             processed into kernel format (repacking, renaming, etc.)
 
+    Returns:
+        The names of the weights that were not reloaded, or None when the
+        model loader does not report them. Quantized models are not checked.
+
     """
     for module in model.modules():
         if isinstance(module, WeightReloadValidator):
@@ -71,10 +75,9 @@ def reload_weights(
 
     # TODO(@kylesayrs): generalize to all runners and loaders
     if weights_iterator is not None:
-        reload_weights_from_iterator(
+        return reload_weights_from_iterator(
             vllm_config, model, weights_iterator, is_checkpoint_format
         )
-        return
 
     if not is_checkpoint_format:
         logger.warning(
@@ -93,7 +96,7 @@ def reload_weights(
         model_config.revision = None
 
     model_loader = _get_reload_loader(model, vllm_config.load_config)
-    model_loader.reload_model(
+    return model_loader.reload_model(
         vllm_config, model_config, model, is_checkpoint_format=is_checkpoint_format
     )
 
@@ -117,8 +120,14 @@ def reload_weights_from_iterator(
     model: nn.Module,
     weights_iterator: Iterable[tuple[str, torch.Tensor]],
     is_checkpoint_format: bool,
-) -> None:
-    """Reload a model's weights in place from `(name, tensor)` pairs."""
+) -> set[str]:
+    """Reload a model's weights in place from `(name, tensor)` pairs.
+
+    Returns:
+        The names of the weights that were not reloaded. Quantized models are
+        not checked.
+
+    """
     model_config = vllm_config.model_config
     load_config = vllm_config.load_config
     weights_to_load = {
@@ -158,6 +167,7 @@ def reload_weights_from_iterator(
         "Reloading and processing weights took %.2f seconds",
         diff_seconds,
     )
+    weights_not_loaded: set[str] = set()
     if model_config.quantization is None and loaded_weights is not None:
         weights_not_loaded = weights_to_load - loaded_weights
         if weights_not_loaded:
@@ -165,3 +175,4 @@ def reload_weights_from_iterator(
                 "Following weights were not loaded from checkpoint: %s",
                 weights_not_loaded,
             )
+    return weights_not_loaded
