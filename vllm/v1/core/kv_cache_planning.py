@@ -1087,6 +1087,28 @@ def kv_cache_groups_tp_replicas(
     )
 
 
+def _device_blocks_per_request(
+    vllm_config: VllmConfig, groups: list[KVCacheGroup]
+) -> int:
+    return sum(
+        group.max_allocated_blocks_per_request(vllm_config)
+        for group in groups
+        if not group.host_resident
+    )
+
+
+def _workload_block_limit(vllm_config: VllmConfig, groups: list[KVCacheGroup]) -> int:
+    scheduler = vllm_config.scheduler_config
+    # All active requests share the pool and its one reserved null block.
+    blocks = 1 + scheduler.max_num_seqs * _device_blocks_per_request(
+        vllm_config, groups
+    )
+    if scheduler.watermark and scheduler.max_num_seqs > 1:
+        # Admission keeps this fraction of the pool free for running requests.
+        return math.ceil(blocks / (1 - scheduler.watermark))
+    return blocks
+
+
 def _max_memory_usage_bytes_from_groups(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
@@ -1108,11 +1130,7 @@ def _max_memory_usage_bytes_from_groups(
     bytes_per_block = _pool_bytes_per_block_from_builder(
         builder, vllm_config, kv_cache_groups
     )
-    total_blocks = sum(
-        group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
-    )
-
-    return bytes_per_block * total_blocks
+    return bytes_per_block * _device_blocks_per_request(vllm_config, kv_cache_groups)
 
 
 def _estimate_max_model_len_from_groups(
@@ -1476,6 +1494,10 @@ def get_kv_cache_configs(
     min_num_blocks = min(
         kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
     )
+    if vllm_config.cache_config.limit_kv_cache_to_workload:
+        min_num_blocks = min(
+            min_num_blocks, _workload_block_limit(vllm_config, global_kv_cache_groups)
+        )
     for i, kv_cache_config in enumerate(kv_cache_configs):
         if kv_cache_config.num_blocks == min_num_blocks:
             continue
@@ -1688,6 +1710,13 @@ def finalize_extensible_kv_cache(
         _auto_fit_max_model_len(
             builder, vllm_config, groups_per_worker, available_memory, after_warmup=True
         )
+        if vllm_config.cache_config.limit_kv_cache_to_workload:
+            num_blocks = min(
+                num_blocks,
+                _workload_block_limit(
+                    vllm_config, scheduler_kv_cache_config.kv_cache_groups
+                ),
+            )
     shrink_kv_cache_configs(
         vllm_config, kv_cache_configs + [scheduler_kv_cache_config], num_blocks
     )

@@ -45,6 +45,13 @@ from vllm import LLM
 llm = LLM(model="Qwen/Qwen2.5-VL-3B-Instruct", max_model_len=2048, max_num_seqs=2)
 ```
 
+By default, vLLM can use spare device memory for KV cache blocks, including
+prefixes from completed requests. Set `limit_kv_cache_to_workload=True` (or
+`--limit-kv-cache-to-workload` with `vllm serve`) to size the device cache
+for the configured concurrency and context length. This leaves more memory
+available to other workloads when the cache would otherwise exceed that size.
+Cached prefixes may be evicted sooner.
+
 ## Reduce CUDA Graphs
 
 By default, we optimize model inference using CUDA graphs which take up extra memory in the GPU.

@@ -63,6 +63,22 @@ def test_decoder_max_context_length_validation(
 
 
 @create_new_process_for_each_test()
+def test_workload_limited_kv_cache_serves_full_context(vllm_runner: type[VllmRunner]):
+    with vllm_runner(
+        model_name="vllm/llama-160m",
+        max_model_len=66,
+        max_num_seqs=1,
+        block_size=16,
+        limit_kv_cache_to_workload=True,
+        enforce_eager=True,
+    ) as vllm_model:
+        # Five data blocks (the last partially used) and the reserved null block.
+        assert vllm_model.llm.llm_engine.vllm_config.cache_config.num_gpu_blocks == 6
+        [(token_ids, _)] = vllm_model.generate_greedy([[43] * 65], max_tokens=1)
+        assert len(token_ids) == 66
+
+
+@create_new_process_for_each_test()
 @pytest.mark.parametrize("model", ["vllm/llama-160m"])
 def test_auto_fit_max_model_len_rejects_oversized_input(
     model: str,
