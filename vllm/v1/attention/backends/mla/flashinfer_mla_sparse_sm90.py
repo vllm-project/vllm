@@ -33,6 +33,7 @@ kernel but not wired yet (it needs a group-quantizing cache-write op).
 """
 
 import functools
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -112,6 +113,48 @@ def _pack_topk_indices(
         tl.where(values >= 0, values, tl.maximum(first_slot, 0)),
         mask=mask,
     )
+
+
+def _h20_target_layers(layer_names: list[str], depth: int) -> frozenset[str]:
+    # A single builder may own both target and draft attention layers.
+    return frozenset(
+        name
+        for name in layer_names
+        if (m := re.search(r"layers\.(\d+)\.", name)) and int(m[1]) < depth
+    )
+
+
+@triton.jit
+def _prepare_h20_topk(
+    slots,
+    ptr,
+    reqs,
+    seq,
+    ends,
+    table,
+    lengths,
+    width: tl.constexpr,
+    pitch: tl.constexpr,
+    nr: tl.constexpr,
+):
+    row = tl.program_id(0)
+    i = tl.program_id(1)
+    col = i * 256 + tl.arange(0, 256)
+    req = tl.maximum(0, tl.minimum(tl.load(reqs + row), nr - 1))
+    ctx = tl.load(seq + req) - tl.load(ends + req + 1) + row + 1
+    target = tl.where(ctx <= 2048, ctx, 2048 + ctx % 4)
+    # The pointer delta is an upper bound. FA3 also clamps each work item
+    # on device at replay time as the target advances.
+    bound = tl.load(ptr + row + 1) - tl.load(ptr + row)
+    n = tl.maximum(1, tl.minimum(target, tl.minimum(bound, width)))
+    start = row.to(tl.int64) * width
+    if i == 0:
+        tl.store(lengths + row, n)
+    v = tl.load(slots + start + col, col < n, -1)
+    first = tl.maximum(tl.load(slots + start), 0)
+    # This maps holes to exactly the same slot and multiplicity as FA3.
+    value = tl.where(col < n, tl.where(v < 0, first, v), -1)
+    tl.store(table + row.to(tl.int64) * pitch + col, value, col < width)
 
 
 @triton.jit
@@ -509,6 +552,11 @@ class FlashInferMLASparseSM90Metadata(FlashInferMLASparseMetadata):
     # HiSparse reads prefill rows from a different cache than decode rows
     # when it stages them, so mixed batches plan them separately.
     prefill_state: _SM90State | None = None
+    # Exact row bounds and stable scratch for the BF16 H20 decode graph.
+    h20_layers: frozenset[str] = frozenset()
+    h20_decode: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = (
+        None
+    )
 
 
 class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
@@ -566,6 +614,37 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             index_kpool=int(getattr(hf_config, "index_kpool", 1) or 1),
         )
         self.state = make_state()
+        self._h20_tables = None
+        depth = getattr(hf_config, "num_hidden_layers", 0)
+        self._h20_layers = _h20_target_layers(layer_names, depth)
+        if (
+            self._h20_layers
+            and not hisparse
+            and kv_plan_dtype == torch.bfloat16
+            and impl.num_heads == 8
+            and impl.kv_lora_rank == 512
+            and impl.qk_rope_head_dim == 0
+            and hf_config.index_topk == 2048
+            and getattr(hf_config, "index_kpool", None) == 4
+            and topk_indices_buffer.shape[1] == 2176
+            and vllm_config.parallel_config.tensor_parallel_size == 8
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+            and device.type == "cuda"
+        ):
+            from vllm.v1.attention.ops.flashmla import is_flashmla_sparse_supported
+
+            props = torch.cuda.get_device_properties(device)
+            if (props.name, props.major, props.multi_processor_count) == (
+                "NVIDIA H20",
+                9,
+                78,
+            ) and is_flashmla_sparse_supported()[0]:
+                sched = vllm_config.scheduler_config
+                cap = min(4 * sched.max_num_seqs, sched.max_num_batched_tokens)
+                self._h20_tables = (
+                    torch.empty((cap, 2176), dtype=torch.int32, device=device),
+                    torch.empty(cap, dtype=torch.int32, device=device),
+                )
         self.prefill_state = (
             make_state(workspace=self.state.workspace) if hisparse else None
         )
@@ -708,6 +787,19 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             metadata,
         )
         metadata.state = metadata.prefill_state = self.state
+        if (
+            getattr(self, "_h20_tables", None) is not None
+            and metadata.prefill is None
+            and metadata.topk_start == 0
+            and common_attn_metadata.max_query_len <= 4
+            and 24 <= num_decode_rows <= len(self._h20_tables[0])
+        ):
+            metadata.h20_layers = self._h20_layers
+            metadata.h20_decode = (
+                common_attn_metadata.seq_lens,
+                common_attn_metadata.query_start_loc,
+                *self._h20_tables,
+            )
         if plan_prefill_separately:
             assert self.prefill_state is not None and self._batch_rows is not None
             self._plan(
@@ -890,6 +982,46 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
                 return_valid_counts=True,
             )
+        buffers = getattr(attn_metadata, "h20_decode", None)
+        if (
+            buffers is not None
+            and num_tokens == attn_metadata.num_decode_tokens
+            and getattr(layer, "layer_name", None) in attn_metadata.h20_layers
+            and q_nope.shape[1:] == (8, 512)
+            and q_pe.shape[-1] == 0
+            and not self.use_fp8_kv_cache
+            and q_nope.dtype == kv_c_and_k_pe_cache.dtype == torch.bfloat16
+            and topk_slots.is_contiguous()
+            and topk_slots.shape == (num_tokens, 2176)
+        ):
+            from vllm.v1.attention.ops.flashmla import flash_mla_sparse_fwd
+
+            state = attn_metadata.state
+            assert state is not None
+            seq, ends, table, lengths = buffers
+            # The plan may include slack. Derive exact limits from the device
+            # batch and preserve FA3's repeated first slot when keys are missing.
+            _prepare_h20_topk[(num_tokens, triton.cdiv(2176, 256))](
+                topk_slots,
+                state.kv_indptr,
+                attn_metadata.req_id_per_token,
+                seq,
+                ends,
+                table,
+                lengths,
+                2176,
+                2176,
+                min(len(seq), len(ends) - 1),
+            )
+            kv, _ = flat_kv_row_view(kv_c_and_k_pe_cache, attn_metadata.block_size)
+            out, _, _ = flash_mla_sparse_fwd(
+                q_nope,
+                kv.view(-1, 1, 512),
+                table[:num_tokens, None, :],
+                state.sm_scale,
+                topk_length=lengths[:num_tokens],
+            )
+            return out, None
         out = self._run_mqa_kernel(
             q_nope,
             q_pe,
