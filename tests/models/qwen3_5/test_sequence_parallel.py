@@ -5,7 +5,10 @@
 import pytest
 
 from tests.models.registry import _HfExamplesInfo
-from tests.utils import compare_all_settings, multi_gpu_test
+from tests.utils import (
+    compare_all_settings,
+    multi_gpu_test,
+)
 from vllm.platforms import current_platform
 
 MODEL_ID = "vllm/Qwen3.5-0.8B-text-only"
