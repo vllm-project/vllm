@@ -1,21 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GDP prefill (the mixer's `gdp_prefill`) and FlashInfer's decode/verify
-kernel in the mixer's argument layout, against the recurrence: per token the
-state decays once, takes `num_householder` beta-gated delta steps, and is read
-out with the query."""
+"""GDP prefill (the mixer's `gdp_prefill`), FlashInfer's decode/verify kernel
+and the MTP verify's CUDA recurrence in the mixer's argument layout, against the
+recurrence: per token the state decays once, takes `num_householder` beta-gated
+delta steps, and is read out with the query."""
+
+import threading
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.utils import multi_gpu_only
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.mamba.checkpoint import (
+    MambaPrefillCheckpointExporter,
+    MambaPrefillCheckpointMetadata,
+)
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast, gdp_recur, gdp_series
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
     gdp_prefill,
     missing_gdp_kernels,
+    plan_gdp_checkpoint_split,
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
@@ -37,30 +46,37 @@ def _forward_context(dist_init, workspace_init):
         yield
 
 
-def _mixer(heads: int) -> NemotronShortcutGDPMixer:
+def _mixer(heads: int, num_householder: int = 2) -> NemotronShortcutGDPMixer:
     config = make_config(
         gdp_num_heads=heads,
         gdp_num_groups=heads,
         gdp_head_dim=VALUE,
         gdp_key_head_dim=KEY,
+        gdp_num_householder=num_householder,
     )
     return build(lambda: NemotronShortcutGDPMixer(config, prefix="gdp"))
 
 
-def _normalize(x: torch.Tensor) -> torch.Tensor:
-    x = x.float()
+def _normalize(x: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    x = x.to(dtype)
     return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
 
 
 def _step(mixer, state, q, k, v, a, b, l2norm: bool = True):
-    """One token of the recurrence over `state` [rows, heads, VALUE, KEY]."""
-    norm = _normalize if l2norm else torch.Tensor.float
-    decay = (-mixer.A_log.exp() * F.softplus(a.float() + mixer.dt_bias)).exp()
+    """One token of the recurrence over `state` [rows, heads, VALUE, KEY], in
+    the state's dtype."""
+    dtype = state.dtype
+
+    def norm(x: torch.Tensor) -> torch.Tensor:
+        return _normalize(x, dtype) if l2norm else x.to(dtype)
+
+    A_log, dt_bias = mixer.A_log.to(dtype), mixer.dt_bias.to(dtype)
+    decay = (-A_log.exp() * F.softplus(a.to(dtype) + dt_bias)).exp()
     state *= decay[:, :, None, None]
     for j in range(mixer.num_householder):
         key = norm(k[:, j])
-        residual = v[:, j].float() - (state * key[:, :, None]).sum(-1)
-        beta = b[:, j].float().sigmoid()[:, :, None]
+        residual = v[:, j].to(dtype) - (state * key[:, :, None]).sum(-1)
+        beta = b[:, j].to(dtype).sigmoid()[:, :, None]
         state += (beta * residual)[:, :, :, None] * key[:, :, None]
     return (state * norm(q)[:, :, None]).sum(-1) / KEY**0.5
 
@@ -227,3 +243,396 @@ def test_prefill_kernel_matches_recurrence(lengths, heads):
         # tokens a few state entries drift by ~2.5e-3.
         torch.testing.assert_close(last[request], state[0], atol=5e-3, rtol=2e-2)
     torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
+
+
+@multi_gpu_only(num_gpus=2)
+def test_prefill_replay_keeps_devices_apart():
+    """Two GPUs in one process run a prefill of the same layout, each on its
+    default stream, whose handle is 0 on every device. Each device records
+    its own FlashInfer call and replays it, with that call's bits. The test
+    enters each default stream itself: an earlier test in the process may have
+    made another stream current (vLLM's current_stream() does)."""
+    from flashinfer.gdp_prefill import chunk_gated_delta_product
+
+    lengths, heads, n = (5, 67), 4, 2
+    tokens = sum(lengths)
+    for index in (0, 1):
+        device = torch.device("cuda", index)
+        with (
+            torch.accelerator.device_index(index),
+            torch.cuda.stream(torch.cuda.default_stream(device)),
+        ):
+            assert torch.cuda.current_stream().cuda_stream == 0
+            torch.manual_seed(index)
+            q = _normalize(torch.randn(tokens, heads, KEY, device=device)).bfloat16()
+            k = _normalize(torch.randn(tokens * n, heads, KEY, device=device))
+            k = k.bfloat16()
+            v = torch.randn(tokens * n, heads, VALUE, device=device).bfloat16()
+            g = torch.rand(tokens, heads, device=device) * 0.5 + 0.5
+            beta = torch.rand(tokens * n, heads, device=device)
+            initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device)
+            initial = initial * 0.1
+            starts = torch.tensor([0, *lengths], device=device).cumsum(0)
+            starts = starts.to(torch.int32)
+            ref_out, ref_last = chunk_gated_delta_product(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                num_householder=n,
+                initial_state=initial,
+                output_final_state=True,
+                cu_seqlens=starts,
+                use_qk_l2norm_in_kernel=False,
+            )
+            before = dict(gdp_prefill_fast.STATS)
+            for _ in range(4):
+                out, last = gdp_prefill_fast.gdp_prefill(
+                    q, k, v, g, beta, n, initial, starts
+                )
+                torch.accelerator.synchronize()
+                assert out.device == device and last.device == device
+                assert torch.equal(out, ref_out)
+                assert torch.equal(last, ref_last)
+            assert gdp_prefill_fast.STATS["recorded"] == before["recorded"] + 1
+            assert gdp_prefill_fast.STATS["fast"] > before["fast"]
+
+
+def test_prefill_recording_leaves_other_threads_and_cudnn_alone(monkeypatch):
+    """The prefill replay records a layout by wrapping cuDNN's shared plan
+    functions for one FlashInfer call. Another thread's call of the same layout
+    made inside that window passes straight through the wrappers: it keeps its
+    own bits and is not recorded. Once the recording ends, every function it
+    wrapped is cuDNN's own again, and the replay gives the call's bits."""
+    from cudnn import cpp_launcher
+    from cudnn.linear_attention.frost.engine import FrostLaPlan
+    from flashinfer.gdp_prefill import chunk_gated_delta_product
+
+    monkeypatch.setattr(gdp_prefill_fast, "_REPLAYS", {})
+    monkeypatch.setattr(gdp_prefill_fast, "_SEEN", set())
+    lengths, heads, n = (5, 67), 4, 2
+    tokens, device = sum(lengths), torch.device("cuda")
+
+    def inputs(seed: int) -> tuple:
+        torch.manual_seed(seed)
+        q = _normalize(torch.randn(tokens, heads, KEY, device=device)).bfloat16()
+        k = _normalize(torch.randn(tokens * n, heads, KEY, device=device))
+        v = torch.randn(tokens * n, heads, VALUE, device=device).bfloat16()
+        g = torch.rand(tokens, heads, device=device) * 0.5 + 0.5
+        beta = torch.rand(tokens * n, heads, device=device)
+        initial = torch.randn(len(lengths), heads, VALUE, KEY, device=device) * 0.1
+        starts = torch.tensor([0, *lengths], device=device).cumsum(0).int()
+        return q, k.bfloat16(), v, g, beta, n, initial, starts
+
+    def flashinfer_call(x: tuple) -> tuple[torch.Tensor, torch.Tensor]:
+        q, k, v, g, beta, n, initial, starts = x
+        return chunk_gated_delta_product(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            num_householder=n,
+            initial_state=initial,
+            output_final_state=True,
+            cu_seqlens=starts,
+            use_qk_l2norm_in_kernel=False,
+        )
+
+    mine, other = inputs(0), inputs(1)
+    expected_mine, expected_other = flashinfer_call(mine), flashinfer_call(other)
+    execute = FrostLaPlan.__dict__["execute"]
+    recorder, plans, other_results = threading.get_ident(), [], []
+
+    real_map = gdp_prefill_fast._map
+
+    def keep_plan(rec: dict):
+        plans.append(rec.get("plan"))
+        return real_map(rec)
+
+    real_launch = cpp_launcher.launch
+
+    def launch(fn, *args):
+        # The recording thread's launch, every wrapper in place: the other
+        # thread's call of the layout runs to its end now.
+        recording = FrostLaPlan.__dict__["execute"] is not execute
+        if recording and not other_results and threading.get_ident() == recorder:
+            worker = threading.Thread(
+                target=lambda: other_results.append(flashinfer_call(other))
+            )
+            worker.start()
+            worker.join()
+        return real_launch(fn, *args)
+
+    monkeypatch.setattr(gdp_prefill_fast, "_map", keep_plan)
+    monkeypatch.setattr(cpp_launcher, "launch", launch)
+    before = dict(gdp_prefill_fast.STATS)
+    for _ in range(3):  # seen, recorded, replayed
+        out, last = gdp_prefill_fast.gdp_prefill(*mine)
+        torch.accelerator.synchronize()
+        assert torch.equal(out, expected_mine[0])
+        assert torch.equal(last, expected_mine[1])
+    assert len(other_results) == 1, "the other thread's call did not overlap"
+    for actual, expected in zip(other_results[0], expected_other):
+        assert torch.equal(actual, expected)
+    stats = gdp_prefill_fast.STATS
+    assert stats["recorded"] == before["recorded"] + 1
+    assert stats["unmapped"] == before["unmapped"]
+    assert stats["fast"] == before["fast"] + 1
+    assert FrostLaPlan.__dict__["execute"] is execute
+    (plan,) = plans
+    assert "run" not in vars(plan)
+    warmup = plan.warmup_launch[0] if plan.warmup_launch is not None else None
+    for function in (plan.chain_launch, warmup):
+        assert "_record" not in getattr(function, "__qualname__", "")
+
+
+@pytest.mark.skipif(
+    not gdp_recur.supported(3, KEY, VALUE), reason="needs NVRTC (cuda-python)"
+)
+@pytest.mark.parametrize("heads", [4, 10])
+@pytest.mark.parametrize("width", [1, 2, 6])
+@pytest.mark.parametrize("batch", [1, 40])
+def test_cuda_recurrence_matches_recurrence(width, batch, heads):
+    """The MTP verify's CUDA recurrence against the recurrence in float64, as
+    close as FlashInfer's kernel, with its slot handling; every tile and a
+    graph replay give the same bits, a single write slot gets the last
+    snapshot, and a row with a negative read slot is skipped."""
+    from flashinfer.cake_gdp import cake_gated_delta_product_mtp
+
+    mixer = _mixer(heads, num_householder=3)
+    device = mixer.A_log.device
+    torch.manual_seed(321)
+    heads, n = mixer.num_heads, mixer.num_householder
+    q = torch.randn(batch, width, heads, KEY, device=device, dtype=torch.bfloat16)
+    k = torch.randn(batch, width, n, heads, KEY, device=device, dtype=q.dtype)
+    v = torch.randn(batch, width, n, heads, VALUE, device=device, dtype=q.dtype)
+    a = torch.randn(batch, width, heads, device=device, dtype=q.dtype)
+    b = torch.randn(batch, width, n, heads, device=device, dtype=q.dtype)
+    original = torch.randn(batch * (width + 1) + 1, heads, VALUE, KEY, device=device)
+    read = torch.arange(1, batch + 1, device=device, dtype=torch.int32)
+    slots = torch.arange(
+        batch + 1, batch * (width + 1) + 1, device=device, dtype=torch.int32
+    ).reshape(batch, width)
+    slots[-1, -1] = -1  # an unallocated snapshot, as in a ragged window
+    state = original[read.long()].double()
+    expected_pool = original.double()
+    expected = torch.empty(batch, width, heads, VALUE, device=device).double()
+    for t in range(width):
+        expected[:, t] = _step(
+            mixer, state, q[:, t], k[:, t], v[:, t], a[:, t], b[:, t]
+        )
+        valid = slots[:, t] >= 0
+        expected_pool[slots[valid, t].long()] = state[valid]
+
+    def run(kernel, read=read, slots=slots, **kwargs):
+        pool = original.clone()
+        out = torch.zeros(batch, width, heads, VALUE, device=device, dtype=q.dtype)
+        kernel(
+            q,
+            k,
+            v,
+            pool,
+            read,
+            mixer.A_log.float(),
+            a,
+            mixer.dt_bias.float(),
+            b,
+            output=out,
+            ssm_state_indices=slots,
+            disable_state_update=False,
+            use_qk_l2norm=True,
+            **kwargs,
+        )
+        return out, pool
+
+    out, pool = run(gdp_recur.gdp_recur_mtp_cuda)
+    cake_out, cake_pool = run(cake_gated_delta_product_mtp)
+    for actual, actual_pool in ((out, pool), (cake_out, cake_pool)):
+        torch.testing.assert_close(actual.double(), expected, atol=2e-3, rtol=2e-2)
+        torch.testing.assert_close(
+            actual_pool.double(), expected_pool, atol=2e-4, rtol=2e-3
+        )
+    written = slots[slots >= 0].long()
+    if written.numel():  # a single one-token row writes no snapshot
+        error = (pool[written].double() - expected_pool[written]).abs().mean()
+        cake_error = (cake_pool[written].double() - expected_pool[written]).abs().mean()
+        assert error <= 1.5 * cake_error, (error, cake_error)
+
+    # A row's arithmetic does not depend on the tile (rows per CTA, rows per
+    # lane).
+    lanes = gdp_recur.cake_lanes(width)
+    for config in {(16, 1, lanes), (32, 2, lanes), (64, 2 if lanes == 4 else 4, lanes)}:
+        tile_out, tile_pool = run(gdp_recur.gdp_recur_mtp_cuda, config=config)
+        assert torch.equal(tile_out, out) and torch.equal(tile_pool, pool), config
+
+    # One write slot (the read slot) instead of per-token snapshots: the
+    # window's last state.
+    final_out, final_pool = run(gdp_recur.gdp_recur_mtp_cuda, slots=None)
+    assert torch.equal(final_out, out)
+    full = slots[:, -1] >= 0
+    assert torch.equal(final_pool[read[full].long()], pool[slots[full, -1].long()])
+
+    # A negative read slot skips the row: no output, no state written.
+    skipped = read.clone()
+    skipped[0] = -1
+    skip_out, skip_pool = run(gdp_recur.gdp_recur_mtp_cuda, read=skipped)
+    assert torch.equal(skip_out[1:], out[1:]) and not skip_out[0].any()
+    row0 = slots[0][slots[0] >= 0].long()
+    assert torch.equal(skip_pool[row0], original[row0])
+
+    graph_pool = original.clone()
+    graph_out = torch.zeros_like(out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gdp_recur.gdp_recur_mtp_cuda(
+            q,
+            k,
+            v,
+            graph_pool,
+            read,
+            mixer.A_log.float(),
+            a,
+            mixer.dt_bias.float(),
+            b,
+            output=graph_out,
+            ssm_state_indices=slots,
+        )
+    graph_pool.copy_(original)
+    graph_out.zero_()
+    graph.replay()
+    torch.accelerator.synchronize()
+    assert torch.equal(graph_out, out) and torch.equal(graph_pool, pool)
+
+
+# The first three cases have a checkpoint off the after-block series' 64-token
+# cadence, so the split runs as the two kernel calls the scheduler's passes
+# make. The last is on the cadence with rows of at least 2,048 tokens (cuDNN's
+# chain threshold), so the split runs as one whole-row call with the series.
+@pytest.mark.parametrize(
+    "lengths,offsets",
+    [
+        ((300,), (100,)),
+        ((200, 300, 150), (100, 0, 70)),
+        ((90, 260), (0, 130)),
+        ((2100, 2304, 2048), (1024, 0, 1984)),
+    ],
+)
+def test_split_prefill_matches_two_passes(lengths, offsets):
+    """A prefill with internal checkpoints in one forward: the recurrence cut
+    at each checkpoint gives the outputs, final states and published
+    checkpoints (conv window and state) of the two passes the scheduler runs
+    without internal checkpoints, bit for bit as two calls. The series is
+    another plan, so its outputs and states match within the prefill
+    kernel's tolerance."""
+    mixer = _mixer(4, num_householder=3)
+    device = mixer.A_log.device
+    torch.manual_seed(sum(offsets))
+    heads, n = mixer.num_heads, mixer.num_householder
+    tokens, rows = sum(lengths), len(lengths)
+    q = _normalize(torch.randn(tokens, heads, KEY, device=device)).bfloat16()
+    k = _normalize(torch.randn(tokens, n, heads, KEY, device=device)).bfloat16()
+    v = torch.randn(tokens, n, heads, VALUE, device=device, dtype=torch.bfloat16)
+    g = torch.rand(tokens, heads, device=device) * 0.5 + 0.5
+    beta = torch.rand(tokens, n, heads, device=device)
+    raw = torch.randn(tokens, mixer.conv_dim, device=device, dtype=torch.bfloat16)
+    ssm = torch.randn(2 * rows + 1, heads, VALUE, KEY, device=device) * 0.1
+    conv = torch.zeros(2 * rows + 1, mixer.conv_dim, 3, device=device)
+    conv = conv.to(torch.bfloat16)
+    slots = torch.arange(1, rows + 1, device=device, dtype=torch.int32)
+    checkpoint = MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=torch.tensor(offsets, device=device, dtype=torch.int32),
+        # Rows without a checkpoint point at the null block.
+        state_indices=torch.tensor(
+            [rows + 1 + i if o else 0 for i, o in enumerate(offsets)],
+            device=device,
+            dtype=torch.int32,
+        ),
+        offsets=list(offsets),
+        query_lens=list(lengths),
+    )
+    starts = [0, *torch.tensor(lengths).cumsum(0).tolist()]
+    cu_seqlens = torch.tensor(starts, device=device, dtype=torch.int32)
+    initial = ssm[slots.long()].clone()
+
+    # The scheduler's passes: A ends each checkpointed row at its checkpoint;
+    # B resumes the tails from the checkpoint states read back from the cache.
+    def run(token_ranges, init):
+        index = torch.cat(
+            [torch.arange(lo, hi, device=device) for lo, hi in token_ranges]
+        )
+        lens = [hi - lo for lo, hi in token_ranges]
+        cu = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], device=device)
+        out, last = gdp_prefill_fast.gdp_prefill(
+            q.index_select(0, index),
+            k.index_select(0, index).flatten(0, 1),
+            v.index_select(0, index).flatten(0, 1),
+            g.index_select(0, index),
+            beta.index_select(0, index).flatten(0, 1),
+            n,
+            init,
+            cu.to(torch.int32),
+        )
+        return index, out, last
+
+    expected_ssm, expected_conv = ssm.clone(), conv.clone()
+    expected_out = torch.empty(tokens, heads, VALUE, device=device, dtype=q.dtype)
+    ranges_a = [
+        (lo, lo + (o or hi - lo))
+        for (lo, hi), o in zip(zip(starts, starts[1:]), offsets)
+    ]
+    index, out, last_a = run(ranges_a, initial)
+    expected_out[index] = out
+    expected_ssm[slots.long()] = last_a
+    MambaPrefillCheckpointExporter(state_len=3).export(
+        checkpoint,
+        raw_qkv=raw,
+        conv_state=expected_conv,
+        cu_seqlens=cu_seqlens,
+        recurrent_checkpoint=last_a,
+        recurrent_state=expected_ssm,
+    )
+    tails = [i for i, o in enumerate(offsets) if o]
+    ranges_b = [(starts[i] + offsets[i], starts[i + 1]) for i in tails]
+    index, out, last_b = run(
+        ranges_b, expected_ssm[checkpoint.state_indices[tails].long()].clone()
+    )
+    expected_out[index] = out
+    expected_ssm[slots[tails].long()] = last_b
+
+    split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
+    series = all(o % gdp_series.CADENCE_TOKENS == 0 for o in offsets)
+    assert split is not None and (split.series_rows is not None) == series
+    counts = dict(gdp_series._COUNTS)
+    actual_ssm, actual_conv = ssm.clone(), conv.clone()
+    actual_out = mixer._split_prefill(
+        split,
+        checkpoint,
+        raw_vkq=raw,
+        query=q,
+        key=k,
+        value=v,
+        g=g,
+        beta=beta,
+        initial_state=initial.clone(),
+        conv_state=actual_conv,
+        ssm_state=actual_ssm,
+        state_indices=slots,
+        query_start_loc=cu_seqlens,
+        out=None,
+    )
+    # The path the split took, by the series' own count.
+    kind = "series" if series else "off_cadence"
+    after = dict(gdp_series._COUNTS)
+    assert after == {**counts, kind: counts[kind] + 1}, after
+    if series:
+        torch.testing.assert_close(
+            actual_out.float(), expected_out.float(), atol=2e-2, rtol=2e-2
+        )
+        torch.testing.assert_close(actual_ssm, expected_ssm, atol=5e-3, rtol=2e-2)
+    else:
+        assert torch.equal(actual_out, expected_out)
+        assert torch.equal(actual_ssm, expected_ssm)
+    # The conv windows are copies of the input on either path.
+    assert torch.equal(actual_conv, expected_conv)

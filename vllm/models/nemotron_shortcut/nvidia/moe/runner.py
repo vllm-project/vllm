@@ -48,7 +48,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 if TYPE_CHECKING:
-    from typing import TypeAlias
+    from typing import Literal, TypeAlias, overload
 
     _LayerNameType: TypeAlias = str | LayerName
 else:
@@ -190,12 +190,22 @@ class NemotronShortcutMoERunner(MoERunner):
         )
 
     def begin_staged(
-        self, hidden_states: torch.Tensor, router_logits: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        fc1_input_fp8: torch.Tensor | None = None,
     ) -> StagedDispatch:
-        """Route and dispatch `hidden_states`; returns the later stages' input."""
-        dependency = torch.ops.vllm.nemotron_shortcut_moe_begin(
-            hidden_states, router_logits, self._op_layer_name()
-        )
+        """Route and dispatch `hidden_states`; returns the later stages' input.
+        `fc1_input_fp8`: `hidden_states` already quantized for the routed input
+        transform's static FP8 input (resid_quant.py)."""
+        if fc1_input_fp8 is None:
+            dependency = torch.ops.vllm.nemotron_shortcut_moe_begin(
+                hidden_states, router_logits, self._op_layer_name()
+            )
+        else:
+            dependency = torch.ops.vllm.nemotron_shortcut_moe_begin_q(
+                hidden_states, fc1_input_fp8, router_logits, self._op_layer_name()
+            )
         return StagedDispatch(dependency, hidden_states, router_logits)
 
     def receive_staged(
@@ -240,13 +250,31 @@ class NemotronShortcutMoERunner(MoERunner):
             dependency, output_template, shared_output, self._op_layer_name()
         )
 
+    def finish_staged_split(
+        self,
+        dependency: torch.Tensor,
+        output_template: torch.Tensor,
+        shared_output: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`finish_staged` without the final add: returns (reduced shared output,
+        transformed routed output); their bf16 sum is `finish_staged`'s result."""
+        return torch.ops.vllm.nemotron_shortcut_moe_finish_split(
+            dependency, output_template, shared_output, self._op_layer_name()
+        )
+
     def _begin_impl(
-        self, hidden_states: torch.Tensor, router_logits: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        fc1_input_fp8: torch.Tensor | None = None,
     ) -> torch.Tensor:
         slot = self._slot
         if self._routed[slot] is not None or self._combined[slot] is not None:
             raise RuntimeError(f"{self.layer_name}: a staged forward is pending")
         if self.overlaps_transport:
+            assert fc1_input_fp8 is None, (
+                "the FP8 routed read needs the synchronous route"
+            )
             logger.info_once(
                 "Nemotron Shortcut MoE: all-gather and reduce-scatter run on a "
                 "side stream, overlapped with the mixer and the shared experts"
@@ -259,15 +287,53 @@ class NemotronShortcutMoERunner(MoERunner):
             )
             routed.dispatch_pending = True
         else:
-            routed = self._route(hidden_states, router_logits, dispatch=False)
+            routed = self._route(
+                hidden_states,
+                router_logits,
+                dispatch=False,
+                fc1_input_fp8=fc1_input_fp8,
+            )
         self._routed[slot] = routed
         return hidden_states.new_empty(0)
 
+    def _prequantized_input_transform(
+        self, block_input: torch.Tensor, fc1_input_fp8: torch.Tensor
+    ) -> torch.Tensor:
+        """The routed input transform (latent fc1, static FP8) on an input the
+        caller already quantized with the transform's input scale."""
+        from vllm.model_executor.layers.fusion.quant_activation import (
+            QuantizedActivation,
+        )
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kFp8StaticTensorSym,
+        )
+
+        transform = self.routed_input_transform
+        assert transform is not None
+        qa = QuantizedActivation(
+            data=fc1_input_fp8,
+            scale=transform.input_scale,
+            orig_dtype=block_input.dtype,
+            orig_shape=block_input.shape,
+            quant_key=kFp8StaticTensorSym,
+        )
+        result = transform(qa)
+        return result[0] if isinstance(result, tuple) else result
+
     def _route(
-        self, hidden_states: torch.Tensor, router_logits: torch.Tensor, dispatch: bool
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        dispatch: bool,
+        fc1_input_fp8: torch.Tensor | None = None,
     ) -> _Routed:
         block_input = hidden_states
-        hidden_states, _ = self.apply_routed_input_transform(hidden_states)
+        if fc1_input_fp8 is None:
+            hidden_states, _ = self.apply_routed_input_transform(hidden_states)
+        else:
+            hidden_states = self._prequantized_input_transform(
+                block_input, fc1_input_fp8
+            )
         # The block input sizes the final output: the transform returns to it.
         hidden_states, pre_trunc, post_trunc = self._maybe_pad_hidden_states(
             block_input, hidden_states
@@ -355,7 +421,21 @@ class NemotronShortcutMoERunner(MoERunner):
             fused_output,
         )
 
-    def _finish_impl(self, shared_output: torch.Tensor | None) -> torch.Tensor:
+    if TYPE_CHECKING:
+
+        @overload
+        def _finish_impl(
+            self, shared_output: torch.Tensor | None, split: Literal[False] = False
+        ) -> torch.Tensor: ...
+
+        @overload
+        def _finish_impl(
+            self, shared_output: torch.Tensor | None, split: Literal[True]
+        ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+    def _finish_impl(
+        self, shared_output: torch.Tensor | None, split: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         slot = self._slot
         combined = self._combined[slot]
         if combined is None:
@@ -375,6 +455,22 @@ class NemotronShortcutMoERunner(MoERunner):
             shared_output, output
         )
         output = self.apply_routed_output_transform(output)
+        if split:
+            # Both parts are final (no all-reduce of their sum follows); the
+            # caller adds them.
+            cfg = self.moe_config
+            assert shared_output is not None
+            assert (
+                reduced
+                or cfg.is_sequence_parallel
+                or cfg.skip_final_all_reduce
+                or (cfg.tp_size == 1 and cfg.ep_size == 1)
+            ), "the split MoE output needs reduced parts"
+            t = combined.post_transform_trunc_size
+            if t is not None:
+                shared_output = shared_output[..., :t].contiguous()
+                output = output[..., :t].contiguous()
+            return shared_output, output
         if shared_output is not None:
             output = shared_output + output
         return self._maybe_reduce_final_output(
@@ -444,6 +540,24 @@ def _experts_fake(
     return torch.empty_like(dependency)
 
 
+def _begin_q(
+    hidden_states: torch.Tensor,
+    fc1_input_fp8: torch.Tensor,
+    router_logits: torch.Tensor,
+    layer_name: _LayerNameType,
+) -> torch.Tensor:
+    return _runner(layer_name)._begin_impl(hidden_states, router_logits, fc1_input_fp8)
+
+
+def _begin_q_fake(
+    hidden_states: torch.Tensor,
+    fc1_input_fp8: torch.Tensor,
+    router_logits: torch.Tensor,
+    layer_name: _LayerNameType,
+) -> torch.Tensor:
+    return hidden_states.new_empty(0)
+
+
 def _finish(
     dependency: torch.Tensor,
     output_template: torch.Tensor,
@@ -462,6 +576,27 @@ def _finish_fake(
     layer_name: _LayerNameType,
 ) -> torch.Tensor:
     return torch.empty_like(output_template)
+
+
+def _finish_split(
+    dependency: torch.Tensor,
+    output_template: torch.Tensor,
+    shared_output: torch.Tensor,
+    layer_name: _LayerNameType,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    shared, output = _runner(layer_name)._finish_impl(shared_output, split=True)
+    if shared is shared_output:  # not reduced here (TP 1): never alias an input
+        shared = shared.clone()
+    return shared.to(output_template.dtype), output.to(output_template.dtype)
+
+
+def _finish_split_fake(
+    dependency: torch.Tensor,
+    output_template: torch.Tensor,
+    shared_output: torch.Tensor,
+    layer_name: _LayerNameType,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(output_template), torch.empty_like(output_template)
 
 
 direct_register_custom_op(
@@ -483,4 +618,14 @@ direct_register_custom_op(
     op_name="nemotron_shortcut_moe_finish",
     op_func=_finish,
     fake_impl=_finish_fake,
+)
+direct_register_custom_op(
+    op_name="nemotron_shortcut_moe_begin_q",
+    op_func=_begin_q,
+    fake_impl=_begin_q_fake,
+)
+direct_register_custom_op(
+    op_name="nemotron_shortcut_moe_finish_split",
+    op_func=_finish_split,
+    fake_impl=_finish_split_fake,
 )
