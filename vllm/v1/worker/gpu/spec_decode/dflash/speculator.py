@@ -26,6 +26,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+    _draft_cache_config,
     load_dflash_model,
     with_draft_dtype,
 )
@@ -165,12 +166,14 @@ class DFlashSpeculator(DraftModelSpeculator):
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
-        # The draft's attention differs from the target's in causality.
+        # The draft's attention differs from the target's in causality and
+        # (when the target uses NVFP4) KV cache dtype.
         config = super().attn_vllm_config
         config.attention_config = replace(
             config.attention_config,
             use_non_causal=self.requires_non_causal,
         )
+        config.cache_config = _draft_cache_config(self.vllm_config)
         # Its KV cache is in the draft's dtype, as in load_dflash_model.
         return with_draft_dtype(config, self.dtype)
 
