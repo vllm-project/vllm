@@ -790,12 +790,13 @@ pub struct SharedRuntimeArgs {
 
     /// Custom Prometheus histogram bucket boundaries, as a JSON mapping from
     /// bucket-family key to a list of strictly increasing, positive, finite
-    /// upper bounds. When a family key is present, its list replaces the
-    /// default buckets for every histogram in that family; families not listed
-    /// keep their defaults. Known families: `request_latency`,
-    /// `time_to_first_token`, `inter_token_latency`, `iteration_tokens`,
-    /// `request_params_n`, `request_num_preemptions`, `request_tokens`,
-    /// `kv_cache_residency`.
+    /// upper bounds. An entry replaces the defaults for its family.
+    /// The TPOT defaults start at 1 ms. TPOT inherits an explicit
+    /// `inter_token_latency` override when `request_time_per_output_token` is
+    /// omitted. Supported keys are `request_latency`,
+    /// `time_to_first_token`, `inter_token_latency`, `request_time_per_output_token`,
+    /// `iteration_tokens`, `request_params_n`, `request_num_preemptions`,
+    /// `request_tokens`, and `kv_cache_residency`.
     #[arg(long, value_parser = parse_json::<CustomHistogramBuckets>, default_value = "{}", value_name = "JSON")]
     #[serde(default)]
     pub custom_histogram_buckets: CustomHistogramBuckets,

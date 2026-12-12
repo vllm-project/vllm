@@ -28,6 +28,10 @@ const ITL_BUCKETS: [f64; 19] = [
     0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0,
     40.0, 80.0,
 ];
+const TPOT_BUCKETS: [f64; 23] = [
+    0.001, 0.0025, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75,
+    1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0,
+];
 const ITERATION_TOKENS_BUCKETS: [f64; 13] = [
     1.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0,
 ];
@@ -45,6 +49,7 @@ pub enum BucketFamily {
     RequestLatency,
     TimeToFirstToken,
     InterTokenLatency,
+    RequestTimePerOutputToken,
     IterationTokens,
     RequestParamsN,
     RequestNumPreemptions,
@@ -112,16 +117,24 @@ impl BucketConfig {
         let _ = self.max_model_len.set(max_model_len);
     }
 
-    /// Return the bucket bounds of `family`: the custom ones if configured,
-    /// else the defaults.
+    /// Return the configured or default bounds for `family`.
+    /// TPOT inherits an explicit ITL override when it has no override of its own.
     fn buckets(&self, family: BucketFamily) -> Vec<f64> {
-        if let Some(buckets) = self.custom.get().and_then(|custom| custom.0.get(&family)) {
-            return buckets.clone();
+        if let Some(custom) = self.custom.get() {
+            if let Some(buckets) = custom.0.get(&family) {
+                return buckets.clone();
+            }
+            if family == BucketFamily::RequestTimePerOutputToken
+                && let Some(buckets) = custom.0.get(&BucketFamily::InterTokenLatency)
+            {
+                return buckets.clone();
+            }
         }
         match family {
             BucketFamily::RequestLatency => REQUEST_LATENCY_BUCKETS.to_vec(),
             BucketFamily::TimeToFirstToken => TTFT_BUCKETS.to_vec(),
             BucketFamily::InterTokenLatency => ITL_BUCKETS.to_vec(),
+            BucketFamily::RequestTimePerOutputToken => TPOT_BUCKETS.to_vec(),
             BucketFamily::IterationTokens => ITERATION_TOKENS_BUCKETS.to_vec(),
             BucketFamily::RequestParamsN => REQUEST_PARAMS_N_BUCKETS.to_vec(),
             BucketFamily::RequestNumPreemptions => REQUEST_NUM_PREEMPTIONS_BUCKETS.to_vec(),
@@ -179,10 +192,19 @@ fn build_1_2_5_buckets(max_value: u32) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use expect_test::expect;
-    use itertools::Itertools as _;
 
     use super::*;
     use crate::{EngineLabels, Metrics};
+
+    fn exported_bounds(output: &str, name: &str) -> String {
+        let prefix = format!("{name}_bucket{{");
+        output
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .filter_map(|line| line.split_once("le=\"")?.1.split_once('"'))
+            .map(|(bound, _)| bound)
+            .join(" ")
+    }
 
     /// A family listed in `--custom-histogram-buckets` replaces the defaults of
     /// every histogram in it, including `request_tokens` without a
@@ -226,15 +248,7 @@ mod tests {
             "vllm:request_params_n",
             "vllm:kv_block_lifetime_seconds",
         ]
-        .map(|name| {
-            let bounds = output
-                .lines()
-                .filter(|line| line.starts_with(&format!("{name}_bucket")))
-                .filter_map(|line| line.split_once("le=\"")?.1.split_once('"'))
-                .map(|(bound, _)| bound)
-                .join(" ");
-            format!("{name}: {bounds}")
-        })
+        .map(|name| format!("{name}: {}", exported_bounds(&output, name)))
         .join("\n");
         expect![[r#"
             vllm:time_to_first_token_seconds: 0.5 1.0 +Inf
@@ -243,6 +257,45 @@ mod tests {
             vllm:request_params_n: 1.0 2.0 5.0 10.0 20.0 +Inf
             vllm:kv_block_lifetime_seconds: 60.0 +Inf"#]]
         .assert_eq(&bounds);
+    }
+
+    #[test]
+    fn tpot_bucket_override_and_itl_fallback() {
+        let default_itl = "0.01 0.025 0.05 0.075 0.1 0.15 0.2 0.3 0.4 0.5 0.75 1.0 \
+                           2.5 5.0 7.5 10.0 20.0 40.0 80.0 +Inf";
+        let default_tpot = format!("0.001 0.0025 0.005 0.0075 {default_itl}");
+        let labels = EngineLabels {
+            model_name: "model".to_string(),
+            engine: 0,
+        };
+        for (custom, expected_itl, expected_tpot) in [
+            ("{}", default_itl, default_tpot.as_str()),
+            (r#"{"inter_token_latency": [0.2]}"#, "0.2 +Inf", "0.2 +Inf"),
+            (
+                r#"{"request_time_per_output_token": [0.002, 0.01]}"#,
+                default_itl,
+                "0.002 0.01 +Inf",
+            ),
+            (
+                r#"{"inter_token_latency": [0.2], "request_time_per_output_token": [0.002, 0.01]}"#,
+                "0.2 +Inf",
+                "0.002 0.01 +Inf",
+            ),
+        ] {
+            let metrics = Metrics::new();
+            metrics.set_custom_histogram_buckets(serde_json::from_str(custom).unwrap());
+            metrics.request.inter_token_latency_seconds.get_or_create_owned(&labels);
+            metrics
+                .request
+                .request_time_per_output_token_seconds
+                .get_or_create_owned(&labels);
+            let output = metrics.render().unwrap();
+            let bounds = [
+                exported_bounds(&output, "vllm:inter_token_latency_seconds"),
+                exported_bounds(&output, "vllm:request_time_per_output_token_seconds"),
+            ];
+            assert_eq!(bounds, [expected_itl, expected_tpot], "{custom}");
+        }
     }
 
     #[test]
@@ -264,6 +317,6 @@ mod tests {
             {"request_latency": [0, 1]} -> custom_histogram_buckets["request_latency"]: bound 0 must be finite and greater than 0
             {"request_latency": [1, 1]} -> custom_histogram_buckets["request_latency"]: bounds [1.0, 1.0] must be strictly increasing
             {"request_latency": [true]} -> invalid type: boolean `true`, expected f64 at line 1 column 25
-            {"e2e_latency": [1]} -> unknown variant `e2e_latency`, expected one of `request_latency`, `time_to_first_token`, `inter_token_latency`, `iteration_tokens`, `request_params_n`, `request_num_preemptions`, `request_tokens`, `kv_cache_residency` at line 1 column 14"#]].assert_eq(&errors);
+            {"e2e_latency": [1]} -> unknown variant `e2e_latency`, expected one of `request_latency`, `time_to_first_token`, `inter_token_latency`, `request_time_per_output_token`, `iteration_tokens`, `request_params_n`, `request_num_preemptions`, `request_tokens`, `kv_cache_residency` at line 1 column 14"#]].assert_eq(&errors);
     }
 }

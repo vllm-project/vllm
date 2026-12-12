@@ -848,6 +848,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         inter_token_latency_buckets = histogram_buckets(
             "inter_token_latency", overrides=custom_buckets
         )
+        request_time_per_output_token_buckets = histogram_buckets(
+            "request_time_per_output_token", overrides=custom_buckets
+        )
         request_latency_buckets = histogram_buckets(
             "request_latency", overrides=custom_buckets
         )
@@ -964,7 +967,7 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         histogram_request_time_per_output_token = self._histogram_cls(
             name="vllm:request_time_per_output_token_seconds",
             documentation="Histogram of time_per_output_token_seconds per request.",
-            buckets=inter_token_latency_buckets,
+            buckets=request_time_per_output_token_buckets,
             labelnames=labelnames,
         )
         self.histogram_request_time_per_output_token = create_metric_per_engine(

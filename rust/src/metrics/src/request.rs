@@ -250,7 +250,8 @@ impl RequestMetrics {
             request_inference_time_seconds.clone(),
         );
 
-        let request_time_per_output_token_seconds = histogram(BucketFamily::InterTokenLatency);
+        let request_time_per_output_token_seconds =
+            histogram(BucketFamily::RequestTimePerOutputToken);
         registry.register(
             "vllm:request_time_per_output_token_seconds",
             "Histogram of time_per_output_token_seconds per request.",
