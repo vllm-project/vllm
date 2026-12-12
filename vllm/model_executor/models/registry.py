@@ -346,6 +346,10 @@ _MULTIMODAL_MODELS = {
     # [Decoder-only]
     "Alpamayo2Edge": ("alpamayo2_edge", "Alpamayo2EdgeForConditionalGeneration"),
     "Alpamayo2Super": ("alpamayo2_super", "Alpamayo2SuperForConditionalGeneration"),
+    "Apertus1p5ForConditionalGeneration": (
+        "apertus_mm",
+        "Apertus1p5ForConditionalGeneration",
+    ),
     "AudioFlamingo3ForConditionalGeneration": (
         "audioflamingo3",
         "AudioFlamingo3ForConditionalGeneration",
