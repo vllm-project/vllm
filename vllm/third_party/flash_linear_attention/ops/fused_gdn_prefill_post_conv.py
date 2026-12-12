@@ -264,3 +264,93 @@ def fused_post_conv_prep(
     )
 
     return q, k, v, g, beta
+
+
+@triton.jit
+def _post_conv_gating_kernel(
+    a_ptr,  # [L, HV]
+    b_ptr,  # [L, HV]
+    A_log_ptr,  # [HV]
+    dt_bias_ptr,  # [HV]
+    g_ptr,  # [L, HV] float32
+    beta_ptr,  # [L, HV] float32
+    stride_a_tok,
+    stride_b_tok,
+    L,
+    HV: tl.constexpr,
+    BETA_SCALE: tl.constexpr,
+    SOFTPLUS_THRESHOLD: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BHV: tl.constexpr,
+):
+    """g and beta of `_fused_post_conv_kernel`, with the same arithmetic."""
+    t_start = tl.program_id(0).to(tl.int64) * BLOCK_T
+    offs_t = t_start + tl.arange(0, BLOCK_T)
+    offs_h = tl.arange(0, BHV)
+    mask_h = offs_h < HV
+    mask = (offs_t < L)[:, None] & mask_h[None, :]
+
+    A_log_val = tl.load(A_log_ptr + offs_h, mask=mask_h, other=0).to(tl.float32)
+    dt_bias_val = tl.load(dt_bias_ptr + offs_h, mask=mask_h, other=0).to(tl.float32)
+    a_vals = tl.load(
+        a_ptr + offs_t[:, None] * stride_a_tok + offs_h[None, :], mask=mask, other=0
+    ).to(tl.float32)
+    b_vals = tl.load(
+        b_ptr + offs_t[:, None] * stride_b_tok + offs_h[None, :], mask=mask, other=0
+    ).to(tl.float32)
+
+    x = a_vals + dt_bias_val[None, :]
+    sp = tl.where(x > 0, x + tl.log(1.0 + tl.exp(-x)), tl.log(1.0 + tl.exp(x)))
+    sp = tl.where(x <= SOFTPLUS_THRESHOLD, sp, x)
+    g_vals = -tl.exp(A_log_val)[None, :] * sp
+
+    beta_vals = tl.sigmoid(b_vals)
+    if BETA_SCALE != 1.0:
+        beta_vals *= BETA_SCALE
+
+    gb_offsets = offs_t[:, None] * HV + offs_h[None, :]
+    tl.store(g_ptr + gb_offsets, g_vals, mask=mask)
+    tl.store(beta_ptr + gb_offsets, beta_vals, mask=mask)
+
+
+def fused_post_conv_gating(
+    a: torch.Tensor,  # [L, HV]
+    b: torch.Tensor,  # [L, HV]
+    A_log: torch.Tensor,  # [HV]
+    dt_bias: torch.Tensor,  # [HV]
+    beta_scale: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Only the g and beta outputs of `fused_post_conv_prep`.
+
+    For prefill kernels that read q/k/v straight from the conv output and
+    normalize q/k themselves.
+
+    Returns:
+        g: [L, HV] float32 log decay
+        beta: [L, HV] float32
+    """
+    L, HV = a.shape
+    g = torch.empty(L, HV, dtype=torch.float32, device=a.device)
+    beta = torch.empty(L, HV, dtype=torch.float32, device=a.device)
+    if L == 0:
+        return g, beta
+    assert a.stride(1) == 1 and b.stride(1) == 1
+    BLOCK_T = 64
+    _post_conv_gating_kernel[(triton.cdiv(L, BLOCK_T),)](
+        a_ptr=a,
+        b_ptr=b,
+        A_log_ptr=A_log,
+        dt_bias_ptr=dt_bias,
+        g_ptr=g,
+        beta_ptr=beta,
+        stride_a_tok=a.stride(0),
+        stride_b_tok=b.stride(0),
+        L=L,
+        HV=HV,
+        BETA_SCALE=beta_scale,
+        SOFTPLUS_THRESHOLD=20.0,
+        BLOCK_T=BLOCK_T,
+        BHV=triton.next_power_of_2(HV),
+        num_warps=4,
+    )
+    return g, beta

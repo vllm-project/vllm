@@ -1,20 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
-from collections.abc import Iterable
-from math import lcm, prod
+from collections.abc import Callable, Iterable, Sequence
+from math import lcm
+from typing import NamedTuple, Self
 
 import torch
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.utils.math_utils import round_up
-from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
+
+
+class ReplaySSMPlan(NamedTuple):
+    """The canonical prefix states a ReplaySSM step publishes, as the runner
+    plans them: `[layers, max_num_reqs]` source and destination slots, and
+    per request the ring start, the ring rows to fold (-1: none) and the
+    compacted indices of the requests that publish one."""
+
+    src_slots: torch.Tensor
+    dst_slots: torch.Tensor
+    ring_start: torch.Tensor
+    replay_prefix_len: torch.Tensor
+    active_request_indices: torch.Tensor
 
 
 class MambaBase(AttentionLayerBase):
@@ -29,26 +41,50 @@ class MambaBase(AttentionLayerBase):
     use_replayssm: bool = False
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
-    state_alignment: int = 1
+    replayssm_buffer_len: int | None = None
     requires_grid_checkpoint_alignment: bool = False
-    _replayssm_ring_start: torch.Tensor
-    _replayssm_prev_num_accepted: torch.Tensor
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        """Unpack a raw `[B, 1, 1, C]` int8 page view into per-state views.
+        """View a raw `[B, 1, 1, C]` int8 page view as the layer's states
+        (e.g. conv, ssm), as its spec's `split` places them."""
+        spec = MambaSpec(
+            block_size=1,
+            shapes=tuple(self.get_state_shape()),
+            dtypes=self.get_state_dtype(),
+        )
+        self.kv_cache = spec.split_states(kv_cache)
 
-        Each block's `C` bytes hold the layer's states (e.g. conv, ssm)
-        packed by dtype/shape with the layer's state alignment.
-        """
-        pages = kv_cache.squeeze(dim=(1, 2))
-        states: list[torch.Tensor] = []
-        offset = 0
-        for shape, dtype in zip(self.get_state_shape(), self.get_state_dtype()):
-            nbytes = prod(shape) * get_dtype_size(dtype)
-            state = pages[:, offset : offset + nbytes].view(dtype)
-            states.append(state.view(-1, *shape))
-            offset += round_up(nbytes, self.state_alignment)
-        self.kv_cache = tuple(states)
+    # ReplaySSM keeps each slot's ring trackers (ring_start, num_committed) in
+    # the last page state, after the conv and SSM states and the three rings. These
+    # are page-strided views, and every layer's page holds its own copy.
+    @property
+    def _replayssm_ring_start(self) -> torch.Tensor:
+        return self.kv_cache[-1][:, 0]
+
+    @property
+    def _replayssm_prev_num_accepted(self) -> torch.Tensor:
+        return self.kv_cache[-1][:, 1]
+
+    # Layers that support ReplaySSM trackers implement the two hooks below;
+    # the runner's tracker code stays independent of the layer type.
+    def make_replayssm_materializer(
+        self, layers: Sequence[Self], plan: ReplaySSMPlan
+    ) -> Callable[[int], None]:
+        """Check `layers` (this layer first, all with its state geometry) and
+        return the launch that publishes their canonical prefix states as
+        `plan` says. The launch takes the number of requests."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support ReplaySSM trackers"
+        )
+
+    def replayssm_prefilling_rows(
+        self, attn_metadata: object, num_reqs: int
+    ) -> torch.Tensor:
+        """CPU bool mask of the rows whose forward with this layer's
+        `attn_metadata` rewrote the canonical state instead of replaying."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support ReplaySSM trackers"
+        )
 
     @abstractmethod
     def get_state_shape(self) -> Iterable[tuple[int, ...]]:
@@ -80,20 +116,28 @@ class MambaBase(AttentionLayerBase):
         """
         return None
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        """The spec of the layer's page: its states back to back. A layer
+        whose states are sharded across TP returns a spec that names them as
+        components and says how each is sharded; otherwise only transfers
+        between ranks holding the same states are supported.
+        """
         mamba_block_size = vllm_config.cache_config.mamba_block_size
         assert mamba_block_size is not None
-        page_size_padded = vllm_config.cache_config.mamba_page_size_padded
-        spec = MambaSpec(
+        return MambaSpec(
             shapes=tuple(self.get_state_shape()),
             dtypes=self.get_state_dtype(),
-            state_alignment=self.state_alignment,
-            block_stride_alignment=self.state_alignment,
             block_size=mamba_block_size,
-            page_size_padded=page_size_padded,
+            page_size_padded=vllm_config.cache_config.mamba_page_size_padded,
+            # FlashInfer ReplaySSM reads states with 16-byte copies; keep every
+            # block's page 16-byte aligned in block-outer layouts too.
+            block_stride_alignment=16 if self.use_flashinfer_replayssm else None,
             mamba_type=self.mamba_type,
             tp_replicated=self.is_kv_cache_tp_replicated,
         )
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        spec = self.get_kv_cache_spec(vllm_config)
         checkpoint_alignment = get_kv_cache_checkpoint_alignment(vllm_config)
         return MambaManager.layer_config(
             spec,
@@ -114,7 +158,7 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     # writes the baseline's per-draft-token state slots.
     if vllm_config.cache_config.use_replayssm:
         return 0
-    return vllm_config.num_speculative_tokens
+    return vllm_config.num_spec_tokens_for_verification
 
 
 def _get_mamba_checkpoint_alignment_info(
