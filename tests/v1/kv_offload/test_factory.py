@@ -99,6 +99,12 @@ def test_tiering_spec_registered():
     assert cls is TieringOffloadingSpec
 
 
+def test_only_the_single_cpu_tier_supports_checkpoint():
+    assert CPUOffloadingSpec.supports_checkpoint
+    assert not TieringOffloadingSpec.supports_checkpoint
+    assert not OffloadingSpec.supports_checkpoint
+
+
 def test_get_spec_cls_returns_registered_class():
     spec_cls = OffloadingSpecFactory.get_spec_cls(make_offloading_config().extra_config)
     assert spec_cls is CPUOffloadingSpec

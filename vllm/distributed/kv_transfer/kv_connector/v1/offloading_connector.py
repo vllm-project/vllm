@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 
+import vllm.platforms
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
@@ -116,6 +117,39 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_worker.shutdown()
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
+
+    @classmethod
+    def supports_checkpoint(cls, vllm_config: VllmConfig) -> bool:
+        """Return whether the configured tier can be recreated empty.
+
+        Args:
+            vllm_config: The engine configuration.
+
+        Returns:
+            Whether the configured spec supports process checkpoints.
+
+        """
+        transfer = vllm_config.kv_transfer_config
+        assert transfer is not None
+        return (
+            vllm.platforms.current_platform.is_cuda()
+            and OffloadingSpecFactory.get_spec_cls(
+                transfer.kv_connector_extra_config
+            ).supports_checkpoint
+            and vllm_config.attention_config.hisparse_config is None
+        )
+
+    def checkpoint_prepare(self) -> None:
+        """Release worker CPU mappings after the engine resets its cache."""
+        if self.connector_worker is not None:
+            self.connector_worker.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        """Recreate the empty CPU tier after device communicators resume."""
+        if self.connector_worker is not None:
+            self.connector_worker.checkpoint_restore()
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.checkpoint_restore()
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None

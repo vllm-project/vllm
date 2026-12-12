@@ -927,6 +927,17 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._load_handler.wait(job_ids)
         self._expedited_load_handler.wait(job_ids)
 
+    def release_for_checkpoint(self) -> None:
+        region = self._mmap_region
+        self.shutdown()
+        # cleanup() keeps a mapping a native user still exports; a capture
+        # would then copy the deleted file behind it.
+        if region is not None and region.mmap_obj is not None:
+            raise RuntimeError(
+                f"{region.mmap_path} is still mapped after shutdown; "
+                "a process checkpoint would capture it"
+            )
+
     def shutdown(self) -> None:
         # The region must outlive the setup thread that touches it.
         if self._setup_thread is not None:

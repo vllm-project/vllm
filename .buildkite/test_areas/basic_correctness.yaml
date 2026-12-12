@@ -59,7 +59,12 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 68
   device: h200_18gb
-  source_file_dependencies: *basic-correctness-deps
+  source_file_dependencies:
+  - vllm/
+  - "!vllm/distributed/kv_transfer/"
+  - vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py
+  - vllm/distributed/kv_transfer/kv_connector/v1/offloading/
+  - tests/basic_correctness/
   working_dir: "/vllm-workspace/"
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
