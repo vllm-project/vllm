@@ -113,3 +113,153 @@ def test_continue_final_message_through_chat_request():
 
     assert prompt.endswith("<｜Assistant｜><think>Let me consider ")
     assert "<｜end▁of▁sentence｜>" not in prompt
+
+
+def _request_tools():
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+            },
+        }
+    ]
+
+
+def _encode_reference(messages, *, thinking_mode: str = "chat"):
+    from vllm.tokenizers.deepseek_v32_encoding import encode_messages
+
+    return encode_messages(
+        messages,
+        thinking_mode=thinking_mode,
+        drop_thinking=bool(messages and messages[-1]["role"] == "user"),
+        add_generation_prompt=True,
+        continue_final_message=False,
+    )
+
+
+def test_attaches_request_tools_to_existing_system_message():
+    messages = [
+        {"role": "system", "content": "You are a strict JSON assistant."},
+        {"role": "user", "content": "What is the weather in Tokyo?"},
+    ]
+
+    prompt = render(messages, tools=_request_tools(), thinking=False)
+
+    expected = _encode_reference(
+        [{**messages[0], "tools": _request_tools()}, messages[1]]
+    )
+    assert prompt == expected
+    assert prompt.startswith(
+        "<｜begin▁of▁sentence｜>You are a strict JSON assistant.\n\n## Tools"
+    )
+    assert prompt.count("## Tools") == 1
+
+
+def test_synthetic_system_only_when_no_system_message():
+    """Without a system message, request tools still get a synthetic leading
+    system entry."""
+    messages = [{"role": "user", "content": "What is the weather in Tokyo?"}]
+
+    prompt = render(messages, tools=_request_tools(), thinking=False)
+
+    expected = _encode_reference(
+        [{"role": "system", "tools": _request_tools()}, messages[0]]
+    )
+    assert prompt == expected
+    assert prompt.startswith("<｜begin▁of▁sentence｜>\n\n## Tools")
+
+
+def test_request_tools_override_system_message_tools():
+    message_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "message_level_tool",
+                "description": "Should not be rendered",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    system_message = {
+        "role": "system",
+        "content": "You are helpful.",
+        "tools": message_tools,
+    }
+    user_message = {"role": "user", "content": "What is the weather in Tokyo?"}
+
+    prompt = render(
+        [system_message, user_message], tools=_request_tools(), thinking=False
+    )
+
+    expected = _encode_reference(
+        [{**system_message, "tools": _request_tools()}, user_message]
+    )
+    assert prompt == expected
+    assert '"name": "get_weather"' in prompt
+    assert "message_level_tool" not in prompt
+
+
+def test_attaches_request_tools_to_first_system_message_only():
+    """Only the first system message, at any index, gets the request tools."""
+    messages = [
+        {"role": "user", "content": "Hi"},
+        {"role": "system", "content": "First system."},
+        {"role": "system", "content": "Second system."},
+        {"role": "user", "content": "What is the weather in Tokyo?"},
+    ]
+
+    prompt = render(messages, tools=_request_tools(), thinking=False)
+
+    expected = _encode_reference(
+        [
+            messages[0],
+            {**messages[1], "tools": _request_tools()},
+            messages[2],
+            messages[3],
+        ]
+    )
+    assert prompt == expected
+    assert "First system.\n\n## Tools" in prompt
+    assert prompt.count("## Tools") == 1
+
+
+def test_request_tools_do_not_mutate_caller_messages():
+    import copy
+
+    messages = [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": "What is the weather in Tokyo?"},
+    ]
+    snapshot = copy.deepcopy(messages)
+
+    render(messages, tools=_request_tools(), thinking=False)
+
+    assert messages == snapshot
+
+
+def test_request_tools_with_system_message_via_conversation_kwarg():
+    """Exercise the exact calling convention used by DeepseekV32Renderer
+    (passing both `conversation` and `messages` kwargs alongside `tools`)."""
+    messages = [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": "What is the weather in Tokyo?"},
+    ]
+    tokenizer = get_deepseek_v32_tokenizer(FakeHfTokenizer())
+
+    prompt = tokenizer.apply_chat_template(
+        conversation=messages,
+        messages=messages,
+        tools=_request_tools(),
+        tokenize=False,
+        thinking=False,
+    )
+
+    assert prompt.startswith("<｜begin▁of▁sentence｜>You are helpful.\n\n## Tools")
+    assert prompt.count("## Tools") == 1
