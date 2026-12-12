@@ -262,6 +262,7 @@ class FileSystemTierManager(SecondaryTierManager):
                     offsets,
                     self._block_size,
                     self._use_o_direct,
+                    remove_on_short_read=self.access_mode.can_write,
                 )
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded

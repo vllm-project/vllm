@@ -155,10 +155,9 @@ def _load_block(
     offset: int,
     block_size: int,
     use_o_direct: bool = True,
+    remove_on_short_read: bool = True,
 ) -> None:
-    """Read one KV block from disk; remove the file only on a provable short
-    read (a too-short file is genuine corruption) and leave it untouched on any
-    other error."""
+    """Read a KV block. Only writable tiers remove files on a short read."""
     fd: int | None = None
     view_slice = view.cast("B")[offset : offset + block_size]
     o_direct = O_DIRECT if use_o_direct else 0
@@ -167,15 +166,16 @@ def _load_block(
         fd = os.open(source_path, os.O_RDONLY | o_direct)
         bytes_read = os.readv(fd, [view_slice])
         if bytes_read < block_size:
-            # A failure to remove must not mask the short-read error below.
-            try:
-                os.remove(source_path)
-            except OSError as cleanup_exc:
-                logger.warning(
-                    "Failed to remove short-read file %s: %s",
-                    source_path,
-                    cleanup_exc,
-                )
+            if remove_on_short_read:
+                # A failure to remove must not mask the short-read error below.
+                try:
+                    os.remove(source_path)
+                except OSError as cleanup_exc:
+                    logger.warning(
+                        "Failed to remove short-read file %s: %s",
+                        source_path,
+                        cleanup_exc,
+                    )
             raise OSError(f"Short read: expected {block_size} bytes, read {bytes_read}")
     finally:
         if fd is not None:
@@ -219,6 +219,8 @@ def batch_load_block(
     offsets: list[int],
     block_size: int,
     use_o_direct: bool = True,
+    *,
+    remove_on_short_read: bool = True,
 ) -> None:
     """Load a batch of KV blocks from disk into a shared buffer in one call.
 
@@ -232,11 +234,15 @@ def batch_load_block(
     if _HAS_FSIO_C:
         view_B = view.cast("B")
         view_slices = [view_B[x : x + block_size] for x in offsets]
-        return batch_load_block_C(paths, view_slices, use_o_direct)
+        return batch_load_block_C(
+            paths, view_slices, use_o_direct, remove_on_short_read
+        )
     else:
         for i, (path, offset) in enumerate(zip(paths, offsets)):
             try:
-                _load_block(path, view, offset, block_size, use_o_direct)
+                _load_block(
+                    path, view, offset, block_size, use_o_direct, remove_on_short_read
+                )
             except OSError as exc:
                 # Blocks 0..i-1 loaded fine; record the count for partial keep.
                 # The C path sets the same attribute via PyObject_SetAttrString.
