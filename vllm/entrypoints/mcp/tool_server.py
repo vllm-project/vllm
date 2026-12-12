@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
 from abc import ABC, abstractmethod
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 from openai_harmony import ToolDescription, ToolNamespaceConfig
 
+import vllm.envs as envs
 from vllm.entrypoints.mcp.tool import HarmonyBrowserTool, HarmonyPythonTool, Tool
 from vllm.logger import init_logger
 
@@ -183,11 +185,21 @@ class MCPToolServer(ToolServer):
             request_headers.update(headers)
         if not url:
             raise KeyError(f"Tool '{tool_name}' is not supported")
+        timeout_s = envs.VLLM_RESPONSES_TOOL_CALL_TIMEOUT_S
+        sse_kwargs: dict[str, Any] = {"url": url, "headers": request_headers}
+        session_kwargs: dict[str, Any] = {}
+        if timeout_s > 0:
+            sse_kwargs["timeout"] = timeout_s
+            sse_kwargs["sse_read_timeout"] = timeout_s
+            session_kwargs["read_timeout_seconds"] = timeout_s
         async with (
-            sse_client(url=url, headers=request_headers) as streams,
-            ClientSession(*streams) as session,
+            sse_client(**sse_kwargs) as streams,
+            ClientSession(*streams, **session_kwargs) as session,
         ):
-            await session.initialize()
+            if timeout_s > 0:
+                await asyncio.wait_for(session.initialize(), timeout=timeout_s)
+            else:
+                await session.initialize()
             yield session
 
 
