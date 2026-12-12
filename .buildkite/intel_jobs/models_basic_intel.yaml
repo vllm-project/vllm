@@ -1,0 +1,209 @@
+group: Models - Basic Intel
+depends_on:
+  - image-build-xpu
+steps:
+- label: ":intel: (BMG) Basic Models Tests (Initialization)"
+  key: basic-models-tests-initialization
+  timeout_in_minutes: 60
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/
+    - tests/models/test_initialization.py
+    - tests/models/registry.py
+    - tests/models/test_beam_construction.py
+    - tests/models/test_beam_weight_mapping.py
+    - tests/models/test_beam_numerics.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'export VLLM_XPU_FUSED_MOE_USE_REF=1 &&
+      pytest -v -s tests/models/test_initialization.py::test_can_initialize_large_subset[Eagle3MiniMaxM2ForCausalLM] &&
+      pytest -v -s tests/models/test_initialization.py::test_can_initialize_small_subset &&
+      pytest -v -s
+      tests/models/test_beam_construction.py
+      tests/models/test_beam_weight_mapping.py
+      tests/models/test_beam_numerics.py'
+
+- label: ":intel: (BMG) Qwen4 Exp"
+  key: qwen4-xpu-dummy
+  timeout_in_minutes: 20
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/models/qwen4_exp/
+    - tests/models/qwen4_exp/
+    - vllm/device_allocator/alloc_conf.py
+    - vllm/platforms/xpu.py
+    - vllm/utils/torch_utils.py
+    - vllm/v1/worker/xpu_model_runner.py
+  commands:
+    - >-
+      pytest -v -s
+      tests/models/qwen4_exp/test_model_xpu.py::test_xpu_dummy_prefill_decode_preserves_request_state
+      tests/models/qwen4_exp/test_qsa_xpu.py
+      tests/models/qwen4_exp/test_ple_xpu.py
+      tests/models/qwen4_exp/test_ple.py::test_fused_ngram_ids_correctness
+
+- label: ":intel: (BMG) Qwen4 Exp PLE"
+  key: basic-models-qwen4-ple-intel
+  optional: true
+  timeout_in_minutes: 30
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/models/qwen4_exp/
+    - tests/models/qwen4_exp/
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s tests/models/qwen4_exp/test_ple.py
+      -k "not test_fused_ngram_ids_correctness"'
+
+- label: ":intel: (BMG) GLM5Next"
+  key: basic-models-glm5next-intel
+  optional: true
+  timeout_in_minutes: 30
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/models/glm5next/
+    - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+    - vllm/model_executor/layers/mamba/checkpoint.py
+    - tests/models/glm5next/
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s tests/models/glm5next'
+
+- label: ":intel: (BMG) Step5"
+  key: basic-models-step5-intel
+  optional: true
+  timeout_in_minutes: 30
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/models/step5/
+    - vllm/model_executor/warmup/step5_dsa_warmup.py
+    - tests/models/step5/
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s tests/models/step5'
+
+- label: ":intel: (BMG) Kimi K3"
+  key: basic-models-kimi-k3-intel
+  optional: true
+  timeout_in_minutes: 60
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/models/kimi_k3/
+    - vllm/model_executor/layers/mamba/gdn/kimi_gdn_linear_attn.py
+    - csrc/kimi_k3/
+    - tests/models/kimi_k3/
+    - tests/kernels/attention/test_kimi_k3_mla_fused_epilogue.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s
+      tests/models/kimi_k3
+      --ignore=tests/models/kimi_k3/test_prefix_cache.py
+      --ignore=tests/models/kimi_k3/amd_specialized_decode
+      tests/kernels/attention/test_kimi_k3_mla_fused_epilogue.py'
+
+- label: ":intel: (BMG) Basic Models Other"
+  key: basic-models-other-intel
+  optional: true
+  timeout_in_minutes: 60
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/
+    - tests/models/
+    - tests/kernels/models/amd/
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s
+      tests/models/test_terratorch.py
+      tests/models/transformers/test_backend.py
+      tests/models/test_registry.py
+      tests/models/test_deepseek_v4_vl_rocm.py
+      tests/models/test_deepseek_v4_vl.py
+      tests/models/transformers/test_layer_registry_e2e.py
+      tests/models/test_deepseek_v41_replay_start.py
+      tests/models/test_deepseek_v41_decoder_replay_layers.py
+      tests/models/test_deepseek_v41_replay_batch.py
+      tests/models/test_deepseek_v41_pcp.py
+      tests/models/test_deepseek_v41_pipeline.py
+      tests/models/deepseek_v41/nvidia/test_fused_markov.py
+      tests/models/test_muse_spark_rocm_loading.py
+      tests/models/test_muse_spark_nvidia_shared_rope.py
+      tests/models/test_muse_spark_logits_local.py
+      tests/models/test_muse_spark_rocm_shared_rope.py
+      tests/models/test_muse_spark_rocm_fused_markov_sampling.py
+      tests/models/test_muse_spark_rocm_mono.py
+      tests/models/test_muse_spark_fp32_rope.py
+      tests/kernels/models/amd/test_muse_spark_fused_markov.py
+      tests/models/test_muse_spark_rocm_drafter.py
+      tests/models/hy_v4/test_dfly_config.py
+      tests/models/hy_v4/test_hy_v4_mrope.py'
