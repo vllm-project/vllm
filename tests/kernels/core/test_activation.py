@@ -565,3 +565,83 @@ def test_humming_activation_matches_framework(
         atol=get_default_atol(expected),
         rtol=get_default_rtol(expected),
     )
+
+
+@torch.inference_mode()
+def test_silu_and_mul_bf16_exhaustive_exact() -> None:
+    """Verify silu_and_mul BF16 fast PTX path matches PyTorch F.silu * up with
+    atol=0, rtol=0 across all finite BF16 values."""
+    device = CUDA_DEVICES[0]
+    bits = torch.arange(0, 65536, dtype=torch.int32, device=device).to(torch.uint16)
+    vals = bits.view(torch.bfloat16)
+    finite = vals[torch.isfinite(vals)]
+    # Pad to multiple of 8 for the 128-bit vectorized path
+    pad = (-finite.numel()) % 8
+    if pad:
+        finite = torch.cat(
+            [finite, torch.zeros(pad, dtype=torch.bfloat16, device=device)]
+        )
+    up = torch.ones_like(finite)
+    x = torch.cat([finite, up]).view(1, -1)
+    out = torch.empty((1, finite.numel()), dtype=torch.bfloat16, device=device)
+    torch.ops._C.silu_and_mul(out, x)
+    ref = (torch.nn.functional.silu(finite) * up).view(1, -1)
+    torch.testing.assert_close(out, ref, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.parametrize("d", [14336, 28672])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_activation_2d_tiling_edge_cases_and_cudagraph(
+    d: int, dtype: torch.dtype
+) -> None:
+    """Verify multi-CTA 2D decode tiling, M=0 empty batch, misaligned fallback,
+    and CUDA Graph replay determinism."""
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+
+    # Empty M=0 batch
+    x0 = torch.empty((0, 2 * d), dtype=dtype, device=device)
+    o0 = torch.empty((0, d), dtype=dtype, device=device)
+    torch.ops._C.silu_and_mul(o0, x0)
+    torch.ops._C.swigluoai_and_mul(o0, x0, 1.702, 7.0)
+
+    # Single-token multi-CTA decode (M=1)
+    x1 = torch.randn((1, 2 * d), dtype=dtype, device=device)
+    o1 = torch.empty((1, d), dtype=dtype, device=device)
+    torch.ops._C.silu_and_mul(o1, x1)
+    g1, u1 = x1.chunk(2, dim=-1)
+    torch.testing.assert_close(
+        o1, torch.nn.functional.silu(g1) * u1, atol=0.0, rtol=0.0
+    )
+
+    # Misaligned 2-byte offset fallback must match aligned 16B path
+    x_small = torch.randn((19, 2048), dtype=dtype, device=device)
+    bx = torch.empty(x_small.numel() + 1, dtype=dtype, device=device)
+    xm = bx[1:].view_as(x_small).copy_(x_small)
+    o_al = torch.empty((19, 1024), dtype=dtype, device=device)
+    bo = torch.empty(o_al.numel() + 1, dtype=dtype, device=device)
+    om = bo[1:].view_as(o_al)
+    torch.ops._C.silu_and_mul(o_al, x_small)
+    torch.ops._C.silu_and_mul(om, xm)
+    torch.testing.assert_close(o_al, om, atol=0.0, rtol=0.0)
+    torch.ops._C.swigluoai_and_mul(o_al, x_small, 1.702, 7.0)
+    torch.ops._C.swigluoai_and_mul(om, xm, 1.702, 7.0)
+    torch.testing.assert_close(o_al, om, atol=0.0, rtol=0.0)
+
+    # CUDA Graph replay determinism
+    if d == 14336 and dtype == torch.bfloat16:
+        xg = torch.randn((64, 2 * d), dtype=dtype, device=device)
+        ref_g = torch.empty((64, d), dtype=dtype, device=device)
+        torch.ops._C.silu_and_mul(ref_g, xg)
+        out_g = torch.empty_like(ref_g)
+        torch.ops._C.silu_and_mul(out_g, xg)
+        torch.accelerator.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            torch.ops._C.silu_and_mul(out_g, xg)
+        for _ in range(10):
+            out_g.zero_()
+            graph.replay()
+            torch.accelerator.synchronize()
+            assert torch.equal(out_g, ref_g)
