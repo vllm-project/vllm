@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1020" viewBox="0 0 900 1020" role="img" aria-labelledby="title description">
+  <title id="title">FusedMoEExpertsModular operation blocks</title>
+  <desc id="description">In the standard activation layout, prepare quantizes and dispatches inputs. FusedMoEExpertsModular permutes tokens, runs two expert GEMMs with activation and optional quantization between them, and unpermutes the results. Either experts or finalization apply outstanding router weights and reduce top-k contributions before All2All combine.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#273444"/>
+    </marker>
+    <style>
+      text { font-family: sans-serif; font-size: 16px; fill: #172b3a; text-anchor: middle; }
+      .heading { font-size: 21px; font-weight: bold; }
+      .label { font-size: 15px; }
+      .note { font-size: 14px; }
+      .node { fill: #137ea5; stroke: #0b5673; }
+      .node-text { fill: white; font-weight: bold; }
+      .io { fill: #eee8ff; stroke: #6941b5; }
+      .prepare { fill: #edf5e6; stroke: #608044; }
+      .group { fill: #e4eef4; stroke: #52758a; stroke-width: 2; }
+      .flow { fill: none; stroke: #273444; stroke-width: 2; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="900" height="1020" fill="white"/>
+  <rect class="io" x="310" y="15" width="280" height="55" rx="8"/>
+  <text x="450" y="48">Input activations (M_dp, K)</text>
+  <path class="flow" d="M 450 70 V 105"/>
+
+  <rect class="prepare" x="180" y="105" width="540" height="115" rx="12"/>
+  <text class="label" x="450" y="135">FusedMoEPrepareAndFinalizeModular.prepare</text>
+  <text x="450" y="171">Input quantization* + All2All dispatch</text>
+  <text class="note" x="450" y="199">Order and transport format depend on the backend.</text>
+  <text class="label" x="80" y="150">Other EP ranks</text>
+  <path class="flow" d="M 55 175 H 175"/>
+  <path class="flow" d="M 175 195 H 55"/>
+
+  <rect class="group" x="50" y="285" width="800" height="335" rx="20"/>
+  <text class="heading" x="450" y="319">FusedMoEExpertsModular</text>
+  <path class="flow" d="M 450 220 V 255 H 180 V 355"/>
+  <text class="label" x="650" y="253">Dispatched inputs (M, K) + scales</text>
+
+  <rect class="node" x="90" y="355" width="180" height="75" rx="6"/>
+  <text class="node-text" x="180" y="385">Permute</text>
+  <text class="node-text note" x="180" y="409">Group rows by expert</text>
+  <rect class="node" x="360" y="355" width="180" height="75" rx="6"/>
+  <text class="node-text" x="450" y="385">Grouped GEMM</text>
+  <text class="node-text note" x="450" y="409">W1</text>
+  <rect class="node" x="630" y="355" width="180" height="75" rx="6"/>
+  <text class="node-text" x="720" y="385">Activation</text>
+  <text class="node-text note" x="720" y="409">Multiply if gated</text>
+  <path class="flow" d="M 270 393 H 360"/>
+  <path class="flow" d="M 540 393 H 630"/>
+  <path class="flow" d="M 720 430 V 510"/>
+
+  <rect class="node" x="630" y="510" width="180" height="75" rx="6"/>
+  <text class="node-text" x="720" y="540">Quantization</text>
+  <text class="node-text note" x="720" y="564">When required</text>
+  <rect class="node" x="360" y="510" width="180" height="75" rx="6"/>
+  <text class="node-text" x="450" y="540">Grouped GEMM</text>
+  <text class="node-text note" x="450" y="564">W2</text>
+  <rect class="node" x="90" y="510" width="180" height="75" rx="6"/>
+  <text class="node-text" x="180" y="540">Unpermute</text>
+  <text class="node-text note" x="180" y="564">Restore token order</text>
+  <path class="flow" d="M 630 548 H 540"/>
+  <path class="flow" d="M 360 548 H 270"/>
+  <path class="flow" d="M 180 585 V 650 H 450 V 685"/>
+  <text class="label" x="655" y="653">Per-expert contributions (M, topk, K)</text>
+
+  <rect x="230" y="685" width="440" height="90" rx="12" fill="#f5f2e6" stroke="#8a7844" stroke-dasharray="6 4"/>
+  <text x="450" y="715">Apply outstanding top-k weights + reduce</text>
+  <text class="note" x="450" y="742">Owned by experts or prepare/finalize, not both.</text>
+  <text class="note" x="450" y="762">Do not reapply weights already applied on input.</text>
+  <path class="flow" d="M 450 775 V 825"/>
+  <text class="label" x="570" y="806">Reduced (M, K)</text>
+
+  <rect class="prepare" x="180" y="825" width="540" height="65" rx="12"/>
+  <text class="label" x="450" y="851">FusedMoEPrepareAndFinalizeModular.finalize</text>
+  <text x="450" y="877">All2All combine</text>
+  <text class="label" x="80" y="836">Other EP ranks</text>
+  <path class="flow" d="M 55 858 H 175"/>
+  <path class="flow" d="M 175 878 H 55"/>
+  <path class="flow" d="M 450 890 V 925"/>
+  <rect class="io" x="310" y="925" width="280" height="55" rx="8"/>
+  <text x="450" y="958">Output activations (M_dp, K)</text>
+  <text class="note" x="450" y="1007">* Input quantization moves into experts when expects_unquantized_inputs is true.</text>
+</svg>
