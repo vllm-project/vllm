@@ -1359,11 +1359,13 @@ class SupportsRealtime(Protocol):
         model_config: "ModelConfig",
         language: str | None = None,
         request_prompt: str = "",
+        unbounded: bool = False,
     ) -> AsyncGenerator["PromptType", None]:
         """Turn the session's audio stream into prompts for the engine.
 
         `language` and `request_prompt` are the `language` and `prompt` set in
-        the realtime `session.update`.
+        the realtime `session.update`. With `unbounded`, the stream does not
+        end at max_model_len: the scheduler keeps the session under it.
         """
         ...
 
