@@ -46,7 +46,10 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import build_compact_markov_tree
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
+from vllm.v1.worker.gpu.spec_decode.tree_core import TreeSpecConfig
 
 logger = init_logger(__name__)
 
@@ -90,6 +93,24 @@ class DSparkSpeculator(DFlashSpeculator):
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
 
+        self.tree_spec_config: TreeSpecConfig | None = None
+        self.tree_parents_out: torch.Tensor | None = None
+        spec_cfg = vllm_config.speculative_config
+        if spec_cfg is not None and spec_cfg.dspark_tree_num_drafts is not None:
+            _, k_blk, beam_widths = DSparkSpeculatorConfig.resolve_tree_layout(spec_cfg)
+            assert k_blk == self._num_draft_positions, (
+                f"Resolved tree width ({k_blk}) != _num_draft_positions "
+                f"({self._num_draft_positions})"
+            )
+            n_tree = int(spec_cfg.dspark_tree_num_drafts)
+            self.tree_spec_config = TreeSpecConfig(
+                tree_num_drafts=n_tree, beam_widths=beam_widths
+            )
+            chain = torch.arange(-1, n_tree, dtype=torch.int32, device=device)
+            self.tree_parents_out = (
+                chain.unsqueeze(0).repeat(self.max_num_reqs, 1).contiguous()
+            )
+
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         tp_size = get_tp_group().world_size
@@ -112,7 +133,9 @@ class DSparkSpeculator(DFlashSpeculator):
         comm = tp_group.device_communicator
         lm_head = getattr(self.model, "lm_head", None)
         reason = None
-        if self.draft_logits is not None and self.draft_logits.row_mapping is None:
+        if self.tree_spec_config is not None:
+            reason = "compact Markov tree speculation uses full-vocab draft builder"
+        elif self.draft_logits is not None and self.draft_logits.row_mapping is None:
             reason = "the draft logits cache is replicated"
         elif self.use_acceptance_estimator:
             reason = (
@@ -149,22 +172,40 @@ class DSparkSpeculator(DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = load_dspark_model(target_model, self.vllm_config)
-        # Reduced draft vocab: probabilistic rejection sampling indexes draft
-        # logits by target id, so precompute the draft->target column map and a
-        # scratch buffer to scatter logits into target vocab before sampling.
-        if self.use_draft_logits and model.draft_id_to_target_id is not None:
+        if self.tree_spec_config is not None:
+            if getattr(model, "has_recurrent_markov_head", False):
+                raise ValueError(
+                    "DSpark tree speculation does not support a recurrent Markov head."
+                )
+            missing = [
+                op
+                for op in ("compute_draft_logits", "markov_embed", "markov_bias")
+                if not callable(getattr(model, op, None))
+            ]
+            if missing:
+                raise ValueError(
+                    f"DSpark drafter {type(model).__name__} missing tree ops: "
+                    f"{', '.join(missing)}."
+                )
+        # Reduced draft vocab: probabilistic rejection sampling and greedy tree
+        # building both need draft->target token remapping. Only probabilistic
+        # drafting allocates the dense vocab scatter buffer.
+        if (
+            self.use_draft_logits or self.tree_spec_config is not None
+        ) and model.draft_id_to_target_id is not None:
             d2t = model.draft_id_to_target_id
             self._d2t_scatter_index = (
                 torch.arange(d2t.shape[0], device=d2t.device) + d2t
             )
-            # -inf once; the per-step scatter overwrites the draft->target
-            # columns. Kept separate from draft_logits to avoid aliasing.
-            self._draft_scatter_buf = torch.full(
-                (self.max_num_reqs, self.vocab_size),
-                float("-inf"),
-                dtype=self.draft_logits_spec(self.vllm_config)[0],
-                device=self.device,
-            )
+            if self.use_draft_logits:
+                # -inf once; the per-step scatter overwrites the draft->target
+                # columns. Kept separate from draft_logits to avoid aliasing.
+                self._draft_scatter_buf = torch.full(
+                    (self.max_num_reqs, self.vocab_size),
+                    float("-inf"),
+                    dtype=self.draft_logits_spec(self.vllm_config)[0],
+                    device=self.device,
+                )
         self.use_confidence_head = (
             self.enable_adaptive_verification
             and model.model.confidence_head is not None
@@ -247,28 +288,49 @@ class DSparkSpeculator(DFlashSpeculator):
             return self.model.markov_step(prev, draft_hidden, state)
         return self.model.markov_embed(prev), None
 
+    def _compute_base_logits(
+        self, num_reqs: int, num_steps: int, head_hidden: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        sample_hidden = head_hidden[self.sample_indices[: num_reqs * num_steps]]
+        base_logits = self.model.compute_draft_logits(sample_hidden)
+        return sample_hidden, base_logits.view(num_reqs, num_steps, -1)
+
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+        if self.tree_spec_config is not None:
+            _, base_logits = self._compute_base_logits(
+                num_reqs, self._num_draft_positions, head_hidden
+            )
+            anchor_ids = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+            proposal = build_compact_markov_tree(
+                base_logits,
+                anchor_ids,
+                self.model.markov_embed,
+                self.model.markov_bias,
+                num_drafts=self.tree_spec_config.tree_num_drafts,
+                beam_widths=self.tree_spec_config.beam_widths,
+                d2t_scatter_index=self._d2t_scatter_index,
+                logit_transform=getattr(
+                    self.model, "apply_output_logit_transform", None
+                ),
+            )
+            self.draft_tokens[:num_reqs].copy_(proposal.draft_tokens)
+            assert self.tree_parents_out is not None
+            self.tree_parents_out[:num_reqs].copy_(proposal.parent_indices)
+            return
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
             return
-        # A draft model can run the Markov steps below with its own kernels.
-        # It returns False, having done nothing, for a step that the loop
-        # below must run.
         sample_sequential = getattr(self.model, "sample_sequential", None)
         if sample_sequential is not None and sample_sequential(
             self, num_reqs, head_hidden
         ):
             return
 
-        # Sequential Markov sampling over the backbone's output hidden states.
         n_spec = self.num_speculative_steps
         num_sample = num_reqs * n_spec
-        # Per-(req, position) head hidden, ordered (req, step).
-        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
-        # Draft-vocab logits; sampled ids are remapped to target vocab below.
-        base_logits = self.model.compute_draft_logits(sample_hidden)
-        vocab_size = base_logits.shape[-1]
-        base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
+        sample_hidden, base_logits = self._compute_base_logits(
+            num_reqs, n_spec, head_hidden
+        )
 
         # Anchor (bonus) token per request = the input id at query offset 0,
         # read via the precomputed persistent index (fixed buffer for capture).
@@ -445,9 +507,9 @@ class DSparkSpeculator(DFlashSpeculator):
         assert self._draft_topk is not None
         n_spec = self.num_speculative_steps
         num_sample = num_reqs * n_spec
-        sample_hidden = head_hidden[self.sample_indices[:num_sample]]
-        base_logits = self.model.compute_draft_logits(sample_hidden)
-        base_logits = base_logits.view(num_reqs, n_spec, -1)
+        sample_hidden, base_logits = self._compute_base_logits(
+            num_reqs, n_spec, head_hidden
+        )
         base_values, draft_indices = base_logits.topk(self._draft_topk, dim=-1)
         # Reuse the dense backbone output as the normal sampler's input. Fill
         # once for all positions, then scatter only the corrected candidates

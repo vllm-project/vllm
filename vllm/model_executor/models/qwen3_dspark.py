@@ -204,9 +204,7 @@ class Qwen3DSparkModel(DFlashQwen3Model):
             vllm_config=vllm_config, start_layer_id=start_layer_id, prefix=prefix
         )
         config = self.config
-        draft_vocab_size = (
-            getattr(config, "draft_vocab_size", None) or config.vocab_size
-        )
+        draft_vocab_size = DSparkSpeculatorConfig.resolve_draft_vocab_size(config)
         self.markov_head = DSparkMarkovHead(
             config.vocab_size,
             draft_vocab_size,
@@ -242,8 +240,9 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
         assert speculative_config is not None
         self.draft_model_config = speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
-        if getattr(self.config, "draft_vocab_size", None) is None:
-            self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
+        self.config.draft_vocab_size = DSparkSpeculatorConfig.resolve_draft_vocab_size(
+            self.config
+        )
         target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
         self.model = self.model_cls(
             vllm_config=vllm_config,

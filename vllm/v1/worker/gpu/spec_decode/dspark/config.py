@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from vllm.config.speculative import (
     _MINIMAX_M3_MODEL_TYPES,
     _QWEN3_OMNI_DSPARK_ARCHITECTURE,
+    _get_qwen3_dspark_value,
     _validate_qwen3_omni_dspark,
 )
 from vllm.platforms import current_platform
@@ -15,6 +17,57 @@ from vllm.v1.worker.gpu.spec_decode.eagle.config import (
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+
+MAX_TREE_DRAFTS = 62
+
+
+def markov_tree_step_specs(
+    beam_widths: Sequence[int],
+    *,
+    max_parents: int | None = None,
+) -> tuple[tuple[int, int, int, int, int], ...]:
+    """Return `(step_idx, n_par, k_ch, pool_off, next_beam)` per depth."""
+    if not beam_widths or any(
+        not isinstance(w, int) or isinstance(w, bool) or w < 1 for w in beam_widths
+    ):
+        raise ValueError(
+            f"beam_widths must contain positive integers, got {beam_widths!r}."
+        )
+    widths = [int(w) for w in beam_widths]
+    fanouts = [
+        min(w, 5 if d == 0 else (4 if d == 1 else 3)) for d, w in enumerate(widths)
+    ]
+    fanouts.append(min(widths[-1], 2))
+    specs: list[tuple[int, int, int, int, int]] = []
+    pool_off = 0
+    prev_beam = 1
+    for step_idx, k_ch in enumerate(fanouts):
+        n_par = 1 if step_idx == 0 else prev_beam
+        if step_idx < len(widths):
+            raw_next = widths[step_idx]
+            raw_par = 1 if step_idx == 0 else widths[step_idx - 1]
+            if raw_next > raw_par * k_ch:
+                raise ValueError(
+                    f"dspark_tree_beam_widths[{step_idx}]={raw_next} exceeds "
+                    f"{raw_par} * {k_ch} at depth {step_idx}"
+                )
+            next_beam = min(
+                raw_next if max_parents is None else min(raw_next, max_parents),
+                n_par * k_ch,
+            )
+        else:
+            next_beam = 0
+        specs.append((step_idx, n_par, k_ch, pool_off, next_beam))
+        pool_off += n_par * k_ch
+        prev_beam = next_beam
+    return tuple(specs)
+
+
+def markov_tree_pool_size(
+    beam_widths: Sequence[int], *, max_parents: int | None = None
+) -> int:
+    last = markov_tree_step_specs(beam_widths, max_parents=max_parents)[-1]
+    return last[3] + last[1] * last[2]
 
 
 def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
@@ -34,6 +87,8 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     )
     supported_options = DFlashSpeculatorConfig.supported_options | {
         "dspark_draft_topk",
+        "dspark_tree_num_drafts",
+        "dspark_tree_beam_widths",
         "draft_lm_head_quantization",
     }
     uses_separate_workspace_lane = True
@@ -127,13 +182,119 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             spec.kv_cache_dtype = "auto"
 
     @classmethod
+    def _resolve_trained_block_size(cls, hf_config: Any) -> int | None:
+        block_size = _get_qwen3_dspark_value(hf_config, "block_size")
+        if block_size is None:
+            block_size = _get_qwen3_dspark_value(hf_config, "dspark_block_size")
+        if block_size is None:
+            return None
+        if (
+            not isinstance(block_size, int)
+            or isinstance(block_size, bool)
+            or block_size <= 0
+        ):
+            raise ValueError(
+                "DSpark draft config block_size must be a positive integer, "
+                f"got {block_size!r}."
+            )
+        return block_size
+
+    @classmethod
+    def _resolve_sample_from_anchor(cls, hf_config: Any) -> bool:
+        value = _get_qwen3_dspark_value(hf_config, "sample_from_anchor")
+        if value is None:
+            # DSpark checkpoints default to anchor-first; speculators-format
+            # checkpoints set the flag explicitly.
+            return True
+        return bool(value)
+
+    @classmethod
+    def resolve_draft_vocab_size(cls, hf_config: Any) -> int:
+        return int(
+            _get_qwen3_dspark_value(hf_config, "draft_vocab_size")
+            or _get_qwen3_dspark_value(hf_config, "vocab_size")
+            or hf_config.vocab_size
+        )
+
+    @classmethod
+    def resolve_tree_layout(
+        cls, spec: "SpeculativeConfig"
+    ) -> tuple[int, int, tuple[int, ...]]:
+        """Resolve `(num_query_tokens, num_predicted_positions, beam_widths)`."""
+        assert spec.dspark_tree_num_drafts is not None
+        hf_config = spec.draft_model_config.hf_config
+        trained_block_size = cls._resolve_trained_block_size(hf_config)
+        if trained_block_size is None:
+            raise ValueError(
+                "dspark_tree_num_drafts requires the DSpark draft checkpoint "
+                "config to define a positive integer block_size (or dspark_block_size)."
+            )
+        sample_from_anchor = cls._resolve_sample_from_anchor(hf_config)
+        num_query_tokens = trained_block_size
+        k_pred = num_query_tokens if sample_from_anchor else num_query_tokens - 1
+        if k_pred < 2:
+            raise ValueError(
+                "DSpark tree speculation requires >= 2 predicted positions, "
+                f"got {k_pred}."
+            )
+        if spec.dspark_tree_beam_widths is not None:
+            raw = spec.dspark_tree_beam_widths
+            if any(not isinstance(w, int) or isinstance(w, bool) or w < 1 for w in raw):
+                raise ValueError(
+                    "dspark_tree_beam_widths must contain positive integers, "
+                    f"got {raw!r}."
+                )
+            beam_widths = tuple(int(w) for w in raw)
+            if len(beam_widths) != k_pred - 1:
+                raise ValueError(
+                    f"dspark_tree_beam_widths must have length {k_pred - 1}, "
+                    f"got {len(beam_widths)} ({beam_widths})."
+                )
+        else:
+            beam_widths = tuple(3 if i < 2 else 2 for i in range(k_pred - 1))
+
+        if any(w > MAX_TREE_DRAFTS for w in beam_widths):
+            raise ValueError(
+                "dspark_tree_beam_widths entries must be <= MAX_TREE_DRAFTS "
+                f"({MAX_TREE_DRAFTS}), got {beam_widths}."
+            )
+        draft_vocab_size = cls.resolve_draft_vocab_size(hf_config)
+        step_specs = markov_tree_step_specs(beam_widths)
+        for step_idx, _, k_ch, _, _ in step_specs:
+            if k_ch > draft_vocab_size:
+                raise ValueError(
+                    f"Tree child fanout {k_ch} at depth {step_idx} exceeds "
+                    f"draft_vocab_size={draft_vocab_size}."
+                )
+        pool_size = step_specs[-1][3] + step_specs[-1][1] * step_specs[-1][2]
+        max_drafts = min(MAX_TREE_DRAFTS, pool_size)
+        n_tree = int(spec.dspark_tree_num_drafts)
+        if not (1 <= n_tree <= max_drafts):
+            raise ValueError(
+                f"dspark_tree_num_drafts must be in [1, {max_drafts}], got {n_tree}."
+            )
+        return num_query_tokens, k_pred, beam_widths
+
+    @classmethod
     def resolve_num_speculative_tokens(cls, spec: "SpeculativeConfig") -> None:
+        if spec.dspark_tree_num_drafts is not None:
+            if spec.num_speculative_tokens is None:
+                spec.num_speculative_tokens = spec.dspark_tree_num_drafts
+            elif spec.num_speculative_tokens != spec.dspark_tree_num_drafts:
+                raise ValueError(
+                    "When dspark_tree_num_drafts is set, num_speculative_tokens "
+                    f"({spec.num_speculative_tokens}) must match "
+                    f"dspark_tree_num_drafts ({spec.dspark_tree_num_drafts})."
+                )
+            return
         if spec.num_speculative_tokens is None:
             # DSpark's parallel width is independent of MTP stages.
             hf_config = spec.draft_model_config.hf_config
-            block_size = getattr(hf_config, "block_size", None)
-            if block_size is None:
-                block_size = getattr(hf_config, "dspark_block_size", None)
+            block_size = cls._resolve_trained_block_size(hf_config)
+            if block_size is not None and not cls._resolve_sample_from_anchor(
+                hf_config
+            ):
+                block_size = max(1, block_size - 1)
             spec.num_speculative_tokens = block_size
 
     @classmethod
@@ -144,9 +305,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         if dspark_draft_topk is None:
             dspark_draft_topk = getattr(hf_config, "dspark_draft_topk", None)
         if dspark_draft_topk is not None:
-            draft_vocab_size = (
-                getattr(hf_config, "draft_vocab_size", None) or hf_config.vocab_size
-            )
+            draft_vocab_size = cls.resolve_draft_vocab_size(hf_config)
             if not 1 <= dspark_draft_topk <= draft_vocab_size:
                 raise ValueError(
                     "dspark_draft_topk must be between 1 and the "
@@ -192,26 +351,70 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                 )
             check_draft_lm_head_quantization(spec)
 
+        if (
+            spec.dspark_tree_beam_widths is not None
+            and spec.dspark_tree_num_drafts is None
+        ):
+            raise ValueError(
+                "dspark_tree_beam_widths requires dspark_tree_num_drafts to be set."
+            )
+
+        trained_width_for_omni = spec.num_speculative_tokens
+        if spec.dspark_tree_num_drafts is not None:
+            tree_checks = (
+                (
+                    spec.enable_adaptive_verification,
+                    "enable_adaptive_verification=True",
+                ),
+                (
+                    dspark_draft_topk is not None,
+                    f"dspark_draft_topk={dspark_draft_topk}",
+                ),
+                (
+                    spec.draft_sample_method == "probabilistic",
+                    "draft_sample_method='probabilistic'",
+                ),
+                (
+                    spec.rejection_sample_method != "standard",
+                    f"rejection_sample_method={spec.rejection_sample_method!r}",
+                ),
+            )
+            for bad, reason in tree_checks:
+                if bad:
+                    raise ValueError(
+                        f"dspark_tree_num_drafts does not support {reason}."
+                    )
+            _, trained_width_for_omni, _ = cls.resolve_tree_layout(spec)
+
         assert spec.target_model_config is not None
         _validate_qwen3_omni_dspark(
-            spec.target_model_config, draft, spec.num_speculative_tokens
+            spec.target_model_config, draft, trained_width_for_omni
         )
 
     @property
+    def num_query_tokens(self) -> int:
+        if getattr(self.spec_config, "dspark_tree_num_drafts", None) is not None:
+            num_query_tokens, _, _ = self.resolve_tree_layout(self.spec_config)
+            return num_query_tokens
+        return super().num_query_tokens
+
+    @property
     def sample_from_anchor(self) -> bool:
-        # DSpark checkpoints default to anchor-first; speculators-format
-        # checkpoints set the flag explicitly.
         hf_config = self.spec_config.draft_model_config.hf_config
-        return bool(getattr(hf_config, "sample_from_anchor", True))
+        return self._resolve_sample_from_anchor(hf_config)
 
     def hash_factors(self) -> list[Any]:
-        # Adaptive verification and draft TP both change the draft graph.
+        # Adaptive verification, tree speculation, and draft TP change the draft graph.
         return [
             self.spec_config.enable_adaptive_verification,
+            getattr(self.spec_config, "dspark_tree_num_drafts", None),
+            getattr(self.spec_config, "dspark_tree_beam_widths", None),
             self.spec_config.draft_tensor_parallel_size,
         ]
 
     def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
+        if getattr(self.spec_config, "dspark_tree_num_drafts", None) is not None:
+            return "DSpark tree speculation does not support PCP > 1 yet."
         dcp_size = parallel_config.decode_context_parallel_size
         pcp_size = parallel_config.prefill_context_parallel_size
         if (
