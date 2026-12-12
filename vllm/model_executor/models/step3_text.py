@@ -15,7 +15,6 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -49,8 +48,6 @@ from .utils import (
     make_layers,
     maybe_prefix,
 )
-
-logger = init_logger(__name__)
 
 
 class FusedMoEBlock(nn.Module):
