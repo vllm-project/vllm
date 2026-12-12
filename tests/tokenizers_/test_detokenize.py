@@ -390,6 +390,33 @@ def test_bpe_leading_space_already_preserved():
     assert result == [" true", "true"]
 
 
+def test_repeated_token_ids_keep_their_strings_per_tokenizer():
+    """Each id is decoded once per tokenizer; strings come back in order."""
+    first = _mock_tokenizer(
+        raw_tokens={0: "▁true", 1: "true", 2: "▁false"},
+        decoded_tokens={0: "true", 1: "true", 2: "false"},
+    )
+    second = _mock_tokenizer(
+        raw_tokens={0: "▁yes", 1: "yes", 2: "▁no"},
+        decoded_tokens={0: "yes", 1: "yes", 2: "no"},
+    )
+    decoded: list[int] = []
+    original_decode = first.decode
+
+    def recording_decode(ids: list[int], skip_special_tokens: bool = False) -> str:
+        decoded.extend(ids)
+        return original_decode(ids, skip_special_tokens)
+
+    first.decode = recording_decode  # type: ignore[method-assign]
+
+    assert convert_ids_list_to_tokens(first, [0, 1, 0]) == [" true", "true", " true"]
+    assert decoded == [0, 1]
+    decoded.clear()
+    assert convert_ids_list_to_tokens(first, [2, 0]) == [" false", " true"]
+    assert decoded == [2]
+    assert convert_ids_list_to_tokens(second, [0, 2]) == [" yes", " no"]
+
+
 def test_logprobs_count_stable_across_k():
     """logprobs=4 and logprobs=10 must return 4 and 10 entries."""
     tok = _mock_tokenizer(
