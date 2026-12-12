@@ -360,6 +360,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
             )
 
         self.n_groups = n_groups
+        # n_groups before extra groups pad it to a multiple of the TP size.
+        self.model_n_groups = n_groups
         if n_groups % self.tp_size != 0:
             # - for TP we shard conv_dim by sharding on n_groups,
             # - but if n_groups cannot divide tp_size, we need to
@@ -1311,7 +1313,11 @@ class MambaMixer2(MambaBase, PluggableLayer):
         conv, temporal = spec.shapes
         x = temporal[0] * temporal[1]
         groups = (conv[0 if is_conv_state_dim_first() else 1] - x) // 2
-        return create_conv_temporal_state_spec(spec, {"x": x, "B": groups, "C": groups})
+        return create_conv_temporal_state_spec(
+            spec,
+            {"x": x, "B": groups, "C": groups},
+            conv_part_max_tp_shards=dict.fromkeys("BC", self.model_n_groups),
+        )
 
     @property
     def ssm_state_scale(self) -> torch.Tensor:
