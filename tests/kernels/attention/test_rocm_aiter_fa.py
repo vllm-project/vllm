@@ -11,6 +11,7 @@ wired through `vllm.v1.attention.backends.rocm_aiter_fa`:
 """
 
 import importlib
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -19,6 +20,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.platforms.rocm import get_cdna_version, on_mi3xx
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="ROCm-specific tests"
@@ -781,6 +783,113 @@ def test_aiter_fa_sliding_window_matches_reference():
         rtol=rtol,
     )
     torch.testing.assert_close(output, ref, atol=atol, rtol=rtol)
+
+
+def _gather_layer(kv_cache_dtype: str, sliding_window: int | None, num_blocks=64):
+    """An attention layer as the gather warmup sees it: an AITER FA impl and
+    its bound cache, in the layout `_split_kv_cache` reads without shuffle."""
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionImpl
+
+    impl = AiterFlashAttentionImpl(
+        num_heads=8,
+        head_size=128,
+        scale=128**-0.5,
+        num_kv_heads=1,
+        alibi_slopes=None,
+        sliding_window=sliding_window,
+        kv_cache_dtype=kv_cache_dtype,
+    )
+    elem = 1 if is_quantized_kv_cache(kv_cache_dtype) else 2
+    kv_cache = torch.empty(num_blocks, 1, BLOCK_SIZE, 2 * 128 * elem, dtype=torch.uint8)
+    if elem == 2:
+        kv_cache = kv_cache.view(DIRECT_DTYPE)
+    return SimpleNamespace(impl=impl, kv_cache=kv_cache)
+
+
+def test_aiter_fa_gather_warmup_keys_follow_layer_kv_dtype():
+    """A model that skips KV quantization on some layers launches two gather
+    variants; the warmup has to key on each layer's own cache."""
+    from vllm.v1.attention.backends.rocm_aiter_fa import _AITER_FA_GATHER_KERNEL
+
+    (fp8,) = _AITER_FA_GATHER_KERNEL.get_warmup_keys(
+        layer=_gather_layer("fp8", None), model_dtype=DIRECT_DTYPE
+    )
+    (bf16,) = _AITER_FA_GATHER_KERNEL.get_warmup_keys(
+        layer=_gather_layer("auto", 512), model_dtype=DIRECT_DTYPE
+    )
+    assert fp8.dequant and fp8.cache_dtype == current_platform.fp8_dtype()
+    assert not bf16.dequant and bf16.cache_dtype == DIRECT_DTYPE
+    assert bf16.layout == "NHD" and bf16.page_size == BLOCK_SIZE
+
+
+def _num_gather_compiles() -> int:
+    from vllm.v1.attention.backends.rocm_aiter_fa import cp_mha_gather_cache_kernel
+
+    return sum(
+        len(cache[0]) for cache in cp_mha_gather_cache_kernel.device_caches.values()
+    )
+
+
+@pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
+@pytest.mark.parametrize("num_kv_heads", [1, 8])
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+def test_aiter_fa_gather_warmup_compiles_the_launched_variant(
+    num_kv_heads, kv_cache_dtype
+):
+    """After the JIT warmup, an extend's gather must not compile again, even
+    when a context chunk's metadata rows are not 16-byte aligned."""
+    from vllm.v1.attention.backends.rocm_aiter_fa import (
+        _AITER_FA_GATHER_KERNEL,
+        cp_mha_gather_cache,
+    )
+
+    head_size, quantized = 128, kv_cache_dtype == "fp8"
+    cache_dtype = current_platform.fp8_dtype() if quantized else DIRECT_DTYPE
+    # A layer's cache as the server passes it: strided views of one pool
+    # larger than Triton's 2 GB pointer-range split.
+    num_blocks = (2**31) // (BLOCK_SIZE * num_kv_heads * 2 * head_size) + 1
+    kv_cache = torch.empty(
+        num_blocks, num_kv_heads, BLOCK_SIZE, 2 * head_size, dtype=cache_dtype
+    )
+    key_cache, value_cache = kv_cache.transpose(1, 2).split(head_size, dim=-1)
+    _AITER_FA_GATHER_KERNEL.compile(
+        _AITER_FA_GATHER_KERNEL.key_for(
+            key_cache,
+            value_cache,
+            layout="NHD",
+            dequant=quantized,
+            out_dtype=DIRECT_DTYPE,
+        )
+    )
+    compiled = _num_gather_compiles()
+
+    # Two context chunks of three requests, as `extend_forward` passes them:
+    # rows of [num_chunks, num_reqs + 1] metadata, the second row unaligned.
+    lens = torch.tensor([[40, 30, 30], [20, 10, 7]], dtype=torch.int32)
+    cu = torch.zeros(2, 4, dtype=torch.int32)
+    cu[:, 1:] = lens.cumsum(1)
+    starts = torch.tensor([[0, 0, 0], [40, 30, 30]], dtype=torch.int32)
+    for chunk in range(2):
+        total = int(lens[chunk].sum())
+        out = torch.empty(2, total, num_kv_heads, head_size, dtype=DIRECT_DTYPE)
+        cp_mha_gather_cache(
+            key_cache=key_cache,
+            value_cache=value_cache,
+            key=out[0],
+            value=out[1],
+            block_tables=torch.arange(12, dtype=torch.int32).view(3, 4),
+            k_scales=torch.ones(1, dtype=torch.float32),
+            v_scales=torch.ones(1, dtype=torch.float32),
+            cu_seqlens_kv=cu[chunk],
+            token_to_batch=torch.repeat_interleave(
+                torch.arange(3, dtype=torch.int32), lens[chunk]
+            ),
+            seq_starts=starts[chunk],
+            dequant=quantized,
+            kv_cache_layout="NHD",
+            total_tokens=total,
+        )
+    assert _num_gather_compiles() == compiled
 
 
 @pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
