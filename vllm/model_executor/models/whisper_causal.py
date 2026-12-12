@@ -253,11 +253,13 @@ def create_whisper_attention_backend_with_block_pooling(
                 max_seq_len=cm.max_seq_len * block_pool_size,
                 slot_mapping=slot_buf,
             )
-            return super().build(
+            attn_metadata = super().build(
                 common_prefix_len * block_pool_size,
                 new_common_attn_metadata,
                 fast_build,
             )
+            attn_metadata.slot_mapping = slot_buf  # type: ignore[attr-defined]
+            return attn_metadata
 
     # NOTE: We need a custom impl so we can use the transformed slot_mapping
     # computed by `WhisperCausalAttentionWithBlockPoolingBuilder` instead of
