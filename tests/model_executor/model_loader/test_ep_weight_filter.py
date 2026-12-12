@@ -506,3 +506,250 @@ class TestEpFilterOnSyntheticMoeWeights:
         # Experts 2, 3, 4 are on rank 0's plain partition and stay filtered.
         expert_names = {n for n in loaded if parse_expert_id(n) is not None}
         assert len(expert_names) == 5 * 3
+
+
+# ---------------------------------------------------------------------------
+# Unit tests for DefaultModelLoader._init_ep_weight_filter
+# ---------------------------------------------------------------------------
+
+
+class _DummyMoeModel(torch.nn.Module):
+    """Minimal MixtureOfExperts module for testing _init_ep_weight_filter."""
+
+    def __init__(
+        self,
+        *,
+        num_moe_layers: int,
+        num_logical_experts: int,
+        num_physical_experts: int,
+    ) -> None:
+        super().__init__()
+        self.expert_weights = []
+        self.num_moe_layers = num_moe_layers
+        self.num_expert_groups = 1
+        self.num_logical_experts = num_logical_experts
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_physical_experts // 2
+        self.num_routed_experts = num_logical_experts
+        self.num_shared_experts = 0
+        self.num_redundant_experts = num_physical_experts - num_logical_experts
+        self.moe_layers = []
+
+    def set_eplb_state(
+        self,
+        expert_load_view: torch.Tensor,
+        logical_to_physical_map: torch.Tensor,
+        logical_replica_count: torch.Tensor,
+    ) -> None:
+        pass
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+
+
+class _DpGroupStub:
+    def __init__(self, rank_in_group: int) -> None:
+        self.rank_in_group = rank_in_group
+
+
+def _make_target_moe_model_config(tmp_path, num_target_experts: int):
+    import json
+
+    from vllm.config import ModelConfig
+
+    config_dir = tmp_path / f"target_moe_{num_target_experts}"
+    config_dir.mkdir(exist_ok=True)
+    (config_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DeepseekV3ForCausalLM"],
+                "model_type": "deepseek_v3",
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "moe_intermediate_size": 64,
+                "num_hidden_layers": 2,
+                "first_k_dense_replace": 0,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "kv_lora_rank": 32,
+                "q_lora_rank": 32,
+                "qk_rope_head_dim": 16,
+                "qk_nope_head_dim": 16,
+                "v_head_dim": 16,
+                "vocab_size": 256,
+                "n_routed_experts": num_target_experts,
+                "n_shared_experts": 1,
+                "num_experts_per_tok": 2,
+                "n_group": 1,
+                "topk_group": 1,
+                "max_position_embeddings": 128,
+                "torch_dtype": "bfloat16",
+            }
+        )
+    )
+    return ModelConfig(
+        model=str(config_dir),
+        tokenizer=str(config_dir),
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=128,
+        enforce_eager=True,
+    )
+
+
+class TestDefaultModelLoaderEpWeightFilter:
+    """Verify _init_ep_weight_filter uses the instantiated model's expert count.
+
+    Speculative draft MoE models that share the target checkpoint's config
+    (e.g. DSpark) can have fewer logical experts than model_config.get_num_experts().
+    Using the target expert count computes non-overlapping EP shards for higher
+    ranks and silently skips local draft experts during loading.
+    """
+
+    def test_uses_model_logical_experts_when_fewer_than_config_without_eplb(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from safetensors.torch import save_file
+
+        from vllm.config import (
+            DeviceConfig,
+            LoadConfig,
+            ParallelConfig,
+            VllmConfig,
+            set_current_vllm_config,
+        )
+        from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+        model_config = _make_target_moe_model_config(tmp_path, num_target_experts=384)
+        assert model_config.is_moe
+        assert model_config.get_num_experts() == 384
+
+        draft_model = _DummyMoeModel(
+            num_moe_layers=3,
+            num_logical_experts=128,
+            num_physical_experts=128,
+        )
+        parallel_config = ParallelConfig(
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            enable_ep_weight_filter=True,
+            enable_eplb=False,
+        )
+        vllm_config = VllmConfig(
+            device_config=DeviceConfig(device="cpu"),
+            parallel_config=parallel_config,
+        )
+
+        for rank, expected in (
+            (0, set(range(0, 64))),
+            (1, set(range(64, 128))),
+        ):
+            monkeypatch.setattr(
+                "vllm.distributed.get_dp_group", lambda r=rank: _DpGroupStub(r)
+            )
+            loader = DefaultModelLoader(LoadConfig())
+            with set_current_vllm_config(vllm_config):
+                loader._init_ep_weight_filter(draft_model, model_config)
+            assert loader.local_expert_ids == expected
+
+        # Verify rank 1 loads all 64 of its draft experts from safetensors
+        # (with the bug, local_expert_ids was {192..383} and 0 draft experts loaded).
+        tensors = {
+            f"model.layers.0.mlp.experts.{eid}.down_proj.weight": torch.zeros(2, 2)
+            for eid in range(128)
+        }
+        shard = str(tmp_path / "draft.safetensors")
+        save_file(tensors, shard)
+        loaded = dict(
+            safetensors_weights_iterator(
+                [shard], False, local_expert_ids=loader.local_expert_ids
+            )
+        )
+        loaded_ids = {parse_expert_id(name) for name in loaded}
+        assert loaded_ids == set(range(64, 128))
+
+    @pytest.mark.parametrize("num_redundant", [0, 2])
+    def test_uses_model_logical_experts_when_fewer_than_config_with_eplb(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch, num_redundant: int
+    ):
+        from vllm.config import (
+            DeviceConfig,
+            EPLBConfig,
+            LoadConfig,
+            ParallelConfig,
+            VllmConfig,
+            set_current_vllm_config,
+        )
+        from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_cuda_alike():
+            pytest.skip("EPLB validation requires CUDA or ROCm platform.")
+
+        model_config = _make_target_moe_model_config(tmp_path, num_target_experts=384)
+        draft_model = _DummyMoeModel(
+            num_moe_layers=3,
+            num_logical_experts=128,
+            num_physical_experts=128 + num_redundant,
+        )
+        parallel_config = ParallelConfig(
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            enable_ep_weight_filter=True,
+            enable_eplb=True,
+            eplb_config=EPLBConfig(num_redundant_experts=num_redundant),
+        )
+        vllm_config = VllmConfig(
+            device_config=DeviceConfig(device="cpu"),
+            parallel_config=parallel_config,
+        )
+        monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: _DpGroupStub(1))
+
+        loader = DefaultModelLoader(LoadConfig())
+        with set_current_vllm_config(vllm_config):
+            loader._init_ep_weight_filter(draft_model, model_config)
+
+        assert loader.local_expert_ids == compute_eplb_local_expert_ids(
+            128, num_redundant, ep_size=2, ep_rank=1
+        )
+
+    def test_falls_back_to_model_config_when_model_has_no_moe_layers(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from vllm.config import (
+            DeviceConfig,
+            LoadConfig,
+            ParallelConfig,
+            VllmConfig,
+            set_current_vllm_config,
+        )
+        from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+        model_config = _make_target_moe_model_config(tmp_path, num_target_experts=384)
+        dense_stage = _DummyMoeModel(
+            num_moe_layers=0,
+            num_logical_experts=0,
+            num_physical_experts=0,
+        )
+        parallel_config = ParallelConfig(
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            enable_ep_weight_filter=True,
+            enable_eplb=False,
+        )
+        vllm_config = VllmConfig(
+            device_config=DeviceConfig(device="cpu"),
+            parallel_config=parallel_config,
+        )
+        monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: _DpGroupStub(1))
+
+        loader = DefaultModelLoader(LoadConfig())
+        with set_current_vllm_config(vllm_config):
+            loader._init_ep_weight_filter(dense_stage, model_config)
+
+        assert loader.local_expert_ids == set(range(192, 384))
