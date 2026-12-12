@@ -8,7 +8,7 @@ import torch
 
 from tests.v1.attention.utils import create_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import SpeculativeConfig
+from vllm.config import AttentionConfig, SpeculativeConfig
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
@@ -532,7 +532,7 @@ def test_compressed_slot_mapping_dcp_uses_rank_local_state_positions():
 
 def test_index_conversion_warmup_uses_physical_block_stride():
     config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
         cache_config=SimpleNamespace(block_size=64),
         model_config=SimpleNamespace(
             max_model_len=1024,

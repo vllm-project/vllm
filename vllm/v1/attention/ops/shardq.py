@@ -166,7 +166,7 @@ def build_shardq_split(
             common_attn_metadata, decode_threshold=decode_threshold
         )
     )
-    if vllm_config.attention_config.hisparse_config is not None:
+    if vllm_config.attention_config.runs_hisparse:
         hs_num_decodes, _, hs_num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata,
             decode_threshold=decode_threshold,

@@ -179,9 +179,7 @@ def get_attn_backend(
             vllm_config.model_config is not None
             and vllm_config.model_config.rswa_window is not None
         ),
-        use_hisparse=(
-            use_sparse and vllm_config.attention_config.hisparse_config is not None
-        ),
+        use_hisparse=(use_sparse and vllm_config.attention_config.runs_hisparse),
     )
 
     # A per-KV-group override (keyed by KVCacheSpecKind) takes precedence over

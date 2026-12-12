@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from vllm.config import CacheConfig
+from vllm.config import AttentionConfig, CacheConfig
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.platforms import current_platform
@@ -73,7 +73,7 @@ def test_allocation_and_warmup_follow_addressing_mode(
     config = SimpleNamespace(
         cache_config=CacheConfig(block_size=64),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
         kernel_config=SimpleNamespace(enable_jit_warmup=True),
     )
     config.cache_config.kv_cache_layout = layout.name

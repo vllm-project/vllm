@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group, new_kv_cache_spec
+from vllm.config import AttentionConfig, HiSparseConfig
 from vllm.platforms import Platform
 from vllm.v1.core.kv_cache_config_builder import (
     KVCacheConfigBuilder,
@@ -27,7 +28,7 @@ def _make_vllm_config(supports_grouping: bool = False) -> MagicMock:
     """
     cfg = MagicMock()
     cfg.model_config.supports_kv_cache_grouping = supports_grouping
-    cfg.attention_config.hisparse_config = None
+    cfg.attention_config = AttentionConfig()
     if supports_grouping:
         cfg.model_config.registry.resolve_model_cls.return_value = (
             _GroupedModel,
@@ -121,7 +122,7 @@ class TestModelGroupingPriority:
 
     def test_model_grouping_rejects_hisparse(self):
         cfg = _make_vllm_config(supports_grouping=True)
-        cfg.attention_config.hisparse_config = object()
+        cfg.attention_config.hisparse_config = HiSparseConfig()
         with pytest.raises(ValueError, match="HiSparse"):
             DefaultKVCacheConfigBuilder().get_kv_cache_groups(cfg, {})
 

@@ -594,7 +594,7 @@ def extend_kv_cache(
         runner.kernel_block_sizes,
     )
     if committed is not None:
-        if runner.vllm_config.attention_config.hisparse_config is not None:
+        if runner.vllm_config.attention_config.runs_hisparse:
             rebind_hisparse_device_caches(
                 forward_context=forward_context,
                 kv_cache_config=runner.kv_cache_config,

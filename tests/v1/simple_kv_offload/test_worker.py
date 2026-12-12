@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from vllm.config import AttentionConfig
 from vllm.platforms import current_platform
 
 if not current_platform.is_cuda_alike():
@@ -681,7 +682,7 @@ def test_register_mixed_page_sizes_in_one_cache_group(monkeypatch):
     vllm_config.cache_config = CacheConfig()
     vllm_config.cache_config.kv_cache_layout = layout.name
     vllm_config.cache_config.num_gpu_blocks_override = None
-    vllm_config.attention_config.hisparse_config = None
+    vllm_config.attention_config = AttentionConfig()
     vllm_config.kv_transfer_config = None
 
     pages = [spec.page_size_bytes for spec in specs.values()]
@@ -735,7 +736,7 @@ def test_register_mixed_page_sizes_odd_block_counts(monkeypatch, rank_blocks):
     vllm_config.cache_config = CacheConfig()
     vllm_config.cache_config.kv_cache_layout = layout.name
     vllm_config.cache_config.num_gpu_blocks_override = None
-    vllm_config.attention_config.hisparse_config = None
+    vllm_config.attention_config = AttentionConfig()
     vllm_config.kv_transfer_config = None
 
     pages = [spec.page_size_bytes for spec in specs.values()]
@@ -780,7 +781,7 @@ def test_mixed_page_byte_placement_is_dcp_invariant():
         vllm_config.cache_config.kv_cache_layout = KVCacheLayout.LBNHC.name
         vllm_config.cache_config.num_gpu_blocks_override = None
         vllm_config.parallel_config.decode_context_parallel_size = dcp_size
-        vllm_config.attention_config.hisparse_config = None
+        vllm_config.attention_config = AttentionConfig()
         vllm_config.kv_transfer_config = None
 
         config = get_kv_cache_config_from_groups(vllm_config, [group], num_blocks=4)

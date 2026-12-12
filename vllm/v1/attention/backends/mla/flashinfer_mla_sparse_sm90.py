@@ -551,7 +551,7 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             if kv_cache_spec.dtype == torch.uint8
             else kv_cache_spec.dtype
         )
-        hisparse = vllm_config.attention_config.hisparse_config is not None
+        hisparse = vllm_config.attention_config.runs_hisparse
         make_state = functools.partial(
             _SM90State,
             device,

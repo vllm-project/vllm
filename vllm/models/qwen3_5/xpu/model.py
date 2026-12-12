@@ -377,7 +377,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             and config.model_type == "qwen3_5_text"
             # LoRA wrappers bypass the projections the SP flow calls directly.
             and vllm_config.lora_config is None
-            and vllm_config.attention_config.hisparse_config is None
+            and not vllm_config.attention_config.runs_hisparse
             and (
                 speculative_config is None
                 or not speculative_config.uses_aux_hidden_states

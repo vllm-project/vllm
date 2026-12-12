@@ -464,7 +464,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         supports_spec_as_decode: bool = False,
         supports_dcp_with_varlen: bool = False,
     ) -> None:
-        if self.vllm_config.attention_config.hisparse_config is not None:
+        if self.vllm_config.attention_config.runs_hisparse:
             reorder_batch_threshold = 1
         super()._init_reorder_batch_threshold(
             reorder_batch_threshold,
@@ -582,7 +582,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         prefill: SparseMLAPrefillMetadata | None = None
         if num_prefills > 0 and (
             self._prefill_backend is not None
-            or self.vllm_config.attention_config.hisparse_config is not None
+            or self.vllm_config.attention_config.runs_hisparse
         ):
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
@@ -597,7 +597,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 prefill_query_lens_cpu,
             )
             staging_plan = None
-            if self.vllm_config.attention_config.hisparse_config is not None:
+            if self.vllm_config.attention_config.runs_hisparse:
                 staging_plan = build_hisparse_prefill_staging_plan(
                     block_table,
                     common_attn_metadata.seq_lens[num_decodes:],
@@ -670,7 +670,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         # ShardQ's top-k are compact per rank, so its prefills run in forward_mqa.
         if (
             attention_config.sparse_mla_force_mqa
-            or attention_config.hisparse_config is not None
+            or attention_config.runs_hisparse
             or use_shardq
         ):
             return SparseMLAPrefillRoute.SPARSE_MQA

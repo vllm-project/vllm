@@ -121,7 +121,7 @@ def build_qsa_hisparse_index_group(
     device: torch.device,
 ) -> HiSparseMLAIndexGroup | None:
     """Create the per-layer HiSparse index group and its logical buffer."""
-    if vllm_config.attention_config.hisparse_config is None:
+    if not vllm_config.attention_config.runs_hisparse:
         return None
     max_rows = get_sparse_mla_index_group_max_rows(vllm_config)
     logical_topk_indices = torch.empty(

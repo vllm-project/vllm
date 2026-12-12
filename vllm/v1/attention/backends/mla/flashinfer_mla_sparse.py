@@ -351,7 +351,7 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
         self.supports_draft_decode_metadata_update = (
             self.dcp_world_size == 1
             and self.pcp_world_size == 1
-            and vllm_config.attention_config.hisparse_config is None
+            and not vllm_config.attention_config.runs_hisparse
         )
 
         # trtllm-gen's buffers are baked into CUDA graphs, so they reach their
@@ -570,7 +570,7 @@ def _prims_ts_unsupported_reason(
     dims = (text_config.kv_lora_rank, text_config.qk_rope_head_dim)
     if dims != (512, 64):
         return f"(kv_lora_rank, qk_rope_head_dim) {dims} (needs (512, 64))"
-    if vllm_config.attention_config.hisparse_config is not None:
+    if vllm_config.attention_config.runs_hisparse:
         return "HiSparse"
     if vllm_config.parallel_config.use_ubatching:
         # The shared plans and workspace serve one stream at a time.

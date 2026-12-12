@@ -17,7 +17,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group, sliding_window_layer
-from vllm.config import CacheConfig
+from vllm.config import AttentionConfig, CacheConfig
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
@@ -86,7 +86,7 @@ def _mock_vllm_config(layout: str | None):
     config.cache_config = CacheConfig()
     config.cache_config.num_gpu_blocks_override = None
     config.cache_config.kv_cache_layout = layout
-    config.attention_config.hisparse_config = None
+    config.attention_config = AttentionConfig()
     return config
 
 

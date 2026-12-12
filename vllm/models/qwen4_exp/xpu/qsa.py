@@ -433,7 +433,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise NotImplementedError(
                 "XPU Qwen4 QSA requires a BF16, FP8-e4m3 or NVFP4 KV cache"
             )
-        if vllm_config.attention_config.hisparse_config is not None:
+        if vllm_config.attention_config.runs_hisparse:
             raise NotImplementedError("XPU Qwen4 QSA does not support HiSparse")
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")

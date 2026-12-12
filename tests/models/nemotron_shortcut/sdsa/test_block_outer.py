@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, mamba_layer
-from vllm.config import CacheConfig
+from vllm.config import AttentionConfig, CacheConfig
 from vllm.models.nemotron_shortcut.nvidia.gdp import gdp_state_dtype, gdp_state_shape
 from vllm.models.nemotron_shortcut.nvidia.model import (
     NemotronShortcutForCausalLM,
@@ -113,7 +113,7 @@ def vllm_config(
         ),
         num_speculative_tokens=MTP,
         kv_transfer_config=None,
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         compilation_config=SimpleNamespace(static_forward_context={}),
         use_flashinfer_replayssm=False,

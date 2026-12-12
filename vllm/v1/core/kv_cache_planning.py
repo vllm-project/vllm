@@ -190,7 +190,7 @@ def _pool_bytes_per_block_from_builder(
     """
     if not kv_cache_groups:
         return 0
-    if vllm_config.attention_config.hisparse_config is not None:
+    if vllm_config.attention_config.runs_hisparse:
         return _pool_bytes_per_block(vllm_config, kv_cache_groups)
     pool_bytes = builder._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
     if pool_bytes is not None:
@@ -545,7 +545,7 @@ def get_kv_cache_config_from_groups(
             ),
         )
 
-    if vllm_config.attention_config.hisparse_config is not None:
+    if vllm_config.attention_config.runs_hisparse:
         host_budget = get_hisparse_host_pool_bytes(vllm_config)
         return get_hisparse_kv_cache_config(
             vllm_config, kv_cache_groups, num_blocks, host_budget
@@ -1125,9 +1125,8 @@ def _estimate_max_model_len_from_groups(
     Returns 0 if even 1 token doesn't fit.
     """
     original_max = vllm_config.model_config.max_model_len
-    hisparse_enabled = (
-        vllm_config.attention_config.hisparse_config is not None
-        and bool(kv_cache_groups)
+    hisparse_enabled = vllm_config.attention_config.runs_hisparse and bool(
+        kv_cache_groups
     )
 
     def fits(model_len: int) -> bool:
@@ -1227,7 +1226,7 @@ def _auto_fit_max_model_len(
     kv_cache_memory = (
         f"{format_gib(limiting_worker_mem)} GiB {_kv_cache_device_name(vllm_config)}"
     )
-    if vllm_config.attention_config.hisparse_config is not None:
+    if vllm_config.attention_config.runs_hisparse:
         host_pool_gib = format_gib(get_hisparse_host_pool_bytes(vllm_config))
         kv_cache_memory += f" + {host_pool_gib} GiB host"
 
@@ -1597,7 +1596,7 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         """
         if not vllm_config.model_config.supports_kv_cache_grouping:
             return get_kv_cache_groups(vllm_config, layer_configs)
-        if vllm_config.attention_config.hisparse_config is not None:
+        if vllm_config.attention_config.plans_hisparse_kv_cache:
             raise ValueError(
                 "A model-declared get_kv_cache_groups cannot be combined "
                 "with HiSparse, which owns its own KV cache grouping. "

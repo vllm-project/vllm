@@ -461,6 +461,7 @@ class FlashMLASparseMetadataBuilder(
             )
         else:
             threshold = {16: 128, 32: 128, 64: 256, 128: 256}.get(num_q_heads, 256)
+        self.use_hisparse = vllm_config.attention_config.runs_hisparse
         # Varlen decodes are safe under DCP: causality comes from the
         # indexer's top-k indices, not from the kernel metadata.
         self._init_reorder_batch_threshold(
@@ -828,7 +829,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         reads the result. `sliding_window` is only read by model overrides."""
         return use_fp8_mixed_batch(
             num_heads,
-            vllm_config.attention_config.hisparse_config is not None,
+            vllm_config.attention_config.runs_hisparse,
             self.pcp_dcp_kv_gather,
         )
 

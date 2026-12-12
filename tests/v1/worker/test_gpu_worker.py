@@ -12,6 +12,7 @@ import torch
 
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM
+from vllm.config import AttentionConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -1014,7 +1015,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: None),
         vllm_config=SimpleNamespace(
             kv_transfer_config=None,
-            attention_config=SimpleNamespace(hisparse_config=None),
+            attention_config=AttentionConfig(),
             cache_config=SimpleNamespace(use_replayssm=False),
         ),
         compilation_config=SimpleNamespace(

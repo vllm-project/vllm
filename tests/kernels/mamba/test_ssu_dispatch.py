@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm.config import CacheConfig
+from vllm.config import AttentionConfig, CacheConfig
 from vllm.config.mamba import MambaBackendEnum, MambaConfig, MambaSSUAlgorithm
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
@@ -177,7 +177,7 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
     spec = replace(spec, page_size_padded=round_up(spec.page_size_bytes, 16) + 128)
     vllm_config = SimpleNamespace(
         cache_config=CacheConfig(),
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
     )
     vllm_config.cache_config.kv_cache_layout = layout.name
     layer_names = [

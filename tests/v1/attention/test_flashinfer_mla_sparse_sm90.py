@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import vllm.utils.gpu_sync_debug as gsd
+from vllm.config import AttentionConfig
 
 # isort: off
 import vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90 as sm90_mod
@@ -547,7 +548,7 @@ def test_builder_kpool_from_model_config(
             max_num_batched_tokens=64, async_scheduling=False
         ),
         model_config=SimpleNamespace(hf_text_config=hf_config),
-        attention_config=SimpleNamespace(hisparse_config=None),
+        attention_config=AttentionConfig(),
         speculative_config=None,
     )
     builder = FlashInferMLASparseSM90Builder(
