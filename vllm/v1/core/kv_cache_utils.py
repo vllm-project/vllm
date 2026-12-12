@@ -342,56 +342,33 @@ class FreeKVCacheBlockQueue:
         self.num_free_blocks -= 1
         return first_block
 
-    def popleft_n(self, n: int) -> list[KVCacheBlock]:
-        """Pop the first n free blocks and reduce num_free_blocks by n.
-
-        Args:
-            n: The number of blocks to pop.
-
-        Returns:
-            A list of n free blocks.
-
-        """
+    def popleft_n(self, n: int, *, stop_at_cached: bool = False) -> list[KVCacheBlock]:
+        """Pop up to n blocks, optionally stopping before normal cached blocks."""
         if n == 0:
             return []
         assert self.num_free_blocks >= n
-        self.num_free_blocks -= n
-
-        curr_block = self.fake_free_list_head.next_free_block
+        head = self.fake_free_list_head
+        block = head.next_free_block
+        stop = self._cached_head if stop_at_cached else None
         if n == 1:
-            assert curr_block is not None
-            next_block = curr_block.next_free_block
-            curr_block.prev_free_block = None
-            curr_block.next_free_block = None
-            if next_block is not None:
-                self.fake_free_list_head.next_free_block = next_block
-                next_block.prev_free_block = self.fake_free_list_head
-            if curr_block is self._cached_head:
-                self._cached_head = (
-                    next_block if next_block is not self.fake_free_list_tail else None
-                )
-            return [curr_block]
+            return [] if block is stop else [self.popleft()]
 
-        # Pop n blocks from the head of the list
         ret = []
         for _ in range(n):
-            assert curr_block is not None
-            ret.append(curr_block)
-            last_block = curr_block
-            curr_block = curr_block.next_free_block
-            # Reset prev_free_block and next_free_block of all popped blocks
-            last_block.prev_free_block = None
-            last_block.next_free_block = None
+            if block is stop:
+                break
+            assert block is not None
+            ret.append(block)
+            next_block = block.next_free_block
+            block.prev_free_block = block.next_free_block = None
+            block = next_block
 
-        if curr_block is not None:
-            # The queue is not empty, connect the fake head to
-            # the new first block.
-            self.fake_free_list_head.next_free_block = curr_block
-            curr_block.prev_free_block = self.fake_free_list_head
+        assert block is not None
+        head.next_free_block = block
+        block.prev_free_block = head
+        self.num_free_blocks -= len(ret)
         if self._cached_head is not None and self._cached_head.prev_free_block is None:
-            self._cached_head = (
-                curr_block if curr_block is not self.fake_free_list_tail else None
-            )
+            self._cached_head = block if block is not self.fake_free_list_tail else None
         return ret
 
     def remove(self, block: KVCacheBlock) -> None:

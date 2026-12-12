@@ -37,11 +37,9 @@ Under sparse retention, a finished request retains its latest decode checkpoint 
 
 ### Superseded Mamba state eviction
 
-With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba checkpoints in multi-turn workloads with no extra configuration:
+When a conversation advances, vLLM prefers to reclaim older checkpoints before the most recent turn and its immediate predecessor. This gives a retry that changes the last turn a chance to reuse the previous one. Branch points also get priority because several continuations may reuse them.
 
-- **Eviction order**: `uncached -> deprioritized (FIFO) -> normal LRU cached`. Deprioritized blocks keep their prefix hashes while free blocks remain and are only evicted ahead of normal LRU-cached blocks under memory pressure.
-- **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
-- **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
+Under memory pressure, vLLM can evict several free blocks belonging to one completed prefix together. It preserves blocks that another cached prefix still needs. These preferences do not reserve capacity. If no eligible prefix can supply blocks, allocation falls back to the free block queue. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
 
 ### FlashInfer ReplaySSM
 
