@@ -916,7 +916,7 @@ def test_qwen4_exp_ada_plans_are_valid() -> None:
 def test_qwen4_exp_ampere_plans_are_valid() -> None:
     plans = qwen4_exp_gemm.QWEN4_EXP_SM80_GEMM_PLANS
 
-    assert len(plans) == 11
+    assert len(plans) == 23
     for (n, k), shape_plans in plans.items():
         for num_tokens, config in shape_plans.items():
             assert config.num_rows == num_tokens
