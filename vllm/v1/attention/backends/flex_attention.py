@@ -234,31 +234,88 @@ def physical_to_logical_mapping(
         block index for that physical block, or -1 if unused.
 
     """
-    max_reqs, max_num_blocks = block_table.shape
-    device = block_table.device
-
+    pages, logical = _valid_block_entries(block_table, seq_lens, block_size)
     physical_to_logical = torch.full(
-        (max_reqs, total_blocks), -1, dtype=torch.long, device=device
+        (block_table.shape[0], total_blocks), -1, dtype=torch.long, device=pages.device
     )
-
-    # Only process valid blocks to avoid garbage values
-    num_blocks_per_seq: torch.Tensor = cdiv(seq_lens, block_size)
-    mask = (
-        torch.arange(max_num_blocks, device=device)[None, :]
-        < num_blocks_per_seq[:, None]
-    )
-
-    valid_block_table = torch.where(mask, block_table, 0)
-    valid_logical_indices = torch.where(
-        mask, torch.arange(max_num_blocks, device=device)[None, :], 0
-    )
-
-    physical_to_logical.scatter_reduce_(
-        -1, valid_block_table.to(torch.int64), valid_logical_indices, reduce="amax"
-    )
+    physical_to_logical.scatter_reduce_(-1, pages, logical, reduce="amax")
     # NB - Seems like block 0 is always empty so we reset it manually
     physical_to_logical[:, 0] = -1
     return physical_to_logical
+
+
+def _valid_block_entries(
+    block_table: torch.Tensor, seq_lens: torch.Tensor, block_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Physical page and logical block index of each block_table entry, both
+    int64. Entries past a request's seq_len (garbage) map to page 0, logical 0.
+    """
+    logical = torch.arange(block_table.shape[1], device=block_table.device)[None, :]
+    num_blocks_per_seq: torch.Tensor = cdiv(seq_lens, block_size)
+    mask = logical < num_blocks_per_seq[:, None]
+    pages = torch.where(mask, block_table, 0).to(torch.int64)
+    return pages, torch.where(mask, logical, 0)
+
+
+PAGE_OWNER_BITS = 64
+
+
+def page_ownership_tables(
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_size: int,
+    num_pages: int,
+    num_words: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Request-independent page tables for the batch-invariant mask.
+
+    Indexing `physical_to_logical[q_req, page]` inside a mask_mod changes the
+    generated FlexAttention kernel's reduction order on ROCm (seen on gfx950),
+    which breaks batch invariance
+    (https://github.com/vllm-project/vllm/issues/66460). These tables let the
+    mask look up only by page.
+
+    A live page maps to the same logical block in every request that uses it
+    (it is either private or a shared prefix block), so the per-page logical
+    block is the max over requests. Ownership is a bitmask split into 64-bit
+    words: request `r` owns page `p` iff bit `r % 64` of
+    `page_owner_bits[r // 64, p]` is set.
+
+    Args:
+        block_table: `[num_reqs, max_num_blocks]` logical-to-physical table.
+        seq_lens: `[num_reqs]` sequence lengths.
+        block_size: Tokens per block.
+        num_pages: Number of physical pages.
+        num_words: Number of 64-bit words; must cover `num_reqs`.
+
+    Returns:
+        `page_to_logical` of shape `[num_pages]` and `page_owner_bits` of
+        shape `[num_words, num_pages]`, both int64.
+
+    """
+    num_reqs = block_table.shape[0]
+    assert num_reqs <= num_words * PAGE_OWNER_BITS
+    pages, logical = _valid_block_entries(block_table, seq_lens, block_size)
+    page_to_logical = torch.full(
+        (num_pages,), -1, dtype=torch.int64, device=pages.device
+    )
+    page_to_logical.scatter_reduce_(0, pages.flatten(), logical.flatten(), "amax")
+    page_to_logical[:1] = -1  # null block; a slice fill avoids an H2D copy
+    # Keep only each page's live entry: a request lists it at most once there
+    # (earlier entries of a reused page are stale), so summing the distinct
+    # per-request bits is a bitwise OR (bit 63 wraps to the sign bit, which
+    # is still exact in two's complement).
+    reqs = torch.arange(num_reqs, device=pages.device)[:, None]
+    bits = torch.where(
+        logical == page_to_logical[pages], 1 << (reqs % PAGE_OWNER_BITS), 0
+    )
+    page_owner_bits = torch.zeros(
+        num_words * num_pages, dtype=torch.int64, device=pages.device
+    )
+    page_owner_bits.scatter_add_(
+        0, ((reqs // PAGE_OWNER_BITS) * num_pages + pages).flatten(), bits.flatten()
+    )
+    return page_to_logical, page_owner_bits.view(num_words, num_pages)
 
 
 def unique_static_unsorted(
@@ -373,7 +430,8 @@ class FlexAttentionMetadata:
     block_size: int
     max_possible_sequence_length: int
     num_reqs: int
-    physical_to_logical: torch.Tensor
+    # None when page_to_logical/page_owner_bits are used instead.
+    physical_to_logical: torch.Tensor | None
     decode_offset: torch.Tensor
     num_blocks_per_seq: torch.Tensor
     persistent_kv_indices: torch.Tensor
@@ -405,6 +463,10 @@ class FlexAttentionMetadata:
     # generated tokens. Both must be set to enable.
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
+    # Request-independent page tables (see page_ownership_tables). When set,
+    # the paged mask avoids request-indexed 2D lookups.
+    page_to_logical: torch.Tensor | None = None
+    page_owner_bits: torch.Tensor | None = None
 
     @cached_property
     def logical_block_ids(self):
@@ -434,11 +496,31 @@ class FlexAttentionMetadata:
         # Convert physical KV indices to logical indices
         physical_kv_block = physical_kv_idx // self.block_size
         physical_kv_offset = physical_kv_idx % self.block_size
-        logical_block_idx = self.physical_to_logical[q_req, physical_kv_block]
+        if self.page_to_logical is not None:
+            assert self.page_owner_bits is not None
+            logical_block_idx = self.page_to_logical[physical_kv_block]
+            # Pick the owner word for q_req with a fixed select chain, so every
+            # lookup is indexed by page only. Split with unbind: int indices in
+            # a traced mask_mod become device tensors (a GPU<->CPU sync).
+            word_idx = q_req // PAGE_OWNER_BITS
+            owner_words = self.page_owner_bits.unbind(0)
+            owner_word = owner_words[0][physical_kv_block]
+            for w in range(1, len(owner_words)):
+                owner_word = torch.where(
+                    word_idx == w, owner_words[w][physical_kv_block], owner_word
+                )
+            owner_bit = torch.ones_like(q_req, dtype=torch.int64) << (
+                q_req % PAGE_OWNER_BITS
+            ).to(torch.int64)
+            owns_block = (owner_word & owner_bit) != 0
+            live_block = (logical_block_idx >= 0) & owns_block
+        else:
+            assert self.physical_to_logical is not None
+            logical_block_idx = self.physical_to_logical[q_req, physical_kv_block]
+            live_block = logical_block_idx >= 0
         logical_kv_idx = logical_block_idx * self.block_size + physical_kv_offset
 
         # Determine valid kv indices
-        live_block = logical_block_idx >= 0
         within_upper_bound = logical_kv_idx < self.seq_lens[q_req]
         within_lower_bound = logical_kv_idx >= 0
         is_valid = live_block & within_upper_bound & within_lower_bound
@@ -933,6 +1015,8 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
 
         # initialize later when we can access block_table
         self.persistent_physical_to_logical = None
+        self.persistent_page_to_logical: torch.Tensor | None = None
+        self.persistent_page_owner_bits: torch.Tensor | None = None
         self.persistent_kv_indices = None
         self.persistent_rswa_kv_indices = None
 
@@ -1048,18 +1132,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         )
         total_cache_tokens = num_gpu_blocks * block_size
 
-        inverse_block_table = physical_to_logical_mapping(
-            block_table_tensor, seq_lens, block_size, num_gpu_blocks
-        )
-        if self.persistent_physical_to_logical is None:
-            max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
-            self.persistent_physical_to_logical = torch.empty(
-                max_num_seqs,
-                num_gpu_blocks,
-                dtype=torch.long,
-                device=self.device,
-            )
-
         if self.persistent_kv_indices is None:
             self.persistent_kv_indices = torch.empty(
                 self.max_num_query_groups,
@@ -1088,7 +1160,37 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             else self.persistent_kv_num_blocks
         )
 
-        copy_to_persistent(self.persistent_physical_to_logical, inverse_block_table)
+        uses_paged_kv = self.uses_paged_kv
+        direct_build = self.direct_build and uses_paged_kv
+        max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
+        page_to_logical = page_owner_bits = None
+        if envs.VLLM_BATCH_INVARIANT and current_platform.is_rocm() and direct_build:
+            page_to_logical, page_owner_bits = page_ownership_tables(
+                block_table_tensor,
+                seq_lens,
+                block_size,
+                num_gpu_blocks,
+                cdiv(max_num_seqs, PAGE_OWNER_BITS),
+            )
+            if self.persistent_page_to_logical is None:
+                self.persistent_page_to_logical = torch.empty_like(page_to_logical)
+                self.persistent_page_owner_bits = torch.empty_like(page_owner_bits)
+            assert self.persistent_page_owner_bits is not None
+            page_to_logical = copy_to_persistent(
+                self.persistent_page_to_logical, page_to_logical
+            )
+            page_owner_bits = copy_to_persistent(
+                self.persistent_page_owner_bits, page_owner_bits
+            )
+        else:
+            inverse_block_table = physical_to_logical_mapping(
+                block_table_tensor, seq_lens, block_size, num_gpu_blocks
+            )
+            if self.persistent_physical_to_logical is None:
+                self.persistent_physical_to_logical = torch.empty(
+                    max_num_seqs, num_gpu_blocks, dtype=torch.long, device=self.device
+                )
+            copy_to_persistent(self.persistent_physical_to_logical, inverse_block_table)
 
         offset_tensor = common_attn_metadata.compute_num_computed_tokens()
         copy_to_persistent(self.persistent_offset_tensor, offset_tensor)
@@ -1101,7 +1203,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             copy_to_persistent(self.persistent_rswa_prefix_lens, rswa_prefix_lens)
             rswa_prefix_lens = self.persistent_rswa_prefix_lens
 
-        uses_paged_kv = self.uses_paged_kv
         logical_mask_mod = (
             bidirectional_mask_mod
             if uses_paged_kv and not common_attn_metadata.causal
@@ -1138,7 +1239,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             # FIXME(Isotr0py): direct build has issue to build bidirectional
             # attention block mask for encoder-only models, disable it temporarily.
             # see: https://github.com/vllm-project/vllm/pull/27329#issuecomment-3431484053
-            direct_build=self.direct_build and uses_paged_kv,
+            direct_build=direct_build,
             q_block_size=q_block_size,
             kv_block_size=self.kv_block_size,
             persistent_kv_indices=persistent_kv_indices,
@@ -1147,6 +1248,8 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             mm_prefix_range=common_attn_metadata.mm_req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
             rswa_window=self.rswa_window,
+            page_to_logical=page_to_logical,
+            page_owner_bits=page_owner_bits,
         )
 
         # Pre-build block_mask so it is ready before CUDA graph capture.
