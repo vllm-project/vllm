@@ -265,8 +265,26 @@ void rms_norm(torch::stable::Tensor& out,    // [..., hidden_size]
         input.scalar_type(), "rms_norm_kernel", [&] {
           const scalar_t* weight_ptr =
               has_weight ? weight->const_data_ptr<scalar_t>() : nullptr;
-          const int calculated_vec_size =
-              std::gcd(16 / sizeof(scalar_t), hidden_size);
+          // Vector loads need every row start aligned, not only the row
+          // length: include the strides and the base addresses.
+          int64_t vec_elems =
+              std::gcd(static_cast<int64_t>(16 / sizeof(scalar_t)),
+                       static_cast<int64_t>(hidden_size));
+          for (const int64_t step :
+               {input_stride_d2, input_stride_d3, input_stride_d4,
+                weight_stride,
+                static_cast<int64_t>(
+                    reinterpret_cast<std::uintptr_t>(input.data_ptr()) /
+                    sizeof(scalar_t)),
+                static_cast<int64_t>(
+                    reinterpret_cast<std::uintptr_t>(out.data_ptr()) /
+                    sizeof(scalar_t)),
+                static_cast<int64_t>(
+                    reinterpret_cast<std::uintptr_t>(weight_ptr) /
+                    sizeof(scalar_t))}) {
+            vec_elems = std::gcd(vec_elems, step);
+          }
+          const int calculated_vec_size = static_cast<int>(vec_elems);
           const int block_size =
               std::min(hidden_size / calculated_vec_size, max_block_size);
           dim3 block(block_size);
@@ -317,6 +335,7 @@ void fused_add_rms_norm(torch::stable::Tensor& input,     // [..., hidden_size]
                         std::optional<torch::stable::Tensor> weight,
                         double epsilon) {
   STD_TORCH_CHECK(input.scalar_type() == residual.scalar_type());
+  STD_TORCH_CHECK(input.stride(-1) == 1);
   STD_TORCH_CHECK(residual.stride(-1) == 1);
   if (weight.has_value()) {
     STD_TORCH_CHECK(weight->scalar_type() == input.scalar_type());
