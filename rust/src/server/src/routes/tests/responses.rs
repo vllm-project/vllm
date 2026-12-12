@@ -578,6 +578,56 @@ async fn responses_accepts_output_presentation_controls() {
     assert_eq!(json["status"], "completed");
 }
 
+/// Hosted tools and the `include` values for their outputs are accepted and
+/// echoed as sent, as Python does without a tool server; unknown tool types
+/// are still rejected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_echoes_hosted_tools_without_running_them() {
+    let (app, engine_task) = test_app_with_engine_handle().await;
+    let response = responses_call(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "hello",
+            "tools": [{"type": "web_search_preview"}, {"type": "unknown_tool"}]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+    let message = json["error"]["message"].as_str().expect("error message");
+    assert!(
+        message.contains("tools.1.type") && message.contains("unknown_tool"),
+        "{message}"
+    );
+
+    let hosted_tools = json!([
+        {"type": "web_search", "search_context_size": "low"},
+        {"type": "mcp", "server_label": "docs", "server_url": "https://example.com/mcp"},
+        {"type": "code_interpreter", "container": {"type": "auto"}},
+        {"type": "file_search", "vector_store_ids": ["vs_1"]},
+        {"type": "local_shell"},
+        {"type": "apply_patch"},
+    ]);
+    let json = responses_stream_terminal(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "hello",
+            "tools": hosted_tools,
+            "include": ["code_interpreter_call.outputs", "file_search_call.results"]
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["status"], "completed");
+    assert_eq!(json["tools"], hosted_tools);
+    // No tool the model can call, so the choice resolves as without tools.
+    assert_eq!(json["tool_choice"], "none");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_auto_truncation_reaches_engine() {
@@ -1577,6 +1627,271 @@ async fn responses_additional_tools_item_declares_tools() {
     }
 }
 
+fn apply_patch_custom_tool() -> serde_json::Value {
+    json!({
+        "type": "custom",
+        "name": "apply_patch",
+        "description": "Edit files.",
+        "format": {"type": "text"}
+    })
+}
+
+/// A custom tool, a call of it, and its output reach the model as the
+/// function with one string argument that Python shows it as.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_custom_tool_renders_as_its_function() {
+    let patch = "*** Begin Patch\n\"x\"\n*** End Patch";
+    let history = |call: serde_json::Value, output_type: &str| {
+        json!([
+            {"role": "user", "content": "Fix the typo."},
+            call,
+            {"type": output_type, "call_id": "call_1", "output": "Done."},
+            {"role": "user", "content": "Again."}
+        ])
+    };
+    let custom_request = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "input": history(
+            json!({
+                "type": "custom_tool_call",
+                "call_id": "call_1",
+                "name": "apply_patch",
+                "input": patch
+            }),
+            "custom_tool_call_output",
+        ),
+        "tools": [apply_patch_custom_tool()],
+        "tool_choice": {"type": "custom", "name": "apply_patch"}
+    });
+    let function_request = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "input": history(
+            json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "apply_patch",
+                "arguments": format!("{{\"input\": {}}}", json!(patch))
+            }),
+            "function_call_output",
+        ),
+        "tools": [{
+            "type": "function",
+            "name": "apply_patch",
+            "description": "Edit files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "input": {
+                        "type": "string",
+                        "description": "The freeform text payload for this tool."
+                    }
+                },
+                "required": ["input"],
+                "additionalProperties": false
+            }
+        }],
+        "tool_choice": {"type": "function", "name": "apply_patch"}
+    });
+
+    let mut engine_inputs = Vec::new();
+    let mut responses = Vec::new();
+    for request in [custom_request, function_request] {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let renderer = Arc::new(vllm_chat::KimiK3ChatRenderer::new(
+            Arc::new(fake_chat_tokenizer()),
+            Default::default(),
+            vllm_chat::KimiK3Variant::K3,
+        ));
+        let (app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend {
+                chat_renderer: Some(renderer),
+                ..FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")
+            }),
+            {
+                let seen = Arc::clone(&seen);
+                move |request| {
+                    let prompt = decode_prompt_token_ids(request).expect("prompt token IDs");
+                    let structured_outputs = request
+                        .sampling_params
+                        .as_ref()
+                        .and_then(|params| params.structured_outputs.clone())
+                        .expect("named tool choice constrains the output");
+                    *seen.lock().unwrap() = Some((prompt, format!("{structured_outputs:?}")));
+                }
+            },
+        )
+        .await;
+        let response = responses_call(&app, request).await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+        assert_eq!(status, StatusCode::OK, "{json}");
+        engine_task.await.expect("mock engine task");
+        responses.push(json);
+        engine_inputs.push(seen.lock().unwrap().take().expect("engine request"));
+    }
+
+    assert_eq!(engine_inputs[0], engine_inputs[1]);
+    let prompt = fake_chat_tokenizer().decode(&engine_inputs[0].0, false).unwrap();
+    for text in [
+        "The freeform text payload for this tool.",
+        "End Patch",
+        "Done.",
+    ] {
+        assert!(prompt.contains(text), "{text}: {prompt}");
+    }
+    let json = &responses[0];
+    assert_eq!(json["tools"], json!([apply_patch_custom_tool()]), "{json}");
+    assert_eq!(
+        json["tool_choice"],
+        json!({"type": "custom", "name": "apply_patch"}),
+        "{json}"
+    );
+    assert_eq!(
+        responses[1]["tool_choice"],
+        json!({"type": "function", "name": "apply_patch"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_custom_tool_rejects_grammar_format() {
+    let (app, _engine_task) = test_app_with_engine_handle().await;
+    let response = responses_call(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "Query the database.",
+            "tools": [{
+                "type": "custom",
+                "name": "sql",
+                "format": {"type": "grammar", "syntax": "lark", "definition": "start: \"x\""}
+            }]
+        }),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+    assert_eq!(json["error"]["param"], "tools", "{json}");
+    assert_eq!(
+        json["error"]["message"],
+        "Custom tools with a grammar format are not supported; only free-form text custom \
+         tools are accepted.",
+        "{json}"
+    );
+}
+
+/// The model calls a custom tool through its function, with the input as a
+/// JSON string argument split across outputs.
+fn custom_tool_call_output_specs() -> Vec<(Vec<u32>, Option<EngineCoreFinishReason>)> {
+    vec![
+        (
+            bytes_to_token_ids(b"<tool_call>\n{\"name\":\"apply_patch\", "),
+            None,
+        ),
+        (
+            bytes_to_token_ids(b"\"arguments\":{\"input\":\"*** Begin Patch\\n\\\"x"),
+            None,
+        ),
+        (
+            bytes_to_token_ids(b"\\\"\\n*** End Patch\"}}\n</tool_call>"),
+            Some(EngineCoreFinishReason::Stop),
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_custom_tool_call_is_reported_with_its_input() {
+    let expected_input = "*** Begin Patch\n\"x\"\n*** End Patch";
+    for stream in [false, true] {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+            custom_tool_call_output_specs(),
+        )
+        .await;
+        let request = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "Fix the typo.",
+            "tools": [apply_patch_custom_tool()],
+            "stream": stream,
+        });
+        let response = responses_call(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.await.expect("mock engine task");
+        let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+
+        let json = if stream {
+            let payloads = sse_json_payloads(&text);
+            let mut types: Vec<&str> =
+                payloads.iter().map(|payload| payload["type"].as_str().unwrap()).collect();
+            types.dedup();
+            assert_eq!(
+                types,
+                [
+                    "response.created",
+                    "response.in_progress",
+                    "response.output_item.added",
+                    "response.custom_tool_call_input.delta",
+                    "response.custom_tool_call_input.done",
+                    "response.output_item.done",
+                    "response.completed"
+                ],
+                "{text}"
+            );
+            let event = |event_type: &str| {
+                payloads
+                    .iter()
+                    .find(|payload| payload["type"] == event_type)
+                    .unwrap_or_else(|| panic!("{event_type} event: {text}"))
+            };
+            let added = &event("response.output_item.added")["item"];
+            assert_eq!(added["type"], "custom_tool_call", "{text}");
+            assert_eq!(added["input"], "", "{text}");
+            let deltas: String = payloads
+                .iter()
+                .filter(|payload| payload["type"] == "response.custom_tool_call_input.delta")
+                .map(|payload| payload["delta"].as_str().unwrap())
+                .collect();
+            assert_eq!(deltas, expected_input, "{text}");
+            let done = event("response.custom_tool_call_input.done");
+            assert_eq!(done["input"], expected_input, "{text}");
+            assert_eq!(done["item_id"], added["id"], "{text}");
+            payloads.last().expect("terminal event")["response"].clone()
+        } else {
+            serde_json::from_str(&text).expect("decode json")
+        };
+
+        let mut call = json["output"][0].clone();
+        assert!(
+            call["id"].as_str().expect("item id").starts_with("ctc_"),
+            "{json}"
+        );
+        assert!(
+            call["call_id"].as_str().expect("call id").starts_with("call_"),
+            "{json}"
+        );
+        call["id"] = json!("<id>");
+        call["call_id"] = json!("<call_id>");
+        assert_eq!(
+            call,
+            json!({
+                "type": "custom_tool_call",
+                "id": "<id>",
+                "call_id": "<call_id>",
+                "name": "apply_patch",
+                "input": expected_input
+            }),
+            "{json}"
+        );
+        assert_eq!(json["output"].as_array().map(Vec::len), Some(1), "{json}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_store_dependent_features_are_rejected() {
@@ -1636,25 +1951,6 @@ async fn responses_store_dependent_features_are_rejected() {
             .expect("call app");
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
     }
-
-    // Built-in tool types are rejected: only function tools are supported.
-    let response = responses_call(
-        &app,
-        json!({
-            "model": "Qwen/Qwen1.5-0.5B-Chat",
-            "input": "hello",
-            "tools": [{"type": "web_search_preview"}]
-        }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
-    let message = json["error"]["message"].as_str().expect("error message");
-    assert!(
-        message.contains("tools.0.type") && message.contains("web_search_preview"),
-        "{message}"
-    );
 
     // store=true executes normally (store-off Python parity).
     let json = responses_stream_terminal(

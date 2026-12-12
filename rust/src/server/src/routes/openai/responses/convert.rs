@@ -9,7 +9,8 @@
 //! `vllm/entrypoints/openai/responses/utils.py`: reasoning, message, and
 //! function-call items belonging to one assistant turn are merged into a
 //! single assistant chat message, and function-call output items become
-//! tool-response messages.
+//! tool-response messages. Custom tool calls and their outputs are lowered
+//! like function calls of the function the custom tool is shown as.
 
 use itertools::Itertools as _;
 use tracing::warn;
@@ -20,7 +21,9 @@ use vllm_chat::{
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
 
-use super::tools::{ResponsesToolNames, ToolIdentity, hoist_additional_tools};
+use super::tools::{
+    ResponsesToolNames, ToolIdentity, encode_custom_tool_input, hoist_additional_tools,
+};
 use super::types::{
     InputTokensDetails, OutputTokensDetails, ResponseEchoFields, ResponseInputContentPart,
     ResponseInputItem, ResponseInputReasoning, ResponseInputRole, ResponseItemStatus,
@@ -151,7 +154,17 @@ pub(crate) fn prepare_responses_request(
         GenerationPromptMode::StartNewAssistant
     };
 
-    let (converted_tools, tool_names) = ResponsesToolNames::convert(&tools);
+    let (converted_tools, tool_names) = ResponsesToolNames::convert(&tools)?;
+    let hosted_choice = match &tool_choice {
+        Some(choice @ ResponseToolChoice::Hosted(_)) => Some(choice.clone()),
+        _ => None,
+    };
+    let custom_choice = matches!(
+        tool_choice,
+        Some(ResponseToolChoice::Object(
+            ResponseToolChoiceObject::Custom(_)
+        ))
+    );
     let requested_tool_choice =
         normalize_tool_choice(tool_choice, &tools, &tool_names, converted_tools.is_empty())?;
     let tool_context = ResolvedToolContext::new(
@@ -162,7 +175,8 @@ pub(crate) fn prepare_responses_request(
     )
     .map_err(|error| chat_request_error("failed to resolve request tools", error))?;
 
-    let tool_choice_echo = echo_tool_choice(&tool_context);
+    let tool_choice_echo =
+        hosted_choice.unwrap_or_else(|| echo_tool_choice(&tool_context, custom_choice));
 
     let reasoning_effort = reasoning.as_ref().and_then(|reasoning| reasoning.effort);
 
@@ -340,7 +354,12 @@ fn normalize_tool_choice(
         ResponseToolChoice::Value(ToolChoiceValue::None) => ChatToolChoice::None,
         ResponseToolChoice::Value(ToolChoiceValue::Auto) => ChatToolChoice::Auto,
         ResponseToolChoice::Value(ToolChoiceValue::Required) => ChatToolChoice::Required,
-        ResponseToolChoice::Object(ResponseToolChoiceObject::Function(FunctionChoice { name })) => {
+        // Hosted tools never run, so the model gets no tool to call.
+        ResponseToolChoice::Hosted(_) => ChatToolChoice::None,
+        ResponseToolChoice::Object(
+            ResponseToolChoiceObject::Function(FunctionChoice { name })
+            | ResponseToolChoiceObject::Custom(FunctionChoice { name }),
+        ) => {
             if tools_empty {
                 bail_invalid_request!(
                     param = "tool_choice",
@@ -358,13 +377,13 @@ fn normalize_tool_choice(
             mode,
             names: allowed
                 .into_iter()
-                .map(|tool| match tool {
-                    ToolReference::Function { name } => tool_names.resolve_choice(name, tools),
-                    tool => bail_invalid_request!(
-                        param = "tool_choice",
-                        "allowed_tools tool `{}` is not supported; only function tools are.",
-                        tool.identifier()
-                    ),
+                .filter_map(|tool| match tool {
+                    ToolReference::Function { name } => {
+                        Some(tool_names.resolve_choice(name, tools))
+                    }
+                    // Like hosted tools, hosted references are not shown to
+                    // the model.
+                    ToolReference::Hosted(_) => None,
                 })
                 .collect::<Result<_, _>>()?,
         },
@@ -372,16 +391,20 @@ fn normalize_tool_choice(
 }
 
 /// Echoed tool choice in the response, after resolution: without tools the
-/// resolved choice is always `none` (Python parity).
-fn echo_tool_choice(tool_context: &ResolvedToolContext) -> ResponseToolChoice {
+/// resolved choice is always `none` (Python parity). A named choice keeps the
+/// requested type: `custom` when `custom_choice`.
+fn echo_tool_choice(tool_context: &ResolvedToolContext, custom_choice: bool) -> ResponseToolChoice {
     match &tool_context.tool_choice {
         ChatToolChoice::None => ResponseToolChoice::Value(ToolChoiceValue::None),
         ChatToolChoice::Auto => ResponseToolChoice::Value(ToolChoiceValue::Auto),
         ChatToolChoice::Required => ResponseToolChoice::Value(ToolChoiceValue::Required),
         ChatToolChoice::Function { name } => {
-            ResponseToolChoice::Object(ResponseToolChoiceObject::Function(FunctionChoice {
-                name: name.clone(),
-            }))
+            let choice = FunctionChoice { name: name.clone() };
+            ResponseToolChoice::Object(if custom_choice {
+                ResponseToolChoiceObject::Custom(choice)
+            } else {
+                ResponseToolChoiceObject::Function(choice)
+            })
         }
         ChatToolChoice::AllowedTools { mode, names } => {
             ResponseToolChoice::Object(ResponseToolChoiceObject::AllowedTools {
@@ -461,7 +484,15 @@ fn convert_input(
                     arguments: call.arguments,
                 }));
             }
-            ResponseInputItem::FunctionCallOutput(output) => {
+            ResponseInputItem::CustomToolCall(call) => {
+                assistant.push_block(AssistantContentBlock::ToolCall(AssistantToolCall {
+                    id: call.call_id,
+                    name: call.name,
+                    arguments: encode_custom_tool_input(&call.input),
+                }));
+            }
+            ResponseInputItem::FunctionCallOutput(output)
+            | ResponseInputItem::CustomToolCallOutput(output) => {
                 assistant.flush(&mut messages);
                 messages.push(ChatMessage::tool_response(
                     output.output.into_text_content()?,
@@ -833,6 +864,32 @@ mod tests {
     }
 
     #[test]
+    fn hosted_tools_are_echoed_but_not_shown_to_the_model() {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": "Search for Ada.",
+            "tools": [
+                {"type": "web_search"},
+                {"type": "function", "name": "get_contact"},
+                {"type": "mcp", "server_label": "docs"}
+            ]
+        }))
+        .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+
+        let prepared = prepare_responses_request(request, &served, Default::default())
+            .expect("prepare request");
+
+        let tool_context = &prepared.chat_request.tool_context;
+        let names = tool_context.initial_tools.iter().map(|tool| tool.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["get_contact"]);
+        expect![[r#"[{"type":"web_search"},{"type":"function","name":"get_contact","parameters":null},{"type":"mcp","server_label":"docs"}]"#]]
+            .assert_eq(&serde_json::to_string(&prepared.meta.tools).unwrap());
+    }
+
+    #[test]
     fn namespace_tools_reach_the_model_by_their_flat_names() {
         let request: ResponsesRequest = serde_json::from_value(json!({
             "input": [
@@ -935,14 +992,24 @@ mod tests {
     }
 
     #[test]
-    fn allowed_tools_choice_rejects_unsupported_tool_types() {
+    fn allowed_tools_choice_drops_hosted_references() {
         let request: ResponsesRequest = serde_json::from_value(json!({
             "input": "hi",
-            "tools": [{"type": "function", "name": "get_weather"}],
+            "tools": [
+                {"type": "mcp", "server_label": "docs"},
+                {"type": "function", "name": "get_weather"}
+            ],
             "tool_choice": {
                 "type": "allowed_tools",
                 "mode": "auto",
-                "tools": [{"type": "mcp", "server_label": "deepwiki"}]
+                "tools": [
+                    {"type": "mcp", "server_label": "docs"},
+                    {"type": "web_search"},
+                    {"type": "function", "name": "get_weather"},
+                    {"type": "shell"},
+                    {"type": "apply_patch"},
+                    {"type": "local_shell"}
+                ]
             }
         }))
         .expect("deserialize request");
@@ -951,17 +1018,57 @@ mod tests {
             lora_request: None,
         };
 
-        let Err(error) = prepare_responses_request(request, &served, Default::default()) else {
-            panic!("mcp tools are not supported");
-        };
-        expect![[r#"
-            InvalidRequest {
-                message: "allowed_tools tool `mcp:deepwiki` is not supported; only function tools are.",
-                param: Some(
-                    "tool_choice",
-                ),
+        let prepared = prepare_responses_request(request, &served, Default::default())
+            .expect("prepare request");
+
+        let tool_context = &prepared.chat_request.tool_context;
+        let names = tool_context.initial_tools.iter().map(|tool| tool.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["get_weather"]);
+        assert_eq!(
+            tool_context.tool_choice,
+            ChatToolChoice::AllowedTools {
+                mode: AllowedToolsMode::Auto,
+                names: vec!["get_weather".to_string()],
             }
-        "#]].assert_debug_eq(&error);
+        );
+    }
+
+    /// A hosted tool choice leaves the model no tool to call and is echoed as
+    /// sent.
+    #[test]
+    fn hosted_tool_choice_resolves_like_none() {
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+        for choice in [
+            json!({"type": "web_search_preview"}),
+            json!({"type": "mcp", "server_label": "docs", "name": "search"}),
+            json!({"type": "shell"}),
+            json!({"type": "apply_patch"}),
+        ] {
+            let request: ResponsesRequest = serde_json::from_value(json!({
+                "input": "hi",
+                "tools": [
+                    {"type": "web_search_preview"},
+                    {"type": "function", "name": "get_weather"}
+                ],
+                "tool_choice": choice
+            }))
+            .expect("deserialize request");
+
+            let prepared = prepare_responses_request(request, &served, Default::default())
+                .expect("prepare request");
+
+            assert_eq!(
+                prepared.chat_request.tool_context.tool_choice,
+                ChatToolChoice::None
+            );
+            assert_eq!(
+                serde_json::to_value(&prepared.meta.tool_choice).unwrap(),
+                choice
+            );
+        }
     }
 
     #[test]
