@@ -1048,7 +1048,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             # usage, because the intermediate buffers of size [num_splits,
             # num_heads, num_tokens, head_size] are allocated. Therefore,
             # we only set num_splits when using cuda graphs.
-            max_num_splits = self.max_num_splits
+            # Split KV in the DCP context pass yields NaN when replayed from a
+            # full CUDA graph, so DCP keeps a single split there.
+            max_num_splits = self.max_num_splits if self.dcp_world_size == 1 else 1
 
         if envs.VLLM_BATCH_INVARIANT:
             max_num_splits = 1
