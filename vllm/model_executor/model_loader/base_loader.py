@@ -159,8 +159,7 @@ class BaseModelLoader(ABC):
 
                 # Release transient tensors held by PyTorch's caching allocator
                 # before weight post-processing and raw CUDA driver allocations.
-                gc.collect()
-                torch.accelerator.empty_cache()
+                _release_load_memory()
 
                 # Log peak GPU memory after loading weights. This is needed
                 # to have test coverage on peak memory for online quantization.
@@ -184,12 +183,17 @@ class BaseModelLoader(ABC):
                 log_layer_backends(model, model_config, load_failed=True)
                 raise
 
-            gc.collect()
-            torch.accelerator.empty_cache()
+            _release_load_memory()
 
         model = model.eval()
         bind_model_loader(model, self)
         return model
+
+
+def _release_load_memory() -> None:
+    gc.collect()
+    if torch.accelerator.is_available():
+        torch.accelerator.empty_cache()
 
 
 _MODEL_LOADERS: WeakKeyDictionary[nn.Module, BaseModelLoader] = WeakKeyDictionary()
