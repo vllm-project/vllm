@@ -39,6 +39,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
+    KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
@@ -768,12 +769,56 @@ class MooncakeLeaseHeartbeat(
     lease_transfer_ids: list[TransferId] = msgspec.field(default_factory=list)
 
 
+@dataclass(frozen=True, slots=True)
+class MooncakeHandshakeMetadata(KVConnectorHandshakeMetadata):
+    """Producer worker ZMQ endpoint reported to the scheduler at startup."""
+
+    worker_addr: str
+
+
+def _parse_remote_worker_addrs(raw: Any) -> dict[int, dict[int, str]] | None:
+    """Validate and normalize `{tp_rank: {pp_rank: worker_addr}}`."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    parsed: dict[int, dict[int, str]] = {}
+    try:
+        for tp_key, pp_map in raw.items():
+            if isinstance(tp_key, bool):
+                return None
+            tp_rank = int(tp_key)
+            if tp_rank < 0 or not isinstance(pp_map, dict) or not pp_map:
+                return None
+            parsed_pp: dict[int, str] = {}
+            for pp_key, addr in pp_map.items():
+                if isinstance(pp_key, bool):
+                    return None
+                pp_rank = int(pp_key)
+                if pp_rank < 0 or not isinstance(addr, str) or not addr:
+                    return None
+                parsed_pp[pp_rank] = addr
+            if len(parsed_pp) != len(pp_map):
+                return None
+            parsed[tp_rank] = parsed_pp
+    except (TypeError, ValueError):
+        return None
+    if len(parsed) != len(raw) or set(parsed) != set(range(len(parsed))):
+        return None
+    return parsed
+
+
+def _has_remote_prefill_peer(params: dict[str, Any]) -> bool:
+    return _parse_remote_worker_addrs(
+        params.get("remote_worker_addrs")
+    ) is not None or bool(params.get("remote_bootstrap_addr"))
+
+
 @dataclass(slots=True)
 class LeaseHeartbeat:
     """Transfers that one P engine holds for this D engine under a lease."""
 
-    remote_bootstrap_addr: str
+    remote_bootstrap_addr: str | None
     transfer_ids: list[TransferId]
+    remote_worker_addrs: dict[int, dict[int, str]] | None = None
 
 
 def _get_kv_lease_duration(kv_transfer_config: KVTransferConfig) -> float | None:
@@ -793,7 +838,7 @@ class PullReqMeta:
     transfer_id: TransferId
     local_block_ids: list[list[int]]
     remote_engine_id: EngineId
-    remote_bootstrap_addr: str
+    remote_bootstrap_addr: str | None = None
     # Set expire time to avoid infinitely sending requests.
     expire_time: float = float("inf")
     # Designed for one D pairing to multiple P
@@ -802,6 +847,7 @@ class PullReqMeta:
     # destination blocks to prevent write-after-free from delayed peer writes.
     failed: bool = False
     num_external_tokens: int = 0
+    remote_worker_addrs: dict[int, dict[int, str]] | None = None
 
 
 @dataclass(slots=True)
@@ -841,18 +887,22 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         load_remote_cache: bool = True,
         num_external_tokens: int = 0,
     ):
-        transfer_id = kv_transfer_params["transfer_id"]
         if load_remote_cache:
+            transfer_id = kv_transfer_params["transfer_id"]
             remote_engine_id = kv_transfer_params["remote_engine_id"]
             self.reqs_to_recv[remote_engine_id][request_id] = PullReqMeta(
                 d_req_id=request_id,
                 local_block_ids=local_block_ids,
                 remote_engine_id=remote_engine_id,
-                remote_bootstrap_addr=kv_transfer_params["remote_bootstrap_addr"],
+                remote_bootstrap_addr=kv_transfer_params.get("remote_bootstrap_addr"),
                 transfer_id=transfer_id,
                 num_external_tokens=num_external_tokens,
+                remote_worker_addrs=_parse_remote_worker_addrs(
+                    kv_transfer_params.get("remote_worker_addrs")
+                ),
             )
         else:
+            transfer_id = kv_transfer_params.get("transfer_id") or request_id
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)
 
 
@@ -898,6 +948,11 @@ def _validate_layerwise_config(
         raise ValueError(
             "Layerwise P requires per-layer Python hooks and cannot use FULL "
             "CUDA graphs. Use PIECEWISE or eager mode on kv_producer."
+        )
+    if transfer.is_kv_producer and not _is_bootstrap_enabled(vllm_config):
+        raise ValueError(
+            "Layerwise P requires the Mooncake bootstrap server "
+            "(set VLLM_MOONCAKE_BOOTSTRAP_PORT > 0 or bootstrap_server_address)."
         )
     if kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Layerwise does not support HiSparse")
@@ -1432,6 +1487,12 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.request_finished(request, block_ids)
 
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.set_xfer_handshake_metadata(metadata)
+
     ############################################################
     # Worker Side Methods
     ############################################################
@@ -1507,6 +1568,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.wait_for_save()
 
+    def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
+        assert self.connector_worker is not None
+        return self.connector_worker.get_handshake_metadata()
+
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """Return worker-local transfer stats since the last call.
 
@@ -1552,6 +1617,8 @@ class MooncakeConnectorScheduler:
     ):
         self._layerwise = _use_layerwise(vllm_config.kv_transfer_config)
         self.vllm_config = vllm_config
+        self.engine_id: EngineId = engine_id
+        self._worker_addrs: dict[str, dict[str, str]] = {}
         self.block_size = vllm_config.cache_config.block_size
         self.kv_cache_config = kv_cache_config
 
@@ -1602,7 +1669,15 @@ class MooncakeConnectorScheduler:
         # until the pull settles. A request can wait in the queue for longer
         # than the lease, so renewal cannot wait until it is scheduled.
         self._kv_lease_duration = _get_kv_lease_duration(vllm_config.kv_transfer_config)
-        self._lease_reqs: dict[ReqId, tuple[EngineId, str, TransferId]] = {}
+        self._lease_reqs: dict[
+            ReqId,
+            tuple[
+                EngineId,
+                str | None,
+                dict[int, dict[int, str]] | None,
+                TransferId,
+            ],
+        ] = {}
         self._last_heartbeat_time = 0.0
 
         self.blocks_per_sw = [
@@ -1759,16 +1834,42 @@ class MooncakeConnectorScheduler:
             self._kv_lease_duration is not None
             and params is not None
             and params.get("do_remote_prefill")
-            and all(
-                params.get(p)
-                for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
-            )
+            and params.get("remote_engine_id")
+            and params.get("transfer_id")
+            and _has_remote_prefill_peer(params)
         ):
             self._lease_reqs[request.request_id] = (
                 params["remote_engine_id"],
-                params["remote_bootstrap_addr"],
+                params.get("remote_bootstrap_addr"),
+                _parse_remote_worker_addrs(params.get("remote_worker_addrs")),
                 params["transfer_id"],
             )
+
+    def set_xfer_handshake_metadata(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        addrs: dict[int, dict[int, str]] = {}
+        for (pp_rank, tp_rank), meta in metadata.items():
+            if not isinstance(meta, MooncakeHandshakeMetadata):
+                continue
+            addrs.setdefault(tp_rank, {})[pp_rank] = meta.worker_addr
+        self._worker_addrs = {
+            str(tp_rank): {
+                str(pp_rank): addr for pp_rank, addr in sorted(pp_map.items())
+            }
+            for tp_rank, pp_map in sorted(addrs.items())
+        }
+
+    def _resolve_transfer_id(self, request: "Request") -> TransferId | None:
+        params = request.kv_transfer_params
+        if not params:
+            return None
+        transfer_id = params.get("transfer_id")
+        if transfer_id:
+            return transfer_id
+        if params.get("do_remote_decode") and not self._layerwise:
+            return request.request_id
+        return None
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         # Failed pulls are reported here too.
@@ -1844,9 +1945,10 @@ class MooncakeConnectorScheduler:
 
         if params.get("do_remote_prefill"):
             assert not self.is_kv_producer
-            if all(
-                p in params
-                for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
+            if (
+                params.get("remote_engine_id")
+                and params.get("transfer_id")
+                and _has_remote_prefill_peer(params)
             ):
                 # Zero means no load, including when MultiConnector chose
                 # another connector. Still notify P to release its blocks.
@@ -1877,9 +1979,10 @@ class MooncakeConnectorScheduler:
 
         elif params.get("do_remote_decode"):
             assert not self.is_kv_consumer
-            if not params.get("transfer_id"):
+            if not self._resolve_transfer_id(request):
                 logger.warning("Missing transfer_id in kv_transfer_params from router!")
-            elif self._layerwise:
+                return
+            if self._layerwise:
                 if (
                     request.sampling_params is None
                     or request.sampling_params.max_tokens != 1
@@ -1918,12 +2021,24 @@ class MooncakeConnectorScheduler:
                 and now - self._last_heartbeat_time >= self._kv_lease_duration / 6
             ):
                 self._last_heartbeat_time = now
-                for engine_id, bootstrap_addr, transfer_id in self._lease_reqs.values():
+                for (
+                    engine_id,
+                    bootstrap_addr,
+                    worker_addrs,
+                    transfer_id,
+                ) in self._lease_reqs.values():
                     heartbeat = meta.lease_heartbeats.get(engine_id)
                     if heartbeat is None:
                         heartbeat = meta.lease_heartbeats[engine_id] = LeaseHeartbeat(
-                            remote_bootstrap_addr=bootstrap_addr, transfer_ids=[]
+                            remote_bootstrap_addr=bootstrap_addr,
+                            transfer_ids=[],
+                            remote_worker_addrs=worker_addrs,
                         )
+                    elif (
+                        heartbeat.remote_worker_addrs is None
+                        and worker_addrs is not None
+                    ):
+                        heartbeat.remote_worker_addrs = worker_addrs
                     heartbeat.transfer_ids.append(transfer_id)
 
         if not self.is_kv_consumer:
@@ -1962,7 +2077,8 @@ class MooncakeConnectorScheduler:
             params,
         )
         self._lease_reqs.pop(request.request_id, None)
-        if not params or not params.get("transfer_id"):
+        transfer_id = self._resolve_transfer_id(request)
+        if not params or not transfer_id:
             return False, None
 
         if params.get("do_remote_prefill"):
@@ -1973,7 +2089,8 @@ class MooncakeConnectorScheduler:
             # we must add empty block_ids to _reqs_need_recv so that our
             # worker side will notify and free blocks in the prefill instance.
             assert not self.is_kv_producer
-            self._reqs_need_recv[request.request_id] = (request, [], 0)
+            if params.get("remote_engine_id") and _has_remote_prefill_peer(params):
+                self._reqs_need_recv[request.request_id] = (request, [], 0)
             params["do_remote_prefill"] = False
             return False, None
 
@@ -1984,7 +2101,7 @@ class MooncakeConnectorScheduler:
 
         if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
             # Cancel the handoff; layerwise sends may still read these blocks.
-            self._reqs_not_processed.add(params["transfer_id"])
+            self._reqs_not_processed.add(transfer_id)
             if (
                 self._layerwise
                 and request.request_id in self._completed_layerwise_sends
@@ -1996,7 +2113,7 @@ class MooncakeConnectorScheduler:
             if self._layerwise and any(block_ids):
                 # Keep aborted sources allocated until the worker drains sends.
                 self._pending_layerwise_sends.add(request.request_id)
-                self._aborted_layerwise_reqs[request.request_id] = params["transfer_id"]
+                self._aborted_layerwise_reqs[request.request_id] = transfer_id
                 return True, None
             if self._layerwise:
                 self._completed_layerwise_sends.discard(request.request_id)
@@ -2005,6 +2122,21 @@ class MooncakeConnectorScheduler:
         # TODO: check whether block_ids actually ever be 0. If not we could
         # remove the conditional below
         delay_free_blocks = any(len(group) > 0 for group in block_ids)
+
+        if (
+            delay_free_blocks
+            and not self._layerwise
+            and not self._worker_addrs
+            and not params.get("transfer_id")
+        ):
+            logger.error_once(
+                "MooncakeConnector cannot return kv_transfer_params because "
+                "producer worker handshake metadata has not been registered; "
+                "releasing blocks immediately."
+            )
+            self._reqs_need_send.pop(request.request_id, None)
+            self._reqs_not_processed.add(transfer_id)
+            return False, None
 
         if delay_free_blocks:
             if self._layerwise:
@@ -2016,7 +2148,18 @@ class MooncakeConnectorScheduler:
                 else self.get_sw_clipped_blocks(block_ids),
             )
 
-        return delay_free_blocks, None
+        if self._layerwise or not delay_free_blocks or not self._worker_addrs:
+            return delay_free_blocks, None
+
+        return delay_free_blocks, {
+            "do_remote_prefill": True,
+            "do_remote_decode": False,
+            "remote_engine_id": self.engine_id,
+            "transfer_id": transfer_id,
+            "remote_worker_addrs": {
+                tp_rank: dict(pp_map) for tp_rank, pp_map in self._worker_addrs.items()
+            },
+        }
 
     def _build_layerwise_meta(
         self, meta: MooncakeConnectorMetadata, scheduler_output: SchedulerOutput
@@ -2408,6 +2551,18 @@ class MooncakeConnectorWorker:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    def get_handshake_metadata(self) -> MooncakeHandshakeMetadata | None:
+        if self.is_kv_consumer or self.side_channel_port <= 0:
+            return None
+        if (
+            self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+            and get_pcp_group().rank_in_group != 0
+        ):
+            return None
+        return MooncakeHandshakeMetadata(
+            worker_addr=make_zmq_path("tcp", self.hostname, self.side_channel_port)
+        )
+
     async def register_worker_with_bootstrap(self):
         host, port = get_mooncake_bootstrap_addr(self.vllm_config)
         url = make_zmq_path("http", host, port) + "/register"
@@ -2473,7 +2628,8 @@ class MooncakeConnectorWorker:
                 self.hostname,
                 self.side_channel_port,
             )
-            await self.register_worker_with_bootstrap()
+            if _is_bootstrap_enabled(self.vllm_config):
+                await self.register_worker_with_bootstrap()
             sender_tasks = [
                 asyncio.create_task(self._sender_worker(sock))
                 for _ in range(self.num_sender_tasks)
@@ -3968,6 +4124,18 @@ class MooncakeConnectorWorker:
         if ok_reqs:
             logger.debug("pulling kv_caches for %s finished", ok_reqs)
 
+    def _register_remote_agents(
+        self,
+        remote_engine_id: EngineId,
+        worker_addrs: dict[int, dict[int, str]],
+    ) -> None:
+        existing = self._remote_agents.get(remote_engine_id)
+        if existing is not None and existing != worker_addrs:
+            for pp_map in existing.values():
+                self._acked_layout_peers.difference_update(pp_map.values())
+        self._remote_agents[remote_engine_id] = worker_addrs
+        self._tp_size[remote_engine_id] = len(worker_addrs)
+
     async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str):
         url = remote_bootstrap_addr + "/query"
         max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
@@ -3998,14 +4166,16 @@ class MooncakeConnectorWorker:
                 data: dict = response.json()
                 for _, dp_entry in data.items():
                     remote_engine_id = dp_entry["engine_id"]
-                    self._remote_agents[remote_engine_id] = {
-                        int(tp_rank): {
-                            int(pp_rank): worker_addr
-                            for pp_rank, worker_addr in tp_entry.items()
-                        }
-                        for tp_rank, tp_entry in dp_entry["worker_addr"].items()
-                    }
-                    self._tp_size[remote_engine_id] = len(dp_entry["worker_addr"])
+                    self._register_remote_agents(
+                        remote_engine_id,
+                        {
+                            int(tp_rank): {
+                                int(pp_rank): worker_addr
+                                for pp_rank, worker_addr in tp_entry.items()
+                            }
+                            for tp_rank, tp_entry in dp_entry["worker_addr"].items()
+                        },
+                    )
         except Exception as e:
             logger.error(
                 "Failed to connect to bootstrap server %s (%s): %s",
@@ -4089,7 +4259,23 @@ class MooncakeConnectorWorker:
         self, remote_engine_id: EngineId, heartbeat: LeaseHeartbeat
     ):
         """Renew the leases one P engine holds for this worker's requests."""
-        if remote_engine_id not in self._remote_agents:
+        if heartbeat.remote_worker_addrs is not None:
+            if self._remote_agents.get(remote_engine_id) != (
+                heartbeat.remote_worker_addrs
+            ):
+                self._register_remote_agents(
+                    remote_engine_id, heartbeat.remote_worker_addrs
+                )
+        elif remote_engine_id not in self._remote_agents:
+            if heartbeat.remote_bootstrap_addr is None:
+                logger.warning(
+                    "Skipping KV lease renewal for %d requests: remote "
+                    "engine_id %s has neither remote_worker_addrs nor "
+                    "remote_bootstrap_addr.",
+                    len(heartbeat.transfer_ids),
+                    remote_engine_id,
+                )
+                return
             # The requests may still be queued. Query now so this renewal,
             # and the pull later, can reach P's workers.
             await self._query_bootstrap(heartbeat.remote_bootstrap_addr)
@@ -4145,7 +4331,22 @@ class MooncakeConnectorWorker:
         remote_engine_id: EngineId,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
-        remote_bootstrap_addr = next(iter(pull_metas.values())).remote_bootstrap_addr
+        remote_bootstrap_addr = next(
+            (
+                meta.remote_bootstrap_addr
+                for meta in pull_metas.values()
+                if meta.remote_bootstrap_addr
+            ),
+            None,
+        )
+        if remote_bootstrap_addr is None:
+            self._handle_failed_recv(
+                pull_metas,
+                list(pull_metas),
+                f"remote engine_id {remote_engine_id} missing both "
+                "remote_worker_addrs and remote_bootstrap_addr",
+            )
+            return
         await self._query_bootstrap(remote_bootstrap_addr)
 
         if remote_engine_id not in self._remote_agents:
@@ -4163,7 +4364,19 @@ class MooncakeConnectorWorker:
         self, reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]]
     ):
         for remote_engine_id, pull_metas in reqs_to_recv.items():
-            if remote_engine_id not in self._remote_agents:
+            worker_addrs = next(
+                (
+                    meta.remote_worker_addrs
+                    for meta in pull_metas.values()
+                    if meta.remote_worker_addrs is not None
+                ),
+                None,
+            )
+            if worker_addrs is not None:
+                if self._remote_agents.get(remote_engine_id) != worker_addrs:
+                    self._register_remote_agents(remote_engine_id, worker_addrs)
+                self.receive_kv(remote_engine_id, pull_metas)
+            elif remote_engine_id not in self._remote_agents:
                 asyncio.create_task(
                     self.handle_new_engine_id(remote_engine_id, pull_metas)
                 )
@@ -5397,7 +5610,17 @@ def _async_loop(loop: asyncio.AbstractEventLoop):
     loop.run_forever()
 
 
+def _is_bootstrap_enabled(vllm_config: VllmConfig) -> bool:
+    if (kv_config := vllm_config.kv_transfer_config) is not None and (
+        kv_config.get_from_extra_config("bootstrap_server_address", None) is not None
+    ):
+        return True
+    return envs.VLLM_MOONCAKE_BOOTSTRAP_PORT > 0
+
+
 def should_launch_bootstrap_server(vllm_config: VllmConfig) -> bool:
+    if not _is_bootstrap_enabled(vllm_config):
+        return False
     if (kv_config := vllm_config.kv_transfer_config) is not None and (
         kv_config.get_from_extra_config("bootstrap_server_address", None) is not None
     ):
@@ -5424,6 +5647,10 @@ def get_mooncake_bootstrap_addr(vllm_config: VllmConfig) -> tuple[str, int]:
     This is only used by prefillers to register workers.
     Decoders should get addr from kv_transfer_params.
     """
+    if not _is_bootstrap_enabled(vllm_config):
+        raise ValueError(
+            "Mooncake bootstrap server is disabled (VLLM_MOONCAKE_BOOTSTRAP_PORT <= 0)."
+        )
     if (kv_config := vllm_config.kv_transfer_config) is not None:
         address = kv_config.get_from_extra_config("bootstrap_server_address", None)
         if address is not None:

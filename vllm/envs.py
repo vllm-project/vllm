@@ -1986,7 +1986,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOONCAKE_CONNECTOR_TIMEOUT": lambda: float(
         os.getenv("VLLM_MOONCAKE_CONNECTOR_TIMEOUT", "30.0")
     ),
-    # Port used for Mooncake handshake between remote agents.
+    # Port used for the embedded Mooncake bootstrap server (default: 8998).
+    # Set to 0 in request mode to disable the embedded bootstrap server when
+    # using stateless proxies that forward returned kv_transfer_params verbatim.
     "VLLM_MOONCAKE_BOOTSTRAP_PORT": lambda: int(
         os.getenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "8998")
     ),
