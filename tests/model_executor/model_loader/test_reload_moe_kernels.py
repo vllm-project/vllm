@@ -7,6 +7,7 @@ them."""
 import pytest
 import torch
 
+from tests.models.utils import check_logprobs_close
 from vllm.platforms import current_platform
 
 PROMPTS = [
@@ -82,6 +83,28 @@ def test_reload_keeps_moe_output(
         for old, new in zip(ptrs, after_ptrs)
     ]
     assert all(ptrs) and moved == [[]] * len(ptrs)
+
+
+def test_reload_keeps_static_fp8_moe_output(vllm_runner, monkeypatch):
+    """Each expert has its own input scale in this checkpoint, and post-load
+    processing reduces them to one."""
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    with vllm_runner(
+        "nm-testing/OLMoE-1B-7B-0924-Instruct-FP8",
+        max_model_len=512,
+        max_num_seqs=4,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+    ) as llm:
+        cold = llm.generate_greedy_logprobs(PROMPTS, max_tokens=16, num_logprobs=5)
+        llm.collective_rpc("reload_weights")  # the served checkpoint
+        reloaded = llm.generate_greedy_logprobs(PROMPTS, max_tokens=16, num_logprobs=5)
+    check_logprobs_close(
+        outputs_0_lst=cold,
+        outputs_1_lst=reloaded,
+        name_0="cold start",
+        name_1="reloaded",
+    )
 
 
 def test_fused_gate_weight_refilled_after_reload():
