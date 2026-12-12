@@ -53,7 +53,7 @@ impl Default for TextDecodeOptions {
 }
 
 const MAX_STOP_STRINGS_ENV: &str = "VLLM_MAX_STOP_STRINGS";
-const DEFAULT_MAX_STOP_STRINGS: usize = 4;
+const DEFAULT_MAX_STOP_STRINGS: usize = 8;
 
 fn max_stop_strings() -> usize {
     std::env::var(MAX_STOP_STRINGS_ENV)
