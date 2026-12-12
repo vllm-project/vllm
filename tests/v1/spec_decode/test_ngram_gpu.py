@@ -101,6 +101,7 @@ def _propose(
     num_sampled: list[int] | None = None,
     last_sampled: list[int] | None = None,
     slots: list[int] | None = None,
+    seq_lens_cpu_upper_bound: list[int] | None = None,
 ) -> list[list[int]]:
     """Place each batch row at a request slot and run propose().
 
@@ -131,7 +132,16 @@ def _propose(
         last_sampled_t[slot, 0] = last
 
     idx_mapping = torch.tensor(slots, dtype=torch.int64, device=DEVICE)
-    input_batch = SimpleNamespace(num_reqs=B, idx_mapping=idx_mapping)
+    if seq_lens_cpu_upper_bound is not None:
+        input_batch = SimpleNamespace(
+            num_reqs=B,
+            idx_mapping=idx_mapping,
+            seq_lens_cpu_upper_bound=torch.tensor(
+                seq_lens_cpu_upper_bound, dtype=torch.int32
+            ),
+        )
+    else:
+        input_batch = SimpleNamespace(num_reqs=B, idx_mapping=idx_mapping)
 
     drafts = spec.propose(
         input_batch=input_batch,
@@ -275,3 +285,105 @@ def test_construction_validates_speculative_config():
     # No-op hooks must not raise.
     spec.init_cudagraph_manager(None)
     spec.capture()
+
+
+def _reference_ngram(
+    row: list[int], min_n: int, max_n: int, k: int, last_tok: int
+) -> list[int]:
+    seq_len = len(row)
+    for n in range(min(max_n, seq_len - 1), min_n - 1, -1):
+        suffix = row[seq_len - n :]
+        for pos in range(seq_len - n - 1, -1, -1):
+            if row[pos : pos + n] == suffix:
+                start = pos + n
+                avail = row[start : start + k]
+                return avail + [last_tok] * (k - len(avail))
+    return [last_tok] * k
+
+
+@pytest.mark.parametrize("min_n,max_n", [(1, 5), (2, 8), (3, 10)])
+def test_matches_reference_across_block_boundaries_and_worst_case(min_n, max_n):
+    """Right-to-left scan with early exit matches exact reference across
+    block boundaries, dense/all-equal worst-case rows, and bounded grids."""
+    spec = _make_speculator(min_n=min_n, max_n=max_n, k=4, max_model_len=2048)
+    g = torch.Generator().manual_seed(min_n * 31 + max_n)
+    # Small alphabet creates frequent partial matches that exercise early-exit
+    # continuation; all-ones exercises worst-case full MAX_N scan; block_l
+    # boundary lengths verify matches straddling adjacent blocks.
+    rows = [
+        torch.randint(0, 6, (spec.block_l + 3,), generator=g).tolist(),
+        torch.randint(0, 6, (spec.block_l * 2 + 1,), generator=g).tolist(),
+        [1] * (spec.block_l + 17),
+        torch.randint(0, 1000, (spec.block_l * 3 - 1,), generator=g).tolist(),
+    ]
+    last_toks = [11, 22, 33, 44]
+    # Simulate post_update where total_len == seq_lens_cpu_upper_bound + 1.
+    seq_lens_ub = [len(r) - 1 for r in rows]
+    expected = [
+        _reference_ngram(r, min_n, max_n, 4, lt) for r, lt in zip(rows, last_toks)
+    ]
+    actual = _propose(
+        spec, rows, last_sampled=last_toks, seq_lens_cpu_upper_bound=seq_lens_ub
+    )
+    assert actual == expected
+
+
+def test_large_context_multi_reduce_block_and_dynamic_grid_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """n_blocks > REDUCE_BLOCK (256) and exact block_l boundary with
+    seq_lens_cpu_upper_bound == total_len - 1 must find rightmost matches."""
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    # max_model_len=70000 -> block_l=256, n_blocks=274 > reduce_block=256.
+    spec = _make_speculator(min_n=2, max_n=5, k=3, max_num_seqs=2, max_model_len=70000)
+    assert spec.n_blocks > spec.reduce_block
+
+    # Row 0: match ends at end_pos = 256 (first lane of block 1) with
+    # total_len = 259, seq_lens_cpu_upper_bound = 258 (active_blocks = 2).
+    row_short = [0] * 255 + [7, 8, 7, 8]
+    # Row 1: spans > 256 blocks (len = 65909) with match past block 256.
+    row_long = [1] * 65900 + [4, 5, 6, 77, 88, 99, 4, 5, 6]
+    rows = [row_short, row_long]
+    seq_lens_ub = [len(r) - 1 for r in rows]
+    expected = [_reference_ngram(r, 2, 5, 3, 12) for r in rows]
+    actual = _propose(
+        spec, rows, last_sampled=[12, 12], seq_lens_cpu_upper_bound=seq_lens_ub
+    )
+    assert actual == expected
+
+    # Verify zero GPU-CPU syncs on steady-state propose() with dynamic grid.
+    if current_platform.is_cuda():
+        torch.accelerator.synchronize()
+        idx_mapping = torch.tensor([0, 1], dtype=torch.int64, device=DEVICE)
+        input_batch = SimpleNamespace(
+            num_reqs=2,
+            idx_mapping=idx_mapping,
+            seq_lens_cpu_upper_bound=torch.tensor(seq_lens_ub, dtype=torch.int32),
+        )
+        num_sampled = torch.tensor([1, 1], dtype=torch.int32, device=DEVICE)
+        num_rejected = torch.zeros(2, dtype=torch.int32, device=DEVICE)
+        last_sampled = torch.full((2, 1), 12, dtype=torch.int64, device=DEVICE)
+        next_prefill = torch.zeros(2, dtype=torch.int32, device=DEVICE)
+        temp = torch.zeros(2, dtype=torch.float32, device=DEVICE)
+        seeds = torch.zeros(2, dtype=torch.int64, device=DEVICE)
+        empty = torch.empty(0, device=DEVICE)
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            drafts = spec.propose(
+                input_batch=input_batch,
+                attn_metadata=None,
+                slot_mappings=None,
+                last_hidden_states=empty,
+                aux_hidden_states=None,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                last_sampled=last_sampled,
+                next_prefill_tokens=next_prefill,
+                temperature=temp,
+                seeds=seeds,
+                dp_sync_state=None,
+            )
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        torch.accelerator.synchronize()
+        assert drafts.cpu().tolist() == expected
