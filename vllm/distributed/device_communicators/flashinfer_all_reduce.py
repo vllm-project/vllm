@@ -193,6 +193,16 @@ def _resolve_fi_ar_backend(group: ProcessGroup) -> tuple[str | None, bool]:
     """
     backend = envs.VLLM_FLASHINFER_ALLREDUCE_BACKEND
     if backend != "auto":
+        if backend == "trtllm" and _node_count(group) > 1:
+            # trtllm does not support multi-node allreduce. Disable
+            # FlashInfer-AR so callers fall back to NCCL instead of raising
+            # late on the first all_reduce / compile, matching the "auto"
+            # path for unsupported topologies.
+            logger.warning_once(
+                "FlashInfer allreduce is disabled: the 'trtllm' backend does "
+                "not support multi-node allreduce. Falling back to NCCL."
+            )
+            return None, False
         logger.debug_once("Using flashinfer allreduce backend: %s", backend)
         return backend, False
 
