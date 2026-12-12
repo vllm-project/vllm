@@ -2796,13 +2796,13 @@ def test_engram_draft_config_validates_target(monkeypatch, target_has_ple, expli
 
 
 @pytest.mark.parametrize(
-    ("architecture", "layer_field", "rocm", "expect_error"),
+    ("architecture", "layer_field", "cpu", "expect_error"),
     [
         pytest.param(
             "DeepseekV41ForCausalLM", "engram_layer_ids", False, True, id="deepseek"
         ),
         pytest.param(
-            "Qwen4ExpForCausalLM", "ple_layer_ids", True, True, id="qwen4exp_rocm"
+            "Qwen4ExpForCausalLM", "ple_layer_ids", True, True, id="qwen4exp_cpu"
         ),
         pytest.param(
             "Qwen4ExpForCausalLM", "ple_layer_ids", False, False, id="qwen4exp_cuda"
@@ -2810,9 +2810,9 @@ def test_engram_draft_config_validates_target(monkeypatch, target_has_ple, expli
     ],
 )
 def test_engram_disk_offload_requires_cuda_qwen4exp(
-    monkeypatch, architecture, layer_field, rocm, expect_error
+    monkeypatch, architecture, layer_field, cpu, expect_error
 ):
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: not rocm)
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: not cpu)
     monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
     model = cast(
         ModelConfig,
