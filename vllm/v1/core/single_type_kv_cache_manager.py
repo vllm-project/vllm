@@ -2918,12 +2918,17 @@ class MambaManager(SingleTypeKVCacheManager):
                 # reasoning at a new user message makes that turn diverge right
                 # after the chain's first prompt.
                 base = self._chain_base(request, own)
-                if base is not None and (
-                    cached := self.block_pool.get_cached_block(
-                        base, [self.kv_cache_group_id]
-                    )
-                ):
-                    self.block_pool.refresh_blocks(cached)
+                # Also keep the request's own prompt state, for a next request
+                # that drops or rewrites only this output. The base is
+                # refreshed last, so it is evicted last.
+                fallback = own if own is not None else self._req_hit.get(rid)
+                for state in dict.fromkeys((fallback, base)):
+                    if state is not None and (
+                        cached := self.block_pool.get_cached_block(
+                            state, [self.kv_cache_group_id]
+                        )
+                    ):
+                        self.block_pool.refresh_blocks(cached)
             blocks = self.req_to_blocks.get(rid, [])
             idx = self._decode_resume_block_idx(
                 rid,

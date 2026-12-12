@@ -7879,6 +7879,42 @@ def test_mamba_refresh_stripped_turn_starts_new_chain():
     assert _free_position(manager, first, 32) < _free_position(manager, other, 32)
 
 
+def test_mamba_refresh_keeps_own_prompt_state_inside_chain():
+    """Inside a chain of continuations, a finished request refreshes its own
+    prompt state as well as the chain base, for a next request that drops or
+    rewrites only its output. The base is refreshed last."""
+    manager = _make_chain_base_manager()
+    first = make_request("r1", [1] * 40, 16, sha256)
+    assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
+    second = make_request("r2", list(first.all_token_ids) + [2] * 16, 16, sha256)
+    other = make_request("o", [9] * 40, 16, sha256)
+    blocks, hit, junction = manager.get_computed_blocks(second)
+    assert hit == 64
+    second.shared_prefix_boundary = junction
+    prefix_hit: tuple = (hit, blocks)
+    done = hit
+    for second_end, other_end in ((80, 32), (88, 40)):
+        manager.new_step_starts()
+        assert manager.allocate_slots(second, second_end - done, *prefix_hit)
+        prefix_hit = ()
+        second.num_computed_tokens = done = second_end
+        assert manager.allocate_slots(other, other_end - other.num_computed_tokens)
+        other.num_computed_tokens = other_end
+    # Decoding frees the prompt states early.
+    for token in range(32):
+        manager.new_step_starts()
+        for req in (second, other):
+            req.append_output_token_ids(100 + token)
+            assert manager.allocate_slots(req, 1)
+            req.num_computed_tokens += 1
+    for req in (other, second):
+        req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        manager.free(req)
+
+    assert _free_position(manager, second, 80) > _free_position(manager, other, 64)
+    assert _free_position(manager, first, 32) > _free_position(manager, second, 80)
+
+
 def test_mamba_deprioritize_keeps_shared_prefix_junction():
     """Shared-prefix junction states keep normal LRU order even when multiple
     later turns advance past them."""
