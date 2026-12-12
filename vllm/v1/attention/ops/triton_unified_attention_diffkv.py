@@ -311,7 +311,7 @@ def kernel_unified_attention_diffkv(
             NUM_SEGMENTS_PER_SEQ,
         )
     else:
-        acc = acc / L[:, None]
+        acc = tl.where(L[:, None] > 0.0, acc / tl.where(L > 0.0, L, 1.0)[:, None], 0.0)
         output_offset = (
             query_offset_0[:, None] * output_stride_0
             + query_offset_1[:, None] * output_stride_1
@@ -355,6 +355,8 @@ def kernel_reduce_segments_diffkv(
         query_start_len_ptr, query_token_idx, num_seqs, BLOCK_Q, False
     )
     seq_len = tl.load(seq_lens_ptr + seq_idx)
+    if seq_len <= 0:
+        return
 
     tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
     act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
@@ -371,12 +373,22 @@ def kernel_reduce_segments_diffkv(
         + tl.arange(0, NUM_SEGMENTS_PER_SEQ)
     )
     segm_max = tl.load(segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf"))
-    overall_max = tl.max(segm_max)
-    # Graph-capture dummy lengths can leave a query with no causal keys.
-    overall_max = tl.where(overall_max > float("-inf"), overall_max, 0.0)
-
     segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
-    segm_expsum = segm_expsum * tl.exp(segm_max - overall_max)
+    # Empty segments must not set the maximum. Unvisited segments retain
+    # the M=-inf,L=1 initial state.
+    valid_segment = (
+        segm_mask
+        & (segm_expsum > 0.0)
+        & (segm_expsum < float("inf"))
+        & (segm_max > float("-inf"))
+        & (segm_max < float("inf"))
+    )
+    segm_max = tl.where(valid_segment, segm_max, float("-inf"))
+    overall_max = tl.max(segm_max)
+    safe_overall_max = tl.where(overall_max > float("-inf"), overall_max, 0.0)
+
+    segment_scale = tl.where(valid_segment, tl.exp(segm_max - safe_overall_max), 0.0)
+    segm_expsum = tl.where(valid_segment, segm_expsum, 0.0) * segment_scale
     overall_expsum = tl.sum(segm_expsum)
 
     segm_output_offset = (
@@ -388,12 +400,13 @@ def kernel_reduce_segments_diffkv(
     )
     segm_output = tl.load(
         segm_output_ptr + segm_output_offset,
-        mask=segm_mask[:, None] & dim_mask[None, :],
+        mask=valid_segment[:, None] & dim_mask[None, :],
         other=0.0,
     )
-    segm_output *= tl.exp(segm_max - overall_max)[:, None]
+    segm_output *= segment_scale[:, None]
     acc_sum = tl.sum(segm_output, axis=0)
-    acc = tl.where(overall_expsum == 0.0, 0.0, acc_sum / overall_expsum)
+    safe_expsum = tl.where(overall_expsum > 0.0, overall_expsum, 1.0)
+    acc = tl.where(overall_expsum > 0.0, acc_sum / safe_expsum, 0.0)
 
     output_offset = (
         query_token_idx * output_stride_0
