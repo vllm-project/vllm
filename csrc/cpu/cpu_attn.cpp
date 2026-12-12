@@ -33,6 +33,13 @@ bool cpu_attn_has_isa(const std::string& isa) {
     return false;
 #endif
   }
+  if (isa == "sve") {
+#if defined(CPU_CAPABILITY_SVE256) || defined(CPU_CAPABILITY_SVE128)
+    return true;
+#else
+    return false;
+#endif
+  }
   return false;
 }
 
@@ -62,6 +69,8 @@ torch::Tensor get_scheduler_metadata(
     isa = cpu_attention::ISA::RVV;
   } else if (isa_hint == "vsx") {
     isa = cpu_attention::ISA::VSX;
+  } else if (isa_hint == "sve") {
+    isa = cpu_attention::ISA::SVE;
   } else {
     TORCH_CHECK(false, "Unsupported CPU attention ISA hint: " + isa_hint);
   }
@@ -160,6 +169,8 @@ void cpu_attn_reshape_and_cache(
       return cpu_attention::ISA::RVV;
     } else if (isa == "vsx") {
       return cpu_attention::ISA::VSX;
+    } else if (isa == "sve") {
+      return cpu_attention::ISA::SVE;
     } else {
       TORCH_CHECK(false, "Invalid ISA type: " + isa);
     }

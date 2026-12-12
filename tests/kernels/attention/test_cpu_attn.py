@@ -50,6 +50,8 @@ NUM_HEADS = [
 HEAD_SIZES = [96, 128, 512]
 HEAD_SIZES_VEC16 = [96, 80, 112, 128]
 QTYPES = [torch.bfloat16, torch.half, torch.float32]
+# SVE kernels are only built into the _C_SVE128/_C_SVE256 extensions.
+ARM_ISAS = ["neon", "sve"] if torch.ops._C.cpu_attn_has_isa("sve") else ["neon"]
 SLIDING_WINDOWS = [None, 256]
 NUM_BLOCKS = [
     1024,
@@ -755,7 +757,7 @@ def test_varlen_encoder_attention_vec(
 )
 @pytest.mark.parametrize("sliding_window", SLIDING_WINDOWS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
-@pytest.mark.parametrize("isa", ["neon"])
+@pytest.mark.parametrize("isa", ARM_ISAS)
 @pytest.mark.skipif(
     current_platform.get_cpu_architecture() != CpuArchEnum.ARM,
     reason="Not an Arm CPU.",
@@ -1176,7 +1178,7 @@ def test_varlen_with_paged_kv_normal_vec16(
 @pytest.mark.parametrize("num_blocks", NUM_BLOCKS)
 @pytest.mark.parametrize("use_alibi", [False])
 @pytest.mark.parametrize("use_sink", [False])
-@pytest.mark.parametrize("isa", ["neon"])
+@pytest.mark.parametrize("isa", ARM_ISAS)
 @pytest.mark.skipif(
     current_platform.get_cpu_architecture() != CpuArchEnum.ARM,
     reason="Not an Arm CPU.",
