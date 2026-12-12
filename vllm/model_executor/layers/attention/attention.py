@@ -759,6 +759,10 @@ class Attention(nn.Module, AttentionLayerBase):
                 page_size_padded=(
                     None if shared_page == sw_block_size * sw_per_token else shared_page
                 ),
+                # Preserve packing fields from the temporary customize_spec
+                # result so planners/allocators see packed C (not dense).
+                state_content_bytes=kv_cache_spec.state_content_bytes,
+                num_head_slots=kv_cache_spec.num_head_slots,
             )
             spec_config = vllm_config.speculative_config
             if (

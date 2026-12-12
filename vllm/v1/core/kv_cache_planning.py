@@ -279,10 +279,23 @@ def unify_kv_cache_spec_page_size(
                 new_spec = replace(layer_spec, page_size_padded=max_page_size)
         else:
             layer_page_size = layer_spec.page_size_bytes
+            new_spec = None
+            # Prefer scaling block_size when the page divides the max *and*
+            # the scaled spec actually publishes max_page_size. If the layer
+            # already has page_size_padded set, scaling block_size alone
+            # leaves page_size_bytes unchanged — fall through to pad.
             if max_page_size % layer_page_size == 0:
                 ratio = max_page_size // layer_page_size
-                new_spec = replace(layer_spec, block_size=layer_spec.block_size * ratio)
-            else:
+                candidate = replace(
+                    layer_spec, block_size=layer_spec.block_size * ratio
+                )
+                if candidate.page_size_bytes == max_page_size:
+                    new_spec = candidate
+            if new_spec is None:
+                # Non-MLA AttentionSpec layers are handled by the dedicated
+                # branch above (which pads); anything reaching here cannot
+                # be padded, so fail with the catchable error
+                # `get_kv_cache_groups` expects instead of the assert below.
                 raise NotImplementedError(
                     f"Layer {layer_name}: page size is not divisible by the "
                     "maximum page size and cannot be padded. Padding is only "
