@@ -5,18 +5,16 @@
 #endif
 
 int64_t get_device_attribute(int64_t attribute, int64_t device_id) {
-  // Return the cached value on subsequent calls
-  static int value = [=]() {
-    int device = static_cast<int>(device_id);
-    if (device < 0) {
-      CUDA_CHECK(cudaGetDevice(&device));
-    }
-    int value;
-    CUDA_CHECK(cudaDeviceGetAttribute(
-        &value, static_cast<cudaDeviceAttr>(attribute), device));
-    return static_cast<int>(value);
-  }();
-
+  // Query the driver directly on every call: cudaDeviceGetAttribute is a
+  // cheap metadata lookup, and caching the result in a single static would
+  // return stale values for all subsequent (attribute, device) pairs.
+  int device = static_cast<int>(device_id);
+  if (device < 0) {
+    CUDA_CHECK(cudaGetDevice(&device));
+  }
+  int value = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(
+      &value, static_cast<cudaDeviceAttr>(attribute), device));
   return value;
 }
 
