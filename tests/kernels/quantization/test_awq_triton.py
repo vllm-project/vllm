@@ -175,3 +175,38 @@ def test_gemm(N, K, M, splitK, group_size):
     torch.testing.assert_close(
         output_triton.cpu(), output_torch.cpu(), atol=1e-1, rtol=1e-1
     )
+
+
+def test_strided_operands():
+    """Non-contiguous operands give the same result as dense ones."""
+    set_random_seed(0)
+    int_max = torch.iinfo(torch.int32).max
+    input = torch.rand((4, 256), dtype=torch.float32, device=device)
+    qweight = torch.randint(0, int_max, (128, 8), dtype=torch.int32, device=device)
+    scales = torch.rand((4, 64), dtype=torch.float32, device=device)
+    qzeros = torch.randint(0, int_max, (4, 8), dtype=torch.int32, device=device)
+    strided = (input[:, :128], qweight[:, :4], scales[:, :32], qzeros[:, :4])
+    dense = tuple(t.contiguous() for t in strided)
+
+    torch.testing.assert_close(
+        awq_gemm_triton(*strided, 1), awq_gemm_triton(*dense, 1), atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        awq_dequantize_triton(*strided[1:]),
+        awq_dequantize_triton(*dense[1:]),
+        atol=0,
+        rtol=0,
+    )
+
+
+def test_tile_spanning_groups_is_rejected():
+    """A tile loads one row of scales and zeros, so it must fit in a group."""
+    qweight = torch.zeros((64, 4), dtype=torch.int32, device=device)
+    qzeros = torch.zeros((2, 4), dtype=torch.int32, device=device)
+    scales = torch.ones((2, 32), dtype=torch.float32, device=device)
+    input = torch.ones((1, 64), dtype=torch.float32, device=device)
+
+    with pytest.raises(AssertionError):
+        awq_dequantize_triton(qweight, scales, qzeros, block_size_y=64)
+    with pytest.raises(AssertionError):
+        awq_gemm_triton(input, qweight, scales, qzeros, 1, block_size_k=64)
