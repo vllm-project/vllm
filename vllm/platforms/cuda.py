@@ -650,7 +650,7 @@ class CudaPlatformBase(Platform):
                 max_decode_requests=max_num_seqs,
                 max_decode_tokens=8192,
             )
-        if self.is_device_capability_family(90):
+        if any(self.is_device_capability_family(f) for f in (90, 120)):
             return CUDAGraphCaptureDefaults(
                 max_prefill_tokens=512,
                 max_decode_requests=max_num_seqs,

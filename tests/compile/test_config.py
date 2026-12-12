@@ -697,9 +697,9 @@ def test_platform_capture_grid_cannot_exceed_its_limit(capture_platform_config):
         capture_platform_config(InvalidGridPlatform())
 
 
-@pytest.mark.parametrize("major", [9, 10])
+@pytest.mark.parametrize("major", [9, 10, 12])
 def test_split_capture_defaults_are_cuda_only(capture_platform_config, major):
-    """Capability 9 or 10 on ROCm must not select NVIDIA capture defaults."""
+    """Capability 9, 10 or 12 on ROCm must not select NVIDIA capture defaults."""
     from vllm.platforms.interface import DeviceCapability
 
     class SplitCapturePlatform(NativePlatform):
