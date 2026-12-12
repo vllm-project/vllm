@@ -640,6 +640,26 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         },
         marks=[pytest.mark.core_model],
     ),
+    "llava_onevision2": VitCudagraphTestConfig(
+        model="lmms-lab-encoder/LLaVA-OneVision-2-8B-Instruct",
+        modalities=["image"],
+        image_prompt=qwen_vl_chat_template(
+            "<|vision_start|><|image_pad|><|vision_end|>What is in this image?"
+        ),
+        max_model_len=8192,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [4096],
+        },
+        vllm_runner_kwargs={
+            "trust_remote_code": True,
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="LlavaOnevision2ForConditionalGeneration",
+            ),
+        },
+        marks=[pytest.mark.core_model],
+    ),
 }
 
 
@@ -1294,6 +1314,84 @@ def test_dots_ocr_vit_cudagraph_replay_and_threshold(
         )
     for token_budgets in results:
         assert token_budgets[-1] == 1024
+
+
+_LLAVA_ONEVISION2_REPLAY_CASES = [
+    ([[1, 16, 16]], 1, 0),
+    ([[1, 20, 20]], 1, 0),
+    ([[1, 32, 32]], 1, 0),
+    ([[1, 16, 16], [1, 20, 20]], 2, 0),
+    ([[1, 36, 36]], 0, 1),
+    ([[1, 16, 16], [1, 36, 36]], 0, 2),
+]
+
+
+def _check_llava_onevision2_replay_and_threshold(worker, cases):
+    import torch
+
+    from vllm.utils.torch_utils import set_random_seed
+
+    runner = worker.model_runner
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    model = runner.model
+    embeddings = model.visual.embeddings
+    set_random_seed(0)
+    with torch.inference_mode():
+        for grids, hits, misses in cases:
+            num_patches = sum(t * h * w for t, h, w in grids)
+            kwargs = {
+                "pixel_values": torch.randn(
+                    num_patches,
+                    embeddings.in_channels * embeddings.patch_size**2,
+                    device=runner.device,
+                    dtype=torch.bfloat16,
+                ),
+                "patch_positions": torch.randint(
+                    0, 64, (num_patches, 3), device=runner.device
+                ),
+                "image_grid_thw": torch.tensor(grids),
+            }
+            before = manager.get_cumulative_stats()
+            actual = manager.execute(kwargs)
+            after = manager.get_cumulative_stats()
+            assert after["graph_hits"] - before["graph_hits"] == hits, grids
+            assert after["graph_misses"] - before["graph_misses"] == misses, grids
+            expected = model.embed_multimodal(**kwargs)
+            assert [x.shape for x in actual] == [x.shape for x in expected], grids
+            actual_cat, expected_cat = torch.cat(actual), torch.cat(expected)
+            assert torch.isfinite(actual_cat).all(), grids
+            assert expected_cat.abs().max() > 0, grids
+            # Allow two bf16 ulps since replay runs padded GEMMs.
+            bound = 2 * expected_cat.abs().max().item() * 2**-7
+            diff = (actual_cat.float() - expected_cat.float()).abs().max().item()
+            assert diff <= bound, f"{grids}: max abs diff {diff} > {bound}"
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_llava_onevision2_vit_cudagraph_replay_and_threshold(vllm_runner, monkeypatch):
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config = MODEL_CONFIGS["llava_onevision2"]
+    with vllm_runner(
+        config.model,
+        dtype=config.dtype,
+        max_model_len=config.max_model_len,
+        max_num_seqs=config.max_num_seqs,
+        limit_mm_per_prompt={"image": 1},
+        compilation_config={
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [64, 256],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+        **config.vllm_runner_kwargs,
+    ) as vllm_model:
+        vllm_model.llm.collective_rpc(
+            partial(
+                _check_llava_onevision2_replay_and_threshold,
+                cases=_LLAVA_ONEVISION2_REPLAY_CASES,
+            )
+        )
 
 
 @pytest.mark.core_model

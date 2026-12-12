@@ -1136,6 +1136,31 @@ def run_llava_onevision(questions: list[str], modality: str) -> ModelRequestData
     )
 
 
+# LLaVA-OneVision-2
+def run_llava_onevision2(questions: list[str], modality: str) -> ModelRequestData:
+    assert modality in ["image", "video"]
+    pad = "<|image_pad|>" if modality == "image" else "<|video_pad|>"
+    prompts = [
+        (
+            f"<|im_start|>user\n<|vision_start|>{pad}<|vision_end|>"
+            f"{question}<|im_end|>\n<|im_start|>assistant\n"
+        )
+        for question in questions
+    ]
+
+    engine_args = EngineArgs(
+        model="lmms-lab-encoder/LLaVA-OneVision-2-8B-Instruct",
+        trust_remote_code=True,
+        max_model_len=8192,
+        limit_mm_per_prompt={modality: 1},
+    )
+
+    return ModelRequestData(
+        engine_args=engine_args,
+        prompts=prompts,
+    )
+
+
 # MiniCPM-V
 def run_minicpmv_base(questions: list[str], modality: str, model_name):
     assert modality in ["image", "video", "image+video"]
@@ -2144,6 +2169,7 @@ model_example_map = {
     "llava-next": run_llava_next,
     "llava-next-video": run_llava_next_video,
     "llava-onevision": run_llava_onevision,
+    "llava_onevision2": run_llava_onevision2,
     "minicpmo": run_minicpmo,
     "minicpmv": run_minicpmv,
     "mistral3": run_mistral3,
@@ -2182,6 +2208,7 @@ MODELS_NEED_VIDEO_METADATA = [
     "glm_ocr",
     "glm4_5v",
     "glm4_5v_fp8",
+    "llava_onevision2",
     "molmo2",
     "qwen2_5_vl",
     "qwen3_vl",
@@ -2214,6 +2241,7 @@ MODELS_SUPPORT_VIT_CUDA_GRAPH = [
     "minicpmv2_6_vl",
     "minicpmv4_vl",
     "phi4_siglip",
+    "llava_onevision2",
 ]
 
 
