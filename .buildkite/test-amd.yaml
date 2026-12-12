@@ -1600,6 +1600,7 @@ steps:
   - vllm/models/deepseek_v32
   - vllm/preload/
   - vllm/models/nemotron_h
+  - vllm/models/ergo/amd/
   - tests/model_executor
   - tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py
   - vllm/_aiter_ops.py
@@ -3161,6 +3162,9 @@ steps:
   - tests/models/test_muse_spark_rocm_fp8_dense.py
   - vllm/models/muse_spark/common/ops/fused_rmsnorm.py
   - vllm/models/muse_spark/common/layers.py
+  - vllm/models/ergo/
+  - tests/models/ergo/test_amd_moe.py
+  - tests/models/ergo/test_mega_moe.py
   commands:
   - pytest -v -s tests/distributed/test_context_parallel.py
   - pytest -v -s tests/v1/attention/test_rocm_mla_dcp_context.py
@@ -3178,6 +3182,7 @@ steps:
   - pytest -v -s tests/distributed/test_muse_spark_decode_moe.py
   - pytest -v -s tests/models/test_muse_spark_rocm_ulysses_sp.py -m 'distributed(num_gpus=2)'
   - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=2)'
+  - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'distributed(num_gpus=2)'
 
 - label: ":amd: (MI355) Distributed AgRs All2All"
   timeout_in_minutes: 30
@@ -5035,6 +5040,8 @@ steps:
   - tests/models/test_deepseek_v4_vl.py
   - tests/models/test_muse_spark_fp32_rope.py
   - tests/models/test_utils.py
+  - tests/models/ergo/test_amd_moe.py
+  - tests/models/ergo/test_mega_moe.py
   commands:
   - >-
     pytest -v -s
@@ -5047,6 +5054,7 @@ steps:
     tests/models/test_utils.py::test_merge_multimodal_embeddings_no_sync
   - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'not distributed'
   - pytest -v -s tests/models/test_vision.py::test_simple_mrope_vision_model_spatial_merge
+  - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
 
 # A monokernel launch keeps one workgroup on each of the 256 CUs, so this needs a
 # whole GPU.
@@ -5135,6 +5143,7 @@ steps:
   - tests/models/registry.py
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
+  - vllm/models/ergo/
   optional: true
   commands:
   - pytest -v -s tests/models/test_initialization.py -k 'not test_can_initialize_small_subset' --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
