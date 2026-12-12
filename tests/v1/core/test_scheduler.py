@@ -11078,7 +11078,7 @@ def test_cpu_encoder_input_updates_resume_and_abort(async_scheduling):
 
 @pytest.mark.parametrize("prefix_hit", [False, True])
 def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
-    """A connector failure rewinds a running request and requires its pixels again."""
+    """A sync KV load failure preempts the request and resends its pixels."""
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         enable_prefix_caching=prefix_hit,

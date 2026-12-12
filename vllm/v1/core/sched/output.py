@@ -258,10 +258,9 @@ class KVConnectorBlockState:
 
 @dataclass
 class SchedulerOutput:
-    # list of requests installed or reinstalled on workers for this step:
-    # requests scheduled for the first time, preempted requests resumed after
-    # re-admission, or RUNNING requests rolled back by a sync KV load failure
-    # whose workers need updated state while keeping their blocks.
+    # list of requests installed or reinstalled on workers for this step (initial
+    # admission, preempted requests resumed after re-admission, or streaming
+    # requests receiving a new turn).
     # We cache the request's data in each worker process, so that we don't
     # need to re-send it every scheduling step.
     scheduled_new_reqs: list[NewRequestData]
@@ -295,7 +294,7 @@ class SchedulerOutput:
 
     # Request-local CPU payload updates: None releases a consumed input.
     # GPU embeddings and the feature's identifier/placeholder metadata are
-    # unaffected. (Sync KV-load rollbacks re-send inputs via scheduled_new_reqs.)
+    # unaffected.
     encoder_input_updates: dict[str, dict[int, "MultiModalKwargsItem | None"]] = field(
         default_factory=dict
     )

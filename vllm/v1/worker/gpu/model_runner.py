@@ -1319,9 +1319,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
 
-            # A request re-sent in full (a streaming input update, or a rollback
-            # after a KV load failure) already exists. Remove old state so it
-            # can be cleanly re-added below.
+            # Streaming input update: request already exists from a prior
+            # chunk. Remove old state so it can be cleanly re-added below
+            # with the updated prompt_token_ids and mm_features.
             self._remove_request(req_id)
 
             prompt_len = new_req_data.prompt_len
