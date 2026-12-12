@@ -5,6 +5,7 @@ import json
 from io import BytesIO
 
 import httpx
+import numpy as np
 import openai
 import pybase64 as base64
 import pytest
@@ -198,6 +199,38 @@ async def test_rejects_oversized_image_data_url(client: openai.AsyncOpenAI):
             max_completion_tokens=1,
             temperature=0.0,
         )
+
+
+@pytest.mark.asyncio
+async def test_16_bit_grayscale_image_matches_8_bit(
+    client: openai.AsyncOpenAI, local_asset_server
+):
+    """A 16-bit grayscale PNG must reach the model as its 8-bit equivalent."""
+    gray = local_asset_server.get_image_asset(TEST_IMAGE_ASSETS[0]).convert("L")
+    gray = gray.resize((336, 224))
+    # x * 257 maps each 8-bit level onto the full 16-bit range.
+    gray16 = Image.fromarray(np.asarray(gray).astype(np.uint16) * 257)
+
+    async def first_token_logprobs(image: Image.Image):
+        buffer = BytesIO()
+        image.save(buffer, format="PNG")
+        url = f"data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode()}"
+        completion = await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=dummy_messages_from_image_url(url),
+            max_completion_tokens=1,
+            temperature=0.0,
+            logprobs=True,
+            top_logprobs=5,
+        )
+        return completion.choices[0].logprobs.content[0].top_logprobs
+
+    expected = await first_token_logprobs(gray)
+    actual = await first_token_logprobs(gray16)
+    assert [p.token for p in actual] == [p.token for p in expected]
+    assert [p.logprob for p in actual] == pytest.approx(
+        [p.logprob for p in expected], abs=1e-3
+    )
 
 
 @pytest_asyncio.fixture
