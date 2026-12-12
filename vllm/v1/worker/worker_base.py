@@ -129,6 +129,19 @@ class WorkerBase:
     ) -> None:
         """Assign the KV cache layout and CP interleave size resolved by the core."""
         record_kv_cache_layout(self.vllm_config.cache_config, kv_cache_layout)
+        # Speculative drafters (e.g. DFlash/DSpark/EAGLE with a separate draft
+        # kv_cache_dtype) construct a detached CacheConfig copy when loading
+        # draft layers. Propagate the resolved layout to every layer/impl's
+        # CacheConfig so backends such as FlashInfer never see an unresolved
+        # kv_cache_layout=None during memory profiling or execution.
+        seen_cache_configs = {id(self.vllm_config.cache_config)}
+        forward_ctx = self.vllm_config.compilation_config.static_forward_context
+        for layer in forward_ctx.values():
+            for owner in (layer, getattr(layer, "impl", None)):
+                cfg = getattr(owner, "cache_config", None)
+                if cfg is not None and id(cfg) not in seen_cache_configs:
+                    seen_cache_configs.add(id(cfg))
+                    record_kv_cache_layout(cfg, kv_cache_layout)
         self.vllm_config.parallel_config.cp_kv_cache_interleave_size = (
             cp_kv_cache_interleave_size
         )

@@ -2,14 +2,47 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch.nn as nn
 
-from vllm.config import VllmConfig, replace
+from vllm.config import ModelConfig, VllmConfig, replace
+from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.platforms import current_platform
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
     _should_share,
     get_target_lm_head,
     maybe_share_target_embed,
 )
+
+logger = init_logger(__name__)
+
+
+def resolve_sm100_dflash_attention_backend(
+    draft_model_config: ModelConfig,
+    draft_backend: AttentionBackendEnum | None,
+) -> AttentionBackendEnum | None:
+    """Default non-MLA DFlash/DSpark drafters on SM100 (Blackwell) to FA4.
+
+    On Blackwell (SM100), non-MLA Qwen3 DFlash/DSpark drafters with causal
+    attention otherwise auto-select FlashInfer when no backend override is set.
+    Prefer FLASH_ATTN (FA4) when supported while respecting any explicit
+    speculative_config.attention_backend override.
+    """
+    if draft_backend is not None:
+        return draft_backend
+    if (
+        not draft_model_config.use_mla
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+    ):
+        from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
+
+        if is_fa_version_supported(4):
+            logger.info_once(
+                "Defaulting non-MLA DFlash/DSpark drafter on SM100 to FLASH_ATTN (FA4)."
+            )
+            return AttentionBackendEnum.FLASH_ATTN
+    return None
 
 
 def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
@@ -21,6 +54,9 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     draft_model_config = speculative_config.draft_model_config
+    draft_attention_backend = resolve_sm100_dflash_attention_backend(
+        draft_model_config, speculative_config.attention_backend
+    )
     # Select an attention backend that supports the drafter's attention: mixing
     # a non-causal layer onto a causal-only backend would fail.
     draft_vllm_config = replace(
@@ -28,7 +64,7 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         attention_config=replace(
             vllm_config.attention_config,
             use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
-            backend=speculative_config.attention_backend,
+            backend=draft_attention_backend,
         ),
         cache_config=(
             replace(
