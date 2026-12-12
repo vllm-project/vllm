@@ -253,7 +253,9 @@ _maybe_promote_torch_hip_runtime()
 def is_aiter_found_and_supported() -> bool:
     """Check if AITER library is available and platform supports it.
 
-    Checks: platform (ROCm), device arch is CDNA 3 or better, and library existence.
+    Checks: platform (ROCm), device arch is CDNA 3 or better or RDNA (gfx11 +
+    gfx12), and library existence. RDNA has only aiter's Triton kernels (no CK
+    build), so callers that need more also check `not on_rdna()`.
     Does NOT check environment variables - that's handled by rocm_aiter_ops.is_enabled().
 
     This function determines if aiter CAN be used, not if it SHOULD be used.
@@ -267,19 +269,18 @@ def is_aiter_found_and_supported() -> bool:
     VLLM_ROCM_USE_AITER=0, while preventing unwanted JIT warnings for auto-discovery.
     """
     if current_platform.is_rocm() and IS_AITER_FOUND:
-        from vllm.platforms.rocm import get_cdna_version
+        from vllm.platforms.rocm import get_cdna_version, on_rdna
 
-        return get_cdna_version() > 2
+        return get_cdna_version() > 2 or on_rdna()
     return False
 
 
-def is_aiter_found_and_supported_on_rdna() -> bool:
-    """RDNA (gfx11 + gfx12) analog of `is_aiter_found_and_supported()`."""
-    if current_platform.is_rocm() and IS_AITER_FOUND:
-        from vllm.platforms.rocm import on_rdna
+def _on_rdna() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_rdna
 
-        return on_rdna()
-    return False
+    return on_rdna()
 
 
 def _triton_gemm_config_is_tuned(
@@ -335,7 +336,7 @@ def if_aiter_supported(func: Callable) -> Callable:
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
-        if is_aiter_found_and_supported():
+        if is_aiter_found_and_supported() and not _on_rdna():
             return func(*args, **kwargs)
 
         return None
@@ -3228,6 +3229,7 @@ class rocm_aiter_ops:
         return (
             cls._AITER_ENABLED
             and is_aiter_found_and_supported()
+            and not _on_rdna()
             and cls._gdn_flydsl_prefill_kernels_importable()
         )
 
@@ -3618,9 +3620,7 @@ class rocm_aiter_ops:
     def register_ops_once() -> None:
         global _OPS_REGISTERED
 
-        if not (
-            is_aiter_found_and_supported() or is_aiter_found_and_supported_on_rdna()
-        ):
+        if not is_aiter_found_and_supported():
             if not current_platform.is_rocm():
                 return
 

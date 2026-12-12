@@ -85,18 +85,13 @@ except ImportError:
     BACKENDS_TO_TEST.remove(AttentionBackendEnum.FLASHINFER)
 
 if current_platform.is_rocm():
-    from vllm._aiter_ops import (
-        is_aiter_found_and_supported,
-        is_aiter_found_and_supported_on_rdna,
-    )
+    from vllm._aiter_ops import is_aiter_found_and_supported
+    from vllm.platforms.rocm import on_rdna
 
     if is_aiter_found_and_supported():
-        BACKENDS_TO_TEST += [
-            AttentionBackendEnum.ROCM_AITER_FA,
-            AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
-        ]
-    elif is_aiter_found_and_supported_on_rdna():
         # RDNA has aiter's Triton kernels but no CK build, so no ROCM_AITER_FA.
+        if not on_rdna():
+            BACKENDS_TO_TEST.append(AttentionBackendEnum.ROCM_AITER_FA)
         BACKENDS_TO_TEST.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
 
 
@@ -2616,10 +2611,9 @@ def test_rocm_aiter_fa_unordered_batch(
     batch_spec: BatchSpec,
 ):
     """A request with context may follow one without it and must still read it."""
-    from vllm._aiter_ops import is_aiter_found_and_supported
     from vllm.v1.attention.backends import rocm_aiter_fa
 
-    if not is_aiter_found_and_supported():
+    if AttentionBackendEnum.ROCM_AITER_FA not in BACKENDS_TO_TEST:
         pytest.skip("AITER is required")
 
     # Chunk the context so shorter contexts run out before the last chunk.
@@ -2648,9 +2642,7 @@ def test_rocm_aiter_fa_unquantized_cache_ignores_kv_scales(
     default_vllm_config,
 ):
     """Stale scale tensors must not affect an unquantized KV cache."""
-    from vllm._aiter_ops import is_aiter_found_and_supported
-
-    if not is_aiter_found_and_supported():
+    if AttentionBackendEnum.ROCM_AITER_FA not in BACKENDS_TO_TEST:
         pytest.skip("AITER is required")
 
     def sliding_window_mask_mod(

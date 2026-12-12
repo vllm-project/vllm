@@ -28,8 +28,17 @@ def _has_tilelang_mhc() -> bool:
     return False
 
 
+def _has_aiter_mhc() -> bool:
+    if not is_aiter_found_and_supported():
+        return False
+    from vllm.platforms.rocm import on_rdna
+
+    # RDNA has only AITER's Triton kernels.
+    return not on_rdna()
+
+
 HAS_TILELANG_MHC = _has_tilelang_mhc()
-HAS_AITER_MHC = is_aiter_found_and_supported()
+HAS_AITER_MHC = _has_aiter_mhc()
 
 
 @cache

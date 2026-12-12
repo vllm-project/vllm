@@ -548,7 +548,7 @@ def _get_backend_priorities(
         backends.append(AttentionBackendEnum.ROCM_ATTN)
     if rocm_aiter_ops.is_mha_enabled():
         backends.append(AttentionBackendEnum.ROCM_AITER_FA)
-    if is_aiter_found_and_supported():
+    if is_aiter_found_and_supported() and not on_rdna():
         backends.append(AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
     if rocm_aiter_ops.is_rdna_aiter_enabled():
         if on_rdna4():
