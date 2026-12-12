@@ -30,8 +30,9 @@ enum Backend {
     },
     Fastokens(Box<FastokensTokenizer>),
     /// Fastokens tokenizer whose decoder is pure GPT-2 byte-level, so we can
-    /// bypass `Decoder::decode`'s `Vec<String>`/`join("")` assembly.
-    FastokensByteLevel(Box<FastokensTokenizer>),
+    /// bypass `Decoder::decode`'s `Vec<String>`/`join("")` assembly and decode
+    /// from the bytes of each token ID, computed once at load.
+    FastokensByteLevel(Box<FastokensTokenizer>, Box<[Box<[u8]>]>),
 }
 
 /// True if `dec` is effectively a single `ByteLevel` stage — one `ByteLevel`
@@ -52,17 +53,22 @@ fn is_byte_level_only(dec: &FastokensDecoder) -> bool {
 
 fn decode_fastokens_byte_level(
     t: &FastokensTokenizer,
+    token_bytes: &[Box<[u8]>],
     token_ids: &[u32],
     skip_special_tokens: bool,
 ) -> Result<String> {
-    let tokens: Vec<&str> = token_ids
-        .iter()
-        .filter(|&&id| !(skip_special_tokens && t.is_special_token(id)))
-        // Match HF and fastokens: model vocabularies may contain undefined
-        // tokenizer IDs, which contribute no decoded text.
-        .filter_map(|&id| t.id_to_token(id))
-        .collect();
-    Ok(decode_byte_level(tokens))
+    let mut bytes = Vec::with_capacity(token_ids.len() * 4);
+    for &id in token_ids {
+        if skip_special_tokens && t.is_special_token(id) {
+            continue;
+        }
+        match token_bytes.get(id as usize) {
+            Some(token) => bytes.extend_from_slice(token),
+            None => bytes.extend(decode_byte_level(t.id_to_token(id))),
+        }
+    }
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// Run `tokenizer`'s encode pipeline with `added_vocabulary` in place of its
@@ -200,7 +206,14 @@ impl HuggingFaceTokenizer {
                 .filter(|(token, _)| tokenizer.model().token_to_id(token).is_none())
                 .count();
         let backend = if byte_level {
-            Backend::FastokensByteLevel(Box::new(tokenizer))
+            // fastokens rejects non-contiguous model vocabularies, so this covers
+            // every defined ID; decoding looks up any ID past it in the vocabulary.
+            let id_bound = (tokenizer.model().vocab_size() as u32)
+                .max(added_vocab.last().map_or(0, |(_, id)| id + 1));
+            let token_bytes = (0..id_bound)
+                .map(|id| decode_byte_level(tokenizer.id_to_token(id)).into())
+                .collect();
+            Backend::FastokensByteLevel(Box::new(tokenizer), token_bytes)
         } else {
             Backend::Fastokens(Box::new(tokenizer))
         };
@@ -288,7 +301,7 @@ impl Tokenizer for HuggingFaceTokenizer {
                 };
                 ids.map_err(|error| backend!("encoding failed: {}", error.as_report()))
             }
-            Backend::Fastokens(t) | Backend::FastokensByteLevel(t) => {
+            Backend::Fastokens(t) | Backend::FastokensByteLevel(t, _) => {
                 let policy = match added_tokens {
                     AddedTokens::All => AddedTokenPolicy::All,
                     AddedTokens::NonSpecial => AddedTokenPolicy::SkipSpecial,
@@ -308,8 +321,8 @@ impl Tokenizer for HuggingFaceTokenizer {
             Backend::Fastokens(t) => t
                 .decode(token_ids, skip_special_tokens)
                 .map_err(|error| backend!("decoding failed: {}", error.as_report())),
-            Backend::FastokensByteLevel(t) => {
-                decode_fastokens_byte_level(t, token_ids, skip_special_tokens)
+            Backend::FastokensByteLevel(t, token_bytes) => {
+                decode_fastokens_byte_level(t, token_bytes, token_ids, skip_special_tokens)
             }
         }
     }
@@ -328,7 +341,7 @@ impl Tokenizer for HuggingFaceTokenizer {
     fn token_to_id(&self, token: &str) -> Option<u32> {
         match &self.backend {
             Backend::Hf { tokenizer: t, .. } => t.token_to_id(token),
-            Backend::Fastokens(t) | Backend::FastokensByteLevel(t) => t.token_to_id(token),
+            Backend::Fastokens(t) | Backend::FastokensByteLevel(t, _) => t.token_to_id(token),
         }
     }
 
@@ -339,7 +352,7 @@ impl Tokenizer for HuggingFaceTokenizer {
     fn id_to_token(&self, id: u32) -> Option<String> {
         match &self.backend {
             Backend::Hf { tokenizer: t, .. } => t.id_to_token(id),
-            Backend::Fastokens(t) | Backend::FastokensByteLevel(t) => {
+            Backend::Fastokens(t) | Backend::FastokensByteLevel(t, _) => {
                 t.id_to_token(id).map(ToOwned::to_owned)
             }
         }
@@ -649,7 +662,7 @@ mod tests {
         let fastokens = HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
         assert!(matches!(
             fastokens.backend,
-            super::Backend::FastokensByteLevel(_)
+            super::Backend::FastokensByteLevel(..)
         ));
         let hf = HuggingFaceTokenizer::new_hf(&path).expect("load hf wrapper");
         for wrapper in [fastokens, hf] {
@@ -794,7 +807,7 @@ mod tests {
             .expect("load wrapper with fastokens backend");
         assert!(matches!(
             wrapper.backend,
-            super::Backend::Fastokens(_) | super::Backend::FastokensByteLevel(_),
+            super::Backend::Fastokens(_) | super::Backend::FastokensByteLevel(..),
         ));
         let special_id = wrapper.token_to_id("<|im_end|>").expect("resolve added special token id");
         assert!(wrapper.is_special_id(special_id));
@@ -898,6 +911,7 @@ mod tests {
     #[test]
     fn fast_byte_level_matches_fastokens_decode() {
         let t = tiny_byte_level_bpe();
+        let wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe());
         let cases: &[&[u32]] = &[
             &[],
             &[1, 2, 3, 3, 4],                   // "Hello"
@@ -908,21 +922,36 @@ mod tests {
         for ids in cases {
             for &skip in &[false, true] {
                 let expected = t.decode(ids, skip).expect("fastokens decode");
-                let got =
-                    super::decode_fastokens_byte_level(&t, ids, skip).expect("fast-path decode");
+                let got = wrapper.decode(ids, skip).expect("fast-path decode");
                 assert_eq!(got, expected, "ids={ids:?} skip={skip}");
             }
         }
     }
 
     #[test]
-    fn fast_byte_level_skips_undefined_ids() {
+    fn fast_byte_level_decodes_ids_past_the_byte_table() {
         let t = tiny_byte_level_bpe();
+        let mut wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe());
+        let super::Backend::FastokensByteLevel(_, token_bytes) = &mut wrapper.backend else {
+            panic!("expected the byte-level backend");
+        };
+        *token_bytes = Box::default();
+        let ids = [0, 1, 2, 3, 3, 4, 10, 999];
+        for skip in [false, true] {
+            assert_eq!(
+                wrapper.decode(&ids, skip).expect("fallback decode"),
+                t.decode(&ids, skip).expect("fastokens decode"),
+                "skip={skip}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_byte_level_skips_undefined_ids() {
+        let wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe());
         assert_eq!(
-            super::decode_fastokens_byte_level(&t, &[1, 2, 999, 3, 3, 4], false)
-                .expect("with the id"),
-            super::decode_fastokens_byte_level(&t, &[1, 2, 3, 3, 4], false)
-                .expect("without the id")
+            wrapper.decode(&[1, 2, 999, 3, 3, 4], false).expect("with the id"),
+            wrapper.decode(&[1, 2, 3, 3, 4], false).expect("without the id")
         );
     }
 
@@ -931,7 +960,7 @@ mod tests {
         let wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe());
         assert!(matches!(
             wrapper.backend,
-            super::Backend::FastokensByteLevel(_)
+            super::Backend::FastokensByteLevel(..)
         ));
 
         let mut stream = wrapper.create_decode_stream(&[], false, 0);

@@ -42,9 +42,9 @@ const fn nice_offset(b: u8) -> u32 {
     n
 }
 
-/// Decode byte-level encoded token strings into a single UTF-8 string,
+/// Decode byte-level encoded token strings into the bytes they encode,
 /// matching the HuggingFace `tokenizers` `ByteLevel` decoder.
-pub fn decode_byte_level<'a, I: IntoIterator<Item = &'a str>>(tokens: I) -> String {
+pub fn decode_byte_level<'a, I: IntoIterator<Item = &'a str>>(tokens: I) -> Vec<u8> {
     let iter = tokens.into_iter();
     let (lower, _) = iter.size_hint();
     let mut bytes: Vec<u8> = Vec::with_capacity(lower.saturating_mul(4));
@@ -63,12 +63,16 @@ pub fn decode_byte_level<'a, I: IntoIterator<Item = &'a str>>(tokens: I) -> Stri
             }
         }
     }
-    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    bytes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_byte_level<'a>(tokens: impl IntoIterator<Item = &'a str>) -> String {
+        String::from_utf8_lossy(&super::decode_byte_level(tokens)).into_owned()
+    }
 
     fn build_byte_to_char_ref() -> [char; 256] {
         let mut table = ['\0'; 256];
