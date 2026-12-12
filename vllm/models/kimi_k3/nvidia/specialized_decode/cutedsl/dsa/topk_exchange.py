@@ -162,9 +162,9 @@ def load_ll_half(pointer):
     return code, "=r,=r,l,~{memory}", (pointer,), (Uint32, Uint32)
 
 
-def ll_load(address):
+def ll_load(address, ll64):
     """(word, epoch) of the LL half at `address`."""
-    if LL64:
+    if ll64:
         return load_ll_half(address)
     return load_words(address, count=2, volatile=True)
 
@@ -180,9 +180,9 @@ def load_ll_pair(pointer):
     return code, "=r,=r,=r,=r,l,~{memory}", (pointer,), (Uint32,) * 4
 
 
-def ll_load_pair(address):
+def ll_load_pair(address, ll64):
     """(w0, epoch, w1, epoch) of the LL store at `address`."""
-    if LL64:
+    if ll64:
         return load_ll_pair(address)
     return load_words(address, count=4, volatile=True)
 
@@ -220,9 +220,9 @@ def lanes_below(x: Int32) -> Uint32:
 
 
 @cute.jit
-def ll_push(dst: Int64, w0, w1, epoch: Uint32):
+def ll_push(dst: Int64, w0, w1, epoch: Uint32, ll64: cutlass.Constexpr[bool]):
     """One LL store: words `w0`, `w1` tagged with `epoch`."""
-    if cutlass.const_expr(LL64):
+    if cutlass.const_expr(ll64):
         store_ll_pairs(dst, w0, w1, epoch)
     else:
         store_words(dst, (Uint32(w0), epoch, Uint32(w1), epoch), scope="sys")
@@ -298,6 +298,7 @@ def build_merge(
         and packed_row_words(topk) >= TABLE_CAP + (1 << TIE_LOW_BITS)
         and not emit_ids
     )
+    ll64 = LL64  # Capture the instruction choice in the compiled closure.
     n, tb = local_topk, TB
     settle_all_pairs = bool(digits and settle_all)
     num_bins, num_warps = stock._NUM_BINS, TB // _WARP
@@ -317,11 +318,11 @@ def build_merge(
     @cute.jit
     def ll_word(address: Int64, epoch: Uint32) -> Uint32:
         """The word of the LL half at `address` once its tag is `epoch`."""
-        word, tag = ll_load(address)
+        word, tag = ll_load(address, ll64)
         if tag != epoch:
             start = stock._globaltimer()
             while tag != epoch:  # no back-off: it measured slower (GB300 DCP8)
-                word, tag = ll_load(address)
+                word, tag = ll_load(address, ll64)
                 if stock._globaltimer() - start > Int64(stock._SPIN_TIMEOUT_NS):
                     cute.printf("DCP top-k exchange timeout epoch=%d\n", epoch)
                     stock._trap()
@@ -335,7 +336,7 @@ def build_merge(
         if bad != Uint32(0):
             start = stock._globaltimer()
             while bad != Uint32(0):
-                w0, e0, w1, e1 = ll_load_pair(address)
+                w0, e0, w1, e1 = ll_load_pair(address, ll64)
                 bad = (e0 ^ epoch) | (e1 ^ epoch)
                 if stock._globaltimer() - start > Int64(stock._SPIN_TIMEOUT_NS):
                     cute.printf("DCP top-k exchange timeout epoch=%d\n", epoch)
@@ -358,7 +359,7 @@ def build_merge(
                     address = plane_address
                     if cutlass.const_expr(m < groups):
                         address = base + Int64(lane + Int32(32 * m)) * 16
-                    w0, e0, w1, e1 = ll_load_pair(address)
+                    w0, e0, w1, e1 = ll_load_pair(address, ll64)
                     pv[m, 0] = w0
                     pv[m, 1] = e0
                     pv[m, 2] = w1
@@ -834,12 +835,12 @@ def build_merge(
         base = recv + slot * Int64(pairs * 16)
         raw = []
         for m in cutlass.range_constexpr(groups):
-            raw.append(ll_load_pair(base + Int64(lane + Int32(32 * m)) * 16))
+            raw.append(ll_load_pair(base + Int64(lane + Int32(32 * m)) * 16, ll64))
         # The bit-plane pairs (lane m < groups holds pair m; the others reload
         # the last one).
         plane_pair = Int32(n // 2) + cutlass.min(lane, Int32(groups - 1))
         plane_address = base + Int64(plane_pair) * 16
-        praw = ll_load_pair(plane_address)
+        praw = ll_load_pair(plane_address, ll64)
         # The request's block-table row, in registers until the keys are in.
         rq = req_id[row]
         cols = Int32(block_table.shape[1])
