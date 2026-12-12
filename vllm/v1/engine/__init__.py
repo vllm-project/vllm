@@ -181,7 +181,8 @@ class EngineCoreReadyResponse:
     enable_expert_parallel: bool = False
     # Whether the engine computes prompt logprobs, for frontends without a
     # VllmConfig (the Rust frontend). False under --kv-sharing-fast-prefill,
-    # which skips prompt tokens in some layers.
+    # which skips prompt tokens in some layers, and on platforms whose
+    # `supports_prompt_logprobs()` is False.
     supports_prompt_logprobs: bool = True
     # Whether a disaggregated consumer accepts placeholder metadata without
     # embedding tensors.

@@ -150,7 +150,8 @@ pub struct EngineCoreReadyResponse {
     #[serde(default)]
     pub enable_expert_parallel: bool,
     /// Whether the engine computes prompt logprobs. `false` under
-    /// `--kv-sharing-fast-prefill`, which skips prompt tokens in some layers.
+    /// `--kv-sharing-fast-prefill`, which skips prompt tokens in some layers,
+    /// and on platforms that do not compute them.
     #[serde(default = "supports_prompt_logprobs_default")]
     pub supports_prompt_logprobs: bool,
     /// Whether the engine accepts placeholder metadata without embedding tensors.

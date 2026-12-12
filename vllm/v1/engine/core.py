@@ -2219,6 +2219,8 @@ class EngineCoreProc(EngineCore):
             return None
 
     def _make_ready_response(self) -> EngineCoreReadyResponse:
+        from vllm.platforms import current_platform
+
         parallel_config = self.vllm_config.parallel_config
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
@@ -2282,6 +2284,7 @@ class EngineCoreProc(EngineCore):
             enable_expert_parallel=parallel_config.enable_expert_parallel,
             supports_prompt_logprobs=(
                 not self.vllm_config.cache_config.kv_sharing_fast_prefill
+                and current_platform.supports_prompt_logprobs()
             ),
             allow_missing_mm_embeddings=(
                 mm_config is not None and mm_config.allow_missing_mm_embeddings
