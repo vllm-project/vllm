@@ -5,7 +5,10 @@
 import bisect
 from dataclasses import dataclass, field
 
+import numpy as np
 import torch
+
+from vllm.utils.torch_utils import async_tensor_h2d
 
 
 @dataclass(slots=True)
@@ -147,22 +150,53 @@ class LoRAKernelMeta:
             num_tokens_per_lora, non_blocking=True
         )
 
-        num_active_loras = lora_ids.size(0)
-
-        # Round up num_active_loras to match cudagraph capture keys.
-        # This ensures the kernel grid dimension matches the captured graph.
-        if self.captured_lora_counts and num_active_loras > 0:
-            idx = bisect.bisect_left(self.captured_lora_counts, num_active_loras)
-            if idx < len(self.captured_lora_counts):
-                num_active_loras = self.captured_lora_counts[idx]
-
-        self.num_active_loras_cpu[0] = num_active_loras
+        self._set_num_active_loras(lora_ids.size(0))
 
         # lora_token_start_loc
         lora_token_start_loc = torch.cumsum(num_tokens_per_lora, dim=0)
         self.lora_token_start_loc[1 : 1 + lora_token_start_loc.size(0)].copy_(
             lora_token_start_loc, non_blocking=True
         )
+
+    def prepare_tensors_with_lora_ids(
+        self, token_lora_mapping: torch.Tensor, lora_ids: np.ndarray
+    ) -> None:
+        """Same as `prepare_tensors`, given the sorted distinct values of
+        `token_lora_mapping` on the host, so that it does not wait for the
+        device."""
+        self._reset()
+        num_tokens = token_lora_mapping.size(0)
+        self.token_lora_mapping[:num_tokens].copy_(token_lora_mapping)
+        no_lora = bool(lora_ids[-1] == -1)
+        self.no_lora_flag_cpu[0] = no_lora
+        if no_lora:
+            return
+
+        self.token_indices_sorted_by_lora_ids[:num_tokens].copy_(
+            torch.sort(token_lora_mapping, stable=True)[1]
+        )
+        num_active_loras = len(lora_ids)
+        active_lora_ids = self.active_lora_ids[:num_active_loras]
+        async_tensor_h2d(lora_ids, out=active_lora_ids)
+        lora_positions = torch.searchsorted(
+            active_lora_ids, self.token_lora_mapping[:num_tokens]
+        )
+        self.num_tokens_per_lora.index_add_(
+            0, lora_positions, torch.ones_like(lora_positions, dtype=torch.int32)
+        )
+        self.lora_token_start_loc[1 : num_active_loras + 1] = self.num_tokens_per_lora[
+            :num_active_loras
+        ].cumsum(0)
+        self._set_num_active_loras(num_active_loras)
+
+    def _set_num_active_loras(self, num_active_loras: int) -> None:
+        # Round up to match cudagraph capture keys, so that the kernel grid
+        # dimension matches the captured graph.
+        if self.captured_lora_counts and num_active_loras > 0:
+            idx = bisect.bisect_left(self.captured_lora_counts, num_active_loras)
+            if idx < len(self.captured_lora_counts):
+                num_active_loras = self.captured_lora_counts[idx]
+        self.num_active_loras_cpu[0] = num_active_loras
 
     def meta_args(
         self,
