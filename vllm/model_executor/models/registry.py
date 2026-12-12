@@ -243,6 +243,7 @@ _EMBEDDING_MODELS = {
     "CLIPModel": ("clip", "CLIPEmbeddingModel"),
     "ColPaliForRetrieval": ("colpali", "ColPaliModel"),
     "EmbeddingGemma2Model": ("embedding_gemma2", "EmbeddingGemma2Model"),
+    "KananaVDecideModel": ("kanana_v_decide", "KananaVDecideModel"),
     "LlamaNemotronVLModel": ("nemotron_vl", "LlamaNemotronVLForEmbedding"),
     "LlavaNextForConditionalGeneration": (
         "llava_next",
@@ -1043,8 +1044,6 @@ class _ModelInfo:
     supports_mm_device_do_normalize: bool
     # Fully-qualified name of `SpeculativeDraftModel.speculator_config_class`.
     speculator_config_class: str | None
-    # Whether a draft model may reuse the target's input embedding under PP.
-    may_use_target_embed: bool
 
     @staticmethod
     def from_model_cls(model: type[nn.Module]) -> "_ModelInfo":
@@ -1091,7 +1090,6 @@ class _ModelInfo:
                 if (config_cls := getattr(model, "speculator_config_class", None))
                 else None
             ),
-            may_use_target_embed=hasattr(model, "has_own_embed_tokens"),
         )
 
 
