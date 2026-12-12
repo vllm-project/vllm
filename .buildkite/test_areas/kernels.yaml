@@ -961,11 +961,13 @@ steps:
   - vllm/model_executor/kernels/linear/nvfp4/
   - vllm/model_executor/kernels/linear/mxfp8/flashinfer.py
   - vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/flashinfer_batch_invariant_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_batched_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
   - vllm/model_executor/layers/fused_moe/experts/trtllm_nvfp4_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/fused_moe/oracle/unquantized.py
   - vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_nvlink_one_sided.py
   - vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_nvlink_two_sided.py
   - vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/
@@ -1012,6 +1014,7 @@ steps:
   - vllm/models/muse_spark/nvidia/muse_moe_runner.py
   - tests/kernels/moe/muse_spark_utils.py
   - tests/kernels/moe/test_muse_spark_trtllm_moe.py
+  - tests/kernels/moe/test_flashinfer_batch_invariant_moe.py
   commands:
     - nvidia-smi
     - python3 examples/basic/offline_inference/chat.py
@@ -1026,6 +1029,7 @@ steps:
     - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py
     - pytest -v -s tests/kernels/moe/test_deepgemm.py::test_compressed_tensors_mxfp4_uses_deepgemm_weight_format
     - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py
+    - pytest -v -s tests/kernels/moe/test_flashinfer_batch_invariant_moe.py
     - pytest -v -s tests/kernels/test_bf16x3_router_gemm_cutedsl.py
     - pytest -v -s tests/kernels/attention/test_minimax_m3_msa_cutlass_sparse_decode.py
     - pytest -v -s tests/kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
