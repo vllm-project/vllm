@@ -906,3 +906,63 @@ def test_shardq_clamps_with_original_noncontiguous_query_rows(kv_dtype, kv_scale
     reference_kv = kv.to(torch.bfloat16) * kv_scale
     ref = exact.wrapper.run(q, q[..., :0], reference_kv, reference_kv[..., :0])
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_h20_shared_builder_skips_draft_layers():
+    """A mixed target and MTP group keeps only its target names eligible."""
+    target = "language_model.model.layers.3.self_attn.attn"
+    draft = "model.layers.45.self_attn.attn"
+    group = [target, draft, "no_layer_number"]
+    assert sm90_mod._h20_target_layers(group, 45) == {target}
+    assert not sm90_mod._h20_target_layers([draft], 45)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_h20_topk_graph_reuses_slack_without_reading_it():
+    """An adaptive graph must clamp slots again when its device batch changes."""
+    rows, width = 24, 2176
+    lengths = torch.empty(rows, device="cuda", dtype=torch.int32)
+    table = torch.empty((rows, width), device="cuda", dtype=torch.int32)
+    slots = (
+        torch.arange(width, device="cuda", dtype=torch.int32)
+        .expand(rows, width)
+        .clone()
+    )
+    slots[:, 0] = 91
+    slots[:, 1] = -1
+    ptr = torch.arange(rows + 1, device="cuda", dtype=torch.int32) * 2051
+    seq = torch.tensor(
+        [24, 2048, 2049, 2050, 2051, 8192], device="cuda", dtype=torch.int32
+    )
+    req = torch.arange(6, dtype=torch.int32, device="cuda").repeat_interleave(4)
+    ends = torch.arange(7, dtype=torch.int32, device="cuda") * 4
+
+    def prepare():
+        sm90_mod._prepare_h20_topk[(rows, 9)](
+            slots, ptr, req, seq, ends, table, lengths, width, width, 6
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        prepare()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            prepare()
+        for step in (0, 3):
+            seq.add_(step)
+            graph.replay()
+            ctx = (
+                seq[req.long()]
+                - ends[req.long() + 1]
+                + torch.arange(rows, device="cuda")
+                + 1
+            )
+            valid = torch.where(ctx <= 2048, ctx, 2048 + ctx % 4)
+            torch.testing.assert_close(lengths, valid.to(torch.int32))
+            filled = torch.where(slots < 0, slots[:, :1], slots)
+            expected = torch.where(
+                torch.arange(width, device="cuda") < valid[:, None], filled, -1
+            )
+            torch.testing.assert_close(table, expected)
+    torch.cuda.current_stream().wait_stream(stream)
