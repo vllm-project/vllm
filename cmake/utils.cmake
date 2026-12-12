@@ -483,6 +483,9 @@ endfunction()
 #
 function(generate_cuda_sources NAME SCRIPT)
   cmake_parse_arguments(gen "" "STAMP" "ARGS;PYTHONPATH;OUTPUTS;INPUTS" ${ARGN})
+  if(NOT gen_STAMP)
+    message(FATAL_ERROR "generate_cuda_sources(${NAME}): STAMP is required")
+  endif()
   set(_inputs "${SCRIPT}" ${gen_INPUTS})
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${_inputs} "${gen_STAMP}")
