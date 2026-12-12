@@ -50,7 +50,11 @@ int moe_align_block_size(
     int32_t* __restrict__ local_cnts = T_INDEX(tid + 1);
 
     for (int i = begin; i < end; ++i) {
-      local_cnts[topk_ids[i]]++;
+      int32_t expert_id = topk_ids[i];
+      if (expert_id < 0 || expert_id >= num_experts) {
+        continue;
+      }
+      local_cnts[expert_id]++;
     }
   });
 
@@ -81,6 +85,9 @@ int moe_align_block_size(
 
     for (int i = begin; i < end; ++i) {
       int32_t expert_id = topk_ids[i];
+      if (expert_id < 0 || expert_id >= num_experts) {
+        continue;
+      }
       int32_t b_offset = cumsums[expert_id];
       int32_t t_offset = offsets[expert_id];
       sorted_ids[b_offset + t_offset] = i;
@@ -117,8 +124,12 @@ int moe_align_block_size(
   for (int mb = 0; mb < num_token_blocks; ++mb) {
     offsets[mb + 1] += offsets[mb];
   }
-  // debug: the last value of offsets should be `numel`
-  TORCH_CHECK(offsets[num_token_blocks] == numel);
+  int32_t valid_numel = 0;
+  for (int e = 0; e < num_experts; ++e) {
+    valid_numel += total_cnts_t_1[e];
+  }
+  // debug: the last value of offsets should be `valid_numel`
+  TORCH_CHECK(offsets[num_token_blocks] == valid_numel);
 
   return num_tokens_post_pad;
 }
@@ -1006,11 +1017,18 @@ void fused_experts_cpu(
   int num_threads = at::get_num_threads();
   int64_t max_num_tokens_padded = M * topk + E * (BLOCK_M - 1);
   int64_t max_num_blocks = div_up(max_num_tokens_padded, BLOCK_M);
-  auto buffer = at::empty(
-      {max_num_tokens_padded + max_num_blocks + (num_threads + 1) * E + (E + 1) + (max_num_blocks + 1)},
-      topk_ids_.options());
+  const int64_t idx_bytes =
+      (max_num_tokens_padded + max_num_blocks + (num_threads + 1) * E + (E + 1) +
+       (max_num_blocks + 1)) *
+      static_cast<int64_t>(sizeof(int32_t));
+  static thread_local at::Tensor tls_idx_workspace;
+  if (!tls_idx_workspace.defined() || tls_idx_workspace.numel() < idx_bytes) {
+    tls_idx_workspace = at::empty(
+        {idx_bytes}, at::TensorOptions().device(at::kCPU).dtype(at::kByte));
+  }
 
-  int32_t* __restrict__ sorted_ids = buffer.data_ptr<int32_t>();
+  int32_t* __restrict__ sorted_ids =
+      reinterpret_cast<int32_t*>(tls_idx_workspace.data_ptr<uint8_t>());
   int32_t* __restrict__ expert_ids = sorted_ids + max_num_tokens_padded;
   int32_t* __restrict__ total_cnts = expert_ids + max_num_blocks;
   int32_t* __restrict__ cumsums = total_cnts + (num_threads + 1) * E;
@@ -1033,6 +1051,16 @@ void fused_experts_cpu(
   // align experts index
   int64_t num_tokens_post_pad = moe_align_block_size<BLOCK_M>(
       sorted_ids, expert_ids, topk_ids_.data_ptr<int32_t>(), total_cnts, cumsums, offsets, E, numel, num_threads);
+
+  if (num_tokens_post_pad == 0) {
+    out_hidden_states.zero_();
+    return;
+  }
+
+  int64_t valid_numel = 0;
+  for (int64_t e = 0; e < E; ++e) {
+    valid_numel += total_cnts[num_threads * E + e];
+  }
 
   // unlike triton kernel, we fuse silu with gemm1 so only need 2 intermediate_caches:
   //   1. intermediate_cache1 : [M * topk, N]
@@ -1077,11 +1105,27 @@ void fused_experts_cpu(
     buffer_size_nbytes += M * topk * 2 * N * 2 + std::max(M * K, M * topk * N) + M * topk * sizeof(float) +
                           num_threads * 2 * get_4bit_block_k_size(K / w1_scale.value().size(2)) * BLOCK_N;
   }
-  auto buffer2 = at::empty({buffer_size_nbytes}, hidden_states.options().dtype(at::kChar));
+  static thread_local at::Tensor tls_workspace;
+  if (!tls_workspace.defined() || tls_workspace.numel() < buffer_size_nbytes) {
+    tls_workspace = at::empty(
+        {buffer_size_nbytes},
+        at::TensorOptions().device(at::kCPU).dtype(at::kByte));
+  }
+  auto& buffer2 = tls_workspace;
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "fused_experts_kernel_impl", [&] {
-    scalar_t* __restrict__ intermediate_cache1 = (scalar_t*)((void*)(buffer2.data_ptr<int8_t>()));
+    scalar_t* __restrict__ intermediate_cache1 =
+        reinterpret_cast<scalar_t*>(buffer2.data_ptr<uint8_t>());
     scalar_t* __restrict__ intermediate_cache2 = intermediate_cache1 + M * topk * N;
+
+    if (valid_numel < numel) {
+      at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
+        std::memset(
+            static_cast<void*>(intermediate_cache2 + begin * topk * K),
+            0,
+            static_cast<size_t>((end - begin) * topk * K) * sizeof(scalar_t));
+      });
+    }
 
     if (moe_comp_method == CPUQuantMethod::INT8_W8A8) {
       uint8_t* __restrict__ A_tmp = (uint8_t*)((void*)(intermediate_cache2 + M * topk * K));
