@@ -6392,6 +6392,75 @@ def test_topology_standalone_store_with_disk_offload(tmp_path, monkeypatch):
     assert w.disk_offload_buffer_budget_bytes > 0
 
 
+@pytest.mark.cpu_test
+def test_config_disk_staging_buffer_size_and_env_fallback(tmp_path, monkeypatch):
+    """JSON disk_staging_buffer_size overrides MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES,
+    which overrides the 1280 MiB default (including when JSON sets null)."""
+    base = {
+        "mode": "standalone-store",
+        "global_segment_size": 0,
+        "enable_offload": True,
+    }
+    monkeypatch.delenv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES", raising=False)
+    default_path = _write_mooncake_config(tmp_path, base)
+    assert (
+        worker.MooncakeStoreConfig.from_file(default_path).disk_staging_buffer_size
+        == 1280 * 1024**2
+    )
+
+    monkeypatch.setenv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES", str(1024**3))
+    env_path = _write_mooncake_config(
+        tmp_path, base | {"disk_staging_buffer_size": None}
+    )
+    assert (
+        worker.MooncakeStoreConfig.from_file(env_path).disk_staging_buffer_size
+        == 1024**3
+    )
+
+    cfg_path = _write_mooncake_config(
+        tmp_path, base | {"disk_staging_buffer_size": "512MB"}
+    )
+    assert (
+        worker.MooncakeStoreConfig.from_file(cfg_path).disk_staging_buffer_size
+        == 512 * 1024**2
+    )
+
+    bad_path = _write_mooncake_config(tmp_path, base | {"disk_staging_buffer_size": 0})
+    with pytest.raises(ValueError, match="disk_staging_buffer_size must be > 0"):
+        worker.MooncakeStoreConfig.from_file(bad_path)
+
+
+@pytest.mark.cpu_test
+def test_worker_uses_configured_disk_staging_buffer_size(tmp_path, monkeypatch):
+    """MooncakeStoreWorker wires disk_staging_buffer_size into its offload budget
+    so <=1 GiB owner arenas do not plan 0.9 * 1280 MiB = 1152 MiB sub-batches."""
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch, tp_size=1)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "mode": "standalone-store",
+                "global_segment_size": 0,
+                "disk_staging_buffer_size": "1GB",
+                "enable_offload": True,
+            },
+        ),
+    )
+
+    w = worker.MooncakeStoreWorker(_make_vllm_config(), _make_kv_cache_config())
+    assert w.disk_offload_buffer_budget_bytes == 1024**3
+    thread = _make_store_recving_thread(
+        store,
+        disk_offload_buffer_budget_bytes=w.disk_offload_buffer_budget_bytes,
+    )
+    assert thread.usable_disk_offload_buffer_budget_bytes is not None
+    assert thread.usable_disk_offload_buffer_budget_bytes < 1024**3
+
+
 def test_topology_embedded_cpu_only(tmp_path, monkeypatch):
     """Embedded + CPU-only: no mode key (defaults to embedded),
     global_segment_size>0, enable_offload absent, no preferred_segment.

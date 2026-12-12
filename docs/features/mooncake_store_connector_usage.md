@@ -64,6 +64,10 @@ Create a JSON configuration file (e.g., `mooncake_config.json`):
   GPU). Must be `> 0` in `embedded` mode and `0` in `standalone-store` mode.
 - `local_buffer_size`: Private buffer for this node's own operations (per GPU).
   Must be greater than zero in the vLLM config. The default is 4 GiB.
+- `disk_staging_buffer_size`: Optional DirectIO disk-offload staging buffer
+  size on the segment owner (`"1280MB"` by default, falling back to
+  `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` when omitted or `null`). Used when
+  `enable_offload` is `true` to size disk-backed GET sub-batches.
 - `enable_offload`: When `true`, vLLM allocates a DirectIO staging buffer so
   large prefills do not exceed the owner's SSD-write budget. Set this together
   with the matching `--enable_offload=true` flag on `mooncake_master` and on
@@ -335,6 +339,7 @@ Example `mooncake_config.json` for the vLLM side:
   "master_server_address": "127.0.0.1:50051",
   "global_segment_size": 0,
   "local_buffer_size": "4GB",
+  "disk_staging_buffer_size": "1280MB",
   "protocol": "rdma",
   "device_name": "mlx5_0",
   "enable_offload": true
@@ -352,8 +357,12 @@ buffer size are controlled on the `mooncake_client` side via the standard
 Mooncake environment variables (`MOONCAKE_OFFLOAD_FILE_STORAGE_PATH`,
 `MOONCAKE_BUCKET_EVICTION_POLICY`, `MOONCAKE_USE_URING`,
 `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES`,
-`MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES`, etc.). Those are independent of
-the vLLM JSON config.
+`MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES`, etc.). When the owner's
+`MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` differs from Mooncake's default
+`1280MB`, set `disk_staging_buffer_size` in `mooncake_config.json` (or export
+the same `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` on the vLLM side) so
+GET sub-batch sizing (`VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO`, default `0.9`)
+matches the owner's staging arena.
 
 To free the pool's host memory while the engine sleeps, stop the external
 `mooncake_client`; see

@@ -353,9 +353,6 @@ def _make_mooncake_group_id(metadata: KeyMetadata, chunk_hash: str) -> str:
     )
 
 
-# Mirrors FileStorageConfig::local_buffer_size in Mooncake C++.
-DEFAULT_MOONCAKE_DISK_STAGING_BUFFER_BYTES = 1280 * 1024 * 1024
-
 # Mirrors DirectIO alignment in Mooncake's AllocateBatch.
 _DIRECT_IO_ALIGNMENT = 4096
 _DIRECT_IO_PADDING_BYTES = 2 * _DIRECT_IO_ALIGNMENT
@@ -1803,7 +1800,7 @@ class MooncakeStoreWorker:
             )
 
         self.disk_offload_buffer_budget_bytes = (
-            DEFAULT_MOONCAKE_DISK_STAGING_BUFFER_BYTES
+            store_config.disk_staging_buffer_size
             if store_config.enable_offload
             else None
         )
