@@ -1920,6 +1920,7 @@ class TestModelHookOnSplitLoad:
         model = _loaded_model()
         engine = object.__new__(SparseNCCLWeightTransferEngine)
         engine.model = model
+        engine._plan_metadata = None
 
         engine.start_weight_update()
         for name, value in (("a.weight", 5.0), ("b.weight", 6.0)):

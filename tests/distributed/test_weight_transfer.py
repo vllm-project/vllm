@@ -1619,12 +1619,12 @@ def test_sparse_nccl_load_plan_bit_equal_to_cold_start(
     for bit across all geometries, skips unneeded weights, falls back only for
     non-direct loaders, keeps parameter addresses, and preserves fill_on_reload
     untouched/padding elements."""
-    import vllm.distributed.weight_transfer.sparse_common as sparse_common_mod
+    import vllm.model_executor.model_loader.reload.plan as plan_mod
     import vllm.distributed.weight_transfer.sparse_nccl_engine as sparse_mod
 
     device = torch.device(device_type)
     monkeypatch.setattr(sparse_mod, "_WIRE_BATCH_BYTES", wire_batch_bytes)
-    monkeypatch.setattr(sparse_common_mod, "_INPLACE_APPLY_CHUNK", 5)
+    monkeypatch.setattr(plan_mod, "_SCATTER_CHUNK", 5)
     if device_type == "cpu":
         monkeypatch.setattr(torch.cuda, "current_stream", lambda *_, **__: None)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)

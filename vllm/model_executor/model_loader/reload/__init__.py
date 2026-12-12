@@ -23,6 +23,7 @@ __all__ = [
     "finalize_layerwise_reload",
     "finish_reload",
     "LoadPlan",
+    "SparsePlan",
     "check_plannable",
     "check_sparse_plannable",
     "load_planned",
@@ -40,6 +41,7 @@ from .layerwise import (
 from .lifecycle import finish_reload, start_reload, weight_update_active
 from .plan import (
     LoadPlan,
+    SparsePlan,
     check_plannable,
     check_sparse_plannable,
     load_planned,

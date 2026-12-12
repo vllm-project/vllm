@@ -7,6 +7,7 @@ weight loader maps them to rank-local runtime parameters, including TP shards an
 packed parameters.
 """
 
+import math
 import traceback
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -19,8 +20,7 @@ import torch
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
-    from vllm.distributed.weight_transfer.sparse_common import SparsePlanApplier
-    from vllm.model_executor.model_loader.reload import LoadPlan
+    from vllm.model_executor.model_loader.reload import SparsePlan
 
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.weight_transfer.base import (
@@ -48,6 +48,7 @@ from vllm.distributed.weight_transfer.nccl_common import (
 from vllm.model_executor.model_loader.checkpoint_weight_patch import (
     CheckpointWeightPatch,
     load_checkpoint_weight_patches,
+    validate_sparse_batch,
 )
 
 __all__ = [
@@ -175,11 +176,10 @@ class SparseNCCLWeightTransferEngine(
         super().__init__(config, vllm_config, device, model)
         self.model_update_group: PyNcclCommunicator | None = None
         # With `use_load_plan`: the trainer's metadata from init, and the plan
-        # + compiled GPU scatter geometry built at the first update.
+        # built from it at the first update.
         self._plan_manifest: Manifest | None = None
         self._plan_metadata: list[ParamMeta] | None = None
-        self._plan: LoadPlan | None = None
-        self._sparse_applier: SparsePlanApplier | None = None
+        self._plan: SparsePlan | None = None
 
     def _init_process_group(self, init_info: NCCLWeightTransferInitInfo) -> Any:
         return worker_init_process_group(init_info, self.parallel_config)
@@ -192,8 +192,6 @@ class SparseNCCLWeightTransferEngine(
         from vllm.model_executor.model_loader.reload import check_sparse_plannable
 
         self.shutdown()
-        self._plan = self._plan_metadata = self._plan_manifest = None
-        self._sparse_applier = None
         self.model_update_group = self._init_process_group(init_info)
         # After the group forms, so these errors reach the trainer; destroy the
         # group on refusal, so a retry starts clean.
@@ -210,33 +208,25 @@ class SparseNCCLWeightTransferEngine(
                     for name, dtype_name, shape in init_info.metadata
                 ]
             except Exception:
-                self._plan_metadata = None
                 self.shutdown()
                 raise
             self._plan_manifest = build_manifest(self._plan_metadata)
 
     def start_weight_update(self) -> None:
-        """Build the sparse load plan on the first target update; no layerwise
-        or full direct reload lifecycle is started because sparse patches
-        modify live checkpoint-layout tensors in place."""
+        """Plan on the first target update; sparse patches change live tensors
+        in place, so no reload lifecycle starts."""
         if (
-            getattr(self, "_plan_metadata", None) is not None
+            self._plan_metadata is not None
             and self._plan is None
             and self.model is self._default_model
         ):
-            from vllm.distributed.weight_transfer.sparse_common import (
-                SparsePlanApplier,
-            )
-            from vllm.model_executor.model_loader.reload import plan_loads
+            from vllm.model_executor.model_loader.reload import SparsePlan, plan_loads
 
             try:
                 plan = plan_loads(self.model, self._plan_metadata, in_place=True)
-                self._sparse_applier = SparsePlanApplier(plan, self.device)
-                self._plan = plan
+                self._plan = SparsePlan(plan)
             except Exception as e:
                 self._plan_metadata = self._plan_manifest = None
-                self._plan = None
-                self._sparse_applier = None
                 e.add_note(
                     "Sparse NCCL weight transfer: load planning failed; "
                     "later updates fall back to load_checkpoint_weight_patches; "
@@ -260,9 +250,11 @@ class SparseNCCLWeightTransferEngine(
                 "Call init_transfer_engine() first."
             )
 
-        applier = self._sparse_applier if self.model is self._default_model else None
-        if applier is not None:
+        plan = self._plan if self.model is self._default_model else None
+        if plan is not None:
             assert self._plan_manifest is not None
+            # Like the dense engine, before receiving: a trainer driving the
+            # engine out of band with an undeclared name is not drained.
             check_manifest(
                 self._plan_manifest,
                 (
@@ -283,8 +275,6 @@ class SparseNCCLWeightTransferEngine(
         with torch.accelerator.device_index(device.index):
             stream = self._current_stream(device)
             for batch in update_info.batches():
-                batch_names = update_info.names[batch]
-                batch_shapes = update_info.shapes[batch]
                 dtypes = [
                     getattr(torch, name) for name in update_info.dtype_names[batch]
                 ]
@@ -292,8 +282,8 @@ class SparseNCCLWeightTransferEngine(
                 indices = torch.empty(sum(counts), dtype=torch.int32, device=device)
                 self.model_update_group.broadcast(indices, src=0, stream=stream)
                 # One run of values per dtype, in order of first appearance.
-                values_by_dtype: dict[torch.dtype, torch.Tensor] = {}
-                dtype_sizes: dict[torch.dtype, list[int]] = {}
+                values_by_dtype: dict[torch.dtype, Iterator[torch.Tensor]] = {}
+                received: list[torch.Tensor] = []
                 for dtype in dict.fromkeys(dtypes):
                     sizes = [
                         count
@@ -302,46 +292,34 @@ class SparseNCCLWeightTransferEngine(
                     ]
                     values = torch.empty(sum(sizes), dtype=dtype, device=device)
                     self.model_update_group.broadcast(values, src=0, stream=stream)
-                    values_by_dtype[dtype] = values
-                    dtype_sizes[dtype] = sizes
+                    values_by_dtype[dtype] = iter(values.split(sizes))
+                    received.append(values)
                 # After a failure, keep receiving so every broadcast is matched.
                 if failure is not None:
                     continue
                 try:
-                    if applier is not None:
-                        applier.apply_batch(
-                            self.model,
-                            batch_names,
-                            batch_shapes,
+                    patches = [
+                        CheckpointWeightPatch(
+                            name=name,
+                            shape=tuple(shape),
+                            dtype=dtype,
+                            values=next(values_by_dtype[dtype]),
+                            indices=patch_indices,
+                        )
+                        for name, shape, dtype, patch_indices in zip(
+                            update_info.names[batch],
+                            update_info.shapes[batch],
                             dtypes,
-                            counts,
-                            indices,
-                            values_by_dtype,
+                            indices.split(counts),
+                            strict=True,
                         )
+                    ]
+                    if plan is None:
+                        load_checkpoint_weight_patches(self.model, patches)
                     else:
-                        split_values = {
-                            dtype: iter(values.split(dtype_sizes[dtype]))
-                            for dtype, values in values_by_dtype.items()
-                        }
-                        load_checkpoint_weight_patches(
-                            self.model,
-                            [
-                                CheckpointWeightPatch(
-                                    name=name,
-                                    shape=tuple(shape),
-                                    dtype=dtype,
-                                    values=next(split_values[dtype]),
-                                    indices=patch_indices,
-                                )
-                                for name, shape, dtype, patch_indices in zip(
-                                    batch_names,
-                                    batch_shapes,
-                                    dtypes,
-                                    indices.split(counts),
-                                    strict=True,
-                                )
-                            ],
-                        )
+                        numels = [math.prod(p.shape) for p in patches]
+                        validate_sparse_batch(indices, received, counts, numels)
+                        plan.apply(self.model, patches)
                 except Exception as e:
                     # Otherwise the traceback keeps the batch's tensors alive.
                     traceback.clear_frames(e.__traceback__)
@@ -353,10 +331,7 @@ class SparseNCCLWeightTransferEngine(
         if self.model_update_group is not None:
             self.model_update_group.destroy()
             self.model_update_group = None
-        self._plan = None
-        self._sparse_applier = None
-        self._plan_metadata = None
-        self._plan_manifest = None
+        self._plan = self._plan_metadata = self._plan_manifest = None
 
 
 class SparseNCCLTrainerWeightTransferEngine(
