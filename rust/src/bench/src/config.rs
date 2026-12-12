@@ -10,6 +10,15 @@ use crate::cli::{
 use crate::datasets::random_mm::{MmBucketKey, MmLimitPerPrompt};
 use crate::error::{BenchError, Result};
 
+pub(crate) fn validate_request_rate(rate: f64, flag: &str) -> Result<()> {
+    if rate > 0.0 {
+        return Ok(());
+    }
+    Err(BenchError::Config(format!(
+        "{flag} must be positive (or inf), got {rate}"
+    )))
+}
+
 /// Parsed goodput SLO configuration.
 #[derive(Debug, Clone, Default)]
 pub struct GoodputConfig {
@@ -244,11 +253,7 @@ impl BenchConfig {
             ));
         }
 
-        if args.request_rate <= 0.0 && !args.request_rate.is_infinite() {
-            return Err(BenchError::Config(
-                "--request-rate must be positive (or inf)".into(),
-            ));
-        }
+        validate_request_rate(args.request_rate, "--request-rate")?;
         if args.max_model_len == Some(0) {
             return Err(BenchError::Config(
                 "--max-model-len must be at least 1".into(),
@@ -1083,6 +1088,29 @@ mod tests {
         T: Into<std::ffi::OsString> + Clone,
     {
         TestCli::parse_from(args).args
+    }
+
+    #[test]
+    fn request_rate_requires_positive_value() {
+        for value in ["0", "-0.5", "-inf", "NaN"] {
+            let flag = format!("--request-rate={value}");
+            let args = parse_args(["vllm-bench", "--model", "test-model", &flag]);
+            assert!(
+                matches!(
+                    BenchConfig::from_args(&args),
+                    Err(BenchError::Config(message)) if message.contains("--request-rate")
+                ),
+                "{flag}"
+            );
+        }
+        for (value, expected) in [("0.5", 0.5), ("inf", f64::INFINITY)] {
+            let flag = format!("--request-rate={value}");
+            let args = parse_args(["vllm-bench", "--model", "test-model", &flag]);
+            assert_eq!(
+                BenchConfig::from_args(&args).unwrap().request_rate,
+                expected
+            );
+        }
     }
 
     fn base_timed_trace_args() -> Vec<&'static str> {
