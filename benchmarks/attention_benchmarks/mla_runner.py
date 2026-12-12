@@ -1088,6 +1088,11 @@ def _run_mla_benchmark_batched(
     first_config = configs_with_params[0][0]
     mla_dims = _extract_mla_dims_from_config(first_config)
 
+    # A config-level top-k overrides the runner default (single-config runs).
+    index_topk = first_config.index_topk or index_topk
+    if first_config.flashmla_small_head_kernel == "padded" and index_topk % 128:
+        raise ValueError("The padded FlashMLA baseline requires top-k % 128 == 0")
+
     # If config didn't provide MLA dims, fall back to default model
     if mla_dims is None:
         mla_dims = setup_mla_dims("deepseek-v3")
@@ -1153,6 +1158,29 @@ def _run_mla_benchmark_batched(
             index_topk=index_topk if is_sparse else None,
             kv_cache_dtype=kv_cache_dtype,
         )
+
+        # Force the small-head kernel choice for A/B benchmarking. The
+        # production dispatch stays untouched; only this impl instance is
+        # overridden. 64 heads take the same path in both arms.
+        small_head_kernel = first_config.flashmla_small_head_kernel
+        if small_head_kernel is not None:
+            if backend.upper() != "FLASHMLA_SPARSE":
+                raise ValueError(
+                    "flashmla_small_head_kernel only applies to FLASHMLA_SPARSE"
+                )
+            if small_head_kernel == "native":
+                impl._should_use_bf16_small_head_kernel = (
+                    lambda num_tokens, actual_num_heads: actual_num_heads in (8, 16, 32)
+                )
+            elif small_head_kernel == "padded":
+                impl._should_use_bf16_small_head_kernel = (
+                    lambda num_tokens, actual_num_heads: False
+                )
+            else:
+                raise ValueError(
+                    "flashmla_small_head_kernel must be 'native' or 'padded', "
+                    f"got {small_head_kernel!r}"
+                )
 
         # Verify the actual prefill backend matches what was requested. The
         # selector + impl construction already raise on misuse; here we just

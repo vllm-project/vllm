@@ -1633,8 +1633,13 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         if actual_num_heads not in (8, 16, 32):
             return False
 
-        # Each query launches one CTA. These empirical token-per-SM cutoffs
-        # favor padding for small batches; 32 heads use a higher cutoff.
+        # On H20 (78 SMs) and full-size Hopper parts such as H100 and H200
+        # (132 SMs), the native kernels are faster at every batch size,
+        # including single-query batches.
+        if self._sm_count in (78, 132):
+            return True
+
+        # Other SM90 parts keep the token thresholds until they are measured.
         # They are performance heuristics, not correctness requirements.
         min_tokens_per_sm = 2 if actual_num_heads == 32 else 1
         return num_tokens > self._sm_count * min_tokens_per_sm
