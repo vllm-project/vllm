@@ -36,7 +36,7 @@ from ..data import (
     TransferJobStatus,
 )
 from .base import IUMBPRuntime, UMBPSchedulerHandle, UMBPWorkerHandle
-from .embedded import _MoriWorkerHandle, _resolve_embedded_options
+from .embedded import _TOUCH_BATCH_KEYS, _MoriWorkerHandle, _resolve_embedded_options
 from .factory import UMBPRuntimeConfig
 
 logger = init_logger(__name__)
@@ -236,6 +236,10 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
         self._call_lock = threading.Lock()
         self._unanswered: Future | None = None
         self._last_failure_log = float("-inf")
+        # BatchTouch gets its own thread, created on first use, so a touch
+        # never queues ahead of or behind a lookup.
+        self._touches: _DaemonTransferPool | None = None
+        self._touch_in_flight: Future | None = None
 
     def _call(self, method: str, *args: Any) -> Any:
         with self._call_lock:
@@ -268,6 +272,25 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             return [None] * len(keys)
         return result
 
+    def touch_async(self, keys: Sequence[str]) -> Future[int] | None:
+        batch_touch = getattr(self._client, "batch_touch", None)
+        if not callable(batch_touch):
+            # MORI clients before BatchTouch.
+            return None
+        keys = list(keys)
+
+        def touch() -> int:
+            touched = 0
+            for start in range(0, len(keys), _TOUCH_BATCH_KEYS):
+                touched += int(batch_touch(keys[start : start + _TOUCH_BATCH_KEYS]))
+            return touched
+
+        if self._touches is None:
+            self._touches = _DaemonTransferPool(1, "umbp-standalone-touch")
+        future = self._touches.submit(touch)
+        self._touch_in_flight = future
+        return future
+
     def clear(self) -> bool:
         try:
             cleared = bool(self._call("clear"))
@@ -292,6 +315,14 @@ class _StandaloneSchedulerHandle(UMBPSchedulerHandle):
             # MORI's close() waits for every in-flight call.
             self._leave_open("a call to the server never returned")
             return
+        if self._touches is not None:
+            self._touches.shutdown(wait=False, cancel_futures=True)
+            touch = self._touch_in_flight
+            if touch is not None:
+                wait_futures([touch], timeout=min(1.0, self._close_timeout_s))
+                if not touch.done():
+                    self._leave_open("a touch of the pool never returned")
+                    return
         release = threading.Thread(
             target=self._release_client, name="umbp-standalone-close", daemon=True
         )
