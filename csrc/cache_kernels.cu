@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
+#include <utility>
+#include <vector>
 
 #ifdef USE_ROCM
   #include <hip/hip_bf16.h>
@@ -271,8 +273,9 @@ __global__ void reshape_and_cache_kernel(
     cache_t* __restrict__ value_cache,   // [num_blocks, num_heads, head_size,
                                          // block_size]
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
-    const int key_stride, const int value_stride, const int num_heads,
-    const int head_size, const int block_size, const int x,
+    const int64_t key_stride_t, const int64_t key_stride_h,
+    const int64_t value_stride_t, const int64_t value_stride_h,
+    const int num_heads, const int head_size, const int block_size, const int x,
     const float* k_scale, const float* v_scale, const bool interleaved_v) {
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
@@ -293,9 +296,9 @@ __global__ void reshape_and_cache_kernel(
   const int h_block = h_block_idx % h_block_count;
 
   const scalar_t* __restrict__ key_src =
-      key + token_idx * key_stride + head_idx * head_size + h_block * x;
+      key + token_idx * key_stride_t + head_idx * key_stride_h + h_block * x;
   const int64_t src_value_start =
-      token_idx * value_stride + head_idx * head_size + h_block * x;
+      token_idx * value_stride_t + head_idx * value_stride_h + h_block * x;
 
   cache_t* __restrict__ key_dst =
       key_cache + block_idx * num_heads * h_block_count * block_size * x +
@@ -340,8 +343,9 @@ __global__ void reshape_and_cache_flash_kernel(
     cache_t* __restrict__ value_cache,   // same above
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
     const int64_t block_stride, const int64_t page_stride,
-    const int64_t head_stride, const int64_t key_stride,
-    const int64_t value_stride, const int num_heads, const int head_size,
+    const int64_t head_stride, const int64_t key_stride_t,
+    const int64_t key_stride_h, const int64_t value_stride_t,
+    const int64_t value_stride_h, const int num_heads, const int head_size,
     const int block_size, const float* k_scale, const float* v_scale,
     const int kv_scale_stride) {
   const int64_t token_idx = blockIdx.x;
@@ -355,8 +359,8 @@ __global__ void reshape_and_cache_flash_kernel(
   const int n_elems = num_heads * head_size;
 
   // pointers to the beginning of the source row for this token.
-  const scalar_t* __restrict__ key_src = key + token_idx * key_stride;
-  const scalar_t* __restrict__ value_src = value + token_idx * value_stride;
+  const scalar_t* __restrict__ key_src = key + token_idx * key_stride_t;
+  const scalar_t* __restrict__ value_src = value + token_idx * value_stride_t;
 
   // find the start position inside the kv-cache for this token.
   cache_t* __restrict__ key_dst =
@@ -364,8 +368,12 @@ __global__ void reshape_and_cache_flash_kernel(
   cache_t* __restrict__ value_dst =
       value_cache + block_idx * block_stride + block_offset * page_stride;
 
-  // this is true for the NHD layout where `head_stride == head_size`
-  const bool is_contiguous_heads = (head_stride == head_size);
+  // True only when both the KV cache (NHD) and input K/V heads are contiguous
+  // across all num_heads * head_size elements.
+  const bool is_contiguous_heads =
+      (head_stride == head_size) &&
+      (num_heads <= 1 ||
+       (key_stride_h == head_size && value_stride_h == head_size));
 
   constexpr int VEC_SIZE = (sizeof(scalar_t) == 2) ? 8 : 4;
 
@@ -383,16 +391,18 @@ __global__ void reshape_and_cache_flash_kernel(
     vectorize_with_alignment<VEC_SIZE>(value_src, value_dst, n_elems,
                                        threadIdx.x, blockDim.x, v_op);
   } else {
-    // HND layout OR k/v_scales are [num_heads] (i.e. per-attn-head)
-    // HND layout: heads are strided, but each head_size segment is contiguous
-    // kv cache: [num_blocks, num_heads, block_size, head_size]
+    // HND layout, strided input K/V heads, OR per-attn-head k/v_scales:
+    // heads may be strided in source or cache, while each head_size segment is
+    // contiguous along dim 2.
     const int lane = threadIdx.x & 31;     // 0..31 within warp
     const int warp_id = threadIdx.x >> 5;  // warp index within block
     const int warps_per_block = blockDim.x >> 5;
 
     for (int head = warp_id; head < num_heads; head += warps_per_block) {
-      const scalar_t* __restrict__ k_src_h = key_src + head * head_size;
-      const scalar_t* __restrict__ v_src_h = value_src + head * head_size;
+      const scalar_t* __restrict__ k_src_h =
+          key_src + static_cast<int64_t>(head) * key_stride_h;
+      const scalar_t* __restrict__ v_src_h =
+          value_src + static_cast<int64_t>(head) * value_stride_h;
 
       cache_t* __restrict__ k_dst_h =
           key_dst + static_cast<int64_t>(head) * head_stride;
@@ -434,8 +444,9 @@ __global__ void reshape_and_cache_flash_kernel_asym(
     cache_t* __restrict__ value_cache,         // same, with v_head_size
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
     const int64_t block_stride, const int64_t page_stride,
-    const int64_t head_stride, const int64_t key_stride,
-    const int64_t value_stride, const int num_heads, const int head_size,
+    const int64_t head_stride, const int64_t key_stride_t,
+    const int64_t key_stride_h, const int64_t value_stride_t,
+    const int64_t value_stride_h, const int num_heads, const int head_size,
     const int v_head_size, const int block_size, const float* k_scale,
     const float* v_scale, const int kv_scale_stride) {
   const int64_t token_idx = blockIdx.x;
@@ -447,8 +458,8 @@ __global__ void reshape_and_cache_flash_kernel_asym(
   const int64_t block_idx = slot_idx / block_size;
   const int64_t block_offset = slot_idx % block_size;
 
-  const scalar_t* __restrict__ key_src = key + token_idx * key_stride;
-  const scalar_t* __restrict__ value_src = value + token_idx * value_stride;
+  const scalar_t* __restrict__ key_src = key + token_idx * key_stride_t;
+  const scalar_t* __restrict__ value_src = value + token_idx * value_stride_t;
 
   cache_t* __restrict__ key_dst =
       key_cache + block_idx * block_stride + block_offset * page_stride;
@@ -462,8 +473,10 @@ __global__ void reshape_and_cache_flash_kernel_asym(
   const int warps_per_block = blockDim.x >> 5;
 
   for (int head = warp_id; head < num_heads; head += warps_per_block) {
-    const scalar_t* __restrict__ k_src_h = key_src + head * head_size;
-    const scalar_t* __restrict__ v_src_h = value_src + head * v_head_size;
+    const scalar_t* __restrict__ k_src_h =
+        key_src + static_cast<int64_t>(head) * key_stride_h;
+    const scalar_t* __restrict__ v_src_h =
+        value_src + static_cast<int64_t>(head) * value_stride_h;
 
     cache_t* __restrict__ k_dst_h =
         key_dst + static_cast<int64_t>(head) * head_stride;
@@ -847,16 +860,16 @@ __global__ void cp_gather_indexer_k_quant_cache_kernel(
 // KV_T is the data type of key and value tensors.
 // CACHE_T is the stored data type of kv-cache.
 // KV_DTYPE is the real data type of kv-cache.
-#define CALL_RESHAPE_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)                     \
-  vllm::reshape_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>                   \
-      <<<grid, block, 0, stream>>>(                                         \
-          reinterpret_cast<KV_T*>(key.data_ptr()),                          \
-          reinterpret_cast<KV_T*>(value.data_ptr()),                        \
-          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                 \
-          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),               \
-          slot_mapping.const_data_ptr<int64_t>(), key_stride, value_stride, \
-          num_heads, head_size, block_size, x,                              \
-          reinterpret_cast<const float*>(k_scale.data_ptr()),               \
+#define CALL_RESHAPE_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)                        \
+  vllm::reshape_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>                      \
+      <<<grid, block, 0, stream>>>(                                            \
+          reinterpret_cast<KV_T*>(key.data_ptr()),                             \
+          reinterpret_cast<KV_T*>(value.data_ptr()),                           \
+          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                    \
+          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),                  \
+          slot_mapping.const_data_ptr<int64_t>(), key_stride_t, key_stride_h,  \
+          value_stride_t, value_stride_h, num_heads, head_size, block_size, x, \
+          reinterpret_cast<const float*>(k_scale.data_ptr()),                  \
           reinterpret_cast<const float*>(v_scale.data_ptr()), interleaved_v);
 
 void reshape_and_cache(
@@ -871,18 +884,37 @@ void reshape_and_cache(
     torch::stable::Tensor& slot_mapping,  // [num_tokens]
     const std::string& kv_cache_dtype, torch::stable::Tensor& k_scale,
     torch::stable::Tensor& v_scale, bool interleaved_v) {
+  STD_TORCH_CHECK(key.dim() == 3 && value.dim() == 3,
+                  "key and value must be 3D tensors");
+  STD_TORCH_CHECK(slot_mapping.dim() == 1, "slot_mapping must be a 1D tensor");
   int num_tokens = slot_mapping.size(0);
   int num_heads = key.size(1);
   int head_size = key.size(2);
   int block_size = key_cache.size(3);
   int x = key_cache.size(4);
 
-  int key_stride = key.stride(0);
-  int value_stride = value.stride(0);
+  STD_TORCH_CHECK(key.size(0) >= num_tokens && value.size(0) >= num_tokens,
+                  "key and value must have at least num_tokens rows");
+  STD_TORCH_CHECK(value.size(1) == num_heads && value.size(2) == head_size,
+                  "key and value must have matching [num_heads, head_size]");
+  STD_TORCH_CHECK(
+      head_size <= 1 || (key.stride(2) == 1 && value.stride(2) == 1),
+      "key and value must be contiguous along head_size (dim 2)");
+  STD_TORCH_CHECK(num_tokens <= 1 || slot_mapping.stride(0) == 1,
+                  "slot_mapping must be contiguous");
+
+  if (num_tokens == 0) {
+    return;
+  }
+
+  int64_t key_stride_t = key.stride(0);
+  int64_t key_stride_h = key.stride(1);
+  int64_t value_stride_t = value.stride(0);
+  int64_t value_stride_h = value.stride(1);
   int head_div_x = head_size / x;
 
   dim3 grid(num_tokens);
-  dim3 block(std::min(num_heads * head_div_x, 512));
+  dim3 block(std::max(1, std::min(num_heads * head_div_x, 512)));
   const torch::stable::accelerator::DeviceGuard device_guard(
       key.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
@@ -902,8 +934,8 @@ void reshape_and_cache(
           reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                  \
           reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),                \
           slot_mapping.const_data_ptr<int64_t>(), block_stride, page_stride, \
-          head_stride, key_stride, value_stride, num_heads, head_size,       \
-          v_head_size, block_size,                                           \
+          head_stride, key_stride_t, key_stride_h, value_stride_t,           \
+          value_stride_h, num_heads, head_size, v_head_size, block_size,     \
           reinterpret_cast<const float*>(k_scale.data_ptr()),                \
           reinterpret_cast<const float*>(v_scale.data_ptr()),                \
           kv_scale_stride);
@@ -916,8 +948,9 @@ void reshape_and_cache(
           reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                  \
           reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),                \
           slot_mapping.const_data_ptr<int64_t>(), block_stride, page_stride, \
-          head_stride, key_stride, value_stride, num_heads, head_size,       \
-          block_size, reinterpret_cast<const float*>(k_scale.data_ptr()),    \
+          head_stride, key_stride_t, key_stride_h, value_stride_t,           \
+          value_stride_h, num_heads, head_size, block_size,                  \
+          reinterpret_cast<const float*>(k_scale.data_ptr()),                \
           reinterpret_cast<const float*>(v_scale.data_ptr()),                \
           kv_scale_stride);
 
@@ -942,10 +975,24 @@ void reshape_and_cache_flash(
   // before padding.
   // For compatibility with both cases, we use slot_mapping.size(0) as the
   // number of tokens.
+  STD_TORCH_CHECK(key.dim() == 3 && value.dim() == 3,
+                  "key and value must be 3D tensors");
+  STD_TORCH_CHECK(slot_mapping.dim() == 1, "slot_mapping must be a 1D tensor");
   int num_tokens = slot_mapping.size(0);
   int num_heads = key.size(1);
   int head_size = key.size(2);
   int v_head_size = value.size(2);
+
+  STD_TORCH_CHECK(key.size(0) >= num_tokens && value.size(0) >= num_tokens,
+                  "key and value must have at least num_tokens rows");
+  STD_TORCH_CHECK(key.size(1) == value.size(1),
+                  "key and value must have the same number of heads");
+  STD_TORCH_CHECK(head_size <= 1 || key.stride(2) == 1,
+                  "key must be contiguous along head_size (dim 2)");
+  STD_TORCH_CHECK(v_head_size <= 1 || value.stride(2) == 1,
+                  "value must be contiguous along head_size (dim 2)");
+  STD_TORCH_CHECK(num_tokens <= 1 || slot_mapping.stride(0) == 1,
+                  "slot_mapping must be contiguous");
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       key.get_device_index());
@@ -953,6 +1000,13 @@ void reshape_and_cache_flash(
 
   if (kv_cache_dtype == "nvfp4" || kv_cache_dtype == "nvfp4_4over6") {
 #if defined(ENABLE_NVFP4_SM100) || defined(ENABLE_NVFP4_SM120)
+    STD_TORCH_CHECK(
+        num_heads <= 1 ||
+            (key.stride(1) == head_size && value.stride(1) == v_head_size),
+        "NVFP4 KV cache requires contiguous heads in key and value");
+    if (num_tokens == 0) {
+      return;
+    }
     // NVFP4 dispatch is compiled separately for SM100+.
     extern void reshape_and_cache_nvfp4_dispatch(
         torch::stable::Tensor & key, torch::stable::Tensor & value,
@@ -974,8 +1028,10 @@ void reshape_and_cache_flash(
   // Original FP8/auto path.
   int block_size = key_cache.size(1);
 
-  int64_t key_stride = key.stride(0);
-  int64_t value_stride = value.stride(0);
+  int64_t key_stride_t = key.stride(0);
+  int64_t key_stride_h = key.stride(1);
+  int64_t value_stride_t = value.stride(0);
+  int64_t value_stride_h = value.stride(1);
   int64_t block_stride = key_cache.stride(0);
   int64_t page_stride = key_cache.stride(1);
   int64_t head_stride = key_cache.stride(2);
@@ -987,11 +1043,20 @@ void reshape_and_cache_flash(
                   "k_scale and v_scale must be of shape [1] or [num_heads]");
   int kv_scale_stride = (k_scale.numel() > 1) ? 1 : 0;
 
-  dim3 grid(num_tokens);
   // Only models with v_head_size != head_size take the kernel below; everything
   // else keeps using the kernel above, so its codegen is untouched.
   if (v_head_size == head_size) {
-    dim3 block(std::min(num_heads * head_size, 512));
+    if (num_tokens == 0) {
+      return;
+    }
+    const bool is_contiguous_heads =
+        (head_stride == head_size) &&
+        (num_heads <= 1 ||
+         (key_stride_h == head_size && value_stride_h == head_size));
+    dim3 grid(num_tokens);
+    dim3 block((is_contiguous_heads && kv_scale_stride == 0)
+                   ? std::max(1, std::min(num_heads * head_size, 512))
+                   : 32 * std::max(1, std::min(num_heads, 16)));
     DISPATCH_BY_KV_CACHE_DTYPE(key.scalar_type(), kv_cache_dtype,
                                CALL_RESHAPE_AND_CACHE_FLASH);
   } else {
@@ -1002,14 +1067,16 @@ void reshape_and_cache_flash(
     STD_TORCH_CHECK(key_cache.size(0) == value_cache.size(0) &&
                         key_cache.size(1) == value_cache.size(1),
                     "key_cache and value_cache must share block geometry");
-    STD_TORCH_CHECK(key.size(1) == value.size(1),
-                    "key and value must have the same number of heads");
     STD_TORCH_CHECK(value_cache.stride(2) == head_stride,
                     "key_cache and value_cache must share a head stride");
+    if (num_tokens == 0) {
+      return;
+    }
     // Only the strided walk applies here, and V's width is the single extra
     // argument. One warp per head, and at least one warp so the head loop
     // always advances.
-    dim3 block(32 * std::min(num_heads, 16));
+    dim3 grid(num_tokens);
+    dim3 block(32 * std::max(1, std::min(num_heads, 16)));
     DISPATCH_BY_KV_CACHE_DTYPE(key.scalar_type(), kv_cache_dtype,
                                CALL_RESHAPE_AND_CACHE_FLASH_ASYM);
   }
@@ -1259,16 +1326,54 @@ void concat_and_cache_mla_grouped(
 
 namespace vllm {
 
+constexpr int kConvertFp8MaxOuterDims = 8;
+
+struct ConvertFp8Layout {
+  int64_t sizes[kConvertFp8MaxOuterDims];
+  int64_t src_strides[kConvertFp8MaxOuterDims];
+  int64_t dst_strides[kConvertFp8MaxOuterDims];
+  int num_outer_dims;
+};
+
 template <typename Tout, typename Tin, Fp8KVCacheDataType kv_dt>
 __global__ void convert_fp8_kernel(const Tin* __restrict__ src_cache,
                                    Tout* __restrict__ dst_cache,
-                                   const float scale,
-                                   const int64_t block_stride) {
-  const int64_t block_idx = blockIdx.x;
-  for (int i = threadIdx.x; i < block_stride; i += blockDim.x) {
-    int64_t idx = block_idx * block_stride + i;
-    dst_cache[idx] =
-        fp8::scaled_convert<Tout, Tin, kv_dt>(src_cache[idx], scale);
+                                   const float scale, const int64_t num_rows,
+                                   const int64_t row_size,
+                                   const int64_t chunks_per_row,
+                                   const int64_t chunk_size,
+                                   const ConvertFp8Layout layout) {
+  const int64_t total_chunks = num_rows * chunks_per_row;
+  for (int64_t chunk_idx = blockIdx.x; chunk_idx < total_chunks;
+       chunk_idx += gridDim.x) {
+    const int64_t row_idx =
+        (chunks_per_row == 1) ? chunk_idx : (chunk_idx / chunks_per_row);
+    const int64_t col_start =
+        (chunks_per_row == 1) ? 0 : (chunk_idx % chunks_per_row) * chunk_size;
+    const int64_t col_end = (col_start + chunk_size < row_size)
+                                ? (col_start + chunk_size)
+                                : row_size;
+
+    int64_t src_row_offset = 0;
+    int64_t dst_row_offset = 0;
+    if (layout.num_outer_dims == 1) {
+      src_row_offset = row_idx * layout.src_strides[0];
+      dst_row_offset = row_idx * layout.dst_strides[0];
+    } else if (layout.num_outer_dims > 1) {
+      int64_t rem = row_idx;
+      for (int d = layout.num_outer_dims - 1; d >= 0; --d) {
+        const int64_t coord = rem % layout.sizes[d];
+        rem /= layout.sizes[d];
+        src_row_offset += coord * layout.src_strides[d];
+        dst_row_offset += coord * layout.dst_strides[d];
+      }
+    }
+
+    const Tin* __restrict__ src_row = src_cache + src_row_offset;
+    Tout* __restrict__ dst_row = dst_cache + dst_row_offset;
+    for (int64_t i = col_start + threadIdx.x; i < col_end; i += blockDim.x) {
+      dst_row[i] = fp8::scaled_convert<Tout, Tin, kv_dt>(src_row[i], scale);
+    }
   }
 }
 
@@ -1276,8 +1381,10 @@ __global__ void convert_fp8_kernel(const Tin* __restrict__ src_cache,
 
 #define CALL_CONVERT_FP8(Tout, Tin, KV_DTYPE)                                \
   vllm::convert_fp8_kernel<Tout, Tin, KV_DTYPE><<<grid, block, 0, stream>>>( \
-      reinterpret_cast<Tin*>(src_cache.data_ptr()),                          \
-      reinterpret_cast<Tout*>(dst_cache.data_ptr()), scale, block_stride);
+      reinterpret_cast<const Tin*>(src_cache.data_ptr()),                    \
+      reinterpret_cast<Tout*>(dst_cache.data_ptr()),                         \
+      static_cast<float>(scale), num_rows, row_size, chunks_per_row,         \
+      chunk_size, layout);
 
 // Only for testing.
 void convert_fp8(torch::stable::Tensor& dst_cache,
@@ -1285,17 +1392,112 @@ void convert_fp8(torch::stable::Tensor& dst_cache,
                  const std::string& kv_cache_dtype) {
   torch::stable::Device src_device = src_cache.device();
   torch::stable::Device dst_device = dst_cache.device();
-  STD_TORCH_CHECK(src_device.is_cuda(), "src must be on a GPU")
-  STD_TORCH_CHECK(dst_device.is_cuda(), "dst must be on a GPU")
+  STD_TORCH_CHECK(src_device.is_cuda(), "src must be on a GPU");
+  STD_TORCH_CHECK(dst_device.is_cuda(), "dst must be on a GPU");
   STD_TORCH_CHECK(src_device.index() == dst_device.index(),
                   "src and dst must be on the same GPU");
+  STD_TORCH_CHECK(src_cache.dim() >= 1 && dst_cache.dim() >= 1,
+                  "src_cache and dst_cache must be at least 1D");
+  STD_TORCH_CHECK(src_cache.numel() == dst_cache.numel(),
+                  "src_cache and dst_cache must have the same numel");
+  STD_TORCH_CHECK(kv_cache_dtype == "auto" || kv_cache_dtype == "fp8" ||
+                      kv_cache_dtype == "fp8_e4m3",
+                  "Unsupported data type: ", kv_cache_dtype);
+
   torch::stable::accelerator::DeviceGuard device_guard(src_device.index());
 
-  int64_t num_blocks = src_cache.size(0);
-  int64_t block_stride = src_cache.stride(0);
+  vllm::ConvertFp8Layout layout{};
+  int64_t num_rows = 1;
+  int64_t row_size = src_cache.numel();
 
-  dim3 grid(num_blocks);
-  dim3 block(std::min(block_stride, int64_t(512)));
+  if (!src_cache.is_contiguous() || !dst_cache.is_contiguous()) {
+    STD_TORCH_CHECK(src_cache.sizes().equals(dst_cache.sizes()),
+                    "non-contiguous src_cache and dst_cache must have the same "
+                    "shape");
+    const int ndim = src_cache.dim();
+    const int64_t last_size = src_cache.size(ndim - 1);
+    STD_TORCH_CHECK(
+        last_size <= 1 || (src_cache.stride(ndim - 1) == 1 &&
+                           dst_cache.stride(ndim - 1) == 1),
+        "src_cache and dst_cache must be contiguous in the last dimension");
+
+    if (row_size > 0) {
+      std::vector<std::pair<int64_t, int64_t>> dst_stride_sizes;
+      dst_stride_sizes.reserve(ndim);
+      for (int d = 0; d < ndim; ++d) {
+        const int64_t sz = dst_cache.size(d);
+        if (sz > 1) {
+          STD_TORCH_CHECK(src_cache.stride(d) >= 0,
+                          "src_cache must have non-negative strides");
+          STD_TORCH_CHECK(dst_cache.stride(d) > 0,
+                          "dst_cache must have positive strides for "
+                          "non-singleton dimensions");
+          dst_stride_sizes.emplace_back(dst_cache.stride(d), sz);
+        }
+      }
+      std::sort(dst_stride_sizes.begin(), dst_stride_sizes.end());
+      for (size_t i = 0; i + 1 < dst_stride_sizes.size(); ++i) {
+        STD_TORCH_CHECK(
+            dst_stride_sizes[i + 1].first >=
+                dst_stride_sizes[i].first * dst_stride_sizes[i].second,
+            "dst_cache must not have overlapping strides");
+      }
+
+      row_size = last_size;
+      struct DimInfo {
+        int64_t size;
+        int64_t src_stride;
+        int64_t dst_stride;
+      };
+      std::vector<DimInfo> rev_outer_dims;
+      rev_outer_dims.reserve(ndim);
+      for (int d = ndim - 2; d >= 0; --d) {
+        const int64_t sz = src_cache.size(d);
+        if (sz == 1) {
+          continue;
+        }
+        const int64_t s_stride = src_cache.stride(d);
+        const int64_t d_stride = dst_cache.stride(d);
+        if (rev_outer_dims.empty() && s_stride == row_size &&
+            d_stride == row_size) {
+          row_size *= sz;
+        } else if (!rev_outer_dims.empty() &&
+                   s_stride == rev_outer_dims.back().src_stride *
+                                   rev_outer_dims.back().size &&
+                   d_stride == rev_outer_dims.back().dst_stride *
+                                   rev_outer_dims.back().size) {
+          rev_outer_dims.back().size *= sz;
+        } else {
+          rev_outer_dims.push_back({sz, s_stride, d_stride});
+        }
+      }
+      STD_TORCH_CHECK(static_cast<int>(rev_outer_dims.size()) <=
+                          vllm::kConvertFp8MaxOuterDims,
+                      "convert_fp8 supports at most ",
+                      vllm::kConvertFp8MaxOuterDims,
+                      " non-contiguous outer dimensions");
+      layout.num_outer_dims = static_cast<int>(rev_outer_dims.size());
+      num_rows = 1;
+      for (int i = 0; i < layout.num_outer_dims; ++i) {
+        const auto& info = rev_outer_dims[layout.num_outer_dims - 1 - i];
+        layout.sizes[i] = info.size;
+        layout.src_strides[i] = info.src_stride;
+        layout.dst_strides[i] = info.dst_stride;
+        num_rows *= info.size;
+      }
+    }
+  }
+
+  if (src_cache.numel() == 0) {
+    return;
+  }
+
+  constexpr int64_t chunk_size = 2048;
+  const int64_t chunks_per_row = div_ceil(row_size, chunk_size);
+  const int64_t total_chunks = num_rows * chunks_per_row;
+  dim3 grid(static_cast<unsigned int>(
+      std::min<int64_t>(total_chunks, int64_t(65535))));
+  dim3 block(static_cast<unsigned int>(std::min<int64_t>(row_size, 512)));
   const cudaStream_t stream = get_current_cuda_stream();
 
   if (kv_cache_dtype == "auto") {
@@ -1314,8 +1516,10 @@ void convert_fp8(torch::stable::Tensor& dst_cache,
     } else if (dst_cache.scalar_type() ==
                torch::headeronly::ScalarType::BFloat16) {
       CALL_CONVERT_FP8(__nv_bfloat16, uint8_t, vllm::Fp8KVCacheDataType::kAuto);
+    } else {
+      STD_TORCH_CHECK(false, "Unsupported tensor dtype combination");
     }
-  } else if (kv_cache_dtype == "fp8" || kv_cache_dtype == "fp8_e4m3") {
+  } else {
     if (src_cache.scalar_type() == torch::headeronly::ScalarType::Float) {
       CALL_CONVERT_FP8(uint8_t, float, vllm::Fp8KVCacheDataType::kFp8E4M3);
     } else if (src_cache.scalar_type() == torch::headeronly::ScalarType::Half) {
@@ -1333,9 +1537,9 @@ void convert_fp8(torch::stable::Tensor& dst_cache,
                torch::headeronly::ScalarType::BFloat16) {
       CALL_CONVERT_FP8(__nv_bfloat16, uint8_t,
                        vllm::Fp8KVCacheDataType::kFp8E4M3);
+    } else {
+      STD_TORCH_CHECK(false, "Unsupported tensor dtype combination");
     }
-  } else {
-    STD_TORCH_CHECK(false, "Unsupported data type: ", kv_cache_dtype);
   }
 }
 
