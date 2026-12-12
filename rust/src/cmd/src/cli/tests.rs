@@ -1943,11 +1943,8 @@ fn serve_rejects_log_outputs_without_log_requests() {
     assert!(config(&["--enable-log-outputs", "--enable-log-requests"]).validate().is_ok());
 }
 
-/// The Rust frontend logs no request bodies, so a body log level other than
-/// Python's default DEBUG fails startup where Python would log them: under
-/// `--enable-log-requests`.
 #[test]
-fn request_body_log_level_other_than_debug_fails_under_enable_log_requests() {
+fn serve_accepts_request_body_log_levels() {
     let config = |flags: &[&str]| {
         let cli = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].iter().chain(flags))
             .unwrap();
@@ -1958,20 +1955,28 @@ fn request_body_log_level_other_than_debug_fails_under_enable_log_requests() {
     };
     let level = |level| ["--enable-log-requests", "--request-body-log-level", level];
 
-    config(&level("debug")).validate().unwrap();
+    for (name, expected) in [("debug", LogLevel::Debug), ("INFO", LogLevel::Info)] {
+        let config = config(&level(name));
+        config.validate().unwrap();
+        assert_eq!(
+            config.server.api_server_options.request_body_log_level,
+            Some(expected)
+        );
+    }
     config(&["--request-body-log-level", "INFO"]).validate().unwrap();
-    let error = config(&level("INFO")).validate().unwrap_err();
-    expect!["VLLM_REQUEST_BODY_LOG_LEVEL=INFO is not implemented in Rust frontend, which does not log request bodies; only DEBUG is supported with --enable-log-requests"]
-        .assert_eq(&format!("{error:#}"));
-    // Like Python, which only warns, a name that is no logging level logs no
-    // bodies, so it is accepted, with or without request logging.
-    config(&level("OFF")).validate().unwrap();
-    config(&["--request-body-log-level", "OFF"]).validate().unwrap();
+    let config = config(&level("OFF"));
+    config.validate().unwrap();
+    assert_eq!(
+        config.server.api_server_options.request_body_log_level,
+        None
+    );
 
     // Python passes the upper-cased name in `--args-json`.
-    let args =
-        read_args_json(r#"{"model_tag":"Qwen/Qwen3-0.6B","request_body_log_level":"WARNING"}"#)
-            .unwrap();
+    let args = read_args_json(
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","enable_log_requests":true,"request_body_log_level":"WARNING"}"#,
+    )
+    .unwrap();
+    assert!(args.api_server_options().enable_log_requests);
     assert_eq!(
         args.api_server_options().request_body_log_level,
         Some(LogLevel::Warning)

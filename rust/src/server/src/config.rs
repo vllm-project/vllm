@@ -122,9 +122,7 @@ pub struct ApiServerOptions {
     pub max_completion_prompts: i64,
     /// Level at which Python logs each request's JSON body under
     /// `enable_log_requests` (`VLLM_REQUEST_BODY_LOG_LEVEL`, default DEBUG),
-    /// or `None` to log no bodies, as Python does for a name that is no
-    /// logging level. Request bodies are not logged yet, so `validate`
-    /// accepts no other level there.
+    /// or `None` when the configured name is not a logging level.
     #[educe(Default(expression = Some(LogLevel::Debug)))]
     pub request_body_log_level: Option<LogLevel>,
 }
@@ -515,15 +513,6 @@ impl ServerConfig {
             && !self.api_server_options.enable_log_requests
         {
             bail!("--enable-log-outputs requires --enable-log-requests");
-        }
-        if self.api_server_options.enable_log_requests
-            && let Some(level) = self.api_server_options.request_body_log_level
-            && level != LogLevel::Debug
-        {
-            bail!(
-                "VLLM_REQUEST_BODY_LOG_LEVEL={level} is not implemented in Rust frontend, which \
-                 does not log request bodies; only DEBUG is supported with --enable-log-requests"
-            );
         }
         registry.validate_renderer_selection(&self.renderer)?;
         registry.validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;

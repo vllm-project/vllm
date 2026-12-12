@@ -17339,10 +17339,12 @@ async fn log_error_stack_disabled_logs_nothing() {
     assert_eq!(error_log_lines(false).await, Vec::<String>::new());
 }
 
-/// Captures the events `--enable-log-outputs` logs, one `LEVEL field=value ...`
-/// line per event.
+/// Captures request-body and output events as `LEVEL field=value ...` lines.
 #[derive(Clone, Default)]
-struct OutputLogCapture(Arc<std::sync::Mutex<Vec<String>>>);
+struct OutputLogCapture {
+    outputs: Arc<std::sync::Mutex<Vec<String>>>,
+    request_bodies: Arc<std::sync::Mutex<Vec<String>>>,
+}
 
 impl OutputLogCapture {
     /// Start capturing from an empty log. The capture is the global subscriber
@@ -17361,12 +17363,13 @@ impl OutputLogCapture {
                 capture
             })
             .clone();
-        capture.0.lock().expect("output log lock").clear();
+        capture.outputs.lock().expect("output log lock").clear();
+        capture.request_bodies.lock().expect("request body log lock").clear();
         capture
     }
 
     fn lines(&self) -> String {
-        self.0.lock().expect("output log lock").join("\n")
+        self.outputs.lock().expect("output log lock").join("\n")
     }
 }
 
@@ -17392,9 +17395,11 @@ where
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
-        if event.metadata().target() != "vllm_server::routes::output_log" {
-            return;
-        }
+        let entries = match event.metadata().target() {
+            "vllm_server::routes::output_log" => &self.outputs,
+            "vllm_server::routes::request_log" => &self.request_bodies,
+            _ => return,
+        };
         let mut line = event.metadata().level().to_string();
         let in_request = ctx.event_scope(event).is_some_and(|mut scope| {
             scope.any(|span| span.extensions().get::<CapturedRequestId>().is_some())
@@ -17407,7 +17412,7 @@ where
                 line.push_str(&format!(" {}={value:?}", field.name()));
             },
         );
-        self.0.lock().expect("output log lock").push(line);
+        entries.lock().expect("log capture lock").push(line);
     }
 }
 
@@ -17488,6 +17493,54 @@ fn chat_body(stream: bool) -> serde_json::Value {
         "stream": stream,
         "messages": [{"role": "user", "content": "hello"}]
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn request_body_logging_uses_the_configured_level_and_length() {
+    use vllm_tracing::LogLevel;
+
+    for (enabled, level, max_log_len) in [
+        (true, LogLevel::Debug, None),
+        (true, LogLevel::Info, Some(0)),
+        (false, LogLevel::Info, None),
+    ] {
+        let mut request = chat_body(false);
+        request["request_id"] = json!("request-body-log-test");
+        let (_app, response, engine_task, capture) = output_log_response(
+            ApiServerOptions {
+                enable_log_requests: enabled,
+                request_body_log_level: Some(level),
+                log_outputs: crate::config::OutputLogConfig {
+                    max_log_len,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            vec![(token_ids("Hi"), Some(EngineCoreFinishReason::Length))],
+            "/v1/chat/completions",
+            request,
+        )
+        .await;
+        to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.finish().await;
+        let events = capture.request_bodies.lock().expect("request body log lock");
+        if !enabled {
+            assert!(events.is_empty(), "{events:?}");
+            continue;
+        }
+        let [event] = events.as_slice() else {
+            panic!("expected one request body event, got {events:?}");
+        };
+        assert!(event.starts_with(level.as_str()), "{event}");
+        assert!(event.contains("chatcmpl-request-body-log-test"), "{event}");
+        if max_log_len == Some(0) {
+            assert!(event.contains("body=\"\""), "{event}");
+            assert!(!event.contains("hello"), "{event}");
+        } else {
+            assert!(event.contains(r#"\"content\":\"hello\""#), "{event}");
+        }
+    }
 }
 
 /// Reasoning, then content split over two updates, the last one cut off by

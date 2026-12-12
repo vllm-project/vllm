@@ -64,6 +64,7 @@ pub async fn generate(
 ) -> Result<Response, ApiError> {
     let request_context =
         resolve_request_context(&headers, "generate-tokens-", body.request_id.as_deref())?;
+    state.api_server_options.log_request_body(&request_context.request_id, &body);
     let lora_resolution = state.resolve_model_with_loras(body.model.as_deref()).await;
 
     let mut media = MultimodalInput::default();
