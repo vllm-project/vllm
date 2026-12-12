@@ -294,6 +294,39 @@ def pod_index(global_dp_rank: int, dp_size_local: int) -> int:
     return global_dp_rank // dp_size_local if dp_size_local else 0
 
 
+def get_moriio_dp_size_local(vllm_config: VllmConfig) -> int:
+    """Ranks per pod, used to fold this engine's ports and advertised to peers.
+
+    Taken from `kv_connector_extra_config["dp_size_local"]` when set, else from
+    `data_parallel_size_local`.
+
+    Raises:
+        ValueError: If `dp_size_local` is set without one DP rank per engine, or
+            does not divide `data_parallel_size`.
+
+    """
+    assert vllm_config.kv_transfer_config is not None
+    pc = vllm_config.parallel_config
+    configured = vllm_config.kv_transfer_config.kv_connector_extra_config.get(
+        "dp_size_local"
+    )
+    if configured is None:
+        return pc.data_parallel_size_local
+    dp_size_local = int(configured)
+    if (
+        pc.data_parallel_size_local != 1
+        or dp_size_local < 1
+        or pc.data_parallel_size % dp_size_local
+    ):
+        raise ValueError(
+            f"kv_connector_extra_config.dp_size_local={dp_size_local} needs one "
+            "DP rank per engine (data_parallel_size_local=1, got "
+            f"{pc.data_parallel_size_local}) and must divide "
+            f"data_parallel_size={pc.data_parallel_size}"
+        )
+    return dp_size_local
+
+
 def fill_remote_pod_from_config(
     params: dict[str, Any], extra_config: dict, is_producer: bool
 ) -> None:
@@ -421,13 +454,14 @@ class MoRIIOConfig:
         # Fold the global data_parallel_rank back to [0, dp_size_local) for
         # per-node port allocation (handles the external-DP sentinel).
         pc = vllm_config.parallel_config
-        dp_rank = fold_local_rank(pc.data_parallel_rank, pc.data_parallel_size_local)
+        dp_size_local = get_moriio_dp_size_local(vllm_config)
+        dp_rank = fold_local_rank(pc.data_parallel_rank, dp_size_local)
         base_notify_port = int(extra_config["notify_port"])
         tp_size = get_tensor_model_parallel_world_size()
         pp_size = pc.pipeline_parallel_size
         pp_rank = get_pipeline_model_parallel_rank() if pp_size > 1 else 0
         pp_port_stride = get_pp_port_stride(
-            tp_size, pc.data_parallel_size_local or pc.data_parallel_size
+            tp_size, dp_size_local or pc.data_parallel_size
         )
         port_offset = get_port_offset(
             dp_rank, tp_rank, tp_size, pp_rank=pp_rank, pp_stride=pp_port_stride
