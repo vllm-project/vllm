@@ -82,7 +82,7 @@ def vqa_ppl_test(
         model_info.name,
         gpu_memory_utilization=0.7,
         max_num_seqs=1,
-        max_model_len=4096,
+        max_model_len=model_info.max_model_len or 4096,
         mm_processor_kwargs=mm_processor_kwargs,
         **vllm_extra_kwargs,
     ) as vllm_model:
