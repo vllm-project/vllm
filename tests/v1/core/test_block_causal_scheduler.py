@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Scheduling of NemotronForDecision block-causal reads: prefill chunks end on
+block ends, and prefix-cache hits keep whole blocks."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from vllm.model_executor.models.nemotron_block_causal import (
+    BLOCK_CAUSAL,
+    BlockCausalSpec,
+)
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.sched import block_causal_scheduler
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.block_causal_scheduler import (
+    BlockCausalAsyncScheduler,
+    BlockCausalScheduler,
+)
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request
+
+from .utils import EOS_TOKEN_ID, create_scheduler
+
+pytestmark = pytest.mark.cpu_test
+
+MARKER = 9
+READ = 100
+#: Blocks of exactly 10 tokens (the delimiter 7 never occurs) before the marker.
+SPEC = {
+    "min_block_len": 10,
+    "max_block_len": 10,
+    "max_blocks": 64,
+    "final_block_marker": [MARKER],
+    "delimiter_token_ids": [7],
+}
+#: Closed blocks [0, 10) [10, 20) [20, 30), final block [30, 41).
+PROMPT = [*range(1000, 1030), MARKER, *range(10, 19), READ]
+
+
+@pytest.fixture(autouse=True)
+def block_causal_model(monkeypatch):
+    """The test model's config reads `SPEC`, as the NemotronForDecision hook
+    leaves it."""
+    spec = BlockCausalSpec.from_config(SimpleNamespace(**{BLOCK_CAUSAL: SPEC}))
+    monkeypatch.setattr(
+        block_causal_scheduler.BlockCausalSpec,
+        "from_config",
+        classmethod(lambda cls, hf_config: spec),
+    )
+
+
+def make_scheduler(async_scheduling: bool = False) -> Scheduler:
+    return create_scheduler(
+        max_num_batched_tokens=16,
+        max_model_len=64,
+        enable_prefix_caching=True,
+        block_size=4,
+        skip_tokenizer_init=True,
+        async_scheduling=async_scheduling,
+        scheduler_cls=BlockCausalScheduler,
+    )
+
+
+def make_request(req_id: str, prompt: list[int]) -> Request:
+    params = SamplingParams(max_tokens=1)
+    params.update_from_generation_config({}, EOS_TOKEN_ID)
+    init_none_hash(sha256)
+    return Request(
+        request_id=req_id,
+        prompt_token_ids=prompt,
+        sampling_params=params,
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+
+
+def run(scheduler: Scheduler, request: Request) -> list[tuple[int, int]]:
+    """Prefill `request` alone: the computed and scheduled tokens of each step."""
+    scheduler.add_request(request)
+    steps = []
+    while not request.is_finished():
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens[request.request_id]
+        # The scheduler has counted the step's tokens, and any cache hit.
+        computed = request.num_computed_tokens - scheduled
+        steps.append((computed, scheduled))
+        # A prefill chunk samples a token only at the end of the prompt.
+        done = computed + scheduled == request.num_prompt_tokens
+        scheduler.update_from_output(
+            output, ModelRunnerOutput([request.request_id], [[0] if done else []])
+        )
+    return steps
+
+
+def test_scheduler_builds_its_async_twin():
+    assert type(make_scheduler()) is BlockCausalScheduler
+    scheduler = make_scheduler(async_scheduling=True)
+    assert isinstance(scheduler, BlockCausalAsyncScheduler)
+    assert isinstance(scheduler, AsyncScheduler)
+
+
+def test_prefill_chunks_end_on_block_ends():
+    """A 16-token step computes one 10-token block at a time; the final block
+    runs whole."""
+    assert run(make_scheduler(), make_request("a", PROMPT)) == [
+        (0, 10),
+        (10, 10),
+        (20, 10),
+        (30, 11),
+    ]
+
+
+def test_prefix_cache_hits_keep_whole_blocks():
+    """A page is shared only with the whole block that holds it: a prompt that
+    differs at 15 shares the pages [0, 8), and prefills from there to the end
+    of block [10, 20). Token-only keys would also share [8, 12)."""
+    scheduler = make_scheduler()
+    run(scheduler, make_request("a", PROMPT))
+    other = [*PROMPT[:15], 5, *PROMPT[16:]]
+    assert run(scheduler, make_request("b", other))[0] == (8, 12)
+    # The same prompt shares every closed block, and recomputes the pages of
+    # the final block that are not full.
+    assert run(scheduler, make_request("c", list(PROMPT)))[0] == (40, 1)
+
+
+def test_a_block_larger_than_a_step_is_refused():
+    scheduler = make_scheduler()
+    # Without the marker the whole prompt is the final block: 41 tokens.
+    request = make_request("big", [t for t in PROMPT if t != MARKER] + [READ])
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert not output.num_scheduled_tokens
+    outputs = scheduler.update_from_output(output, ModelRunnerOutput([], []))
+    (result,) = outputs[0].outputs
+    assert result.request_id == "big"
+    assert result.error is not None
+    assert "has 41 tokens, more than one step computes (16)" in result.error.message
+    assert request.is_finished()

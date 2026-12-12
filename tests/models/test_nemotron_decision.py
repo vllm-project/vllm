@@ -4,6 +4,7 @@
 
 import json
 
+import numpy as np
 import pytest
 import regex as re
 import torch
@@ -17,6 +18,14 @@ from vllm.config import (
 )
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.entrypoints.common.cli_args import make_arg_parser
+from vllm.model_executor.models.nemotron_block_causal import (
+    BLOCK_CAUSAL,
+    BlockCausalSpec,
+    BlockLayout,
+    final_block_start,
+    request_layout,
+    split_segments,
+)
 from vllm.model_executor.models.nemotron_packed_layout import (
     ALL_QUESTIONS,
     ATTENTION_LAYOUT,
@@ -774,3 +783,155 @@ def test_segment_lengths_are_checked_when_a_request_is_admitted(
     else:
         with pytest.raises(VLLMValidationError, match=refusal):
             processor.process_inputs("read", prompt, params, ("generate",))
+
+
+BLOCK_CAUSAL_SPEC = {
+    "min_block_len": 4,
+    "max_block_len": 8,
+    "max_blocks": 3,
+    "final_block_marker": [29, 28],
+    "delimiter_token_ids": [27],
+}
+"""Blocks of 4 to 8 tokens, cut after token 27, before the last 29, 28."""
+
+
+@pytest.mark.parametrize("config", [{BLOCK_CAUSAL: BLOCK_CAUSAL_SPEC}], indirect=True)
+def test_block_causal_reads_attend_over_the_kv_cache(config, backbone):
+    """A block-causal checkpoint keeps prefix caching and chunked prefill, and
+    reads with the KV cache, the block-causal state and scheduler, and without
+    packed reads."""
+    from vllm.model_executor.models.nemotron_decision import (
+        NemotronBlockCausalModelState,
+    )
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.worker.gpu.model_states import resolve_model_state_cls
+
+    hf_config = config.model_config.hf_config
+    assert hf_config.is_causal
+    assert BlockCausalSpec.from_config(hf_config) == BlockCausalSpec(
+        4, 8, 3, (29, 28), frozenset({27})
+    )
+    assert config.cache_config.enable_prefix_caching
+    assert config.scheduler_config.enable_chunked_prefill
+    assert config.scheduler_config.scheduler_cls == (
+        "vllm.v1.core.sched.block_causal_scheduler.BlockCausalScheduler"
+    )
+    assert config.attention_config.backend == AttentionBackendEnum.FLASH_ATTN
+    assert f"the checkpoint sets {BLOCK_CAUSAL}" in (cannot_pack(config) or "")
+    assert config.model_config.logits_processors == [VALIDATORS[False]]
+    assert resolve_model_state_cls(config, backbone) is NemotronBlockCausalModelState
+    for layer in backbone.model.layers:
+        assert layer.self_attn.attn.attn_type == AttentionType.DECODER
+
+
+@pytest.mark.parametrize(
+    ("spec", "server", "refusal"),
+    [
+        ({"min_block_len": 4}, {}, "needs max_block_len, max_blocks"),
+        ({**BLOCK_CAUSAL_SPEC, "block_len": 4}, {}, "unknown keys ['block_len']"),
+        ({**BLOCK_CAUSAL_SPEC, "max_block_len": 2}, {}, "min_block_len <= max_block"),
+        ({**BLOCK_CAUSAL_SPEC, "max_blocks": "3"}, {}, "takes integers"),
+        (4096, {}, "takes an object"),
+        (BLOCK_CAUSAL_SPEC, {"max_num_batched_tokens": 6}, "must be at least"),
+        (BLOCK_CAUSAL_SPEC, {"packed": True}, "cannot run packed reads"),
+        (
+            {"min_block_len": 4, "max_block_len": 8, "max_blocks": 3},
+            {},
+            "needs the tokenizer",
+        ),
+    ],
+    ids=[
+        "missing-keys",
+        "unknown-key",
+        "min-over-max",
+        "not-an-int",
+        "not-an-object",
+        "block-over-step",
+        "packed-layout",
+        "no-tokenizer",
+    ],
+)
+def test_block_causal_spec_is_checked_at_startup(tmp_path, spec, server, refusal):
+    save_checkpoint(
+        tmp_path,
+        **{BLOCK_CAUSAL: spec},
+        **(PACKED if server.get("packed") else {}),
+    )
+    with pytest.raises(ValueError, match=re.escape(refusal)):
+        VllmConfig(
+            model_config=ModelConfig(model=str(tmp_path), skip_tokenizer_init=True),
+            scheduler_config=SchedulerConfig(
+                max_model_len=128,
+                max_num_seqs=2,
+                max_num_batched_tokens=server.get("max_num_batched_tokens", 128),
+                is_encoder_decoder=False,
+                enable_chunked_prefill=True,
+            ),
+        )
+
+
+def trained_mask(prompt_len: int, ends: list[int]) -> np.ndarray:
+    """The block-causal mask of training: a closed block sees itself and the
+    blocks before it, the final block sees the whole prompt."""
+    mask = np.zeros((prompt_len, prompt_len), dtype=bool)
+    starts = [0, *ends]
+    for start, end in zip(starts, ends):
+        mask[start:end, :end] = True
+    mask[starts[-1] :] = True
+    return mask
+
+
+def segment_mask(layout: BlockLayout, total: int, steps: list[tuple[int, int]]):
+    """The (query, key) pairs the attention sequences of `steps` allow."""
+    mask = np.zeros((total, total), dtype=bool)
+    for start, num_tokens in steps:
+        segments = split_segments([0, num_tokens], [start], [layout])
+        bounds = segments.query_start_loc
+        for q_start, q_end, seq_len in zip(bounds, bounds[1:], segments.seq_lens):
+            mask[start + q_start : start + q_end, :seq_len] = True
+    return mask
+
+
+def test_block_causal_segments_give_the_trained_mask_in_one_step_or_chunked():
+    """The attention sequences of a prompt read in one step, or in the chunks
+    the scheduler cuts, give the trained mask; tokens after the prompt attend
+    causally."""
+    spec = BlockCausalSpec.from_config(
+        Ministral3Config(**{BLOCK_CAUSAL: BLOCK_CAUSAL_SPEC})
+    )
+    assert spec is not None
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        prompt = rng.integers(20, 30, int(rng.integers(2, 60))).tolist() + [31]
+        layout = request_layout(spec, prompt)
+        n = len(prompt)
+        # Cuts after 27 and at 8 tokens, at most 3, before the last 29, 28.
+        limit = final_block_start(prompt[:-1], [29, 28])
+        assert all(e <= limit for e in layout.ends) and len(layout.ends) <= 3
+        want = trained_mask(n, layout.ends)
+        assert (segment_mask(layout, n, [(0, n)]) == want).all()
+        budget = layout.largest_block() + int(rng.integers(0, 6))
+        steps, start = [], 0
+        while start < n:
+            end = layout.chunk_end(start, min(n, start + budget))
+            assert end in (*layout.ends, n)
+            steps.append((start, end - start))
+            start = end
+        assert (segment_mask(layout, n, steps) == want).all()
+        # A resumed request prefills its outputs with its prompt.
+        with_outputs = segment_mask(layout, n + 3, [(0, n + 3)])
+        assert (with_outputs[:n, :n] == want).all()
+        assert (with_outputs[n:] == np.tri(n + 3, dtype=bool)[n:]).all()
+
+
+def test_block_causal_page_keys_cover_the_whole_block():
+    """A page's prefix-cache key covers the block that holds its last token."""
+    layout = BlockLayout(prompt_len=41, ends=[10, 20, 30])
+    prompt = list(range(1000, 1041))
+    changed = [*prompt[:15], 5, *prompt[16:]]
+    other = BlockLayout(prompt_len=41, ends=[10, 20, 30])
+    assert layout.page_key(prompt, 8) == other.page_key(changed, 8)
+    assert layout.page_key(prompt, 12) != other.page_key(changed, 12)
+    assert layout.page_key(prompt, 24) == other.page_key(changed, 24)
+    # Pages past the prompt depend on where it ends.
+    assert layout.page_key(prompt, 44) != BlockLayout(42, []).page_key(prompt, 44)

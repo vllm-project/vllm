@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from vllm.model_executor.models.nemotron_block_causal import BLOCK_CAUSAL
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
@@ -68,7 +69,7 @@ def state_end_token_id(hf_config: object) -> int | None:
 def check_read_keys(hf_config: object) -> None:
     """Refuse a misspelled read key, and a packed layout without a state-end token."""
     for name in sorted(vars(hf_config)):
-        for key in (ATTENTION_LAYOUT, STATE_END_TOKEN_ID):
+        for key in (ATTENTION_LAYOUT, STATE_END_TOKEN_ID, BLOCK_CAUSAL):
             if name != key and name.lower().replace("-", "_") == key:
                 raise ValueError(
                     f"NemotronForDecision reads {key}, so {name!r} would be ignored. "
@@ -101,6 +102,8 @@ def cannot_pack(vllm_config: "VllmConfig") -> str | None:
 
     model_config = vllm_config.model_config
     hf_config = model_config.hf_config
+    if getattr(hf_config, BLOCK_CAUSAL, None) is not None:
+        return f"they read bidirectionally, and the checkpoint sets {BLOCK_CAUSAL}"
     if state_end_token_id(hf_config) is None:
         return (
             "they split the prompt at a state-end token, and the checkpoint's "

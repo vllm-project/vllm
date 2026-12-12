@@ -35,6 +35,7 @@ from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, tokens_input
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.model_executor.models.nemotron_block_causal import BlockCausalSpec
 from vllm.model_executor.models.nemotron_packed_layout import (
     ATTENTION_LAYOUT,
     MAX_KEY_ROWS,
@@ -1865,8 +1866,11 @@ class NemotronDecisionStrategy(ReadStrategy):
         super().__init__(context)
         engine_client = context.engine_client
         model_config = engine_client.model_config
-        if getattr(model_config.hf_config, "is_causal", True):
-            raise ValueError("NemotronForDecision requires bidirectional reads")
+        block_causal = BlockCausalSpec.from_config(model_config.hf_config) is not None
+        if getattr(model_config.hf_config, "is_causal", True) and not block_causal:
+            raise ValueError(
+                "NemotronForDecision requires bidirectional or block-causal reads"
+            )
         renderer = context.online_renderer.renderer
         self.prompt = NemotronDecisionPrompt(model_config, renderer.get_tokenizer())
         #: The layout of a request that names none.
@@ -1878,14 +1882,16 @@ class NemotronDecisionStrategy(ReadStrategy):
             self.prompt.batch_token_ids, executor=renderer._executor
         )
         # A prompt runs in one step, so a longer one is never scheduled, and
-        # the engine takes prompts shorter than the context.
+        # the engine takes prompts shorter than the context. A block-causal
+        # prompt runs a block a step.
         scheduler = engine_client.vllm_config.scheduler_config
         limits = [
             (self.prompt.max_input_tokens, "the checkpoint's max_input_tokens"),
-            (scheduler.max_num_batched_tokens, "max_num_batched_tokens"),
             (model_config.max_model_len - 1, "max_model_len - 1"),
         ]
-        if scheduler.max_num_scheduled_tokens is not None:
+        if not block_causal:
+            limits.append((scheduler.max_num_batched_tokens, "max_num_batched_tokens"))
+        if not block_causal and scheduler.max_num_scheduled_tokens is not None:
             limits.append(
                 (scheduler.max_num_scheduled_tokens, "max_num_scheduled_tokens")
             )

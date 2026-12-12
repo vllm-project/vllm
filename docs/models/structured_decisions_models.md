@@ -647,3 +647,31 @@ layout the checkpoint's `config.json` names under the same key, which
   tokens. Lengths that are not two or more positive integers return 400, as
   does any `segment_lengths` on a server that does not run packed reads.
   Lengths that do not sum to the prompt length are read as a plain prompt.
+
+#### Block-causal reads
+
+A checkpoint fine-tuned with block-causal attention names its blocks in
+`config.json` (or `--hf-overrides`) under `decision_block_causal`:
+
+```json
+{"decision_block_causal": {"min_block_len": 4096, "max_block_len": 8192, "max_blocks": 64}}
+```
+
+The prompt before the last `"question":` key is cut into closed blocks: a
+block ends after a token whose text holds a newline or ends in `,` `}` `]` `.`
+or `;` once it has `min_block_len` tokens, or at `max_block_len` tokens, for at
+most `max_blocks` blocks. A closed block attends to itself and to the blocks
+before it; the rest of the prompt attends to the whole prompt.
+`final_block_marker` and `delimiter_token_ids` (lists of token ids) replace the
+question key and the delimiters taken from the tokenizer.
+
+- Reads run over the KV cache, so prefix caching and chunked prefill stay on.
+  Prompts that start with the same closed blocks share their KV, and a cache
+  hit gives the answer of a fresh read. A prefill chunk ends on a block end,
+  so `--max-num-batched-tokens` has to hold `max_block_len` tokens, and a
+  request whose final block does not fit a step returns an error.
+- Block-causal reads read one question at a time; a server does not run
+  packed reads for them. They need the FLASH_ATTN or TRITON_ATTN attention
+  backend, and do not support speculative decoding, KV transfer connectors,
+  context parallelism, micro-batching, prompt embeddings, streamed inputs or
+  a sliding window.

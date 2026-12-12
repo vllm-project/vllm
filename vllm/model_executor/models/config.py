@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
     from vllm.config import CacheConfig, ModelConfig, VllmConfig
     from vllm.config.cache import MambaDType
+    from vllm.model_executor.models.nemotron_block_causal import BlockCausalSpec
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
@@ -1431,12 +1432,14 @@ class MiniMaxM3SparseForConditionalGenerationConfig(MiniMaxM3SparseConfig):
 class NemotronDecisionConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from .nemotron_block_causal import BlockCausalSpec
         from .nemotron_packed_layout import check_read_keys
 
         config = model_config.hf_config
-        config.is_causal = False
         # A read key with a wrong value or spelling stops the server.
         check_read_keys(config)
+        # A block-causal read attends over the KV cache.
+        config.is_causal = BlockCausalSpec.from_config(config) is not None
         # The Ministral3 checkpoint keeps its Llama 4 query scaling in RoPE.
         rope = config.rope_parameters
         if (beta := rope.get("llama_4_scaling_beta")) is not None:
@@ -1449,6 +1452,7 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from .nemotron_block_causal import BlockCausalSpec
         from .nemotron_packed_layout import (
             ATTENTION_LAYOUT,
             NO_QUESTIONS,
@@ -1460,9 +1464,13 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
         )
 
         model_config = vllm_config.model_config
-        # Every prompt token can attend to the final question and mask.
-        vllm_config.cache_config.enable_prefix_caching = False
-        vllm_config.scheduler_config.enable_chunked_prefill = False
+        spec = BlockCausalSpec.from_config(model_config.hf_config)
+        if spec is not None:
+            NemotronDecisionConfig._configure_block_causal(vllm_config, spec)
+        else:
+            # Every prompt token can attend to the final question and mask.
+            vllm_config.cache_config.enable_prefix_caching = False
+            vllm_config.scheduler_config.enable_chunked_prefill = False
         layout = attention_layout(model_config.hf_config)
         reason = cannot_pack(vllm_config)
         if reason is None:
@@ -1490,6 +1498,94 @@ class NemotronDecisionConfig(VerifyAndUpdateConfig):
         processors = list(model_config.logits_processors or ())
         if name not in processors:
             model_config.logits_processors = [*processors, name]
+
+    @staticmethod
+    def _configure_block_causal(
+        vllm_config: "VllmConfig", spec: "BlockCausalSpec"
+    ) -> None:
+        """Block-causal reads: KV cache, prefix caching of closed blocks, and
+        prefill chunks that end on block ends (`BlockCausalScheduler`)."""
+        import torch
+
+        from vllm.tokenizers import cached_tokenizer_from_config
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        from .nemotron_block_causal import (
+            BLOCK_CAUSAL,
+            FINAL_BLOCK_MARKER_TEXT,
+            BlockCausalSpec,
+            delimiter_token_ids,
+        )
+
+        model_config = vllm_config.model_config
+        hf_config = model_config.hf_config
+        scheduler_config = vllm_config.scheduler_config
+        scheduler = "vllm.v1.core.sched.block_causal_scheduler.BlockCausalScheduler"
+        parallel_config = vllm_config.parallel_config
+        unsupported = {
+            "speculative decoding": vllm_config.speculative_config,
+            "KV transfer connectors": vllm_config.kv_transfer_config,
+            "context parallelism": (
+                parallel_config.prefill_context_parallel_size > 1
+                or parallel_config.decode_context_parallel_size > 1
+            ),
+            "micro-batching": parallel_config.use_ubatching,
+            "--enable-prompt-embeds": model_config.enable_prompt_embeds,
+            "--scheduler-cls": scheduler_config.scheduler_cls not in (None, scheduler),
+            "sliding_window": getattr(hf_config, "sliding_window", None) is not None,
+        }
+        if features := [name for name, enabled in unsupported.items() if enabled]:
+            raise ValueError(
+                f"NemotronForDecision block-causal reads do not support "
+                f"{', '.join(features)}"
+            )
+        budget = scheduler_config.max_num_batched_tokens
+        if budget < spec.max_block_len:
+            raise ValueError(
+                f"NemotronForDecision computes a block in one step: "
+                f"--max-num-batched-tokens ({budget}) must be at least "
+                f"{BLOCK_CAUSAL}.max_block_len ({spec.max_block_len})."
+            )
+        if not spec.final_block_marker or not spec.delimiter_token_ids:
+            tokenizer = cached_tokenizer_from_config(model_config)
+            if tokenizer is None:
+                raise ValueError(
+                    f"{BLOCK_CAUSAL} without final_block_marker and "
+                    "delimiter_token_ids needs the tokenizer."
+                )
+            spec = BlockCausalSpec(
+                spec.min_block_len,
+                spec.max_block_len,
+                spec.max_blocks,
+                spec.final_block_marker
+                or tuple(
+                    tokenizer.encode(FINAL_BLOCK_MARKER_TEXT, add_special_tokens=False)
+                ),
+                spec.delimiter_token_ids or frozenset(delimiter_token_ids(tokenizer)),
+            )
+            # The engine core and the workers read the spec from the config.
+            setattr(hf_config, BLOCK_CAUSAL, spec.to_config())
+        scheduler_config.scheduler_cls = scheduler
+
+        attention_config = vllm_config.attention_config
+        backends = (AttentionBackendEnum.FLASH_ATTN, AttentionBackendEnum.TRITON_ATTN)
+        if attention_config.backend is None:
+            half = model_config.dtype in (torch.float16, torch.bfloat16)
+            attention_config.backend = backends[0] if half else backends[1]
+        elif attention_config.backend not in backends:
+            raise ValueError(
+                "NemotronForDecision block-causal reads need the FLASH_ATTN or "
+                f"TRITON_ATTN attention backend, not {attention_config.backend.name}"
+            )
+        logger.info(
+            "NemotronForDecision reads block-causally: blocks of %d to %d tokens, "
+            "at most %d; prefix caching %s, chunked prefill %s.",
+            spec.min_block_len,
+            spec.max_block_len,
+            spec.max_blocks,
+            "on" if vllm_config.cache_config.enable_prefix_caching else "off",
+            "on" if scheduler_config.enable_chunked_prefill else "off",
+        )
 
 
 class NemotronShortcutConfig(VerifyAndUpdateConfig):
