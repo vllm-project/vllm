@@ -3,7 +3,7 @@
 
 
 import itertools
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from functools import cache
 from typing import Self
 
@@ -279,6 +279,51 @@ def mamba_v2_sharded_weight_loader(
     return loader
 
 
+# Output slices of the Mamba2 input projection, in row order.
+MAMBA2_IN_PROJ_SLICES = ("z", "x", "B", "C", "dt")
+
+
+def _in_proj_group_name(group: tuple[str, ...]) -> str:
+    if len(group) == len(MAMBA2_IN_PROJ_SLICES):
+        return "in_proj"
+    return "_".join(group) + "_proj"
+
+
+def _in_proj_groups(
+    quant_config: QuantizationConfig | None, prefix: str
+) -> list[tuple[str, ...]]:
+    """Group in_proj slices by weight format, one GEMM per format."""
+    if quant_config is None:
+        return [MAMBA2_IN_PROJ_SLICES]
+    groups: dict[Hashable, list[str]] = {}
+    for name in MAMBA2_IN_PROJ_SLICES:
+        key = quant_config.get_linear_format(f"{prefix}.{name}_proj")
+        groups.setdefault(key, []).append(name)
+    return [tuple(group) for group in groups.values()]
+
+
+def mamba2_in_proj_stacked_mapping(
+    model: nn.Module, quant_config: QuantizationConfig | None
+) -> dict[str, tuple[str, int]]:
+    """Map per-slice in_proj checkpoint tensors into each mixer's groups."""
+    if (
+        quant_config is not None
+        and type(quant_config).get_linear_format is QuantizationConfig.get_linear_format
+    ):
+        return {}
+    return {
+        f".{name}.{slice_name}_proj.": (
+            f".{name}.{_in_proj_group_name(group)}.",
+            index,
+        )
+        for name, mixer in model.named_modules()
+        if isinstance(mixer, MambaMixer2)
+        for group in mixer.in_proj_groups
+        if len(group) > 1
+        for index, slice_name in enumerate(group)
+    }
+
+
 # Adapted from transformers.models.mamba.modeling_mamba.MambaMixer
 # --8<-- [start:mamba_mixer2]
 @PluggableLayer.register("mamba_mixer2")
@@ -380,6 +425,13 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.groups_ssm_state_size = self.n_groups * self.ssm_state_size
         self.conv_dim = intermediate_size + 2 * self.groups_ssm_state_size
 
+        self.in_proj_groups = _in_proj_groups(quant_config, prefix)
+        if len(self.in_proj_groups) > 1 and n_groups % self.tp_size != 0:
+            raise ValueError(
+                "Mamba2 in_proj slices with different weight formats require the "
+                "tensor parallel size to divide n_groups."
+            )
+
         if n_groups % self.tp_size == 0:
             self.conv1d = MergedColumnParallelLinear(
                 input_size=conv_kernel_size,
@@ -393,19 +445,27 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 prefix=f"{prefix}.conv1d",
             )
 
-            self.in_proj = MergedColumnParallelLinear(
-                input_size=hidden_size,
-                output_sizes=[
-                    intermediate_size,
-                    intermediate_size,
-                    self.groups_ssm_state_size,
-                    self.groups_ssm_state_size,
-                    self.num_heads,
-                ],
-                bias=use_bias,
-                quant_config=quant_config,
-                prefix=f"{prefix}.in_proj",
+            slice_sizes = dict(
+                zip(
+                    MAMBA2_IN_PROJ_SLICES,
+                    (
+                        intermediate_size,
+                        intermediate_size,
+                        self.groups_ssm_state_size,
+                        self.groups_ssm_state_size,
+                        self.num_heads,
+                    ),
+                )
             )
+            for group in self.in_proj_groups:
+                self._make_group(
+                    group,
+                    hidden_size,
+                    [slice_sizes[name] for name in group],
+                    use_bias,
+                    quant_config,
+                    prefix,
+                )
         else:
             # This is the n_groups == 1 case,
             # where we need to duplicate groups if TP>1.
@@ -631,15 +691,78 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # Check if running on Blackwell (SM100+) for kernel tuning
         self.is_blackwell = current_platform.is_device_capability_family(100)
 
+    def _make_group(
+        self,
+        group: tuple[str, ...],
+        input_size: int,
+        output_sizes: list[int],
+        bias: bool,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> None:
+        name = _in_proj_group_name(group)
+        if len(group) == 1:
+            layer = ColumnParallelLinear(
+                input_size,
+                output_sizes[0],
+                bias=bias,
+                quant_config=quant_config,
+                prefix=f"{prefix}.{name}",
+            )
+        else:
+            if quant_config is not None and quant_config.get_linear_format(
+                f"{prefix}.{name}"
+            ) != quant_config.get_linear_format(f"{prefix}.{group[0]}_proj"):
+                # Copy first: packed_modules_mapping may be the model class's dict.
+                quant_config.packed_modules_mapping = {
+                    **quant_config.packed_modules_mapping,
+                    name: [f"{s}_proj" for s in group],
+                }
+            layer = MergedColumnParallelLinear(
+                input_size=input_size,
+                output_sizes=output_sizes,
+                bias=bias,
+                quant_config=quant_config,
+                prefix=f"{prefix}.{name}",
+            )
+            layer.requires_shared_weight_global_scale = True
+        setattr(self, name, layer)
+
+    def _project_in(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return gate (`z`) and conv + SSM input (`in_proj` or `x, B, C, dt`)."""
+        if len(self.in_proj_groups) == 1:
+            projected_states = self.in_proj(hidden_states)[0]
+            gate = projected_states[..., : self.tped_intermediate_size]
+            return gate, projected_states
+        slices: dict[str, torch.Tensor] = {}
+        ssm_in: torch.Tensor | None = None
+        rest = MAMBA2_IN_PROJ_SLICES[1:]
+        for group in self.in_proj_groups:
+            layer = getattr(self, _in_proj_group_name(group))
+            out, _ = layer(hidden_states)
+            if group == rest:
+                ssm_in = out
+            else:
+                slices.update(
+                    zip(group, out.split(layer.output_partition_sizes, dim=-1))
+                )
+        if ssm_in is None:
+            ssm_in = torch.cat([slices[name] for name in rest], dim=-1)
+        return slices["z"], ssm_in
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         mup_vector: torch.Tensor | None = None,
     ):
         # 1. Gated MLP's linear projection
-        projected_states, _ = self.in_proj(hidden_states)
+        gate, projected_states = self._project_in(hidden_states)
         if mup_vector is not None:
+            assert len(self.in_proj_groups) == 1, "mup_vector needs a fused in_proj"
             projected_states = projected_states * mup_vector
+            gate = projected_states[..., : self.tped_intermediate_size]
 
         # 2. Prepare inputs for conv + SSM
         ssm_output = torch.empty(
@@ -664,7 +787,6 @@ class MambaMixer2(MambaBase, PluggableLayer):
         # GatedRMSNorm internally applying SiLU to the gate
         # SiLU is applied internally before normalization, unlike standard
         # norm usage
-        gate = projected_states[..., : self.tped_intermediate_size]
         hidden_states = self.norm(ssm_output, gate)
 
         # 5. Final linear projection
@@ -816,8 +938,11 @@ class MambaMixer2(MambaBase, PluggableLayer):
         projected_states: torch.Tensor,
         output: torch.Tensor,
     ):
+        if len(self.in_proj_groups) == 1:
+            # The fused in_proj output still holds the gate (z) up front.
+            projected_states = projected_states[..., self.tped_intermediate_size :]
         hidden_states_B_C, dt = torch.split(
-            projected_states[..., self.tped_intermediate_size :],
+            projected_states,
             [self.tped_conv_size, self.tped_dt_size],
             dim=-1,
         )
