@@ -613,6 +613,18 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
             return self.draft_tokens[:num_reqs]
 
+        if (
+            dummy_run
+            and not is_profile
+            and num_speculative_tokens == 0
+            and dp_sync_state is not None
+            and dp_sync_state.skip_drafts
+        ):
+            # All DP ranks agreed to skip drafting for this step and this rank
+            # only ran a dummy target batch for collective sync. No draft query
+            # pass or real context KV cache update is needed.
+            return self.draft_tokens[:num_reqs]
+
         if self.pcp_manager is not None:
             if not dummy_run:
                 self.block_tables.gather_block_tables(
