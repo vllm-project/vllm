@@ -243,6 +243,10 @@ def trim_null_head(blocks: _BlockSeq) -> _BlockSeq:
 class KVCacheBlockCopy(NamedTuple):
     src_block_id: int
     dst_block_id: int
+    # Block ids are allocated per cache group and can overlap, so the worker
+    # must copy only the tensors of this group. Defaults to the first group so
+    # two-argument constructors and group-0 equality checks stay valid.
+    kv_cache_group_id: int = 0
 
 
 class FreeKVCacheBlockQueue:

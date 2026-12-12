@@ -85,7 +85,7 @@ from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     clear_layer_kv_caches,
-    copy_kv_cache_blocks_inplace,
+    copy_kv_cache_blocks_by_group,
     get_uniform_decode_token_count,
     raise_if_nan_logits,
 )
@@ -430,6 +430,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
+        self.kv_caches_by_layer = kv_caches_dict
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
@@ -714,8 +715,9 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
-            copy_kv_cache_blocks_inplace(
-                self.kv_caches,
+            copy_kv_cache_blocks_by_group(
+                self.kv_caches_by_layer,
+                self.kv_cache_config.kv_cache_groups,
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
             )
@@ -1328,6 +1330,8 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         self.kv_block_zeroer = None
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()
+        if hasattr(self, "kv_caches_by_layer"):
+            self.kv_caches_by_layer.clear()
         if hasattr(self, "attn_groups"):
             self.attn_groups.clear()
         if hasattr(self, "kv_cache_config"):
