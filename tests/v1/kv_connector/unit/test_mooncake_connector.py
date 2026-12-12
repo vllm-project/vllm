@@ -66,6 +66,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
     MooncakeBootstrapServer,
     RegisterWorkerPayload,
 )
+from vllm.utils import network_utils
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -2071,6 +2072,57 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
             assert stats.reduce()["Num failed recvs"] == 1
         finally:
             worker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sender_listener_recovers_after_dropped_frames():
+    vllm_config = _make_worker_vllm_config(
+        "kv_producer", kv_connector_extra_config={"kv_lease_duration": 30}
+    )
+
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        worker = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert worker is not None
+        try:
+            heartbeat = msgspec.msgpack.encode(
+                MooncakeLeaseHeartbeat(lease_transfer_ids=["xfer-1"])
+            )
+            mock_sock = AsyncMock(spec=zmq.asyncio.Socket)
+            mock_sock.bind_to_random_port.return_value = 9999
+            mock_sock.recv_multipart = AsyncMock(
+                side_effect=[
+                    [b"id", b"frame1", b"frame2"],
+                    [b"single-frame"],
+                    [b"lease-peer", heartbeat],
+                    zmq.ContextTerminated(),
+                ]
+            )
+            mock_sock.send_multipart = AsyncMock()
+
+            with (
+                patch.object(worker, "register_worker_with_bootstrap"),
+                patch.object(
+                    type(worker.async_zmq_ctx), "socket", return_value=mock_sock
+                ),
+                patch.object(network_utils, "time", wraps=time) as clock,
+                patch.object(mooncake_connector.logger, "warning") as warn,
+            ):
+                clock.monotonic.return_value = 1.0
+                await worker._mooncake_sender_listener(threading.Event())
+
+            assert worker.sender_worker_queue.empty()
+            warn.assert_called_once()
+            assert mock_sock.send_multipart.await_count == 1
+            peer, response = mock_sock.send_multipart.await_args.args[0]
+            assert peer == b"lease-peer"
+            assert msgspec.msgpack.decode(
+                response, type=MooncakeXferResponse
+            ) == MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
+        finally:
+            worker.shutdown()
+            _stub_worker_shutdown(worker, lambda: None)
 
 
 @pytest.mark.asyncio

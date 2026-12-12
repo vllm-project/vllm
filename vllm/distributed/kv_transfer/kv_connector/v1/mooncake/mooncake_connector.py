@@ -86,7 +86,12 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
-from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
+from vllm.utils.network_utils import (
+    ZmqRouterFrameValidator,
+    get_ip,
+    make_zmq_path,
+    make_zmq_socket,
+)
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
@@ -2466,6 +2471,7 @@ class MooncakeConnectorWorker:
         if self._layerwise:
             sock.setsockopt(zmq.LINGER, 0)
         sender_tasks: list[asyncio.Task] = []
+        frame_validator = ZmqRouterFrameValidator(logger)
         try:
             self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
             logger.debug(
@@ -2484,7 +2490,10 @@ class MooncakeConnectorWorker:
                 )
             ready_event.set()
             while True:
-                identity, metadata_bytes = await sock.recv_multipart()
+                frames = await sock.recv_multipart()
+                if not frame_validator.is_valid(frames):
+                    continue
+                identity, metadata_bytes = frames
                 # Renew here, not in a sender worker: those can all be
                 # waiting for prefills, and the renewal must not wait.
                 heartbeat = self._decode_heartbeat(metadata_bytes)
@@ -3819,6 +3828,7 @@ class MooncakeConnectorWorker:
                         zmq.RCVTIMEO,
                         (envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60) * 1000,
                     )
+                    # Send one payload frame. The ROUTER adds the identity.
                     await sock.send(encoded_data)
                     while True:
                         ret_msg = await _recv_unless_lost(sock, monitor)
@@ -4123,6 +4133,7 @@ class MooncakeConnectorWorker:
             ) as sock:
                 # Wait for the reply: linger=0 drops a message still unsent.
                 sock.setsockopt(zmq.RCVTIMEO, int(self._kv_lease_duration / 6 * 1000))
+                # The heartbeat uses the same single-frame payload as a pull.
                 await sock.send(payload)
                 response = self._xfer_resp_decoder.decode(await sock.recv())
         except zmq.ContextTerminated:
