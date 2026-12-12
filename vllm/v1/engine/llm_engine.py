@@ -454,7 +454,7 @@ class LLMEngine:
     def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
     ):
-        if level >= 1:
+        if level >= 1 and mode != "keep":
             self.renderer.clear_mm_cache()
         self.engine_core.sleep(level, mode, reset_connector)
 
