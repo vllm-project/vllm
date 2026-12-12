@@ -245,6 +245,7 @@ impl pb::control_server::Control for ControlServiceImpl {
             supports_token_ids_input: true,
             supports_lora: self.ready().supports_lora,
             supports_multimodal: self.state.chat.supports_multimodal(),
+            supports_pre_expanded_media: self.state.chat.supports_multimodal(),
             reasoning_parser: self
                 .state
                 .chat

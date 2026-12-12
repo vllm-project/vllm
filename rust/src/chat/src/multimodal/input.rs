@@ -2,7 +2,18 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use llm_multimodal::MediaContentPart;
-use vllm_engine_core_client::protocol::multimodal::MmFeatures;
+use vllm_engine_core_client::protocol::multimodal::{MmFeatures, PlaceholderRange};
+
+/// One raw media item whose prompt tokens are already expanded in the request.
+#[derive(Debug)]
+pub struct PreExpandedRawMedia {
+    pub part: MediaContentPart,
+    pub placeholder: PlaceholderRange,
+    /// Optional content hash (`content:<blake3>`) declared on the wire,
+    /// verified against the worker's own hash of the media bytes rather than
+    /// trusted.
+    pub expected_mm_hash: Option<String>,
+}
 
 /// Media supplied by a frontend handler for an already-tokenized prompt.
 #[derive(Debug, Default)]
@@ -11,6 +22,12 @@ pub struct MultimodalInput {
     /// prompt; validated against storage, batching, model, and prompt
     /// constraints.
     pub preprocessed: MmFeatures,
+    /// Raw media whose placeholders are already expanded in the prompt. The
+    /// worker preprocesses the media without re-expanding `token_ids` and
+    /// validates each item's span, mask, tokens, and optional content hash.
+    /// May be mixed with `preprocessed` (e.g. partial encoder-cache misses),
+    /// but not with unexpanded `raw`.
+    pub pre_expanded_raw: Vec<PreExpandedRawMedia>,
     /// Raw media to fetch and preprocess. Their placeholders are expanded only
     /// in the prompt tokens after the last preprocessed range, which are left
     /// as they are.
@@ -19,7 +36,7 @@ pub struct MultimodalInput {
 
 impl MultimodalInput {
     pub fn is_empty(&self) -> bool {
-        self.preprocessed.is_empty() && self.raw.is_empty()
+        self.preprocessed.is_empty() && self.pre_expanded_raw.is_empty() && self.raw.is_empty()
     }
 }
 
