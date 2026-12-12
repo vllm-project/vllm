@@ -285,6 +285,11 @@ def test_prompt_cache_options_echo_applied_defaults() -> None:
     }
 
 
+def test_prompt_cache_options_12h_ttl_is_echoed() -> None:
+    response = _echoed_response(prompt_cache_options={"ttl": "12h"})
+    assert response["prompt_cache_options"]["ttl"] == "12h"
+
+
 def test_prompt_cache_options_rejects_unknown_ttl() -> None:
     with pytest.raises(ValidationError):
         ResponsesRequest(
