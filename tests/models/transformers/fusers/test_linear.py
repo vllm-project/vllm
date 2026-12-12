@@ -267,6 +267,19 @@ class PlainQKV(nn.Module):
         return self.q_proj(x), self.k_proj(x), self.v_proj(x)
 
 
+class SplitBeforeOutputQKV(PlainQKV):
+    """VideoLLaMA3-style: a data-dependent split stops the trace before o_proj."""
+
+    def __init__(self):
+        super().__init__()
+        self.o_proj = nn.Linear(32, 32, bias=False)
+
+    def forward(self, x, cu_seqlens):
+        q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+        return self.o_proj(torch.cat(list((q * k + v).split(lengths))))
+
+
 class ExtraProjAttention(FakeAttention):
     """A second non-qkv linear of a different width -> `o_proj` still found."""
 
@@ -1703,3 +1716,79 @@ def test_validate_accepts_a_layer_the_model_wide_head_size_would_reject():
     # layer's 8.
     fuser = get_fuser(module, QKVFuser)
     assert fuser is not None and fuser.validate(module, vllm_config)
+
+
+@pytest.mark.parametrize(
+    "cls, fuser_cls, planned, sharded",
+    [
+        (GLUMLP, GLUFuser, False, True),
+        (NoDownGLU, GLUFuser, False, False),
+        (NoDownGLU, GLUFuser, True, True),
+        (FakeAttention, QKVFuser, False, True),
+        (PlainQKV, QKVFuser, False, False),
+        (PlainQKV, QKVFuser, True, True),
+        (PackedQKVAttention, PackedQKVFuser, False, True),
+        (FourParallelLinears, MergedColumnParallelFuser, False, False),
+        (FourParallelLinears, MergedColumnParallelFuser, True, True),
+    ],
+)
+def test_merged_linear_is_sharded_only_if_its_consumer_is(
+    cls, fuser_cls, planned, sharded, default_vllm_config, monkeypatch
+):
+    """A merged linear is sharded if its closing projection is detected, which is
+    made rowwise, or if the plan shards what consumes it. Otherwise its consumer may
+    not expect a sharded input, e.g. if the trace stops before it, so it is
+    replicated."""
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+
+    for mod in (linear, parameter):
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 2)
+    module = cls()
+    fuser = get_fuser(module, fuser_cls)
+    assert fuser is not None
+    tp_plan = {
+        f"model.attn.{name}": "colwise"
+        for name, child in module.named_children()
+        if planned and isinstance(child, nn.Linear)
+    }
+    fuser.fuse(module, "model.attn", default_vllm_config, tp_plan=tp_plan)
+
+    (merged,) = [m for m in module.children() if isinstance(m, ColumnParallelLinear)]
+    assert merged.tp_size == (2 if sharded else 1)
+
+
+def test_unmatched_output_projection_gets_a_replicated_input(
+    default_vllm_config, monkeypatch
+):
+    """If the trace stops before o_proj, o_proj stays replicated, so the fused
+    QKV must be too or o_proj gets a sharded input at TP > 1."""
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+    from vllm.model_executor.layers.utils import default_unquantized_gemm
+    from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+
+    for mod in (linear, parameter):
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 1)
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(
+        linear,
+        "dispatch_unquantized_gemm",
+        lambda linear_backend="auto": default_unquantized_gemm,
+    )
+    module = SplitBeforeOutputQKV()
+    fuser = get_fuser(module, QKVFuser)
+    assert fuser is not None and fuser.o_name is None
+    x, cu_seqlens = torch.randn(4, 32), torch.tensor([0, 1, 4])
+    expected = module(x, cu_seqlens)
+    weights = [(n, w.detach().clone()) for n, w in module.named_parameters()]
+    root = nn.Module()
+    root.attn = fuser.fuse(module, "attn", default_vllm_config)
+    mapper = WeightsMapper(orig_to_new_stacked=fuser.orig_to_new_stacked("attn"))
+    AutoWeightsLoader(root).load_weights(
+        ((f"attn.{name}", weight) for name, weight in weights), mapper=mapper
+    )
+
+    torch.testing.assert_close(root.attn(x, cu_seqlens), expected)

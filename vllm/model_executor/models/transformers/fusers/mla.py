@@ -252,7 +252,14 @@ class MLAFuser(StackedFuser):
         )
         self.fused_forward = compile_forward(funcdef, fn)
 
-    def update_attrs(self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"):
+    def update_attrs(
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        tp_plan: dict[str, Style] | None = None,
+    ):
         quant_config = vllm_config.quant_config
 
         def replace_linear_by_name(name: str, style: Style):

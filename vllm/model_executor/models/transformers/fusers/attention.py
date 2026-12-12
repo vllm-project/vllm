@@ -15,6 +15,7 @@ from torch import fx, nn
 
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.models.transformers.fusers.base import BaseFuser
+from vllm.model_executor.models.transformers.utils import Style
 from vllm.model_executor.utils import set_weight_attrs
 
 if TYPE_CHECKING:
@@ -118,7 +119,12 @@ class AttentionFuser(BaseFuser):
         return getattr(config, "_attn_implementation", None) in vllm_attn_impls
 
     def fuse(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        tp_plan: dict[str, Style] | None = None,
     ) -> nn.Module:
         if (sinks := self.sinks(module)) is not None:
             assert isinstance(self.s_aux_expr, ast.Attribute)
