@@ -1278,6 +1278,43 @@ if has_flashinfer():
         "flashinfer_mxfp8_quantize_8x4", _flashinfer_mxfp8_quantize_8x4
     )
 
+    def _mxfp8_low_latency_query(A, B, A_scale, B_scale, out_dtype) -> bool:
+        """Whether FlashInfer's autotuner has a cutedsl_low_latency entry."""
+        # mm_mxfp8 has no public lookup; these are the names it uses itself.
+        from flashinfer.autotuner import AutoTuner
+        from flashinfer.gemm import gemm_base as fi
+
+        major, minor = torch.cuda.get_device_capability(A.device)
+        runner = fi._cutedsl_low_latency_blockscaled_gemm_runner(
+            10 * major + minor, True
+        )
+        m, n = A.shape[0], B.shape[1]
+        out = A.new_empty(1, n, dtype=out_dtype).expand(m, n)
+        workspace = fi._get_stream_cache_buf(
+            "mm_mxfp8_workspace", fi.DEFAULT_WORKSPACE_SIZE, A.device
+        )
+        inputs = [A, B, A_scale, B_scale, out_dtype, out, workspace]
+        shapes = tuple(
+            tuple(x.shape) if isinstance(x, torch.Tensor) else (0,) for x in inputs
+        )
+        return AutoTuner.get().search_cache(
+            "mxfp8_gemm", [runner], shapes, fi._MM_MXFP8_CUTE_DSL_TUNING_CONFIG, inputs
+        )[0]
+
+    # Lookup results (hits and misses) by call. In vLLM only this op's warm-up
+    # tuning adds entries, and it clears this; a later external load_configs()
+    # is not seen.
+    _mxfp8_low_latency_entries: dict[tuple, bool] = {}
+
+    def _mxfp8_low_latency_tuned(A, B, A_scale, B_scale, out_dtype) -> bool:
+        """Whether FlashInfer's autotuner has a cutedsl_low_latency entry."""
+        key = (*A.shape, B.shape[1], A.dtype, B.dtype, out_dtype, A.device)
+        tuned = _mxfp8_low_latency_entries.get(key)
+        if tuned is None:
+            tuned = _mxfp8_low_latency_query(A, B, A_scale, B_scale, out_dtype)
+            _mxfp8_low_latency_entries[key] = tuned
+        return tuned
+
     def _mm_mxfp8(
         A: torch.Tensor,
         B: torch.Tensor,
@@ -1286,9 +1323,36 @@ if has_flashinfer():
         out_dtype: torch.dtype,
         backend: str = "cutlass",
         use_8x4_sf_layout: bool = False,
+        low_latency_small_m: bool = False,
     ) -> torch.Tensor:
         from flashinfer import mm_mxfp8 as mm_mxfp8_
 
+        m, k = A.shape
+        if low_latency_small_m and k >= 2048 and k % 128 == 0 and A.is_contiguous():
+            if m <= 8:
+                # Untuned, the low-latency backend is slower than cute-dsl.
+                if m and _mxfp8_low_latency_tuned(A, B, A_scale, B_scale, out_dtype):
+                    backend = "cutedsl_low_latency"
+            elif is_flashinfer_autotuning() and "mxfp8_gemm" not in (
+                envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS or ()
+            ):
+                # Warm-up tunes at large M only: tune the small-M backend as well,
+                # on its own buckets. A 128x4-swizzled scale holds 128-row tiles.
+                a_scale = A_scale[: 128 * cdiv(k // 32, 4) * 4]
+                if not all(
+                    _mxfp8_low_latency_tuned(A[:b], B, a_scale, B_scale, out_dtype)
+                    for b in (1, 2, 4, 8)
+                ):
+                    with autotune(tuning_buckets=(1, 2, 4, 8)):
+                        mm_mxfp8_(
+                            A[:8],
+                            B,
+                            a_scale,
+                            B_scale,
+                            out_dtype=out_dtype,
+                            backend="cutedsl_low_latency",
+                        )
+                    _mxfp8_low_latency_entries.clear()
         return mm_mxfp8_(
             A,
             B,
@@ -1308,6 +1372,7 @@ if has_flashinfer():
         out_dtype: torch.dtype,
         backend: str = "cutlass",
         use_8x4_sf_layout: bool = False,
+        low_latency_small_m: bool = False,
     ) -> torch.Tensor:
         # A is [m, k], B is [k, n] -> output [m, n]
         return torch.empty(A.shape[0], B.shape[1], dtype=out_dtype, device=A.device)

@@ -3,6 +3,8 @@
 
 import torch
 
+from vllm import envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -188,6 +190,17 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
     # 16-byte aligned rows, so N must be a multiple of 8.
     _N_ALIGNMENT = 8
 
+    def __init__(self, config: Mxfp8LinearLayerConfig) -> None:
+        super().__init__(config)
+        # The small-M backend is used only with an autotune entry for it.
+        vllm_config = get_current_vllm_config_or_none()
+        self.low_latency_small_m = "mxfp8_gemm" not in (
+            envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS or ()
+        ) and (
+            vllm_config is None
+            or vllm_config.kernel_config.enable_flashinfer_autotune is not False
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight = layer.weight.data  # [N, K]
         N, K = weight.shape
@@ -234,6 +247,7 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
             weight_scale,
             out_dtype=out_dtype,
             backend="cute-dsl",
+            low_latency_small_m=self.low_latency_small_m,
         )
         if padded_n != N:
             output = output[:, :N].contiguous()
