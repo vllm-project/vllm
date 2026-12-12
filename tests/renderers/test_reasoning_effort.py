@@ -83,6 +83,8 @@ class TestRequestProtocols:
             ("high", {"medium": "low"}, "high", True),
             ("minimal", {"minimal": "none"}, "none", False),
             ("none", {"none": "low"}, "low", True),
+            ("none", {"none": "off"}, "off", False),
+            ("minimal", {"minimal": "off"}, "off", False),
         ],
     )
     def test_request_effort_resolves_template_kwargs(
@@ -196,6 +198,248 @@ class TestThinkingOverrides:
             renderer, effort="none", kwargs={"enable_thinking": value}
         )
         assert resolved["enable_thinking"] is expected
+
+
+class TestWithDefaultsThinkingPrecedence:
+    """ChatParams.with_defaults resolves cross-source thinking/effort overrides."""
+
+    @pytest.mark.parametrize(
+        ("defaults", "overrides", "expected"),
+        [
+            # Deployment disabled effort overridden by per-request enable_thinking
+            (
+                {"reasoning_effort": "off"},
+                {"enable_thinking": True},
+                {"enable_thinking": True},
+            ),
+            (
+                {"reasoning_effort": "none"},
+                {"thinking": True},
+                {"thinking": True},
+            ),
+            # Deployment enabled effort overridden by per-request disable
+            (
+                {"reasoning_effort": "high"},
+                {"enable_thinking": False},
+                {"enable_thinking": False},
+            ),
+            (
+                {"reasoning_effort": "high"},
+                {"thinking": False},
+                {"thinking": False},
+            ),
+            # Agreeing disabled effort is preserved alongside per-request disable
+            (
+                {"reasoning_effort": "off"},
+                {"enable_thinking": False},
+                {"reasoning_effort": "off", "enable_thinking": False},
+            ),
+            (
+                {"reasoning_effort": "none"},
+                {"thinking": False},
+                {"reasoning_effort": "none", "thinking": False},
+            ),
+            # Deployment toggle overridden by disagreeing per-request effort
+            (
+                {"enable_thinking": False},
+                {"reasoning_effort": "high"},
+                {"reasoning_effort": "high"},
+            ),
+            (
+                {"thinking": False},
+                {"reasoning_effort": "high"},
+                {"reasoning_effort": "high"},
+            ),
+            (
+                {"thinking": True},
+                {"reasoning_effort": "off"},
+                {"reasoning_effort": "off"},
+            ),
+            (
+                {"enable_thinking": True},
+                {"reasoning_effort": "none"},
+                {"reasoning_effort": "none"},
+            ),
+            # Agreeing deployment toggle is preserved alongside per-request effort
+            (
+                {"thinking": True},
+                {"reasoning_effort": "high"},
+                {"thinking": True, "reasoning_effort": "high"},
+            ),
+            (
+                {"enable_thinking": True},
+                {"reasoning_effort": "high"},
+                {"enable_thinking": True, "reasoning_effort": "high"},
+            ),
+            (
+                {"thinking": False},
+                {"reasoning_effort": "off"},
+                {"thinking": False, "reasoning_effort": "off"},
+            ),
+            (
+                {"enable_thinking": False},
+                {"reasoning_effort": "none"},
+                {"enable_thinking": False, "reasoning_effort": "none"},
+            ),
+            # Disabled deployment with stale effort drops stale effort on override
+            (
+                {"thinking": False, "reasoning_effort": "low"},
+                {"thinking": True},
+                {"thinking": True},
+            ),
+            (
+                {"thinking": False, "reasoning_effort": "low"},
+                {"enable_thinking": False},
+                {"thinking": False, "enable_thinking": False},
+            ),
+            # Enabled deployment effort is inherited when request enables thinking
+            (
+                {"reasoning_effort": "low"},
+                {"enable_thinking": True},
+                {"reasoning_effort": "low", "enable_thinking": True},
+            ),
+            # Alias precedence: disagreeing request spelling drops stale default alias
+            (
+                {"thinking": True},
+                {"enable_thinking": False},
+                {"enable_thinking": False},
+            ),
+            (
+                {"thinking": False},
+                {"enable_thinking": True},
+                {"enable_thinking": True},
+            ),
+            (
+                {"enable_thinking": True},
+                {"thinking": False},
+                {"thinking": False},
+            ),
+            (
+                {"enable_thinking": False},
+                {"thinking": True},
+                {"thinking": True},
+            ),
+            # Alias agreement: matching default alias stays for single-alias templates
+            (
+                {"thinking": True},
+                {"enable_thinking": True},
+                {"thinking": True, "enable_thinking": True},
+            ),
+            (
+                {"thinking": False},
+                {"enable_thinking": False},
+                {"thinking": False, "enable_thinking": False},
+            ),
+            (
+                {"enable_thinking": True},
+                {"thinking": True},
+                {"enable_thinking": True, "thinking": True},
+            ),
+            (
+                {"enable_thinking": False},
+                {"thinking": False},
+                {"enable_thinking": False, "thinking": False},
+            ),
+            # Unset request values leave deployment defaults intact
+            (
+                {"thinking": True, "reasoning_effort": "low"},
+                {"enable_thinking": None},
+                {"thinking": True, "reasoning_effort": "low"},
+            ),
+            (
+                {"thinking": True, "reasoning_effort": "low"},
+                {"enable_thinking": "auto"},
+                {"thinking": True, "reasoning_effort": "low"},
+            ),
+            # Explicitly deferred keys inherit deployment defaults alongside overrides
+            (
+                {"enable_thinking": True},
+                {"reasoning_effort": "none", "enable_thinking": None},
+                {"enable_thinking": True, "reasoning_effort": "none"},
+            ),
+            (
+                {"reasoning_effort": "medium", "enable_thinking": True},
+                {"reasoning_effort": None, "enable_thinking": False},
+                {"reasoning_effort": "medium", "enable_thinking": False},
+            ),
+            (
+                {"thinking": True},
+                {"thinking": None, "enable_thinking": False},
+                {"thinking": True, "enable_thinking": False},
+            ),
+            # Same-request conflict is preserved for downstream validation
+            (
+                {"preserve_thinking": True},
+                {"enable_thinking": True, "reasoning_effort": "off"},
+                {
+                    "preserve_thinking": True,
+                    "enable_thinking": True,
+                    "reasoning_effort": "off",
+                },
+            ),
+        ],
+    )
+    def test_with_defaults_resolves_thinking_controls(
+        self, defaults, overrides, expected
+    ):
+        defaults_copy = dict(defaults)
+        params = ChatParams(chat_template_kwargs=overrides).with_defaults(defaults)
+        assert params.chat_template_kwargs == expected
+        assert defaults == defaults_copy
+
+    @pytest.mark.parametrize("endpoint", ["chat", "responses", "tokenize"])
+    @pytest.mark.parametrize(
+        (
+            "defaults",
+            "effort",
+            "effort_map",
+            "expected_effort",
+            "expected_enable_thinking",
+            "expected_thinking",
+        ),
+        [
+            # DeepSeek-V3.1 / Granite 3.2: positive effort keeps agreeing thinking=True
+            ({"thinking": True}, "high", {}, "high", True, True),
+            # Disabling effort drops conflicting thinking=True
+            ({"thinking": True}, "none", {}, "none", False, None),
+            ({"thinking": True}, "none", {"none": "off"}, "off", False, None),
+            # Positive effort drops conflicting thinking=False
+            ({"thinking": False}, "high", {}, "high", True, None),
+            # Disabling effort keeps agreeing thinking=False
+            ({"thinking": False}, "none", {}, "none", False, False),
+            ({"thinking": False}, "none", {"none": "off"}, "off", False, False),
+        ],
+    )
+    def test_request_effort_with_default_thinking_alias(
+        self,
+        renderer,
+        endpoint,
+        defaults,
+        effort,
+        effort_map,
+        expected_effort,
+        expected_enable_thinking,
+        expected_thinking,
+    ):
+        renderer.set_chat_template_config(
+            ChatTemplateConfig(
+                default_chat_template_kwargs=defaults,
+                reasoning_effort_map=effort_map,
+            )
+        )
+        request = _make_request(endpoint, effort)
+        resolve = (
+            renderer.resolve_responses_chat_params
+            if endpoint == "responses"
+            else renderer.resolve_chat_params
+        )
+        kwargs = resolve(request.build_chat_params()).chat_template_kwargs
+        assert kwargs["enable_thinking"] is expected_enable_thinking
+        assert kwargs["reasoning_effort"] == expected_effort
+        if expected_thinking is None:
+            assert "thinking" not in kwargs
+        else:
+            assert kwargs["thinking"] is expected_thinking
 
 
 # === Rendering and response parsing =========================================
