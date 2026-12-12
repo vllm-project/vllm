@@ -78,6 +78,30 @@ def test_videos_without_timing_keep_1fps_labels(processor):
         assert float(data["second_per_grid_ts"]) == pytest.approx(2.0)
 
 
+def test_video_token_estimate_is_int_for_fractional_tokens_per_second():
+    # A fractional tokens_per_second must not leak float token counts:
+    # get_num_video_tokens is annotated and consumed as int (#73769).
+    model_config = ModelConfig(
+        MODEL,
+        tokenizer=MODEL,
+        trust_remote_code=True,
+        dtype="bfloat16",
+        seed=0,
+        limit_mm_per_prompt={"image": 0, "video": 1},
+        hf_overrides={"vision_config": {"tokens_per_second": 1.5}},
+    )
+    info = MULTIMODAL_REGISTRY.create_processor(model_config).info
+    num_tokens = info.get_num_video_tokens(
+        image_width=224,
+        image_height=224,
+        num_frames=5,
+        image_processor=info.get_image_processor(),
+        mm_kwargs={},
+    )
+    assert isinstance(num_tokens, int)
+    assert num_tokens == 196
+
+
 def test_prebuilt_mimo_video_passes_through(processor):
     frames = torch.zeros(16, 3, 56, 56)
     timestamps = 8.0 * torch.arange(16.0)
