@@ -1651,6 +1651,8 @@ package_data = {
         # the wheel and forces fallback to default launch configs.
         "model_executor/layers/mamba/ops/configs/selective_state_update/*.json",
         "kernels/helion/configs/*/*.json",
+        # Expert placement plans (EPLB initial_placement)
+        "distributed/eplb/plans/*.npz",
         "model_executor/layers/quantization/utils/configs/*.json",
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",

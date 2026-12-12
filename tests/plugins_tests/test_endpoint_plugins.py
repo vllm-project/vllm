@@ -20,6 +20,7 @@ import subprocess
 import sys
 from argparse import Namespace
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -44,7 +45,12 @@ from vllm.entrypoints.launchers.launcher import (
     terminate_if_errored,
 )
 from vllm.logger import configure_logging_from_args
-from vllm.plugins import load_endpoint_plugins
+from vllm.plugins import (
+    DEFAULT_PLUGINS_GROUP,
+    ENDPOINT_PLUGINS_GROUP,
+    load_endpoint_plugins,
+    plugins_to_load,
+)
 from vllm.plugins.endpoint_plugins.interface import (
     EndpointPlugin,
     _PluginLifecycle,
@@ -128,6 +134,27 @@ def _fake_loader(factories: dict[str, Any]):
 
 def test_dummy_plugin_satisfies_protocol():
     assert isinstance(DummyAdminEndpointPlugin(), EndpointPlugin)
+
+
+@pytest.mark.parametrize(
+    ("group", "allowed", "expected"),
+    [
+        (DEFAULT_PLUGINS_GROUP, None, ["a", "b"]),
+        (DEFAULT_PLUGINS_GROUP, "b", ["b"]),
+        # Endpoint plugins load only when `VLLM_PLUGINS` names them.
+        (ENDPOINT_PLUGINS_GROUP, None, []),
+        (ENDPOINT_PLUGINS_GROUP, "b", ["b"]),
+    ],
+)
+def test_plugins_to_load(monkeypatch: pytest.MonkeyPatch, group, allowed, expected):
+    if allowed is None:
+        monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_PLUGINS", allowed)
+    discovered = [SimpleNamespace(name="a"), SimpleNamespace(name="b")]
+    monkeypatch.setattr("importlib.metadata.entry_points", lambda group: discovered)
+
+    assert [plugin.name for plugin in plugins_to_load(group)] == expected
 
 
 def test_no_plugins_loaded_when_allowlist_unset(monkeypatch: pytest.MonkeyPatch):

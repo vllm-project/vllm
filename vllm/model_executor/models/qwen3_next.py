@@ -55,6 +55,7 @@ from vllm.model_executor.layers.quantization.utils.config_utils import (
     get_quark_ocp_mx_group_size,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
     kFp8StaticTensorSym,
 )
 from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding, get_rope
@@ -485,18 +486,20 @@ class Qwen3NextAttention(nn.Module):
         if gate is not None:
             if not self.use_fused_output_gate:
                 attn_output = attn_output * torch.sigmoid(gate)
-            elif get_input_quant_key(self.o_proj) == kFp8StaticTensorSym:
-                # Sigmoid gate, fused with o_proj's static FP8 input quant.
-                scale = self.o_proj.input_scale
+            elif (key := get_input_quant_key(self.o_proj)) == kFp8StaticTensorSym or (
+                current_platform.is_cuda() and key == kFp8Dynamic128Sym
+            ):
+                scale = self.o_proj.input_scale if key == kFp8StaticTensorSym else None
+                data, scale = fused_sigmoid_gate_mul(attn_output, gate, scale, key)
                 attn_output = QuantizedActivation(
-                    data=fused_sigmoid_gate_mul(attn_output, gate, scale),
+                    data=data,
                     scale=scale,
                     orig_dtype=attn_output.dtype,
                     orig_shape=attn_output.shape,
-                    quant_key=kFp8StaticTensorSym,
+                    quant_key=key,
                 )
             else:
-                attn_output = fused_sigmoid_gate_mul(attn_output, gate)
+                attn_output, _ = fused_sigmoid_gate_mul(attn_output, gate)
         output, _ = self.o_proj(attn_output)
         return output
 

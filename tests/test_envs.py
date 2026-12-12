@@ -204,13 +204,32 @@ def test_precompiled_install_flags_are_orthogonal() -> None:
         assert environment_variables["VLLM_USE_PRECOMPILED_RUST"]() is True
 
 
-def test_rust_bench_auto_path_missing_fails_fast() -> None:
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, False), ("0", False), ("1", True), ("auto", None), (" AUTO ", None)],
+)
+def test_use_rust_frontend(value: str | None, expected: bool | None) -> None:
+    env = {} if value is None else {"VLLM_USE_RUST_FRONTEND": value}
+    with patch.dict(os.environ, env, clear=True):
+        assert environment_variables["VLLM_USE_RUST_FRONTEND"]() is expected
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"VLLM_USE_RUST_FRONTEND": "1"},
+        {"VLLM_USE_RUST_FRONTEND": "auto"},
+        {"VLLM_USE_RUST_BENCH": "1"},
+    ],
+)
+def test_rust_path_missing_is_none(env: dict[str, str]) -> None:
+    """`enable_envs_cache` reads the path in every process, so a missing binary
+    is left to the consumers that need it."""
     with (
-        patch.dict(os.environ, {"VLLM_USE_RUST_BENCH": "1"}, clear=True),
+        patch.dict(os.environ, env, clear=True),
         patch("vllm.envs.os.path.isfile", return_value=False),
-        pytest.raises(FileNotFoundError, match="vllm-rs binary was not found"),
     ):
-        environment_variables["VLLM_RUST_FRONTEND_PATH"]()
+        assert environment_variables["VLLM_RUST_FRONTEND_PATH"]() is None
 
 
 class TestEnvWithChoices:
