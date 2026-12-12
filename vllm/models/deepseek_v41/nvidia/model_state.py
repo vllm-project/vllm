@@ -255,6 +255,12 @@ class DeepseekV41ModelState(DefaultModelState):
             max_local_reqs, dtype=torch.int32, device=device
         )
         self._replay_start_staging = UvaBufferPool(max_local_reqs, torch.int32)
+        # Dedicated staging buffer for draft attention so target and draft
+        # uploads within the same step never alias UVA pool slots.
+        self._draft_replay_start = torch.zeros(
+            max_local_reqs, dtype=torch.int32, device=device
+        )
+        self._draft_replay_start_staging = UvaBufferPool(max_local_reqs, torch.int32)
         # The replay window and the indices of the prefix-cacheable groups, from
         # the KV cache config on first use; None until then.
         self._replay: tuple[int, torch.Tensor] | None = None
@@ -475,6 +481,24 @@ class DeepseekV41ModelState(DefaultModelState):
         """Copy the batch's replay starts to their device buffer."""
         return self._replay_start_staging.copy_to_gpu(
             values, out=self._replay_start[:num_reqs]
+        )
+
+    def get_draft_replay_start(
+        self,
+        input_batch: InputBatch,
+        num_reqs: int,
+        dummy_run: bool = False,
+    ) -> torch.Tensor | None:
+        """Return per-request replay_start ([num_reqs] int32) for draft SWA."""
+        if self._replay is None or self._replay[0] == 0:
+            return None
+        if dummy_run or num_reqs == 0:
+            return self._draft_replay_start[:num_reqs].zero_()
+        replay_start_np = self._replay_start_np[
+            input_batch.idx_mapping_np[:num_reqs]
+        ].astype(np.int32)
+        return self._draft_replay_start_staging.copy_to_gpu(
+            replay_start_np, out=self._draft_replay_start[:num_reqs]
         )
 
     def _build_attn_metadata(self, *args: Any, **kwargs: Any) -> dict[str, Any]:

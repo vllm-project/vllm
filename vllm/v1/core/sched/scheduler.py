@@ -560,7 +560,8 @@ class Scheduler(SchedulerInterface):
         1. This step is a non-final prefill chunk. It samples no token, and the
            scheduler drops drafts proposed after a prefill chunk.
         2. This step samples the request's last output token: even if every
-           draft is rejected, the request reaches `max_tokens` and finishes.
+           draft is rejected, the request reaches `max_tokens` or
+           `max_model_len` and finishes.
 
         Stop tokens and stop strings also end requests, but they cannot be known
         in advance. This returns True only when it is sure.
@@ -588,8 +589,12 @@ class Scheduler(SchedulerInterface):
         if request.num_output_placeholders > 0:
             # Async scheduling: steps that sample are still in flight.
             min_num_output_tokens += self._min_in_flight_output_tokens(request)
-        # Reaching max_tokens finishes the request, so no step verifies the drafts.
-        return min_num_output_tokens >= request.max_tokens
+        # Reaching max_tokens or max_model_len finishes the request, so no step
+        # verifies the drafts.
+        return (
+            min_num_output_tokens >= request.max_tokens
+            or request.num_prompt_tokens + min_num_output_tokens >= self.max_model_len
+        )
 
     def _min_in_flight_output_tokens(self, request: Request) -> int:
         """Min output tokens added by in-flight steps, even if all drafts are

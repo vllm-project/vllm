@@ -67,9 +67,10 @@ def _decode_swa_meta_body(
     prefix_len = seq_len - (q_end - q_start)
     if NONCAUSAL:
         # DSpark draft block, as ComputeDSparkNoncausalSWAIndicesKernel: the
-        # window before the block plus the whole block.
+        # window before the block (clamped to replay_start) plus the whole block.
         start = tl.maximum(prefix_len - window_size, 0)
-        swa_len = tl.where(valid, seq_len - start, 0)
+        start = tl.maximum(start, tl.load(replay_start_ptr + req, mask=valid, other=0))
+        swa_len = tl.where(valid, tl.maximum(seq_len - start, 0), 0)
     else:
         # As _compute_swa_indices_and_lens_kernel without images, clamped to
         # the request's replay start.

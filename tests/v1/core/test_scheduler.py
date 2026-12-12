@@ -10998,6 +10998,38 @@ def test_drafts_unused_with_async_placeholders():
     assert not scheduler._drafts_unused(request, 19, 3)
 
 
+def test_drafts_unused_at_max_model_len():
+    """Drafts are unused when sampling this step is sure to hit max_model_len."""
+    scheduler = create_scheduler(
+        num_speculative_tokens=2, max_model_len=32, max_num_batched_tokens=64
+    )
+    (request,) = create_requests(num_requests=1, num_tokens=28, max_tokens=10)
+
+    # 2 verified outputs + 1 sampled this step = 31 < 32: drafts usable.
+    request.append_output_token_ids(100)
+    request.append_output_token_ids(101)
+    assert not scheduler._drafts_unused(request, 29, 1)
+
+    # 3 verified outputs + 1 sampled this step = 32 == max_model_len: unused.
+    request.append_output_token_ids(102)
+    assert scheduler._drafts_unused(request, 30, 1)
+
+    # Async scheduling: 2 verified + 1 in-flight + 1 this step = 32 -> unused.
+    (request,) = create_requests(num_requests=1, num_tokens=28, max_tokens=10)
+    request.append_output_token_ids(100)
+    request.append_output_token_ids(101)
+    request.num_output_placeholders = 2
+    request.num_output_placeholder_steps = 1
+    assert scheduler._drafts_unused(request, 31, 3)
+
+    # One token shorter: worst case (all drafts rejected) reaches 31 < 32.
+    (request,) = create_requests(num_requests=1, num_tokens=28, max_tokens=10)
+    request.append_output_token_ids(100)
+    request.num_output_placeholders = 2
+    request.num_output_placeholder_steps = 1
+    assert not scheduler._drafts_unused(request, 30, 3)
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_cpu_encoder_input_updates_wait_for_completed_prefill(async_scheduling):
     """In-flight chunks cannot release pixels or another occurrence of a hash."""
