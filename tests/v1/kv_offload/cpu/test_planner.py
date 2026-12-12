@@ -12,7 +12,8 @@ from vllm.v1.kv_offload.base import (
     DevicePointers,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.worker import CopyPlanner, TensorRows
+from vllm.v1.kv_offload.cpu.rows import TensorRows
+from vllm.v1.kv_offload.cpu.worker import CopyPlanner
 
 PAGE = 0x100
 
