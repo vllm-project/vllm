@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import importlib
+import inspect
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, Protocol, TypeGuard
 
 import torch
 
@@ -12,6 +13,40 @@ from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.worker import FSOffloadingWorker
 
 logger = init_logger(__name__)
+
+
+class _FSWorkerConstructor(Protocol):
+    __name__: str
+
+    def __call__(
+        self,
+        *,
+        file_mapper: FileMapper,
+        blocks_per_file: int,
+        device: torch.device,
+        kv_caches: CanonicalKVCaches,
+        root_dir: str,
+        extra_config: Mapping[str, Any],
+    ) -> FSOffloadingWorker: ...
+
+
+def _accepts_worker_config(
+    cls: type[FSOffloadingWorker],
+) -> TypeGuard[_FSWorkerConstructor]:
+    # Check that the class accepts the documented factory arguments without
+    # constructing it or allocating resources on the worker.
+    try:
+        inspect.signature(cls).bind(
+            file_mapper=None,
+            blocks_per_file=0,
+            device=None,
+            kv_caches=None,
+            root_dir="",
+            extra_config={},
+        )
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 class FSWorkerFactory:
@@ -42,9 +77,7 @@ class FSWorkerFactory:
         cls._registry[name] = loader
 
     @classmethod
-    def get_worker_cls(
-        cls, extra_config: Mapping[str, Any]
-    ) -> type[FSOffloadingWorker]:
+    def get_worker_cls(cls, extra_config: Mapping[str, Any]) -> _FSWorkerConstructor:
         """Get the worker class named by extra_config["fs_backend"].
 
         Args:
@@ -59,6 +92,8 @@ class FSWorkerFactory:
         Raises:
             ValueError: If fs_backend is neither registered nor resolvable via
                 fs_backend_module_path.
+            TypeError: If the worker constructor cannot accept the FS backend
+                configuration.
 
         """
         name = extra_config.get("fs_backend", "gds")
@@ -84,6 +119,11 @@ class FSWorkerFactory:
             module = importlib.import_module(module_path)
             worker_cls = getattr(module, name)
         assert issubclass(worker_cls, FSOffloadingWorker)
+        if not _accepts_worker_config(worker_cls):
+            raise TypeError(
+                f"FS backend {name!r} must accept file_mapper, blocks_per_file, "
+                "device, kv_caches, root_dir, and extra_config as keyword arguments."
+            )
         return worker_cls
 
     @classmethod
@@ -98,7 +138,7 @@ class FSWorkerFactory:
     ) -> FSOffloadingWorker:
         worker_cls = cls.get_worker_cls(extra_config)
         logger.info("Creating FS offloading worker: %s", worker_cls.__name__)
-        return worker_cls(  # type: ignore[call-arg]
+        return worker_cls(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
             device=device,

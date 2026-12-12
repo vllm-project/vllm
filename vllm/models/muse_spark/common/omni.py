@@ -142,11 +142,7 @@ def register_omni_processor(cls: type) -> type:
 
 
 class MuseSparkOmniMixin:
-    """The Omni towers, their embedding merge and their weight mapping.
-
-    Not a `Protocol`: it precedes the text stack in the bases so `__init__`
-    runs after the stack is built, and a Protocol would swallow that chain.
-    """
+    """The Omni towers, their embedding merge and their weight mapping."""
 
     supports_encoder_tp_data = True
     # Provided by the vendor text stack.
@@ -172,13 +168,16 @@ class MuseSparkOmniMixin:
                 return f"<|{kind}|>"
         raise ValueError(f"Unsupported Muse Spark modality: {modality}")
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+    @staticmethod
+    def _text_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
         hf_config = vllm_config.model_config.hf_config
         text_vllm_config = copy(vllm_config)
         text_vllm_config.model_config = copy(vllm_config.model_config)
         text_vllm_config.model_config.hf_config = hf_config.text_config
-        super().__init__(vllm_config=text_vllm_config, prefix=prefix)  # type: ignore[call-arg]
+        return text_vllm_config
 
+    def _init_omni_towers(self, vllm_config: VllmConfig, prefix: str) -> None:
+        hf_config = vllm_config.model_config.hf_config
         vision_config = hf_config.vision_config
         audio_config = hf_config.audio_config
         self.vllm_config = vllm_config

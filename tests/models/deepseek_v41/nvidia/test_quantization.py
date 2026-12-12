@@ -94,7 +94,14 @@ def test_bf16_mxfp8_linear_method_takes_emulation(monkeypatch):
     assert issubclass(method_cls, modelopt.ModelOptLinearMethod)
     method = method_cls.__new__(method_cls)
     method.fmt = modelopt.FormatScheme()
-    method.create_weights(SimpleNamespace())  # type: ignore[call-arg]
+    method.create_weights(
+        SimpleNamespace(),
+        input_size_per_partition=4096,
+        output_partition_sizes=[1024],
+        input_size=4096,
+        output_size=1024,
+        params_dtype=torch.bfloat16,
+    )
     assert isinstance(method.kernel, EmulationMxfp8LinearKernel)
 
 
@@ -189,7 +196,15 @@ def _linear_kernel(monkeypatch, layer: torch.nn.Module, bmm_batch_size=None):
     method = method_cls.__new__(method_cls)
     method.fmt = modelopt.FormatScheme()
     layer.bmm_batch_size = bmm_batch_size
-    method.create_weights(layer)  # type: ignore[call-arg]
+    n, k = layer.weight.shape
+    method.create_weights(
+        layer,
+        input_size_per_partition=k,
+        output_partition_sizes=[n],
+        input_size=k,
+        output_size=n,
+        params_dtype=torch.bfloat16,
+    )
     return method.kernel
 
 

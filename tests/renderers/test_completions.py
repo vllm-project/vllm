@@ -18,7 +18,7 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
-from vllm.inputs import SingletonPrompt, TokensPrompt
+from vllm.inputs import EmbedsPrompt, SingletonPrompt, TokensPrompt
 from vllm.renderers import TokenizeParams
 from vllm.renderers.cohere import CohereRenderer
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
@@ -263,6 +263,34 @@ async def test_hf_renderer_padding_keeps_cached_text(
         for result in (sync, asynchronous):
             assert result["prompt_token_ids"] == expected_ids
             assert result["prompt"] == prompt
+    finally:
+        renderer.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mixed_prompt_detokenizes_and_preserves_embeddings(hf_renderer_config):
+    config, tokenizer = hf_renderer_config
+    renderer = HfRenderer(config, tokenizer)
+    token_ids = tokenizer.encode("Hello world", add_special_tokens=False)
+    embeddings = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    prompt: EmbedsPrompt = {
+        "prompt_token_ids": token_ids,
+        "prompt_embeds": embeddings,
+        "prompt_is_token_ids": [True, False],
+    }
+    params = TokenizeParams(max_total_tokens=32, needs_detokenization=True)
+    try:
+        sync = renderer.tokenize_prompt(prompt, params)
+        asynchronous = await renderer.tokenize_prompt_async(prompt, params)
+        for result in (sync, asynchronous):
+            fields = dict(result)
+            torch.testing.assert_close(fields.pop("prompt_embeds"), embeddings)
+            assert fields == {
+                "prompt": "Hello world",
+                "prompt_token_ids": token_ids,
+                "prompt_is_token_ids": [True, False],
+            }
+        assert "prompt" not in prompt
     finally:
         renderer.shutdown()
 

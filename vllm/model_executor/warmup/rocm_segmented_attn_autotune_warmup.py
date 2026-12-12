@@ -62,6 +62,13 @@ class _ConfigTable(TypedDict):
     records: list[_ConfigRecord]
 
 
+class _DistributedTuningResult(TypedDict):
+    data: _ConfigTable
+    tuned: int
+    failed: int
+    fatal: list[str]
+
+
 class _ConfigComparison(TypedDict):
     config: SegmentedAttentionConfig
     us: float
@@ -1652,11 +1659,14 @@ def warmup_segmented_attention(
                 )
                 if contribution["fatal"] is not None:
                     fatal_errors.append(f"TP rank {rank}: {contribution['fatal']}")
-            data = {"identity": identity, "records": list(records.values())}
+            data: _ConfigTable = {
+                "identity": identity,
+                "records": list(records.values()),
+            }
             _save(path, data)
             for shard in path.parent.glob(f"{path.name}.tp*.part"):
                 shard.unlink(missing_ok=True)
-            result = {
+            result: _DistributedTuningResult | None = {
                 "data": data,
                 "tuned": sum(len(item["records"]) for item in gathered),
                 "failed": sum(item["failed"] for item in gathered),

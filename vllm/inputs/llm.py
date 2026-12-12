@@ -149,6 +149,8 @@ class EmbedsPrompt(_PromptOptions):
     """Per-position mask, `True` uses the real token ID, `False` uses
     the corresponding entry from `prompt_embeds`. 
     Must be the same length as `prompt_token_ids` when both are set."""
+    prompt_echo_mask: NotRequired[list[bool]]
+    """Whether each mixed-mode token is represented in the rebuilt echo text."""
 
 
 DecoderOnlyPrompt: TypeAlias = (

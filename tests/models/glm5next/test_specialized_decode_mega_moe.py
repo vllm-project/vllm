@@ -118,7 +118,7 @@ def test_mega_moe_matches_reference(grouped, tokens, ue8m0):
     # The grouped kernel's workspace counters alternate between two sets.
     for _ in range(3 if grouped else 1):
         out, ids, weights, *shared_out = mega(x, logits, bias)
-    if grouped:
+    if isinstance(mega, GroupedExperts):
         # In-kernel finalize: FP32 sum of the weighted routes, plus the shared
         # expert, rounded once.
         final = mega(x, logits, bias, finalize=True)

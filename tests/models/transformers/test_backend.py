@@ -823,11 +823,15 @@ def test_missing_input_embeddings_are_skipped(tp_init):
 MULTIMODAL_MODEL = "llava-hf/llava-onevision-qwen2-0.5b-ov-hf"
 
 
-class MarkingStub(SupportsMultiModal, nn.Module):
+class MarkingStub(nn.Module):
     """Just enough of the backend to exercise component marking."""
 
+    _language_model_names: tuple[str, ...] = ()
+    _tower_model_names: tuple[str, ...] = ()
+    _mark_language_model = SupportsMultiModal._mark_language_model
+    _mark_tower_model = SupportsMultiModal._mark_tower_model
     _mark_model_components = MultiModalMixin._mark_model_components
-    _find_encoder_classes = MultiModalMixin._find_encoder_classes
+    _find_encoder_classes = staticmethod(MultiModalMixin._find_encoder_classes)
     _from_config_kwargs = Base._from_config_kwargs
     _pre_trained_model_classes = Base._pre_trained_model_classes
 
@@ -881,7 +885,7 @@ def test_missing_encoders_are_skipped():
         def get_encoder(self, modality: str) -> nn.Module | None:
             return nn.Identity() if modality == "image" else None
 
-    assert MarkingStub()._find_encoder_classes(Model()) == {"image": nn.Identity}
+    assert MultiModalMixin._find_encoder_classes(Model()) == {"image": nn.Identity}
 
 
 NUM_LAYERS = 4

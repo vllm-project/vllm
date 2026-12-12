@@ -5,6 +5,7 @@
 import contextlib
 import os
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -53,7 +54,7 @@ class GDSOffloadingWorker(ThreadPoolFSWorker):
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,
-        extra_config: dict[str, Any],
+        extra_config: Mapping[str, Any],
     ):
         if not current_platform.is_cuda():
             raise RuntimeError("GDS offloading requires an NVIDIA CUDA GPU.")

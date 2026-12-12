@@ -6,7 +6,7 @@ from typing import Any
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 
 from vllm.config import VllmConfig
-from vllm.inputs import TokensPrompt
+from vllm.inputs import EmbedsPrompt, TokensPrompt
 from vllm.logger import init_logger
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
@@ -84,7 +84,9 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
             safe_apply_chat_template, executor=self._executor
         )
 
-    def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:
+    def _detokenize_prompt(
+        self, prompt: EmbedsPrompt | TokensPrompt
+    ) -> EmbedsPrompt | TokensPrompt:
         tokenizer = self.get_tokenizer()
         if not tokenizer.is_tekken and "prompt_special_tokens_mask" in prompt:
             # SentencePiece KEEP returns pieces; decode text prompts natively.
@@ -94,7 +96,9 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
             return prompt
         return detokenize_prompt(tokenizer, prompt)
 
-    async def _detokenize_prompt_async(self, prompt: TokensPrompt) -> TokensPrompt:
+    async def _detokenize_prompt_async(
+        self, prompt: EmbedsPrompt | TokensPrompt
+    ) -> EmbedsPrompt | TokensPrompt:
         tokenizer = self.get_tokenizer()
         if not tokenizer.is_tekken and "prompt_special_tokens_mask" in prompt:
             decode = make_async(tokenizer.tokenizer.decode, executor=self._executor)
