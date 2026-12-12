@@ -218,6 +218,10 @@ class CostSurface2D:
     cudagraph_limit: int
     tail_slope_ms_per_tok: float = 0.0
     draft_ctx_slope_per_req_tok_ms: float = 0.0
+    ordinary_verify_ms: np.ndarray | None = None  # [max_num_reqs + 1] G=0 verify
+    commit_base_ms: float = 0.0
+    commit_per_req_ms: float = 0.0
+    commit_per_tok_ms: float = 0.0
     ctx_windows: CtxWindows = ()
     draft_ctx_windows: CtxWindows = ()
 
@@ -241,6 +245,24 @@ class CostSurface2D:
             )
         return slope * eff
 
+    def estimate_commit_ms(
+        self,
+        num_decode_reqs: int,
+        committed_tokens: float | np.ndarray,
+        kappa_commit: float = 1.0,
+    ) -> float | np.ndarray:
+        """Predict deferred tree KV commit + compaction latency for `(B, A)`."""
+        base = self.commit_base_ms + self.commit_per_req_ms * float(num_decode_reqs)
+        if isinstance(committed_tokens, np.ndarray):
+            raw = base + self.commit_per_tok_ms * committed_tokens.astype(
+                np.float64, copy=False
+            )
+            return np.maximum(raw * kappa_commit, 0.0)
+        return max(
+            (base + self.commit_per_tok_ms * float(committed_tokens)) * kappa_commit,
+            0.0,
+        )
+
     def estimate_verify_ms(
         self,
         num_reqs: int,
@@ -250,6 +272,7 @@ class CostSurface2D:
         kappa_verify: float = 1.0,
         *,
         context_lens: np.ndarray | None = None,
+        use_ordinary_zero: bool | None = None,
     ) -> np.ndarray:
         """Predict target verification latency for G = 0..max_draft_budget."""
         ts = np.arange(
@@ -276,6 +299,13 @@ class CostSurface2D:
             cudagraph_limit=self.cudagraph_limit,
             tail_slope=self.tail_slope_ms_per_tok,
         )
+        if self.ordinary_verify_ms is not None and (
+            use_ordinary_zero
+            if use_ordinary_zero is not None
+            else (num_non_draft_tokens == num_reqs)
+        ):
+            ord_idx = min(max(0, num_reqs), len(self.ordinary_verify_ms) - 1)
+            base_ms[0] = float(self.ordinary_verify_ms[ord_idx])
         ctx_delta = self._ctx_delta_ms(
             self.ctx_slope_per_req_tok_ms,
             self.ctx_windows,
@@ -377,6 +407,38 @@ def _fit_ctx_slope(
     return max(0.0, num_ms / den_toks) if den_toks > 0.0 else 0.0
 
 
+def _fit_nonnegative_commit_model(
+    samples: list[StepTimingSample],
+) -> tuple[float, float, float]:
+    """Fit non-negative `(c0, c_b, c_a)` for `commit_ms ~= c0 + c_b*B + c_a*A`."""
+    grouped: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
+    for s in samples:
+        if s.tree_verify and s.commit_ms > 0.0 and s.committed_tokens > 0:
+            grouped[(s.num_reqs, s.committed_tokens)].append(s.commit_ms)
+    if not grouped:
+        return 0.0, 0.0, 0.0
+    pts = [(b, a, float(np.median(v))) for (b, a), v in sorted(grouped.items())]
+    ys = np.array([y for _, _, y in pts], dtype=np.float64)
+    X = np.array([[1.0, float(b), float(a)] for b, a, _ in pts], dtype=np.float64)
+    best_rss = float("inf")
+    best_coef = np.array([max(0.0, float(np.median(ys))), 0.0, 0.0], dtype=np.float64)
+    for mask in range(1, 8):
+        cols = [j for j in range(3) if (mask >> j) & 1]
+        if len(cols) > len(pts):
+            continue
+        sol, _, _, _ = np.linalg.lstsq(X[:, cols], ys, rcond=None)
+        if np.any(sol < -1e-12):
+            continue
+        coef = np.zeros(3, dtype=np.float64)
+        coef[cols] = np.maximum(sol, 0.0)
+        resid = ys - X @ coef
+        rss = float(np.dot(resid, resid))
+        if rss < best_rss:
+            best_rss = rss
+            best_coef = coef
+    return float(best_coef[0]), float(best_coef[1]), float(best_coef[2])
+
+
 def build_cost_surface_2d(
     samples: list[StepTimingSample],
     draft_active_table: np.ndarray,
@@ -395,27 +457,43 @@ def build_cost_surface_2d(
 
     bt_groups: defaultdict[tuple[int, int], list[float]] = defaultdict(list)
     by_token_ref: defaultdict[int, list[float]] = defaultdict(list)
-    verify_by_ctx: defaultdict[tuple[int, int, bool], defaultdict[int, list[float]]] = (
-        defaultdict(lambda: defaultdict(list))
-    )
-    draft_by_ctx: defaultdict[tuple[int, int], defaultdict[int, list[float]]] = (
+    verify_by_ctx: defaultdict[
+        tuple[int, int, bool, bool], defaultdict[int, list[float]]
+    ] = defaultdict(lambda: defaultdict(list))
+    draft_by_ctx: defaultdict[tuple[int, int, bool], defaultdict[int, list[float]]] = (
         defaultdict(lambda: defaultdict(list))
     )
     skip_draft_groups: defaultdict[int, list[float]] = defaultdict(list)
+    ordinary_groups: defaultdict[int, list[float]] = defaultdict(list)
 
     for s in samples:
         if s.full_cudagraph and s.skip_drafts:
             skip_draft_groups[s.num_reqs].append(s.drafter_ms)
+        if (
+            not s.tree_verify
+            and s.context_len == ref_ctx
+            and s.num_target_tokens == s.num_reqs
+        ):
+            ordinary_groups[s.num_reqs].append(s.forward_ms)
+
+    has_tree_ref = any(
+        s.tree_verify and s.context_len == ref_ctx for s in verify_samples
+    )
+    separate_ordinary = bool(has_tree_ref and ordinary_groups)
+
     for s in verify_samples:
         full_cg = bool(s.full_cudagraph)
-        verify_by_ctx[(s.num_reqs, s.num_target_tokens, full_cg)][s.context_len].append(
-            s.forward_ms
-        )
+        tree_v = bool(s.tree_verify)
+        verify_by_ctx[(s.num_reqs, s.num_target_tokens, full_cg, tree_v)][
+            s.context_len
+        ].append(s.forward_ms)
         if full_cg:
-            draft_by_ctx[(s.num_reqs, s.num_target_tokens)][s.context_len].append(
-                s.drafter_ms
-            )
-        if s.context_len == ref_ctx or (not full_cg and s.context_len <= ref_ctx):
+            draft_by_ctx[(s.num_reqs, s.num_target_tokens, tree_v)][
+                s.context_len
+            ].append(s.drafter_ms)
+        if (
+            s.context_len == ref_ctx or (not full_cg and s.context_len <= ref_ctx)
+        ) and (not separate_ordinary or tree_v or not full_cg):
             bt_groups[(s.num_reqs, s.num_target_tokens)].append(s.forward_ms)
             by_token_ref[s.num_target_tokens].append(s.forward_ms)
 
@@ -509,6 +587,21 @@ def build_cost_surface_2d(
             ),
         )
 
+    ordinary_verify_ms = (
+        _build_1d_cost_table(
+            max_num_reqs,
+            [(b, float(np.median(v))) for b, v in sorted(ordinary_groups.items())],
+            cudagraph_limit=cudagraph_limit,
+            floor=1e-6,
+        )
+        if separate_ordinary
+        else None
+    )
+
+    commit_base_ms, commit_per_req_ms, commit_per_tok_ms = (
+        _fit_nonnegative_commit_model(samples)
+    )
+
     return CostSurface2D(
         req_grid=req_grid,
         token_grid=tok_grid,
@@ -520,6 +613,10 @@ def build_cost_surface_2d(
         cudagraph_limit=cudagraph_limit,
         tail_slope_ms_per_tok=tail_slope,
         draft_ctx_slope_per_req_tok_ms=draft_ctx_slope,
+        ordinary_verify_ms=ordinary_verify_ms,
+        commit_base_ms=commit_base_ms,
+        commit_per_req_ms=commit_per_req_ms,
+        commit_per_tok_ms=commit_per_tok_ms,
         ctx_windows=ctx_windows,
         draft_ctx_windows=draft_ctx_windows,
     )

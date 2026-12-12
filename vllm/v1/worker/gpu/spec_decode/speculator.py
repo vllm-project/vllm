@@ -151,6 +151,16 @@ class BaseSpeculator(ABC):
         requests have finished. No-op by default."""
         return
 
+    def step_tree_estimator(
+        self,
+        input_batch: InputBatch,
+        prefill_len: torch.Tensor,
+        *,
+        num_eligible_reqs: int | None = None,
+    ) -> None:
+        """Fold the verified tree step into the online estimator. No-op by default."""
+        return
+
     def update_max_model_len(self, max_model_len: int) -> None:
         """Apply a reduced max_model_len. Auto-fit can call this after capture,
         when CUDA graphs no longer see Python values. No-op by default."""

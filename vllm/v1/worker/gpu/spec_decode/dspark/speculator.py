@@ -45,9 +45,15 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
 )
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+    OnlineAcceptanceEstimator,
+)
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
-from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import build_compact_markov_tree
+from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+    build_compact_markov_tree,
+    markov_tree_pool_and_cells,
+)
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 from vllm.v1.worker.gpu.spec_decode.tree_core import TreeSpecConfig
 
@@ -95,6 +101,8 @@ class DSparkSpeculator(DFlashSpeculator):
 
         self.tree_spec_config: TreeSpecConfig | None = None
         self.tree_parents_out: torch.Tensor | None = None
+        self.tree_acceptance_estimator: OnlineAcceptanceEstimator | None = None
+        self._tree_base_num_cells: int = 0
         spec_cfg = vllm_config.speculative_config
         if spec_cfg is not None and spec_cfg.dspark_tree_num_drafts is not None:
             _, k_blk, beam_widths = DSparkSpeculatorConfig.resolve_tree_layout(spec_cfg)
@@ -106,10 +114,33 @@ class DSparkSpeculator(DFlashSpeculator):
             self.tree_spec_config = TreeSpecConfig(
                 tree_num_drafts=n_tree, beam_widths=beam_widths
             )
-            chain = torch.arange(-1, n_tree, dtype=torch.int32, device=device)
-            self.tree_parents_out = (
-                chain.unsqueeze(0).repeat(self.max_num_reqs, 1).contiguous()
+            self.tree_parents_out = torch.empty(
+                (self.max_num_reqs, n_tree + 1), dtype=torch.int32, device=device
             )
+            self._reset_tree_parents()
+            if self.enable_adaptive_verification:
+                _, base_cells = markov_tree_pool_and_cells(beam_widths)
+                self._tree_base_num_cells = base_cells
+                # Partition slopes and intercepts into greedy (T==0) vs
+                # stochastic (T>0) banks.
+                self.tree_acceptance_estimator = OnlineAcceptanceEstimator(
+                    max_num_reqs=self.max_num_reqs,
+                    num_speculative_steps=n_tree,
+                    device=device,
+                    num_cells=2 * base_cells,
+                    num_banks=2,
+                    max_path_len=k_blk + 1,
+                )
+
+    def _reset_tree_parents(self) -> None:
+        if self.tree_parents_out is not None and self.tree_spec_config is not None:
+            chain = torch.arange(
+                -1,
+                self.tree_spec_config.tree_num_drafts,
+                dtype=torch.int32,
+                device=self.tree_parents_out.device,
+            )
+            self.tree_parents_out.copy_(chain.unsqueeze(0))
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
@@ -207,14 +238,59 @@ class DSparkSpeculator(DFlashSpeculator):
                     device=self.device,
                 )
         self.use_confidence_head = (
-            self.enable_adaptive_verification
+            self.tree_acceptance_estimator is None
+            and self.enable_adaptive_verification
             and model.model.confidence_head is not None
         )
-        if self.use_confidence_head:
-            # The acceptance estimator is not needed when a trained confidence head
-            # is available.
+        if self.tree_acceptance_estimator is not None or self.use_confidence_head:
             self.use_acceptance_estimator = False
+        if self.tree_acceptance_estimator is not None:
+            self.tree_acceptance_estimator.warmup()
         return model
+
+    def add_request(self, req_index: int, new_req_data: Any) -> None:
+        super().add_request(req_index, new_req_data)
+        if self.tree_acceptance_estimator is not None:
+            self.tree_acceptance_estimator.clear_slot(req_index)
+
+    def reset_state(self) -> None:
+        super().reset_state()
+        if self.tree_acceptance_estimator is not None:
+            self.tree_acceptance_estimator.reset_state()
+        self._reset_tree_parents()
+
+    def step_tree_estimator(
+        self,
+        input_batch: Any,
+        prefill_len: torch.Tensor,
+        *,
+        num_eligible_reqs: int | None = None,
+    ) -> None:
+        """Fold the current verified tree step into the online tree IRLS estimator.
+
+        Must be called outside CUDA graph capture and outside `draft_context()`
+        so `get_tp_group()` is the target TP group.
+        """
+        est = self.tree_acceptance_estimator
+        if (
+            est is None
+            or input_batch.spec_tree_parents is None
+            or input_batch.spec_tree_path is None
+            or input_batch.spec_tree_path_len is None
+        ):
+            return
+        est.step_tree(
+            idx_mapping=input_batch.idx_mapping,
+            cu_num_logits=input_batch.cu_num_logits,
+            parents=input_batch.spec_tree_parents,
+            path=input_batch.spec_tree_path,
+            path_len=input_batch.spec_tree_path_len,
+            positions=input_batch.positions,
+            logits_indices=input_batch.logits_indices,
+            prefill_len=prefill_len,
+            tp_group=get_tp_group(),
+            num_eligible_reqs=num_eligible_reqs,
+        )
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # A model's own sample_sequential kernels write the full-size cache.
@@ -301,21 +377,48 @@ class DSparkSpeculator(DFlashSpeculator):
                 num_reqs, self._num_draft_positions, head_hidden
             )
             anchor_ids = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
-            proposal = build_compact_markov_tree(
+            est = self.tree_acceptance_estimator
+            n_tree = self.tree_spec_config.tree_num_drafts
+            assert self.tree_parents_out is not None
+            out_scores = (
+                self.draft_token_confidence_probs[:num_reqs, :n_tree]
+                if (
+                    self.enable_adaptive_verification
+                    and self.draft_token_confidence_probs is not None
+                )
+                else None
+            )
+            req_idx_map = (
+                self.sample_idx_mapping[
+                    : num_reqs * self._num_draft_positions : self._num_draft_positions
+                ]
+                if est is not None
+                else None
+            )
+            build_compact_markov_tree(
                 base_logits,
                 anchor_ids,
                 self.model.markov_embed,
                 self.model.markov_bias,
-                num_drafts=self.tree_spec_config.tree_num_drafts,
+                num_drafts=n_tree,
                 beam_widths=self.tree_spec_config.beam_widths,
+                calib_slope=est.slope if est is not None else None,
+                calib_intercepts=est.intercepts if est is not None else None,
+                req_idx_mapping=req_idx_map,
+                temperature_by_state=self.temperature if est is not None else None,
+                base_num_cells=self._tree_base_num_cells,
+                scatter_obs_by_req_idx=est is not None,
                 d2t_scatter_index=self._d2t_scatter_index,
                 logit_transform=getattr(
                     self.model, "apply_output_logit_transform", None
                 ),
+                out_draft_tokens=self.draft_tokens[:num_reqs, :n_tree],
+                out_parents=self.tree_parents_out[:num_reqs, : n_tree + 1],
+                out_node_scores=out_scores,
+                out_node_features=est.features if est is not None else None,
+                out_node_edge_preds=est.predictions if est is not None else None,
+                out_node_cell_ids=est.cell_ids if est is not None else None,
             )
-            self.draft_tokens[:num_reqs].copy_(proposal.draft_tokens)
-            assert self.tree_parents_out is not None
-            self.tree_parents_out[:num_reqs].copy_(proposal.parent_indices)
             return
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)

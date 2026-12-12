@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.spec_decode.tree_core import MAX_TREE_DRAFTS
+
+if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import GroupCoordinator
 
 # The feature is a log-odds, log(q / (1 - q)), which a row carrying all of its
 # mass on one token sends to infinity. Clamp it symmetrically.
@@ -15,6 +21,22 @@ _MAX_LOG_ODDS = 40.0
 # and a real fit replaces it within a refit or two.
 _INIT_SLOPE = 0.5
 _INIT_BIAS = -0.2
+
+
+@triton.jit
+def _irls_weight_resid(pred, label, observed):
+    w = tl.where(observed, tl.maximum(pred * (1.0 - pred), 1.0e-4), 0.0)
+    return w, tl.where(observed, label - pred, 0.0)
+
+
+@triton.jit
+def _accum_cell_stats(info_ptr, grad_ptr, counts_ptr, cell, a, b, c, g0, g1, cnt):
+    tl.store(info_ptr + cell * 3 + 0, tl.load(info_ptr + cell * 3 + 0) + a)
+    tl.store(info_ptr + cell * 3 + 1, tl.load(info_ptr + cell * 3 + 1) + b)
+    tl.store(info_ptr + cell * 3 + 2, tl.load(info_ptr + cell * 3 + 2) + c)
+    tl.store(grad_ptr + cell * 2 + 0, tl.load(grad_ptr + cell * 2 + 0) + g0)
+    tl.store(grad_ptr + cell * 2 + 1, tl.load(grad_ptr + cell * 2 + 1) + g1)
+    tl.store(counts_ptr + cell, tl.load(counts_ptr + cell) + cnt)
 
 
 @triton.jit(do_not_specialize=["num_reqs"])
@@ -68,28 +90,27 @@ def _accumulate_kernel(
     )
 
     # The accepted tokens and the first rejected draft token (if one exists) are
-    # "observed" and given labels.
+    # "observed" and given labels. Floor Fisher curvature at 1e-4 so FP32
+    # sigmoid saturation (pred == 1.0f -> w == 0) cannot inject uncurbed steps.
     observed = req_mask & valid & (step <= num_accepted) & (step < num_admitted)
-    label = tl.where(step < num_accepted, 1.0, 0.0)
-    w = tl.where(observed, pred * (1.0 - pred), 0.0)
-    resid = tl.where(observed, label - pred, 0.0)
+    w, resid = _irls_weight_resid(
+        pred, tl.where(step < num_accepted, 1.0, 0.0), observed
+    )
 
     # This block's contribution to the normal equations for design row
     # x = [feature, eₖ]: the XᵀWX entries aₖ, bₖ, cₖ and the Xᵀr entries g₀ₖ, g₁ₖ.
-    # aₖ and g₀ₖ are partials of scalars shared by every position, which
-    # _refit_kernel sums.
-    a_k = tl.sum(w * feature * feature, axis=0)
-    b_k = tl.sum(w * feature, axis=0)
-    c_k = tl.sum(w, axis=0)
-    g0_k = tl.sum(resid * feature, axis=0)
-    g1_k = tl.sum(resid, axis=0)
-    count = tl.sum(tl.where(observed, 1.0, 0.0), axis=0)
-    tl.store(info_ptr + step * 3 + 0, tl.load(info_ptr + step * 3 + 0) + a_k)
-    tl.store(info_ptr + step * 3 + 1, tl.load(info_ptr + step * 3 + 1) + b_k)
-    tl.store(info_ptr + step * 3 + 2, tl.load(info_ptr + step * 3 + 2) + c_k)
-    tl.store(grad_ptr + step * 2 + 0, tl.load(grad_ptr + step * 2 + 0) + g0_k)
-    tl.store(grad_ptr + step * 2 + 1, tl.load(grad_ptr + step * 2 + 1) + g1_k)
-    tl.store(counts_ptr + step, tl.load(counts_ptr + step) + count)
+    _accum_cell_stats(
+        info_ptr,
+        grad_ptr,
+        counts_ptr,
+        step,
+        tl.sum(w * feature * feature, axis=0),
+        tl.sum(w * feature, axis=0),
+        tl.sum(w, axis=0),
+        tl.sum(resid * feature, axis=0),
+        tl.sum(resid, axis=0),
+        tl.sum(tl.where(observed, 1.0, 0.0), axis=0),
+    )
 
 
 @triton.jit
@@ -105,23 +126,27 @@ def _refit_kernel(
     L2: tl.constexpr,
     DAMPING: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_TRUST_REGION: tl.constexpr = False,
 ):
+    bank = tl.program_id(0)
+    base_cell = bank * NUM_SPECULATIVE_STEPS
     k = tl.arange(0, BLOCK)
     mask = k < NUM_SPECULATIVE_STEPS
+    cell = base_cell + k
 
     # Load the stats accumulated over this round to solve (XᵀWX + λI) Δθ = Xᵀr.
-    a_k = tl.load(info_ptr + k * info_row_stride + 0, mask=mask, other=0.0)
-    b_k = tl.load(info_ptr + k * info_row_stride + 1, mask=mask, other=0.0)
-    c_k = tl.load(info_ptr + k * info_row_stride + 2, mask=mask, other=0.0) + L2
+    a_k = tl.load(info_ptr + cell * info_row_stride + 0, mask=mask, other=0.0)
+    b_k = tl.load(info_ptr + cell * info_row_stride + 1, mask=mask, other=0.0)
+    c_k = tl.load(info_ptr + cell * info_row_stride + 2, mask=mask, other=0.0) + L2
     a = tl.sum(a_k, axis=0) + L2
-    g0_k = tl.load(grad_ptr + k * grad_row_stride + 0, mask=mask, other=0.0)
-    g1_k = tl.load(grad_ptr + k * grad_row_stride + 1, mask=mask, other=0.0)
+    g0_k = tl.load(grad_ptr + cell * grad_row_stride + 0, mask=mask, other=0.0)
+    g1_k = tl.load(grad_ptr + cell * grad_row_stride + 1, mask=mask, other=0.0)
     g0 = tl.sum(g0_k, axis=0)
-    n = tl.load(counts_ptr + k, mask=mask, other=0.0)
+    n = tl.load(counts_ptr + cell, mask=mask, other=0.0)
 
-    # Load the current shared slope and per-position intercepts.
-    w = tl.load(slope_ptr)
-    bias = tl.load(intercepts_ptr + k, mask=mask, other=0.0)
+    # Load the current bank slope and per-position intercepts.
+    w = tl.load(slope_ptr + bank)
+    bias = tl.load(intercepts_ptr + cell, mask=mask, other=0.0)
 
     # Solve for the shared slope delta, Δω, in the following arrowhead system:
     #   ⎡ a+λ   b₀     b₁    …  bₙ₋₁    ⎤ ⎡  Δω   ⎤   ⎡  g₀   ⎤
@@ -140,11 +165,16 @@ def _refit_kernel(
     step_w *= total_n / (total_n + DAMPING)
     # Mask out non-finite steps and steps that would drive the slope negative.
     # A NaN check alone would let +inf through, as w + inf >= 0.
-    step_w = tl.where(
-        (tl.abs(step_w) < float("inf")) & (w + step_w >= 0.0), step_w, 0.0
-    )
-    # Update the shared slope.
-    new_w = w + step_w
+    if USE_TRUST_REGION:
+        step_w = tl.where(tl.abs(step_w) < float("inf"), step_w, 0.0)
+        step_w = tl.minimum(tl.maximum(step_w, -0.5), 0.5)
+        new_w = tl.minimum(tl.maximum(w + step_w, 0.05), 4.0)
+        step_w = new_w - w
+    else:
+        step_w = tl.where(
+            (tl.abs(step_w) < float("inf")) & (w + step_w >= 0.0), step_w, 0.0
+        )
+        new_w = w + step_w
 
     # Solve for the per-position intercept deltas, Δβₖ, in the same system.
     step_bias = (g1_k - b_k * step_w) / c_k
@@ -153,18 +183,26 @@ def _refit_kernel(
     # Mask out non-finite steps.
     step_bias = tl.where(tl.abs(step_bias) < float("inf"), step_bias, 0.0)
     # Update the per-position intercepts.
-    new_bias = bias + step_bias
+    if USE_TRUST_REGION:
+        step_bias = tl.minimum(tl.maximum(step_bias, -1.0), 1.0)
+        new_bias = tl.minimum(tl.maximum(bias + step_bias, -6.0), 4.0)
+        # Gently relax censored tree cells (n == 0) toward 0.0 on every refit
+        # tick (even across idle banks, since unused cells stay at 0.0),
+        # preventing permanently frozen negative intercepts after regime shifts.
+        new_bias = tl.where(n == 0.0, bias * 0.98, new_bias)
+    else:
+        new_bias = bias + step_bias
 
-    tl.store(slope_ptr, new_w)
-    tl.store(intercepts_ptr + k, new_bias, mask=mask)
+    tl.store(slope_ptr + bank, new_w)
+    tl.store(intercepts_ptr + cell, new_bias, mask=mask)
 
     # Start the round clean by clearing the per-round statistics.
-    tl.store(info_ptr + k * info_row_stride + 0, 0.0, mask=mask)
-    tl.store(info_ptr + k * info_row_stride + 1, 0.0, mask=mask)
-    tl.store(info_ptr + k * info_row_stride + 2, 0.0, mask=mask)
-    tl.store(grad_ptr + k * grad_row_stride + 0, 0.0, mask=mask)
-    tl.store(grad_ptr + k * grad_row_stride + 1, 0.0, mask=mask)
-    tl.store(counts_ptr + k, 0.0, mask=mask)
+    tl.store(info_ptr + cell * info_row_stride + 0, 0.0, mask=mask)
+    tl.store(info_ptr + cell * info_row_stride + 1, 0.0, mask=mask)
+    tl.store(info_ptr + cell * info_row_stride + 2, 0.0, mask=mask)
+    tl.store(grad_ptr + cell * grad_row_stride + 0, 0.0, mask=mask)
+    tl.store(grad_ptr + cell * grad_row_stride + 1, 0.0, mask=mask)
+    tl.store(counts_ptr + cell, 0.0, mask=mask)
 
 
 @triton.jit
@@ -372,6 +410,156 @@ def _predict_kernel(
     tl.store(conf_ptr + batch_idx * conf_stride + step, prob)
 
 
+@triton.jit(do_not_specialize=["num_reqs"])
+def _accumulate_tree_kernel(
+    info_ptr,
+    grad_ptr,
+    idx_mapping_ptr,
+    cu_num_logits_ptr,
+    parents_ptr,
+    parents_stride,
+    path_ptr,
+    path_stride,
+    path_len_ptr,
+    positions_ptr,
+    logits_indices_ptr,
+    prefill_len_ptr,
+    features_ptr,
+    features_stride,
+    pred_ptr,
+    pred_stride,
+    cells_ptr,
+    cells_stride,
+    counts_ptr,
+    num_reqs,
+    MAX_DRAFTS: tl.constexpr,
+    MAX_PATH_LEN: tl.constexpr,
+    DEPTH_PAD: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Accumulate unbiased on-path conditional observations for tree IRLS.
+
+    Every draft node j whose parent par[j] lies on the accepted path (including
+    rejected siblings hanging off accepted nodes) yields an unbiased Bernoulli
+    observation under the target distribution. Off-path descendants whose parent
+    was never reached are masked out to prevent covariate shift.
+    """
+    cell = tl.program_id(0).to(tl.int32)
+    a_g = 0.0
+    b_g = 0.0
+    c_g = 0.0
+    g0_g = 0.0
+    g1_g = 0.0
+    cnt_g = 0.0
+
+    d_offs = tl.arange(0, DEPTH_PAD)[None, :]
+    one64 = tl.full((), 1, dtype=tl.int64)
+    zeros_d = tl.zeros((BLOCK_R, DEPTH_PAD), dtype=tl.int64)
+
+    for req_start in range(0, num_reqs, BLOCK_R):
+        req_block = req_start + tl.arange(0, BLOCK_R)
+        req_mask = req_block < num_reqs
+
+        req_state = tl.load(idx_mapping_ptr + req_block, mask=req_mask, other=-1).to(
+            tl.int64
+        )
+        safe_req_state = tl.maximum(req_state, 0)
+        start = tl.load(cu_num_logits_ptr + req_block, mask=req_mask, other=0).to(
+            tl.int64
+        )
+        end = tl.load(cu_num_logits_ptr + req_block + 1, mask=req_mask, other=0).to(
+            tl.int64
+        )
+        n_rows = (end - start).to(tl.int32)
+        has_rows = req_mask & (req_state >= 0) & (n_rows > 1)
+
+        root_tok = tl.load(logits_indices_ptr + start, mask=has_rows, other=0).to(
+            tl.int64
+        )
+        root_pos = tl.load(positions_ptr + root_tok, mask=has_rows, other=0).to(
+            tl.int64
+        )
+        pref_len = tl.load(prefill_len_ptr + safe_req_state, mask=has_rows, other=0).to(
+            tl.int64
+        )
+        is_decode = has_rows & (root_pos >= pref_len)
+
+        p_len = tl.load(path_len_ptr + req_block, mask=is_decode, other=1).to(tl.int32)
+        d_ok = (
+            is_decode[:, None]
+            & (d_offs >= 1)
+            & (d_offs < p_len[:, None])
+            & (d_offs < MAX_PATH_LEN)
+        )
+        p_nodes = tl.load(
+            path_ptr + req_block[:, None] * path_stride + d_offs,
+            mask=d_ok,
+            other=0,
+        ).to(tl.int64)
+        valid_node = d_ok & (p_nodes > 0) & (p_nodes <= 62)
+        p_nodes_safe = tl.where(valid_node, p_nodes, 0)
+        on_path_mask = tl.full((BLOCK_R,), 1, dtype=tl.int64) | tl.sum(
+            tl.where(valid_node, one64 << p_nodes_safe, zeros_d), axis=1
+        )
+
+        # Dual-tiled over (BLOCK_R, BLOCK_K) so wide trees up to M=62 stay bounded.
+        for k_start in range(0, MAX_DRAFTS, BLOCK_K):
+            k_offs = (k_start + tl.arange(0, BLOCK_K))[None, :]
+            j_offs = k_offs + 1
+            valid_2d = (
+                is_decode[:, None] & (k_offs < MAX_DRAFTS) & (j_offs < n_rows[:, None])
+            )
+            c_id = tl.load(
+                cells_ptr + safe_req_state[:, None] * cells_stride + k_offs,
+                mask=valid_2d,
+                other=-1,
+            ).to(tl.int32)
+            par = tl.load(
+                parents_ptr + req_block[:, None] * parents_stride + j_offs,
+                mask=valid_2d,
+                other=-1,
+            ).to(tl.int64)
+            par_valid = (par >= 0) & (par <= 62)
+            par_safe = tl.where(par_valid, par, 0)
+            j_safe = tl.minimum(j_offs.to(tl.int64), 62)
+            par_on = par_valid & (((on_path_mask[:, None] >> par_safe) & 1) != 0)
+            j_on = ((on_path_mask[:, None] >> j_safe) & 1) != 0
+            obs = valid_2d & (c_id == cell) & par_on
+            label = tl.where(j_on, 1.0, 0.0)
+
+            feat = tl.load(
+                features_ptr + safe_req_state[:, None] * features_stride + k_offs,
+                mask=obs,
+                other=0.0,
+            ).to(tl.float32)
+            pred = tl.load(
+                pred_ptr + safe_req_state[:, None] * pred_stride + k_offs,
+                mask=obs,
+                other=0.5,
+            ).to(tl.float32)
+            w, resid = _irls_weight_resid(pred, label, obs)
+            a_g += tl.sum(w * feat * feat)
+            b_g += tl.sum(w * feat)
+            c_g += tl.sum(w)
+            g0_g += tl.sum(resid * feat)
+            g1_g += tl.sum(resid)
+            cnt_g += tl.sum(tl.where(obs, 1.0, 0.0))
+
+    _accum_cell_stats(
+        info_ptr,
+        grad_ptr,
+        counts_ptr,
+        cell.to(tl.int64),
+        a_g,
+        b_g,
+        c_g,
+        g0_g,
+        g1_g,
+        cnt_g,
+    )
+
+
 class OnlineAcceptanceEstimator:
     """Predicts per-position acceptance, and calibrates itself while serving.
 
@@ -390,82 +578,110 @@ class OnlineAcceptanceEstimator:
 
     # Refit every this many steps, accumulating samples in between.
     REFIT_INTERVAL = 100
+    WARMUP_REFIT_INTERVAL = 20
+    WARMUP_REFITS = 3
+    OBS_REFIT_BUDGET = 256
+    OBS_REFIT_BUDGET_STEADY = 2048
+    MIN_OBS_REFIT_STEPS = 8
+    _TREE_ACCUM_BLOCK_R = 32
+    _TREE_ACCUM_BLOCK_K = 16
     # Newton steps are damped by n / (n + DAMPING_OBSERVATIONS), so a round
     # carrying this many observations moves a parameter half of a full step. It
     # replaces a hard minimum-sample gate: a data-poor position keeps learning,
     # just slowly, instead of freezing until it crosses a threshold. Lower values
     # track a drifting workload faster, higher ones are steadier on thin data.
     DAMPING_OBSERVATIONS = 50.0
-    # Ridge on the Newton solve.
+    # Levenberg-Marquardt damping on the Newton step Δθ: unbiased at the
+    # stationary point g = 0 while preventing sparse deep tree cells from
+    # oscillating under finite-sample mini-batch noise.
     L2 = 1e-3
+    TREE_L2 = 1.0
 
     def __init__(
         self,
         max_num_reqs: int,
         num_speculative_steps: int,
         device: torch.device,
+        *,
+        num_cells: int | None = None,
+        num_banks: int = 1,
+        max_path_len: int = 8,
+        identity_init: bool | None = None,
     ):
-        self.num_speculative_steps = num_speculative_steps
-        self.device = device
+        self.num_speculative_steps = self.max_drafts = num_speculative_steps
+        self.is_tree = num_cells is not None
+        self.num_cells = num_speculative_steps if num_cells is None else int(num_cells)
+        self.num_banks = int(num_banks)
+        if self.is_tree and not (1 <= self.max_drafts <= MAX_TREE_DRAFTS):
+            raise ValueError(
+                f"Tree estimator max_drafts ({self.max_drafts}) must be in "
+                f"[1, {MAX_TREE_DRAFTS}]"
+            )
+        if (
+            self.num_cells < 1
+            or self.num_banks < 1
+            or self.num_cells % self.num_banks != 0
+        ):
+            raise ValueError(
+                f"Invalid estimator shape: num_cells={self.num_cells}, "
+                f"num_banks={self.num_banks}"
+            )
+        self.cells_per_bank = self.num_cells // self.num_banks
+        if max_path_len < 2:
+            raise ValueError(f"max_path_len must be >= 2, got {max_path_len}")
+        self.max_path_len = int(max_path_len)
+        self._identity_init = (
+            self.is_tree if identity_init is None else bool(identity_init)
+        )
+        self.device = torch.device(device)
         self._steps_since_refit = 0
+        self._obs_since_refit = 0
         self._refits = 0
         self._accumulate_block_r = max(256, triton.next_power_of_2(max_num_reqs))
 
-        # The learned coefficients used for predicting acceptance.
-        self.slope = torch.full((1,), _INIT_SLOPE, dtype=torch.float32, device=device)
-        self.intercepts = torch.full(
-            (num_speculative_steps,), _INIT_BIAS, dtype=torch.float32, device=device
+        # Pack [slopes..., intercepts...] in one contiguous persistent tensor so
+        # TP broadcasts update all views in place without changing addresses.
+        self._params = torch.empty(
+            self.num_banks + self.num_cells, dtype=torch.float32, device=self.device
         )
+        self.slope = self._params[: self.num_banks]
+        self.intercepts = self._params[self.num_banks :]
         # Holds logit(max q), which is used as the feature for the logistic.
         # Stored in stable slots keyed by persistent request-state index.
-        self.features = torch.zeros(
-            max_num_reqs, num_speculative_steps, dtype=torch.float32, device=device
+        self.features = torch.empty(
+            max_num_reqs, num_speculative_steps, dtype=torch.float32, device=self.device
         )
         # Holds the acceptance predictions made at draft time, computed as:
         #   p = σ(ω * f + βₖ)
-        # where f is feature (logit(max q)) at draft position k, ω is the learned
-        # shared slope, and βₖ is the learned per-position intercept. Stored in
-        # stable slots keyed by the persistent request-state index.
-        self.predictions = torch.zeros(
-            max_num_reqs, num_speculative_steps, dtype=torch.float32, device=device
+        # where f is feature (logit(max q)) at draft position / tree cell k.
+        self.predictions = torch.empty(
+            (max_num_reqs, num_speculative_steps),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.cell_ids = (
+            torch.empty(
+                (max_num_reqs, num_speculative_steps),
+                dtype=torch.int32,
+                device=self.device,
+            )
+            if self.is_tree
+            else None
         )
         # Invalid draft distributions must not train the logistic model.
         self.valid = torch.zeros_like(self.features, dtype=torch.bool)
 
-        # Per-round Newton-IRLS statistics, cleared after each refit. For observation
-        # i the design row is xᵢ = [fᵢ, eₖ], the IRLS weight is wᵢ = pᵢ(1-pᵢ), and the
-        # residual is yᵢ - pᵢ, where yᵢ is the label (1 for accepted, 0 for rejected).
-        # XᵀWX is then the negative Hessian of the Bernoulli log-likelihood loss and
-        # Xᵀ(Y-P) is its gradient, so the Newton step for θ = [ω, β₀ … βₙ₋₁] is the
-        # the solution of (XᵀWX + λI) Δθ = Xᵀ(Y-P).
-        #
-        # Columns [aₖ, bₖ, cₖ] are each position's contribution to the XᵀWX arrowhead:
-        #   ⎡ a    b₀   b₁ … bₙ₋₁ ⎤
-        #   ⎢ b₀   c₀             ⎥
-        #   ⎢ b₁        c₁        ⎥
-        #   ⎢ ⋮            ⋱      ⎥
-        #   ⎣ bₙ₋₁           cₙ₋₁ ⎦
-        # bₖ and cₖ are per-position, but a = Σₖ aₖ is one scalar shared by all of
-        # them.
-        self.info = torch.zeros(
-            num_speculative_steps, 3, dtype=torch.float32, device=device
+        # Per-round Newton-IRLS statistics, cleared after each refit.
+        self.info = torch.empty(
+            self.num_cells, 3, dtype=torch.float32, device=self.device
         )
-        # Columns [g₀ₖ, g₁ₖ] are each position's contribution to the Xᵀ(Y-P) vector:
-        #   ⎡ g₀    ⎤
-        #   ⎢ g₁₀   ⎥
-        #   ⎢ g₁₁   ⎥
-        #   ⎢  ⋮    ⎥
-        #   ⎣ g₁ₙ₋₁ ⎦
-        # As above, g₁ₖ is per-position and g₀ = Σₖ g₀ₖ is shared.
-        self.grad = torch.zeros(
-            num_speculative_steps, 2, dtype=torch.float32, device=device
+        self.grad = torch.empty(
+            self.num_cells, 2, dtype=torch.float32, device=self.device
         )
-        # Number of graded drafts per-position in the current round, zeroed after
-        # each refit. _refit_kernel uses this to damp coefficient updates by:
-        # n / (n + DAMPING_OBSERVATIONS)
-        self.counts = torch.zeros(
-            num_speculative_steps, dtype=torch.float32, device=device
+        self.counts = torch.empty(
+            self.num_cells, dtype=torch.float32, device=self.device
         )
+        self.reset_state()
 
     def step(
         self,
@@ -493,15 +709,7 @@ class OnlineAcceptanceEstimator:
             num_warps=1 if self._accumulate_block_r <= 256 else 4,
         )
 
-        self._steps_since_refit += 1
-        if self._steps_since_refit < self.REFIT_INTERVAL:
-            return
-        self._steps_since_refit = 0
-
-        # Fit the coefficients to the accumulated statistics gathered over the
-        # course of the last REFIT_INTERVAL steps.
-        self._refit()
-        self._refits += 1
+        self._maybe_refit()
 
     def warmup(self) -> None:
         """Drop warmup statistics and compile the refit kernel. A refit on
@@ -510,17 +718,69 @@ class OnlineAcceptanceEstimator:
         self.grad.zero_()
         self.counts.zero_()
         self._steps_since_refit = 0
+        self._obs_since_refit = 0
         self._refit()
 
     def clear_slot(self, req_idx: int) -> None:
         """Invalidate per-request staged features on slot reuse/preemption."""
         if 0 <= req_idx < self.features.shape[0]:
             self.features[req_idx].zero_()
-            self.predictions[req_idx].zero_()
+            self.predictions[req_idx].fill_(0.5 if self.is_tree else 0.0)
             self.valid[req_idx].zero_()
+            if self.cell_ids is not None:
+                self.cell_ids[req_idx].fill_(-1)
+
+    def reset_state(self) -> None:
+        """Restore initial weights and clear all buffers in place (graph-safe)."""
+        init_slope = 1.0 if self._identity_init else _INIT_SLOPE
+        init_bias = 0.0 if self._identity_init else _INIT_BIAS
+        self.slope.fill_(init_slope)
+        self.intercepts.fill_(init_bias)
+        self.info.zero_()
+        self.grad.zero_()
+        self.counts.zero_()
+        self.features.zero_()
+        self.predictions.fill_(0.5 if self.is_tree else 0.0)
+        self.valid.zero_()
+        if self.cell_ids is not None:
+            self.cell_ids.fill_(-1)
+        self._steps_since_refit = 0
+        self._obs_since_refit = 0
+        self._refits = 0
+
+    def _maybe_refit(
+        self,
+        *,
+        use_warmup: bool = False,
+        tp_group: "GroupCoordinator | None" = None,
+        num_reqs: int = 0,
+    ) -> bool:
+        self._steps_since_refit += 1
+        self._obs_since_refit += max(0, int(num_reqs))
+        in_warmup = use_warmup and self._refits < self.WARMUP_REFITS
+        interval = self.WARMUP_REFIT_INTERVAL if in_warmup else self.REFIT_INTERVAL
+        obs_budget = (
+            self.OBS_REFIT_BUDGET if in_warmup else self.OBS_REFIT_BUDGET_STEADY
+        )
+        obs_ready = (
+            use_warmup
+            and self._steps_since_refit >= self.MIN_OBS_REFIT_STEPS
+            and self._obs_since_refit >= obs_budget
+        )
+        if self._steps_since_refit < interval and not obs_ready:
+            return False
+        self._steps_since_refit = 0
+        self._obs_since_refit = 0
+        if tp_group is None or tp_group.rank_in_group == 0:
+            self._refit()
+        if tp_group is not None and tp_group.world_size > 1:
+            tp_group.broadcast(self._params, src=0)
+        self._refits += 1
+        return True
 
     def _refit(self) -> None:
-        _refit_kernel[(1,)](
+        l2 = self.TREE_L2 if self.is_tree else self.L2
+        _refit_kernel[(self.num_banks,)](
             self.slope,
             self.intercepts,
             self.info,
@@ -528,11 +788,70 @@ class OnlineAcceptanceEstimator:
             self.grad,
             self.grad.stride(0),
             self.counts,
-            NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
-            L2=self.L2,
+            NUM_SPECULATIVE_STEPS=self.cells_per_bank,
+            L2=l2,
             DAMPING=self.DAMPING_OBSERVATIONS,
-            BLOCK=triton.next_power_of_2(self.num_speculative_steps),
+            BLOCK=triton.next_power_of_2(self.cells_per_bank),
+            USE_TRUST_REGION=self.is_tree,
         )
+
+    def step_tree(
+        self,
+        idx_mapping: torch.Tensor,
+        cu_num_logits: torch.Tensor,
+        parents: torch.Tensor,
+        path: torch.Tensor,
+        path_len: torch.Tensor,
+        positions: torch.Tensor,
+        logits_indices: torch.Tensor,
+        prefill_len: torch.Tensor,
+        *,
+        tp_group: "GroupCoordinator | None" = None,
+        num_eligible_reqs: int | None = None,
+    ) -> bool:
+        """Fold one verified tree step into IRLS stats and refit/broadcast on ticks.
+
+        Only TP rank 0 accumulates and solves the arrowhead system; on every
+        deterministic refit boundary, rank 0 broadcasts the contiguous
+        `(slope, intercepts)` vector in place across target TP ranks.
+        """
+        assert self.cell_ids is not None
+        is_rank_0 = tp_group is None or tp_group.rank_in_group == 0
+        num_reqs = int(idx_mapping.shape[0])
+        if is_rank_0 and num_reqs > 0:
+            _accumulate_tree_kernel[(self.num_cells,)](
+                self.info,
+                self.grad,
+                idx_mapping,
+                cu_num_logits,
+                parents,
+                parents.stride(0),
+                path,
+                path.stride(0),
+                path_len,
+                positions,
+                logits_indices,
+                prefill_len,
+                self.features,
+                self.features.stride(0),
+                self.predictions,
+                self.predictions.stride(0),
+                self.cell_ids,
+                self.cell_ids.stride(0),
+                self.counts,
+                num_reqs,
+                MAX_DRAFTS=self.max_drafts,
+                MAX_PATH_LEN=self.max_path_len,
+                DEPTH_PAD=max(8, triton.next_power_of_2(self.max_path_len)),
+                BLOCK_R=self._TREE_ACCUM_BLOCK_R,
+                BLOCK_K=min(
+                    self._TREE_ACCUM_BLOCK_K,
+                    triton.next_power_of_2(self.max_drafts),
+                ),
+                num_warps=1,
+            )
+        obs_reqs = num_reqs if num_eligible_reqs is None else num_eligible_reqs
+        return self._maybe_refit(use_warmup=True, tp_group=tp_group, num_reqs=obs_reqs)
 
     def predict(
         self,

@@ -22,7 +22,7 @@ import time
 from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -88,6 +88,7 @@ from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -141,6 +142,7 @@ from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
+    _plan_dummy_writable_blocks,
     combine_sampled_and_draft_tokens,
     expand_idx_mapping,
     get_dummy_pool0_capacities,
@@ -195,6 +197,8 @@ from vllm.v1.worker.gpu.spec_decode.tree_core import (
     SpecTreeInputs,
     TreeRejectionSampler,
     bind_tree_attention_layers,
+    build_dummy_branching_parents,
+    build_dummy_tree_probe_paths,
     commit_accepted_tree_states,
     create_tree_verifier,
     validate_tree_runner_config,
@@ -404,6 +408,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # For transferring state from execute_model to subsequent sample_tokens call.
         self.execute_model_state: ExecuteModelState | None = None
+        self._dummy_opts: _DummyRunOptions | None = None
 
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
@@ -810,6 +815,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             target_layer_names=target_attn_layer_names,
             additional_attn_cg_support=additional_attn_cg_support,
             copy_admitted_drafts_to_host=self.batch_sharder is not None,
+            is_tree_mode=isinstance(
+                getattr(self, "spec_tree_inputs", None), SpecTreeInputs
+            ),
+            dp_size=getattr(self.vllm_config.parallel_config, "data_parallel_size", 1),
         )
 
         self.block_tables = BlockTables(
@@ -977,6 +986,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
         self.kv_block_zeroer = self._build_kv_block_zeroer()
 
+    def _dummy_probe_extra_write_tokens(self) -> int:
+        return max(
+            int(getattr(self.speculative_config, "max_num_new_slots_for_drafting", 0)),
+            int(getattr(self.speculator, "num_query_per_req", 0)),
+        )
+
+    def _broadcast_tree_proposal(
+        self, draft_tokens: torch.Tensor, num_reqs: int
+    ) -> torch.Tensor:
+        """Broadcast authoritative tree tokens, parents, and scores from TP rank 0."""
+        tp_group = get_tp_group()
+        draft_tokens = draft_tokens.contiguous()
+        tp_group.broadcast(draft_tokens, src=0)
+        parents = getattr(self.speculator, "tree_parents_out", None)
+        if parents is not None:
+            tp_group.broadcast(parents[:num_reqs], src=0)
+        confs = getattr(self.speculator, "draft_token_confidence_probs", None)
+        if self.adaptive_verification is not None and confs is not None:
+            tp_group.broadcast(confs[:num_reqs], src=0)
+        return draft_tokens
+
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
@@ -993,7 +1023,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_active_loras: int | None = None,
         allow_skip_drafts: bool = False,
         num_reqs: int | None = None,
-        dummy_is_padding: bool | None = None,
+        dummy_opts: "_DummyRunOptions | None" = None,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -1071,8 +1101,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             # Scope dummy-only overrides on self so execute_model's signature
             # stays unchanged for out-of-tree runner subclasses (e.g. NPU).
-            self._dummy_active_reqs = req_count if explicit_num_reqs else None
-            self._dummy_is_padding = dummy_is_padding
+            opts = dummy_opts
+            if explicit_num_reqs:
+                opts = (
+                    _DummyRunOptions(active_reqs=req_count)
+                    if opts is None
+                    else replace(opts, active_reqs=req_count)
+                )
+            self._dummy_opts = opts
             try:
                 self.execute_model(
                     dummy_scheduler_output,
@@ -1085,8 +1121,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     randomize_inputs=randomize_inputs,
                 )
             finally:
-                self._dummy_active_reqs = None
-                self._dummy_is_padding = None
+                self._dummy_opts = None
         self.kv_connector.set_disabled(False)
 
         # Non-last PP ranks don't produce output for sampling.
@@ -1101,6 +1136,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         aux_hidden_states = self.execute_model_state.aux_hidden_states
         dp_sync_state = self.execute_model_state.dp_sync_state
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        block_tables = self.execute_model_state.block_tables
+        actual_tree_verify = self.execute_model_state.run_tree_verify
+        writable_blocks_staged = self.execute_model_state.probe_writable_blocks_staged
         self.execute_model_state = None
 
         if self.step_timing.is_collecting and hidden_states is not None:
@@ -1112,9 +1150,58 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.step_timing.forward_end()
 
+        spec_hidden_states: torch.Tensor | None = None
+        if self.speculator is not None:
+            spec_hidden_states = get_drafter_hidden_states(self.model, hidden_states)
+
+        staged_num_sampled: torch.Tensor | None = None
+        staged_num_rejected: torch.Tensor | None = None
+        if (
+            actual_tree_verify
+            and writable_blocks_staged
+            and self.spec_tree_inputs is not None
+            and not skip_attn
+            and block_tables is not None
+            and opts is not None
+            and opts.tree_parents is not None
+        ):
+            q_lens = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
+            committed_tokens, paths, path_lens = build_dummy_tree_probe_paths(
+                q_lens,
+                opts.tree_parents,
+                self.spec_tree_inputs.num_rows,
+                opts.tree_max_depth,
+                opts.tree_path_variant,
+            )
+            rejected_cpu = (
+                torch.from_numpy(q_lens.astype(np.int32, copy=False)) - path_lens
+            ).clamp_min(0)
+            input_batch.spec_tree_path = paths.to(self.device, non_blocking=True)
+            staged_num_sampled = path_lens.to(self.device, non_blocking=True)
+            input_batch.spec_tree_path_len = staged_num_sampled
+            staged_num_rejected = rejected_cpu.to(self.device, non_blocking=True)
+            self.step_timing.commit_start(committed_tokens=committed_tokens)
+            commit_accepted_tree_states(
+                self._tree_attn_layers,
+                input_batch,
+                attn_metadata,
+                block_tables,
+                self.req_states.prefill_len.gpu,
+                draft_hidden_states=hidden_states,
+                spec_hidden_states=spec_hidden_states,
+                aux_hidden_states=aux_hidden_states,
+                drafter_consumes_only_aux=bool(
+                    self.speculator is not None
+                    and self.speculator.consumes_only_aux_hidden_states
+                ),
+                mask_prefill=False,
+            )
+            self.step_timing.commit_end()
+
         # dummy run the eagle speculator's propose to ensure DP/EP sync.
         if self.speculator is not None:
             assert self.sampler is not None
+            assert spec_hidden_states is not None
             self.step_timing.drafter_start()
             mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
             if self.speculator.supports_mm_inputs:
@@ -1123,27 +1210,41 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 mm_inputs = [], all_false
 
-            spec_hidden_states = get_drafter_hidden_states(self.model, hidden_states)
             if isinstance(self.sampler, GPUWatermarkSampler):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
+            num_sampled_arg = (
+                staged_num_sampled
+                if staged_num_sampled is not None
+                else torch.ones(
+                    input_batch.num_reqs, dtype=torch.int32, device=self.device
+                )
+            )
+            num_rejected_arg = (
+                staged_num_rejected
+                if staged_num_rejected is not None
+                else torch.zeros(
+                    input_batch.num_reqs, dtype=torch.int32, device=self.device
+                )
+            )
+            temp_arg = (
+                self.sampler.sampling_states.temperature.gpu
+                if self.spec_tree_inputs is not None
+                else self.sampler.sampling_states.draft_temperature.gpu
+            )
             with self.draft_context():
-                self.speculator.propose(
+                draft_tokens = self.speculator.propose(
                     input_batch=input_batch,
                     attn_metadata=attn_metadata,
                     slot_mappings=slot_mappings_by_layer,
                     last_hidden_states=spec_hidden_states,
                     aux_hidden_states=aux_hidden_states,
-                    num_sampled=torch.ones(
-                        input_batch.num_reqs, dtype=torch.int32, device=self.device
-                    ),
-                    num_rejected=torch.zeros(
-                        input_batch.num_reqs, dtype=torch.int32, device=self.device
-                    ),
+                    num_sampled=num_sampled_arg,
+                    num_rejected=num_rejected_arg,
                     last_sampled=self.req_states.last_sampled_tokens,
                     next_prefill_tokens=self.req_states.next_prefill_tokens,
-                    temperature=self.sampler.sampling_states.draft_temperature.gpu,
+                    temperature=temp_arg,
                     seeds=self.sampler.sampling_states.seeds.gpu,
                     dp_sync_state=dp_sync_state,
                     dummy_run=True,
@@ -1152,6 +1253,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     is_profile=is_profile,
                     num_speculative_tokens=num_spec_tokens,
                 )
+            if (
+                opts is not None
+                and opts.is_av_probe
+                and self.spec_tree_inputs is not None
+                and num_spec_tokens > 0
+                and get_tp_group().world_size > 1
+            ):
+                self._broadcast_tree_proposal(draft_tokens, input_batch.num_reqs)
             self.step_timing.drafter_end()
 
         assert hidden_states is not None  # Last PP rank always has hidden_states
@@ -1365,13 +1474,69 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return min(self.max_num_reqs, max(1, self.max_num_tokens // tokens_per_req))
 
+    def _can_stage_dummy_writable_blocks(
+        self,
+        num_reqs: int,
+        query_len: int,
+        context_len: int,
+        *,
+        extra_write_tokens: int = 0,
+        committed_blocks: int | None = None,
+        max_model_len: int | None = None,
+    ) -> bool:
+        """Check whether committed KV capacity fits disjoint non-null probe pages."""
+        committed = (
+            self._num_committed_kv_blocks()
+            if committed_blocks is None
+            else int(committed_blocks)
+        )
+        return (
+            _plan_dummy_writable_blocks(
+                self.block_tables,
+                self.kv_cache_config.num_blocks_per_group(committed),
+                num_reqs=num_reqs,
+                query_len=query_len,
+                context_len=context_len,
+                max_model_len=(
+                    self.max_model_len if max_model_len is None else int(max_model_len)
+                ),
+                input_block_tables=getattr(
+                    self.block_tables, "input_block_tables", None
+                ),
+                kv_cache_groups=self.kv_cache_config.kv_cache_groups,
+                avoid_null_block=True,
+                extra_write_tokens=extra_write_tokens,
+            )
+            is not None
+        )
+
+    def _zero_probe_blocks(
+        self,
+        start_blk: int,
+        end_blk: int,
+        ranges: dict[int, int] | None = None,
+    ) -> None:
+        """Zero touched manager blocks across target & draft."""
+        committed = self._num_committed_kv_blocks()
+        if committed <= 0:
+            return
+        intervals = sorted(ranges.items()) if ranges else [(start_blk, end_blk)]
+        block_ids = [
+            b
+            for lo, hi in intervals
+            for b in range(max(start_blk, int(lo)), min(int(hi), committed))
+        ]
+        if block_ids:
+            (self.kv_block_zeroer or self._build_kv_block_zeroer()).zero_block_ids(
+                block_ids
+            )
+
     @torch.inference_mode()
     def profile_adaptive_verification(self) -> None:
         """Seed adaptive verification's cost curves from timed dummy runs."""
         assert self.adaptive_verification is not None
         assert self.cudagraph_manager is not None
-        local_committed_blocks = self._num_committed_kv_blocks()
-        committed_blocks = local_committed_blocks
+        committed_blocks = self._num_committed_kv_blocks()
         probe_max_model_len = int(self.max_model_len)
         if self.dp_size > 1:
             from vllm.v1.worker.gpu.dp_utils import should_skip_dp_coordination
@@ -1399,39 +1564,101 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             (sz for _, sz in kv_group_capacities),
             default=min(getattr(self.block_tables, "block_sizes", None) or (16,)),
         )
+        spec_tree_inputs = getattr(self, "spec_tree_inputs", None)
+        max_probe_reqs = self._max_spec_dummy_reqs()
+        dummy_tree_parents: list[int] | None = None
+        tree_max_depth = 1
+        if spec_tree_inputs is not None:
+            tree_cfg = getattr(self.speculator, "tree_spec_config", None)
+            num_rows = spec_tree_inputs.num_rows
+            tree_max_depth = (
+                len(tree_cfg.beam_widths) + 1
+                if tree_cfg is not None
+                else max(1, num_rows - 1)
+            )
+            dummy_tree_parents = build_dummy_branching_parents(num_rows, tree_max_depth)
+            spec_tree_inputs.reset_parents(
+                torch.tensor(dummy_tree_parents, dtype=torch.int32, device=self.device)
+            )
+
+        extra_write_tokens = (
+            self._dummy_probe_extra_write_tokens()
+            if spec_tree_inputs is not None
+            else 0
+        )
         touched_ranges: dict[int, int] = {}
         self._probe_kv_touched_ranges = touched_ranges
         try:
             with self.step_timing.collect() as timings:
-                for batch in self.adaptive_verification.batches_to_profile(
-                    self.cudagraph_manager.captured_token_counts(),
-                    max_probe_reqs=self._max_spec_dummy_reqs(),
-                    enable_skip_probes=(
-                        self.dp_size == 1
-                        and self.adaptive_verification.supports_skip_drafts
-                    ),
-                    committed_kv_blocks=committed_blocks,
-                    kv_block_size=kv_block_size,
-                    kv_group_capacities=kv_group_capacities or None,
-                    max_model_len=probe_max_model_len,
+                for probe_idx, batch in enumerate(
+                    self.adaptive_verification.batches_to_profile(
+                        self.cudagraph_manager.captured_token_counts(),
+                        max_probe_reqs=max_probe_reqs,
+                        enable_skip_probes=(
+                            self.dp_size == 1
+                            and self.adaptive_verification.supports_skip_drafts
+                        ),
+                        committed_kv_blocks=committed_blocks,
+                        kv_block_size=kv_block_size,
+                        kv_group_capacities=kv_group_capacities or None,
+                        max_model_len=probe_max_model_len,
+                    )
                 ):
+                    probe_reqs = max(
+                        1,
+                        min(
+                            int(batch.get("num_reqs", batch["num_tokens"])),
+                            int(batch["num_tokens"]),
+                            max_probe_reqs,
+                        ),
+                    )
+                    is_tree = spec_tree_inputs is not None
+                    if is_tree and not self._can_stage_dummy_writable_blocks(
+                        probe_reqs,
+                        max(1, cdiv(int(batch["num_tokens"]), probe_reqs)),
+                        int(batch.get("context_len", 0)),
+                        extra_write_tokens=extra_write_tokens,
+                        committed_blocks=committed_blocks,
+                        max_model_len=probe_max_model_len,
+                    ):
+                        continue
                     self._dummy_run(
                         **batch,
                         skip_eplb=True,
                         randomize_inputs=True,
-                        dummy_is_padding=False,
+                        dummy_opts=_DummyRunOptions(
+                            is_padding=False,
+                            tree_verify=(
+                                is_tree
+                                and not bool(batch.get("allow_skip_drafts", False))
+                                and int(batch["num_tokens"]) > probe_reqs
+                            ),
+                            tree_parents=dummy_tree_parents,
+                            tree_max_depth=tree_max_depth,
+                            tree_path_variant=probe_idx,
+                            avoid_null_block=is_tree,
+                            is_av_probe=True,
+                        ),
                     )
         finally:
             self._probe_kv_touched_ranges = None
-            block_ids = [
-                b
-                for lo, hi in sorted(touched_ranges.items())
-                for b in range(lo, min(hi, local_committed_blocks))
-            ]
-            if block_ids:
-                (self.kv_block_zeroer or self._build_kv_block_zeroer()).zero_block_ids(
-                    block_ids
-                )
+            if spec_tree_inputs is not None:
+                spec_tree_inputs.reset_parents()
+            self._zero_probe_blocks(
+                1 if spec_tree_inputs is not None else 0,
+                0,
+                ranges=touched_ranges or None,
+            )
+        if (
+            not timings
+            and self.extensible_kv_cache is not None
+            and self._num_committed_kv_blocks() < self.kv_cache_config.num_blocks
+        ):
+            logger.debug(
+                "Deferring tree AV profiling until extensible KV cache commits "
+                "enough blocks for non-null writable probe pages."
+            )
+            return
         self.adaptive_verification.set_initial_cost_curves(
             timings, ctx_windows=ctx_windows, draft_ctx_windows=draft_ctx_windows
         )
@@ -1626,10 +1853,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_draft_tokens_np = np.fromiter(
                 num_drafts_iter, dtype=np.int32, count=num_reqs
             )
-            if self.adaptive_verification is not None:
-                num_toks = self.adaptive_verification.get_num_tokens(
-                    num_scheduled_tokens, num_draft_tokens_np, idx_mapping_np
-                )
 
         prefill_runs_as_decode_np = None
         decode_graph_eligible = not has_prefill
@@ -1643,6 +1866,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
             decode_graph_eligible = bool(
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
+            )
+
+        if num_draft_tokens_np is not None and self.adaptive_verification is not None:
+            num_toks = self.adaptive_verification.get_num_tokens(
+                num_scheduled_tokens,
+                num_draft_tokens_np,
+                idx_mapping_np,
+                decode_graph_eligible=decode_graph_eligible,
             )
 
         batch_state = BatchReqState(
@@ -1920,6 +2151,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
+        *,
+        run_tree_verify: bool | None = None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
         global_input_batch = input_batch
@@ -1960,11 +2193,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         sampler_output: SamplerOutput | None
+        use_tree_sampler = (
+            input_batch.num_draft_tokens > 0
+            if run_tree_verify is None
+            else run_tree_verify
+        )
         if (
             self.spec_tree_inputs is not None
             and self.tree_rejection_sampler is not None
             and input_batch.spec_tree_parents is not None
-            and input_batch.num_draft_tokens > 0
+            and use_tree_sampler
         ):
             if grammar_output is not None:
                 raise ValueError(
@@ -2125,17 +2363,39 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
-        num_draft_tokens_np = (
-            getattr(batch_req_state, "num_draft_tokens_np", None)
-            if batch_req_state is not None
+        dummy_opts = (
+            self._dummy_opts
+            if dummy_run and isinstance(self._dummy_opts, _DummyRunOptions)
             else None
         )
-        use_tree_verify = (
-            isinstance(self.spec_tree_inputs, SpecTreeInputs)
-            and not dummy_run
-            and num_draft_tokens_np is not None
-            and bool(np.any(num_draft_tokens_np > 0))
-        )
+        if not isinstance(self.spec_tree_inputs, SpecTreeInputs):
+            use_tree_verify = False
+        elif dummy_run:
+            use_tree_verify = bool(dummy_opts is not None and dummy_opts.tree_verify)
+        else:
+            num_draft_tokens_np = (
+                getattr(batch_req_state, "num_draft_tokens_np", None)
+                if batch_req_state is not None
+                else None
+            )
+            has_drafts = bool(
+                num_draft_tokens_np is not None and np.any(num_draft_tokens_np > 0)
+            )
+            if (
+                isinstance(self.adaptive_verification, AdaptiveVerificationManager)
+                and (pending := self.adaptive_verification.pending_draft_budget)
+                is not None
+            ):
+                # Under DP>1, voting tree_verify=False when one rank picked G=0
+                # would eject all DP ranks from FULL tree graphs.
+                use_tree_verify = pending > 0 or (
+                    self.dp_size > 1
+                    and batch_req_state is not None
+                    and batch_req_state.decode_graph_eligible
+                    and has_drafts
+                )
+            else:
+                use_tree_verify = has_drafts
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
@@ -2154,7 +2414,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
             tree_verify=use_tree_verify,
-            is_dp_idle=dummy_run,
+            is_dp_idle=dummy_run
+            and not (dummy_opts is not None and dummy_opts.is_av_probe),
         )
 
         if batch_desc.num_tokens == 0:
@@ -2165,6 +2426,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         cudagraph_stats = None
         effective_context_len = 0
+        probe_writable_blocks_staged = False
+        probe_staging_failed = False
         if not dummy_run:
             assert batch_req_state is not None
             if self.adaptive_verification is not None and self.pcp_manager is None:
@@ -2212,10 +2475,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 cdiv(batch_desc.num_tokens, self.max_model_len),
             )
             dummy_num_reqs = min(needed_num_reqs, self.max_num_reqs)
-            raw_active = getattr(self, "_dummy_active_reqs", None)
-            dummy_active_reqs = raw_active if isinstance(raw_active, int) else None
-            raw_padding = getattr(self, "_dummy_is_padding", None)
-            dummy_is_padding = raw_padding if isinstance(raw_padding, bool) else None
+            dummy_active_reqs = (
+                dummy_opts.active_reqs if dummy_opts is not None else None
+            )
+            dummy_is_padding = dummy_opts.is_padding if dummy_opts is not None else None
             effective_is_padding = (
                 (not is_profile) if dummy_is_padding is None else dummy_is_padding
             )
@@ -2260,9 +2523,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 block_tables, slot_mappings = self.prepare_dummy_attn(
                     input_batch, valid_dummy_state_slots
                 )
-                if context_len:
+                avoid_null = bool(
+                    dummy_opts is not None and dummy_opts.avoid_null_block
+                )
+                if context_len or avoid_null:
                     num_blocks = self._num_committed_kv_blocks()
-                    effective_context_len, _ = set_dummy_context(
+                    effective_context_len, touched = set_dummy_context(
                         input_batch,
                         self.block_tables,
                         context_len,
@@ -2270,11 +2536,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.max_model_len,
                         input_block_tables=block_tables,
                         kv_cache_groups=self.kv_cache_config.kv_cache_groups,
+                        avoid_null_block=avoid_null,
+                        extra_write_tokens=(
+                            self._dummy_probe_extra_write_tokens() if avoid_null else 0
+                        ),
                         reserved_pool0_blocks=(
                             1 + input_batch.num_reqs if valid_dummy_state_slots else 1
                         ),
                         touched_pool0_ranges=self._probe_kv_touched_ranges,
                     )
+                    if touched >= 0:
+                        probe_writable_blocks_staged = avoid_null and touched > 0
+                    elif avoid_null:
+                        probe_staging_failed = True
+                        if slot_mappings is not None:
+                            slot_mappings.fill_(PAD_SLOT_ID)
 
         if self.dcp_size > 1 and not (dummy_run and skip_attn_for_dummy_run):
             input_buffers = self.input_buffers
@@ -2298,18 +2574,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and batch_desc.cg_mode == CUDAGraphMode.FULL
             and effective_context_len == 0
         )
-        if self.spec_tree_inputs is not None and slot_mappings is not None:
-            run_tree_verify = (
-                batch_desc.tree_verify
-                if dummy_run
-                else (input_batch.num_draft_tokens > 0)
+        run_tree_verify = False
+        if (
+            isinstance(self.spec_tree_inputs, SpecTreeInputs)
+            and slot_mappings is not None
+        ):
+            dummy_tree_override = bool(
+                dummy_opts is not None and dummy_opts.tree_verify
             )
+            if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                run_tree_verify = bool(batch_desc.tree_verify)
+            elif dummy_run:
+                run_tree_verify = bool(
+                    dp_sync_state.tree_verify
+                    if dp_sync_state is not None
+                    and dp_sync_state.tree_verify is not None
+                    else (batch_desc.tree_verify or dummy_tree_override)
+                )
+            else:
+                run_tree_verify = input_batch.num_draft_tokens > 0
             if run_tree_verify:
                 self.spec_tree_inputs.prepare_batch(
                     input_batch,
                     slot_mappings,
-                    self.req_states.prefill_len.gpu,
-                    dummy=dummy_run,
+                    None if dummy_run else self.req_states.prefill_len.gpu,
+                    dummy=dummy_run and not dummy_tree_override,
                 )
         if batch_desc.num_ubatches > 1:
             assert self.ubatch_runner is not None
@@ -2415,13 +2704,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_config, input_batch.num_tokens, ubatch_slices
         )
 
-        self.step_timing.record_batch(
-            input_batch,
-            batch_desc.cg_mode == CUDAGraphMode.FULL,
-            context_len=effective_context_len,
-            skip_drafts=scheduler_output.skip_drafts,
-        )
-        self.step_timing.forward_start()
+        if probe_staging_failed:
+            self.step_timing.discard()
+        else:
+            self.step_timing.record_batch(
+                input_batch,
+                batch_desc.cg_mode == CUDAGraphMode.FULL,
+                context_len=effective_context_len,
+                skip_drafts=scheduler_output.skip_drafts,
+                tree_verify=run_tree_verify,
+            )
+            self.step_timing.forward_start()
 
         av_skip_drafts = False
         if (
@@ -2438,6 +2731,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_spec_tokens_to_schedule=scheduler_output.num_spec_tokens_to_schedule,
                 has_pcp=self.pcp_manager is not None,
                 has_pp=self.pp_handler is not None,
+                tree_verify=run_tree_verify,
             )
 
         # Run model.
@@ -2533,6 +2827,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
             block_tables=block_tables,
+            run_tree_verify=run_tree_verify,
+            probe_writable_blocks_staged=probe_writable_blocks_staged,
         )
 
         if not self.is_last_pp_rank:
@@ -2570,6 +2866,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
         block_tables = self.execute_model_state.block_tables
+        run_tree_verify = self.execute_model_state.run_tree_verify
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2606,7 +2903,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
+            hidden_states,
+            input_batch,
+            grammar_output,
+            run_tree_verify=run_tree_verify,
         )
         # End live verify timing after lm_head + RejectionSampler so their
         # token-count-dependent latency is priced inside `_kappa_verify`.
@@ -2626,7 +2926,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and input_batch.spec_tree_path_len is not None
             and block_tables is not None
         ):
-            commit_accepted_tree_states(
+            num_decode_reqs = int(np.count_nonzero(~input_batch.is_prefilling_np))
+            if self.adaptive_verification is not None:
+                self.adaptive_verification.record_live_commit_start(num_decode_reqs)
+            commit_path_len = commit_accepted_tree_states(
                 self._tree_attn_layers,
                 input_batch,
                 attn_metadata,
@@ -2640,6 +2943,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     and self.speculator.consumes_only_aux_hidden_states
                 ),
             )
+            if self.adaptive_verification is not None:
+                self.adaptive_verification.record_live_commit_end(commit_path_len)
+            # Step the online tree IRLS estimator outside the commit timing
+            # pair and outside draft_context() (target TP group).
+            if self.speculator is not None:
+                self.speculator.step_tree_estimator(
+                    input_batch,
+                    self.req_states.prefill_len.gpu,
+                    num_eligible_reqs=min(
+                        int(input_batch.num_draft_tokens), num_decode_reqs
+                    ),
+                )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2754,33 +3069,42 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     num_rejected,
                     self.req_states.last_sampled_tokens,
                     self.req_states.next_prefill_tokens,
-                    self.sampler.sampling_states.draft_temperature.gpu,
+                    (
+                        self.sampler.sampling_states.temperature.gpu
+                        if self.spec_tree_inputs is not None
+                        else self.sampler.sampling_states.draft_temperature.gpu
+                    ),
                     self.sampler.sampling_states.seeds.gpu,
                     num_speculative_tokens=num_spec_tokens,
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
-            if self.adaptive_verification is not None:
-                self.adaptive_verification.record_live_draft_end()
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
                 )
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
-            if self.spec_tree_inputs is not None and num_spec_tokens > 0:
-                tree_parents = getattr(self.speculator, "tree_parents_out", None)
-                if get_tp_group().world_size > 1:
-                    tp_group = get_tp_group()
-                    draft_tokens = draft_tokens.contiguous()
-                    tp_group.broadcast(draft_tokens, src=0)
-                    if tree_parents is not None:
-                        tp_group.broadcast(tree_parents[: input_batch.num_reqs], src=0)
-                if tree_parents is not None:
-                    self.spec_tree_inputs.parents_by_req[input_batch.idx_mapping] = (
-                        tree_parents[: input_batch.num_reqs]
-                    )
+            if (
+                self.spec_tree_inputs is not None
+                and num_spec_tokens > 0
+                and get_tp_group().world_size > 1
+            ):
+                draft_tokens = self._broadcast_tree_proposal(
+                    draft_tokens, input_batch.num_reqs
+                )
+            if self.adaptive_verification is not None:
+                self.adaptive_verification.record_live_draft_end()
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            if (
+                num_spec_tokens > 0
+                and self.spec_tree_inputs is not None
+                and (tree_parents := getattr(self.speculator, "tree_parents_out", None))
+                is not None
+            ):
+                self.spec_tree_inputs.parents_by_req[input_batch.idx_mapping] = (
+                    tree_parents[: input_batch.num_reqs]
+                )
             if self.adaptive_verification is not None:
                 self.adaptive_verification.on_drafts_proposed(
                     self.speculator.draft_token_confidence_probs,
@@ -2967,6 +3291,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return pcp.PCPManager
 
 
+@dataclass(slots=True)
+class _DummyRunOptions:
+    """Scoped per-call dummy-run overrides passed into execute_model."""
+
+    active_reqs: int | None = None
+    is_padding: bool | None = None
+    tree_verify: bool = False
+    tree_parents: list[int] | None = None
+    tree_max_depth: int = 1
+    tree_path_variant: int = 0
+    avoid_null_block: bool = False
+    is_av_probe: bool = False
+
+
 class ExecuteModelState(NamedTuple):
     input_batch: InputBatch
     attn_metadata: dict[str, Any] | None
@@ -2979,6 +3317,8 @@ class ExecuteModelState(NamedTuple):
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
     block_tables: tuple[torch.Tensor, ...] | None = None
+    run_tree_verify: bool = False
+    probe_writable_blocks_staged: bool = False
 
 
 class BatchReqState(NamedTuple):

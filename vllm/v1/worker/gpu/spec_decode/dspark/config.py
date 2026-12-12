@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 
 MAX_TREE_DRAFTS = 62
+MAX_FUSED_TREE_AV_POOL_SIZE = 64
 
 
 def markov_tree_step_specs(
@@ -273,6 +274,16 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             raise ValueError(
                 f"dspark_tree_num_drafts must be in [1, {max_drafts}], got {n_tree}."
             )
+        if getattr(spec, "enable_adaptive_verification", False):
+            eff_pool_size = markov_tree_pool_size(beam_widths, max_parents=n_tree)
+            if eff_pool_size > MAX_FUSED_TREE_AV_POOL_SIZE:
+                raise ValueError(
+                    "Adaptive tree verification requires effective candidate "
+                    f"pool_size <= {MAX_FUSED_TREE_AV_POOL_SIZE}, got "
+                    f"{eff_pool_size} for beam_widths={beam_widths} and "
+                    f"dspark_tree_num_drafts={n_tree}. Reduce "
+                    "dspark_tree_beam_widths or disable adaptive verification."
+                )
         return num_query_tokens, k_pred, beam_widths
 
     @classmethod
@@ -362,10 +373,6 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         trained_width_for_omni = spec.num_speculative_tokens
         if spec.dspark_tree_num_drafts is not None:
             tree_checks = (
-                (
-                    spec.enable_adaptive_verification,
-                    "enable_adaptive_verification=True",
-                ),
                 (
                     dspark_draft_topk is not None,
                     f"dspark_draft_topk={dspark_draft_topk}",

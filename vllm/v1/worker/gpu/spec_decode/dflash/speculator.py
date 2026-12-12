@@ -670,6 +670,8 @@ class DFlashSpeculator(DraftModelSpeculator):
                 self.sample_from_anchor,
                 num_reqs,
             )
+        if dummy_run and getattr(self, "tree_acceptance_estimator", None) is not None:
+            self.sample_idx_mapping[: num_reqs * self._num_draft_positions].fill_(-1)
 
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
