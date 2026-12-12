@@ -14,7 +14,10 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
 )
-from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import qsa_store_nvfp4_cache
+from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import (
+    qsa_store_nvfp4_cache,
+    qsa_store_nvfp4_cache_flashinfer,
+)
 from vllm.models.qwen4_exp.nvidia.ops.qsa_prepare import qsa_prepare
 from vllm.models.qwen4_exp.nvidia.qsa_indexer import apply_qsa_rope
 from vllm.platforms import current_platform
@@ -62,9 +65,15 @@ def assert_fp8_within_one_ulp(actual: torch.Tensor, expected: torch.Tensor) -> N
 
 
 def _make_main_inputs(
-    num_tokens: int, fp8_cache: bool, nvfp4_cache: bool = False
+    num_tokens: int, fp8_cache: bool, nvfp4_cache: bool | str = False
 ) -> dict:
-    """Random main-attention arguments with a paged cache in vLLM's layout."""
+    """Random main-attention arguments with a paged cache in vLLM's layout.
+
+    `nvfp4_cache="stage"` is an NVFP4 cache whose rows the kernel stages as BF16
+    (NaN-filled to show which ones it wrote) for FlashInfer's writer.
+    """
+    stage = nvfp4_cache == "stage"
+    nvfp4_cache = bool(nvfp4_cache)
     num_blocks = num_tokens // MAIN_PAGE + 2
     cache = torch.zeros(
         num_blocks,
@@ -78,7 +87,7 @@ def _make_main_inputs(
     slots[-1] = -1
     norm_weights = torch.randn(2, MAIN_D, dtype=torch.bfloat16, device="cuda") * 0.2
     qkv_width = 2 * (MAIN_HQ + MAIN_HK) * MAIN_D
-    return dict(
+    inputs = dict(
         main_qkv=torch.randn(
             num_tokens,
             qkv_width + (HQ + 1) * D,
@@ -96,6 +105,45 @@ def _make_main_inputs(
         main_v_scale=2.0,
         main_nvfp4=nvfp4_cache,
     )
+    if stage:
+        inputs["main_stage"] = torch.full(
+            (num_tokens, MAIN_HK, 2 * MAIN_D),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+    return inputs
+
+
+def _check_staged_rows(main, kv_cache, q_out, gate_out, q, k, v, gate) -> None:
+    """The cache stays untouched, the staged rows are the reference's K|V in
+    slot order of tokens (slot < 0 left unwritten), and FlashInfer's writer
+    turns them into the same cache bytes as it does the reference rows."""
+    stage = main["main_stage"]
+    slots = main["main_slot_mapping"]
+    valid = slots >= 0
+    assert torch.equal(gate_out.flatten(1), gate)
+    torch.testing.assert_close(q_out.flatten(1), q, rtol=RTOL, atol=ATOL)
+    assert not kv_cache.any()
+    k, v = (x.view(-1, MAIN_HK, MAIN_D) for x in (k, v))
+    rows = torch.cat((k, v), dim=-1)
+    torch.testing.assert_close(stage[valid], rows[valid], rtol=RTOL, atol=ATOL)
+    assert stage[~valid].isnan().all()
+
+    def write(key, value):
+        cache = torch.zeros_like(kv_cache)
+        unit_scale = torch.ones((), dtype=torch.float32, device=stage.device)
+        qsa_store_nvfp4_cache_flashinfer(
+            *cache.split(MAIN_D // 2 + MAIN_D // 16, dim=-1),
+            slots,
+            key,
+            value,
+            unit_scale,
+        )
+        return cache
+
+    # The staged K|V views are strided per head, unlike the reference rows.
+    assert torch.equal(write(*stage.split(MAIN_D, dim=-1)), write(k, v))
 
 
 def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
@@ -125,6 +173,9 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
         norm_beta=1.0,
     )
     kv_cache = main["main_kv_cache"]
+    if "main_stage" in main:
+        _check_staged_rows(main, kv_cache, q_out, gate_out, q, k, v, gate)
+        return
     fp8_cache = kv_cache.dtype == torch.float8_e4m3fn
     cache = torch.zeros_like(kv_cache.view(torch.uint8) if fp8_cache else kv_cache)
     if main["main_nvfp4"]:
@@ -201,6 +252,12 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
             True,
             id="mrope-nvfp4",
         ),
+        pytest.param(
+            False, False, False, 4, *MIXED_BATCH, "stage", id="text-nvfp4-stage"
+        ),
+        pytest.param(
+            True, True, True, 4, *MIXED_BATCH, "stage", id="mrope-nvfp4-stage"
+        ),
     ],
 )
 def test_qsa_fused_prepare_matches_unfused(
@@ -214,6 +271,8 @@ def test_qsa_fused_prepare_matches_unfused(
     history_lens,
     nvfp4_cache,
 ) -> None:
+    if indexer_dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
+        pytest.skip("The indexer's fp8 kernels need SM89+")
     from flashinfer.norm import gemma_rmsnorm
 
     from vllm.model_executor.layers.rotary_embedding import get_rope

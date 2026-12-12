@@ -28,6 +28,13 @@ if TYPE_CHECKING:
     from .qsa import Qwen4ExpQSAAttention
 
 
+# The compressed keys' storage per `indexer_kv_dtype`.
+QSA_INDEXER_KV_DTYPES: dict[str, torch.dtype] = {
+    "bf16": torch.bfloat16,
+    "fp8": torch.float8_e4m3fn,
+}
+
+
 def apply_qsa_rope(
     rotary_emb: nn.Module,
     positions: torch.Tensor,
@@ -168,21 +175,18 @@ class QSAIndexer(nn.Module):
         self.indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(
             "bf16"
         )
-        if self.indexer_kv_dtype == "fp8":
-            # The indexer's Triton kernels use e4m3 (fp8e4nv), which needs SM89+.
-            if not current_platform.supports_fp8():
-                raise ValueError(
-                    "indexer_kv_dtype='fp8' requires SM89+ for the Qwen4Exp QSA "
-                    "indexer; use indexer_kv_dtype='bf16' or 'auto'."
-                )
-            indexer_dtype = torch.float8_e4m3fn
-        elif self.indexer_kv_dtype == "bf16":
-            indexer_dtype = torch.bfloat16
-        else:
+        if self.indexer_kv_dtype not in QSA_INDEXER_KV_DTYPES:
             raise NotImplementedError(
                 f"indexer_kv_dtype={self.indexer_kv_dtype!r} is not supported "
                 "by the Qwen4Exp QSA indexer (only 'bf16' or 'fp8')."
             )
+        # The indexer's Triton kernels use e4m3 (fp8e4nv), which needs SM89+.
+        if self.indexer_kv_dtype == "fp8" and not current_platform.supports_fp8():
+            raise ValueError(
+                "indexer_kv_dtype='fp8' requires SM89+ for the Qwen4Exp QSA "
+                "indexer; use indexer_kv_dtype='bf16' or 'auto'."
+            )
+        indexer_dtype = QSA_INDEXER_KV_DTYPES[self.indexer_kv_dtype]
         self.indexer_dtype = indexer_dtype
         self.raw_key_cache = QSARawKeyCache(
             head_size=self.index_head_dim,
@@ -236,6 +240,7 @@ class QSAIndexer(nn.Module):
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         main_kv_cache: torch.Tensor | None = None,
+        main_stage: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Update indexer caches and select compressed blocks from pre-projected Q/K.
 
@@ -248,7 +253,9 @@ class QSAIndexer(nn.Module):
         `attn`'s K/V into `main_kv_cache` at `slot_mapping` and prepares
         its Q and gate from `qkv`, returned as the second element (None
         otherwise). `qkv`, `slot_mapping` and `main_kv_cache` are only
-        read in that mode.
+        read in that mode. With `main_stage` (BF16 `[tokens, kv_heads,
+        2 * head_dim]`), the K/V rows land there instead and the caller
+        writes them into the cache.
         """
         metadata = self._metadata()
         if metadata is None:
@@ -334,7 +341,8 @@ class QSAIndexer(nn.Module):
                 main_slot_mapping=slot_mapping[:num_tokens],
                 main_k_scale=attn._k_scale_float,
                 main_v_scale=attn._v_scale_float,
-                main_nvfp4=attn.kv_cache_dtype == "nvfp4",
+                main_nvfp4=attn.impl.is_nvfp4,
+                main_stage=main_stage,
             )
         else:
             # Unfused reference path

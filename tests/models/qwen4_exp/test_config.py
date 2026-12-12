@@ -493,3 +493,204 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         model_state.ple_query_start_loc[:3], torch.tensor([0, 2, 5], dtype=torch.int32)
     )
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
+
+
+@pytest.mark.parametrize(
+    ("tp", "cache_dtype", "mtp", "prefix_caching"),
+    [(tp, dtype, None, True) for tp in (1, 2) for dtype in ("auto", "fp8", "nvfp4")]
+    + [
+        (1, "nvfp4", "quantized", True),
+        (1, "nvfp4", "skipped", True),
+        (2, "nvfp4", "quantized", False),
+        (1, "auto", None, False),
+    ],
+)
+def test_qsa_packed_block_keeps_the_planned_gdn_groups(
+    monkeypatch, tp, cache_dtype, mtp, prefix_caching
+) -> None:
+    """The generic block size comes from the indexer's page, not the QSA row,
+    so a GDN group's states can leave part of every row empty. The hook keeps
+    the number of GDN groups the KV cache planner gives the generic size and
+    shrinks the block to their states, counting an MTP layer with the dtype
+    its draft config and `--kv-cache-dtype-skip-layers` give it."""
+    from vllm.config.attention import AttentionConfig
+    from vllm.model_executor.layers.mamba.mamba_utils import (
+        MambaStateShapeCalculator,
+    )
+    from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerBackend
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSABackend
+    from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+    from vllm.v1.core.kv_cache_planning import _get_packed_kv_cache_groups
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        MambaSpec,
+        MLAAttentionSpec,
+        get_kv_quant_mode,
+    )
+
+    model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(
+            layer_types=["linear_attention"] * 36 + ["indexed_attention"] * 12,
+            num_hidden_layers=48,
+            mtp_num_hidden_layers=1,
+            head_dim=256,
+            indexer_n_heads=4,
+            indexer_head_dim=128,
+            indexer_compress_ratio=4,
+        ),
+        dtype=torch.bfloat16,
+        get_num_kv_heads=lambda parallel_config: 2 // tp,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=model_config,
+        cache_config=SimpleNamespace(
+            cache_dtype=cache_dtype,
+            block_size=64,
+            user_specified_block_size=False,
+            enable_prefix_caching=prefix_caching,
+            # The MTP layer follows the 48 target layers.
+            kv_cache_dtype_skip_layers=["48"] if mtp == "skipped" else [],
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp, pipeline_parallel_size=1
+        ),
+        attention_config=AttentionConfig(),
+        kv_transfer_config=None,
+        speculative_config=mtp
+        and SimpleNamespace(
+            method="mtp", kv_cache_dtype=None, draft_model_config=model_config
+        ),
+    )
+    main_dtypes = [cache_dtype] * 12 + {
+        None: [],
+        "quantized": [cache_dtype],
+        "skipped": ["auto"],
+    }[mtp]
+    planner_config = SimpleNamespace(
+        cache_config=CacheConfig(),
+        attention_config=SimpleNamespace(hisparse_config=None),
+    )
+    planner_config.cache_config.kv_cache_layout = "BLNHC"
+
+    def main_spec(block_size, kv_cache_dtype):
+        return AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=2 // tp,
+            head_size=256,
+            dtype=kv_cache_dtype_str_to_dtype(kv_cache_dtype, model_config),
+            kv_quant_mode=get_kv_quant_mode(kv_cache_dtype),
+        )
+
+    def plan(block_size):
+        """Plan the layers as Qwen3.8-Flash-Next builds them: 36 GDN states,
+        then per QSA layer the main cache, compressed keys and raw-key ring."""
+        gdn = MambaSpec(
+            block_size=block_size,
+            shapes=MambaStateShapeCalculator.gated_delta_net_state_shape(
+                tp, 16, 48, 128, 128, 4, 0 if mtp is None else 1
+            ),
+            dtypes=(torch.bfloat16, torch.float32),
+        )
+        layers = {
+            f"model.layers.{i}.linear_attn": MambaManager.layer_config(
+                gdn, enable_prefix_caching=True
+            )
+            for i in range(36)
+        }
+        for i, kv_cache_dtype in enumerate(main_dtypes):
+            name = f"model.layers.{36 + i}.self_attn"
+            layers[name] = FullAttentionManager.layer_config(
+                Qwen4ExpQSABackend.customize_spec(main_spec(block_size, kv_cache_dtype))
+            )
+            layers[f"{name}.indexer.compressed_key_cache"] = (
+                FullAttentionManager.layer_config(
+                    MLAAttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=128,
+                        dtype=torch.bfloat16,
+                        tokens_per_state=4,
+                    )
+                )
+            )
+            layers[f"{name}.indexer.raw_key_cache"] = (
+                CircularBufferManager.layer_config(
+                    AttentionSpec(
+                        block_size=4 if mtp is None else 8,
+                        num_kv_heads=1,
+                        head_size=128,
+                        head_size_v=0,
+                        dtype=torch.bfloat16,
+                    )
+                )
+            )
+        groups = _get_packed_kv_cache_groups(planner_config, layers)
+        assert groups is not None
+        row = sum(
+            layer.spec.page_size_bytes
+            for layer in layers.values()
+            if issubclass(layer.manager_cls, FullAttentionManager)
+        )
+        num_gdn_groups = sum(issubclass(g.manager_cls, MambaManager) for g in groups)
+        return num_gdn_groups, row // block_size, gdn.page_size_bytes
+
+    # The one-token page and generic size as `_align_hybrid_block_size` takes
+    # them on CUDA: the indexer backend's page, kernel steps of the configured
+    # block size (64) and the prefill checkpoint (64 with prefix caching),
+    # rounded to the backends' smallest kernel block (16).
+    indexer_page = QSAIndexerBackend.customize_spec(
+        main_spec(1, cache_dtype)
+    ).page_size_bytes
+    alignment = 64 if prefix_caching else 16
+    monkeypatch.setattr(
+        "vllm.models.qwen4_exp.nvidia.qsa.get_mamba_prefill_checkpoint_alignment",
+        lambda vllm_config: 64 if prefix_caching else None,
+    )
+    _, _, state = plan(64)
+    generic = 64 * -(-state // (64 * indexer_page))
+    generic = 16 * -(-generic // 16)
+
+    block_size = Qwen4ExpForCausalLM.get_packed_hybrid_block_size(
+        vllm_config, indexer_page, state, alignment
+    )
+    assert block_size is not None
+
+    num_groups, row, _ = plan(block_size)
+    assert block_size % 64 == 0 and block_size <= generic
+    assert num_groups == plan(generic)[0]
+    # The states a generic-size row splits the GDN layers into: one alignment
+    # step smaller no longer holds them. (The planner may split the GDN layers
+    # into more groups to match the QSA pattern, never into fewer.)
+    states = -(-36 // -(-36 // (generic * row // state)))
+    assert (block_size - 64) * row < states * state <= block_size * row
+
+
+@pytest.mark.parametrize(
+    ("pp", "user_block_size", "kv_transfer"),
+    [(2, False, False), (1, True, False), (1, False, True)],
+)
+def test_qsa_packed_block_leaves_the_generic_size(
+    pp, user_block_size, kv_transfer
+) -> None:
+    """A pipeline stage's pool rows hold only that stage's layers, so the
+    whole-model row does not size them, a --block-size the user set keeps the
+    platform's own sizing, and so does a KV transfer, whose peer of another TP
+    size needs the same block size."""
+    from vllm.config.attention import AttentionConfig
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(indexer_n_heads=4)),
+        cache_config=SimpleNamespace(user_specified_block_size=user_block_size),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
+        attention_config=AttentionConfig(),
+        kv_transfer_config=object() if kv_transfer else None,
+    )
+    assert (
+        Qwen4ExpForCausalLM.get_packed_hybrid_block_size(vllm_config, 1024, 1, 64)
+        is None
+    )

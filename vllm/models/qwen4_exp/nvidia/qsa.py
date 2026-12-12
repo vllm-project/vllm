@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import copy
+import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import ClassVar, cast
@@ -15,7 +17,12 @@ from transformers import Qwen4ExpTextConfig
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config_or_none
+from vllm.config import (
+    CacheConfig,
+    ModelConfig,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+)
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
@@ -29,6 +36,9 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.mamba.abstract import (
+    get_mamba_prefill_checkpoint_alignment,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding, get_rope
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
@@ -41,6 +51,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
+    get_dtype_size,
     kv_cache_dtype_str_to_dtype,
     nvfp4_kv_cache_full_dim,
 )
@@ -81,7 +92,9 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_max_workspace_size,
     qsa_nvfp4_paged_attention,
     qsa_nvfp4_primts_attention,
+    qsa_nvfp4_uses_flashinfer_writer,
     qsa_store_nvfp4_cache,
+    qsa_store_nvfp4_cache_flashinfer,
 )
 from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 from .qsa_hisparse import (
@@ -90,7 +103,11 @@ from .qsa_hisparse import (
     build_qsa_hisparse_index_group,
     run_hisparse_qsa_attention,
 )
-from .qsa_indexer import QSAIndexer
+from .qsa_indexer import QSA_INDEXER_KV_DTYPES, QSAIndexer
+
+# Main KV cache dtypes stored as packed NVFP4 rows. They share one cache layout
+# and reader, and differ only in the block scale choice on write.
+QSA_NVFP4_KV_CACHE_DTYPES = ("nvfp4", "nvfp4_4over6")
 
 
 class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
@@ -379,6 +396,7 @@ class Qwen4ExpQSABackend(AttentionBackend):
         "fp8",
         "fp8_e4m3",
         "nvfp4",
+        "nvfp4_4over6",
     ]
 
     # The owner writes K/V before calling the sparse attention implementation.
@@ -409,6 +427,15 @@ class Qwen4ExpQSABackend(AttentionBackend):
     def supports_kv_connector(cls) -> bool:
         return False
 
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        """NVFP4 packs each head's K and V into one cell of packed fp4 data
+        plus fp8 block scales."""
+        if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
+            return spec
+        cell = nvfp4_kv_cache_full_dim(spec.head_size) * get_dtype_size(spec.dtype)
+        return replace(spec, state_content_bytes=2 * cell)
+
 
 class Qwen4ExpQSAHiSparseBackend(Qwen4ExpQSABackend):
     @staticmethod
@@ -435,7 +462,13 @@ class Qwen4ExpQSAImpl(
             raise NotImplementedError(
                 "Qwen4Exp QSA does not support decode context parallelism"
             )
-        if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
+        if kv_cache_dtype not in (
+            "auto",
+            "bfloat16",
+            "fp8",
+            "fp8_e4m3",
+            *QSA_NVFP4_KV_CACHE_DTYPES,
+        ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
             )
@@ -444,7 +477,16 @@ class Qwen4ExpQSAImpl(
         self.scale = float(scale)
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
-        self.is_nvfp4 = kv_cache_dtype == "nvfp4"
+        self.is_nvfp4 = kv_cache_dtype in QSA_NVFP4_KV_CACHE_DTYPES
+        self.flashinfer_writer = self.is_nvfp4 and qsa_nvfp4_uses_flashinfer_writer()
+        # 4over6 changes only the scale choice on write, which the FlashInfer
+        # writer implements. The Triton writer always uses `amax / 6`.
+        self.nvfp4_4over6 = kv_cache_dtype == "nvfp4_4over6"
+        if self.nvfp4_4over6 and not self.flashinfer_writer:
+            raise NotImplementedError(
+                "QSA nvfp4_4over6 requires SM80-SM90, where FlashInfer writes "
+                "the NVFP4 cache"
+            )
         if self.is_nvfp4:
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
@@ -475,6 +517,17 @@ class Qwen4ExpQSAImpl(
         """Scatter K/V using the same layout and scales as the fused writer."""
         cache_head_size = self.cache_head_size
         key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_head_size, dim=-1)
+        if self.flashinfer_writer:
+            qsa_store_nvfp4_cache_flashinfer(
+                key_cache,
+                value_cache,
+                slot_mapping,
+                key,
+                value,
+                layer._nvfp4_unit_scale,
+                self.nvfp4_4over6,
+            )
+            return
         if self.is_nvfp4:
             qsa_store_nvfp4_cache(key_cache, slot_mapping, key)
             qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
@@ -742,25 +795,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
         if model_config.dtype != torch.bfloat16:
             raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
-        if cache_config.cache_dtype == "nvfp4":
-            architecture = model_config.architecture
-            speculative_config = vllm_config.speculative_config
-            if (
-                architecture == "Qwen4ExpMTP"
-                and speculative_config is not None
-                and speculative_config.target_model_config is not None
-            ):
-                architecture = speculative_config.target_model_config.architecture
-            if architecture != "Qwen4MoeForConditionalGeneration":
-                raise NotImplementedError(
-                    "QSA QAT NVFP4 KV cache requires Qwen4MoeForConditionalGeneration"
-                )
         if cache_config.cache_dtype not in (
             "auto",
             "bfloat16",
             "fp8",
             "fp8_e4m3",
-            "nvfp4",
+            *QSA_NVFP4_KV_CACHE_DTYPES,
         ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
@@ -860,7 +900,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
         if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
             self.kv_cache_torch_dtype == torch.uint8
-            and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
+            and self.kv_cache_dtype
+            not in ("fp8", "fp8_e4m3", *QSA_NVFP4_KV_CACHE_DTYPES)
         ):
             raise NotImplementedError(
                 "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
@@ -868,6 +909,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
+        if self.kv_cache_dtype in QSA_NVFP4_KV_CACHE_DTYPES:
+            # The FlashInfer cache write and read both use unit global scales.
+            # The write gets its own buffer: `_k_scale`/`_v_scale` are loadable
+            # from a checkpoint's serialized cache scales (see
+            # `_remap_qsa_cache_scale_name`), and the reader ignores them.
+            self.register_buffer(
+                "_nvfp4_unit_scale",
+                torch.ones((), dtype=torch.float32),
+                persistent=False,
+            )
 
         index_group = build_qsa_hisparse_index_group(
             vllm_config,
@@ -920,6 +971,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels. FP8 caches need Triton fp8 support.
+        # Where FlashInfer writes an NVFP4 cache, the fused launch stages BF16
+        # K|V rows that FlashInfer's CUDA writer quantizes (see _run_qsa).
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
@@ -977,19 +1030,18 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         return self.attn_backend
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
-        spec = AttentionSpec(
-            block_size=vllm_config.cache_config.block_size,
-            num_kv_heads=self.num_kv_heads,
-            head_size=self.head_dim,
-            head_size_v=self.head_dim,
-            dtype=self.kv_cache_torch_dtype,
-            kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
-            cache_role=SparseCacheRole.SPARSE,
-            topk_buffer_width=self.indexer.output_width,
-            is_index_group_leader=True,
-            state_content_bytes=(
-                2 * self.impl.cache_head_size if self.impl.is_nvfp4 else None
-            ),
+        spec = self.attn_backend.customize_spec(
+            AttentionSpec(
+                block_size=vllm_config.cache_config.block_size,
+                num_kv_heads=self.num_kv_heads,
+                head_size=self.head_dim,
+                head_size_v=self.head_dim,
+                dtype=self.kv_cache_torch_dtype,
+                kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+                cache_role=SparseCacheRole.SPARSE,
+                topk_buffer_width=self.indexer.output_width,
+                is_index_group_leader=True,
+            )
         )
         return FullAttentionManager.layer_config(spec)
 
@@ -1030,6 +1082,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     block_size, self.indexer.compress_ratio
                 )
                 logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
+                if self.use_fused_qsa_prepare and self.impl.flashinfer_writer:
+                    # BF16 K|V staging rows of the fused prepare.
+                    logits_bytes += (
+                        cfg.scheduler_config.max_num_batched_tokens
+                        * self.num_kv_heads
+                        * 2
+                        * self.head_dim
+                        * 2
+                    )
                 if self.flashinfer_qsa_supported:
                     logits_bytes += get_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,
@@ -1071,6 +1132,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 num_tokens, slot_mapping.shape[0]
             )
             main_kv_cache = self.impl.kv_view(device_view)
+        # The fused prepare cannot quantize NVFP4 rows with FlashInfer's CUDA
+        # writer, so it stages BF16 K|V rows that the writer consumes below.
+        main_stage = None
+        if self.use_fused_qsa_prepare and self.impl.flashinfer_writer:
+            main_stage = torch.empty(
+                num_tokens,
+                self.num_kv_heads,
+                2 * self.head_dim,
+                dtype=torch.bfloat16,
+                device=qkv.device,
+            )
         selected, main_outputs = self.indexer(
             projected_qk,
             positions,
@@ -1079,6 +1151,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             qkv=qkv,
             slot_mapping=slot_mapping,
             main_kv_cache=main_kv_cache,
+            main_stage=main_stage,
         )
         if selected.shape != (num_tokens, self.indexer.block_topk):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -1091,6 +1164,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     indexer_metadata.logical_positions[:num_tokens]
                 )
             selected_positions = positions_buffer[:num_tokens]
+        if main_stage is not None:
+            self.impl.do_kv_cache_update(
+                self,
+                main_stage[..., : self.head_dim],
+                main_stage[..., self.head_dim :],
+                main_kv_cache,
+                slot_mapping[:num_tokens],
+            )
         if main_outputs is None:
             assert key is not None and value is not None
             num_rows = slot_mapping.shape[0]
@@ -1155,6 +1236,126 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         flat_output = attn_output.view(num_tokens, -1)
         output, _ = self.o_proj(flat_output)
         return output
+
+
+def qsa_packed_hybrid_block_size(
+    vllm_config: VllmConfig,
+    attn_page_size_1_token: int,
+    mamba_page_size: int,
+    alignment: int,
+) -> int | None:
+    """`get_packed_hybrid_block_size`: the smallest block, in the platform's
+    generic steps, whose row still fits as many GDN states as the generic
+    size, or None without both QSA and GDN layers, with a user-set block size,
+    or when those steps do not cover `alignment`.
+
+    A block-outer row holds every QSA layer's main and compressed-key pages,
+    and the GDN states split into groups of as many as the row fits. The
+    generic size fits one state in an `attn_page_size_1_token` page, which is
+    the indexer backend's page rather than the row, so the row can hold a
+    non-whole number of states and every GDN group then leaves the rest
+    unused. The generic size is taken in the platform's steps, which include
+    `cache_config.block_size`, and shrinking the row to the states of the
+    generic number of groups keeps that number of groups.
+    """
+    model_config = vllm_config.model_config
+    cache_config = vllm_config.cache_config
+    hf_config = model_config.hf_text_config
+    if getattr(hf_config, "indexer_n_heads", None) is None:
+        return None
+    # A pipeline stage's pool rows hold only that stage's layers, so the
+    # whole-model row below does not size them. HiSparse moves the main cache
+    # out of the device row and aligns the blocks itself. A --block-size the
+    # user set keeps the platform's own sizing, and so does a KV transfer: a
+    # peer whose cache groups differ may need the same physical block size.
+    if (
+        vllm_config.parallel_config.pipeline_parallel_size > 1
+        or vllm_config.attention_config.hisparse_config is not None
+        or cache_config.user_specified_block_size
+        or vllm_config.kv_transfer_config is not None
+    ):
+        return None
+    layer_types = list(hf_config.layer_types)
+    num_gdn = layer_types.count("linear_attention")
+    qsa_ids = [i for i, t in enumerate(layer_types) if t != "linear_attention"]
+    if not (num_gdn and qsa_ids):
+        return None
+
+    indexer_dtype = QSA_INDEXER_KV_DTYPES[
+        vllm_config.attention_config.resolve_indexer_kv_dtype("bf16")
+    ]
+
+    def qsa_bytes(
+        layer_model_config: ModelConfig, layer_cache_config: CacheConfig, layer_idx: int
+    ) -> int | None:
+        # One token of the main and compressed-key pages the QSA layer at
+        # `layer_idx` builds, or None when a compressed key does not split
+        # evenly over the tokens it covers. The layer requires a block size
+        # divisible by the compression ratio, so the compressed page is then
+        # exact.
+        layer_hf_config = layer_model_config.hf_text_config
+        kv_cache_dtype = qsa_kv_cache_dtype(
+            layer_cache_config, f"layers.{layer_idx}.self_attn"
+        )
+        main = Qwen4ExpQSABackend.customize_spec(
+            AttentionSpec(
+                block_size=1,
+                num_kv_heads=layer_model_config.get_num_kv_heads(
+                    vllm_config.parallel_config
+                ),
+                head_size=int(
+                    layer_hf_config.head_dim
+                    or layer_hf_config.hidden_size
+                    // layer_hf_config.num_attention_heads
+                ),
+                dtype=kv_cache_dtype_str_to_dtype(kv_cache_dtype, layer_model_config),
+                kv_quant_mode=get_kv_quant_mode(kv_cache_dtype),
+            )
+        ).page_size_bytes
+        key_bytes = int(layer_hf_config.indexer_head_dim) * get_dtype_size(
+            indexer_dtype
+        )
+        compress_ratio = int(layer_hf_config.indexer_compress_ratio)
+        if key_bytes % compress_ratio:
+            return None
+        return main + key_bytes // compress_ratio
+
+    layer_bytes = [qsa_bytes(model_config, cache_config, i) for i in qsa_ids]
+    spec_config = vllm_config.speculative_config
+    if spec_config is not None and spec_config.method == "mtp":
+        # The MTP layers share the row. They are built from the draft model
+        # config, numbered after the target layers, with the draft KV cache
+        # dtype (see `Qwen4ExpMultiTokenPredictor` and `load_eagle_model`).
+        draft_model_config = spec_config.draft_model_config
+        draft_hf_config = draft_model_config.hf_text_config
+        if getattr(draft_hf_config, "indexer_n_heads", None) is None:
+            return None
+        draft_cache_config = copy.copy(cache_config)
+        if spec_config.kv_cache_dtype is not None:
+            draft_cache_config.cache_dtype = spec_config.kv_cache_dtype
+        start = draft_hf_config.num_hidden_layers
+        layer_bytes += [
+            qsa_bytes(draft_model_config, draft_cache_config, start + i)
+            for i in range(getattr(draft_hf_config, "mtp_num_hidden_layers", 1))
+        ]
+    if None in layer_bytes:
+        return None
+    row = sum(cast(list[int], layer_bytes))
+    # The platform's block size, when not set by the user, is one every
+    # attention backend supports, so it covers each backend's smallest kernel
+    # block. The platform's generic size then steps by it and the prefill
+    # checkpoint alignment alone; the guard below holds when the backends'
+    # alignment also divides that step.
+    checkpoint_alignment = 1
+    if cache_config.enable_prefix_caching:
+        checkpoint_alignment = get_mamba_prefill_checkpoint_alignment(vllm_config) or 1
+    step = math.lcm(cache_config.block_size, checkpoint_alignment)
+    if math.lcm(alignment, step) != step:
+        return None
+    generic = step * cdiv(mamba_page_size, step * attn_page_size_1_token)
+    states_per_row = max(generic * row // mamba_page_size, 1)
+    states = cdiv(num_gdn, cdiv(num_gdn, states_per_row))
+    return step * cdiv(states * mamba_page_size, step * row)
 
 
 __all__ = [
