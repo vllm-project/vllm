@@ -464,10 +464,24 @@ class BaseMultiModalReceiverCache(
             self.touch_receiver_cache_item(cache_key, feature.data)
 
         missing_mm_hashes: list[str] = []
-        for feature in mm_features:
-            if feature.skip_mm_cache:
-                continue
-            cache_key = feature.mm_hash or feature.identifier
+        # Serve the reads before the inserts. An insert may evict any entry --
+        # including one this request is about to read -- and a request can be
+        # larger than the cache. A key whose payload arrives on any copy is a
+        # miss, and its data-bearing copy is served first so that its data=None
+        # copies read from the cache instead of raising.
+        sent = {
+            feature.mm_hash or feature.identifier
+            for feature in mm_features
+            if feature.data is not None and not feature.skip_mm_cache
+        }
+        cached_features = [
+            (feature.mm_hash or feature.identifier, feature)
+            for feature in mm_features
+            if not feature.skip_mm_cache
+        ]
+        cached_features.sort(key=lambda item: (item[0] in sent, item[1].data is None))
+
+        for cache_key, feature in cached_features:
             try:
                 feature.data = self.get_and_update_item(feature.data, cache_key)
             except MultiModalCacheMissError as e:
