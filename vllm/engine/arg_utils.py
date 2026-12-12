@@ -55,6 +55,7 @@ from vllm.config import (
     LoRAConfig,
     MambaConfig,
     ModelConfig,
+    ModelShareConfig,
     MultiModalConfig,
     ObservabilityConfig,
     OffloadConfig,
@@ -875,6 +876,11 @@ class EngineArgs:
 
     watchdog_config: WatchdogConfig = get_field(VllmConfig, "watchdog_config")
 
+    model_share_config: ModelShareConfig | None = get_field(
+        VllmConfig,
+        "model_share_config",
+    )
+
     weight_transfer_config: WeightTransferConfig | None = get_field(
         VllmConfig,
         "weight_transfer_config",
@@ -922,6 +928,8 @@ class EngineArgs:
             self.weight_transfer_config = WeightTransferConfig(
                 **self.weight_transfer_config
             )
+        if isinstance(self.model_share_config, dict):
+            self.model_share_config = ModelShareConfig(**self.model_share_config)
         if isinstance(self.fault_tolerance_config, dict):
             if not self.enable_fault_tolerance:
                 logger.warning(
@@ -1994,6 +2002,9 @@ class EngineArgs:
         )
         vllm_group.add_argument("--performance-mode", **vllm_kwargs["performance_mode"])
         vllm_group.add_argument(
+            "--model-share-config", **vllm_kwargs["model_share_config"]
+        )
+        vllm_group.add_argument(
             "--weight-transfer-config", **vllm_kwargs["weight_transfer_config"]
         )
 
@@ -3012,6 +3023,7 @@ class EngineArgs:
             additional_config=self.additional_config,
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
+            model_share_config=self.model_share_config,
             weight_transfer_config=self.weight_transfer_config,
             watchdog_config=self.watchdog_config,
             shutdown_timeout=self.shutdown_timeout,

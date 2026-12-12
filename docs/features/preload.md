@@ -273,7 +273,7 @@ apply unchanged) and builds the model itself, so the model's config files
 must be present locally — only the safetensors are never read. What changes
 is where the weights come from: the daemon pulls the post-processed,
 TP-sharded weights directly from its rank-matched source daemon via
-`load_peer_model`. Each mirror daemon fetches the FlashInfer autotune table
+`ModelShareEngine.load_model`. Each mirror daemon fetches the FlashInfer autotune table
 separately from the same source through the
 ordinary [warmup-cache seeding](#seeding-warmup-caches-between-daemons-d2d)
 path — with `--weight-cache-seed` set and no explicit `--seed-source-*`,
@@ -358,6 +358,26 @@ Mooncake RDMA and requires `--seed-token`.
     the shared token; it never uses pickle. The connection is unencrypted, so
     use it only on a trusted network and keep the token secret. Exporting IPC
     handles remains a local operation over the owner-verified Unix socket.
+
+## Copying weights from a running engine (`model_share`)
+
+`--load-format model_share` copies a running `vllm serve` engine's weights
+over Mooncake RDMA without a daemon. Setting `--model-share-config.peers`
+auto-selects `model_share` when `--load-format` is `auto`; engines export
+after loading (`export=true`) on `port + device_index` by default (or
+`port + (rank % ranks_per_node)` when `ranks_per_node` is set).
+
+```bash
+# Source engine
+vllm serve <model> --tensor-parallel-size 8 --model-share-config.token_file /run/secrets/token
+# Target engine (pulls over RDMA, then exports to subsequent replicas)
+vllm serve <model> --tensor-parallel-size 8 --model-share-config.peers <source-host>:29700 --model-share-config.token_file /run/secrets/token
+```
+
+Options: `peers`, `ranks_per_node`, `export` (`true`), `port` (`29700`),
+required `token_file` (`0600`) or `token` (mutually exclusive), `fallback` (`true`).
+EPLB / elastic EP / sleep mode (export) unsupported; drafts load from disk.
+Control-plane TCP is unencrypted JSON with a shared token; use on trusted networks only.
 
 ## Sharing warmup caches through Mooncake (optional)
 

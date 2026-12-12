@@ -56,6 +56,7 @@ from .mamba import (
     prefill_backend_ssm_dtypes,
 )
 from .model import ModelConfig
+from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
 from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
@@ -561,6 +562,9 @@ class VllmConfig:
     sizes (fine-grained CUDA graphs, latency-oriented kernels).
     'throughput' favors aggregate tokens/sec at high concurrency (larger CUDA
     graphs, more aggressive batching, throughput-oriented kernels)."""
+
+    model_share_config: ModelShareConfig | None = None
+    """Configuration for copying weights from live peer vLLM engines."""
 
     weight_transfer_config: WeightTransferConfig | None = None
     """The configurations for weight transfer during RL training."""
@@ -1731,6 +1735,14 @@ class VllmConfig:
 
         self._resolve_specialized_decode_switch()
         self._resolve_mm_encoder_only()
+
+        if (
+            self.model_share_config is not None
+            and self.model_share_config.peers
+            and self.load_config.load_format == "auto"
+        ):
+            logger.info("Model share peers set; using load_format='model_share'.")
+            self.load_config.load_format = "model_share"
 
         if self.is_mm_encoder_only and self.cache_config.enable_prefix_caching:
             # Such an instance publishes encoder embeddings and runs no language

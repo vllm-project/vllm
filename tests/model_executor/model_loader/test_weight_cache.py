@@ -30,7 +30,11 @@ import pytest
 import regex as re
 import torch
 
-from tests.utils import create_new_process_for_each_test, wait_for_gpu_memory_to_clear
+from tests.utils import (
+    RemoteOpenAIServer,
+    create_new_process_for_each_test,
+    wait_for_gpu_memory_to_clear,
+)
 from vllm import SamplingParams
 from vllm.assets.image import ImageAsset
 from vllm.platforms import current_platform
@@ -2358,6 +2362,51 @@ def test_d2d_weight_seeding_cross_host(vllm_runner, monkeypatch):
             )
 
     assert mirror_outputs == baseline_outputs
+
+
+@create_new_process_for_each_test()
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(not has_mooncake(), reason="Requires Mooncake TransferEngine")
+def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path):
+    """Copy post-processed weights from a live serving engine over Mooncake."""
+    monkeypatch.setenv("MC_FORCE_TCP", "1")
+    _wait_for_previous_engines()
+    _set_visible_devices(monkeypatch, "1")
+
+    token_file = tmp_path / "seed.token"
+    token_file.write_text("e2e-model-share-token\n", encoding="utf-8")
+    port = get_open_port()
+    serve_args = (
+        "--max-model-len 1024 --gpu-memory-utilization 0.3 --enforce-eager "
+        "--enable-chunked-prefill --max-num-seqs 1 "
+        f"--model-share-config.port {port} "
+        f"--model-share-config.token_file {token_file}"
+    ).split()
+    sampling_params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
+
+    def _run(peer_port: int, fallback: bool) -> list:
+        model_share_config = {
+            "peers": f"127.0.0.1:{peer_port}",
+            "token_file": str(token_file),
+            "export": False,
+            "fallback": fallback,
+        }
+        with vllm_runner(
+            QWEN_CASE.model,
+            **QWEN_CASE.llm_kwargs,
+            max_num_seqs=1,
+            model_share_config=model_share_config,
+        ) as llm:
+            return llm.generate(QWEN_CASE.prompts, sampling_params)
+
+    env = {**_visibility_env("0"), "MC_FORCE_TCP": "1"}
+    with RemoteOpenAIServer(
+        QWEN_CASE.model, serve_args, env_dict=env, max_wait_seconds=240
+    ):
+        peer_outputs = _run(port, fallback=False)
+    fallback_outputs = _run(get_open_port(), fallback=True)
+    assert all(text for _, texts in fallback_outputs for text in texts)
+    assert peer_outputs == fallback_outputs
 
 
 def _oversized_compile_cache(tmp_path: Path) -> Path:
