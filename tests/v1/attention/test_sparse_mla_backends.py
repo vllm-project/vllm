@@ -274,6 +274,9 @@ ROCM_GFX950_TESTS = {
     "test_hisparse_staged_prefill_cache_backs_min_attention_rows",
     "test_hisparse_resolve_residency_preserves_rows_across_eviction",
     "test_hisparse_rplru_retains_reused_rows_through_one_off_flood",
+    "test_hisparse_rplru_step_advances_once_per_forward",
+    "test_hisparse_rplru_reader_sharing_owner_state_does_not_advance_step",
+    "test_hisparse_rplru_takeover_resets_state_row",
     "test_hisparse_rplru_zero_initial_age_matches_lru",
     "test_hisparse_union_table_scales_with_union_bound",
     "test_hisparse_uses_graph_stable_request_state_mapping",
@@ -3943,7 +3946,7 @@ def _run_rplru_scan_scenario(eviction_policy, rplru_initial_age):
         deltas.append((hits - prev_hits, misses - prev_misses))
         prev_hits, prev_misses = hits, misses
         gathered = cache.runtime.hot.attention_cache.reshape(-1, row_width)[
-            hot_indices.to(torch.long)
+            hot_indices.reshape(-1).to(torch.long)
         ].cpu()
     expected = kv_pool.reshape(-1, row_width)[torch.tensor(hot) + block_size]
     torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
@@ -3965,6 +3968,139 @@ def test_hisparse_rplru_retains_reused_rows_through_one_off_flood():
 def test_hisparse_rplru_zero_initial_age_matches_lru():
     """rplru_initial_age=0 reproduces LRU hit/miss behavior exactly."""
     assert _run_rplru_scan_scenario("rplru", 0) == _run_rplru_scan_scenario("lru", 8)
+
+
+def _make_rplru_cache():
+    device = torch.device(DEVICE_TYPE)
+    block_size, row_width, top_k = 64, 8, 8
+    kv_pool = (
+        torch.arange(3 * block_size * row_width, dtype=torch.float32)
+        .view(3, block_size, row_width)
+        .pin_memory()
+    )
+    runtime = _make_hisparse_runtime(
+        top_k=top_k,
+        device_buffer_size=2 * top_k,
+        max_num_reqs=1,
+        row_width=row_width,
+        block_size=block_size,
+        max_swap_rows=4,
+        eviction_policy="rplru",
+        rplru_initial_age=8,
+    )
+    runtime.bind_host_cache(kv_pool)
+    cache = HiSparseCacheHandle(runtime)
+    cache.all_context_pages_on_device = False
+    req_ids = torch.zeros(1, dtype=torch.int32, device=device)
+    block_table = torch.tensor([[1, 2]], dtype=torch.int32, device=device)
+    return cache, req_ids, block_table
+
+
+def _resolve_rplru(cache, positions, req_ids, block_table):
+    topk = torch.tensor([positions], dtype=torch.int32, device=DEVICE_TYPE)
+    cache.resolve_residency(
+        req_id_per_token=req_ids,
+        block_table=block_table,
+        logical_topk_indices=topk,
+        block_size=64,
+        num_valid_rows=_valid_rows(req_ids.numel()),
+    )
+    torch.accelerator.synchronize()
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_step_advances_once_per_forward():
+    """Extra resolver calls in one forward do not age rows further."""
+    cache, req_ids, block_table = _make_rplru_cache()
+    runtime = cache.runtime
+    steps = runtime.index_group.request_steps
+    assert steps is not None
+
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert steps.tolist() == [1]
+
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert steps.tolist() == [2]
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_reader_sharing_owner_state_does_not_advance_step():
+    """A KV-sharing reader resolving against owner state leaves the clock."""
+    cache, req_ids, block_table = _make_rplru_cache()
+    owner = cache.runtime
+    reader = _make_hisparse_runtime(
+        top_k=8,
+        device_buffer_size=16,
+        max_num_reqs=1,
+        row_width=8,
+        block_size=64,
+        max_swap_rows=4,
+        eviction_policy="rplru",
+        rplru_initial_age=8,
+    )
+    reader.bind_host_cache(owner.host_cache)
+    reader.bind_hot_cache(
+        owner.hot_backing,
+        byte_offset=0,
+        block_stride=64 * 8 * 4,
+        num_blocks=owner.hot_backing.numel() // (64 * 8 * 4),
+        block_size=64,
+        block_table=block_table,
+        owner=owner,
+    )
+    reader_cache = HiSparseCacheHandle(reader)
+    reader_cache.all_context_pages_on_device = False
+    steps = owner.index_group.request_steps
+    assert steps is not None
+    assert reader.index_group.request_steps is steps
+
+    owner.begin_forward()
+    reader.begin_forward()
+    _resolve_rplru(reader_cache, list(range(8)), req_ids, block_table)
+    assert steps.tolist() == [0]
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert steps.tolist() == [1]
+
+
+@requires_hisparse_ops
+def test_hisparse_rplru_takeover_resets_state_row():
+    """A new owner of a state row starts from empty RPLRU state."""
+    cache, req_ids, block_table = _make_rplru_cache()
+    runtime = cache.runtime
+    group = runtime.index_group
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    assert group.request_steps is not None
+    assert group.request_steps.tolist() == [1]
+
+    state_indices = torch.tensor([0], dtype=torch.int64, device=DEVICE_TYPE)
+    runtime.reset_taken_over_rows(
+        torch.tensor([7], dtype=torch.int64, device=DEVICE_TYPE),
+        state_indices,
+    )
+    torch.accelerator.synchronize()
+    assert group.request_steps.tolist() == [0]
+    assert group.state_owners is not None
+    assert group.state_owners.tolist() == [7]
+    assert group.slot_priorities is not None
+    assert (group.slot_priorities == torch.iinfo(torch.int32).min).all()
+    assert (group.device_global_indices == -1).all()
+    torch.testing.assert_close(
+        group.lru_slots, group.lru_init.expand_as(group.lru_slots)
+    )
+
+    # The same owner again is not a takeover.
+    runtime.begin_forward()
+    _resolve_rplru(cache, list(range(8)), req_ids, block_table)
+    runtime.reset_taken_over_rows(
+        torch.tensor([7], dtype=torch.int64, device=DEVICE_TYPE),
+        state_indices,
+    )
+    torch.accelerator.synchronize()
+    assert group.request_steps.tolist() == [1]
 
 
 @requires_hisparse_ops

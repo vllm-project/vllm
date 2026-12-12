@@ -367,7 +367,7 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
     int16_t* __restrict__ lru_slots,                  // [max_rows, hot_size]
     int32_t* __restrict__ slot_priorities,  // [max_rows, hot_size] or nullptr
     int32_t* __restrict__ request_steps,    // [max_rows] or nullptr
-    const int32_t rplru_initial_age,
+    const int32_t rplru_initial_age, const bool advance_rplru_step,
     unsigned long long* __restrict__ stats,  // [2] hits,misses or nullptr
     const int32_t* __restrict__ request_state_indices,  // [num_requests] or
                                                         // nullptr
@@ -483,12 +483,13 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
     s_evict_off[i] = 0;
   }
   if (tid < kResidencyCounters) {
-    s_counters[tid] = 0;
-  }
-  if (use_rplru && tid == 0) {
-    // Broadcast through s_counters[5]; phase 2 reuses it as its RPLRU
-    // evictable count after the step is read.
-    s_counters[5] = ++request_steps[state_row];
+    // Slot 5 broadcasts the RPLRU step; phase 2 reuses it as its evictable
+    // count after the step is read. The step advances once per forward, on
+    // the owning group's first resolver call.
+    s_counters[tid] = (use_rplru && tid == 5)
+                          ? (advance_rplru_step ? ++request_steps[state_row]
+                                                : request_steps[state_row])
+                          : 0;
   }
   __syncthreads();
   const int32_t step = use_rplru ? s_counters[5] : 0;
@@ -905,7 +906,7 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
     } else if (i < stale_evictable + total_misses) {
       row_lru[i] = s_lru_out[hot_size - 1 - (i - stale_evictable)];
     } else if (i < remaining_evictable + total_misses) {
-      row_lru[i] = s_lru_out[hot_size - 1 - total_misses - (i - total_misses)];
+      row_lru[i] = s_lru_out[hot_size - 1 - i];
     } else {
       row_lru[i] = s_lru_out[i - remaining_evictable - total_misses];
     }
@@ -1114,7 +1115,7 @@ void hisparse_resolve_residency(
     std::optional<torch::stable::Tensor> const& num_valid_rows,
     std::optional<torch::stable::Tensor> const& slot_priorities,
     std::optional<torch::stable::Tensor> const& request_steps,
-    int64_t rplru_initial_age) {
+    int64_t rplru_initial_age, bool advance_rplru_step) {
   STD_TORCH_CHECK(host_cache.device().is_cpu(),
                   "host_cache must be CPU memory");
   STD_TORCH_CHECK(hot_cache.is_cuda(), "hot_cache must be on CUDA");
@@ -1427,10 +1428,10 @@ void hisparse_resolve_residency(
       swap_counts_ptr, hot_indices.mutable_data_ptr<int32_t>(),
       attention_indices_ptr, device_global_indices.mutable_data_ptr<int32_t>(),
       lru_slots.mutable_data_ptr<int16_t>(), slot_priorities_ptr,
-      request_steps_ptr, static_cast<int32_t>(rplru_initial_age), stats_ptr,
-      request_state_ptr, request_state_count, host_rows,
-      hot_block_table.stride(0), hot_block_size, top_k, hot_size, hash_size,
-      static_cast<int32_t>(max_union_rows), hot_buffer_stride,
+      request_steps_ptr, static_cast<int32_t>(rplru_initial_age),
+      advance_rplru_step, stats_ptr, request_state_ptr, request_state_count,
+      host_rows, hot_block_table.stride(0), hot_block_size, top_k, hot_size,
+      hash_size, static_cast<int32_t>(max_union_rows), hot_buffer_stride,
       attention_block_stride, host_bt_stride, host_num_reqs, host_num_blocks,
       static_cast<int32_t>(host_block_size), device_bt_stride, device_num_reqs,
       device_num_blocks, static_cast<int32_t>(device_block_size),

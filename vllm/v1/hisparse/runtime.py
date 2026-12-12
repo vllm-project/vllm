@@ -712,6 +712,10 @@ class HiSparseIndexGroup:
         # request_steps counts decode steps per request state row.
         self.slot_priorities: torch.Tensor | None = None
         self.request_steps: torch.Tensor | None = None
+        self.state_owners: torch.Tensor | None = None
+        # A KV-sharing reader group aliases the owner's RPLRU state; only
+        # the owner advances the step clock.
+        self.shares_owner_state = False
         if eviction_policy == "rplru":
             self.slot_priorities = torch.full(
                 (max_num_reqs, hot_buffer_stride),
@@ -721,6 +725,9 @@ class HiSparseIndexGroup:
             )
             self.request_steps = torch.zeros(
                 max_num_reqs, dtype=torch.int32, device=device
+            )
+            self.state_owners = torch.full(
+                (max_num_reqs,), -1, dtype=torch.int64, device=device
             )
         self.shared_topk = _create_shared_topk_state(device, max_swap_rows, top_k)
         self.copy_stream = (
@@ -864,6 +871,8 @@ class HiSparseRuntime:
             group.lru_slots = owner_group.lru_slots
             group.slot_priorities = owner_group.slot_priorities
             group.request_steps = owner_group.request_steps
+            group.state_owners = owner_group.state_owners
+            group.shares_owner_state = True
             group.swap_stats = owner_group.swap_stats
         self.hot = PagedCacheView.bind(
             raw_tensor,
@@ -986,8 +995,62 @@ class HiSparseRuntime:
             group.slot_priorities.fill_(torch.iinfo(torch.int32).min)
             assert group.request_steps is not None
             group.request_steps.zero_()
+            assert group.state_owners is not None
+            group.state_owners.fill_(-1)
         group.swap_stats.zero_()
         group.copy_stream.wait_stream(compute_stream)
+
+    def reset_taken_over_rows(
+        self,
+        owner_ids: torch.Tensor,
+        state_indices: torch.Tensor,
+    ) -> None:
+        """Reset RPLRU state for state rows a new request has taken over.
+
+        `owner_ids[i]` identifies the request at batch row `i` and
+        `state_indices[i]` is its state row. Rows whose owner changed lose
+        the previous request's priorities, step clock, and slot order, so
+        dead rows cannot hold hot capacity against the new request's loads
+        and the step clock restarts instead of growing for the server's
+        lifetime. Runs device-side; callers invoke it only on steps where
+        a new request appears.
+        """
+        group = self.index_group
+        if group.slot_priorities is None:
+            return
+        assert group.request_steps is not None
+        assert group.state_owners is not None
+        # Scatter batch-row owners into state-row order without a host
+        # sync; padding rows land in the spare last slot.
+        padded = torch.full(
+            (group.state_owners.numel() + 1,),
+            -1,
+            dtype=torch.int64,
+            device=group.state_owners.device,
+        )
+        padded.index_copy_(
+            0,
+            torch.where(
+                state_indices >= 0,
+                state_indices,
+                group.state_owners.numel(),
+            ),
+            owner_ids,
+        )
+        owners_by_state = padded[:-1]
+        taken_over = (owners_by_state >= 0) & (owners_by_state != group.state_owners)
+        rows = taken_over.unsqueeze(1)
+        group.device_global_indices.masked_fill_(rows, -1)
+        group.slot_priorities.masked_fill_(rows, torch.iinfo(torch.int32).min)
+        group.lru_slots.copy_(
+            torch.where(
+                rows, group.lru_init.expand_as(group.lru_slots), group.lru_slots
+            )
+        )
+        group.request_steps.masked_fill_(taken_over, 0)
+        group.state_owners.copy_(
+            torch.where(taken_over, owners_by_state, group.state_owners)
+        )
 
     def invalidate_sorted_slots(
         self,
@@ -1042,6 +1105,7 @@ class HiSparseRuntime:
         return_valid_counts: bool = False,
         shared_rows: slice,
         first_request: int = 0,
+        advance_rplru_step: bool = False,
         attention_indices_out: torch.Tensor | None = None,
         valid_counts_out: torch.Tensor | None = None,
     ) -> None:
@@ -1107,6 +1171,7 @@ class HiSparseRuntime:
             group.slot_priorities,
             group.request_steps,
             self.rplru_initial_age,
+            advance_rplru_step,
         )
 
     def _swap_rows(self, shared_rows: slice) -> None:
@@ -1130,6 +1195,7 @@ class HiSparseRuntime:
         block_size: int,
         return_valid_counts: bool,
         shared_rows: slice,
+        advance_rplru_step: bool,
         attention_indices_out: torch.Tensor | None,
         valid_counts_out: torch.Tensor | None,
         num_valid_rows: torch.Tensor,
@@ -1151,6 +1217,7 @@ class HiSparseRuntime:
                 return_valid_counts=return_valid_counts,
                 shared_rows=shared_rows,
                 first_request=device_handle.forward.request_offset,
+                advance_rplru_step=advance_rplru_step,
                 attention_indices_out=attention_indices_out,
                 valid_counts_out=valid_counts_out,
             )
@@ -1214,6 +1281,13 @@ class HiSparseRuntime:
                 block_size=block_size,
                 return_valid_counts=return_valid_counts,
                 shared_rows=shared_rows,
+                # The RPLRU step ages rows once per decode step: advance it
+                # only on this group's first resolver call of the forward,
+                # and never from a KV-sharing reader aliasing the owner's
+                # state.
+                advance_rplru_step=(
+                    shared_rows.start == 0 and not group.shares_owner_state
+                ),
                 attention_indices_out=attention_indices_out,
                 valid_counts_out=valid_counts_out,
                 num_valid_rows=num_valid_rows,

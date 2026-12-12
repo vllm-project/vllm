@@ -45,9 +45,9 @@ class HiSparseConfig:
     rows. `"rplru"` (reuse-prioritized LRU) ages every resident row by one
     per decode step, resets a row's age on a hit, and starts a newly loaded
     row at `rplru_initial_age`; eviction takes the largest ages first, so
-    one-off loads cannot displace rows that keep being reused."""
+    one-off loads are evicted before rows that keep being reused."""
 
-    rplru_initial_age: int = Field(default=8, ge=0)
+    rplru_initial_age: int = Field(default=8, ge=0, le=2**31 - 1)
     """Age a newly loaded hot-buffer row starts with under `"rplru"`.
     Larger values protect reused rows more strongly but slow down adoption
     of a new working set. `0` reproduces LRU eviction order."""
