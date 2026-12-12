@@ -10,10 +10,18 @@ GEMMA_PPL_TOL = 0.02
 
 MODELS = [
     GenerateModelInfo(
-        "google/gemma-3-4b-it", image_token_id=262144, hf_ppl=119.61958312988281
+        "google/gemma-3-4b-it",
+        image_token_id=262144,
+        # <start_of_image> and <end_of_image> are image layout tokens.
+        ignore_token_ids=[255999, 256000],
+        hf_ppl=93.19341278076172,
     ),
     GenerateModelInfo(
-        "google/gemma-4-E2B-it", image_token_id=258880, hf_ppl=71.00898742675781
+        "google/gemma-4-E2B-it",
+        image_token_id=258880,
+        # <|image> and <image|> are image layout tokens.
+        ignore_token_ids=[255999, 258882],
+        hf_ppl=56.341651916503906,
     ),
 ]
 

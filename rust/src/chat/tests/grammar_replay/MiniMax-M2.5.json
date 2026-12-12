@@ -14,7 +14,8 @@
                 {
                   "type": "any_tokens",
                   "exclude_tokens": [
-                    "</think>"
+                    "</think>",
+                    "<minimax:tool_call>"
                   ],
                   "max_tokens": null
                 },
@@ -134,7 +135,8 @@
                 {
                   "type": "any_tokens",
                   "exclude_tokens": [
-                    "</think>"
+                    "</think>",
+                    "<minimax:tool_call>"
                   ],
                   "max_tokens": null
                 },
@@ -248,7 +250,8 @@
                 {
                   "type": "any_tokens",
                   "exclude_tokens": [
-                    "</think>"
+                    "</think>",
+                    "<minimax:tool_call>"
                   ],
                   "max_tokens": null
                 },
@@ -320,7 +323,8 @@
                 {
                   "type": "any_tokens",
                   "exclude_tokens": [
-                    "</think>"
+                    "</think>",
+                    "<minimax:tool_call>"
                   ],
                   "max_tokens": null
                 },
@@ -374,7 +378,8 @@
                 {
                   "type": "any_tokens",
                   "exclude_tokens": [
-                    "</think>"
+                    "</think>",
+                    "<minimax:tool_call>"
                   ],
                   "max_tokens": null
                 },
