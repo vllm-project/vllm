@@ -26,7 +26,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
-from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine
+from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
@@ -142,6 +142,56 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
     )
     assert isinstance(engine, TorchCopyEngine)
     assert engine.config.copy_fn is ops.swap_blocks_batch
+
+
+@pytest.mark.parametrize("confidential", [False, True])
+def test_cuda_runtime_disables_transfer_timing_under_cc(
+    monkeypatch: pytest.MonkeyPatch, confidential: bool
+) -> None:
+    """Event timing fails under NVIDIA Confidential Computing, so transfers are
+    not timed there."""
+    platform = MagicMock()
+    platform.is_confidential_compute.return_value = confidential
+    monkeypatch.setattr(cuda_module, "current_platform", platform)
+
+    engine = CudaRuntime().create_copy_engine(
+        device_to_cpu=True,
+        host_memory_is_pinned=True,
+        page_sizes=(512,),
+    )
+
+    assert isinstance(engine, TorchCopyEngine)
+    assert engine.config.enable_timing is not confidential
+
+
+@pytest.mark.parametrize("enable_timing", [False, True])
+def test_torch_stream_times_transfers_only_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, enable_timing: bool
+) -> None:
+    """With timing disabled, the stream's events are created without timing and
+    elapsed_seconds() returns None without touching them."""
+    created: list[dict] = []
+
+    class FakeEvent:
+        def __init__(self, **kwargs) -> None:
+            created.append(kwargs)
+
+        def elapsed_time(self, other) -> float:
+            if not enable_timing:
+                raise AssertionError("elapsed_time called with timing disabled")
+            return 4.0
+
+    monkeypatch.setattr(torch, "Event", FakeEvent)
+    config = TorchEngineConfig(
+        device_module=MagicMock(),
+        copy_fn=MagicMock(),
+        enable_timing=enable_timing,
+    )
+    stream = TorchCopyEngine(config, device_to_cpu=True).new_stream()
+
+    assert created == [{"enable_timing": enable_timing}] * 2
+    expected = pytest.approx(0.004) if enable_timing else None
+    assert stream.elapsed_seconds() == expected
 
 
 def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
@@ -411,6 +461,37 @@ def test_get_finished_reports_failure_when_poll_raises() -> None:
     results = handler.get_finished()
 
     assert [(r.job_id, r.success) for r in results] == [(3, False), (4, True)]
+    assert not handler._transfers
+    assert not handler._job_transfers
+    assert handler._stream_pool == [ready.stream]
+    assert handler._buffer_pool == [ready.batch]
+
+
+def test_get_finished_succeeds_when_transfer_timing_is_unavailable() -> None:
+    """A completed transfer stays successful when only its timing fails.
+
+    The elapsed time only feeds metrics. Under NVIDIA Confidential Computing,
+    vLLM replaces torch.Event (conf_compute_utils.install) and elapsed_time
+    raises, which used to mark every completed transfer as failed and drop the
+    offloaded blocks.
+    """
+    handler = _bare_handler()
+    ready = MagicMock()
+    ready.job_id = 4
+    ready.failed = False
+    ready.stream.done.return_value = True
+    ready.stream.elapsed_seconds.side_effect = RuntimeError(
+        "expected other to be a torch.Event object"
+    )
+    ready.num_bytes = 512
+    handler._transfers.append(ready)
+    handler._job_transfers = {4: ready}
+
+    results = handler.get_finished()
+
+    assert [(r.job_id, r.success, r.transfer_time) for r in results] == [
+        (4, True, None)
+    ]
     assert not handler._transfers
     assert not handler._job_transfers
     assert handler._stream_pool == [ready.stream]
@@ -688,11 +769,15 @@ def test_transfer(
                 len(gpu_blocks)
                 * sum([x.page_size_bytes for x in handler.layer_refs_per_group[0]])
             )
-            # a successful CPU transfer always reports its duration
             transfer_time = finished[0].transfer_time
-            assert transfer_time is not None
-            assert transfer_time > 0
-            assert transfer_time < (time.time() - start_time)
+            if current_platform.is_confidential_compute():
+                # transfers are not timed under Confidential Computing
+                assert transfer_time is None
+            else:
+                # a successful CPU transfer always reports its duration
+                assert transfer_time is not None
+                assert transfer_time > 0
+                assert transfer_time < (time.time() - start_time)
             break
         time.sleep(0.1)
 

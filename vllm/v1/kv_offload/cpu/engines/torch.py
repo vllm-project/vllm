@@ -30,6 +30,8 @@ class TorchEngineConfig:
     copy_fn: Callable[..., None]
     ptr_dtype: torch.dtype = torch.int64
     clear_error: Callable[[], None] | None = None
+    # When False, transfers are not timed and elapsed_seconds() returns None.
+    enable_timing: bool = True
 
 
 class TorchCopyStream(CopyStream):
@@ -38,8 +40,9 @@ class TorchCopyStream(CopyStream):
     def __init__(self, engine: "TorchCopyEngine"):
         self._engine = engine
         self._stream = engine.config.device_module.Stream()
-        self._start = torch.Event(enable_timing=True)
-        self._end = torch.Event(enable_timing=True)
+        enable_timing = engine.config.enable_timing
+        self._start = torch.Event(enable_timing=enable_timing)
+        self._end = torch.Event(enable_timing=enable_timing)
 
     def wait_for_compute(self) -> None:
         self._stream.wait_stream(torch.accelerator.current_stream())
@@ -77,7 +80,9 @@ class TorchCopyStream(CopyStream):
     def synchronize(self) -> None:
         self._end.synchronize()
 
-    def elapsed_seconds(self) -> float:
+    def elapsed_seconds(self) -> float | None:
+        if not self._engine.config.enable_timing:
+            return None
         # elapsed_time is in milliseconds.
         return self._start.elapsed_time(self._end) * 1e-3
 
