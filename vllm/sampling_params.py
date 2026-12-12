@@ -51,6 +51,15 @@ STOP_STRINGS_REQUIRE_TOKENIZER_ERROR = (
 )
 
 
+def _clamp_logit_bias(bias: float) -> float:
+    # min/max would turn NaN into -100 and silently ban the token.
+    if math.isnan(bias):
+        raise VLLMValidationError(
+            "logit_bias values must not be NaN.", parameter="logit_bias"
+        )
+    return min(100.0, max(-100.0, bias))
+
+
 def _verify_num_sequences(value: int, parameter_name: str) -> None:
     if not isinstance(value, int):
         raise VLLMValidationError(
@@ -506,7 +515,7 @@ class SamplingParams(
             # to identify the exact offending entry for the error message.
             try:
                 logit_bias = {
-                    int(token): min(100.0, max(-100.0, bias))
+                    int(token): _clamp_logit_bias(bias)
                     for token, bias in logit_bias.items()
                 }
             except (ValueError, TypeError):
@@ -518,7 +527,7 @@ class SamplingParams(
                     except (ValueError, TypeError):
                         invalid_keys.append(token)
                         continue
-                    converted_logit_bias[token_id] = min(100.0, max(-100.0, bias))
+                    converted_logit_bias[token_id] = _clamp_logit_bias(bias)
                 if invalid_keys:
                     raise VLLMValidationError(
                         f"logit_bias contains key(s) that cannot be "
