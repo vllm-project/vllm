@@ -226,12 +226,17 @@ steps:
   device: h200_18gb
   source_file_dependencies:
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_sm90_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_sm90_fp8_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/unquantized.py
+  - vllm/model_executor/layers/fused_moe/oracle/fp8.py
   - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
+  - vllm/utils/flashinfer.py
   - tests/kernels/moe/test_flashinfer_cutedsl_sm90_moe.py
+  - tests/kernels/moe/test_flashinfer_cutedsl_sm90_fp8_moe.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/moe/test_flashinfer_cutedsl_sm90_moe.py
+    - pytest -v -s tests/kernels/moe/test_flashinfer_cutedsl_sm90_fp8_moe.py
 
 - label: ":nvidia: (B200) DeepSeek V4 Kernels"
   key: deepseek-v4-kernel-test-b200

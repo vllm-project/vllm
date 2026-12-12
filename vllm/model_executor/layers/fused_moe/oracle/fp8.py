@@ -52,6 +52,9 @@ class Fp8MoeBackend(Enum):
     FLASHINFER_TRTLLM = "FLASHINFER_TRTLLM"
     FLASHINFER_CUTLASS = "FLASHINFER_CUTLASS"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
+    # SM90 FP8 (per-channel weights, per-token activations) via FlashInfer
+    # CuTe DSL grouped GEMMs. Opt-in only: not in the automatic priority list.
+    FLASHINFER_CUTEDSL = "FLASHINFER_CUTEDSL"
     DEEPGEMM = "DEEPGEMM"
     BATCHED_DEEPGEMM = "BATCHED_DEEPGEMM"
     MARLIN = "MARLIN"
@@ -176,6 +179,13 @@ def backend_to_kernel_cls(
 
         return [FlashInferMoeEpExperts]
 
+    elif backend == Fp8MoeBackend.FLASHINFER_CUTEDSL:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_sm90_fp8_moe import (  # noqa: E501
+            FlashInferCuteDSLSm90Fp8Experts,
+        )
+
+        return [FlashInferCuteDSLSm90Fp8Experts]
+
     elif backend == Fp8MoeBackend.DEEPGEMM:
         from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import (
             TritonOrDeepGemmExperts,
@@ -298,6 +308,7 @@ def _resolve_fp8_backend(
         "flashinfer_trtllm": Fp8MoeBackend.FLASHINFER_TRTLLM,
         "flashinfer_cutlass": Fp8MoeBackend.FLASHINFER_CUTLASS,
         "flashinfer_moe_ep_cutedsl": Fp8MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+        "flashinfer_cutedsl": Fp8MoeBackend.FLASHINFER_CUTEDSL,
         "marlin": Fp8MoeBackend.MARLIN,
         "humming": Fp8MoeBackend.HUMMING,
         "aiter": Fp8MoeBackend.AITER,
