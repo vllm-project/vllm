@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
-import itertools
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
@@ -60,7 +59,7 @@ from vllm.entrypoints.serve.utils.tool_calls_utils import (
 from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import EngineInput, MultiModalPlaceholders
 from vllm.logger import init_logger
-from vllm.logprobs import Logprob
+from vllm.logprobs import Logprob, iter_openai_logprob_positions
 from vllm.outputs import RequestOutput
 from vllm.parser import ParserManager
 from vllm.parser.abstract_parser import Parser
@@ -370,6 +369,11 @@ class OpenAIServingChat(GenerateBaseServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+                if (
+                    sampling_params.num_logprobs is not None
+                    and sampling_params.prompt_logprobs is None
+                ):
+                    sampling_params.flat_logprobs = True
 
             self._log_inputs(
                 sub_request_id,
@@ -1199,28 +1203,24 @@ class OpenAIServingChat(GenerateBaseServing):
 
     def _get_top_logprobs(
         self,
-        logprobs: dict[int, Logprob],
-        top_logprobs: int | None,
+        candidates: list[tuple[int, float, str | None]],
         tokenizer: TokenizerLike | None,
         should_return_as_token_id: bool,
-        return_all: bool = False,
     ) -> list[ChatCompletionLogProb]:
         return [
             ChatCompletionLogProb(
                 token=(
                     token := self._get_decoded_token(
-                        p[1],
-                        p[0],
+                        top_decoded,
+                        top_token_id,
                         tokenizer,
                         return_as_token_id=should_return_as_token_id,
                     )
                 ),
-                logprob=max(p[1].logprob, -9999.0),
+                logprob=max(top_logprob, -9999.0),
                 bytes=list(token.encode("utf-8", errors="replace")),
             )
-            for p in itertools.islice(
-                logprobs.items(), chat_top_logprobs_limit(top_logprobs, return_all)
-            )
+            for top_token_id, top_logprob, top_decoded in candidates
         ]
 
     def _create_chat_logprobs(
@@ -1240,9 +1240,14 @@ class OpenAIServingChat(GenerateBaseServing):
             if return_as_token_id is not None
             else self.return_tokens_as_token_ids
         )
-        for i, token_id in enumerate(token_ids):
-            step_top_logprobs = top_logprobs[i]
-            if step_top_logprobs is None or step_top_logprobs.get(token_id) is None:
+        limit = chat_top_logprobs_limit(
+            num_output_top_logprobs, bool(logprob_token_ids)
+        )
+
+        for token_id, chosen, candidates in iter_openai_logprob_positions(
+            token_ids, top_logprobs, limit
+        ):
+            if chosen is None:
                 if should_return_as_token_id:
                     token = format_token_id_placeholder(token_id)
                 else:
@@ -1260,29 +1265,26 @@ class OpenAIServingChat(GenerateBaseServing):
                     )
                 )
             else:
-                step_token = step_top_logprobs[token_id]
-                step_decoded = step_token.decoded_token
+                step_lp, step_decoded = chosen
 
                 logprobs_content.append(
                     ChatCompletionLogProbsContent(
                         token=self._get_decoded_token(
-                            step_token,
+                            step_decoded,
                             token_id,
                             tokenizer,
                             should_return_as_token_id,
                         ),
-                        logprob=max(step_token.logprob, -9999.0),
+                        logprob=max(step_lp, -9999.0),
                         bytes=(
                             None
                             if step_decoded is None
                             else list(step_decoded.encode("utf-8", errors="replace"))
                         ),
                         top_logprobs=self._get_top_logprobs(
-                            step_top_logprobs,
-                            num_output_top_logprobs,
+                            candidates,
                             tokenizer,
                             should_return_as_token_id,
-                            return_all=bool(logprob_token_ids),
                         ),
                     )
                 )

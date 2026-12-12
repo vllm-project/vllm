@@ -289,7 +289,7 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
 
     @staticmethod
     def _get_decoded_token(
-        logprob: Logprob,
+        logprob: Logprob | str | None,
         token_id: int,
         tokenizer: TokenizerLike | None,
         return_as_token_id: bool = False,
@@ -297,8 +297,9 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
         if return_as_token_id:
             return format_token_id_placeholder(token_id)
 
-        if logprob.decoded_token is not None:
-            return logprob.decoded_token
+        decoded = logprob.decoded_token if isinstance(logprob, Logprob) else logprob
+        if decoded is not None:
+            return decoded
 
         if tokenizer is None:
             raise ValueError(

@@ -277,3 +277,97 @@ def test_completion_top_logprobs_keeps_highest_entry_on_string_collision(
         generated,
     )
     assert derendered.model_dump() == coupled.model_dump()
+
+
+@pytest.mark.parametrize("top_k", [None, 0, 1, 2, 5, -1])
+@pytest.mark.parametrize("first_batch_len", [len(RANKS), 3])
+def test_openai_serving_flat_logprobs_parity(
+    tokenizer, vocab_ids, serving_chat, serving_completion, top_k, first_batch_len
+):
+    num_logprobs = top_k or 0
+    row_width = len(vocab_ids) if num_logprobs == -1 else num_logprobs + 1
+
+    token_id_rows, logprob_rows = [], []
+    for pos, sampled_rank in enumerate(RANKS):
+        ranked_ids = [
+            vocab_ids[(pos + offset) % len(vocab_ids)]
+            for offset in range(max(row_width, sampled_rank))
+        ]
+        sampled_id = ranked_ids[sampled_rank - 1]
+        topk_ids = ranked_ids[: row_width - 1]
+        token_id_rows.append([sampled_id, *topk_ids])
+        logprob_rows.append(
+            [-0.25 * sampled_rank, *(-0.25 * (r + 1) for r in range(row_width - 1))]
+        )
+    if row_width > 1:
+        logprob_rows[1][-1] = float("-inf")
+
+    engine_outputs = LogprobsLists(
+        np.array(token_id_rows),
+        np.array(logprob_rows, dtype=np.float32),
+        np.array(RANKS),
+    )
+
+    dict_proc, flat_proc = [
+        LogprobsProcessor(
+            tokenizer=tokenizer,
+            logprobs=create_sample_logprobs(flat_logprobs=use_flat),
+            prompt_logprobs=None,
+            cumulative_logprob=0.0,
+            num_logprobs=num_logprobs,
+            num_prompt_logprobs=None,
+        )
+        for use_flat in (False, True)
+    ]
+    second_batch_len = len(RANKS) - first_batch_len
+    for batch_start, batch_len in (
+        (0, first_batch_len),
+        (first_batch_len, second_batch_len),
+    ):
+        if batch_len:
+            batch_slice = engine_outputs.slice_request(batch_start, batch_len)
+            dict_proc._update_sample_logprobs(batch_slice)
+            flat_proc._update_sample_logprobs(batch_slice)
+
+    sampled_token_ids = [row[0] for row in token_id_rows]
+    for return_as_token_id, logprob_token_ids in [
+        (False, None),
+        (True, None),
+        (False, [vocab_ids[0]]),
+    ]:
+        flat_chat = serving_chat._create_chat_logprobs(
+            sampled_token_ids,
+            flat_proc.logprobs,
+            tokenizer,
+            top_k,
+            logprob_token_ids,
+            return_as_token_id,
+        )
+        dict_chat = serving_chat._create_chat_logprobs(
+            sampled_token_ids,
+            dict_proc.logprobs,
+            tokenizer,
+            top_k,
+            logprob_token_ids,
+            return_as_token_id,
+        )
+        assert flat_chat == dict_chat
+
+        if top_k is not None:
+            flat_completion = serving_completion._create_completion_logprobs(
+                sampled_token_ids,
+                flat_proc.logprobs,
+                top_k,
+                tokenizer,
+                logprob_token_ids,
+                return_as_token_id=return_as_token_id,
+            )
+            dict_completion = serving_completion._create_completion_logprobs(
+                sampled_token_ids,
+                dict_proc.logprobs,
+                top_k,
+                tokenizer,
+                logprob_token_ids,
+                return_as_token_id=return_as_token_id,
+            )
+            assert flat_completion == dict_completion
