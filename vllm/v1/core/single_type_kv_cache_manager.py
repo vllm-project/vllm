@@ -808,16 +808,22 @@ class SingleTypeKVCacheManager(ABC):
         request_id: str,
         first_block: int,
         last_block: int,
-    ) -> None:
+        *,
+        defer_free: bool = False,
+    ) -> list[KVCacheBlock]:
         """Free blocks in `[first_block, last_block)` and replace with null_block.
 
         Iterates backward so newly-evictable tail blocks are reached even after
         earlier blocks in the range were nulled in a prior call.
+
+        When `defer_free=True`, returns the detached blocks without returning
+        them to `block_pool` so the caller can release them once any in-flight
+        KV transfer completes.
         """
         if request_id not in self.req_to_blocks:
-            return
+            return []
         if first_block >= last_block:
-            return
+            return []
         blocks = self.req_to_blocks[request_id]
         last_block = min(last_block, len(blocks))
 
@@ -827,15 +833,18 @@ class SingleTypeKVCacheManager(ABC):
                 break
             freed.append(blocks[i])
             blocks[i] = self._null_block
-        if freed:
+        if freed and not defer_free:
             self.block_pool.free_blocks(freed)
+        return freed if defer_free else []
 
     def remove_skipped_blocks(
         self,
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-    ) -> None:
+        *,
+        defer_free: bool = False,
+    ) -> list[KVCacheBlock]:
         """Remove and free blocks no longer needed for attention computation.
 
         The removed blocks should be replaced by null_block.
@@ -850,6 +859,8 @@ class SingleTypeKVCacheManager(ABC):
             num_prompt_tokens: Optional prompt length for attention types (e.g.
                 R-SWA) that evict a middle gap rather than a head prefix. Ignored
                 by the default implementation.
+            defer_free: If True, detach skipped blocks and return them instead
+                of immediately returning them to `block_pool`.
 
         """
         del num_prompt_tokens
@@ -860,7 +871,7 @@ class SingleTypeKVCacheManager(ABC):
             # Thus we do not need to free any blocks outside attention window.
             # A typical case is full attention that we never free any token
             # before the request is finished.
-            return
+            return []
         blocks = self.req_to_blocks[request_id]
         num_skipped_blocks = num_skipped_tokens // self.block_size
         # `num_skipped_tokens` may include tokens that haven't been allocated yet
@@ -868,7 +879,9 @@ class SingleTypeKVCacheManager(ABC):
         # range), so we must cap to the number of blocks that currently exist for
         # this request.
         num_skipped_blocks = min(num_skipped_blocks, len(blocks))
-        self._remove_blocks_in_range(request_id, 0, num_skipped_blocks)
+        return self._remove_blocks_in_range(
+            request_id, 0, num_skipped_blocks, defer_free=defer_free
+        )
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens that will be skipped for attention computation.
@@ -1057,7 +1070,9 @@ class RSWAManager(FullAttentionManager):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-    ) -> None:
+        *,
+        defer_free: bool = False,
+    ) -> list[KVCacheBlock]:
         """Free gap blocks that are no longer needed for attention.
 
         Gap = blocks entirely within
@@ -1069,10 +1084,12 @@ class RSWAManager(FullAttentionManager):
         rswa_mask_mod marks gap positions as non-visible so FA4 skips them).
         """
         if num_prompt_tokens is None:
-            super().remove_skipped_blocks(
-                request_id, processed_computed_tokens, num_prompt_tokens
+            return super().remove_skipped_blocks(
+                request_id,
+                processed_computed_tokens,
+                num_prompt_tokens,
+                defer_free=defer_free,
             )
-            return
 
         bs = self.block_size
         # First block fully after the prefill boundary.
@@ -1082,7 +1099,9 @@ class RSWAManager(FullAttentionManager):
             num_prompt_tokens, processed_computed_tokens - self.rswa_window
         )
         last_gap_block = window_start // bs  # exclusive upper bound
-        self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
+        return self._remove_blocks_in_range(
+            request_id, first_gap_block, last_gap_block, defer_free=defer_free
+        )
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
@@ -1516,13 +1535,15 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         request_id: str,
         first_block: int,
         last_block: int,
-    ) -> None:
+        *,
+        defer_free: bool = False,
+    ) -> list[KVCacheBlock]:
         # Earlier chunks' tails sit above null runs, so unlike the base scan
         # this one cannot stop at the first null block.
         assert first_block == 0
         blocks = self.req_to_blocks.get(request_id)
         if blocks is None:
-            return
+            return []
         last_block = min(last_block, len(blocks))
         start = self._num_null_prefix_blocks.get(request_id, 0)
         freed: list[KVCacheBlock] = []
@@ -1530,9 +1551,10 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             if not blocks[i].is_null:
                 freed.append(blocks[i])
                 blocks[i] = self._null_block
-        if freed:
+        if freed and not defer_free:
             self.block_pool.free_blocks(freed)
         self._num_null_prefix_blocks[request_id] = max(start, last_block)
+        return freed if defer_free else []
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._num_null_prefix_blocks.pop(request_id, None)
@@ -1762,8 +1784,10 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-    ) -> None:
-        return
+        *,
+        defer_free: bool = False,
+    ) -> list[KVCacheBlock]:
+        return []
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         return 0
@@ -2216,15 +2240,22 @@ class MambaManager(SingleTypeKVCacheManager):
         return mask
 
     def _remove_blocks_in_range(
-        self, request_id: str, first_block: int, last_block: int
-    ) -> None:
+        self,
+        request_id: str,
+        first_block: int,
+        last_block: int,
+        *,
+        defer_free: bool = False,
+    ) -> list[KVCacheBlock]:
         if not self.prefix_caching:
-            return super()._remove_blocks_in_range(request_id, first_block, last_block)
+            return super()._remove_blocks_in_range(
+                request_id, first_block, last_block, defer_free=defer_free
+            )
         blocks = self.req_to_blocks.get(request_id, [])
         first_block = max(first_block, self._num_retired_blocks.get(request_id, 0))
         last_block = min(last_block, len(blocks))
         if first_block >= last_block:
-            return
+            return []
         freed: list[KVCacheBlock] = []
         resume_idx = self._decode_resume_blocks.get(request_id)
         # Mamba prefill leaves null gaps between states awaiting retirement.
@@ -2233,7 +2264,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 continue
             freed.append(blocks[i])
             blocks[i] = self._null_block
-        if freed:
+        if freed and not defer_free:
             self.block_pool.free_blocks(freed)
         # Keep a held pin inside the range so it is retired once superseded.
         self._num_retired_blocks[request_id] = (
@@ -2241,13 +2272,16 @@ class MambaManager(SingleTypeKVCacheManager):
             if resume_idx is not None and first_block <= resume_idx < last_block
             else last_block
         )
+        return freed if defer_free else []
 
     def remove_skipped_blocks(
         self,
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-    ) -> None:
+        *,
+        defer_free: bool = False,
+    ) -> list[KVCacheBlock]:
         if self.keep_decode_resume_state and num_prompt_tokens is not None:
             resume_idx = self._decode_resume_block_idx(
                 request_id, processed_computed_tokens, num_prompt_tokens
@@ -2261,8 +2295,11 @@ class MambaManager(SingleTypeKVCacheManager):
                 # Hold one common-boundary state; `_remove_blocks_in_range`
                 # retires the previous one and the states in between.
                 self._decode_resume_blocks[request_id] = resume_idx
-        super().remove_skipped_blocks(
-            request_id, processed_computed_tokens, num_prompt_tokens
+        freed = super().remove_skipped_blocks(
+            request_id,
+            processed_computed_tokens,
+            num_prompt_tokens,
+            defer_free=defer_free,
         )
         if self.prefix_caching:
             # `last_state_block_idx` refers to the block index allocated two steps ago.
@@ -2281,8 +2318,13 @@ class MambaManager(SingleTypeKVCacheManager):
             ):
                 blocks = self.req_to_blocks[request_id]
                 if blocks[last_state_block_idx] != self._null_block:
-                    self.block_pool.free_blocks([blocks[last_state_block_idx]])
+                    state_block = blocks[last_state_block_idx]
                     blocks[last_state_block_idx] = self._null_block
+                    if defer_free:
+                        freed.append(state_block)
+                    else:
+                        self.block_pool.free_blocks([state_block])
+        return freed
 
     @staticmethod
     def _is_prefill_chunk(

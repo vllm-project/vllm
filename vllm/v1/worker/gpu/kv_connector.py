@@ -5,7 +5,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from copy import copy
-from functools import partial
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -65,12 +65,45 @@ def _merge_transfer_results(dst: KVConnectorOutput, src: KVConnectorOutput) -> N
         )
 
 
+def without_kv_connector(fn: Callable) -> Callable:
+    @wraps(fn)
+    def run(self, *args, **kwargs):
+        previous = self.kv_connector._disabled
+        self.kv_connector.set_disabled(True)
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self.kv_connector.set_disabled(previous)
+
+    return run
+
+
+def clear_kv_on_error(fn: Callable) -> Callable:
+    @wraps(fn)
+    def run(self, *args, **kwargs):
+        try:
+            return fn(self, *args, **kwargs)
+        except BaseException:
+            try:
+                self.kv_connector.clear_failed_step()
+            except Exception:
+                logger.exception("Failed to clear KV connector metadata")
+            raise
+
+    return run
+
+
 class KVConnector:
     """KVConnector interface used by GPUModelRunner.
 
     The runner calls handle_preemptions before request-state updates can
     overwrite KV cache blocks.
     """
+
+    _disabled: bool = False
+
+    def clear_failed_step(self) -> None:
+        pass
 
     def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
         pass
@@ -153,6 +186,7 @@ class ActiveKVConnector(KVConnector):
         self._output_copy_stream = output_copy_stream
         self._kv_checksums: KVChecksumCopy | None = None
         self._disabled = False
+        self._metadata_bound = False
         # Either to send them (delivery), or to load into them once freed.
         self.requires_step_completion = (
             self.kv_connector.requires_kv_delivery
@@ -218,6 +252,7 @@ class ActiveKVConnector(KVConnector):
         kv_connector_metadata = scheduler_output.kv_connector_metadata
         assert kv_connector_metadata is not None
         self.kv_connector.bind_connector_metadata(kv_connector_metadata)
+        self._metadata_bound = True
         self._pending_load_kwargs = self._build_load_kwargs(
             scheduler_output, input_batch, attn_metadata
         )
@@ -307,6 +342,7 @@ class ActiveKVConnector(KVConnector):
             output.mrope_position_deltas = self._mrope_position_deltas
             self._mrope_position_deltas = {}
         if not defer_finalize:
+            self._metadata_bound = False
             self.kv_connector.clear_connector_metadata()
         return output
 
@@ -314,10 +350,21 @@ class ActiveKVConnector(KVConnector):
         if self._reports_mrope_position_deltas and not self._disabled:
             self._mrope_position_deltas[req_id] = delta
 
+    def clear_failed_step(self) -> None:
+        if self._disabled:
+            return
+        self._pending_load_kwargs = None
+        self._polls_paused = False
+        self._kv_checksums = None
+        if self._metadata_bound:
+            self._metadata_bound = False
+            self.kv_connector.clear_connector_metadata()
+
     def finalize_step(self) -> None:
         if self._disabled:
             return
         self.kv_connector.wait_for_save()
+        self._metadata_bound = False
         self.kv_connector.clear_connector_metadata()
 
     def _checksum(
@@ -396,6 +443,11 @@ class ActiveKVConnector(KVConnector):
     def _build_transfer_output(
         self, results: "KVConnectorTransferResults"
     ) -> KVConnectorOutput:
+        if results.failed_recving:
+            missing = results.failed_recving - results.finished_recving
+            if missing:
+                # Only the connector knows when every writer has stopped.
+                logger.error("KV failures missing receive completion: %d", len(missing))
         return KVConnectorOutput(
             finished_sending=results.finished_sending or None,
             finished_recving=results.finished_recving or None,

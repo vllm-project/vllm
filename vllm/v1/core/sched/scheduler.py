@@ -547,6 +547,11 @@ class Scheduler(SchedulerInterface):
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
+        # A finished request can still own both an aborted receive and a send.
+        self._pending_kv_sends: set[str] = set()
+        # Out-of-window blocks detached at request finish whose release to the
+        # block pool is deferred until connector transfers complete.
+        self._delayed_skipped_blocks: dict[str, list[KVCacheBlock]] = defaultdict(list)
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -1412,6 +1417,16 @@ class Scheduler(SchedulerInterface):
                     defer_prefills
                     and effective_computed_tokens < request.num_tokens - 1
                 ):
+                    if (
+                        request_queue is self.kv_holding_waiting
+                        and not self._holds_kv_blocks(request)
+                    ):
+                        # Demote 0-block failed KV loads out of kv_holding_waiting
+                        # so they cannot head-of-line stall genuine KV holders.
+                        request_to_demote = request_queue.pop_request()
+                        self.deferred_waiting.discard(request_to_demote)
+                        step_skipped_waiting.appendleft(request_to_demote)
+                        continue
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
                     break
@@ -1572,7 +1587,7 @@ class Scheduler(SchedulerInterface):
                     # plus its own spec decode step blocks, to avoid deadlock and
                     # predictable preemptions.
                     reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks()
+                        self._inflight_prefill_reserved_blocks(exclude=request)
                         + self._spec_decode_step_blocks
                     )
 
@@ -3519,6 +3534,10 @@ class Scheduler(SchedulerInterface):
                     self.deferred_loads.pop(request.request_id, None) is None
                     and request.request_id not in self.finished_recving_kv_req_ids
                 )
+                if delay_free_blocks:
+                    cancel_fn = getattr(self.connector, "cancel_unsubmitted_load", None)
+                    if callable(cancel_fn) and cancel_fn(request.request_id) is True:
+                        delay_free_blocks = False
                 self.finished_recving_kv_req_ids.discard(request.request_id)
                 self.failed_recving_kv_req_ids.discard(request.request_id)
 
@@ -3539,7 +3558,9 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
-        connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
+        connector_delay_free_blocks, kv_xfer_params = self._connector_finished(
+            request, delay_free_blocks=delay_free_blocks
+        )
 
         # EC Connector: mirror the KV hook. The contract requires firing
         # before the encoder cache is freed so the connector can inspect
@@ -3558,6 +3579,7 @@ class Scheduler(SchedulerInterface):
             self.finished_req_ids_dict[request.client_index].add(request_id)
 
         if connector_delay_free_blocks:
+            self._pending_kv_sends.add(request_id)
             self._kv_transfer_req_ids.add(request_id)
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
@@ -3590,10 +3612,15 @@ class Scheduler(SchedulerInterface):
         """Free the request's KV blocks, deferring the return to the block
         pool when an in-flight GPU step may still write them.
         """
+        delayed_skipped = self._delayed_skipped_blocks.pop(request.request_id, None)
         if self._request_blocks_can_be_freed(request):
             self.kv_cache_manager.free(request)
+            if delayed_skipped:
+                self.kv_cache_manager.block_pool.free_blocks(delayed_skipped)
             return
         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
+        if delayed_skipped:
+            blocks.extend(delayed_skipped[::-1])
         if blocks:
             self.deferred_frees.append((self.sched_step_seq, blocks))
 
@@ -3886,7 +3913,7 @@ class Scheduler(SchedulerInterface):
         return config
 
     def _connector_finished(
-        self, request: Request
+        self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[bool, dict[str, Any] | None]:
         """Invoke the KV connector request_finished() method if applicable.
 
@@ -3903,15 +3930,27 @@ class Scheduler(SchedulerInterface):
                 self.kv_cache_manager.finalize_partial_tail_offloads(request)
             )
 
-        # Free any out-of-window prefix blocks before we hand the block table to
-        # the connector, on the processed-token basis (see `allocate_slots`).
-        self.kv_cache_manager.remove_skipped_blocks(
-            request_id=request.request_id,
-            processed_computed_tokens=max(
-                0, request.num_computed_tokens - request.num_in_flight_tokens
-            ),
-            num_prompt_tokens=request.num_prompt_tokens,
+        # Detach any out-of-window prefix blocks before we hand the block table
+        # to the connector, on the processed-token basis (see `allocate_slots`).
+        # Skip while an async KV transfer is already active for this request,
+        # and defer returning detached blocks to the pool until we know whether
+        # the connector delays freeing (async STORE/RECV transfers may still
+        # access out-of-window blocks until finished_sending/finished_recving).
+        skipped_blocks: list[KVCacheBlock] = []
+        has_active_transfer = delay_free_blocks or (
+            request.request_id in getattr(self, "_kv_transfer_req_ids", ())
         )
+        if not has_active_transfer:
+            popped = self.kv_cache_manager.remove_skipped_blocks(
+                request_id=request.request_id,
+                processed_computed_tokens=max(
+                    0, request.num_computed_tokens - request.num_in_flight_tokens
+                ),
+                num_prompt_tokens=request.num_prompt_tokens,
+                defer_free=True,
+            )
+            if isinstance(popped, list):
+                skipped_blocks = popped
 
         block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(
             request_id=request.request_id,
@@ -3945,7 +3984,15 @@ class Scheduler(SchedulerInterface):
             }
         if self.kv_checksum is not None:
             self.kv_checksum.request_finished(request, kv_xfer_params)
-        return delay_free or partial_tail_delay, kv_xfer_params
+        connector_delay_free = delay_free or partial_tail_delay
+        if skipped_blocks:
+            if connector_delay_free:
+                self._delayed_skipped_blocks[request.request_id].extend(skipped_blocks)
+            elif self._request_blocks_can_be_freed(request):
+                self.kv_cache_manager.block_pool.free_blocks(skipped_blocks)
+            else:
+                self.deferred_frees.append((self.sched_step_seq, skipped_blocks[::-1]))
+        return connector_delay_free, kv_xfer_params
 
     def _request_remaining_blocks(self, request: Request) -> int:
         """Blocks `request` still needs to hold its full sequence and be promoted."""
@@ -3976,10 +4023,15 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(self) -> int:
+    def _inflight_prefill_reserved_blocks(self, exclude: Request | None = None) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""
-        return self._parked_reserved_blocks + sum(
-            self._request_remaining_blocks(req) for req in self._inflight_prefills
+        parked = self._parked_reserved_blocks
+        if exclude is not None:
+            parked -= self._parked_reservations.get(exclude, 0)
+        return parked + sum(
+            self._request_remaining_blocks(req)
+            for req in self._inflight_prefills
+            if req is not exclude
         )
 
     def _reserve_parked(self, request: Request) -> None:
@@ -4145,20 +4197,56 @@ class Scheduler(SchedulerInterface):
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._kv_transfer_req_ids.discard(req_id)
-            req = self.requests[req_id]
+            req = self.requests.get(req_id)
+            if req is None:
+                logger.warning(
+                    "Unexpected KV receive completion for unknown request %s",
+                    req_id,
+                )
+                self._kv_transfer_req_ids.discard(req_id)
+                self._aborted_kv_loads.discard(req_id)
+                continue
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                self._kv_transfer_req_ids.discard(req_id)
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+            elif req_id in self._aborted_kv_loads:
+                self._aborted_kv_loads.remove(req_id)
+                if req_id not in self._pending_kv_sends:
+                    self._free_blocks(req)
+            elif (
+                RequestStatus.is_finished(req.status)
+                and req_id not in self._pending_kv_sends
+            ):
+                self._free_blocks(req)
             else:
-                assert RequestStatus.is_finished(req.status)
-                self._aborted_kv_loads.discard(req_id)
-                self._free_blocks(self.requests[req_id])
+                logger.warning("Unexpected KV receive completion for %s", req_id)
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._free_blocks(self.requests[req_id])
+            in_pending_sends = req_id in self._pending_kv_sends
+            self._pending_kv_sends.discard(req_id)
+            req = self.requests.get(req_id)
+            if req is None:
+                logger.warning(
+                    "Unexpected KV send completion for unknown request %s",
+                    req_id,
+                )
+                self._kv_transfer_req_ids.discard(req_id)
+                continue
+            if not RequestStatus.is_finished(req.status):
+                logger.warning(
+                    "Unexpected KV send completion for unfinished request %s",
+                    req_id,
+                )
+                continue
+            if req_id in self._aborted_kv_loads:
+                if not in_pending_sends:
+                    logger.warning(
+                        "Unexpected KV send completion for aborted load %s",
+                        req_id,
+                    )
+                continue
+            self._free_blocks(req)
 
     def _update_requests_with_invalid_blocks(
         self,

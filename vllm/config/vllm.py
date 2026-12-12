@@ -2311,6 +2311,8 @@ class VllmConfig:
 
         self._disable_cudagraphs_for_stock_torch_compile()
         self._validate_model_runner()
+        # Resolve the offload connector before choosing the KV allocation.
+        self._post_init_kv_transfer_config()
         self._resolve_extensible_kv_cache()
 
         self._validate_profiler_config()
@@ -2451,9 +2453,6 @@ class VllmConfig:
                     "the `reasoning_start_str` and `reasoning_end_str`."
                 )
 
-        # Resolve kv_offloading-derived connector name into kv_transfer_config
-        # before the HMA check below, which inspects the connector class.
-        self._post_init_kv_transfer_config()
         if (
             self.attention_config.hisparse_config is not None
             and hisparse_host_pool_gib(self.kv_transfer_config) is None

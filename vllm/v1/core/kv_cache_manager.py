@@ -723,7 +723,9 @@ class KVCacheManager:
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
-    ) -> None:
+        *,
+        defer_free: bool = False,
+    ) -> list[KVCacheBlock]:
         """Remove the blocks that are no longer needed from `blocks` and replace
         the removed blocks with null_block.
 
@@ -732,10 +734,15 @@ class KVCacheManager:
             processed_computed_tokens: Computed-token prefix length covering
                 fully processed and committed tokens only (safe to free).
             num_prompt_tokens: Optional prompt length for R-SWA gap eviction.
+            defer_free: If True, detach skipped blocks and return them instead
+                of immediately returning them to `block_pool`.
 
         """
-        self.coordinator.remove_skipped_blocks(
-            request_id, processed_computed_tokens, num_prompt_tokens
+        return self.coordinator.remove_skipped_blocks(
+            request_id,
+            processed_computed_tokens,
+            num_prompt_tokens,
+            defer_free=defer_free,
         )
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
