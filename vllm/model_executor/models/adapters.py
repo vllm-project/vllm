@@ -58,7 +58,7 @@ _GENERATE_SUFFIXES = [
 
 
 def _load_st_projector(model_config: "ModelConfig") -> nn.Module | None:
-    """Load Sentence-Transformers Dense projection layers."""
+    """Load all declared Dense layers, raising if any layer cannot be loaded."""
     dense_modules = try_get_dense_modules(
         model_config.model, revision=model_config.revision
     )
@@ -66,37 +66,39 @@ def _load_st_projector(model_config: "ModelConfig") -> nn.Module | None:
     if dense_modules is None:
         return None
 
-    try:
-        layers = []
-        for layer_config in dense_modules:
-            folder = layer_config["folder"]
+    layers = []
+    for layer_config in dense_modules:
+        folder = layer_config["folder"]
+        try:
             linear = nn.Linear(
                 layer_config["in_features"],
                 layer_config["out_features"],
                 bias=layer_config.get("bias", True),
                 dtype=model_config.head_dtype,
             )
-            if not _load_dense_weights(linear, folder, model_config):
-                continue
+            _load_dense_weights(linear, folder, model_config)
             layers.append(linear)
             if act_name := layer_config.get("activation_function"):
                 layers.append(get_act_fn(act_name))
-        return nn.Sequential(*layers).to(dtype=model_config.head_dtype)
-    except InvalidSentenceTransformersModulePath:
-        raise
-    except Exception:
-        logger.exception("ST projector loading failed")
+        except InvalidSentenceTransformersModulePath:
+            raise
+        except Exception as exc:
+            raise ValueError(
+                f"Failed to load Sentence Transformers Dense module {folder or '.'!r}: "
+                f"{exc}"
+            ) from exc
 
-    return None
+    return nn.Sequential(*layers).to(dtype=model_config.head_dtype)
 
 
 def _load_dense_weights(
     linear: nn.Linear, folder: str, model_config: "ModelConfig"
-) -> bool:
-    """Load weights using vLLM's weight_loader pattern."""
+) -> None:
+    """Load Dense weights from the first usable checkpoint file."""
     from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
-    for filename in ["model.safetensors", "pytorch_model.bin"]:
+    errors = []
+    for filename in ("model.safetensors", "pytorch_model.bin"):
         file_path = get_sentence_transformers_module_file(
             model_config.model, folder, filename
         )
@@ -105,7 +107,8 @@ def _load_dense_weights(
             file_bytes = get_hf_file_bytes(
                 file_path, model_config.model, model_config.revision
             )
-            if not file_bytes:
+            if file_bytes is None:
+                errors.append(f"{filename} not found")
                 continue
 
             if filename.endswith(".safetensors"):
@@ -121,23 +124,26 @@ def _load_dense_weights(
 
             for weight_key in ["weight", "linear.weight", "dense.weight"]:
                 if weight_key in state_dict:
+                    bias_key = weight_key.replace("weight", "bias")
+                    if linear.bias is not None and bias_key not in state_dict:
+                        raise ValueError(f"Missing required bias {bias_key!r}")
+
                     weight_loader = getattr(
                         linear.weight, "weight_loader", default_weight_loader
                     )
                     weight_loader(linear.weight, state_dict[weight_key])
 
-                    bias_key = weight_key.replace("weight", "bias")
-                    if linear.bias is not None and bias_key in state_dict:
+                    if linear.bias is not None:
                         bias_loader = getattr(
                             linear.bias, "weight_loader", default_weight_loader
                         )
                         bias_loader(linear.bias, state_dict[bias_key])
-                    return True
-        except Exception:
-            logger.exception("Failed to load %s", filename)
-            continue
+                    return
+            errors.append(f"{filename} has no weight, linear.weight, or dense.weight")
+        except Exception as exc:
+            errors.append(f"{filename}: {exc}")
 
-    return False
+    raise ValueError(", ".join(errors))
 
 
 def _get_pooling_model_name(orig_model_name: str, pooling_suffix: str) -> str:
