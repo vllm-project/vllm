@@ -687,6 +687,10 @@ def test_check_moe_marlin_supports_layer_padding():
     layer = make_layer(4090, 128)
     assert not check_moe_marlin_supports_layer(layer, 64, allow_tile_padding=True)
 
+    # channelwise intermediate must still be 16-aligned for packed weights/zps
+    layer = make_layer(4096, 12)
+    assert not check_moe_marlin_supports_layer(layer, -1, allow_tile_padding=True)
+
 
 @pytest.mark.skipif(
     _gpu_marlin_unsupported() or not is_fp8_marlin_supported(),

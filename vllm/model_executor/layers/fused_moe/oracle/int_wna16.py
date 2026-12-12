@@ -777,10 +777,12 @@ def _process_weights_marlin(
         if w13_bias is not None:
             w13_bias = _pad_w13_bias(w13_bias, N, padded_N)
 
+    w13_size_k = marlin_w13_qweight.shape[1] * pack_factor
+
     # --- Repack weights ---
     marlin_w13_qweight = ops.gptq_marlin_moe_repack(
         marlin_w13_qweight,
-        marlin_w13_qweight.shape[1] * pack_factor,
+        w13_size_k,
         marlin_w13_qweight.shape[2],
         num_bits,
     )
@@ -794,14 +796,13 @@ def _process_weights_marlin(
     # --- Permute scales ---
     marlin_w13_scales = marlin_moe_permute_scales(
         s=marlin_w13_scales,
-        size_k=layer.intermediate_size_per_partition,
+        size_k=w13_size_k,
         size_n=marlin_w13_scales.shape[2],
         group_size=group_size,
     )
-    group_size_or_pack_factor = group_size if group_size != -1 else pack_factor
     marlin_w2_scales = marlin_moe_permute_scales(
         s=marlin_w2_scales,
-        size_k=marlin_w2_scales.shape[1] * group_size_or_pack_factor,
+        size_k=padded_N,
         size_n=marlin_w2_scales.shape[2],
         group_size=group_size,
     )
@@ -889,29 +890,32 @@ def _process_awq_weights_marlin(
         if w13_bias is not None:
             w13_bias = _pad_w13_bias(w13_bias, N, padded_N)
 
+    w13_size_k = w13_qweight.shape[1]
+    w2_size_k = w2_qweight.shape[1]
+
     marlin_w13_qweight = ops.awq_marlin_moe_repack(
         w13_qweight,
-        size_k=w13_qweight.shape[1],
+        size_k=w13_size_k,
         size_n=w13_qweight.shape[2] * pack_factor,
         num_bits=weight_bits,
     )
     marlin_w2_qweight = ops.awq_marlin_moe_repack(
         w2_qweight,
-        size_k=w2_qweight.shape[1],
+        size_k=w2_size_k,
         size_n=w2_qweight.shape[2] * pack_factor,
         num_bits=weight_bits,
     )
 
     marlin_w13_scales = marlin_moe_permute_scales(
         s=w13_scales,
-        size_k=layer.intermediate_size_per_partition,
+        size_k=w13_size_k,
         size_n=w13_scales.shape[2],
         group_size=group_size,
     )
 
     marlin_w2_scales = marlin_moe_permute_scales(
         s=w2_scales,
-        size_k=layer.intermediate_size_per_partition,
+        size_k=w2_size_k,
         size_n=w2_scales.shape[2],
         group_size=group_size,
     )
