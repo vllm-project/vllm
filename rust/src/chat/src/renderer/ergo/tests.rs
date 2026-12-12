@@ -485,6 +485,7 @@ async fn rendered_prompt_drives_the_ergo_output_parser() {
             &Err(HfTemplateError::Missing),
             &ergo,
             &ergo,
+            &crate::registry::builtin(),
         )
         .unwrap();
         let mut processor = DefaultChatOutputProcessor::new(&mut request, &parsers, None).unwrap();
@@ -500,6 +501,7 @@ async fn rendered_prompt_drives_the_ergo_output_parser() {
                 spec_decode_metrics: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
                 timestamps: Default::default(),
             })),
         })]);

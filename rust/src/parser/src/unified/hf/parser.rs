@@ -33,7 +33,7 @@ use super::template::{
 };
 use crate::tool::{JsonStyle, Tool, ToolCallDelta, ToolSchemas};
 use crate::unified::{
-    Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, parsing_failed,
+    Result, UnifiedParser, UnifiedParserContext, UnifiedParserOutput, parsing_failed,
 };
 
 /// Prompt tail windows, in tokens, searched for the start anchor before
@@ -732,17 +732,17 @@ fn next_event(
     })
 }
 
-impl UnifiedParser for HfUnifiedParser {
-    fn create(_tools: &[Tool], _tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Err(UnifiedParserError::NoNamedConstructor {
-            parser: "hf",
-            built_from: "the checkpoint's response_template",
-        })
+impl HfUnifiedParser {
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(
+            ctx.response_template.clone()?,
+            ctx.tools,
+            ctx.tokenizer,
+        )))
     }
+}
 
+impl UnifiedParser for HfUnifiedParser {
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.reset_state();
         if prompt_token_ids.is_empty() {

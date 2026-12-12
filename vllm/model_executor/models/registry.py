@@ -182,8 +182,9 @@ _TEXT_GENERATION_MODELS = {
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
     "MiMoV2ForCausalLM": ("mimo_v2", "MiMoV2ForCausalLM"),
     "NemotronForCausalLM": ("nemotron", "NemotronForCausalLM"),
-    "NemotronHForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
-    "NemotronHPuzzleForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
+    "NemotronForDecision": ("nemotron_decision", "NemotronForDecision"),
+    "NemotronHForCausalLM": ("vllm.models.nemotron_h", "NemotronHForCausalLM"),
+    "NemotronHPuzzleForCausalLM": ("vllm.models.nemotron_h", "NemotronHForCausalLM"),
     "NemotronLabsDiffusionForCausalLM": (
         "nemotron_dllm",
         "NemotronLabsDiffusionForBlockDiffusion",
@@ -199,7 +200,6 @@ _TEXT_GENERATION_MODELS = {
     "PanguEmbeddedForCausalLM": ("openpangu", "PanguEmbeddedForCausalLM"),
     "PanguProMoEV2ForCausalLM": ("openpangu", "PanguProMoEV2ForCausalLM"),
     "PanguUltraMoEForCausalLM": ("openpangu", "PanguUltraMoEForCausalLM"),
-    "Param2MoEForCausalLM": ("param2moe", "Param2MoEForCausalLM"),
     "PhiMoEForCausalLM": ("phimoe", "PhiMoEForCausalLM"),
     "Plamo3ForCausalLM": ("plamo3", "Plamo3ForCausalLM"),
     "Qwen3ForCausalLM": ("qwen3", "Qwen3ForCausalLM"),
@@ -227,7 +227,6 @@ _EMBEDDING_MODELS = {
     "DeepseekV3BidirectionalModel": ("deepseek_v2", "DeepseekV3ForCausalLM"),
     "Gemma2Model": ("gemma2", "Gemma2ForCausalLM"),
     "Gemma3TextModel": ("gemma3", "Gemma3Model"),
-    "GteModel": ("bert_with_rope", "SnowflakeGteNewModel"),
     "GteNewModel": ("bert_with_rope", "GteNewModel"),
     "Lfm2BidirectionalModel": ("lfm2", "Lfm2BidirectionalModel"),
     "LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel"),
@@ -276,6 +275,7 @@ _LATE_INTERACTION_MODELS = {
     "ColQwen3": ("colqwen3", "ColQwen3Model"),
     "OpsColQwen3Model": ("colqwen3", "ColQwen3Model"),
     "ColQwen3_5": ("colqwen3_5", "ColQwen3_5Model"),
+    "OmniEVIEBackbone": ("omnievie", "OmniEVIEBackbone"),
     "Qwen3VLNemotronEmbedModel": ("colqwen3", "ColQwen3Model"),
 }
 
@@ -672,6 +672,10 @@ _MULTIMODAL_MODELS = {
         "cohere_asr",
         "CohereAsrForConditionalGeneration",
     ),
+    "CohereAsrV2ForConditionalGeneration": (
+        "cohere_asr",
+        "CohereAsrForConditionalGeneration",
+    ),
     "HybridAsrForConditionalGeneration": (
         "cohere_asr",
         "HybridAsrForConditionalGeneration",
@@ -770,7 +774,7 @@ _SPECULATIVE_DECODING_MODELS = {
     "ErnieMTPModel": ("ernie_mtp", "ErnieMTP"),
     "ExaoneMoeMTP": ("exaone_moe_mtp", "ExaoneMoeMTP"),
     "Exaone4_5_MTP": ("exaone4_5_mtp", "Exaone4_5_MTP"),
-    "NemotronHMTPModel": ("nemotron_h_mtp", "NemotronHMTP"),
+    "NemotronHMTPModel": ("vllm.models.nemotron_h", "NemotronHMTP"),
     "Nemotron3_5TranscribeMTPModel": (
         "nemotron3_5_transcribe",
         "Nemotron3_5TranscribeMTP",
@@ -826,6 +830,7 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "Olmo2ForCausalLM": ("transformers", "TransformersForCausalLM"),
     "Olmo3ForCausalLM": ("transformers", "TransformersForCausalLM"),
     "OlmoeForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
+    "Param2MoEForCausalLM": ("transformers", "TransformersMoEForCausalLM"),
     "PhiForCausalLM": ("transformers", "TransformersForCausalLM"),
     "Phi3ForCausalLM": ("transformers", "TransformersForCausalLM"),
     "Qwen2ForCausalLM": ("transformers", "TransformersForCausalLM"),
@@ -839,6 +844,8 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
     "VaultGemmaForCausalLM": ("transformers", "TransformersForCausalLM"),
     "YoutuForCausalLM": ("transformers", "TransformersForCausalLM"),
     # Embedding models
+    "GteModel": ("transformers", "TransformersEmbeddingModel"),
+    "JinaEmbeddingsV3Model": ("transformers", "TransformersEmbeddingModel"),
     "LlamaModel": ("transformers", "TransformersEmbeddingModel"),
     "MistralModel": ("transformers", "TransformersEmbeddingModel"),
     "Qwen2Model": ("transformers", "TransformersEmbeddingModel"),
@@ -1023,6 +1030,7 @@ class _ModelInfo:
     supports_pp: bool
     supports_lora: bool
     supports_hc_sp: bool
+    supports_multi_kv_head_dcp: bool
     has_inner_state: bool
     is_attention_free: bool
     is_hybrid: bool
@@ -1035,8 +1043,6 @@ class _ModelInfo:
     supports_mm_device_do_normalize: bool
     # Fully-qualified name of `SpeculativeDraftModel.speculator_config_class`.
     speculator_config_class: str | None
-    # Whether a draft model may reuse the target's input embedding under PP.
-    may_use_target_embed: bool
 
     @staticmethod
     def from_model_cls(model: type[nn.Module]) -> "_ModelInfo":
@@ -1059,6 +1065,9 @@ class _ModelInfo:
             supports_pp=supports_pp(model),
             supports_lora=supports_lora(model),
             supports_hc_sp=supports_hc_sp(model),
+            supports_multi_kv_head_dcp=getattr(
+                model, "supports_multi_kv_head_dcp", False
+            ),
             has_inner_state=has_inner_state(model),
             is_attention_free=is_attention_free(model),
             is_hybrid=is_hybrid(model),
@@ -1080,7 +1089,6 @@ class _ModelInfo:
                 if (config_cls := getattr(model, "speculator_config_class", None))
                 else None
             ),
-            may_use_target_embed=hasattr(model, "has_own_embed_tokens"),
         )
 
 

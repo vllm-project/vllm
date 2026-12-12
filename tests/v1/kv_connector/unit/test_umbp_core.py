@@ -9,6 +9,7 @@ import pytest
 import torch
 from transformers import PreTrainedConfig
 
+from tests.v1.core.utils import new_kv_cache_group
 from tests.v1.kv_connector.umbp_test_utils import (
     MemoryRuntime,
     _CancellableWorkerHandle,
@@ -29,10 +30,14 @@ from tests.v1.kv_connector.umbp_test_utils import (
 )
 from tests.v1.kv_connector.unit.utils import create_vllm_config, set_mtp_config
 from vllm import SamplingParams
-from vllm.config import KVTransferConfig
+from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_events import KVEventsConfig
+from vllm.distributed import parallel_state
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp import (
+    connector as umbp_connector,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.connector import (
     UMBPStoreConnector,
 )
@@ -72,19 +77,24 @@ from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
     get_request_block_hasher,
     init_none_hash,
 )
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheTensor,
     KVQuantMode,
+    SparseCacheRole,
 )
 from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
@@ -581,6 +591,274 @@ def test_scheduler_binds_when_ranks_share_a_report_key(monkeypatch):
     finally:
         scheduler.shutdown()
         worker.shutdown()
+
+
+@pytest.fixture
+def pp_collectives(monkeypatch) -> list[str]:
+    """Stub the PP node check; tests append their gather stub's calls too, so
+    the list records the collectives in call order."""
+    calls: list[str] = []
+    monkeypatch.setattr(
+        umbp_connector,
+        "_warn_if_pp_stages_span_nodes",
+        lambda: calls.append("node_check"),
+    )
+    return calls
+
+
+def test_gather_pp_stage_namespaces_uses_the_pp_cpu_group(monkeypatch):
+    pp_group = SimpleNamespace(cpu_group=object(), world_size=2)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: pp_group)
+
+    def all_gather_object(output, local, *, group):
+        assert group is pp_group.cpu_group
+        assert local == "stage1"
+        output[:] = ["stage0", "stage1"]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    gathered = umbp_connector._gather_pp_stage_namespaces(UMBPNamespace("stage1"))
+    assert gathered == ["stage0", "stage1"]
+
+
+def _pp_stage_kv_cache_config(layer: str) -> KVCacheConfig:
+    """KV cache config of one pipeline stage, which holds only its own layers."""
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=8, dtype=torch.float16
+    )
+    return KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=8192, layers=[layer], layer_stride=8192, block_stride=1024
+            )
+        ],
+        kv_cache_groups=[new_kv_cache_group([layer], spec)],
+    )
+
+
+def _handshake_report(connector: UMBPStoreConnector) -> UMBPHandshakeMetadata:
+    report = connector.get_handshake_metadata()
+    assert report is not None
+    return report
+
+
+def _pp_vllm_config(extra: dict, rank: int = 0) -> SimpleNamespace:
+    return _vllm_config(extra, rank=rank, pipeline_parallel_size=2, world_size=2)
+
+
+def test_standalone_pp_stages_share_one_namespace(monkeypatch, pp_collectives):
+    """Each PP stage derives a namespace from its own layers. Workers combine
+    them across the PP group, so every stage and the scheduler use one
+    namespace, while keys stay separated by the PP rank."""
+    runtime = MemoryRuntime()
+    monkeypatch.setitem(UMBPRuntimeFactory._builders, "standalone", lambda _: runtime)
+    extra = {"mode": "standalone"}
+    stage_configs = [_pp_stage_kv_cache_config(f"layer{i}") for i in range(2)]
+    stage_namespaces = [
+        UMBPNamespace.from_vllm_config(_pp_vllm_config(extra, rank), config).value
+        for rank, config in enumerate(stage_configs)
+    ]
+    assert stage_namespaces[0] != stage_namespaces[1]
+    gathered: list[str] = []
+
+    def gather(local: UMBPNamespace) -> list[str]:
+        gathered.append(local.value)
+        return stage_namespaces
+
+    monkeypatch.setattr(umbp_connector, "_gather_pp_stage_namespaces", gather)
+    workers = [
+        UMBPStoreConnector(_pp_vllm_config(extra, rank), KVConnectorRole.WORKER, config)
+        for rank, config in enumerate(stage_configs)
+    ]
+    scheduler = UMBPStoreConnector(
+        _pp_vllm_config(extra), KVConnectorRole.SCHEDULER, stage_configs[0]
+    )
+    try:
+        assert gathered == stage_namespaces
+        assert pp_collectives == ["node_check"] * 2
+        shared = UMBPNamespace.for_pipeline(stage_namespaces)
+        reports = {
+            (pp_rank, 0): _handshake_report(worker)
+            for pp_rank, worker in enumerate(workers)
+        }
+        assert {report.namespace for report in reports.values()} == {shared.value}
+
+        scheduler.set_xfer_handshake_metadata_pp_aware(reports)
+
+        assert scheduler.connector_scheduler is not None
+        codec = scheduler.connector_scheduler.codec
+        assert codec is not None
+        assert codec.namespace == shared
+        for pp_rank, worker in enumerate(workers):
+            assert worker.connector_worker is not None
+            worker_codec = worker.connector_worker.codec
+            assert worker_codec is not None
+            key = worker_codec.key(b"a")
+            assert f":pp{pp_rank}:" in key
+            assert key in codec.keys_for_topology(
+                b"a", scheduler.connector_scheduler.topology, [0]
+            )
+    finally:
+        scheduler.shutdown()
+        for worker in workers:
+            worker.shutdown()
+
+
+def test_pp_stage_without_a_cache_group_is_rejected(monkeypatch, pp_collectives):
+    """A PP stage may hold no layers of a global cache group (e.g. an indexer
+    group only on the last stage). UMBP assumes every stage holds every group,
+    so such a worker fails at startup rather than on its first save, after
+    joining the collectives the other stages wait in."""
+    runtime = MemoryRuntime()
+    monkeypatch.setitem(UMBPRuntimeFactory._builders, "standalone", lambda _: runtime)
+
+    def gather(local: UMBPNamespace) -> list[str]:
+        pp_collectives.append("gather")
+        return [local.value] * 2
+
+    monkeypatch.setattr(umbp_connector, "_gather_pp_stage_namespaces", gather)
+    config = _pp_stage_kv_cache_config("layer0")
+    config.kv_cache_groups.append(new_kv_cache_group([], _LAYER1_SPEC))
+    with pytest.raises(NotImplementedError, match=r"cache groups \[1\]"):
+        UMBPStoreConnector(
+            _pp_vllm_config({"mode": "standalone"}, rank=0),
+            KVConnectorRole.WORKER,
+            config,
+        )
+    assert pp_collectives == ["gather", "node_check"]
+
+
+def _pp_connector_config(rank: int, tp_size: int = 2) -> VllmConfig:
+    config = create_vllm_config(
+        kv_connector="UMBPStoreConnector",
+        kv_role="kv_both",
+        max_model_len=128,
+        kv_connector_extra_config={"mode": "standalone", "key_namespace": "pp"},
+    )
+    return VllmConfig(
+        model_config=config.model_config,
+        scheduler_config=config.scheduler_config,
+        cache_config=config.cache_config,
+        kv_transfer_config=config.kv_transfer_config,
+        device_config=config.device_config,
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp_size,
+            pipeline_parallel_size=2,
+            rank=rank,
+            distributed_executor_backend="mp",
+        ),
+    )
+
+
+@pytest.mark.parametrize("group_kind", ["mixed", "replicated", "noncacheable"])
+def test_pp_handshake_uses_global_cacheable_group_specs(
+    monkeypatch, pp_collectives, group_kind
+):
+    """Mixed groups keep every TP key; stage-local groups outside UMBP's
+    prefix objects affect neither startup nor the replication decision."""
+
+    class SharedMemoryRuntime(MemoryRuntime):
+        shares_pool_across_ranks = True
+
+    runtime = SharedMemoryRuntime()
+    monkeypatch.setitem(UMBPRuntimeFactory._builders, "standalone", lambda _: runtime)
+    all_replicated = group_kind == "replicated"
+    replicated = replace(_LAYER1_SPEC, max_tp_shards=1)
+    layer_configs = {
+        "layer0": FullAttentionManager.layer_config(
+            replicated if group_kind in ("mixed", "replicated") else _LAYER2_SPEC
+        ),
+        "layer1": FullAttentionManager.layer_config(
+            replicated if all_replicated else _LAYER2_SPEC
+        ),
+    }
+    global_groups = [KVCacheGroup.from_layers(layer_configs)]
+    stage_layers = [
+        {"layer0": layer_configs["layer0"]},
+        {"layer1": layer_configs["layer1"]},
+    ]
+    if group_kind == "noncacheable":
+        inactive = {"other_stage": CircularBufferManager.layer_config(replicated)}
+        global_groups.append(KVCacheGroup.from_layers(inactive))
+        stage_layers[1].update(inactive)
+    stage_configs = [
+        KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=_project_kv_cache_groups_to_worker(global_groups, layers),
+        )
+        for layers in stage_layers
+    ]
+    workers = []
+    scheduler = UMBPStoreConnector(
+        _pp_connector_config(0), KVConnectorRole.SCHEDULER, stage_configs[0]
+    )
+    try:
+        for rank in range(4):
+            workers.append(
+                UMBPStoreConnector(
+                    _pp_connector_config(rank),
+                    KVConnectorRole.WORKER,
+                    stage_configs[rank // 2],
+                )
+            )
+        scheduler.set_xfer_handshake_metadata_pp_aware(
+            {
+                (rank // 2, rank % 2): _handshake_report(worker)
+                for rank, worker in enumerate(workers)
+            }
+        )
+        assert all(
+            config.prefix_cacheable_group_ids == (0,) for config in stage_configs
+        )
+        assert scheduler.connector_scheduler is not None
+        codec = scheduler.connector_scheduler.codec
+        assert codec is not None
+        assert codec.replicated_groups == ({0} if all_replicated else set())
+        keys = codec.keys_for_topology(
+            b"block", RankTopology(tp_size=2, pp_size=2), [0]
+        )
+        assert len(set(keys)) == (2 if all_replicated else 4)
+        for rank, worker in enumerate(workers):
+            assert worker.connector_worker is not None
+            worker_codec = worker.connector_worker.codec
+            assert worker_codec is not None
+            assert worker_codec.key(b"block") in keys
+            assert worker_codec.stores_group(0) == (not all_replicated or rank % 2 == 0)
+    finally:
+        scheduler.shutdown()
+        for worker in workers:
+            worker.shutdown()
+
+
+def test_pp_load_async_override_reads_every_stages_specs():
+    """The scheduler's config is stage 0's projection; indexer layers held
+    only by a later stage must still force asynchronous loads."""
+    layer_configs = {
+        "layer0": FullAttentionManager.layer_config(_LAYER1_SPEC),
+        "layer1": FullAttentionManager.layer_config(
+            replace(_LAYER1_SPEC, cache_role=SparseCacheRole.INDEXER)
+        ),
+    }
+    stage0 = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=_project_kv_cache_groups_to_worker(
+            [KVCacheGroup.from_layers(layer_configs)],
+            {"layer0": layer_configs["layer0"]},
+        ),
+    )
+    assert stage0.kv_cache_groups[0].layer_names == ["layer0"]
+    scheduler = UMBPStoreConnectorScheduler(
+        _pp_vllm_config({"mode": "standalone", "load_async": False}),
+        stage0,
+        _SchedulerHandle({}),
+        BlockIdentityCodec(UMBPNamespace("pp-indexer")),
+    )
+    try:
+        assert scheduler.load_async
+    finally:
+        scheduler.close()
 
 
 def test_layout_planner_builds_scatter_gather_ranges():
