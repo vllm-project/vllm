@@ -88,7 +88,10 @@ def test_beam_conv_residual_norm(rows, width, query, group, taps, warps, dtype):
     torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CUDA or XPU required",
+)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     "batch,num_groups,group_size,block_size,taps",
@@ -109,10 +112,11 @@ def test_grouped_conv_triton_matches_reference(
     taps: int,
 ):
     torch.manual_seed(0)
+    device = current_platform.device_type
     rows = batch * block_size
-    hidden = torch.randn(rows, num_groups * group_size, device="cuda", dtype=dtype)
-    base = torch.randn(taps, num_groups * group_size, device="cuda", dtype=dtype)
-    projected = torch.randn(rows, 2, taps, num_groups, device="cuda", dtype=dtype)
+    hidden = torch.randn(rows, num_groups * group_size, device=device, dtype=dtype)
+    base = torch.randn(taps, num_groups * group_size, device=device, dtype=dtype)
+    projected = torch.randn(rows, 2, taps, num_groups, device=device, dtype=dtype)
     delta = projected[:, 1]
 
     actual = _grouped_conv(
@@ -288,7 +292,10 @@ def test_selector_edges_match_sequential_reference():
     torch.testing.assert_close(actual, expected)
 
 
-@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CUDA or XPU required",
+)
 @pytest.mark.parametrize(
     "batch,steps,top_k,rank",
     [(1, 1, 3, 5), (1, 15, 8, 128), (32, 15, 16, 256), (3, 5, 17, 65)],
@@ -301,17 +308,18 @@ def test_fused_score_edges_match_reference(
     """The GPU edge kernel keeps the reference's anchors and predecessor
     mapping, and returns FP32 scores whatever the unary dtype."""
     torch.manual_seed(1)
+    device = current_platform.device_type
     vocab = 257
-    predecessors = torch.randn(vocab, rank, device="cuda", dtype=torch.bfloat16)
+    predecessors = torch.randn(vocab, rank, device=device, dtype=torch.bfloat16)
     successors = torch.randn_like(predecessors)
-    candidates = torch.randint(vocab, (batch, steps, top_k), device="cuda")
-    unary = torch.randn(batch, steps, top_k, device="cuda", dtype=unary_dtype)
-    hidden = torch.randn(batch, steps, rank, device="cuda", dtype=torch.bfloat16)
+    candidates = torch.randint(vocab, (batch, steps, top_k), device=device)
+    unary = torch.randn(batch, steps, top_k, device=device, dtype=unary_dtype)
+    hidden = torch.randn(batch, steps, rank, device=device, dtype=torch.bfloat16)
     # Production anchors are a strided view of the query token buffer, and can
     # lie past the draft vocabulary.
-    anchors = torch.randint(2 * vocab, (batch * 8,), device="cuda", dtype=anchor_dtype)[
-        ::8
-    ]
+    anchors = torch.randint(
+        2 * vocab, (batch * 8,), device=device, dtype=anchor_dtype
+    )[::8]
     args = (predecessors, successors, candidates, unary, hidden, anchors, top_k)
     expected = _score_edges_reference(*args)
     actual = _score_edges(*args)
