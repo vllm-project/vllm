@@ -96,7 +96,31 @@ def retained_objects(
     num_blocks = kv_cache_config.num_blocks
     if vllm_config.kv_transfer_config is not None:
         num_blocks *= 2
-    return num_blocks * (block_size // hash_block_size), hash_block_size
+    num_tokens = num_blocks * block_size + _cpu_tier_tokens(
+        vllm_config, kv_cache_config
+    )
+    return num_tokens // hash_block_size, hash_block_size
+
+
+def _cpu_tier_tokens(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> int:
+    """Tokens the native CPU offload tier holds, so that rows outlast its KV."""
+    transfer = vllm_config.kv_transfer_config
+    if (
+        transfer is None
+        or transfer.kv_connector != "OffloadingConnector"
+        or transfer.kv_connector_extra_config.get("spec_name", "CPUOffloadingSpec")
+        != "CPUOffloadingSpec"
+    ):
+        return 0
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+    config = build_offloading_config(vllm_config, kv_cache_config)
+    spec = CPUOffloadingSpec(config)
+    tokens_per_block = max(group.tokens_per_block for group in config.groups)
+    return spec.num_chunks * spec.blocks_per_chunk * tokens_per_block
 
 
 def create_aux_output_scheduler_connector(

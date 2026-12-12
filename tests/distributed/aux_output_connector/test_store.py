@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.config import KVTransferConfig
 from vllm.distributed.aux_output_connector import connector as connector_module
 from vllm.distributed.aux_output_connector import store as store_module
 from vllm.distributed.aux_output_connector.connector import (
@@ -2050,7 +2051,16 @@ def _finish_empty_request(connector: InlineAuxOutputSchedulerConnector):
 
 @pytest.mark.parametrize(
     "max_bytes,kv_transfer_config,expected",
-    [(None, None, 6), (None, object(), 12), (400, object(), 5), (1, None, 1)],
+    [
+        (None, None, 6),
+        (
+            None,
+            KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_both"),
+            12,
+        ),
+        (400, object(), 5),
+        (1, None, 1),
+    ],
     ids=["kv-cache", "kv-connector", "max-bytes", "max-bytes-floor"],
 )
 def test_retained_objects_follow_max_bytes(
