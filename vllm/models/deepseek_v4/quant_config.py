@@ -18,7 +18,6 @@ from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    is_layer_skipped,
     kMxfp8Dynamic,
 )
 
@@ -211,11 +210,7 @@ class DeepseekV4FP8Config(Fp8Config):
 
     def get_quant_method(self, layer, prefix):
         if isinstance(layer, RoutedExperts):
-            if is_layer_skipped(
-                prefix=prefix,
-                ignored_layers=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-            ):
+            if self.is_ignored(prefix):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             if self.expert_dtype == "fp4":
                 if self.moe_quant_algo == "NVFP4":
