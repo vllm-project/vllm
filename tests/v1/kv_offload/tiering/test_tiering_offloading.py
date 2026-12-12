@@ -466,6 +466,31 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         return stats
 
 
+@pytest.mark.parametrize("value", [-1, 1.5, True, "4"])
+def test_invalid_load_window(value):
+    config = make_offloading_config(extra_config={"load_window_chunks": value})
+    with pytest.raises(ValueError, match="load_window_chunks"):
+        TieringOffloadingSpec(config)
+
+
+def test_staged_load_requires_space_for_one_chunk():
+    config = make_offloading_config(
+        cpu_bytes_to_use=1,
+        worker_kv_bytes_per_block=4096,
+        extra_config={"load_window_chunks": 4},
+    )
+    with pytest.raises(ValueError, match="at least one"):
+        TieringOffloadingSpec(config)
+
+
+def test_staged_load_requires_async():
+    config = make_offloading_config(
+        extra_config={"load_window_chunks": 4, "sync_load_budget_bytes": 64}
+    )
+    with pytest.raises(ValueError, match="sync_load_budget_bytes"):
+        TieringOffloadingSpec(config)
+
+
 def test_tier_requiring_pinned_memory_keeps_synchronous_setup():
     from vllm.platforms import current_platform
 

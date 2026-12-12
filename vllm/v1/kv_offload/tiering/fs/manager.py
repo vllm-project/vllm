@@ -191,6 +191,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 tier_type,
             )
 
+        self.load_window_parallelism = max(1, n_read_threads)
         self._pool = DualQueueThreadPool(
             n_read_threads,
             n_write_threads,

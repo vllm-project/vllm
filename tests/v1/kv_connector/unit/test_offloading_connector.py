@@ -843,6 +843,48 @@ def _num_fs_tier_files(root_dir) -> int:
     return sum(1 for _ in root_dir.rglob("*.bin"))
 
 
+def test_fs_load_larger_than_cpu_tier(vllm_runner, tmp_path):
+    """A full FS hit must survive several reuses of the same host slots."""
+    prefix = list(range(100, 100 + 12 * 64))
+    prompt = TokensPrompt(prompt_token_ids=prefix + [7])
+    sampling = SamplingParams(temperature=0, max_tokens=4)
+
+    def engine(host_mib):
+        return vllm_runner(
+            "facebook/opt-125m",
+            enforce_eager=True,
+            gpu_memory_utilization=0.2,
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "spec_name": "TieringOffloadingSpec",
+                    "cpu_bytes_to_use": host_mib << 20,
+                    "block_size": 64,
+                    "load_window_chunks": 2,
+                    "secondary_tiers": [{"type": "fs", "root_dir": str(tmp_path)}],
+                },
+            ),
+        )
+
+    with engine(64) as writer:
+        writer.llm.generate(prompt, sampling, use_tqdm=False)
+        _poll_until(
+            lambda: _num_fs_tier_files(tmp_path) >= 12,
+            timeout_s=30,
+            what="the complete prefix to reach disk",
+        )
+        assert writer.llm.reset_prefix_cache()
+        reference = writer.llm.generate(prompt, sampling, use_tqdm=False)[0]
+        assert reference.num_cached_tokens == len(prefix)
+
+    # OPT-125M uses 2.25 MiB per 64-token chunk. Only three fit.
+    with engine(8) as reader:
+        restored = reader.llm.generate(prompt, sampling, use_tqdm=False)[0]
+        assert restored.num_cached_tokens == len(prefix)
+        assert restored.outputs[0].token_ids == reference.outputs[0].token_ids
+
+
 def test_tiering_cache_reset_resumes_promotions_on_idle_engine(
     tmp_path, monkeypatch
 ) -> None:
