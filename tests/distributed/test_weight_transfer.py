@@ -10,6 +10,7 @@ import builtins
 import dataclasses
 import importlib
 import importlib.util
+import json
 import math
 import pickle
 import runpy
@@ -29,6 +30,8 @@ import torch
 from huggingface_hub import save_torch_state_dict
 from torch.multiprocessing.reductions import reduce_tensor
 
+from vllm.config import VllmConfig
+from vllm.config.device import DeviceConfig
 from vllm.config.load import LoadConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.weight_transfer import WeightTransferConfig
@@ -50,6 +53,7 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
 )
+from vllm.distributed.weight_transfer.clients import _json_safe_update_info
 from vllm.distributed.weight_transfer.ipc_engine import (
     IPCTrainerInitInfo,
     IPCTrainerWeightTransferEngine,
@@ -71,6 +75,7 @@ from vllm.distributed.weight_transfer.nccl_engine import (
 from vllm.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     DEFAULT_PACKED_NUM_BUFFERS,
+    PackedIpcConsumer,
 )
 from vllm.distributed.weight_transfer.sparse_disk_engine import (
     SparseDiskTrainerInitInfo,
@@ -1713,6 +1718,270 @@ def test_sparse_disk_bad_file_is_refused_before_any_write_cpu(
     assert _bits(server.model) == expected
 
 
+# --- Unit Tests: Typed CUDA IPC Handles ---
+
+
+@pytest.fixture
+def cuda_ipc_wire_handle():
+    return {
+        "tensor_size": [16],
+        "tensor_stride": [1],
+        "tensor_offset": 0,
+        "dtype": "uint8",
+        "storage_device": 0,
+        "storage_handle": base64.b64encode(b"s" * 64).decode("ascii"),
+        "storage_size_bytes": 16,
+        "storage_offset_bytes": 0,
+        "requires_grad": False,
+        "ref_counter_handle": base64.b64encode(b"/torch_ref_counter").decode("ascii"),
+        "ref_counter_offset": 0,
+        "event_handle": None,
+        "event_sync_required": False,
+    }
+
+
+@pytest.fixture
+def disable_ipc_pickle(monkeypatch):
+    def unexpected_pickle(*args, **kwargs):
+        pytest.fail(f"Typed CUDA IPC must not use pickle: {args!r}, {kwargs!r}")
+
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "0")
+    monkeypatch.setattr(pickle, "dumps", unexpected_pickle)
+    monkeypatch.setattr(pickle, "loads", unexpected_pickle)
+
+
+@pytest.mark.parametrize(
+    "event_handle", [None, b"", b"e" * 64], ids=["null-event", "empty-event", "event"]
+)
+def test_cuda_ipc_handle_dict_and_json_round_trip(
+    monkeypatch, cuda_ipc_wire_handle, disable_ipc_pickle, event_handle
+):
+    from vllm.distributed.weight_transfer import packed_tensor
+    from vllm.distributed.weight_transfer.ipc_engine import CudaIpcHandle
+
+    size, stride = torch.Size([2, 2]), (1, 4)
+    reduce_args = (
+        torch.Tensor,
+        size,
+        stride,
+        3,
+        torch.storage.TypedStorage,
+        torch.float32,
+        1,
+        b"s" * 64,
+        64,
+        128,
+        True,
+        b"/torch_ref_counter",
+        5,
+        event_handle,
+        bool(event_handle),
+    )
+    wire = cuda_ipc_wire_handle | {
+        "tensor_size": list(size),
+        "tensor_stride": list(stride),
+        "tensor_offset": 3,
+        "dtype": "float32",
+        "storage_device": 1,
+        "storage_size_bytes": 64,
+        "storage_offset_bytes": 128,
+        "requires_grad": True,
+        "ref_counter_offset": 5,
+        "event_handle": (
+            base64.b64encode(event_handle).decode("ascii")
+            if event_handle is not None
+            else None
+        ),
+        "event_sync_required": bool(event_handle),
+    }
+    handle = CudaIpcHandle.from_reduce_args(reduce_args)
+    assert handle.to_dict() == wire
+    assert CudaIpcHandle.from_dict(wire) == handle
+    restored = CudaIpcHandle.from_dict(json.loads(json.dumps(wire)))
+    assert restored == handle
+
+    rebuilt = torch.ones(size, requires_grad=True)
+
+    def rebuild(*args):
+        assert args == (
+            *reduce_args[:6],
+            2,
+            *reduce_args[7:13],
+            event_handle if event_handle is not None else b"",
+            bool(event_handle),
+        )
+        return rebuilt
+
+    monkeypatch.setattr(packed_tensor, "rebuild_cuda_tensor", rebuild)
+    assert restored.to_tensor(2) is rebuilt
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("dtype", "not-a-dtype"),
+        ("storage_handle", "bad!base64"),
+        ("tensor_offset", True),
+        ("event_sync_required", 1),
+    ],
+)
+def test_cuda_ipc_handle_rejects_invalid_values(cuda_ipc_wire_handle, field, value):
+    from vllm.distributed.weight_transfer.ipc_engine import CudaIpcHandle
+
+    with pytest.raises((TypeError, ValueError), match=field):
+        CudaIpcHandle.from_dict(cuda_ipc_wire_handle | {field: value})
+
+
+def test_cuda_ipc_handle_requires_exact_keys(cuda_ipc_wire_handle):
+    from vllm.distributed.weight_transfer.ipc_engine import CudaIpcHandle
+
+    with pytest.raises(ValueError, match="unexpected"):
+        CudaIpcHandle.from_dict(cuda_ipc_wire_handle | {"unexpected": 1})
+    del cuda_ipc_wire_handle["event_handle"]
+    with pytest.raises(ValueError, match="event_handle"):
+        CudaIpcHandle.from_dict(cuda_ipc_wire_handle)
+
+
+def test_cuda_ipc_handle_rejects_cpu_reducer():
+    from vllm.distributed.weight_transfer.ipc_engine import CudaIpcHandle
+
+    with pytest.raises(TypeError, match="rebuild_cuda_tensor"):
+        CudaIpcHandle.from_tensor(torch.ones(1, device="cpu"))
+
+
+def test_cuda_ipc_handle_round_trips_empty_storage(monkeypatch, cuda_ipc_wire_handle):
+    from vllm.distributed.weight_transfer import packed_tensor
+    from vllm.distributed.weight_transfer.ipc_engine import CudaIpcHandle
+
+    reduce_args = (
+        torch.Tensor,
+        torch.Size([0]),
+        (1,),
+        0,
+        torch.storage.TypedStorage,
+        torch.uint8,
+        0,
+        None,
+        0,
+        0,
+        False,
+        None,
+        0,
+        None,
+        None,
+    )
+    wire = cuda_ipc_wire_handle | {
+        "tensor_size": [0],
+        "storage_handle": "",
+        "storage_size_bytes": 0,
+        "ref_counter_handle": "",
+    }
+    assert CudaIpcHandle.from_reduce_args(reduce_args).to_dict() == wire
+
+    empty = torch.empty(0, dtype=torch.uint8)
+
+    def rebuild(*args):
+        assert args[7] is None
+        assert args[11] is None
+        assert args[13] is None
+        return empty
+
+    monkeypatch.setattr(packed_tensor, "rebuild_cuda_tensor", rebuild)
+    assert CudaIpcHandle.from_dict(wire).to_tensor(0) is empty
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["unpacked", "packed"])
+def test_json_safe_update_info_passes_through_typed_ipc_handles(
+    cuda_ipc_wire_handle, disable_ipc_pickle, packed
+):
+    handle_map = {"gpu": cuda_ipc_wire_handle}
+    update_info = {"ipc_handles": handle_map if packed else [handle_map]}
+    assert _json_safe_update_info(update_info) is update_info
+    assert json.loads(json.dumps(update_info)) == update_info
+
+
+def test_ipc_engine_receives_typed_handles(
+    monkeypatch, cuda_ipc_wire_handle, disable_ipc_pickle
+):
+    from vllm.distributed.weight_transfer import packed_tensor
+
+    expected = torch.arange(16, dtype=torch.uint8)
+
+    def get_device_properties(index):
+        assert index == 2
+        return SimpleNamespace(uuid="gpu")
+
+    def rebuild(*args):
+        assert args[6] == 2
+        assert args[7] == b"s" * 64
+        return expected
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("weight", torch.zeros_like(expected))
+
+        def load_weights(self, weights):
+            for name, tensor in weights:
+                self.get_buffer(name).copy_(tensor)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", get_device_properties)
+    monkeypatch.setattr(packed_tensor, "rebuild_cuda_tensor", rebuild)
+    model = Model()
+    engine = IPCWeightTransferEngine(
+        WeightTransferConfig(backend="ipc"),
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        torch.device("cuda:2"),
+        model,
+    )
+    engine.init_transfer_engine(IPCWeightTransferInitInfo())
+    update = engine.parse_update_info(
+        {
+            "names": ["weight"],
+            "dtype_names": ["uint8"],
+            "shapes": [[16]],
+            "ipc_handles": [{"gpu": cuda_ipc_wire_handle}],
+        }
+    )
+    engine.receive_weights(update)
+    torch.testing.assert_close(model.weight, expected)
+
+
+def test_packed_ipc_consumer_receives_typed_handle(
+    monkeypatch, cuda_ipc_wire_handle, disable_ipc_pickle
+):
+    from vllm.distributed.weight_transfer import packed_tensor
+
+    expected = torch.arange(4, dtype=torch.float32)
+
+    def rebuild(*args):
+        assert args[6] == 2
+        assert args[7] == b"s" * 64
+        return expected.view(torch.uint8)
+
+    monkeypatch.setattr(packed_tensor, "rebuild_cuda_tensor", rebuild)
+    update = IPCWeightTransferUpdateInfo(
+        names=["weight"],
+        dtype_names=["float32"],
+        shapes=[[4]],
+        ipc_handles={"gpu": cuda_ipc_wire_handle},
+        chunk_capacity=16,
+        last=True,
+    )
+    consumer = PackedIpcConsumer(device_index=2, gpu_uuid="gpu")
+    ((name, weight),) = consumer.receive(
+        ipc_handle=update.ipc_handles,
+        names=update.names,
+        dtype_names=update.dtype_names,
+        shapes=update.shapes,
+        chunk_capacity=update.chunk_capacity,
+        last=update.last,
+    )
+    consumer.close()
+    assert name == "weight"
+    torch.testing.assert_close(weight, expected)
+
+
 # --- Unit Tests: IPCWeightTransferUpdateInfo Validation ---
 
 
@@ -1814,13 +2083,22 @@ class TestIPCWeightTransferUpdateInfoValidation:
 
     def test_pickled_requires_insecure_serialization_flag(self, monkeypatch):
         monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "0")
+        pickled = base64.b64encode(pickle.dumps([])).decode("utf-8")
+
+        def unexpected_load(*args, **kwargs):
+            pytest.fail(
+                f"Legacy IPC pickle must be rejected before deserialization: "
+                f"{args!r}, {kwargs!r}"
+            )
+
+        monkeypatch.setattr(pickle, "loads", unexpected_load)
 
         with pytest.raises(ValueError, match="VLLM_ALLOW_INSECURE_SERIALIZATION=1"):
             IPCWeightTransferUpdateInfo(
                 names=[],
                 dtype_names=[],
                 shapes=[],
-                ipc_handles_pickled=base64.b64encode(pickle.dumps([])).decode("utf-8"),
+                ipc_handles_pickled=pickled,
             )
 
     def test_both_handles_and_pickled_raises(self):
@@ -1992,7 +2270,9 @@ def get_physical_gpu_id(device_index: int = 0) -> str:
 class TrainerActor:
     """Trainer actor that creates and holds CUDA IPC handles."""
 
-    def __init__(self, tensor_shape: list[int], tensor_dtype: str):
+    def __init__(
+        self, tensor_shape: list[int], tensor_dtype: str, typed_handle: bool = False
+    ):
         device = _set_ray_assigned_device()
 
         # Create tensor on GPU and keep it alive
@@ -2000,13 +2280,18 @@ class TrainerActor:
         self.tensor = torch.ones(tensor_shape, dtype=dtype, device=device)
         self.tensor.fill_(42.0)  # Fill with 42 to verify correct transfer
 
-        _, ipc_args = reduce_tensor(self.tensor)
+        if typed_handle:
+            from vllm.distributed.weight_transfer.ipc_engine import CudaIpcHandle
+
+            ipc_handle = CudaIpcHandle.from_tensor(self.tensor).to_dict()
+        else:
+            _, ipc_handle = reduce_tensor(self.tensor)
         gpu_uuid = get_physical_gpu_id(device.index)
 
         torch.accelerator.synchronize()
 
         self.ipc_handle_dict = {
-            "ipc_handle": ipc_args,
+            "ipc_handle": ipc_handle,
             "gpu_uuid": gpu_uuid,
             "shape": tensor_shape,
             "dtype": tensor_dtype,
@@ -2026,9 +2311,11 @@ def inference_receive_ipc_tensor(
     import contextlib
     import os
 
-    # Worker-side: ipc_handles_pickled is deserialized via pickle.
+    # Only the legacy HTTP representation needs pickle deserialization.
     if mode == "http":
         os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
+    elif mode in ("typed_http", "typed_ray"):
+        os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "0"
 
     from unittest.mock import MagicMock
 
@@ -2078,7 +2365,7 @@ def inference_receive_ipc_tensor(
 
     ipc_handles = [{ipc_handle_dict["gpu_uuid"]: ipc_handle_dict["ipc_handle"]}]
 
-    if mode == "ray":
+    if mode in ("ray", "typed_http", "typed_ray"):
         update_dict: dict = {
             "names": ["test.weight"],
             "dtype_names": [ipc_handle_dict["dtype"]],
@@ -2095,6 +2382,13 @@ def inference_receive_ipc_tensor(
         }
     else:
         raise ValueError(f"Unknown mode: {mode}")
+
+    if mode == "typed_http":
+        update_dict = json.loads(json.dumps(_json_safe_update_info(update_dict)))
+    elif mode == "typed_ray":
+        from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
+
+        update_dict = MsgpackDecoder().decode(MsgpackEncoder().encode(update_dict))
 
     update_info = engine.parse_update_info(update_dict)
     engine.receive_weights(update_info)
@@ -2126,15 +2420,18 @@ def inference_receive_ipc_tensor(
     torch.accelerator.device_count() < 1,
     reason="Need at least 1 GPU to run IPC weight transfer test.",
 )
-@pytest.mark.parametrize("mode", ["ray", "http"])
-def test_ipc_weight_transfer_between_processes(mode: str):
+@pytest.mark.parametrize("mode", ["ray", "http", "typed_ray", "typed_http"])
+def test_ipc_weight_transfer_between_processes(
+    mode: str, request: pytest.FixtureRequest
+):
     """Test IPC weight transfer from trainer to inference process using Ray."""
-    from ray.util.placement_group import placement_group
+    from ray.util.placement_group import placement_group, remove_placement_group
     from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
     _init_ray_for_weight_transfer()
 
     pg = placement_group([{"GPU": 1, "CPU": 2}])
+    request.addfinalizer(lambda: remove_placement_group(pg))
     ray.get(pg.ready())
 
     scheduling_strategy = PlacementGroupSchedulingStrategy(
@@ -2147,7 +2444,7 @@ def test_ipc_weight_transfer_between_processes(mode: str):
 
     trainer_actor = TrainerActor.options(  # type: ignore[attr-defined]
         scheduling_strategy=scheduling_strategy
-    ).remote(tensor_shape, tensor_dtype)
+    ).remote(tensor_shape, tensor_dtype, mode in ("typed_http", "typed_ray"))
 
     ipc_handle_dict = ray.get(trainer_actor.get_ipc_handle_dict.remote())
 
@@ -2352,6 +2649,14 @@ class TestTrainerClients:
         assert pickle.loads(base64.b64decode(sent["ipc_handles_pickled"])) == [
             {"gpu": ("args",)}
         ]
+
+        monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        with pytest.warns(DeprecationWarning, match="ipc_handles_pickled"):
+            update = IPCWeightTransferUpdateInfo(
+                **sent, dtype_names=["float32"], shapes=[[1]]
+            )
+        assert update.ipc_handles == [{"gpu": ("args",)}]
+        assert update.ipc_handles_pickled is None
 
         client.update_weights([{"ipc_handles": {"gpu": ("args",)}}, {"names": []}])
         sent = captured["json"]["update_info"]
@@ -2648,6 +2953,7 @@ def test_ipc_trainer_send_weights_drives_client_in_order():
     assert client.last_update_info["names"] == ["w"]
     assert client.last_update_info["shapes"] == [[4]]
     assert "packed" not in client.last_update_info
+    assert json.loads(json.dumps(client.last_update_info)) == client.last_update_info
 
 
 def test_ipc_trainer_init_ships_packed_to_worker():
