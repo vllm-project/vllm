@@ -673,8 +673,17 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 quant_dtype=current_platform.fp8_dtype(),
             )
         elif (
-            # Only benchmarked on ROCm.
-            current_platform.is_rocm()
+            # On CUDA the fused kernel only wins under EP, where it skips remote rows.
+            # On sm_89 Triton casts fp32 to FP8 through fp16, which cannot match the
+            # unfused path.
+            (
+                current_platform.is_rocm()
+                or (
+                    current_platform.is_cuda()
+                    and current_platform.has_device_capability(90)
+                    and skip_invalid
+                )
+            )
             and activation == MoEActivation.SILU
             and self.activation_config.clamp_limit is None
             and self.quant_config.use_fp8_w8a8
