@@ -614,7 +614,7 @@ class ServingTokens(GenerateBaseServing):
             mm_placeholders = rebuild_mm_placeholders(features.mm_placeholders)
 
             # Deserialize full tensor data and optional metadata-only data.
-            # `null` entries fall back to `kwargs_data` or the cache.
+            # `null` references fall back to inline data or metadata.
             references = [
                 ref
                 for refs in (features.kwargs_refs or {}).values()
@@ -657,6 +657,13 @@ class ServingTokens(GenerateBaseServing):
                     raise e
             else:
                 mm_kwargs = mm_kwargs_from_features(features)
+
+            if any(item is None for items in mm_kwargs.values() for item in items):
+                raise VLLMValidationError(
+                    "Multimodal features require payload data or metadata. "
+                    "Render with mm_payload='tensors' to include the payload.",
+                    parameter="features",
+                )
 
             kwargs_data = features.kwargs_data or {}
             kwargs_refs = features.kwargs_refs or {}
