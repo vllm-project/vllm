@@ -363,7 +363,9 @@ class BenchmarkRun:
         port: int,
         max_seconds: int,
         fs_options: FsOptions | None = None,
+        sync_load_budget_bytes: int | None = None,
     ) -> None:
+        self.sync_load_budget_bytes = sync_load_budget_bytes
         self.fs_options = fs_options
         self.spec = spec
         self.port = port
@@ -434,6 +436,8 @@ class BenchmarkRun:
             "eviction_policy": "lru",
             "block_size": self.spec.offload_block_size,
         }
+        if self.sync_load_budget_bytes is not None:
+            extra["sync_load_budget_bytes"] = self.sync_load_budget_bytes
         if self.mode == "fs":
             assert self.fs_options is not None
             extra["secondary_tiers"] = [self.fs_options.tier_config()]
@@ -457,7 +461,9 @@ class BenchmarkSession:
         port: int,
         max_seconds: int,
         fs_options: FsOptions | None = None,
+        sync_load_budget_bytes: int | None = None,
     ) -> None:
+        self.sync_load_budget_bytes = sync_load_budget_bytes
         self.fs_options = fs_options
         self.specs = specs
         self.port = port
@@ -489,6 +495,7 @@ class BenchmarkSession:
                     self.port,
                     self.max_seconds,
                     self.fs_options,
+                    self.sync_load_budget_bytes,
                 ).execute()
             except Exception as exc:
                 self.results.append(
@@ -521,9 +528,10 @@ class BenchmarkSession:
         tmp_path.replace(csv_path)
 
     def _checkpoint(self) -> None:
-        (self.session_dir / "results.json").write_text(
-            json.dumps({"mode": self.mode, "results": self.results}, indent=2)
-        )
+        data = {"mode": self.mode, "results": self.results}
+        if self.sync_load_budget_bytes is not None:
+            data["sync_load_budget_bytes"] = self.sync_load_budget_bytes
+        (self.session_dir / "results.json").write_text(json.dumps(data, indent=2))
         self._write_table()
 
 
@@ -604,6 +612,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="fs",
         help="tier configuration (default: %(default)s)",
     )
+    parser.add_argument(
+        "--sync-load-budget-bytes",
+        type=int,
+        help="per-GPU byte budget per step for same-step KV loads in cpu or fs "
+        "mode (0 disables, omitted uses the connector default)",
+    )
     add_fs_args(parser)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -671,6 +685,11 @@ def build_parser() -> argparse.ArgumentParser:
 def _main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    if args.sync_load_budget_bytes is not None:
+        if args.command not in ("bench", "bench-scenario", "run") or args.mode == "gpu":
+            parser.error("--sync-load-budget-bytes requires a cpu or fs benchmark")
+        if args.sync_load_budget_bytes < 0:
+            parser.error("--sync-load-budget-bytes must be non-negative")
 
     by_name = {sc.name: sc for sc in SCENARIOS}
     if args.command == "list":
@@ -734,7 +753,14 @@ def _main() -> None:
     except (RuntimeError, subprocess.CalledProcessError) as e:
         sys.exit(f"Preflight failed: {e}")
 
-    BenchmarkSession(args.mode, specs, args.port, args.bench_seconds, fs_options).run()
+    BenchmarkSession(
+        args.mode,
+        specs,
+        args.port,
+        args.bench_seconds,
+        fs_options,
+        sync_load_budget_bytes=args.sync_load_budget_bytes,
+    ).run()
 
 
 if __name__ == "__main__":

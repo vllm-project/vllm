@@ -631,9 +631,10 @@ def compare(
     *,
     with_vllm_metrics: bool = False,
 ) -> None:
-    def load(d: Path) -> tuple[str, dict]:
+    def load(d: Path) -> tuple[dict, dict]:
         data = json.loads((d / "results.json").read_text())
-        return data["mode"], {r["name"]: r for r in data["results"]}
+        runs = {r["name"]: r for r in data["results"]}
+        return data, runs
 
     def counters(run: dict) -> dict:
         return {
@@ -651,17 +652,36 @@ def compare(
                 return f"{value / scale:.2f}{suffix}"
         return f"{value:.2f}"
 
-    mode_a, a = load(session_a)
-    mode_b, b = load(session_b)
+    data_a, a = load(session_a)
+    data_b, b = load(session_b)
     names = sorted(a.keys() & b.keys())
-    print(f"A = {session_a.name}")
-    print(f"  Mode: {mode_a}")
-    print(f"  Scenarios: {', '.join(sorted(a)) or 'None'}")
-    print(f"B = {session_b.name}")
-    print(f"  Mode: {mode_b}")
-    print(f"  Scenarios: {', '.join(sorted(b)) or 'None'}")
+    show_budget = (
+        "sync_load_budget_bytes" in data_a or "sync_load_budget_bytes" in data_b
+    )
+    sessions = (("A", session_a, data_a, a), ("B", session_b, data_b, b))
+    for label, session, data, runs in sessions:
+        print(f"{label} = {session.name}")
+        print(f"  Mode: {data['mode']}")
+        if show_budget:
+            budget = data.get("sync_load_budget_bytes", "unspecified")
+            print(f"  sync_load_budget_bytes: {budget}")
+        print(f"  Scenarios: {', '.join(sorted(runs)) or 'None'}")
     for name in names:
         print(f"\n{name}")
+        if show_budget:
+            for label, _, data, runs in sessions:
+                if data["mode"] == "gpu":
+                    continue
+                run = runs[name]
+                loads = [
+                    c["delta"]
+                    for c in run.get("vllm_metrics", {}).get("counters", [])
+                    if c["name"] == "vllm:kv_offload_load_bytes_total"
+                ]
+                total = f"{sum(loads):,.0f}" if loads else "unavailable"
+                print(
+                    f"  {label}: {run.get('status', 'unknown')}, KV load bytes: {total}"
+                )
         print(f"{'source':<8}  {'A':>14}  {'B':>14}  {'change':>9}  metric")
         for metric in METRICS:
             va, vb = a[name].get(metric), b[name].get(metric)
