@@ -297,8 +297,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 request.request_id,
                 self._kv_lease_duration,
             )
-            self._reqs_need_send[request.request_id] = (
-                time.perf_counter() + self._kv_lease_duration
+            self._defer_block_free(
+                request.request_id, self._kv_lease_duration, is_prefill=True
             )
 
             block_ids = self.get_exchange_clipped_blocks(block_ids)

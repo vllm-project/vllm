@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 import ray
 import torch
-from transformers import DeepseekV2Config
+from transformers import DeepseekV2Config, OPTConfig
 
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import new_kv_cache_group, uniform_spec
@@ -2157,7 +2157,7 @@ def test_kv_connector_stats_failure_grouping():
 def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
     """vllm:nixl_num_failed_transfers counts handshake and notification
     failures too, while vllm:nixl_num_kv_expired_reqs stays a separate
-    counter."""
+    counter. Scheduler pin durations can be exported in the same sample."""
     from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
@@ -2198,6 +2198,10 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
     stats.record_kv_expired_req()
     stats.record_notification_after_expiry()
     stats.record_declined_expired_read()
+    scheduler_stats = NixlKVConnectorStats()
+    scheduler_stats.record_prefill_pin_duration(0.125)
+    scheduler_stats.record_prefill_pin_duration(30.0)
+    stats.aggregate(scheduler_stats)
     prom.observe(stats.data, engine_idx=0)
 
     def counter_value(name: str) -> float:
@@ -2211,6 +2215,45 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
     assert counter_value("vllm:nixl_num_kv_expired_reqs_total") == 1.0
     assert counter_value("vllm:nixl_num_notifications_after_expiry_total") == 1.0
     assert counter_value("vllm:nixl_num_declined_expired_reads_total") == 1.0
+
+    assert counter_value("vllm:nixl_prefill_pin_duration_seconds_count") == 2
+    assert counter_value("vllm:nixl_prefill_pin_duration_seconds_sum") == 30.125
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
+def test_prefill_pin_duration_on_release(tmp_path, connector_cls):
+    """Finished requests are counted exactly once, when their KV is released."""
+    OPTConfig().save_pretrained(tmp_path)
+    config = create_vllm_config(
+        model=str(tmp_path), kv_connector=connector_cls.__name__, kv_role="kv_producer"
+    )
+    connector = connector_cls(
+        config, KVConnectorRole.SCHEDULER, make_kv_cache_config(block_size=16)
+    )
+    request = create_request(do_remote_decode=True)
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["transfer_id"] = "prefill-transfer"
+    before_pin = time.perf_counter()
+    delayed, _ = connector.request_finished_all_groups(request, ([1],))
+    after_pin = time.perf_counter()
+    assert delayed
+    assert connector.get_kv_connector_stats() is None
+
+    before_release = time.perf_counter()
+    completion = KVConnectorOutput(finished_sending={request.request_id, "unrelated"})
+    connector.update_connector_output(completion)
+    after_release = time.perf_counter()
+    stats = connector.get_kv_connector_stats()
+    assert isinstance(stats, NixlKVConnectorStats)
+    assert not stats.is_empty()
+    assert stats.num_successful_transfers == 0
+    (duration,) = stats.data["prefill_pin_duration"]
+    assert before_release - after_pin <= duration <= after_release - before_pin
+
+    connector.update_connector_output(completion)
+    assert connector.get_kv_connector_stats() is None
 
 
 @patch(
