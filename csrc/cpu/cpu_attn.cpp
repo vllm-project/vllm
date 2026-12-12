@@ -44,7 +44,7 @@ torch::Tensor get_scheduler_metadata(
     const int64_t window_size, const std::string& isa_hint,
     const bool enable_kv_split,
     const std::optional<torch::Tensor>& dynamic_causal,
-    const std::string& kv_cache_dtype) {
+    const std::string& kv_cache_dtype, const bool fixed_kv_splits) {
   cpu_attention::ISA isa;
   if (isa_hint == "amx") {
     isa = cpu_attention::ISA::AMX;
@@ -78,6 +78,7 @@ torch::Tensor get_scheduler_metadata(
   input.causal = causal;
   input.isa = isa;
   input.enable_kv_split = enable_kv_split;
+  input.fixed_kv_splits = fixed_kv_splits;
   input.dynamic_causal = dynamic_causal.has_value()
                              ? dynamic_causal->data_ptr<int32_t>()
                              : nullptr;
