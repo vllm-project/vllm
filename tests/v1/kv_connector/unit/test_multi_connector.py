@@ -170,6 +170,12 @@ class MockDivergentHMAConnector(MockHMAConnector):
     _supports_divergent_local_hybrid_hits = True
 
 
+class MockCheckpointConnector(MockConnector):
+    @classmethod
+    def supports_checkpoint(cls, vllm_config) -> bool:
+        return True
+
+
 @dataclass
 class HandshakeTestMetadata(KVConnectorHandshakeMetadata):
     agent: str
@@ -216,6 +222,9 @@ KVConnectorFactory.register_connector(
     "MockDivergentHMAConnector",
     __name__,
     MockDivergentHMAConnector.__name__,
+)
+KVConnectorFactory.register_connector(
+    "MockCheckpointConnector", __name__, MockCheckpointConnector.__name__
 )
 
 
@@ -1140,10 +1149,6 @@ def test_multi_connector_overrides_all_base_methods():
         "role",
         "has_connector_metadata",
         "get_kv_connector_kv_cache_events",
-        # MultiConnector does not support process checkpoints yet.
-        "supports_checkpoint",
-        "checkpoint_prepare",
-        "checkpoint_restore",
     }
 
     base_members = {
@@ -1513,6 +1518,75 @@ def test_transfer_polling_needs_every_child():
     assert multi.supports_transfer_polling is False
     second.supports_transfer_polling = True
     assert multi.supports_transfer_polling is True
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("children", "expected"),
+    [
+        (["MockCheckpointConnector", "MockCheckpointConnector"], True),
+        (["MockCheckpointConnector", "MockConnector"], False),
+    ],
+)
+def test_checkpoint_support_needs_every_child(children, expected):
+    multi = _make_multi_connector(children)
+    assert MultiConnector.supports_checkpoint(multi._vllm_config) is expected
+
+
+@pytest.mark.cpu_test
+def test_checkpoint_hooks_order_and_restored_engine_id():
+    children = [
+        {"kv_connector": "MockCheckpointConnector", "kv_role": "kv_both"},
+        {
+            "kv_connector": "MockCheckpointConnector",
+            "kv_role": "kv_both",
+            "engine_id": "child-engine",
+        },
+    ]
+    vllm_config = create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": children},
+    )
+    startup_id = vllm_config.kv_transfer_config.engine_id
+    # An explicit id is kept, even one equal to the engine's startup id.
+    vllm_config.kv_transfer_config.kv_connector_extra_config["connectors"].append(
+        {
+            "kv_connector": "MockCheckpointConnector",
+            "kv_role": "kv_both",
+            "engine_id": startup_id,
+        }
+    )
+    multi = MultiConnector(
+        vllm_config=vllm_config,
+        role=KVConnectorRole.WORKER,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
+        ),
+    )
+    calls: list[str] = []
+    first, second, third = cast(list[MagicMock], multi._connectors)
+    for name, child in (("first", first), ("second", second), ("third", third)):
+        child.checkpoint_prepare.side_effect = lambda n=name: calls.append(
+            f"{n} prepare"
+        )
+        child.checkpoint_restore.side_effect = lambda n=name: calls.append(
+            f"{n} restore"
+        )
+
+    multi.checkpoint_prepare()
+    multi._kv_transfer_config.engine_id = "restored"
+    multi.checkpoint_restore()
+
+    assert calls == [
+        "third prepare",
+        "second prepare",
+        "first prepare",
+        "first restore",
+        "second restore",
+        "third restore",
+    ]
+    engine_ids = [config.engine_id for config in multi._ktc_kv_transfer_config]
+    assert engine_ids == ["restored", "child-engine", startup_id]
 
 
 @pytest.mark.cpu_test

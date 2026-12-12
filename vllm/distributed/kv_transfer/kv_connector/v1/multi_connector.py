@@ -197,6 +197,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         assert vllm_config.kv_transfer_config is not None
+        # Children without an engine id of their own hold a copy of the engine's.
+        self._engine_id_followers = [
+            config
+            for config, ktc in zip(
+                self._ktc_kv_transfer_config,
+                vllm_config.kv_transfer_config.kv_connector_extra_config["connectors"],
+                strict=True,
+            )
+            if config is not None and "engine_id" not in ktc
+        ]
         self._all_support_hma = MultiConnector.all_children_support_hma(
             vllm_config.kv_transfer_config
         )
@@ -308,6 +318,24 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             KVConnectorFactory.get_connector_class(c).requests_sliding_window_replay(c)
             for c in children
         )
+
+    @classmethod
+    def supports_checkpoint(cls, vllm_config: "VllmConfig") -> bool:
+        children = cls._get_connector_classes_and_configs(vllm_config)
+        return bool(children) and all(
+            connector_cls.supports_checkpoint(config)
+            for connector_cls, config in children
+        )
+
+    def checkpoint_prepare(self) -> None:
+        for c in reversed(self._connectors):
+            c.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        for config in self._engine_id_followers:
+            config.engine_id = self._kv_transfer_config.engine_id
+        for c in self._connectors:
+            c.checkpoint_restore()
 
     @classmethod
     def _get_connector_classes_and_configs(
