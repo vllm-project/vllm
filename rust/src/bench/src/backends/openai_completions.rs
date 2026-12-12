@@ -8,7 +8,7 @@ use futures::{Stream, StreamExt};
 
 use super::streaming::StreamedResponseHandler;
 use super::{
-    CompletionChunk, NO_VALID_CHUNK_ERROR, RequestFuncInput, RequestFuncOutput, build_headers,
+    CompletionChunk, RequestFuncInput, RequestFuncOutput, build_headers, finish_stream,
     update_server_metrics,
 };
 use crate::error::Result;
@@ -124,6 +124,8 @@ where
     let mut most_recent_timestamp = st;
     let mut generated_text = String::new();
     let mut first_chunk_received = false;
+    let mut saw_done = false;
+    let mut error = None;
 
     while let Some(chunk_result) = stream.next().await {
         let chunk_bytes = match chunk_result {
@@ -145,6 +147,7 @@ where
             };
 
             if chunk == "[DONE]" {
+                saw_done = true;
                 continue;
             }
 
@@ -154,6 +157,11 @@ where
                 Ok(d) => d,
                 Err(_) => continue,
             };
+
+            if let Some(e) = data.stream_error.message(chunk) {
+                error = Some(e);
+                continue;
+            }
 
             update_server_metrics(output, data.metrics.as_ref());
 
@@ -180,13 +188,8 @@ where
         }
     }
 
-    if first_chunk_received {
-        output.success = true;
-    } else {
-        output.success = false;
-        output.error = NO_VALID_CHUNK_ERROR.to_string();
-    }
     output.generated_text = generated_text;
+    finish_stream(output, error, first_chunk_received, saw_done);
     output.latency = most_recent_timestamp.duration_since(st).as_secs_f64();
 }
 
