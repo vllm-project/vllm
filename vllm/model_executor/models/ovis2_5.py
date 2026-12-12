@@ -13,6 +13,7 @@ from transformers import BaseImageProcessor, BatchFeature, PreTrainedConfig
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.ovis import VisualEmbedding
@@ -434,6 +435,8 @@ class Ovis2_5MultiModalProcessor(BaseMultiModalProcessor[Ovis2_5ProcessingInfo])
     dummy_inputs=Ovis2_5DummyInputsBuilder,
 )
 class Ovis2_5(nn.Module, SupportsMultiModal, SupportsPP):
+    supports_mm_device_do_normalize = True
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("image"):
@@ -457,6 +460,7 @@ class Ovis2_5(nn.Module, SupportsMultiModal, SupportsPP):
             )
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
+            self.input_norm = build_mm_input_norm(vllm_config.model_config)
             self.visual_tokenizer = VisualTokenizer(
                 config=config.vit_config,
                 visual_vocab_size=config.visual_vocab_size,
@@ -555,7 +559,7 @@ class Ovis2_5(nn.Module, SupportsMultiModal, SupportsPP):
 
         target_dtype = self.visual_tokenizer.dtype
         visual_tokens = self.visual_tokenizer(
-            image_patches_flat.to(target_dtype), grid_thws
+            self.input_norm(image_patches_flat, target_dtype), grid_thws
         )
 
         visual_embeds = self.vte(visual_tokens)  # 1:1 numeric eq.

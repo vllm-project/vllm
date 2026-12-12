@@ -393,6 +393,7 @@ class Ovis2_5Processor(ProcessorMixin):
         min_pixels: int = MIN_PIXELS,
         max_pixels: int = MAX_PIXELS,
         return_tensors: str | None = "pt",
+        **kwargs,
     ):
         is_video = False
         if images is not None:
@@ -435,7 +436,7 @@ class Ovis2_5Processor(ProcessorMixin):
                 max_pixels=max_pixels,
             )
             new_size = dict(height=resized_height, width=resized_width)
-            image_pt = self.image_processor.preprocess(image, size=new_size)[
+            image_pt = self.image_processor.preprocess(image, size=new_size, **kwargs)[
                 "pixel_values"
             ][0]
 
