@@ -62,10 +62,7 @@ def chunk_local_cumsum_scalar_kernel(
         p_o = o + bos * H + i_h + o_t * H
     # [BT]
     b_s = tl.load(p_s, mask=m_t, other=0.0).to(tl.float32)
-    b_o = tl.cumsum(b_s, axis=0)
-    if REVERSE:
-        b_z = tl.sum(b_s, axis=0)
-        b_o = -b_o + b_z[None] + b_s
+    b_o = tl.cumsum(b_s, axis=0, reverse=REVERSE)
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t)
 
 
