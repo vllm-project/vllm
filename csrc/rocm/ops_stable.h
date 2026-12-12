@@ -12,6 +12,44 @@
 #include <optional>
 #include <string>
 
+// Skinny GEMMs, registered by torch_bindings_stable.cpp.
+
+torch::stable::Tensor LLMM1(torch::stable::Tensor& in_a,
+                            torch::stable::Tensor& in_b,
+                            const int64_t rows_per_block);
+
+torch::stable::Tensor wvSplitK(
+    const torch::stable::Tensor& in_a, const torch::stable::Tensor& in_b,
+    const std::optional<torch::stable::Tensor>& in_bias, const int64_t CuCount);
+
+torch::stable::Tensor wvSplitK_int4_g(
+    const torch::stable::Tensor& in_a, const torch::stable::Tensor& in_b,
+    const torch::stable::Tensor& in_scale,
+    const std::optional<torch::stable::Tensor>& in_zero_points,
+    const std::optional<torch::stable::Tensor>& in_bias, const int64_t CuCount,
+    const int64_t group_size);
+
+torch::stable::Tensor wvSplitK_int8(
+    const torch::stable::Tensor& in_a, const torch::stable::Tensor& in_b,
+    const torch::stable::Tensor& in_scale,
+    const std::optional<torch::stable::Tensor>& in_bias, const int64_t CuCount);
+
+torch::stable::Tensor wvSplitKrc(
+    const torch::stable::Tensor& in_a, const torch::stable::Tensor& in_b,
+    const std::optional<torch::stable::Tensor>& in_bias, const int64_t CuCount);
+
+torch::stable::Tensor swmmacGEMM(
+    const torch::stable::Tensor& in_a, const torch::stable::Tensor& in_b,
+    const std::optional<torch::stable::Tensor>& in_bias,
+    const int64_t logical_M, const int64_t CuCount);
+
+void wvSplitKQ(const torch::stable::Tensor& in_a,
+               const torch::stable::Tensor& in_b,
+               const std::optional<torch::stable::Tensor>& in_bias,
+               torch::stable::Tensor& out_c,
+               const torch::stable::Tensor& scale_a,
+               const torch::stable::Tensor& scale_b, const int64_t CuCount);
+
 // Paged attention, registered by torch_bindings_stable.cpp.
 
 void paged_attention(
