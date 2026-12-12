@@ -143,6 +143,51 @@ def test_hunyuan_a13b_tool_parser_extract(
             ],
             [make_tool_call("get_weather", {"city": "Boston"})],
         ),
+        # Multiple tool calls in streaming mode (compact "},{" separator)
+        (
+            [
+                '<tool_calls>[{"name": "f1",',
+                ' "arguments": {"a": 1}},',
+                '{"name": "f2",',
+                ' "arguments": {"b": 2}}',
+                "]",
+                "</tool_calls>",
+            ],
+            [
+                make_tool_call("f1", {"a": 1}),
+                make_tool_call("f2", {"b": 2}),
+            ],
+        ),
+        # Multiple tool calls where first has empty arguments and second has non-empty arguments
+        (
+            [
+                '<tool_calls>[{"name": "ping",',
+                ' "arguments": {}},',
+                ' {"name": "get_weather",',
+                ' "arguments": {"city": "SF"}}',
+                "]",
+                "</tool_calls>",
+            ],
+            [
+                make_tool_call("ping", {}),
+                make_tool_call("get_weather", {"city": "SF"}),
+            ],
+        ),
+        # Multiple tool calls with whitespace before colon in "arguments" :
+        (
+            [
+                '<tool_calls>[{"name": "f1",',
+                ' "arguments" : {"a": 1}},',
+                '{"name": "f2",',
+                ' "arguments" : {"b": 2}}',
+                "]",
+                "</tool_calls>",
+            ],
+            [
+                make_tool_call("f1", {"a": 1}),
+                make_tool_call("f2", {"b": 2}),
+            ],
+        ),
         pytest.param(
             [
                 '<tool_calls>[{"name": "complex_tool",',
