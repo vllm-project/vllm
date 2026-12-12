@@ -77,6 +77,14 @@ class PendingTree:
             tree_id, path, _ = held.pop(request_id)
             self.tree.discard(tree_id)
             self._release(path)
+        if gone and not held:
+            # Nothing held: drop the intern tables, which otherwise stay at
+            # their peak size.
+            self._block_id.clear()
+            self._block_hash.clear()
+            self._cache_key.clear()
+            self._refs.clear()
+            self._free.clear()
         for request in requests:
             if request.request_id not in held:
                 path = self._intern(request.block_hashes)

@@ -3399,8 +3399,8 @@ class Scheduler(SchedulerInterface):
         CPU tier (see `_peek_cached_tokens`)."""
         mirror = self.tier_mirror
         tree = self.pending_tree
-        if not mirror or tree is None or not tree.tree.has_sharing():
-            # No tier, or no shared prefix to walk once: per request.
+        if not mirror or tree is None or not self.pending_tree_hits:
+            # No tier, or outside the walk's scope: per request.
             hits = self._peek_gpu_cached_tokens(reqs)
             if not mirror:
                 return hits, hits
@@ -3473,12 +3473,11 @@ class Scheduler(SchedulerInterface):
         tree = self.pending_tree
         kv_cache_manager = self.kv_cache_manager
         block_size = kv_cache_manager.block_pool.hash_block_size
-        # Outside the walk's scope, or with no shared prefix to check once
-        # (the walk would then cost a Python callback per request), probe
-        # each request instead.
+        # Outside the walk's scope, probe each request instead. (Within it the
+        # walk is faster even when no prefix is shared.)
         lookup_enabled = kv_cache_manager.prefix_cache_lookup_enabled
         hit_cap = self._peek_hit_cap
-        if not self.pending_tree_hits or tree is None or not tree.tree.has_sharing():
+        if not self.pending_tree_hits or tree is None:
             find = kv_cache_manager.coordinator.find_longest_cache_hit
             hits = []
             for r in reqs:

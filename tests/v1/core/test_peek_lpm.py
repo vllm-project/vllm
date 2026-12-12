@@ -332,28 +332,16 @@ def test_pending_tree_follows_the_waiting_queue():
     assert len(tree.tree) == 0 and not tree._block_id
 
 
-def test_pending_tree_walk_only_with_shared_prefixes():
-    # With no prefix shared between waiting requests the walk would check as
-    # many paths as there are requests, so each request is probed instead.
+def test_pending_tree_walked_even_without_shared_prefixes():
+    # Within the walk's scope, the walk is faster than probing each request
+    # even when no prefix is shared, so no request is probed.
     scheduler = _peek_scheduler()
-    manager = scheduler.kv_cache_manager
     probed = []
-    real_probe = manager.get_num_cached_tokens
-
-    def probe(request):
-        probed.append(request)
-        return real_probe(request)
-
-    manager.get_num_cached_tokens = probe
+    manager = scheduler.kv_cache_manager
+    manager.get_num_cached_tokens = lambda r: probed.append(r) or 0
     distinct = _prompt_requests([[i] * 40 for i in range(3)])
     for r in distinct:
         scheduler.add_request(r)
-    scheduler._reorder_waiting_peek_lpm()
-    assert len(probed) == 3
-    probed.clear()
-    (shared,) = _prompt_requests([[0] * 40 + [9] * 8])
-    shared.request_id = "shared"
-    scheduler.add_request(shared)
     scheduler._reorder_waiting_peek_lpm()
     assert probed == []
 
@@ -909,6 +897,7 @@ def test_gpu_hit_goes_ahead_of_an_equal_cpu_tier_hit():
     reqs = _prompt_requests([on_cpu, on_gpu, deep_cpu])
     for r in reqs:
         scheduler.add_request(r)
+    scheduler.pending_tree.sync(reqs)  # as the reorder does first
     assert scheduler._peek_cached_tokens(reqs) == [128, 128, 192]
     scheduler._reorder_waiting_peek_lpm()
     assert _order(scheduler) == ["p2", "p1", "p0"]
@@ -1037,3 +1026,17 @@ def test_prefix_lm_hit_is_ranked_as_admission_caps_it(walk):
     admitted = [scheduler._get_local_prefix_cache_hit(r)[1] for r in reqs]
     assert admitted == [48, 48]
     assert scheduler._peek_gpu_cached_tokens(reqs) == admitted
+
+
+def test_intern_tables_reset_once_the_tree_is_empty():
+    scheduler = _peek_scheduler()
+    tree = scheduler.pending_tree
+    reqs = _prompt_requests([[i] * 160 for i in range(20)])
+    tree.sync(reqs)
+    assert len(tree._block_hash) == 200
+    tree.sync(reqs[:1])
+    assert len(tree._block_hash) == 200  # ids are reused while any is held
+    tree.sync([])
+    assert not tree._block_hash and not tree._block_id and not tree._free
+    tree.sync(reqs[:2])  # still usable
+    assert len(tree._block_hash) == 20
