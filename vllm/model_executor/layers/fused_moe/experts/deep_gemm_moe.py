@@ -20,7 +20,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_utils import (
     ep_gather,
     prepare_expanded_deepgemm_input,
 )
-from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -524,15 +524,9 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                     "support router weights on the input."
                 )
             # ep_scatter leaves the slots of remote and padding routes unset.
-            is_local = topk_ids >= 0
-            if expert_map is not None:
-                is_local &= expert_map[topk_ids.clamp(min=0)] >= 0
             self._run_post_gemm2_hook(
-                UnfinalizedMoEOutput(
-                    gemm2_permuted=mm2_out,
-                    expert_weights=topk_weights,
-                    expanded_idx_to_permuted_idx=inv_perm.masked_fill_(~is_local, -1),
-                    topk_ids=topk_ids,
+                permuted_moe_output(
+                    mm2_out, topk_weights, topk_ids, expert_map, inv_perm
                 ),
                 output,
             )

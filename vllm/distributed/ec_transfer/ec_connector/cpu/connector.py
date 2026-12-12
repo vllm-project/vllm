@@ -96,11 +96,23 @@ class ECCPUConnector(ECConnectorBase):
         )
 
     # Scheduler-side forwarders.
+    def on_new_request(self, request: "Request") -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_new_request(request)
+
     def bind_encoder_cache_query(
         self, query: Callable[["Request", int], int | None]
     ) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.bind_encoder_cache_query(query)
+
+    def set_waiting_lora_blocked(self, is_blocked: Callable[["Request"], bool]) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.set_waiting_lora_blocked(is_blocked)
+
+    def set_waiting_kv_lookup_blocked(self, request: "Request", blocked: bool) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.set_waiting_kv_lookup_blocked(request, blocked)
 
     def has_cache_item(self, identifier: str) -> bool:
         assert self.connector_scheduler is not None
