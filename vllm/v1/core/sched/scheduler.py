@@ -2123,7 +2123,6 @@ class Scheduler(SchedulerInterface):
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING
-        self._refresh_queued_workload(session)
 
         if self.collect_stats:
             session.record_event(EngineCoreEventType.QUEUED)
@@ -3126,6 +3125,22 @@ class Scheduler(SchedulerInterface):
         else:
             self.waiting.add_request(request)
 
+    def _remove_waiting_request(self, request: Request) -> None:
+        self.deferred_waiting.discard(request)
+        queues = (
+            (self.kv_holding_waiting, self.waiting, self.async_kv_waiting)
+            if self._holds_kv_blocks(request)
+            else (self.async_kv_waiting, self.waiting, self.kv_holding_waiting)
+        )
+        for queue in queues:
+            if not queue:
+                continue
+            try:
+                queue.remove_request(request)
+                return
+            except ValueError:
+                pass
+
     def _reorder_waiting_by_cached_prefix(self) -> None:
         """Move waiting requests with a cached prefix to the front of the window.
 
@@ -3409,8 +3424,11 @@ class Scheduler(SchedulerInterface):
                 # Queue next input chunk (or finished sentinel).
                 existing.streaming_queue.append(update)
             elif update is not None:
-                # Commence next input chunk.
-                self._update_request_as_session(existing, update)
+                # Commence next input chunk; re-enqueue so queue ordering and
+                # deferred_waiting reflect the updated request.
+                if self._update_request_as_session(existing, update):
+                    self._remove_waiting_request(existing)
+                    self._enqueue_waiting_request(existing)
             else:
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
