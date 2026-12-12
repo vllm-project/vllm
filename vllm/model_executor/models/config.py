@@ -500,10 +500,10 @@ class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
         compilation = vllm_config.compilation_config
         breakable = is_breakable_cudagraph_enabled()
         if not vllm_config.model_config.enforce_eager:
-            if compilation.mode not in (None, CompilationMode.NONE):
+            if compilation.mode:
                 raise ValueError("Unlimited-OCR-2 currently requires compile mode NONE")
             compilation.mode = CompilationMode.NONE
-            if compilation.cudagraph_mode is None:
+            if config_utils.is_runtime_default(compilation.cudagraph_mode):
                 compilation.cudagraph_mode = (
                     CUDAGraphMode.FULL_AND_PIECEWISE
                     if breakable
@@ -1029,20 +1029,6 @@ class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
         processors = list(model_config.logits_processors or [])
         if ERGO_STRICT_THINKING not in processors:
             model_config.logits_processors = [*processors, ERGO_STRICT_THINKING]
-
-    @staticmethod
-    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        # The per-expert output norm hooks into TRTLLM-Gen on SM100; on other
-        # CUDA GPUs the MXFP4 auto pick (Humming on SM90) has no hook, so use
-        # Marlin.
-        kernel_config = vllm_config.kernel_config
-        if (
-            vllm_config.model_config.quantization == "mxfp4"
-            and kernel_config.moe_backend == "auto"
-            and current_platform.is_cuda()
-            and not current_platform.is_device_capability_family(100)
-        ):
-            kernel_config.moe_backend = "marlin"
 
 
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
@@ -2089,9 +2075,9 @@ class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
         compilation_config = vllm_config.compilation_config
-        if compilation_config.mode is None:
+        if config_utils.is_runtime_default(compilation_config.mode):
             compilation_config.mode = CompilationMode.NONE
-        if compilation_config.cudagraph_mode is None:
+        if config_utils.is_runtime_default(compilation_config.cudagraph_mode):
             compilation_config.cudagraph_mode = CUDAGraphMode.FULL
 
 

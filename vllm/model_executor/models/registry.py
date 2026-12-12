@@ -183,8 +183,8 @@ _TEXT_GENERATION_MODELS = {
     "MiMoV2ForCausalLM": ("mimo_v2", "MiMoV2ForCausalLM"),
     "NemotronForCausalLM": ("nemotron", "NemotronForCausalLM"),
     "NemotronForDecision": ("nemotron_decision", "NemotronForDecision"),
-    "NemotronHForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
-    "NemotronHPuzzleForCausalLM": ("nemotron_h", "NemotronHForCausalLM"),
+    "NemotronHForCausalLM": ("vllm.models.nemotron_h", "NemotronHForCausalLM"),
+    "NemotronHPuzzleForCausalLM": ("vllm.models.nemotron_h", "NemotronHForCausalLM"),
     "NemotronLabsDiffusionForCausalLM": (
         "nemotron_dllm",
         "NemotronLabsDiffusionForBlockDiffusion",
@@ -774,7 +774,7 @@ _SPECULATIVE_DECODING_MODELS = {
     "ErnieMTPModel": ("ernie_mtp", "ErnieMTP"),
     "ExaoneMoeMTP": ("exaone_moe_mtp", "ExaoneMoeMTP"),
     "Exaone4_5_MTP": ("exaone4_5_mtp", "Exaone4_5_MTP"),
-    "NemotronHMTPModel": ("nemotron_h_mtp", "NemotronHMTP"),
+    "NemotronHMTPModel": ("vllm.models.nemotron_h", "NemotronHMTP"),
     "Nemotron3_5TranscribeMTPModel": (
         "nemotron3_5_transcribe",
         "Nemotron3_5TranscribeMTP",
@@ -1043,8 +1043,6 @@ class _ModelInfo:
     supports_mm_device_do_normalize: bool
     # Fully-qualified name of `SpeculativeDraftModel.speculator_config_class`.
     speculator_config_class: str | None
-    # Whether a draft model may reuse the target's input embedding under PP.
-    may_use_target_embed: bool
 
     @staticmethod
     def from_model_cls(model: type[nn.Module]) -> "_ModelInfo":
@@ -1091,7 +1089,6 @@ class _ModelInfo:
                 if (config_cls := getattr(model, "speculator_config_class", None))
                 else None
             ),
-            may_use_target_embed=hasattr(model, "has_own_embed_tokens"),
         )
 
 
