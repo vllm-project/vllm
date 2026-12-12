@@ -16,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::normalize_top_k;
 
 /// Minimal subset of `tokenizer_config.json` needed by chat/EOS handling.
+#[serde_as]
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct HfTokenizerConfig {
@@ -27,6 +28,14 @@ pub struct HfTokenizerConfig {
     /// containing "Tiktoken" which can be used as a hint for backend
     /// selection.
     pub tokenizer_class: Option<String>,
+    /// The `legacy` option of Transformers' `LlamaTokenizer`. An unexpected value reads
+    /// as absent rather than failing model loading.
+    #[serde_as(as = "DefaultOnError")]
+    pub legacy: Option<bool>,
+    /// The `add_prefix_space` option of Transformers' `LlamaTokenizer` and
+    /// `CodeLlamaTokenizer`, read like `legacy`.
+    #[serde_as(as = "DefaultOnError")]
+    pub add_prefix_space: Option<bool>,
     /// The Hugging Face `response_template`: a declarative description of the
     /// model's output protocol, executed by the `hf` unified parser.
     pub response_template: Option<serde_json::Value>,
