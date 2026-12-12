@@ -24,6 +24,7 @@ import huggingface_hub.constants
 import numpy as np
 import regex as re
 import torch
+from safetensors import SafetensorError
 from safetensors.torch import load, load_file, safe_open
 from tqdm.auto import tqdm
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
@@ -769,14 +770,24 @@ def filter_safetensors_files_by_weight_name(
 
     Returns:
         The shards holding at least one wanted tensor, or `hf_weights_files`
-        unchanged when no shard does.
+        unchanged when no shard does or the headers cannot be read.
 
     """
     kept: list[str] = []
     for st_file in hf_weights_files:
-        with safe_open(st_file, framework="pt") as f:
-            if not all(is_unused_weight(name) for name in f.keys()):  # noqa: SIM118
-                kept.append(st_file)
+        try:
+            with safe_open(st_file, framework="pt") as f:
+                names = f.keys()
+        except (OSError, SafetensorError) as error:
+            logger.warning(
+                "Cannot read safetensors header for %s; "
+                "keeping the original file list: %s",
+                st_file,
+                error,
+            )
+            return hf_weights_files
+        if any(not is_unused_weight(name) for name in names):
+            kept.append(st_file)
     if not kept:
         return hf_weights_files
     if len(kept) < len(hf_weights_files):
