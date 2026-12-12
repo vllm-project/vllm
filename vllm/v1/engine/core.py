@@ -2222,6 +2222,11 @@ class EngineCoreProc(EngineCore):
         parallel_config = self.vllm_config.parallel_config
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
+        connector = self.scheduler.get_kv_connector()
+        kv_producer, kv_consumer = (
+            connector.disaggregated_kv_role if connector is not None else (False, False)
+        )
+
         return EngineCoreReadyResponse(
             max_model_len=self.vllm_config.model_config.max_model_len,
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
@@ -2286,10 +2291,8 @@ class EngineCoreProc(EngineCore):
             allow_missing_mm_embeddings=(
                 mm_config is not None and mm_config.allow_missing_mm_embeddings
             ),
-            is_kv_consumer=(
-                self.vllm_config.kv_transfer_config is not None
-                and self.vllm_config.kv_transfer_config.is_kv_consumer
-            ),
+            is_kv_producer=kv_producer,
+            is_kv_consumer=kv_consumer,
             writes_aux_objects=(
                 self.vllm_config.aux_output_config.enabled
                 and self.vllm_config.aux_output_config.object_key_prefix is not None

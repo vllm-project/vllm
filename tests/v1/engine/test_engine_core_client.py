@@ -1561,7 +1561,7 @@ def test_engine_core_proc_instantiation_cuda_empty(monkeypatch: pytest.MonkeyPat
         engine_core_proc.shutdown()
 
 
-def _ready_response_with_weight_transfer(weight_transfer_config):
+def _ready_response_with_weight_transfer(weight_transfer_config, connector=None):
     """Build a ready response against a mock executor."""
     from vllm.v1.engine.core import EngineCoreProc
 
@@ -1575,6 +1575,7 @@ def _ready_response_with_weight_transfer(weight_transfer_config):
     proc.vllm_config.lora_config = None
     proc.vllm_config.model_config.enable_sleep_mode = False
     proc.scheduler = MagicMock()
+    proc.scheduler.get_kv_connector.return_value = connector
 
     response = EngineCoreProc._make_ready_response(proc)
     return response, executor
@@ -1597,6 +1598,17 @@ def test_ready_response_queries_executor_with_weight_transfer():
 
     executor.supports_draft_weight_updates.assert_called_once()
     assert response.supports_draft_weight_updates is True
+
+
+@pytest.mark.skip_global_cleanup
+def test_ready_response_uses_runtime_connector_disaggregated_role():
+    connector = MagicMock()
+    connector.disaggregated_kv_role = (True, False)
+
+    response, _ = _ready_response_with_weight_transfer(None, connector)
+
+    assert response.is_kv_producer is True
+    assert response.is_kv_consumer is False
 
 
 def test_apply_ready_response_retains_kv_event_sources():

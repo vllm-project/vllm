@@ -190,6 +190,21 @@ class HandshakeTestConnector(ExampleConnector):
         self.received_handshake_metadata = metadata
 
 
+class CustomStorageTestConnector(ExampleConnector):
+    """Third-party-style connector that does not opt into fixed-role P/D."""
+
+
+class CustomPDTestConnector(ExampleConnector):
+    """Third-party-style connector that explicitly opts into fixed-role P/D."""
+
+    @property
+    def disaggregated_kv_role(self) -> tuple[bool, bool]:
+        return (
+            self._kv_transfer_config.is_kv_producer,
+            self._kv_transfer_config.is_kv_consumer,
+        )
+
+
 def _handshake_child(agent: str) -> dict[str, Any]:
     return {
         "kv_connector": "HandshakeTestConnector",
@@ -1547,15 +1562,16 @@ def test_multi_connector_role_follows_children(
 
 
 @pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    ("kv_role", "bidirectional", "expected"),
+    ("kv_role", "bidirectional", "unordered", "pd_role"),
     [
-        ("kv_consumer", False, True),
-        ("kv_producer", False, False),
-        ("kv_producer", True, True),
+        ("kv_consumer", False, True, (False, True)),
+        ("kv_producer", False, False, (True, False)),
+        ("kv_producer", True, True, (True, False)),
     ],
 )
-def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, expected):
+def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, unordered, pd_role):
     connector = "NixlConnector"
     extra_config = {"bidirectional_kv_xfer": bidirectional}
     if multi:
@@ -1574,7 +1590,105 @@ def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, expected):
         )
     )
     assert scheduler.connector is not None
-    assert scheduler.connector.has_unordered_loads is expected
+    assert scheduler.connector.has_unordered_loads is unordered
+    assert scheduler.connector.disaggregated_kv_role == pd_role
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("children", "expected"),
+    [
+        (
+            [
+                {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+            ],
+            (False, False),
+        ),
+        (
+            [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+            ],
+            (True, False),
+        ),
+        (
+            [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_consumer"},
+                {"kv_connector": "ExampleConnector", "kv_role": "kv_both"},
+            ],
+            (False, True),
+        ),
+        (
+            [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_producer"},
+                {"kv_connector": "NixlConnector", "kv_role": "kv_consumer"},
+            ],
+            (True, True),
+        ),
+        (
+            [
+                {
+                    "kv_connector": "MultiConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "connectors": [
+                            {
+                                "kv_connector": "NixlConnector",
+                                "kv_role": "kv_producer",
+                            },
+                            {
+                                "kv_connector": "ExampleConnector",
+                                "kv_role": "kv_both",
+                            },
+                        ]
+                    },
+                }
+            ],
+            (True, False),
+        ),
+        (
+            [
+                {
+                    "kv_connector": "CustomStorageTestConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_module_path": __name__,
+                }
+            ],
+            (False, False),
+        ),
+        (
+            [
+                {
+                    "kv_connector": "CustomPDTestConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_module_path": __name__,
+                }
+            ],
+            (True, False),
+        ),
+    ],
+    ids=[
+        "local-storage",
+        "producer-and-storage",
+        "consumer-and-storage",
+        "producer-and-consumer",
+        "nested-producer-and-storage",
+        "custom-default-none",
+        "custom-explicit-producer",
+    ],
+)
+def test_multi_connector_disaggregated_role(children, expected):
+    scheduler = create_scheduler(
+        create_vllm_config(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": children},
+            disable_hybrid_kv_cache_manager=True,
+        )
+    )
+    assert scheduler.connector is not None
+    assert scheduler.connector.disaggregated_kv_role == expected
 
 
 @pytest.mark.skipif(

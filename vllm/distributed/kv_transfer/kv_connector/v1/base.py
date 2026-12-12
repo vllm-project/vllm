@@ -202,6 +202,15 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @property
+    def disaggregated_kv_role(self) -> tuple[bool, bool]:
+        """Fixed producer and consumer roles for frontend-orchestrated P/D.
+
+        Connectors participating in this contract must override this property.
+        The default reports no participation, so the engine reports `NONE`.
+        """
+        return False, False
+
+    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Whether external hits can complete divergent local hybrid hits.
 
