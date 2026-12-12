@@ -165,6 +165,7 @@ class KimiK3ReasoningParser(ReasoningParser):
         self._exit_index = -1
         self._exit_kind = -1
         self._exited = False
+        self._prompt_in_response = False
 
     def _first_think_exit(
         self, token_ids: Sequence[int], start: int = 0
@@ -235,6 +236,18 @@ class KimiK3ReasoningParser(ReasoningParser):
         if hasattr(request, "spaces_between_special_tokens"):
             request.spaces_between_special_tokens = False
         return request
+
+    def set_prompt_token_ids(self, prompt_token_ids: Sequence[int]) -> None:
+        """Note whether the prompt ends inside the response channel, as a
+        continued assistant message (continue_final_message) can."""
+        markers = (
+            self._response_open_ids,
+            self._think_open_ids,
+            self._think_close_ids,
+            self._response_close_ids,
+        )
+        newest = rfind_token_sequences(prompt_token_ids, markers)[1]
+        self._prompt_in_response = newest == 0
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         if not self._thinking_enabled:
@@ -337,7 +350,7 @@ class KimiK3ReasoningParser(ReasoningParser):
         return self._extract_content_ids(input_ids)
 
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
-        if not self._thinking_enabled:
+        if not self._thinking_enabled or self._prompt_in_response:
             return 0
         think_open = self._think_open_ids
         think_close = self._think_close_ids
@@ -435,6 +448,7 @@ class KimiK3ReasoningParser(ReasoningParser):
         """Split full text into `(reasoning, rest)` for the non-streaming path.
 
         Handles these shapes:
+          * prompt ends inside the response channel -> all content
           * response opener without think markers -> no think channel; all content
           * open marker present       -> reasoning starts after `<|open|>think<|sep|>`
           * open marker absent but a   close marker exists (gen-prefix consumed
@@ -447,7 +461,7 @@ class KimiK3ReasoningParser(ReasoningParser):
             generation prefix
         `rest` is whatever follows the close marker, fed on to the tool parser.
         """
-        if not self._thinking_enabled:
+        if not self._thinking_enabled or self._prompt_in_response:
             return None, self._content_after_reasoning(model_output, request)
 
         m_open = self._think_open_re.search(model_output)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from functools import cached_property
 from typing import Any, cast
 
 from transformers import PreTrainedTokenizerBase
@@ -21,6 +22,7 @@ from vllm.renderers.chat_utils.chat_message import (
 from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.transformers_utils.processors.kimi_k3 import encode_k3_text_prompt
 from vllm.utils.async_utils import make_async
+from vllm.v1.token_buffer import rfind_token_sequences
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from .hf import BaseHfRenderer
@@ -34,6 +36,12 @@ from .params import ChatParams, TokenizeParams
 _K3_MEDIA_IO_DEFAULTS: dict[str, dict[str, Any]] = {"image": {"image_mode": None}}
 _K3_THINKING_EFFORTS = ("low", "high", "max")
 _K31_THINKING_EFFORTS = ("low", "medium", "high", "max")
+# Closing markers of an assistant message that ends in its response channel,
+# the empty response channel that follows its think channel, and an empty
+# think channel.
+_K3_MESSAGE_END = "<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>"
+_K3_EMPTY_RESPONSE = "<|close|>think<|sep|><|open|>response<|sep|>"
+_K3_EMPTY_THINK = "<|open|>think<|sep|><|close|>think<|sep|>"
 
 
 def _merge_k3_media_io_kwargs(
@@ -264,11 +272,66 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         if params.response_format is not None:
             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
         kwargs["tokenize"] = True
+        final_message = None
+        if kwargs.pop("continue_final_message", False) and conversation:
+            # The encoder ignores continue_final_message, so the final message
+            # is rendered on its own and left open.
+            kwargs["add_generation_prompt"] = False
+            *conversation, final_message = conversation
         try:
-            return tokenizer.apply_chat_template(conversation, **kwargs)
+            token_ids = tokenizer.apply_chat_template(conversation, **kwargs)
+            if final_message is not None:
+                token_ids = token_ids + self._render_open_message(
+                    final_message, kwargs.get("thinking", True)
+                )
+            return token_ids
         except AssertionError as e:
             # The checkpoint's encoder asserts on request values it rejects.
             raise VLLMValidationError(str(e)) from e
+
+    @cached_property
+    def _open_message_ids(self) -> tuple[list[int], ...]:
+        """Token ids of the three assistant-message marker runs."""
+        encode = self.get_tokenizer().encode
+        return tuple(
+            encode(markers, add_special_tokens=False)
+            for markers in (_K3_MESSAGE_END, _K3_EMPTY_RESPONSE, _K3_EMPTY_THINK)
+        )
+
+    def _render_open_message(
+        self, message: dict[str, Any], thinking: bool
+    ) -> list[int]:
+        """Render an assistant message without its closing markers.
+
+        With an empty response, its think channel is left open instead. An
+        empty think channel is not rendered before a response, as Moonshot's
+        partial mode does not send one.
+        """
+        end_ids, empty_response_ids, empty_think_ids = self._open_message_ids
+        token_ids: list[int] = []
+        if message.get("role") == "assistant":
+            # Without thinking_effort=None the tokenizer adds its default
+            # thinking-effort system message.
+            token_ids = self.get_tokenizer().apply_chat_template(
+                [message],
+                tokenize=True,
+                add_generation_prompt=False,
+                thinking=thinking,
+                thinking_effort=None,
+            )
+        if token_ids[-len(end_ids) :] != end_ids:
+            raise VLLMValidationError(
+                "continue_final_message needs a final assistant message "
+                "without tool calls.",
+                parameter="continue_final_message",
+            )
+        token_ids = token_ids[: -len(end_ids)]
+        if token_ids[-len(empty_response_ids) :] == empty_response_ids:
+            return token_ids[: -len(empty_response_ids)]
+        start = rfind_token_sequences(token_ids, (empty_think_ids,))[0]
+        if start >= 0:
+            del token_ids[start : start + len(empty_think_ids)]
+        return token_ids
 
     def _tokenize_prompt(
         self,
