@@ -860,3 +860,37 @@ def test_rendering_does_not_modify_the_request():
     _TOK.apply_chat_template(messages, tools=tools, tokenize=True)
     # Same content as the deep copy taken before rendering.
     assert (messages, tools) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_args", "expected_fragment"),
+    [
+        ('"{\\"city\\": \\"SF\\"}"', 'name="city" string="true">SF</'),
+        ("[1, 2]", 'name="arguments" string="true">[1, 2]</'),
+        ("{not valid json", 'name="arguments" string="true">{not valid json</'),
+    ],
+    ids=["double_encoded_object", "array", "malformed"],
+)
+def test_renderer_preserves_native_tool_argument_parsing(
+    render_with_media, raw_args, expected_fragment
+):
+    """DeepseekV41Renderer passes unmutated caller messages to its tokenizer so
+    parse_tool_call_arguments handles double-encoded objects and non-object or
+    malformed arguments per deepseek-recipe instead of parse_chat_messages
+    clobbering them to {}."""
+    tool_fn: dict[str, Any] = {"name": "f", "arguments": raw_args}
+    messages = [
+        {"role": "user", "content": "call f"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": tool_fn}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+
+    _, text = render_with_media(messages)
+
+    assert tool_fn["arguments"] == raw_args
+    assert isinstance(tool_fn["arguments"], str)
+    assert expected_fragment in text

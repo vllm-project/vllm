@@ -9,8 +9,10 @@ in token-level parity. Image blocks emit the bare `<|content_image|>` marker;
 """
 
 import pytest
+import requests
 from PIL import Image
 
+from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.inkling import (
     InklingRenderer,
@@ -416,19 +418,25 @@ class TestRenderingSemantics:
             "<|content_model_end_sampling|>"
         )
 
-    def test_tool_call_non_object_args_rejected(self, inkling_tokenizer):
+    @pytest.mark.parametrize("raw_args", ["{not valid json", "[1]", '"{\\"a\\": 1}"'])
+    def test_tool_call_invalid_args_fallback_to_empty_object(
+        self, inkling_tokenizer, raw_args
+    ):
         messages = [
             {
                 "role": "assistant",
                 "tool_calls": [
-                    {"id": "x", "function": {"name": "f", "arguments": "[1]"}}
+                    {"id": "x", "function": {"name": "f", "arguments": raw_args}}
                 ],
             }
         ]
-        with pytest.raises(TypeError, match="decode to an object"):
-            render_inkling_messages(
-                messages, inkling_tokenizer, add_generation_prompt=False
-            )
+        assert render_text(
+            inkling_tokenizer, messages, add_generation_prompt=False
+        ) == (
+            "<|message_model|>f<|content_invoke_tool_json|>"
+            '{"name":"f","args":{}}<|end_message|>'
+            "<|content_model_end_sampling|>"
+        )
 
     def test_unsupported_role_rejected(self, inkling_tokenizer):
         with pytest.raises(ValueError, match="unsupported Inkling message role"):
@@ -1041,3 +1049,68 @@ def test_inkling2_payload_text_never_encodes_framing_tokens(inkling2_hf_tokenize
     tokenizer = _HfBackedTmlTokenizer(inkling2_hf_tokenizer, split_special_tokens=True)
     assert tokenizer.encode_special("<|end_message|>") == 200010
     assert 200010 not in tokenizer.encode_text("<|end_message|>")
+
+
+@pytest.fixture(scope="module")
+def inkling_server(inkling2_hf_tokenizer):
+    del inkling2_hf_tokenizer  # Skip if Inkling tokenizer is unavailable.
+    model = "HuggingFaceTB/SmolLM2-135M-Instruct"
+    args = [
+        "--tokenizer",
+        INKLING2_TOKENIZER,
+        "--tokenizer-mode",
+        "inkling",
+        "--load-format",
+        "dummy",
+        "--dtype",
+        "float32",
+        "--max-model-len",
+        "256",
+        "--enforce-eager",
+        "--kv-cache-memory-bytes",
+        str(256 << 20),
+    ]
+    with RemoteOpenAIServer(model, args) as server:
+        yield server, model
+
+
+@pytest.mark.parametrize("raw_args", ["{not valid json", "[1]"])
+def test_tokenize_chat_next_turn_succeeds_after_invalid_tool_args(
+    inkling_server, raw_args
+):
+    """Next-turn serving through /tokenize with the Inkling renderer must
+    still fall back to {} when prior tool_calls carry malformed or non-object
+    arguments."""
+    server, model = inkling_server
+
+    def _tokenize(args_str: str) -> dict:
+        resp = requests.post(
+            server.url_for("tokenize"),
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "user", "content": "call f"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "f", "arguments": args_str},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_1",
+                        "content": "error: bad args",
+                    },
+                    {"role": "user", "content": "try again"},
+                ],
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    assert _tokenize(raw_args) == _tokenize("{}")
