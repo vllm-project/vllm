@@ -27,7 +27,7 @@ from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
@@ -405,9 +405,7 @@ def triton_w4a16_gemm(
     zp_bias: int = 8,
     bits: int = 4,
 ) -> torch.Tensor:
-    return torch.ops.vllm.triton_w4a16_gemm(
-        a, b_q, scales, qzeros, group_size, zp_bias, bits
-    )
+    return vllm_ops.triton_w4a16_gemm(a, b_q, scales, qzeros, group_size, zp_bias, bits)
 
 
 class TritonW4A16LinearKernel(MPLinearKernel):

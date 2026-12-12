@@ -18,7 +18,7 @@ from vllm.lora.ops.triton_ops.utils import (
     use_lora_kernel_reduction,
 )
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 
 @triton.jit
@@ -414,7 +414,7 @@ try:
         op_func=_lora_shrink,
         mutates_args=["output_tensor"],
     )
-    lora_shrink = torch.ops.vllm.lora_shrink
+    lora_shrink = vllm_ops.lora_shrink
 
 except AttributeError:
     lora_shrink = _lora_shrink

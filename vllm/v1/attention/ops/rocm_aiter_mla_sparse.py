@@ -25,6 +25,7 @@ from vllm.utils.torch_utils import (
     LayerNameType,
     async_tensor_h2d,
     direct_register_custom_op,
+    vllm_ops,
 )
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
@@ -2528,7 +2529,7 @@ def rocm_mxfp8_wo_a_bmm(
     the linear kernel set (possibly the weight itself) runs AITER's GEMMs.
     Returns [T, G * R].
     """
-    return torch.ops.vllm.rocm_dsv41_mxfp8_wo_a_bmm(
+    return vllm_ops.rocm_dsv41_mxfp8_wo_a_bmm(
         a,
         a_scale,
         wo_a.weight,

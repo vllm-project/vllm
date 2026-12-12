@@ -36,7 +36,11 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
-from vllm.utils.torch_utils import direct_register_custom_op, get_kv_cache_torch_dtype
+from vllm.utils.torch_utils import (
+    direct_register_custom_op,
+    get_kv_cache_torch_dtype,
+    vllm_ops,
+)
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -392,7 +396,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # copy gives it the stride that piece was compiled for, since inductor may
         # pad the projection's rows when their width is not a multiple of 8.
         gate = gate.clone()
-        torch.ops.vllm.nemotron_shortcut_gdp(
+        vllm_ops.nemotron_shortcut_gdp(
             mixed_vkq, b.clone(), a.clone(), core_out, self.prefix
         )
         core_out = self.norm(core_out.reshape(num_tokens, self.value_dim), gate)

@@ -102,6 +102,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.torch_utils import vllm_ops
 
 from ..nvidia.specialized_decode.runtime import specialized_decode_config
 from .attention import Glm5NextMLAAttention
@@ -844,7 +845,7 @@ class Glm5NextDecoderLayer(nn.Module):
         # concrete int and each captured size keeps its branch.
         if self.use_mega_mhc and residual.shape[0] >= self.mega_mhc_min_tokens:
             assert fn_split is not None and norm_weight is not None
-            return torch.ops.vllm.mhc_fused_post_pre_flashinfer_mega(
+            return vllm_ops.mhc_fused_post_pre_flashinfer_mega(
                 x,
                 residual,
                 post,

@@ -12,7 +12,7 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     prepare_int8_scaled_mm_weights,
 )
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 from .base import (
     Int8LinearKernel,
@@ -51,7 +51,7 @@ class TritonInt8LinearKernel(Int8LinearKernel):
 
         # A static per-tensor azp is already folded into azp_adj.
         azp = x_zp if i_zp is None else None
-        return torch.ops.vllm.int8_scaled_mm_func(
+        return vllm_ops.int8_scaled_mm_func(
             x_q, w_q, x_s, w_s, x.dtype, bias, azp_adj, azp
         )
 

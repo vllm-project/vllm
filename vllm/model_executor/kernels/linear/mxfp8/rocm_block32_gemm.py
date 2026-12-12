@@ -56,7 +56,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 logger = init_logger(__name__)
 
@@ -969,7 +969,7 @@ def rocm_mxfp8_block32_gemm(
         The [M, N] product.
 
     """
-    return torch.ops.vllm.rocm_mxfp8_block32_gemm(
+    return vllm_ops.rocm_mxfp8_block32_gemm(
         x, x_scale, weight, weight_scale, out_dtype, weight_preshuffled
     )
 
@@ -1087,6 +1087,6 @@ def rocm_mxfp8_block32_gemm_quant(
     `_rocm_mxfp8_block32_gemm_quant_impl`). `weight_preshuffled` as in
     `rocm_mxfp8_block32_gemm`.
     """
-    return torch.ops.vllm.rocm_mxfp8_block32_gemm_quant(
+    return vllm_ops.rocm_mxfp8_block32_gemm_quant(
         x, weight, weight_scale, out_dtype, weight_preshuffled
     )

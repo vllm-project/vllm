@@ -8,7 +8,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm
     triton_scaled_mm,
 )
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 from .base import (
     Fp8LinearKernel,
@@ -73,7 +73,7 @@ class TritonFp8BlockLinearKernel(Fp8BlockLinearKernel):
         As: torch.Tensor,
         Bs: torch.Tensor,
     ) -> torch.Tensor:
-        return torch.ops.vllm.w8a8_triton_block_scaled_mm_func(
+        return vllm_ops.w8a8_triton_block_scaled_mm_func(
             A,
             B,
             As,

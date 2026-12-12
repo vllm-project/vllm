@@ -9,7 +9,7 @@ import torch
 
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.math_utils import round_up
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -204,7 +204,7 @@ def act_nvfp4_quant(
     from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
     from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
 
-    output, block_scale = torch.ops.vllm.act_nvfp4_quant(
+    output, block_scale = vllm_ops.act_nvfp4_quant(
         x, linear.input_global_scale_inv, act
     )
     return QuantizedActivation(
