@@ -1,0 +1,117 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+________ test_nixl_hisparse_full_block_import_keeps_a_writable_tail[1] _________
+tests/v1/core/test_prefix_caching.py:733: in test_nixl_hisparse_full_block_import_keeps_a_writable_tail
+    config = create_vllm_config(block_size=HISPARSE_BLOCK_SIZE)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/v1/kv_connector/unit/utils.py:152: in create_vllm_config
+    model_config = ModelConfig(
+E   pydantic_core._pydantic_core.ValidationError: 1 validation error for ModelConfig
+E     Value error, Invalid repository ID or local directory specified: 'facebook/opt-125m'.
+E   Please verify the following requirements:
+E   1. Provide a valid Hugging Face repository ID.
+E   2. Specify a local directory that contains a recognized configuration file.
+E      - For Hugging Face models: ensure the presence of a 'config.json'.
+E      - For Mistral models: ensure the presence of a 'params.json'.
+E    [type=value_error, input_value=ArgsKwargs((), {'model': ...42, 'hf_overrides': {}}), input_type=ArgsKwargs]
+E       For further information visit https://errors.pydantic.dev/2.14/v/value_error
+----------------------------- Captured stderr call -----------------------------
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 1s [Retry 1/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 2s [Retry 2/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 4s [Retry 3/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 8s [Retry 4/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 8s [Retry 5/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 1s [Retry 1/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 2s [Retry 2/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 4s [Retry 3/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 8s [Retry 4/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 8s [Retry 5/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 1s [Retry 1/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 2s [Retry 2/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 4s [Retry 3/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 8s [Retry 4/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 8s [Retry 5/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 1s [Retry 1/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 2s [Retry 2/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 4s [Retry 3/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 8s [Retry 4/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+Retrying in 8s [Retry 5/5].
+'[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+------------------------------ Captured log call -------------------------------
+WARNING  vllm.distributed.nixl_utils:nixl_utils.py:67 NIXL is not available
+WARNING  vllm.distributed.nixl_utils:nixl_utils.py:69 NIXL agent config is not available
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 1s [Retry 1/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 2s [Retry 2/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 4s [Retry 3/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 8s [Retry 4/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 8s [Retry 5/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+ERROR    vllm.transformers_utils.repo_utils:repo_utils.py:126 Error retrieving file list: [Errno -3] Temporary failure in name resolution, retrying 1 of 2
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 1s [Retry 1/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 2s [Retry 2/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 4s [Retry 3/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 8s [Retry 4/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 8s [Retry 5/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+ERROR    vllm.transformers_utils.repo_utils:repo_utils.py:124 Error retrieving file list: [Errno -3] Temporary failure in name resolution
+ERROR    vllm.transformers_utils.repo_utils:repo_utils.py:189 Error retrieving file list. Please ensure your `model_name_or_path``repo_type`, `token` and `revision` arguments are correctly set. Returning an empty list.
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 1s [Retry 1/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 2s [Retry 2/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 4s [Retry 3/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 8s [Retry 4/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 8s [Retry 5/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+ERROR    vllm.transformers_utils.repo_utils:repo_utils.py:126 Error retrieving file list: [Errno -3] Temporary failure in name resolution, retrying 1 of 2
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 1s [Retry 1/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 2s [Retry 2/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 4s [Retry 3/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 8s [Retry 4/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+WARNING  huggingface_hub.utils._http:_http.py:570 Retrying in 8s [Retry 5/5].
+WARNING  huggingface_hub.utils._http:_http.py:557 '[Errno -3] Temporary failure in name resolution' thrown while requesting GET https://huggingface.co/api/models/facebook/opt-125m/tree/main
+ERROR    vllm.transformers_utils.repo_utils:repo_utils.py:124 Error retrieving file list: [Errno -3] Temporary failure in name resolution
+=========================== short test summary info ============================
+FAILED tests/v1/core/test_prefix_caching.py::test_nixl_hisparse_full_block_import_keeps_a_writable_tail[1]
+1 failed in 103.86s (0:01:43)

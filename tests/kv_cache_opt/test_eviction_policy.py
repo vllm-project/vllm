@@ -6,6 +6,7 @@ vllm/v1/core/eviction_policy.py via kv_cache_opt.policies.
 
 from __future__ import annotations
 
+import hashlib
 import random
 from dataclasses import dataclass
 from typing import Any
@@ -38,6 +39,17 @@ def freed(bid: int, **kw: Any) -> FakeBlock:
 
 def pinned(bid: int, **kw: Any) -> FakeBlock:
     return FakeBlock(bid, ref_cnt=1, **kw)
+
+
+def h(name: str | int, group: int = 0) -> bytes:
+    """Stand-in for ``BlockHashWithGroupId``: digest + 4-byte group suffix."""
+    return hashlib.sha256(str(name).encode()).digest() + group.to_bytes(4, "big")
+
+
+def cached(bid: int, **kw: Any) -> FakeBlock:
+    """A cached block: vLLM only calls ``on_free`` for blocks holding a hash."""
+    kw.setdefault("block_hash", h(bid))
+    return freed(bid, **kw)
 
 
 # --------------------------------------------------------------------------
@@ -192,11 +204,11 @@ def test_random_operation_sequence_invariants(policy_cls):
 def test_arc_ghost_hit_adjusts_p_and_promotes():
     p = ARCPolicy(capacity=4)
     for bid in range(1, 5):
-        p.on_free(freed(bid))
+        p.on_free(cached(bid))
     p.evict(1)  # bid 1 -> B1
-    assert 1 in p.b1
+    assert h(1) in p.b1, "ghost history is keyed by content hash"
     before = p.p
-    p.on_free(freed(1))
+    p.on_free(cached(1))
     assert p.p >= before
     assert 1 in p.t2
     p.validate()
@@ -206,7 +218,7 @@ def test_arc_ghost_bounded():
     p = ARCPolicy(capacity=3)
     for round_ in range(20):
         for bid in range(round_ * 10, round_ * 10 + 3):
-            p.on_free(freed(bid))
+            p.on_free(cached(bid))
         p.evict(3)
     p.validate()
     assert len(p.b1) <= 3 and len(p.b2) <= 3
@@ -302,12 +314,13 @@ def test_candidate_hit_keeps_heat_across_pin_and_free(policy_cls):
 def test_arc_ghost_hit_only_adapts_p_without_admitting():
     p = ARCPolicy(capacity=4)
     for bid in range(1, 5):
-        p.on_free(freed(bid))
+        p.on_free(cached(bid))
     p.evict(1)  # 1 -> B1
-    p.on_hit(freed(1))
+    assert h(1) in p.b1
+    p.on_hit(cached(1))
     assert 1 not in p.candidates(), "only on_free may admit a candidate"
     assert 1 in p.pinned_hot
-    p.on_free(freed(1))
+    p.on_free(cached(1))
     assert 1 in p.t2
     p.validate()
 
@@ -315,18 +328,18 @@ def test_arc_ghost_hit_only_adapts_p_without_admitting():
 def test_arc_b2_reinsertion_uses_t1_at_p_boundary():
     p = ARCPolicy(capacity=4)
     for bid in range(1, 5):
-        p.on_free(freed(bid))
-    p.on_hit(freed(1, request_id="h1"))
+        p.on_free(cached(bid))
+    p.on_hit(cached(1, request_id="h1"))
     p.evict(1)  # 2 -> B1
-    p.on_free(freed(2))  # p -> 1
+    p.on_free(cached(2))  # p -> 1
     p.evict(1)  # 3 -> B1
-    p.on_free(freed(3))  # p -> 2
+    p.on_free(cached(3))  # p -> 2
     assert p.evict(1) == [1]  # T2 LRU -> B2
     assert p.p == 2
-    p.on_free(freed(1))  # B2 reinsertion: p -> 1, 1 -> T2
+    p.on_free(cached(1))  # B2 reinsertion: p -> 1, 1 -> T2
     assert len(p.t1) == p.p == 1
     assert p.evict(1) == [4], "B2 reinsertion must replace T1 at the p boundary"
-    assert 4 in p.b1
+    assert h(4) in p.b1
     p.validate()
 
 

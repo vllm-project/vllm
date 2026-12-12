@@ -25,6 +25,28 @@
 | `reset_prefix_cache` | `reset()` + 清空元数据 | 策略候选与 ghost 全部清空 |
 | `get_new_blocks` | `_take_free_blocks` 询问策略 victim | 未缓存块仍在队首优先复用，保持原生局部性 |
 
+## 2.1 两种标识：候选集合用 block_id，ghost 用 block_hash
+
+`KVCacheBlock.block_id` 是物理显存槽位编号，会被复用；`block_hash`
+（`BlockHashWithGroupId`，哈希字节后附带 KV Cache Group 后缀）才是内容标识。
+两者的分工必须严格：
+
+| 结构 | 键 | 原因 |
+| --- | --- | --- |
+| `a1in` / `am` / `t1` / `t2` / lazy heap / reuse 计数 | `block_id` | 描述“某个槽位当前驻留什么”，只在驻留期间有意义 |
+| `a1out` / `b1` / `b2` ghost 历史 | `block_hash` | 描述“这段内容最近被淘汰过”，必须跨越槽位复用 |
+
+早期实现把 ghost 也按 `block_id` 索引，产生两类错误（已修复，回归测试见
+`tests/kv_cache_opt/test_ghost_logical_identity.py`）：
+
+- **误判**：槽位 7 原存 Prefix A，淘汰进 `a1out` 后被重新分配给 Prefix B；
+  B 释放时看到 `block_id == 7` 命中 ghost，把 B 当成 A 的复用而提升到 protected。
+- **漏判**：Prefix A 淘汰后由另一个槽位重新缓存，`block_id` 变了，ghost 记录
+  永远命中不了，真实的跨槽位复用信号丢失。
+
+`BlockPool` 传给策略的 `block_hash` 已经是 `BlockHashWithGroupId`，因此 Group
+标识天然包含在 ghost 键里；无 hash 的块（未进前缀缓存）不写 ghost、也不匹配 ghost。
+
 ## 3. 启用方式
 
 ```bash
@@ -44,12 +66,18 @@ pool = BlockPool(..., eviction_policy="2q",
 - `tests/kv_cache_opt/test_blockpool_integration.py`：注入最小依赖 stub 后
   **加载真实的修改版 `block_pool.py`**，验证默认 LRU 顺序、四种策略下
   free queue 与策略候选集合一致、pinned 双请求命中、request_id 去重、
-  reset 清空。共 10 项集成测试通过。
+  reset 清空。共 14 项集成测试通过。
+- 自研测试合计 82 项：策略语义 37、模拟器生命周期 23、BlockPool 集成 14、
+  ghost 逻辑标识回归 8。
 - 该 stub 测试使用的是简化的 free-queue，**不等价于 vLLM 官方
   `test_prefix_caching.py`**；它只证明埋点与候选集合一致。
 - 完整环境已安装 cu132 预编译依赖；通过 `PYTHONPATH` 强制导入本项目 worktree 后，
   RTX 5060 + Qwen3-0.6B 上已真实跑通 native / 2q / arc / prefix_cost_2q 四种策略。
-- 官方 `test_prefix_caching.py` 中与本项目相关的 10 个 node 已通过；全量 253 项未跑。
+- 官方 `test_prefix_caching.py` 中与本项目相关的 10 个 node（8 个 node id）已通过；
+  该文件**全量 253 项未跑完**：尝试运行后前 15 项通过，随后依赖 `facebook/opt-125m`
+  权重的用例在离线 WSL 环境 DNS 解析失败（`[Errno -3] Temporary failure in name
+  resolution`），每个用例重试约 100 s，证据见
+  `results/tests_prefix_official_network_blocked.log`。
 - 真实 A/B 的结论是**负/中性**：不做性能提升声明，详见 `docs/06_gpu_experiments.md`。
 
 ## 5. 复杂度（结构分析，不是基准测试结论）

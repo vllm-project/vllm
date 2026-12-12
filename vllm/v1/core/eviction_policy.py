@@ -19,7 +19,23 @@ Design contract (important):
 * ``evict``    -- return victim block_ids; every returned id must currently
   be a candidate and must have ``ref_cnt == 0``.
 
-The policy never mutates the block objects. It keys everything by ``block_id``.
+Identity model (important, fixed 2026-12-12 after review):
+
+* Candidate structures (``a1in`` / ``am`` / ``t1`` / ``t2`` / heap / reuse
+  counters) are keyed by **physical** ``block_id``: they describe what is
+  currently resident in a specific cache slot and are only meaningful while
+  the block holds that content.
+* History / ghost structures (``a1out`` / ``b1`` / ``b2``) are keyed by
+  **logical** ``block_hash`` (``BlockHashWithGroupId`` bytes, i.e. the hash
+  already carries the KV cache group suffix). A ghost records "this *content*
+  was recently evicted", which must survive the slot being repurposed.
+  Keying ghosts by ``block_id`` produced two errors: a false positive when
+  slot 7 was reused for different content, and a false negative when the same
+  content was re-cached in another slot.
+* A block without ``block_hash`` has no logical identity (it is not prefix
+  cached), so it is never pushed to nor matched against a ghost history.
+
+The policy never mutates the block objects.
 """
 
 from __future__ import annotations
@@ -33,6 +49,7 @@ from typing import Any, Iterable
 __all__ = [
     "Access",
     "as_access",
+    "GhostKey",
     "EvictionPolicy",
     "LRUPolicy",
     "TwoQPolicy",
@@ -196,6 +213,20 @@ class EvictionPolicy(ABC):
         self._last_request.clear()
 
 
+GhostKey = bytes
+
+
+def _ghost_key(a: Access) -> GhostKey | None:
+    """Logical content identity used by every ghost / history structure.
+
+    ``Access.block_hash`` comes from ``KVCacheBlock.block_hash``, which vLLM
+    builds with ``BlockHashWithGroupId`` (hash bytes + KV cache group suffix).
+    Group identity therefore travels with the key for free: the same token
+    prefix cached for a different KV cache group is a different ghost entry.
+    """
+    return a.block_hash
+
+
 def _assert_free(a: Access) -> None:
     if a.ref_cnt != 0:
         raise AssertionError(
@@ -284,19 +315,27 @@ class TwoQPolicy(EvictionPolicy):
         self.ghost_limit = max(8, capacity * ghost_multiplier)
         self.a1in: OrderedDict[int, Access] = OrderedDict()
         self.am: OrderedDict[int, Access] = OrderedDict()
-        self.a1out: OrderedDict[int, None] = OrderedDict()
+        # Ghost history is keyed by block_hash, not block_id: the slot can be
+        # repurposed for different content while the content may reappear in
+        # another slot.
+        self.a1out: OrderedDict[GhostKey, None] = OrderedDict()
         self.pinned_hot: set[int] = set()
 
-    def _ghost_push(self, bid: int) -> None:
-        self.a1out.pop(bid, None)
-        self.a1out[bid] = None
+    def _ghost_push(self, a: Access) -> None:
+        key = _ghost_key(a)
+        if key is None:
+            return
+        self.a1out.pop(key, None)
+        self.a1out[key] = None
         while len(self.a1out) > self.ghost_limit:
             self.a1out.popitem(last=False)
 
     def _promote(self, a: Access, target: OrderedDict[int, Access]) -> None:
         self.a1in.pop(a.block_id, None)
         self.am.pop(a.block_id, None)
-        self.a1out.pop(a.block_id, None)
+        key = _ghost_key(a)
+        if key is not None:
+            self.a1out.pop(key, None)
         target[a.block_id] = a.snapshot()
         self.promotions += 1
 
@@ -304,10 +343,11 @@ class TwoQPolicy(EvictionPolicy):
         a = as_access(obj)
         _assert_free(a)
         self.tick()
+        key = _ghost_key(a)
         if a.block_id in self.pinned_hot:
             self.pinned_hot.discard(a.block_id)
             self._promote(a, self.am)
-        elif a.block_id in self.a1out:
+        elif key is not None and key in self.a1out:
             self._promote(a, self.am)
         else:
             self.a1in.pop(a.block_id, None)
@@ -331,7 +371,9 @@ class TwoQPolicy(EvictionPolicy):
         else:
             # Pinned or already evicted: the hit still counts.
             self.pinned_hot.add(a.block_id)
-            self.a1out.pop(a.block_id, None)
+            key = _ghost_key(a)
+            if key is not None:
+                self.a1out.pop(key, None)
 
     def on_pin(self, obj: Any) -> None:
         bid = as_access(obj).block_id
@@ -350,7 +392,7 @@ class TwoQPolicy(EvictionPolicy):
         for _ in range(max(0, n)):
             if self.a1in:
                 bid, a = self.a1in.popitem(last=False)
-                self._ghost_push(bid)
+                self._ghost_push(a)
             elif self.am:
                 bid, a = self.am.popitem(last=False)
             else:
@@ -390,17 +432,24 @@ class ARCPolicy(EvictionPolicy):
         super().__init__(capacity, **kwargs)
         self.t1: OrderedDict[int, Access] = OrderedDict()
         self.t2: OrderedDict[int, Access] = OrderedDict()
-        self.b1: OrderedDict[int, None] = OrderedDict()
-        self.b2: OrderedDict[int, None] = OrderedDict()
+        self.b1: OrderedDict[GhostKey, None] = OrderedDict()
+        self.b2: OrderedDict[GhostKey, None] = OrderedDict()
         self.p = 0
         self.pinned_hot: set[int] = set()
         # Last block re-admitted from B2; carries ARC's "c in B2" boundary
-        # signal to evict(), which runs separately from the admission.
+        # signal to evict(), which runs separately from the admission. This is
+        # a residency marker for a physical slot, so it stays a block_id.
         self._last_b2_admit: int | None = None
 
-    def _ghost_push(self, ghost: OrderedDict[int, None], bid: int) -> None:
-        ghost.pop(bid, None)
-        ghost[bid] = None
+    def _ghost_push(self, ghost: OrderedDict[GhostKey, None], a: Access) -> None:
+        # B1/B2 are content histories, keyed by block_hash: a ghost hit must
+        # survive the slot being repurposed and must still fire if the same
+        # content comes back in a different slot.
+        key = _ghost_key(a)
+        if key is None:
+            return
+        ghost.pop(key, None)
+        ghost[key] = None
         while len(ghost) > self.capacity:
             ghost.popitem(last=False)
 
@@ -415,8 +464,10 @@ class ARCPolicy(EvictionPolicy):
     def _insert(self, a: Access, target: OrderedDict[int, Access]) -> None:
         self.t1.pop(a.block_id, None)
         self.t2.pop(a.block_id, None)
-        self.b1.pop(a.block_id, None)
-        self.b2.pop(a.block_id, None)
+        key = _ghost_key(a)
+        if key is not None:
+            self.b1.pop(key, None)
+            self.b2.pop(key, None)
         target[a.block_id] = a.snapshot()
         self.admissions += 1
 
@@ -424,14 +475,15 @@ class ARCPolicy(EvictionPolicy):
         a = as_access(obj)
         _assert_free(a)
         self.tick()
+        key = _ghost_key(a)
         if a.block_id in self.pinned_hot:
             self.pinned_hot.discard(a.block_id)
             self._insert(a, self.t2)
-        elif a.block_id in self.b1:
+        elif key is not None and key in self.b1:
             self._adjust_p(in_b1=True)
             self._insert(a, self.t2)
             self._last_b2_admit = None
-        elif a.block_id in self.b2:
+        elif key is not None and key in self.b2:
             self._adjust_p(in_b1=False)
             self._insert(a, self.t2)
             self._last_b2_admit = a.block_id
@@ -447,6 +499,7 @@ class ARCPolicy(EvictionPolicy):
         self.tick()
         self.hits += 1
         bid = a.block_id
+        key = _ghost_key(a)
         if bid in self.t1:
             self.t1.pop(bid)
             self.t2[bid] = a.snapshot()
@@ -456,14 +509,16 @@ class ARCPolicy(EvictionPolicy):
             self.t2.move_to_end(bid)
             self.t2[bid] = a.snapshot()
             self.pinned_hot.add(bid)
-        elif bid in self.b1 or bid in self.b2:
-            in_b1 = bid in self.b1
+        elif key is not None and (key in self.b1 or key in self.b2):
+            in_b1 = key in self.b1
             self._adjust_p(in_b1=in_b1)
-            self.b1.pop(bid, None)
-            self.b2.pop(bid, None)
+            self.b1.pop(key, None)
+            self.b2.pop(key, None)
             # Ghost hits adapt p only; on_free is the sole admission point.
+            # The boundary marker is cleared because a content hit says
+            # nothing about this physical slot's residency in T2.
             self.pinned_hot.add(bid)
-            self._last_b2_admit = None if in_b1 else bid
+            self._last_b2_admit = None
         else:
             # Pinned hit: frequency signal preserved for the next free.
             self.pinned_hot.add(bid)
@@ -493,13 +548,13 @@ class ARCPolicy(EvictionPolicy):
                         and len(self.t1) == self.p)
             if self.t1 and (len(self.t1) > self.p or boundary):
                 bid, a = self.t1.popitem(last=False)
-                self._ghost_push(self.b1, bid)
+                self._ghost_push(self.b1, a)
             elif self.t2:
                 bid, a = self.t2.popitem(last=False)
-                self._ghost_push(self.b2, bid)
+                self._ghost_push(self.b2, a)
             elif self.t1:
                 bid, a = self.t1.popitem(last=False)
-                self._ghost_push(self.b1, bid)
+                self._ghost_push(self.b1, a)
             else:
                 break
             self.on_evict(a)
@@ -569,7 +624,7 @@ class PrefixCostAware2QPolicy(EvictionPolicy):
         self.ghost_limit = max(8, capacity * ghost_multiplier)
         self.a1in: OrderedDict[int, Access] = OrderedDict()
         self.am: OrderedDict[int, Access] = OrderedDict()
-        self.a1out: OrderedDict[int, None] = OrderedDict()
+        self.a1out: OrderedDict[GhostKey, None] = OrderedDict()
         self.pinned_hot: set[int] = set()
         self.reuse: dict[int, int] = {}
         self.last_access: dict[int, int] = {}
@@ -598,16 +653,22 @@ class PrefixCostAware2QPolicy(EvictionPolicy):
         heapq.heappush(self._heap, (self._decayed(a.block_id, self._base_score(a)),
                                     a.block_id, ver))
 
-    def _ghost_push(self, bid: int) -> None:
-        self.a1out.pop(bid, None)
-        self.a1out[bid] = None
+    def _ghost_push(self, a: Access) -> None:
+        # Ghost history is keyed by block_hash, not block_id.
+        key = _ghost_key(a)
+        if key is None:
+            return
+        self.a1out.pop(key, None)
+        self.a1out[key] = None
         while len(self.a1out) > self.ghost_limit:
             self.a1out.popitem(last=False)
 
     def _insert_am(self, a: Access) -> None:
         self.a1in.pop(a.block_id, None)
         self.am.pop(a.block_id, None)
-        self.a1out.pop(a.block_id, None)
+        key = _ghost_key(a)
+        if key is not None:
+            self.a1out.pop(key, None)
         snap = a.snapshot()
         self.am[a.block_id] = snap
         self.last_access[a.block_id] = self._clock
@@ -646,12 +707,13 @@ class PrefixCostAware2QPolicy(EvictionPolicy):
         _assert_free(a)
         self.tick()
         bid = a.block_id
+        key = _ghost_key(a)
         self.reuse.setdefault(bid, 0)
         if bid in self.pinned_hot:
             self.pinned_hot.discard(bid)
             self._insert_am(a)
-        elif bid in self.a1out:
-            self.a1out.pop(bid)
+        elif key is not None and key in self.a1out:
+            self.a1out.pop(key)
             self._insert_am(a)
         else:
             snap = a.snapshot()
@@ -681,7 +743,9 @@ class PrefixCostAware2QPolicy(EvictionPolicy):
         else:
             # Pinned or evicted. Record the signal; promotion happens on free.
             self.pinned_hot.add(bid)
-            self.a1out.pop(bid, None)
+            key = _ghost_key(a)
+            if key is not None:
+                self.a1out.pop(key, None)
 
     def on_pin(self, obj: Any) -> None:
         bid = as_access(obj).block_id
@@ -706,7 +770,7 @@ class PrefixCostAware2QPolicy(EvictionPolicy):
         for _ in range(max(0, n)):
             if self.a1in:
                 bid, a = self.a1in.popitem(last=False)
-                self._ghost_push(bid)
+                self._ghost_push(a)
             elif self.am:
                 bid = self._am_victim()
                 if bid is None:

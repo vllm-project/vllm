@@ -1,6 +1,8 @@
 # 06 · 真实 GPU 实验：设计、结果与结论
 
-状态：**已完成（2026-12-12）**。本文只记录真实运行过的结果；模拟结果见 `04_experiments.md`。
+状态：**已完成（2026-12-12，ghost 标识修复后重跑）**。本文只记录真实运行过的结果；
+模拟结果见 `04_experiments.md`。修复前的 144 行数据已归档到
+`results/archive_pre_ghost_fix/`，**不可引用**。
 
 ## 1. 实验平台
 
@@ -41,16 +43,16 @@ TTFT 从 `RequestOutput.metrics.first_token_latency` 读取。该字段只有在
 
 | 运行 | tag 前缀 | 规模 | 证据文件 |
 | --- | --- | --- | --- |
-| 指标提取 smoke | `metric_smoke2` | 1 case，TTFT 20/20 | `vllm_metric_smoke2.json` |
 | 全容量 A/B | `gpu_ab` | 4 policy × 4 workload × 3 seed = 48 行 | `vllm_gpu_ab_*.csv`、`gpu_ab_summary.md/json` |
 | 受限容量 A/B（正序） | `small_ab` | 48 行 | `vllm_small_ab_*.csv`、`small_ab_summary.md/json` |
 | 受限容量 A/B（逆序） | `small_ab_rev` | 48 行 | `vllm_small_ab_rev_*.csv`、`small_ab_rev_summary.md/json` |
 
-原始 stdout/stderr 日志分别保存为对应 `results/<tag>.log`。
+共 144 行 CSV，全部为 ghost 逻辑标识修复后的最终代码产出；原始 stdout/stderr 日志
+保存为对应 `results/<tag>.log`。修复前那轮 144 行数据不再使用。
 
 ## 4. 结果
 
-### 4.1 全容量：无缓存压力，不能得出策略收益
+### 4.1 全容量：无缓存压力，策略基本不生效
 
 自动 KV 预算下缓存容量足够大，四种策略在四类 workload 上的 cache hit rate **完全一致**：
 
@@ -61,52 +63,73 @@ TTFT 从 `RequestOutput.metrics.first_token_latency` 读取。该字段只有在
 | multi_session | 0.7607 |
 | mixed | 0.4660 |
 
-因此该轮里 TTFT / wall 的百分比变化不能归因于淘汰策略。例如 shared 上三个自定义策略
-的 TTFT p50 相对 native 低 20% 左右，但命中率完全没变，且 native 是第一轮冷启动；
-这更像启动顺序/调度波动。**不写成性能提升。**
+因此该轮里 TTFT / wall 的百分比变化不能归因于淘汰策略：同一轮中
+`multi_session` 的 PC2Q TTFT p50 是 −7.51%，`mixed` 的 PC2Q 却是 +12.17%，
+而 `mixed` 的 ARC 是 −11.53% —— 命中率完全相同却出现十几个百分点的正负摆动，
+只能解释为批处理调度与启动顺序噪声。**不写成性能提升。**
 
-### 4.2 受限容量：命中率差异稳定，且对自研策略不利
+### 4.2 受限容量：修复 ghost 标识后，命中率差异转为小幅正向且完全可复现
 
-在 64 MiB / 576 tokens 下，`multi_session` 出现真实缓存压力。native 基线命中率为
-**0.4455**；正序与逆序两轮中，各策略命中率完全一致，说明命中率差异不是顺序偏差：
+在 64 MiB / 576 tokens 下，`multi_session` 出现真实缓存压力。正序与逆序两轮中，
+每个策略、每个 seed 的 `cached_tokens` **逐位相同**，说明命中率是确定性的，
+不是启动顺序造成的：
 
 | policy | 正序命中率 | 逆序命中率 | 相对 native |
 | --- | ---: | ---: | ---: |
 | native | 0.4455 | 0.4455 | — |
-| 2q | 0.4198 | 0.4198 | −5.96% |
-| arc | 0.4283 | 0.4283 | −3.80% |
-| prefix_cost_2q | 0.4152 | 0.4152 | −7.02% |
+| 2q | 0.4501 | 0.4501 | **+1.03%** |
+| arc | 0.4485 | 0.4485 | **+0.67%** |
+| prefix_cost_2q | 0.4500 | 0.4500 | **+1.01%** |
 
-`shared` 与 `mixed` 的命中率仍完全相同；`scan` 全为 0。也就是说，真实 GPU 上
-`PrefixCostAware-2Q` **没有提升**命中率，在受限多会话负载下反而下降约 7%。
+`shared`（0.8424）与 `mixed`（0.4540）三策略与 native 完全相同；`scan` 全为 0
+（一次性 Prompt 无可复用前缀，这是设计使然）。
 
-### 4.3 时间指标：方向随启动顺序翻转，不能声称稳定收益
+### 4.3 修复前后对照：ghost 标识 bug 是上一轮“−7%”的主因
 
-以 `multi_session` 的 PC2Q 为例：
-
-| 轮次 | TTFT p50 相对 native | wall 相对 native |
+| policy | 修复前（5e072b0） | 修复后（当前代码） |
 | --- | ---: | ---: |
-| 正序（native 先启动） | −0.31% | −0.18% |
-| 逆序（native 后启动） | +1.96% | +1.63% |
+| 2q | 0.4198（−5.96%） | 0.4501（+1.03%） |
+| arc | 0.4283（−3.80%） | 0.4485（+0.67%） |
+| prefix_cost_2q | 0.4152（−7.02%） | 0.4500（+1.01%） |
 
-`shared` 上 PC2Q 的 TTFT p50 从正序 +0.72% 变为逆序 −6.89%。这类符号翻转说明
-离线批处理下的 TTFT/wall 对引擎启动顺序、CUDA 缓存与调度非常敏感；3 个 seed 不足以
-支撑“TTFT 降低 X%”的结论。
+也就是说：ghost 队列按 `block_id` 索引时，槽位复用会把无关内容误判成 ghost hit，
+把没有复用价值的内容提前塞进 protected 层，反而挤掉了真正的热点前缀；修复后
+这一层保护才真正起作用。收益幅度很小（相对 +1%），但在两个方向、三个 seed 上完全一致。
+
+### 4.4 时间指标：仍不能声称 TTFT / 吞吐收益
+
+受限 `multi_session` 的 TTFT p50（ms，3 seed 均值）：
+
+| 轮次 | native | 2q | arc | pc2q |
+| --- | ---: | ---: | ---: | ---: |
+| 正序 | 742.2 | 726.2（−2.2%） | 750.0（+1.1%） | 748.4（+0.8%） |
+| 逆序 | 732.0 | 727.3（−0.6%） | 741.5（+1.3%） | 762.6（+4.2%） |
+
+PC2Q 在命中率略高的同时，TTFT 两轮都略差；2Q 两轮都略好，但幅度只有 0.6–2.2%，
+且在 `mixed` 上符号翻转（正序 −2.6%、逆序 +0.2%）。8 个输出 token、60 个请求的
+离线批处理下，这点差异落在调度噪声里。**因此不写“TTFT 降低 X%”“吞吐提升 X%”。**
 
 ## 5. 结论（必须原样保留边界）
 
 1. **工程完成**：策略已在真实 vLLM + RTX 5060 + Qwen3-0.6B 上端到端跑通；
    TTFT、缓存命中率、wall 与吞吐指标均可复现地采集。
-2. **正确性完成**：64 项自研 CPU 测试通过；完整 vLLM 环境下官方
-   `test_prefix_caching.py` 的 10 个相关 node（含 `test_reset_prefix_cache`、
-   `test_maybe_evict_cached_block`、BlockRemoved / cached-block events 参数化用例）通过。
-3. **性能结论为负/中性**：真实 GPU A/B 不支持“PC2Q 提升 TTFT 或吞吐”的说法；
-   在受限多会话负载下，PC2Q 的 cache hit rate 相对 native 下降约 7%。
-4. **模拟与运行时不一致**：CPU 模拟器在 multi_session 报告 block hit +4.33%、
-   重计算 token −3.04%，但真实运行未复现。差异可能来自 vLLM 的调度器批处理、
-   chunked prefill、hash group、preemption 与真实块生命周期；本项目没有进一步声称因果。
-5. **简历表达应突出方法论**：端到端集成 + 顺序控制 A/B + 如实报告负结果，
-   比声称一个未经验证的性能数字更可信。
+2. **正确性完成**：82 项自研 CPU 测试通过（策略 37 / 模拟器 23 / BlockPool stub 集成 14 /
+   ghost 逻辑标识回归 8）；完整 vLLM 环境下官方 `test_prefix_caching.py` 的 10 个相关
+   node 通过。该文件全量 253 项**没有完整跑完**：试跑前 15 项通过后，依赖
+   `facebook/opt-125m` 权重的用例在离线环境 DNS 失败
+   （`results/tests_prefix_official_network_blocked.log`），单例重试约 100 s。
+3. **发现并修复一个真实设计缺陷**：2Q / ARC / PC2Q 的 ghost 历史按物理 `block_id`
+   索引，槽位复用会造成误判与漏判；改为逻辑 `block_hash`（含 KV Cache Group 后缀）后，
+   受限多会话命中率由“−7%”变为“+1%”，并有两条专门回归测试锁住该行为。
+4. **性能结论是小幅正向但不足以支撑性能宣称**：全容量无差异；受限 `multi_session`
+   命中率 +0.67%~+1.03%（确定性、双向一致），TTFT / 吞吐无可复现收益；
+   PC2Q 相对普通 2Q **没有额外收益**（0.4500 vs 0.4501），自研评分项在本负载未体现价值。
+5. **模拟与运行时方向一致、量级差一个数量级**：CPU 模拟器 multi_session
+   block hit +7.97% / 重计算 token −5.59%，真实 GPU 命中率 +1.01%。
+   差异可能来自调度器批处理、chunked prefill 与真实块生命周期；不做因果声称。
+6. **简历表达应突出方法论**：端到端集成 + 顺序控制 A/B + 自己找出并修复标识缺陷 +
+   如实报告“收益很小”，比编一个性能数字可信得多。
+
 
 ## 6. 复现命令
 

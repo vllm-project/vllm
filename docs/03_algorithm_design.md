@@ -53,12 +53,33 @@ chain_bonus = (chain_length − prefix_position) / chain_length
   `_compact_heap()` 中保持有界。**不宣称 O(1) amortized。**
 - hit / free / pin 路径不做扫描；`_policy_access()` 只读取块已有字段与 O(1) 元数据字典。
 
+## 4.1 Ghost 历史的标识：必须用内容 hash，不能用电槽 id
+
+2Q 的 `A1out` 与 ARC 的 `B1` / `B2` 都表示“这段*内容*刚被淘汰过”。
+如果用 `block_id` 做键，语义就退化成“这个*槽位*刚被淘汰过”，会同时产生误判与漏判：
+
+| 场景 | 用 `block_id` 的结果 | 用 `block_hash` 的结果 |
+| --- | --- | --- |
+| 槽位 7 存 A 被淘汰，槽位 7 重新装入 B 并释放 | B 被误判为 A 的 ghost hit，直接进 protected（一次扫描就能骗过 scan-resistant 准入） | B 作为新内容进 probationary，A 的 ghost 记录保留 |
+| A 被淘汰后，由槽位 11 重新缓存 A | 键从 7 变 11，ghost 永远命中不了，复用信号丢失 | 键仍是 A 的 hash，命中并提升 |
+
+因此本项目的键划分是：**候选/驻留结构用 `block_id`，ghost/历史结构用
+`block_hash`**。`vLLM` 的 `block_hash` 是 `BlockHashWithGroupId`，Group 后缀
+天然进入键，所以同一 token 前缀在不同 KV Cache Group 下不会互相冒充。
+无 hash 的块不参与 ghost（它们本来就不在前缀缓存里）。
+
+这条修复改变了模拟器与真实 GPU 的实验数值：修复前 ghost 命中既会误触发、
+也会漏触发，等于给 2Q/ARC/PC2Q 的准入逻辑加了随机噪声；当前所有实验数据
+都是修复后重跑的（旧的修复前数据归档在
+`benchmarks/kv_cache_eviction/results/archive_pre_ghost_fix/`，不可引用）。
+
 ## 5. 与已有工作的差异（避免误称原创）
 
 - PR #40270 已提出 GPU KV Cache 可插拔 LRU/2Q/ARC，并有 `ref_cnt > 0` 命中讨论。
   本项目是**基于 4cc0dd4 的独立实现 + 针对该语义的回归测试**，不是原创可插拔框架。
 - PR #27539 已有 Frequency- and Cost-Aware Eviction。
   本项目**不把“频率 × 成本”当原创点**，差异化只放在：
-  pinned-hit 正确性的显式测试、scan-resistant admission、前缀位置/链价值建模、
+  pinned-hit 正确性的显式测试、ghost 历史的逻辑标识与对应回归测试、
+  scan-resistant admission、前缀位置/链价值建模、
   可复现 workload trace 与同容量对照方法。
 - 没有上游合并，不能写“贡献给 vLLM 官方主线”；只能写“基于 vLLM 二次开发”。

@@ -3,20 +3,23 @@
 本目录是 `kv-cache-eviction` Git Worktree，基线 vLLM `4cc0dd4`（v0.35.0）。
 **本文件与上游 `README.md` 分开，避免覆盖官方仓库文档。**
 
-## 当前状态（2026-12-12）
+## 当前状态（2026-12-12，ghost 标识修复后）
 
 | 状态 | 内容 |
 | --- | --- |
-| ✅ 已完成 | 源码生命周期分析、LRU/2Q/ARC/PrefixCostAware-2Q 纯 Python 实现、64 项自研测试 |
+| ✅ 已完成 | 源码生命周期分析、LRU/2Q/ARC/PrefixCostAware-2Q 纯 Python 实现、**82 项自研测试** |
 | ✅ 已完成 | BlockPool 策略埋点 + Coordinator 参数透传 + `touch(request_id=...)`；默认路径兼容 |
+| ✅ 已完成 | **修复 ghost 队列误用物理 `block_id` 的设计缺陷**，ghost 历史改用逻辑 `block_hash`，并加 8 项回归测试 |
 | ✅ 已完成 | cu132 GPU 环境安装、真实 vLLM + RTX 5060 + Qwen3-0.6B 推理跑通 |
-| ✅ 已完成 | 全容量与受限容量真实 A/B（4 策略 × 4 负载 × 3 seed，正序+逆序控制），共 144 行 CSV |
+| ✅ 已完成 | 全容量与受限容量真实 A/B（4 策略 × 4 负载 × 3 seed，正序+逆序控制），共 144 行 CSV，**修复后重跑** |
 | ✅ 已完成 | 官方 `test_prefix_caching.py` 相关 10 个 node 回归通过 |
-| ⚠️ 结论 | **性能结论为负/中性**：全容量无差异；受限 multi_session 下 PC2Q 命中率相对 native 下降约 7%；不做 TTFT/吞吐提升声明 |
-| ❌ 未完成 | 官方全量回归、在线 serving / 多卡 / 更多 seed、上游 PR 合并 |
+| ⚠️ 结论 | 受限 `multi_session` 命中率相对 native **+0.67%~+1.03%（确定性、双向一致）**；TTFT/吞吐无可复现收益；PC2Q 未优于普通 2Q |
+| ❌ 未完成 | 官方该文件全量 253 项（试跑卡在需要 `facebook/opt-125m` 的用例，离线 DNS 失败）、在线 serving / 多卡 / 更多 seed、上游 PR 合并 |
 
-**不要把模拟器里的 +4.33% 多会话命中率写成“vLLM 性能提升 4.33%”。**
+**不要把模拟器里的 +7.97% 多会话命中率写成“vLLM 性能提升 7.97%”。**
 真实 GPU 结果见 `docs/06_gpu_experiments.md`，状态与简历表达见 `docs/05_status_and_resume.md`。
+修复前（ghost 按 block_id 索引）的旧数据归档在
+`benchmarks/kv_cache_eviction/results/archive_pre_ghost_fix/`，**不可引用**。
 
 ## 环境与隔离
 
@@ -38,7 +41,7 @@ commit-scoped wheel 索引只有 cu132。
 cd ~/vllm-opt/vllm-kv-cache
 source /home/jhb/.venvs/vllm-kv-cache/bin/activate
 
-# 1. 64 项自研测试：策略语义 + 模拟器 + 真实 BlockPool 埋点
+# 1. 82 项自研测试：策略语义 + 模拟器 + 真实 BlockPool 埋点 + ghost 标识回归
 python -m pytest tests/kv_cache_opt -q --confcutdir=tests/kv_cache_opt
 
 # 2. CPU trace 实验（4 workload × 5 policy × 3 seed）
@@ -95,7 +98,7 @@ export VLLM_KV_EVICTION_POLICY=prefix_cost_2q   # 2q | arc | prefix_cost_2q；na
 kv_cache_opt/            纯 Python 模拟器、workload、路径加载器
 vllm/v1/core/eviction_policy.py   策略实现（真实 vLLM 集成点）
 vllm/v1/core/block_pool.py        BlockPool 埋点（相对基线 +139 行）
-tests/kv_cache_opt/      64 项自研测试（含 stub 版 BlockPool 集成测试）
+tests/kv_cache_opt/      82 项自研测试（含 stub 版 BlockPool 集成与 ghost 标识回归）
 benchmarks/kv_cache_eviction/     CPU/GPU 实验脚本、summarizer、results/
 docs/00..06              环境、源码分析、集成、算法、CPU/GPU 实验、状态与简历
 ```

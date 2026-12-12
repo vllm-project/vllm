@@ -1,0 +1,405 @@
+(MainProcess pid=46303) INFO 12-12 01:08:09 [startup.py:96] non-default args: {'max_model_len': 1024, 'enable_prefix_caching': True, 'gpu_memory_utilization': 0.55, 'renderer_num_workers': 1, 'model': '/home/jhb/huggingface/Qwen3-0.6B'}
+(MainProcess pid=46303) WARNING 12-12 01:08:09 [interface.py:1707] Unknown vLLM environment variable detected: VLLM_KV_EVICTION_POLICY
+(MainProcess pid=46303) INFO 12-12 01:08:09 [model.py:788] Resolved architecture: Qwen3ForCausalLM
+(MainProcess pid=46303) INFO 12-12 01:08:09 [model.py:2434] Using max model len 1024
+(MainProcess pid=46303) INFO 12-12 01:08:10 [scheduler.py:394] Chunked prefill is enabled with max_num_batched_tokens=8192.
+(MainProcess pid=46303) INFO 12-12 01:08:10 [kernel.py:601] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['triton', 'native'], rotary_embedding=['native'], rotary_embedding_query_only=['native'])
+(MainProcess pid=46303) WARNING 12-12 01:08:12 [system_utils.py:165] We must use the `spawn` multiprocessing start method. Overriding VLLM_WORKER_MULTIPROC_METHOD to 'spawn'. See https://docs.vllm.ai/en/latest/usage/troubleshooting.html#python-multiprocessing for more information. Reasons: WSL is detected and NVML is not compatible with fork
+(MainProcess pid=46303) INFO 12-12 01:08:12 [numa_utils.py:575] Automatic NUMA binding unavailable on this host; starting unbound. Enable debug logging for the skip reason.
+(EngineCore pid=46422) INFO 12-12 01:08:19 [core.py:156] Initializing a V1 LLM engine (v0.35.1.dev2+gfecb7ebb7) with config: model='/home/jhb/huggingface/Qwen3-0.6B', speculative_config=None, tokenizer='/home/jhb/huggingface/Qwen3-0.6B', skip_tokenizer_init=False, tokenizer_mode=auto, revision=None, tokenizer_revision=None, trust_remote_code=False, dtype=torch.bfloat16, max_seq_len=1024, download_dir=None, load_format=auto, tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=False, quantization=None, quantization_config=None, enforce_eager=False, aux_output_config=AuxOutputConfig(enable_return_routed_experts=False, max_bytes=None), kv_cache_dtype=auto, device_config=cuda, structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=False, disable_additional_properties=False, reasoning_parser='', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, per_request_spec_decode_metrics='none', kv_cache_metrics=False, kv_cache_metrics_sample=0.01, custom_histogram_buckets=None, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_mode='warn', jit_monitor_verbose=False), seed=0, served_model_name=/home/jhb/huggingface/Qwen3-0.6B, enable_prefix_caching=True, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': ['none'], 'ir_enable_torch_wrap': True, 'splitting_ops': ['vllm::unified_attention_with_output', 'vllm::unified_mla_attention_with_output', 'vllm::mamba_mixer2', 'vllm::short_conv', 'vllm::zaya_cca', 'vllm::qwen4_exp_ple_short_conv', 'vllm::qwen4_exp_qsa_with_output', 'vllm::qwen4_exp_qsa_prepare_with_output', 'vllm::linear_attention', 'vllm::qwen_gdn_attention_core', 'vllm::qwen_gdn_attention_core_fused_norm_packed', 'vllm::qwen_gdn_attention_core_fused_norm_rocm', 'vllm::gdn_attention_core_xpu', 'vllm::olmo_hybrid_gdn_full_forward', 'vllm::nemotron_shortcut_gdp', 'vllm::nemotron_shortcut_sdsa_indexer', 'vllm::sparse_attn_indexer', 'vllm::rocm_aiter_sparse_attn_indexer', 'vllm::deepseek_v4_attention', 'vllm::hpc_rope_norm_forward', 'vllm::step5_csa_attention', 'vllm::unified_kv_cache_update', 'vllm::unified_mla_kv_cache_update'], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_token_budget': 5120, 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': [], 'compile_ranges_endpoints': [8192], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'use_breakable_cudagraph': False, 'cudagraph_num_of_warmups': 1, 'cudagraph_capture_sizes': [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512], 'prefill_cudagraph_capture_token_sizes': [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512], 'max_prefill_cudagraph_capture_tokens': 512, 'decode_cudagraph_capture_request_sizes': [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256], 'max_decode_cudagraph_capture_requests': 256, 'max_decode_cudagraph_capture_tokens': None, 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': False, 'fuse_act_quant': False, 'fuse_attn_quant': False, 'fuse_allreduce_rms': False, 'enable_qk_norm_rope_fusion': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False, 'fuse_qk_norm_rope_kvcache': False}, 'max_cudagraph_capture_size': 512, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['triton', 'native'], rotary_embedding=['native'], rotary_embedding_query_only=['native']), enable_flashinfer_autotune=True, enable_flashinfer_mm_encoder_autotune=False, enable_rocm_segmented_attn_autotune=False, enable_rocm_aiter_gemm_warmup=False, enable_cutedsl_warmup=True, enable_jit_warmup=True, monokernel=False, moe_backend='auto', step5_attention_backend='native', sparse_indexer_topk_backend='auto', flashinfer_sparse_mla_kernel='auto', linear_backend='auto', linear_backend_per_quant=None, rdna_hybrid_w4a16_prefill_dequant='disable', b12x_moe_uncompressed_scales=False)
+(EngineCore pid=46422) INFO 12-12 01:08:22 [parallel_state.py:1981] world_size=1 rank=0 local_rank=0 distributed_init_method=file:///tmp/vllm_dist_bfc93adc0f334490a5e89b0dd897b7c7 backend=nccl
+(EngineCore pid=46422) INFO 12-12 01:08:22 [parallel_state.py:2461] rank 0 in world size 1 is assigned as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, ETP rank 0, EP rank N/A, EPLB rank N/A
+(EngineCore pid=46422) WARNING 12-12 01:08:22 [flashinfer.py:151] FlashInfer's precompiled kernels are missing or do not match flashinfer-python 0.7.6.post1 (flashinfer-cubin not installed, flashinfer-jit-cache not installed). FlashInfer then downloads and compiles kernels at startup, which can take several minutes, or fails to import mismatched ones. Run `vllm download-kernels` in this Python environment to install them.
+(EngineCore pid=46422) INFO 12-12 01:08:26 [cuda.py:238] NVIDIA Confidential Computing not detected: NVML failed: NVMLError_NotSupported(3)
+(EngineCore pid=46422) WARNING 12-12 01:08:26 [buffer_utils.py:69] Pinned host memory is not available on this platform; UVA buffers fall back to pageable host memory with explicit host-to-device copies.
+(EngineCore pid=46422) INFO 12-12 01:08:26 [model_runner.py:421] Loading model from scratch...
+(EngineCore pid=46422) INFO 12-12 01:08:29 [flash_attn.py:1201] Using FlashAttention version 2
+(EngineCore pid=46422) INFO 12-12 01:08:30 [base_loader.py:149] Initializing model took 3.726268 seconds
+(EngineCore pid=46422) INFO 12-12 01:08:30 [weight_utils.py:1090] Filesystem type for checkpoints: EXT4. Checkpoint size: 1.40 GiB. Available RAM: 2.52 GiB.
+(EngineCore pid=46422) INFO 12-12 01:08:30 [weight_utils.py:1113] Auto-prefetch is disabled because the filesystem (EXT4) is not a recognized network FS (NFS/Lustre). If you want to force prefetching, start vLLM with --safetensors-load-strategy=prefetch.
+Loading safetensors checkpoint shards:   0% Completed | 0/1 [00:00<?, ?it/s]
+Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:15<00:00, 15.18s/it]
+Loading safetensors checkpoint shards: 100% Completed | 1/1 [00:15<00:00, 15.18s/it]
+
+(EngineCore pid=46422) INFO 12-12 01:08:45 [default_loader.py:572] Loading weights took 15.21 seconds
+(EngineCore pid=46422) INFO 12-12 01:08:47 [utils.py:415] Backends selected for Qwen3ForCausalLM (/home/jhb/huggingface/Qwen3-0.6B):
+(EngineCore pid=46422) INFO 12-12 01:08:47 [utils.py:415]   layer     | count | backend                  | modules
+(EngineCore pid=46422) INFO 12-12 01:08:47 [utils.py:415]   attention |    28 | FLASH_ATTN               | model.layers.[0-27].self_attn.attn
+(EngineCore pid=46422) INFO 12-12 01:08:47 [utils.py:415]   linear    |   114 | unquantized [w=bfloat16] | model.embed_tokens, model.layers.[0-27].self_attn.{qkv_proj,o_proj}, model.layers.[0-27].mlp.{gate_up_proj,down_proj}, lm_head
+(EngineCore pid=46422) INFO 12-12 01:08:47 [model_runner.py:461] Model loading took 1.12 GiB memory and 20.427031 seconds
+(EngineCore pid=46422) INFO 12-12 01:08:47 [topk_topp_sampler.py:119] Using FlashInfer for top-p & top-k sampling.
+(EngineCore pid=46422) INFO 12-12 01:08:47 [torch_utils.py:302] Reducing Torch threads from 16 to 1 for serving. Set OMP_NUM_THREADS in the external environment to override.
+(EngineCore pid=46422) INFO 12-12 01:08:47 [utils.py:428] Using LBNHC KV cache layout.
+(EngineCore pid=46422) INFO 12-12 01:08:49 [caching.py:357] reconstructed serializable fn from standalone compile artifacts. num_artifacts=3 num_submods=29
+(EngineCore pid=46422) INFO 12-12 01:08:49 [decorators.py:322] [backbone] Directly load AOT compilation from path /home/jhb/.cache/vllm/torch_compile_cache/torch_aot_compile/ec2e76e7732a31d063d7bb635c2988009c311477cc4c7ce51591d8c3c49b6db3/rank_0_0/model
+(EngineCore pid=46422) INFO 12-12 01:08:49 [monitor.py:62] [backbone] torch.compile took 0.44 s in total
+(EngineCore pid=46422) INFO 12-12 01:08:49 [monitor.py:91] [backbone] Initial profiling/warmup run took 0.12 s
+(EngineCore pid=46422) INFO 12-12 01:08:50 [gpu_worker.py:866] Available KV cache memory: 2.47 GiB
+(EngineCore pid=46422) INFO 12-12 01:08:50 [kernel_warmup.py:298] JIT kernel warmup starting.
+(EngineCore pid=46422) INFO 12-12 01:08:50 [kernel_warmup.py:308] JIT kernel warmup finished in 0.00s.
+(EngineCore pid=46422) WARNING 12-12 01:08:50 [deep_gemm.py:184] DeepGEMM kernels are disabled: DeepGEMM's JIT needs nvcc 12.9 or newer, found 12.8 at /usr/local/cuda/bin/nvcc. Set CUDA_HOME to a newer CUDA toolkit to enable them.
+[Flashinfer]: Error querying CC state: Not Supported
+(EngineCore pid=46422) INFO 12-12 01:08:50 [kernel_warmup.py:656] Skipping FlashInfer autotuning for ops ('trtllm_batch_decode_mla',)
+(EngineCore pid=46422) INFO 12-12 01:08:50 [kernel_warmup.py:669] Using FlashInfer managed autotune cache (root=flashinfer default). Pass --disable-flashinfer-autotune to skip autotuning.
+2026-12-12 01:08:50,823 - INFO - autotuner.py:1260 - flashinfer.jit: [Autotuner]: Autotuning process starts ...
+2026-12-12 01:08:51,579 - INFO - autotune_cache.py:616 - flashinfer.jit: [Autotuner]: Managed autotune cache attached for this process: ManagedAutotuneCache(env_dir='/home/jhb/.cache/flashinfer/autotune/v2/fe33f395aa5e9f23', hits=0, misses=0)
+(EngineCore pid=46422) INFO 12-12 01:08:51 [kernel_warmup.py:554] Running FlashInfer autotune with 8192 tokens and token buckets (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 8192).
+2026-12-12 01:08:52,083 - INFO - autotuner.py:1286 - flashinfer.jit: [Autotuner]: Autotuning process ends
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/51 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE):   4%|▍         | 2/51 [00:00<00:04, 11.45it/s]Capturing CUDA graphs (PIECEWISE):   8%|▊         | 4/51 [00:00<00:03, 12.27it/s]Capturing CUDA graphs (PIECEWISE):  12%|█▏        | 6/51 [00:00<00:03, 12.20it/s]Capturing CUDA graphs (PIECEWISE):  16%|█▌        | 8/51 [00:00<00:03, 12.13it/s]Capturing CUDA graphs (PIECEWISE):  20%|█▉        | 10/51 [00:00<00:03, 11.91it/s]Capturing CUDA graphs (PIECEWISE):  24%|██▎       | 12/51 [00:01<00:03, 11.35it/s]Capturing CUDA graphs (PIECEWISE):  27%|██▋       | 14/51 [00:01<00:03, 11.41it/s]Capturing CUDA graphs (PIECEWISE):  31%|███▏      | 16/51 [00:01<00:03, 11.43it/s]Capturing CUDA graphs (PIECEWISE):  35%|███▌      | 18/51 [00:01<00:02, 12.12it/s]Capturing CUDA graphs (PIECEWISE):  39%|███▉      | 20/51 [00:01<00:02, 12.73it/s]Capturing CUDA graphs (PIECEWISE):  43%|████▎     | 22/51 [00:01<00:02, 12.64it/s]Capturing CUDA graphs (PIECEWISE):  47%|████▋     | 24/51 [00:01<00:02, 12.49it/s]Capturing CUDA graphs (PIECEWISE):  51%|█████     | 26/51 [00:02<00:02, 12.26it/s]Capturing CUDA graphs (PIECEWISE):  55%|█████▍    | 28/51 [00:02<00:01, 12.42it/s]Capturing CUDA graphs (PIECEWISE):  59%|█████▉    | 30/51 [00:02<00:01, 12.41it/s]Capturing CUDA graphs (PIECEWISE):  63%|██████▎   | 32/51 [00:02<00:01, 12.53it/s]Capturing CUDA graphs (PIECEWISE):  67%|██████▋   | 34/51 [00:02<00:01, 13.20it/s]Capturing CUDA graphs (PIECEWISE):  73%|███████▎  | 37/51 [00:02<00:00, 15.50it/s]Capturing CUDA graphs (PIECEWISE):  76%|███████▋  | 39/51 [00:03<00:00, 16.06it/s]Capturing CUDA graphs (PIECEWISE):  82%|████████▏ | 42/51 [00:03<00:00, 17.67it/s]Capturing CUDA graphs (PIECEWISE):  86%|████████▋ | 44/51 [00:03<00:00, 17.80it/s]Capturing CUDA graphs (PIECEWISE):  92%|█████████▏| 47/51 [00:03<00:00, 19.37it/s]Capturing CUDA graphs (PIECEWISE):  98%|█████████▊| 50/51 [00:03<00:00, 20.19it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:03<00:00, 14.24it/s]
+Capturing CUDA graphs (FULL):   0%|          | 0/35 [00:00<?, ?it/s]Capturing CUDA graphs (FULL):   9%|▊         | 3/35 [00:00<00:01, 20.99it/s]Capturing CUDA graphs (FULL):  20%|██        | 7/35 [00:00<00:01, 26.68it/s]Capturing CUDA graphs (FULL):  29%|██▊       | 10/35 [00:00<00:00, 26.85it/s]Capturing CUDA graphs (FULL):  37%|███▋      | 13/35 [00:00<00:00, 25.35it/s]Capturing CUDA graphs (FULL):  46%|████▌     | 16/35 [00:00<00:00, 24.61it/s]Capturing CUDA graphs (FULL):  57%|█████▋    | 20/35 [00:00<00:00, 27.32it/s]Capturing CUDA graphs (FULL):  69%|██████▊   | 24/35 [00:00<00:00, 29.20it/s]Capturing CUDA graphs (FULL):  77%|███████▋  | 27/35 [00:00<00:00, 29.29it/s]Capturing CUDA graphs (FULL):  86%|████████▌ | 30/35 [00:01<00:00, 29.48it/s]Capturing CUDA graphs (FULL):  94%|█████████▍| 33/35 [00:01<00:00, 28.06it/s]Capturing CUDA graphs (FULL): 100%|██████████| 35/35 [00:01<00:00, 27.99it/s]
+(EngineCore pid=46422) INFO 12-12 01:08:58 [model_runner.py:1247] Graph capturing finished in 5 secs, took 0.27 GiB
+(EngineCore pid=46422) INFO 12-12 01:08:58 [gpu_worker.py:1237] Free memory on device (6.75/7.93 GiB) on startup. Desired GPU memory utilization is (0.55, 4.36 GiB). Actual usage is 1.36 GiB for consumed memory (weights + non-torch), 0.53 GiB for peak activation, and 0.27 GiB for CUDAGraph memory. Replace gpu_memory_utilization config with `--kv-cache-memory=2211844096` (2.06 GiB) to fit into requested memory, or `--kv-cache-memory=4775727104` (4.45 GiB) to fully utilize gpu memory. Current kv cache memory in use is 2.47 GiB.
+(EngineCore pid=46422) INFO 12-12 01:09:00 [jit_monitor.py:87] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(EngineCore pid=46422) INFO 12-12 01:09:01 [extensible_kv_cache.py:710] Memory after warmup: 5.05 GiB free, 0.05 GiB committed to the KV cache, 0.53 GiB kept for transient activations (0.53 GiB allocated at peak, 0.34 GiB of torch reservation growth); 320 KV cache blocks (2.19 GiB) fit within the requested 4.36 GiB. Torch may reserve up to 3.87 GiB.
+(EngineCore pid=46422) INFO 12-12 01:09:01 [kv_cache_utils.py:1218] GPU KV cache size: 20,480 tokens, Maximum concurrency for 1,024 tokens per request: 20.00x
+(EngineCore pid=46422) INFO 12-12 01:09:01 [extensible_kv_cache.py:546] Extended KV cache to 320 blocks (2.19 GiB).
+(EngineCore pid=46422) INFO 12-12 01:09:01 [core.py:445] init engine (profile, create kv cache, warmup model) took 14.02 s (compilation: 0.44 s)
+(EngineCore pid=46422) INFO 12-12 01:09:02 [kernel.py:601] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['triton', 'native'], rotary_embedding=['native'], rotary_embedding_query_only=['native'])
+(MainProcess pid=46303) INFO 12-12 01:09:04 [hf.py:762] Detected the chat template content format to be 'string'. You can set `--chat-template-content-format` to override this.
+(EngineCore pid=46422) INFO 12-12 01:09:04 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:05.160133+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "shared", "seed": 1, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 332.1598768234253, "ttft_p95_ms": 358.80064964294434, "prompt_tokens": 17930, "cached_tokens": 15104, "cache_hit_rate": 0.8423870607919688, "wall_seconds": 0.472226320001937, "generated_tokens": 480, "output_tokens_per_s": 1016.4617677346556, "note": "APC enabled; reset before case; one engine per policy"}
+(EngineCore pid=46422) INFO 12-12 01:09:05 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:05.363902+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "shared", "seed": 2, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 86.8997573852539, "ttft_p95_ms": 114.10069465637207, "prompt_tokens": 17930, "cached_tokens": 15104, "cache_hit_rate": 0.8423870607919688, "wall_seconds": 0.2002393580005446, "generated_tokens": 480, "output_tokens_per_s": 2397.13113741952, "note": "APC enabled; reset before case; one engine per policy"}
+(EngineCore pid=46422) INFO 12-12 01:09:05 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:05.571073+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "shared", "seed": 3, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 77.11541652679443, "ttft_p95_ms": 115.12422561645508, "prompt_tokens": 17930, "cached_tokens": 15104, "cache_hit_rate": 0.8423870607919688, "wall_seconds": 0.20592097799817566, "generated_tokens": 480, "output_tokens_per_s": 2330.991260172883, "note": "APC enabled; reset before case; one engine per policy"}
+(EngineCore pid=46422) INFO 12-12 01:09:05 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:06.999673+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "scan", "seed": 1, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 702.7121782302856, "ttft_p95_ms": 1188.4791851043701, "prompt_tokens": 28844, "cached_tokens": 0, "cache_hit_rate": 0.0, "wall_seconds": 1.41784706800172, "generated_tokens": 480, "output_tokens_per_s": 338.5414483922449, "note": "APC enabled; reset before case; one engine per policy"}
+(EngineCore pid=46422) INFO 12-12 01:09:07 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:08.345915+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "scan", "seed": 2, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 738.3503913879395, "ttft_p95_ms": 1217.1943187713623, "prompt_tokens": 28913, "cached_tokens": 0, "cache_hit_rate": 0.0, "wall_seconds": 1.3367650110012619, "generated_tokens": 480, "output_tokens_per_s": 359.07582563106666, "note": "APC enabled; reset before case; one engine per policy"}
+(EngineCore pid=46422) INFO 12-12 01:09:08 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:09.708372+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "scan", "seed": 3, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 681.159257888794, "ttft_p95_ms": 1227.2446155548096, "prompt_tokens": 28903, "cached_tokens": 0, "cache_hit_rate": 0.0, "wall_seconds": 1.3529964999979711, "generated_tokens": 480, "output_tokens_per_s": 354.76810176576197, "note": "APC enabled; reset before case; one engine per policy"}
+(EngineCore pid=46422) INFO 12-12 01:09:09 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:09.946993+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "multi_session", "seed": 1, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 99.63750839233398, "ttft_p95_ms": 142.1208381652832, "prompt_tokens": 14222, "cached_tokens": 10944, "cache_hit_rate": 0.7695120236253692, "wall_seconds": 0.23559337600090657, "generated_tokens": 480, "output_tokens_per_s": 2037.4087257790852, "note": "APC enabled; reset before case; one engine per policy"}
+(EngineCore pid=46422) INFO 12-12 01:09:09 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:10.182010+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "multi_session", "seed": 2, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 97.31543064117432, "ttft_p95_ms": 145.05386352539062, "prompt_tokens": 13310, "cached_tokens": 9984, "cache_hit_rate": 0.7501126972201352, "wall_seconds": 0.2335409779989277, "generated_tokens": 480, "output_tokens_per_s": 2055.3138216377765, "note": "APC enabled; reset before case; one engine per policy"}
+(EngineCore pid=46422) INFO 12-12 01:09:10 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:10.403299+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "multi_session", "seed": 3, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 89.25855159759521, "ttft_p95_ms": 133.37445259094238, "prompt_tokens": 13598, "cached_tokens": 10368, "cache_hit_rate": 0.7624650683924107, "wall_seconds": 0.22001076100059436, "generated_tokens": 480, "output_tokens_per_s": 2181.7114663709713, "note": "APC enabled; reset before case; one engine per policy"}
+(EngineCore pid=46422) INFO 12-12 01:09:10 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:10.989075+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "mixed", "seed": 1, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 460.65032482147217, "ttft_p95_ms": 479.2978763580322, "prompt_tokens": 21435, "cached_tokens": 9984, "cache_hit_rate": 0.4657802659202239, "wall_seconds": 0.5817734039992501, "generated_tokens": 480, "output_tokens_per_s": 825.0634984348969, "note": "APC enabled; reset before case; one engine per policy"}
+(EngineCore pid=46422) INFO 12-12 01:09:10 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:11.557059+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "mixed", "seed": 2, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 263.4310722351074, "ttft_p95_ms": 460.53242683410645, "prompt_tokens": 21422, "cached_tokens": 9984, "cache_hit_rate": 0.46606292596396226, "wall_seconds": 0.5643733159995463, "generated_tokens": 480, "output_tokens_per_s": 850.5008766225685, "note": "APC enabled; reset before case; one engine per policy"}
+(EngineCore pid=46422) INFO 12-12 01:09:11 [block_pool.py:1044] Successfully reset prefix cache
+{"utc": "2026-12-11T17:09:12.144020+00:00", "tag": "gpu_ab_native", "policy": "native", "workload": "mixed", "seed": 3, "n_requests": 60, "model": "/home/jhb/huggingface/Qwen3-0.6B", "gpu": "RTX 5060 Laptop 8GB", "max_model_len": 1024, "gpu_memory_utilization": 0.55, "max_tokens": 8, "temperature": 0.0, "reset_prefix_cache_ok": true, "ttft_count": 60, "ttft_p50_ms": 339.82276916503906, "ttft_p95_ms": 466.1524295806885, "prompt_tokens": 21423, "cached_tokens": 9984, "cache_hit_rate": 0.4660411707043831, "wall_seconds": 0.5827783530003217, "generated_tokens": 480, "output_tokens_per_s": 823.6407504307818, "note": "APC enabled; reset before case; one engine per policy"}
+{
+  "tag": "gpu_ab_native",
+  "created_utc": "2026-12-11T17:09:12.151622+00:00",
+  "policy": "native",
+  "engine": {
+    "model": "/home/jhb/huggingface/Qwen3-0.6B",
+    "gpu": "RTX 5060 Laptop 8GB",
+    "enable_prefix_caching": true,
+    "max_model_len": 1024,
+    "gpu_memory_utilization": 0.55,
+    "max_tokens": 8,
+    "temperature": 0.0
+  },
+  "cases": [
+    {
+      "utc": "2026-12-11T17:09:05.160133+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "shared",
+      "seed": 1,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 332.1598768234253,
+      "ttft_p95_ms": 358.80064964294434,
+      "prompt_tokens": 17930,
+      "cached_tokens": 15104,
+      "cache_hit_rate": 0.8423870607919688,
+      "wall_seconds": 0.472226320001937,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 1016.4617677346556,
+      "note": "APC enabled; reset before case; one engine per policy"
+    },
+    {
+      "utc": "2026-12-11T17:09:05.363902+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "shared",
+      "seed": 2,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 86.8997573852539,
+      "ttft_p95_ms": 114.10069465637207,
+      "prompt_tokens": 17930,
+      "cached_tokens": 15104,
+      "cache_hit_rate": 0.8423870607919688,
+      "wall_seconds": 0.2002393580005446,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 2397.13113741952,
+      "note": "APC enabled; reset before case; one engine per policy"
+    },
+    {
+      "utc": "2026-12-11T17:09:05.571073+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "shared",
+      "seed": 3,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 77.11541652679443,
+      "ttft_p95_ms": 115.12422561645508,
+      "prompt_tokens": 17930,
+      "cached_tokens": 15104,
+      "cache_hit_rate": 0.8423870607919688,
+      "wall_seconds": 0.20592097799817566,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 2330.991260172883,
+      "note": "APC enabled; reset before case; one engine per policy"
+    },
+    {
+      "utc": "2026-12-11T17:09:06.999673+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "scan",
+      "seed": 1,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 702.7121782302856,
+      "ttft_p95_ms": 1188.4791851043701,
+      "prompt_tokens": 28844,
+      "cached_tokens": 0,
+      "cache_hit_rate": 0.0,
+      "wall_seconds": 1.41784706800172,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 338.5414483922449,
+      "note": "APC enabled; reset before case; one engine per policy"
+    },
+    {
+      "utc": "2026-12-11T17:09:08.345915+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "scan",
+      "seed": 2,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 738.3503913879395,
+      "ttft_p95_ms": 1217.1943187713623,
+      "prompt_tokens": 28913,
+      "cached_tokens": 0,
+      "cache_hit_rate": 0.0,
+      "wall_seconds": 1.3367650110012619,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 359.07582563106666,
+      "note": "APC enabled; reset before case; one engine per policy"
+    },
+    {
+      "utc": "2026-12-11T17:09:09.708372+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "scan",
+      "seed": 3,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 681.159257888794,
+      "ttft_p95_ms": 1227.2446155548096,
+      "prompt_tokens": 28903,
+      "cached_tokens": 0,
+      "cache_hit_rate": 0.0,
+      "wall_seconds": 1.3529964999979711,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 354.76810176576197,
+      "note": "APC enabled; reset before case; one engine per policy"
+    },
+    {
+      "utc": "2026-12-11T17:09:09.946993+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "multi_session",
+      "seed": 1,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 99.63750839233398,
+      "ttft_p95_ms": 142.1208381652832,
+      "prompt_tokens": 14222,
+      "cached_tokens": 10944,
+      "cache_hit_rate": 0.7695120236253692,
+      "wall_seconds": 0.23559337600090657,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 2037.4087257790852,
+      "note": "APC enabled; reset before case; one engine per policy"
+    },
+    {
+      "utc": "2026-12-11T17:09:10.182010+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "multi_session",
+      "seed": 2,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 97.31543064117432,
+      "ttft_p95_ms": 145.05386352539062,
+      "prompt_tokens": 13310,
+      "cached_tokens": 9984,
+      "cache_hit_rate": 0.7501126972201352,
+      "wall_seconds": 0.2335409779989277,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 2055.3138216377765,
+      "note": "APC enabled; reset before case; one engine per policy"
+    },
+    {
+      "utc": "2026-12-11T17:09:10.403299+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "multi_session",
+      "seed": 3,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 89.25855159759521,
+      "ttft_p95_ms": 133.37445259094238,
+      "prompt_tokens": 13598,
+      "cached_tokens": 10368,
+      "cache_hit_rate": 0.7624650683924107,
+      "wall_seconds": 0.22001076100059436,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 2181.7114663709713,
+      "note": "APC enabled; reset before case; one engine per policy"
+    },
+    {
+      "utc": "2026-12-11T17:09:10.989075+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "mixed",
+      "seed": 1,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 460.65032482147217,
+      "ttft_p95_ms": 479.2978763580322,
+      "prompt_tokens": 21435,
+      "cached_tokens": 9984,
+      "cache_hit_rate": 0.4657802659202239,
+      "wall_seconds": 0.5817734039992501,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 825.0634984348969,
+      "note": "APC enabled; reset before case; one engine per policy"
+    },
+    {
+      "utc": "2026-12-11T17:09:11.557059+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "mixed",
+      "seed": 2,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 263.4310722351074,
+      "ttft_p95_ms": 460.53242683410645,
+      "prompt_tokens": 21422,
+      "cached_tokens": 9984,
+      "cache_hit_rate": 0.46606292596396226,
+      "wall_seconds": 0.5643733159995463,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 850.5008766225685,
+      "note": "APC enabled; reset before case; one engine per policy"
+    },
+    {
+      "utc": "2026-12-11T17:09:12.144020+00:00",
+      "tag": "gpu_ab_native",
+      "policy": "native",
+      "workload": "mixed",
+      "seed": 3,
+      "n_requests": 60,
+      "model": "/home/jhb/huggingface/Qwen3-0.6B",
+      "gpu": "RTX 5060 Laptop 8GB",
+      "max_model_len": 1024,
+      "gpu_memory_utilization": 0.55,
+      "max_tokens": 8,
+      "temperature": 0.0,
+      "reset_prefix_cache_ok": true,
+      "ttft_count": 60,
+      "ttft_p50_ms": 339.82276916503906,
+      "ttft_p95_ms": 466.1524295806885,
+      "prompt_tokens": 21423,
+      "cached_tokens": 9984,
+      "cache_hit_rate": 0.4660411707043831,
+      "wall_seconds": 0.5827783530003217,
+      "generated_tokens": 480,
+      "output_tokens_per_s": 823.6407504307818,
+      "note": "APC enabled; reset before case; one engine per policy"
+    }
+  ]
+}
+(MainProcess pid=46303) INFO 12-12 01:09:12 [utils.py:741] [shutdown] Process manager: send sigterm to process EngineCore
+(EngineCore pid=46422) INFO 12-12 01:09:12 [core.py:1749] [shutdown] EngineCore: trigger received signal=SIGTERM
+(EngineCore pid=46422) INFO 12-12 01:09:12 [core.py:1962] [shutdown] EngineCore: start mode=abort timeout=0s
+(EngineCore pid=46422) INFO 12-12 01:09:12 [core.py:1993] [shutdown] EngineCore: request processing complete; starting resource teardown
+(EngineCore pid=46422) INFO 12-12 01:09:12 [core.py:1797] [shutdown] EngineCore: exiting busy loop
+(MainProcess pid=46303) WARNING 12-12 01:09:17 [utils.py:761] [shutdown] Process manager: force killing remaining processes count=1
+(MainProcess pid=46303) WARNING 12-12 01:09:17 [utils.py:766] [shutdown] Process manager: force killing remaining process EngineCore pid 46422
