@@ -191,6 +191,47 @@ def test_waiting_request_is_left_for_its_prefix_lookup():
     assert request.block_hashes == hashes_before
 
 
+def test_kv_computed_across_an_update_stays_unhashed_when_the_version_returns():
+    kv_epoch = epoch_at("v1")
+    request = make_request(kv_epoch)
+    request.num_computed_tokens = BLOCK_SIZE
+
+    kv_epoch.invalidate()  # A weight update starts.
+    request.update_block_hashes()
+    request.num_computed_tokens = 2 * BLOCK_SIZE  # Computed on changing weights.
+    kv_epoch.commit("v1")  # The update ends on the same version.
+    request.update_block_hashes()
+
+    v1_hashes = make_request(epoch_at("v1")).block_hashes
+    assert request.block_hashes == v1_hashes[:1]
+
+    request.num_computed_tokens = 0  # Preempted, so recomputed from scratch.
+    request.update_block_hashes()
+
+    assert request.block_hashes == v1_hashes
+
+
+def test_connector_sees_hashes_under_the_epoch_at_add_request():
+    kv_epoch = epoch_at("v1")
+    request = make_request(kv_epoch)  # Hashed on the input thread.
+    kv_epoch.commit("v2")
+    seen: list[list[BlockHash]] = []
+    connector = MagicMock()
+    connector.on_new_request.side_effect = lambda r: seen.append(list(r.block_hashes))
+    scheduler = SimpleNamespace(
+        requests={},
+        connector=connector,
+        ec_connector=None,
+        _enqueue_waiting_request=lambda r: None,
+        spec_decode_metrics_level="none",
+        collect_stats=False,
+    )
+
+    Scheduler.add_request(scheduler, request)
+
+    assert seen == [make_request(epoch_at("v2")).block_hashes]
+
+
 class FakeWorkers:
     def __init__(self):
         self.incomplete = False

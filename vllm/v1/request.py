@@ -246,6 +246,10 @@ class Request:
         # The KV epoch `block_hashes` chain from (see `KVEpoch`). Frontend
         # hashes chain from NONE_HASH, i.e. no epoch.
         self.kv_epoch: str | None = None
+        # True once the request computed KV across an epoch change: its blocks
+        # past `block_hashes` mix KV from two epochs, so it gets no new hashes
+        # until it is recomputed from scratch, even if the epoch comes back.
+        self.kv_epoch_mixed = False
         # Store the block hasher without binding self to avoid creating a
         # reference cycle (Request -> partial -> Request) that prevents
         # immediate garbage collection via reference counting.

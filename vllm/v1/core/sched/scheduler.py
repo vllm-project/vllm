@@ -3406,6 +3406,9 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            # The KV epoch may have changed since the input thread hashed the
+            # request; connectors read its block hashes from here on.
+            request.update_block_hashes()
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)
