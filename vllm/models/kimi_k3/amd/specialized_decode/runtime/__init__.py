@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import torch
 
 from vllm.logger import init_logger
+from vllm.models.kimi_k3.common.config import is_kda_layer
 
 logger = init_logger(__name__)
 
@@ -329,14 +330,16 @@ def layer_kinds(config) -> dict[int, str]:
     """Decoder layer -> kind, for every layer a kernel serves: the MoE layers with
     AttnRes and at least one block before them, minus the MLA block-write layers
     (none in Kimi-K3)."""
-    block = config.attn_res_block_size
+    block = getattr(config, "attn_res_block_size", None)
     if block is None or config.num_experts is None:
         return {}
     out = {}
     for i in range(1, config.num_hidden_layers):
-        if i < config.first_k_dense_replace or i % config.moe_layer_freq:
+        if i < getattr(config, "first_k_dense_replace", 0) or i % getattr(
+            config, "moe_layer_freq", 1
+        ):
             continue
-        if config.is_kda_layer(i):
+        if is_kda_layer(config, i):
             out[i] = WHOLE
         elif i % block:
             out[i] = FFN

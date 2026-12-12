@@ -9,7 +9,7 @@ from typing import cast
 
 import torch
 from torch import nn
-from transformers import PreTrainedConfig, Qwen3NextConfig
+from transformers import KimiLinearConfig, PreTrainedConfig, Qwen3NextConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
@@ -68,7 +68,6 @@ from vllm.model_executor.offloader import (
 )
 from vllm.models.kimi_k3.nvidia.ops import attn_res
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 _SPLIT_KDA_CONV_SHARDS = {
     ".linear_attn.q_conv1d": (".linear_attn.conv1d", 0),

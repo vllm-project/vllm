@@ -41,7 +41,6 @@ steps:
   - vllm/v1/attention/backends/mamba_attn.py
   - vllm/model_executor/layers/mamba/
   - vllm/models/kimi_k3/
-  - vllm/transformers_utils/configs/kimi_linear.py
   - vllm/config/cache.py
   - vllm/platforms/xpu.py
   - tests/models/language/generation/test_hybrid.py

@@ -15,6 +15,7 @@ from typing import cast
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers import KimiLinearConfig
 
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -41,8 +42,8 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
     SparseAttnIndexer,
     _merge_dcp_topk_global,
 )
+from vllm.models.kimi_k3.common.config import get_dsa_config
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerCache
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.mla import indexer as v32_indexer
@@ -622,7 +623,8 @@ class KimiK3DSAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
-        if config.dsa_config is None:
+        dsa_config = get_dsa_config(config)
+        if dsa_config is None:
             raise ValueError("dsa_config is required for KimiK3DSAAttention")
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
@@ -703,7 +705,7 @@ class KimiK3DSAAttention(nn.Module):
 
         # NoPE-only: the production caller asserts mla_use_nope before
         # building this class; re-assert for direct construction.
-        if not config.mla_use_nope:
+        if not getattr(config, "mla_use_nope", False):
             raise NotImplementedError(
                 "Kimi-K3.1 DSA on ROCm is NoPE-only (requires mla_use_nope)"
             )
@@ -718,7 +720,7 @@ class KimiK3DSAAttention(nn.Module):
             mscale = yarn_get_mscale(scaling_factor, float(mscale_all_dim))
             self.scaling = self.scaling * mscale * mscale
 
-        if config.mla_use_output_gate:
+        if getattr(config, "mla_use_output_gate", False):
             self.g_proj = ColumnParallelLinear(
                 self.hidden_size,
                 self.v_head_dim * self.num_heads,
@@ -727,7 +729,6 @@ class KimiK3DSAAttention(nn.Module):
                 prefix=f"{prefix}.g_proj",
             )
 
-        dsa_config = config.dsa_config
         self.index_topk = dsa_config.index_topk
         self.index_head_dim = dsa_config.index_head_dim
         self.index_num_heads = dsa_config.index_num_heads
