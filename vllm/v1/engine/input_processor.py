@@ -5,6 +5,8 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
+import msgspec
+
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.utils import hash_factors
@@ -35,6 +37,7 @@ from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintsEnvelope
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 logger = init_logger(__name__)
 
@@ -59,8 +62,10 @@ class InputProcessor:
         renderer: BaseRenderer | None = None,
         *,
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
+        multiprocess_mode: bool = True,
     ) -> None:
         self.vllm_config = vllm_config
+        self.multiprocess_mode = multiprocess_mode
         self.model_config = model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.lora_config = vllm_config.lora_config
@@ -268,6 +273,39 @@ class InputProcessor:
 
         return watermarking
 
+    def _validate_wire_params(self, params: SamplingParams | PoolingParams) -> None:
+        """Reject request-local params that EngineCore cannot decode.
+
+        EngineCore decodes them with msgspec outside its request error
+        handling, so a failure there would leave the request hanging.
+        """
+        if not self.multiprocess_mode:
+            return
+        is_sampling = isinstance(params, SamplingParams)
+        wire_type = SamplingParams if is_sampling else PoolingParams
+        # Fresh codecs: this runs on a thread pool and they are not thread-safe.
+        encoded = MsgpackEncoder().encode(params)
+        try:
+            MsgpackDecoder(wire_type).decode(encoded)
+        except msgspec.ValidationError as e:
+            raise VLLMValidationError(f"Invalid {wire_type.__name__}: {e}") from e
+
+    def validate_prebuilt_request(self, request: EngineCoreRequest) -> None:
+        """Run the wire check for a request that skipped `process_inputs`."""
+        try:
+            if None not in (request.sampling_params, request.pooling_params):
+                raise VLLMValidationError(
+                    "EngineCoreRequest cannot set both sampling_params and "
+                    "pooling_params"
+                )
+            self._validate_wire_params(request.params)
+        except VLLMValidationError:
+            if request.mm_features:
+                self.renderer.queue_mm_cache_invalidations(
+                    [f.mm_hash or f.identifier for f in request.mm_features]
+                )
+            raise
+
     def _normalize_trace_replay_params(
         self, sampling_params: SamplingParams, prompt_len: int
     ) -> None:
@@ -456,6 +494,82 @@ class InputProcessor:
         try:
             current_platform.validate_request(engine_input, params)
             self._validate_model_inputs(encoder_input, decoder_input)
+
+            # Mypy can be conservative for TypedDict unions; normalize access.
+            if decoder_input["type"] == "embeds":
+                prompt_embeds = decoder_input["prompt_embeds"]
+                prompt_token_ids = decoder_input.get("prompt_token_ids")
+                prompt_is_token_ids = decoder_input.get("is_token_ids")
+            else:
+                prompt_token_ids = decoder_input["prompt_token_ids"]
+                prompt_embeds = None
+                prompt_is_token_ids = None
+
+            sampling_params = None
+            pooling_params = None
+            if isinstance(params, SamplingParams):
+                # TODO: can we avoid cloning here in multiproc case?
+                sampling_params = params.clone()
+                # Resolve on the request-local copy: `params` may be shared across
+                # prompts, requests and even engines by the caller.
+                assert watermarking is not None
+                self.apply_watermarking(sampling_params, watermarking)
+                prompt_len = length_from_prompt_token_ids_or_embeds(
+                    prompt_token_ids, prompt_embeds
+                )
+                if not 0 <= sampling_params.routed_experts_prompt_start <= prompt_len:
+                    raise VLLMValidationError(
+                        f"routed_experts_prompt_start must be between 0 and "
+                        f"the prompt length ({prompt_len}), inclusive.",
+                        parameter="routed_experts_prompt_start",
+                        value=sampling_params.routed_experts_prompt_start,
+                    )
+                if self.vllm_config.aux_output_config.object_key_prefix is not None:
+                    check_object_request_n(self.vllm_config, sampling_params)
+                start = sampling_params.prompt_logprob_start or 0
+                if start and start >= prompt_len - 1:
+                    raise VLLMValidationError(
+                        f"prompt_logprob_start must be less than prompt_len - 1 "
+                        f"({prompt_len - 1}) so at least one prompt row is scored.",
+                        parameter="prompt_logprob_start",
+                        value=start,
+                    )
+                rows = sampling_params.prompt_logprob_token_ids
+                if rows is not None:
+                    num_rows = max(prompt_len - 1 - start, 0)
+                    if len(rows) != num_rows:
+                        raise VLLMValidationError(
+                            f"prompt_logprob_token_ids has {len(rows)} rows, but the "
+                            f"prompt has {num_rows} scored rows "
+                            f"(prompt_len - 1 - prompt_logprob_start).",
+                            parameter="prompt_logprob_token_ids",
+                            value=len(rows),
+                        )
+                # If unset max tokens, then generate up to the max_model_len.
+                if sampling_params.max_tokens is None:
+                    sampling_params.max_tokens = (
+                        self.model_config.max_model_len - prompt_len
+                    )
+                    # min_tokens is not checked while max_tokens is unset.
+                    if sampling_params.min_tokens > sampling_params.max_tokens:
+                        raise VLLMValidationError(
+                            f"min_tokens must be less than or equal to "
+                            f"max_tokens={sampling_params.max_tokens}, got "
+                            f"{sampling_params.min_tokens}."
+                        )
+
+                sampling_params.update_from_generation_config(
+                    self.generation_config_fields,
+                    self.renderer.get_eos_token_id(),
+                )
+                if self.tokenizer is not None:
+                    sampling_params.update_from_tokenizer(self.tokenizer)
+                if sampling_params.trace_decode_token_ids:
+                    self._normalize_trace_replay_params(sampling_params, prompt_len)
+                self._validate_wire_params(sampling_params)
+            else:
+                pooling_params = params.clone()
+                self._validate_wire_params(pooling_params)
         except Exception:
             # Rendering recorded the multimodal items as sent to the engine,
             # which a rejected request never does: resend them next time.
@@ -469,80 +583,6 @@ class InputProcessor:
                 ]
             )
             raise
-
-        # Mypy can be conservative for TypedDict unions; normalize access.
-        if decoder_input["type"] == "embeds":
-            prompt_embeds = decoder_input["prompt_embeds"]
-            prompt_token_ids = decoder_input.get("prompt_token_ids")
-            prompt_is_token_ids = decoder_input.get("is_token_ids")
-        else:
-            prompt_token_ids = decoder_input["prompt_token_ids"]
-            prompt_embeds = None
-            prompt_is_token_ids = None
-
-        sampling_params = None
-        pooling_params = None
-        if isinstance(params, SamplingParams):
-            # TODO: can we avoid cloning here in multiproc case?
-            sampling_params = params.clone()
-            # Resolve on the request-local copy: `params` may be shared across
-            # prompts, requests and even engines by the caller.
-            assert watermarking is not None
-            self.apply_watermarking(sampling_params, watermarking)
-            prompt_len = length_from_prompt_token_ids_or_embeds(
-                prompt_token_ids, prompt_embeds
-            )
-            if not 0 <= sampling_params.routed_experts_prompt_start <= prompt_len:
-                raise VLLMValidationError(
-                    f"routed_experts_prompt_start must be between 0 and "
-                    f"the prompt length ({prompt_len}), inclusive.",
-                    parameter="routed_experts_prompt_start",
-                    value=sampling_params.routed_experts_prompt_start,
-                )
-            if self.vllm_config.aux_output_config.object_key_prefix is not None:
-                check_object_request_n(self.vllm_config, sampling_params)
-            start = sampling_params.prompt_logprob_start or 0
-            if start and start >= prompt_len - 1:
-                raise VLLMValidationError(
-                    f"prompt_logprob_start must be less than prompt_len - 1 "
-                    f"({prompt_len - 1}) so at least one prompt row is scored.",
-                    parameter="prompt_logprob_start",
-                    value=start,
-                )
-            rows = sampling_params.prompt_logprob_token_ids
-            if rows is not None:
-                num_rows = max(prompt_len - 1 - start, 0)
-                if len(rows) != num_rows:
-                    raise VLLMValidationError(
-                        f"prompt_logprob_token_ids has {len(rows)} rows, but the "
-                        f"prompt has {num_rows} scored rows "
-                        f"(prompt_len - 1 - prompt_logprob_start).",
-                        parameter="prompt_logprob_token_ids",
-                        value=len(rows),
-                    )
-            # If unset max tokens, then generate up to the max_model_len.
-            if sampling_params.max_tokens is None:
-                sampling_params.max_tokens = (
-                    self.model_config.max_model_len - prompt_len
-                )
-                # min_tokens is not checked while max_tokens is unset.
-                if sampling_params.min_tokens > sampling_params.max_tokens:
-                    raise VLLMValidationError(
-                        f"min_tokens must be less than or equal to "
-                        f"max_tokens={sampling_params.max_tokens}, got "
-                        f"{sampling_params.min_tokens}."
-                    )
-
-            sampling_params.update_from_generation_config(
-                self.generation_config_fields,
-                self.renderer.get_eos_token_id(),
-            )
-            if self.tokenizer is not None:
-                sampling_params.update_from_tokenizer(self.tokenizer)
-            if sampling_params.trace_decode_token_ids:
-                self._normalize_trace_replay_params(sampling_params, prompt_len)
-        else:
-            pooling_params = params.clone()
 
         # Multimodal related.
         mm_features: list[MultiModalFeatureSpec] | None = None
