@@ -558,11 +558,20 @@ class NixlBaseConnectorWorker:
             group != remote_group
             for group, remote_group in remote_group_by_group.items()
         ):
-            raise NotImplementedError(
-                f"Engine {engine_id} puts Mamba/SSM hybrid KV layers in other "
-                "cache groups than this worker; use the same KV cache plan on P "
-                "and D."
+            # HiSparse splits the decoder's main KV into host transfer groups.
+            # The pull path can map those groups at the same block granularity.
+            hisparse_pull = (
+                self._TRANSFER_MODE == "pull"
+                and self.kv_cache_config.hisparse_host_num_blocks is not None
+                and self.block_size == nixl_agent_meta.block_size
+                and len(remote_group_by_group) == len(self._group_spec_types)
             )
+            if not hisparse_pull:
+                raise NotImplementedError(
+                    f"Engine {engine_id} puts Mamba/SSM hybrid KV layers in other "
+                    "cache groups than this worker; use the same KV cache plan on P "
+                    "and D."
+                )
         return list(pairs), remote_group_by_group
 
     def _groups_match(self, engine_id: EngineId) -> bool:
@@ -1663,9 +1672,12 @@ class NixlBaseConnectorWorker:
         self._mixed_mem_types = len(set(region_mem_types)) > 1
         self._skip_dram_xfer = self._leaves_dram_xfer_to_host_leader()
         if self._mixed_mem_types:
-            assert self.use_mla and not self._has_mamba, (
-                "Mixed-device KV registration is only supported for MLA "
-                "models without Mamba layers."
+            assert (self.use_mla and not self._has_mamba) or (
+                self._TRANSFER_MODE == "pull"
+                and self.kv_cache_config.hisparse_host_num_blocks is not None
+            ), (
+                "Mixed-device KV registration requires MLA without Mamba "
+                "or a HiSparse host pool in pull mode."
             )
         self._registration_ranges = {
             mem_type: [
