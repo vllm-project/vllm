@@ -11,7 +11,12 @@ from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 
-def _run_sync(local_allow_skip: bool, other_allow_skip: bool) -> bool:
+def _run_sync_state(
+    local_allow_skip: bool,
+    other_allow_skip: bool,
+    local_has_prefill: bool = False,
+    other_has_prefill: bool = False,
+) -> dp_utils.DPSyncState:
     """Run sync_cudagraph_and_dp_padding as dp rank 0 of 2, with rank 1's
     all_reduce contribution simulated."""
 
@@ -23,6 +28,7 @@ def _run_sync(local_allow_skip: bool, other_allow_skip: bool) -> bool:
         tensor[4][1] = 0  # allow_ubatching
         tensor[5][1] = 2  # rank 1 num_reqs
         tensor[6][1] = int(other_allow_skip)
+        tensor[7][1] = int(other_has_prefill)
 
     desc = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.NONE, num_tokens=4, num_reqs=2
@@ -38,9 +44,14 @@ def _run_sync(local_allow_skip: bool, other_allow_skip: bool) -> bool:
             dp_size=2,
             dp_rank=0,
             allow_skip_drafts=local_allow_skip,
+            has_prefill=local_has_prefill,
         )
     assert sync is not None
-    return sync.skip_drafts
+    return sync
+
+
+def _run_sync(local_allow_skip: bool, other_allow_skip: bool) -> bool:
+    return _run_sync_state(local_allow_skip, other_allow_skip).skip_drafts
 
 
 def test_skip_drafts_requires_all_ranks():
@@ -48,6 +59,12 @@ def test_skip_drafts_requires_all_ranks():
     assert not _run_sync(True, False)
     assert not _run_sync(False, True)
     assert not _run_sync(False, False)
+
+
+def test_any_has_prefill_if_any_rank_has_prefill():
+    assert not _run_sync_state(False, False).any_has_prefill
+    assert _run_sync_state(False, False, local_has_prefill=True).any_has_prefill
+    assert _run_sync_state(False, False, other_has_prefill=True).any_has_prefill
 
 
 def test_dispatch_dp1_returns_no_sync():

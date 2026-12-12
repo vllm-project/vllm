@@ -128,6 +128,7 @@ def _run_prepare(
         max_model_len=128,
         sample_from_anchor=True,
         context_kv_only=False,
+        skip_draft_when_k0=False,
     )
     with (
         patch(
