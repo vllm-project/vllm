@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MQA_TOPK: bool = True
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
+    VLLM_INDEXER_LOCALIZE: bool = False
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
@@ -1163,6 +1164,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
     ),
+    # Die-local sparse-attention indexer decode on GPUs with two memory
+    # locality domains (Rubin): the KV cache alternates between the domains and
+    # each domain scans and selects the indexer pages in its own memory. Kimi
+    # K3.1 and DeepSeek-V4.1; the stock indexer runs, with a warning, where
+    # unsupported. Default: off. See docs/features/sparse_indexer_locality.md.
+    "VLLM_INDEXER_LOCALIZE": lambda: bool(int(os.getenv("VLLM_INDEXER_LOCALIZE", "0"))),
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.
     # Raise it for long-context deployments, where step cost is dominated by
