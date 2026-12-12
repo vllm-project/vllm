@@ -2082,6 +2082,8 @@ def test_flashmla_forward_bf16_kv_slices_req_id_to_mqa_tokens():
         block_size=block_size,
         num_decode_tokens=num_mqa_tokens,
         num_actual_tokens=num_mqa_tokens,
+        topk_start=0,
+        kv_gathered=False,
     )
     assert attn_metadata.req_id_per_token.shape[0] == num_batch_tokens
 
@@ -6389,6 +6391,7 @@ def test_fp8_mixed_batch_dcp_neutralizes_empty_rows(monkeypatch):
         block_table=torch.empty(1, 1, dtype=torch.int32, device=DEVICE_TYPE),
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        topk_start=0,
         kv_gathered=False,
     )
     impl = SimpleNamespace(
@@ -6458,6 +6461,7 @@ def test_fp8_mixed_batch_dcp_compacts_topk_from_32_tokens(
         block_table=torch.empty(1, 1, dtype=torch.int32, device=DEVICE_TYPE),
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        topk_start=0,
         kv_gathered=False,
     )
     impl = SimpleNamespace(
@@ -6549,6 +6553,7 @@ def test_bf16_dcp_filters_topk_and_neutralizes_empty_rows(monkeypatch):
         num_actual_tokens=num_tokens,
         block_size=64,
         cp_kv_cache_interleave_size=1,
+        topk_start=0,
         kv_gathered=False,
     )
     impl = SimpleNamespace(

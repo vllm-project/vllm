@@ -1493,6 +1493,7 @@ def exchange_topk(
     batch = metadata.attention_pcp
     if batch is None or not _gathers_topk(k_cache_prefix):
         return
+    assert batch.token_ids is not None
     start = batch.num_decode_tokens
     sizes = batch.num_tokens_per_rank
     group = get_pcp_group(ParallelGroup.ATTENTION)

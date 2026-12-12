@@ -1,11 +1,81 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import dataclass
+
+import numpy as np
 import torch
 
 from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_tp_group,
 )
+
+
+@dataclass
+class PCPLayout:
+    """Query chunks indexed by [rank, request in batch order, early/late]."""
+
+    requests: np.ndarray
+    offsets: np.ndarray
+    lengths: np.ndarray
+
+    @property
+    def token_counts(self) -> np.ndarray:
+        return self.lengths.sum(axis=(1, 2))
+
+    def rows(
+        self, rank: int, *, merge_adjacent: bool = False
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        offsets, lengths = self.offsets[rank], self.lengths[rank]
+        if merge_adjacent:
+            # Attention can process contiguous chunks as a single query.
+            adjacent = offsets[:, 0] + lengths[:, 0] == offsets[:, 1]
+            lengths = lengths.copy()
+            lengths[adjacent, 0] += lengths[adjacent, 1]
+            lengths[adjacent, 1] = 0
+        req, chunk = np.nonzero(lengths)
+        return self.requests[req], offsets[req, chunk], lengths[req, chunk]
+
+    def token_ids(self, query_start_loc: np.ndarray) -> np.ndarray:
+        starts = query_start_loc[self.requests, None] + self.offsets
+        lengths = self.lengths.ravel()
+        local_starts = np.cumsum(lengths) - lengths
+        return np.arange(lengths.sum()) + np.repeat(
+            starts.ravel() - local_starts, lengths
+        )
+
+
+def zigzag_layout(
+    query_lens: np.ndarray,
+    world: int,
+    *,
+    request_order: np.ndarray | None = None,
+    pad: bool = False,
+) -> PCPLayout:
+    """Pair early and late chunks of each query to balance causal attention work.
+
+    With four ranks, rank r gets chunks r and 7 - r::
+
+        query: | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+        rank 0:  0                           7
+        rank 1:      1                   6
+        rank 2:          2           5
+        rank 3:              3   4
+    """
+    if request_order is None:
+        request_order = np.arange(len(query_lens))
+    else:
+        query_lens = query_lens[request_order]
+    n = 2 * world
+    # Splitting a rounded-up span gives fixed-width chunks. Clip away padding.
+    span = ((query_lens + n - 1) // n) * n if pad else query_lens
+    bounds = np.arange(n + 1, dtype=np.int32)[:, None] * span // n
+    np.minimum(bounds, query_lens, out=bounds)
+    ranks = np.arange(world)
+    chunks = np.stack((ranks, n - 1 - ranks), axis=1)
+    offsets = bounds[chunks].transpose(0, 2, 1)
+    lengths = np.diff(bounds, axis=0)[chunks].transpose(0, 2, 1)
+    return PCPLayout(request_order, offsets, lengths)
 
 
 def _gather_prefill_cache_inputs(

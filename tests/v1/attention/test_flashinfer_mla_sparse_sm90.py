@@ -200,7 +200,7 @@ def test_builder_plans_only_rows_dispatched_to_mqa(monkeypatch, route, num_decod
     metadata.num_decode_tokens = num_decodes
     monkeypatch.setattr(
         sm90_mod.FlashInferMLASparseMetadataBuilder,
-        "build",
+        "_build_batch",
         lambda *_args, **_kwargs: metadata,
     )
     cam = SimpleNamespace(
@@ -214,7 +214,7 @@ def test_builder_plans_only_rows_dispatched_to_mqa(monkeypatch, route, num_decod
         positions=None,
     )
 
-    result = builder.build(0, cam)
+    result = builder._build_batch(0, cam)
 
     assert result.state is builder.state
     expected_lens = [1402] if num_decodes else []
@@ -336,7 +336,7 @@ def test_builder_plans_hisparse_prefill_rows_separately(
     metadata.num_decode_tokens = num_decodes
     monkeypatch.setattr(
         sm90_mod.FlashInferMLASparseMetadataBuilder,
-        "build",
+        "_build_batch",
         lambda *_args, **_kwargs: metadata,
     )
     lens = list(range(10, 10 + num_tokens))
@@ -347,7 +347,7 @@ def test_builder_plans_hisparse_prefill_rows_separately(
         lambda _: (num_tokens, torch.tensor(lens, dtype=torch.int32), False),
     )
 
-    result = builder.build(0, cam)
+    result = builder._build_batch(0, cam)
 
     split = 0 < num_decodes < num_tokens
     first = lens[:num_decodes] if split else lens

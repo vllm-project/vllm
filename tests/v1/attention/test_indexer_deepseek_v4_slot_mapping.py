@@ -38,6 +38,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 )
 from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
+    SparseCacheRole,
     compute_layer_kv_cache_shape_bytes,
     get_block_table_width,
 )
@@ -760,12 +761,14 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
 ):
     """The chunker budget is in compressed rows, like the K-gather workspace."""
     max_model_len = 1024
+    # The fp8 keys and their scale, which PCP+DCP gathers.
     kv_cache_spec = MLAAttentionSpec(
         block_size=256,
         num_kv_heads=1,
-        head_size=128,
-        dtype=torch.bfloat16,
+        head_size=132,
+        dtype=torch.uint8,
         tokens_per_state=compress_ratio,
+        cache_role=SparseCacheRole.INDEXER,
     )
     vllm_config = create_vllm_config(
         max_model_len=max_model_len,

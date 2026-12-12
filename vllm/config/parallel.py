@@ -852,19 +852,20 @@ class ParallelConfig:
             self.eplb_config.num_redundant_experts = 0
 
         # Only attention layers use DCP, so their size is the model's.
-        self.decode_context_parallel_size = self.for_group(
-            ParallelGroup.ATTENTION
-        ).decode_context_parallel_size
+        dcp_sizes = self.decode_context_parallel_group_sizes
+        self.decode_context_parallel_size = dcp_sizes.get(
+            ParallelGroup.ATTENTION, self.decode_context_parallel_size
+        )
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
         dcp = self.decode_context_parallel_size
-        q_proj_tp = self.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
-        if q_proj_tp not in (tp, tp / dcp):
-            raise ValueError(
-                f"tp.q_proj={q_proj_tp} must be tp_size or tp_size / dcp_size."
-            )
-        for group in self.tensor_parallel_group_sizes.keys() - {ParallelGroup.Q_PROJ}:
-            raise ValueError(f"tp.{group}: only q_proj takes a TP size.")
+        allowed_tp_sizes = {
+            ParallelGroup.Q_PROJ: {tp, tp // dcp},
+        }
+        for group, size in self.tensor_parallel_group_sizes.items():
+            allowed = allowed_tp_sizes.get(group, {tp})
+            if size not in allowed:
+                raise ValueError(f"tp.{group}={size} must be one of {sorted(allowed)}.")
         for group, qp in self.prefill_context_parallel_group_sizes.items():
             if qp == 1:
                 continue
@@ -874,28 +875,23 @@ class ParallelConfig:
                 raise ValueError(f"pcp.{group} cannot be combined with pcp_size.")
             if tp % qp != 0:
                 raise ValueError(f"tp_size must be divisible by pcp.{group}={qp}.")
-        dcp_sizes = {
-            self.decode_context_parallel_size,
-            *self.decode_context_parallel_group_sizes.values(),
-        }
-        if len(dcp_sizes - {1}) > 1:
+        sizes = {dcp, *dcp_sizes.values()}
+        if len(sizes - {1}) > 1:
             raise ValueError(
-                f"DCP sizes above 1 must be the same, got {sorted(dcp_sizes)}."
+                f"DCP sizes above 1 must be the same, got {sorted(sizes)}."
             )
-        for dcp in dcp_sizes:
-            if pcp == 1:
-                # DCP reuses the TP ranks when PCP is disabled.
-                if tp % dcp != 0:
-                    raise ValueError(
-                        f"tp_size={tp} must be divisible by dcp_size={dcp}."
-                    )
-            elif dcp not in (1, pcp, tp * pcp):
-                raise ValueError(
-                    "When PCP is enabled, DCP must be disabled, span the PCP "
-                    "axis, or span the full TP x PCP axis. "
-                    f"Got TP={tp}, PCP={pcp}, DCP={dcp}; valid DCP sizes are "
-                    f"{sorted({1, pcp, tp * pcp})}."
-                )
+        dcp = max(sizes)
+        if pcp == 1:
+            # DCP reuses the TP ranks when PCP is disabled.
+            if tp % dcp != 0:
+                raise ValueError(f"tp_size={tp} must be divisible by dcp_size={dcp}.")
+        elif dcp not in (1, pcp, tp * pcp):
+            raise ValueError(
+                "When PCP is enabled, DCP must be disabled, span the PCP "
+                "axis, or span the full TP x PCP axis. "
+                f"Got TP={tp}, PCP={pcp}, DCP={dcp}; valid DCP sizes are "
+                f"{sorted({1, pcp, tp * pcp})}."
+            )
 
         if self.dcp_comm_backend == "flashinfer_a2a_fused" and dcp > 1:
             # Deferred so the FlashInfer import stays off other DCP paths.
@@ -916,25 +912,21 @@ class ParallelConfig:
         cache or its prefill tokens."""
         if group is None:
             return self
-        parent = self.for_group(group.parent)
-        config = copy.copy(self)
+        config = copy.copy(self.for_group(group.parent))
+        pcp = self.prefill_context_parallel_size
         group_pcp = self.prefill_context_parallel_group_sizes.get(group)
-        config.prefill_context_parallel_size = (
-            group_pcp or self.prefill_context_parallel_size
-        )
+        config.prefill_context_parallel_size = group_pcp or pcp
         config.decode_context_parallel_size = (
             self.decode_context_parallel_group_sizes.get(
-                group, parent.decode_context_parallel_size
+                group, config.decode_context_parallel_size
             )
         )
         config.tensor_parallel_size = self.tensor_parallel_group_sizes.get(
-            group, parent.tensor_parallel_size
+            group, config.tensor_parallel_size
         )
         if group is ParallelGroup.ATTENTION:
             # Under model-wide PCP, DCP spans the PCP ranks before the TP ranks.
-            dcp_tp_ranks = config.decode_context_parallel_size // (
-                self.prefill_context_parallel_size
-            )
+            dcp_tp_ranks = config.decode_context_parallel_size // pcp
             config.tensor_parallel_size //= max(dcp_tp_ranks, group_pcp or 1)
         return config
 

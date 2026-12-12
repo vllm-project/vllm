@@ -345,7 +345,7 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
 
     group = MagicMock(world_size=2)
     monkeypatch.setattr(dcp_manager, "get_dcp_group", lambda: group)
-    direct_a2a = MagicMock(max_num_tokens=16)
+    direct_a2a = MagicMock(max_num_tokens=16, cutedsl_counters=None)
     direct_query = MagicMock(max_num_tokens=16)
     direct_kv = MagicMock()
     monkeypatch.setattr(
@@ -546,7 +546,7 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     manager = object.__new__(dcp.MLADCPManager)
     init_kv_gather = MagicMock()
     monkeypatch.setattr(manager, "init_kv_gather", init_kv_gather)
-    layer = MagicMock(dcp_manager=manager, use_attention_pcp=False)
+    layer = MagicMock(dcp_manager=manager, parallel_group=None)
     config = MagicMock()
     config.model_config.dtype = torch.bfloat16
     config.model_config.max_model_len = 64
