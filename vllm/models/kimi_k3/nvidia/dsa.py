@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
@@ -36,7 +37,10 @@ from vllm.model_executor.layers.mla import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
-from vllm.model_executor.layers.sparse_attn_indexer import dcp_shardq_context
+from vllm.model_executor.layers.sparse_attn_indexer import (
+    dcp_shardq_context,
+    validate_batch_invariant_topk_backend,
+)
 from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerCache,
@@ -218,12 +222,14 @@ class KimiK3DSAIndexer(nn.Module):
         # Set by KimiK3DSAAttention to skip scoring dense-MHA prefills.
         self.dense_mha_metadata_layer_name = ""
         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
+        validate_batch_invariant_topk_backend(self.topk_backend)
         self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
         ]
         # PCP gathers the unquantized key inside the op.
         self.use_fused_k_insert = (
-            not self.use_pcp
+            not envs.VLLM_BATCH_INVARIANT
+            and not self.use_pcp
             and index_k_norm_type == "layernorm"
             and index_rope_dim == 0
         )

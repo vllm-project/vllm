@@ -506,6 +506,26 @@ def has_flashinfer_sparse_mla_sm120() -> bool:
 
 
 @functools.cache
+def has_flashinfer_batch_invariant_sparse_mla() -> bool:
+    """Check for the registered Blackwell sparse MLA kernel and its dispatch flag."""
+    if not has_flashinfer() or not current_platform.is_cuda():
+        return False
+    if current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        return False
+    try:
+        from flashinfer.batch_invariant import CLASSES
+        from flashinfer.decode import trtllm_batch_decode_with_kv_cache_mla
+
+        params = inspect.signature(trtllm_batch_decode_with_kv_cache_mla).parameters
+        return (
+            "trtllm_batch_decode_with_kv_cache_mla" in CLASSES
+            and "batch_invariant" in params
+        )
+    except (ImportError, TypeError, ValueError):
+        return False
+
+
+@functools.cache
 def has_flashinfer_prims_ts_sparse_mla() -> bool:
     """Return `True` if FlashInfer ships the task-scheduled (prims_ts) sparse
     MLA decode wrapper with the plan API vLLM calls. Its quantized formats are
@@ -1525,6 +1545,7 @@ __all__ = [
     "trtllm_fp4_block_scale_moe",
     "flashinfer_trtllm_batch_decode_with_kv_cache_mla",
     "flashinfer_trtllm_batch_decode_sparse_mla_dsv4",
+    "has_flashinfer_batch_invariant_sparse_mla",
     "flashinfer_xqa_batch_decode_with_kv_cache",
     "flashinfer_recurrent_kda",
     "flashinfer_fused_kda_decode",

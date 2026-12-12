@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
 from vllm.model_executor.warmup.jit_warmup import (
@@ -550,6 +551,27 @@ def _remap_tiling(
     return False, BLOCK_N, NUM_TOPK_TOKENS // BLOCK_N, 4
 
 
+@triton.jit
+def _compact_ordered(indices, counts, WIDTH: tl.constexpr):
+    # One program per row. Each tile writes at or before its input positions.
+    row = tl.program_id(0).to(tl.int64)
+    indices += row * WIDTH
+    offsets = tl.arange(0, 1024)
+    written = 0
+    for start in range(0, WIDTH, 1024):
+        cols = start + offsets
+        values = tl.load(indices + cols, cols < WIDTH, other=-1)
+        valid = (values >= 0).to(tl.int32)
+        dest = written + tl.cumsum(valid, 0) - 1
+        tl.debug_barrier()  # All warps must finish reading before in-place stores.
+        tl.store(indices + dest, values, valid != 0)
+        written += tl.sum(valid, 0)
+    tl.store(counts + row, written)
+    for start in range(written, WIDTH, 1024):
+        cols = start + offsets
+        tl.store(indices + cols, -1, cols < WIDTH)
+
+
 def triton_convert_req_index_to_global_index(
     req_id: torch.Tensor,  # int32 [num_tokens]
     block_table: torch.Tensor,  # int32 [num_requests, max_num_blocks_per_req]
@@ -569,6 +591,7 @@ def triton_convert_req_index_to_global_index(
     out: torch.Tensor | None = None,
     valid_counts_out: torch.Tensor | None = None,
     idx_mapping: torch.Tensor | None = None,
+    preserve_order: bool | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """out[token_id, indice_id] =
         block_table[req_id[token_id],
@@ -592,7 +615,8 @@ def triton_convert_req_index_to_global_index(
     indexed by idx_mapping[req_id[token_id]] instead of req_id[token_id].
 
     When return_valid_counts is True, also returns the count of valid (non -1)
-    indices per row, computed during the same kernel pass (no extra overhead).
+    indices per row. Ordered multi-tile compaction uses a separate in-place scan
+    to preserve column order across tiles. It defaults to batch-invariant mode.
     """
     assert req_id.dtype == torch.int32
     assert block_table.dtype == torch.int32
@@ -621,15 +645,20 @@ def triton_convert_req_index_to_global_index(
 
     single_tile, _, _, _ = _remap_tiling(NUM_TOPK_TOKENS, BLOCK_N, return_valid_counts)
 
+    if preserve_order is None:
+        preserve_order = envs.VLLM_BATCH_INVARIANT
+    ordered = return_valid_counts and not single_tile and preserve_order
+    atomic = return_valid_counts and not single_tile and not ordered
+
     # Ensure contiguous tensors on the same device
     req_id_c = req_id.contiguous()
     block_table_c = block_table.contiguous()
     token_indices_c = token_indices.contiguous()
-    # Only multi-tile compaction needs separate padding initialization.
+    # Only atomic compaction needs separate padding initialization.
     if out is None:
         out = (
             torch.full_like(token_indices_c, -1)
-            if return_valid_counts and not single_tile
+            if atomic
             else torch.empty_like(token_indices_c)
         )
     else:
@@ -637,14 +666,14 @@ def triton_convert_req_index_to_global_index(
         assert out.device == token_indices_c.device
         assert out.shape == token_indices_c.shape
         assert out.is_contiguous()
-        if return_valid_counts and not single_tile:
+        if atomic:
             out.fill_(-1)
 
     valid_counts: torch.Tensor | None = None
     if return_valid_counts:
         if valid_counts_out is None:
             # Zero-init only matters for the atomic accumulation path.
-            alloc = torch.empty if single_tile else torch.zeros
+            alloc = torch.zeros if atomic else torch.empty
             valid_counts = alloc(
                 num_tokens, dtype=torch.int32, device=token_indices.device
             )
@@ -654,7 +683,7 @@ def triton_convert_req_index_to_global_index(
             assert valid_counts_out.shape == (num_tokens,)
             assert valid_counts_out.is_contiguous()
             valid_counts = valid_counts_out
-            if not single_tile:
+            if atomic:
                 valid_counts.zero_()
 
     # Prepare prefill pointers
@@ -669,7 +698,7 @@ def triton_convert_req_index_to_global_index(
         block_table_c,
         token_indices_c,
         out,
-        valid_counts,
+        None if ordered else valid_counts,
         prefill_workspace_request_ids,
         prefill_workspace_starts,
         idx_mapping,
@@ -684,8 +713,8 @@ def triton_convert_req_index_to_global_index(
         NUM_TOPK_TOKENS=NUM_TOPK_TOKENS,
         HAS_PREFILL_WORKSPACE=HAS_PREFILL_WORKSPACE,
         HAS_IDX_MAPPING=idx_mapping is not None,
-        COUNT_VALID=return_valid_counts,
-        COMPACT_TO_FRONT=return_valid_counts,
+        COUNT_VALID=return_valid_counts and not ordered,
+        COMPACT_TO_FRONT=return_valid_counts and not ordered,
         DCP_SIZE=dcp_size,
         DCP_RANK=dcp_rank,
         DCP_INTERLEAVE=cp_kv_cache_interleave_size,
@@ -693,6 +722,8 @@ def triton_convert_req_index_to_global_index(
 
     if return_valid_counts:
         assert valid_counts is not None
+        if ordered:
+            _compact_ordered[(num_tokens,)](out, valid_counts, NUM_TOPK_TOKENS)
         return out, valid_counts
     return out
 

@@ -220,6 +220,20 @@ class PrepareUniformDecodeKernel(
 
 class DeepseekV32IndexerBackend(AttentionBackend):
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        from vllm.config import get_current_vllm_config_or_none
+
+        if cls is not DeepseekV32IndexerBackend:
+            return False
+        if not current_platform.is_device_capability_family(100):
+            return False
+        cfg = get_current_vllm_config_or_none()
+        if cfg is None:
+            return True
+        pc = cfg.parallel_config
+        return pc.decode_context_parallel_size == pc.prefill_context_parallel_size == 1
+
+    @classmethod
     def supports_pcp(cls) -> bool:
         return True
 

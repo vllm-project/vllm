@@ -533,6 +533,7 @@ class KernelConfig:
       requires VLLM_ROCM_USE_AITER)
 
     Explicit values raise RuntimeError when their constraints are not met.
+    On CUDA, batch invariance requires "auto" for stable top-k.
 
     On SM100 decode without DCP, cooperative and persistent (including auto
     selecting them) read BF16 logits directly and widen scores inside the
@@ -548,6 +549,8 @@ class KernelConfig:
     - "trtllm": trtllm-gen; nvfp4_ds_mla caches cannot use this backend
     - "prims_ts": FlashInfer's task-scheduled sparse MLA decode, also for a
       per-tensor fp8 cache
+
+    VLLM_BATCH_INVARIANT=1 requires "auto" for the FlashInfer CuTe-DSL kernel.
     """
 
     linear_backend: LinearBackend = "auto"

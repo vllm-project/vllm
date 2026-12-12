@@ -12,6 +12,7 @@ from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_topk_varlen_gvr2
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -28,6 +29,77 @@ GVR2_PREFILL_MIN_ROWS = 1024
 # back to persistent_topk past it; explicit ``cooperative`` requests are
 # validated against the same bound.
 AUTO_COOPERATIVE_MAX_ROWS = 64
+
+
+@triton.jit
+def _bi_score_key(ptr, valid):
+    # Smaller unsigned keys win. Merge signed zeros and rank all NaNs first.
+    bits = tl.load(ptr, mask=valid, other=0.0).to(tl.int32, bitcast=True)
+    magnitude = bits & 0x7FFFFFFF
+    key = tl.where(bits < 0, bits, bits ^ 0x7FFFFFFF)
+    key = tl.where(magnitude == 0, 0x7FFFFFFF, key)
+    return tl.where(magnitude > 0x7F800000, 0, key).to(tl.uint32)
+
+
+@triton.jit
+def _bi_topk_kernel(logits, ends, out, width, strides, K: tl.constexpr):
+    BLOCK: tl.constexpr = 1024
+    stride_l, stride_e, stride_o = strides
+    row = tl.program_id(0).to(tl.int64)
+    end = tl.minimum(tl.maximum(tl.load(ends + row * stride_e), 0), width)
+    out += row * stride_o
+    offsets = tl.arange(0, BLOCK)
+    if end <= K:
+        for start in range(0, K, BLOCK):
+            cols = start + offsets
+            tl.store(out + cols, tl.where(cols < end, cols, -1), mask=cols < K)
+        return
+
+    # Find the Kth key one byte at a time, counting only its current prefix.
+    logits += row * stride_l
+    prefix = tl.full((), 0, tl.uint32)
+    need = K
+    for shift in tl.static_range(24, -1, -8):
+        hist = tl.full((256,), 0, tl.int32)
+        for start in range(0, end, BLOCK):
+            cols = start + offsets
+            key = _bi_score_key(logits + cols, cols < end) >> shift
+            match = (cols < end) & ((key >> 8) == prefix)
+            hist += tl.histogram((key & 255).to(tl.int32), 256, mask=match)
+        before = tl.cumsum(hist, 0) < need
+        prefix = (prefix << 8) | tl.sum(before.to(tl.int32), 0).to(tl.uint32)
+        need -= tl.sum(tl.where(before, hist, 0), 0)
+
+    # Scanning in column order breaks ties and emits sorted positions.
+    written = 0
+    for start in range(0, end, BLOCK):
+        cols = start + offsets
+        key = _bi_score_key(logits + cols, cols < end)
+        equal = key == prefix
+        ties = tl.cumsum(equal.to(tl.int32), 0)
+        keep = (cols < end) & ((key < prefix) | (equal & (ties <= need)))
+        slot = tl.cumsum(keep.to(tl.int32), 0)
+        tl.store(out + written + slot - 1, cols, mask=keep)
+        written += tl.sum(keep.to(tl.int32), 0)
+        need -= tl.sum(equal.to(tl.int32), 0)
+
+
+def top_k_per_row_batch_invariant(
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_tokens: int,
+) -> None:
+    """Select by descending score then smaller column, padding with -1."""
+    assert logits.dtype == torch.float32 and logits.stride(1) == 1
+    assert topk_indices.stride(1) == 1
+    rows, width = logits.shape
+    if rows and topk_tokens:
+        strides = logits.stride(0), row_ends.stride(0), topk_indices.stride(0)
+        _bi_topk_kernel[(rows,)](
+            logits, row_ends, topk_indices, width, strides, topk_tokens
+        )
+
 
 # ---------------------------------------------------------------------------
 # DeepSelect (vllm._deepselect_C)
@@ -534,10 +606,17 @@ class SparseIndexerTopk(torch.nn.Module):
         topk_indices: torch.Tensor,
         topk_tokens: int,
         max_seq_len: int,
+        *,
+        bi: bool = False,
     ) -> None:
         """Run the resolved decode top-k implementation, writing into
         topk_indices (int32, -1 fill for rows shorter than topk_tokens).
         """
+        if bi:
+            ends = self._row_ends(seq_lens, next_n, logits.size(0))
+            return top_k_per_row_batch_invariant(
+                logits[:, :max_seq_len], ends, topk_indices, topk_tokens
+            )
         backend = self.resolve_backend(logits, topk_tokens, logits.shape[0])
         logger.info_once("Sparse indexer decode top-k backend: %s", backend)
         if backend == "deep_select":
