@@ -120,9 +120,32 @@ def test_decoder_start_token(
     assert decoder_prompt_token_ids == expected
 
 
-@pytest.mark.parametrize("model_id", ["openai/whisper-large-v3-turbo"])
+@pytest.mark.parametrize(
+    ("model_id", "default_language"),
+    [("openai/whisper-large-v3-turbo", None), ("openai/whisper-tiny.en", "en")],
+)
+def test_english_only_checkpoints_skip_language_detection(
+    model_id: str, default_language: str | None
+) -> None:
+    """English-only checkpoints can't predict a language token (#72142)."""
+    stt_config = WhisperForConditionalGeneration.get_speech_to_text_config(
+        ModelConfig(model=model_id, max_model_len=448), "transcribe"
+    )
+    assert stt_config.default_language == default_language
+
+
+@pytest.mark.parametrize(
+    ("model_id", "sot_sequence"),
+    [
+        ("openai/whisper-large-v3-turbo", SOT_SEQUENCE),
+        # English-only checkpoints are trained without language and task tokens.
+        ("openai/whisper-tiny.en", "<|startoftranscript|><|notimestamps|>"),
+    ],
+)
 @pytest.mark.parametrize("use_async", [False, True])
-def test_generation_prompt_decoder_layout(model_id: str, use_async: bool) -> None:
+def test_generation_prompt_decoder_layout(
+    model_id: str, sot_sequence: str, use_async: bool
+) -> None:
     """A transcription prompt reaches the decoder in the reference layout:
     `get_prompt_ids(prompt)` followed by the SOT sequence, nothing in front."""
     request_prompt = "Hello. See you on Wednesday."
@@ -143,6 +166,6 @@ def test_generation_prompt_decoder_layout(model_id: str, use_async: bool) -> Non
 
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     expected = tokenizer.get_prompt_ids(request_prompt).tolist() + tokenizer.encode(
-        SOT_SEQUENCE, add_special_tokens=False
+        sot_sequence, add_special_tokens=False
     )
     assert decoder_prompt_token_ids == expected
