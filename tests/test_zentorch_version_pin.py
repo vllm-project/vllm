@@ -102,7 +102,7 @@ def _extract_ci_zentorch_pin() -> str:
     return matches[0]
 
 
-def test_ci_zentorch_pin_matches_setup():
+def test_ci_zentorch_pin_matches_pyproject():
     expected = _extract_zentorch_version()
     version = _extract_ci_zentorch_pin()
     assert version == expected, (
