@@ -748,6 +748,7 @@ def run_8_bit(
     per_act_token: bool,
     per_out_ch: bool,
     num_local_experts: int | None = None,
+    apply_router_weight_on_input: bool = False,
 ) -> torch.Tensor:
     assert moe_tensors.w1_q is not None
     assert moe_tensors.w2_q is not None
@@ -777,7 +778,7 @@ def run_8_bit(
         "global_num_experts": num_experts,
         "activation": MoEActivation.SILU,
         "expert_map": None,
-        "apply_router_weight_on_input": False,
+        "apply_router_weight_on_input": apply_router_weight_on_input,
     }
 
     if not with_ep:
@@ -812,6 +813,49 @@ def run_8_bit(
         CutlassExpertsFp8,
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("m", [2, 64])
+@pytest.mark.skipif(
+    (lambda x: x is None or not ops.cutlass_group_gemm_supported(x.to_int()))(
+        current_platform.get_device_capability()
+    ),
+    reason="Grouped gemm is not supported on this GPU type.",
+)
+def test_cutlass_moe_8_bit_router_weight_on_input(m: int, workspace_init):
+    """With apply_router_weight_on_input (Llama 4), the prepare step scales the
+    input by the router weight, so the experts must not scale the output again."""
+    set_random_seed(7)
+    with set_current_vllm_config(vllm_config):
+        mt = MOETensors8Bit.make_moe_tensors_8bit(m, 1024, 512, 16, True, True)
+        score = torch.randn((m, 16), device="cuda", dtype=torch.half)
+        topk_weights, topk_ids, _ = fused_topk(mt.a, score, 1, renormalize=False)
+        # Top-1 weights in (0.25, 0.75), like a sigmoid router (Llama 4), so that
+        # applying them a second time is well outside the tolerance.
+        topk_weights = torch.rand_like(topk_weights) * 0.5 + 0.25
+
+        triton_output = fused_experts(
+            mt.a_d,
+            mt.w1_d,
+            mt.w2_d,
+            topk_weights,
+            topk_ids,
+            apply_router_weight_on_input=True,
+            quant_config=FUSED_MOE_UNQUANTIZED_CONFIG,
+        )
+        cutlass_output = run_8_bit(
+            mt, topk_weights, topk_ids, True, True, apply_router_weight_on_input=True
+        )
+        # Weighting twice scales each output row by its router weight.
+        torch.testing.assert_close(
+            cutlass_output.float().norm(dim=-1),
+            triton_output.float().norm(dim=-1),
+            atol=0,
+            rtol=5e-2,
+        )
+        torch.testing.assert_close(
+            triton_output, cutlass_output, atol=5.5e-2, rtol=1e-2
+        )
 
 
 @pytest.mark.parametrize("m,n,k", MNK_FACTORS)
