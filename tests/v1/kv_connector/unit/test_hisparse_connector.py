@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -39,6 +40,7 @@ from vllm.v1.hisparse.types import (
     HiSparseTransferCommand,
 )
 from vllm.v1.metrics.stats import KVCacheEvictionEvent
+from vllm.v1.worker import ubatching
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
 
@@ -178,10 +180,14 @@ def test_no_forward_enqueues_deferred_hisparse_transfers(
     connector.finish_forward.assert_called_once_with()
 
 
+@pytest.mark.parametrize("microbatched", [False, True])
 def test_full_graph_step_prepares_host_mirror_outside_model(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, microbatched: bool
 ):
-    """Graph replay must restore host-mirror state cleared at step start."""
+    """Graph replay must restore host-mirror state cleared at step start.
+
+    A DBO step has no step-wide metadata and must give the same whole-step view.
+    """
     runtime = SimpleNamespace(
         is_group_leader=True,
         eager_host_mirror=True,
@@ -196,6 +202,7 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
     worker._submitted_mirror_layers = set()
     worker._draft_layers = ()
     worker.is_host_writer = True
+    worker._block_row_offsets = torch.arange(1)
     monkeypatch.setattr(worker, "_enqueue_row_dma", MagicMock())
     monkeypatch.setattr(worker, "_invalidate_written_slots", MagicMock(), raising=False)
     monkeypatch.setattr(
@@ -213,29 +220,85 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
         "_get_connector_metadata",
         MagicMock(return_value=HiSparseConnectorMetadata(None, (), (), {}, True, {})),
     )
-    req_id_per_token = torch.tensor([0, 1], dtype=torch.int32)
     attn_metadata = SimpleNamespace(
         num_actual_tokens=2,
         num_decode_tokens=2,
         num_reqs=2,
         max_query_len=1,
-        req_id_per_token=req_id_per_token,
+        req_id_per_token=torch.tensor([0, 1], dtype=torch.int32),
     )
 
     connector.start_load_kv(
         SimpleNamespace(),
         request_state_indices=None,
-        request_ids=[],
-        attn_metadata={"layer": attn_metadata},
+        request_ids=["a", "b"],
+        num_tokens=2,
+        attn_metadata=None if microbatched else {"layer": attn_metadata},
     )
 
     worker._enqueue_host_mirror()
 
+    assert handle.forward.decode_batch
     assert isinstance(worker._enqueue_row_dma, MagicMock)
     worker._enqueue_row_dma.assert_called_once_with((0,), ready_event=None)
     assert isinstance(worker._invalidate_written_slots, MagicMock)
     worker._invalidate_written_slots.assert_called_once()
     assert worker._invalidate_written_slots.call_args.args[0] == [runtime]
+    req_id_per_token = worker._invalidate_written_slots.call_args.args[2]
+    assert req_id_per_token.dtype == torch.int32
+    assert req_id_per_token.tolist() == [0, 1]
+
+
+def test_microbatches_keep_their_own_forward_state(monkeypatch: pytest.MonkeyPatch):
+    """DBO interleaves microbatches layer by layer over one cache handle."""
+    runtime = SimpleNamespace(
+        is_group_leader=True,
+        eager_host_mirror=False,
+        begin_forward=MagicMock(),
+        max_num_reqs=4,
+        max_swap_rows=4,
+    )
+    handle = HiSparseCacheHandle(runtime)
+    handle.view = SimpleNamespace(cache=None)
+    handle.slot_mapping = torch.arange(10, 14)
+    monkeypatch.setattr(
+        ubatching,
+        "_CURRENT_CONTEXTS",
+        [
+            SimpleNamespace(id=0, token_offset=0, request_offset=0),
+            SimpleNamespace(id=1, token_offset=3, request_offset=3),
+        ],
+    )
+
+    def run_as(ubatch_id: int) -> None:
+        monkeypatch.setitem(
+            ubatching._THREAD_ID_TO_CONTEXT, threading.get_ident(), ubatch_id
+        )
+
+    for ubatch_id, num_tokens in ((0, 3), (1, 1)):
+        run_as(ubatch_id)
+        handle.prepare_group_for_batch(
+            SimpleNamespace(
+                num_actual_tokens=num_tokens,
+                num_decode_tokens=num_tokens,
+                num_reqs=num_tokens,
+                max_query_len=1,
+                req_id_per_token=torch.arange(num_tokens),
+            )
+        )
+
+    # Each microbatch writes its own rows of the parent batch's slot mapping.
+    run_as(0)
+    assert handle.write_target(4, 4)[1].tolist() == [10, 11, 12]
+    run_as(1)
+    assert handle.write_target(4, 4)[1].tolist() == [13]
+    # The step thread keeps the whole step's state.
+    monkeypatch.delitem(ubatching._THREAD_ID_TO_CONTEXT, threading.get_ident())
+    assert handle.forward.num_actual_tokens == 0
+    # Clearing from the step thread drops every microbatch's state.
+    handle.clear_forward_state()
+    run_as(1)
+    assert handle.forward.num_actual_tokens == 0
 
 
 class _FakeEvent:

@@ -572,16 +572,27 @@ class FlashMLASparseMetadataBuilder(
         if num_tokens == 0:
             return FP8Meta()
 
-        (
-            active_num_decodes,
-            num_decode_tokens,
-            decode_query_len,
-        ) = _resolve_decode_rows(
-            common_attn_metadata.query_start_loc_cpu,
-            common_attn_metadata.num_reqs,
-            num_decodes,
-            num_decode_tokens,
-        )
+        query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+        if (
+            num_decodes > 0
+            and not self.use_pcp
+            and query_start_loc_cpu[1] == query_start_loc_cpu[0]
+        ):
+            # A DBO microbatch entirely inside the DP padding of a FULL
+            # graph: all of its rows are padded decode rows.
+            active_num_decodes, decode_query_len = num_tokens, 1
+            num_decode_tokens, num_prefill_tokens = num_tokens, 0
+        else:
+            (
+                active_num_decodes,
+                num_decode_tokens,
+                decode_query_len,
+            ) = _resolve_decode_rows(
+                query_start_loc_cpu,
+                common_attn_metadata.num_reqs,
+                num_decodes,
+                num_decode_tokens,
+            )
 
         fp8_metadata = FP8Meta(
             num_decodes=active_num_decodes,
