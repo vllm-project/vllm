@@ -168,6 +168,7 @@ def support_torch_compile(
     - if it is `None`, ignored.
     - if it is `IntermediateTensors`, all the tensors in the intermediate
         tensors will be marked as dynamic.
+    - if it is a tuple of tensors, all of them will be marked as dynamic.
     - otherwise, it will raise an error.
 
     NOTE: if an argument is `None`, it should always be passed as `None` during
@@ -387,19 +388,6 @@ def _support_torch_compile(
 
         # NOTE: to support multimodal models (such as encoder),
         # we may not have vllm_config so we may need to patch it
-        # Check that any positional arguments match the old_init method signature
-        annotations = [p.annotation for p in sig.parameters.values()]
-        for arg, annotation in zip(args, annotations):
-            if annotation is inspect._empty:
-                continue
-            if not isinstance(arg, annotation):
-                init = f"'{type(self).__name__}.__init__'"
-                arg_type = f"'{type(arg).__name__}'"
-                raise TypeError(
-                    f"{init} received a positional argument of type {arg_type}, "
-                    "but no parameter of that type was found in the method signature. "
-                    f"Please either annotate {init} or pass it as a keyword argument."
-                )
         if "vllm_config" in sig.parameters:
             kwargs["vllm_config"] = vllm_config
         if "prefix" in sig.parameters:
@@ -489,27 +477,22 @@ def _support_torch_compile(
             arg = bound_args.arguments.get(k)
 
             if arg is not None:
-                dims = list(dim_to_shape_id.keys())
-
-                if isinstance(arg, torch.Tensor):
-                    dim_shape_pairs = [
-                        (arg.ndim + d if d < 0 else d, dim_to_shape_id.get(d))
-                        for d in dims
-                    ]
-                    mark_dynamic(arg, dim_shape_pairs)
-                elif isinstance(arg, IntermediateTensors):
-                    for tensor in arg.tensors.values():
-                        dim_shape_pairs = [
-                            (tensor.ndim + d if d < 0 else d, dim_to_shape_id.get(d))
-                            for d in dims
-                        ]
-                        mark_dynamic(tensor, dim_shape_pairs)
+                if isinstance(arg, IntermediateTensors):
+                    tensors = tuple(arg.tensors.values())
                 else:
+                    tensors = arg if isinstance(arg, tuple) else (arg,)
+                if not all(isinstance(tensor, torch.Tensor) for tensor in tensors):
                     raise ValueError(
-                        f"Unsupported dynamic dimensions {dims} "
+                        f"Unsupported dynamic dimensions {list(dim_to_shape_id)} "
                         f"for argument {k} with type {type(arg)}. Check the type "
                         f"hint of {k} in {type(mod).__name__}.forward."
                     )
+                for tensor in tensors:
+                    dim_shape_pairs = [
+                        (tensor.ndim + d if d < 0 else d, shape_id)
+                        for d, shape_id in dim_to_shape_id.items()
+                    ]
+                    mark_dynamic(tensor, dim_shape_pairs)
 
         if mark_unbacked_dims:
             for k, dims_val in mark_unbacked_dims.items():

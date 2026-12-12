@@ -163,10 +163,16 @@ class PPMissingScalar(PPMissingLayer):
         return self.zero
 
 
+class EncoderClasses(NamedTuple):
+    encoder: type["PreTrainedModel"]
+    block: type[nn.Module] | None
+    """The outermost class in the encoder which requires `cu_seqlens`, if any."""
+
+
 class PreTrainedModelClasses(NamedTuple):
     decoder: type["PreTrainedModel"]
-    encoders: dict[str, type["PreTrainedModel"]]
-    """Modality -> encoder class, for each modality that has one."""
+    encoders: dict[str, EncoderClasses]
+    """Modality -> encoder classes, for each modality that has an encoder."""
 
 
 class Base(
@@ -346,8 +352,8 @@ class Base(
 
     def _find_encoder_classes(
         self, model: "PreTrainedModel"
-    ) -> dict[str, type["PreTrainedModel"]]:
-        """Find the encoder class of each modality `model` has one for.
+    ) -> dict[str, EncoderClasses]:
+        """Find the encoder classes of each modality `model` has an encoder for.
 
         Text models have none. Multi-modal ones override this.
         """
@@ -355,7 +361,7 @@ class Base(
 
     @cached_property
     def _pre_trained_model_classes(self) -> PreTrainedModelClasses:
-        """The decoder class and the encoder class of each modality that has one.
+        """The decoder class and the encoder classes of each modality that has them.
 
         Both come from a single throwaway model, since building one is not cheap.
         """
@@ -372,7 +378,7 @@ class Base(
 
     def _decorate_cls_for_torch_compile(
         self,
-        cls: type["PreTrainedModel"],
+        cls: type[nn.Module],
         dynamic_arg_dims: DynamicArgDims | None,
         enable_if: Callable[["VllmConfig"], bool],
         is_encoder: bool,
@@ -380,7 +386,7 @@ class Base(
         """Decorate `cls` to indicate to vLLM that it supports torch compile.
 
         Args:
-            cls: The PreTrainedModel class to decorate.
+            cls: The class to decorate.
             dynamic_arg_dims: A mapping from argument name to the dynamic dimensions
                 of the argument. If None, default dynamic arg dims will be used. See
                 [`support_torch_compile`][vllm.compilation.decorators.support_torch_compile]
