@@ -599,7 +599,7 @@ class KVCacheManager:
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
-                required_blocks - self.block_pool.get_num_free_blocks()
+                required_blocks - self.block_pool.get_num_free_blocks(required_blocks)
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 return None
@@ -639,8 +639,11 @@ class KVCacheManager:
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
-        available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
         required_blocks = num_blocks_to_allocate + watermark_blocks
+        available_blocks = (
+            self.block_pool.get_num_free_blocks(required_blocks + reserved_blocks)
+            - reserved_blocks
+        )
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
