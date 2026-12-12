@@ -57,3 +57,11 @@ llm = LLM(
 
 !!! tip "Use adaptive verification at higher concurrency"
     Verifying every draft slot costs compute once the GPU is no longer memory-bound, so without trimming suffix decoding can be slower than no speculation at high concurrency. With [adaptive verification](adaptive_verification.md), the speculator reports a per-slot acceptance estimate (learned online by draft source, match length and position) and the scheduler verifies only the slots worth their cost. It requires full CUDA graphs and an attention backend that replays variable-length decode batches (for example `TRITON_ATTN`, or FlashAttention 3).
+
+## Languages whose text costs many tokens
+
+Some tokenizers split non-Latin scripts into many small pieces. Qwen3, for example, needs about 10 to 13 tokens per word for Tamil, Telugu, Kannada and Malayalam, against about 1.3 for English, and most of those tokens are fragments of a single character. Fragments of frequent characters recur within a response and between the prompt and the response, so suffix decoding and [n-gram](n_gram.md) drafting accept many of them.
+
+Learned drafters can do much worse on such text. [EAGLE-3](eagle.md) heads usually draft over a pruned vocabulary, and a head whose draft vocabulary was chosen from text in other languages or scripts may lack the tokens that start a character in these scripts; every accepted run then ends at the next character boundary, capping acceptance below two tokens per step whatever the draft length.
+
+For these languages, try suffix decoding with adaptive verification before a learned drafter, and measure at the concurrency you serve: as with other speculation methods, the gain shrinks as concurrency grows.
