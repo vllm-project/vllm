@@ -25,22 +25,6 @@ from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, group_kernel_bl
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 
-def group_compact_kernel_blocks(
-    cache: torch.Tensor, num_blocks: int
-) -> tuple[torch.Tensor, bool]:
-    """Group a layer cache to `num_blocks` manager blocks and report whether
-    each manager block is one gapless byte run (moves as one region).
-
-    Decided on the kernel-block view, before grouping: a manager block is a run
-    of consecutive kernel blocks, so it is compact whenever each kernel block
-    is. The grouped `cache[0]` alone cannot tell: tail padding in every
-    kernel block makes it non-dense although no other block's data sits in the
-    gaps.
-    """
-    compact = is_non_overlapping_and_dense(cache[0])
-    return group_kernel_blocks(cache, num_blocks), compact
-
-
 def _schema_fingerprint(parts: tuple[object, ...]) -> str:
     return hashlib.sha256(repr(parts).encode()).hexdigest()[:16]
 
@@ -129,13 +113,7 @@ class StoreLayout:
 
     store_format = "rank_local"
 
-    def __init__(
-        self,
-        metadata: KeyMetadata,
-        block_size: int,
-        hash_block_size: int,
-    ) -> None:
-        self.metadata = metadata
+    def __init__(self, block_size: int, hash_block_size: int) -> None:
         self.block_size = block_size
         self.hash_block_size = hash_block_size
 
@@ -160,8 +138,9 @@ class StoreLayout:
         num_blocks: int,
         layer_names: Sequence[str] | None = None,
     ) -> None:
-        """Build descriptors from the local KV cache tensors. `layer_names`
-        names each tensor's layer; layouts with layer ranges need it."""
+        """Build descriptors from the local KV cache tensors, which may hold
+        several kernel blocks per manager block. `layer_names` names each
+        tensor's layer; layouts with layer ranges need it."""
         raise NotImplementedError
 
     def prepare_values(
@@ -205,10 +184,17 @@ def _object_order(
 
 def _layer_block_segments(
     cache: torch.Tensor, num_blocks: int
-) -> tuple[list[tuple[int, int, int]], bool]:
+) -> list[tuple[int, int, int]]:
     """Gapless byte runs of one layer's block, as (address in block 0, block
-    stride, length), and whether the block is one such run."""
-    cache, block_compact = group_compact_kernel_blocks(cache, num_blocks)
+    stride, length).
+
+    A manager block is a run of consecutive kernel blocks, so it is one run
+    whenever each kernel block is. This is decided before grouping: tail
+    padding in every kernel block makes the grouped block non-dense although
+    no other block's data sits in the gaps.
+    """
+    block_compact = is_non_overlapping_and_dense(cache[0])
+    cache = group_kernel_blocks(cache, num_blocks)
     element_size = cache.element_size()
     if not block_compact:
         # One run per head, copying only that head's block (in a
@@ -224,165 +210,28 @@ def _layer_block_segments(
                     head_cache[0].numel() * element_size,
                 )
             )
-        return segments, False
+        return segments
     # Up to the last byte of this layer's block: a grouped manager block can
     # be compact yet gapped by kernel-block tail padding.
     block = cache[0]
     block_bytes = (
         sum((n - 1) * s for n, s in zip(block.shape, block.stride())) + 1
     ) * element_size
-    return [(cache.data_ptr(), cache.stride(0) * element_size, block_bytes)], True
+    return [(cache.data_ptr(), cache.stride(0) * element_size, block_bytes)]
 
 
 class RankLocalStoreLayout(StoreLayout):
-    """Historical rank-local Store payload layout."""
-
-    def __init__(
-        self,
-        metadata: KeyMetadata,
-        block_size: int,
-        hash_block_size: int,
-    ) -> None:
-        super().__init__(metadata, block_size, hash_block_size)
-        self._key_prefix = PoolKey.build_prefix(metadata)
-        self.kv_caches_base_addr: list[int] = []
-        self.block_stride: list[int] = []
-        # Bytes at the start of each block that are stored: up to the last
-        # byte of the group's data, skipping e.g. the padding of a Mamba state
-        # up to the attention page size.
-        self.block_len: list[int] = []
-
-    @property
-    def local_shard_ids(self) -> tuple[StoreShardId, ...]:
-        return (0,)
-
-    def key_for(self, shard_id: StoreShardId, chunk_hash: BlockHash) -> str:
-        assert shard_id == 0
-        return PoolKey.build_key_string(self._key_prefix, chunk_hash.hex())
-
-    def lookup_key_prefixes(
-        self,
-        rank_namespaces: Sequence[RankNamespace],
-    ) -> tuple[str, ...]:
-        return tuple(
-            PoolKey.build_prefix(
-                self.metadata, tp_rank=tp_rank, pcp_rank=pcp_rank, dcp_rank=dcp_rank
-            )
-            for tp_rank, pcp_rank, dcp_rank in rank_namespaces
-        )
-
-    def set_kv_caches_base_addr(self, base_addrs: list[int]) -> None:
-        self.kv_caches_base_addr = base_addrs
-
-    def set_block_len(self, block_lens: list[int]) -> None:
-        self.block_stride = block_lens
-        self.block_len = list(block_lens)
-
-    def register_kv_caches(
-        self,
-        kv_caches: Sequence[torch.Tensor],
-        num_blocks: int,
-        layer_names: Sequence[str] | None = None,
-    ) -> None:
-        # Map each region's base address to its entry in the parallel lists.
-        region_index: dict[int, int] = {}
-        base_addrs: list[int] = []
-        block_strides: list[int] = []
-        block_lens: list[int] = []
-
-        def add_region(addr: int, block_stride: int, block_len: int) -> None:
-            assert 0 < block_len <= block_stride
-            index = region_index.get(addr)
-            if index is None:
-                region_index[addr] = len(base_addrs)
-                base_addrs.append(addr)
-                block_strides.append(block_stride)
-                block_lens.append(block_len)
-            else:
-                # Several views can share a region (e.g. the layers of a
-                # block-outermost buffer); keep the bytes up to the last one.
-                block_lens[index] = max(block_lens[index], block_len)
-
-        for cache in kv_caches:
-            segments, block_compact = _layer_block_segments(cache, num_blocks)
-            storage = cache.untyped_storage()
-            addr, block_stride, block_len = segments[0]
-            if block_compact and block_stride * num_blocks == storage.nbytes():
-                # Block-outermost buffer: each block holds every layer, so the
-                # whole storage is one region. In block 0 this layer's data
-                # starts at addr - storage.data_ptr() and spans block_len, so
-                # the block is used up to that end; the region keeps the end
-                # of its last layer.
-                add_region(
-                    storage.data_ptr(),
-                    block_stride,
-                    addr - storage.data_ptr() + block_len,
-                )
-            else:
-                for segment in segments:
-                    add_region(*segment)
-        self.kv_caches_base_addr = base_addrs
-        self.block_stride = block_strides
-        self.block_len = block_lens
-
-    def _chunk_blocks(
-        self, chunks: Sequence[tuple[int, int]], block_ids: list[int]
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Token span and first block ID of each chunk."""
-        n = len(chunks)
-        starts = np.fromiter((c[0] for c in chunks), dtype=np.int64, count=n)
-        spans = np.fromiter((c[1] for c in chunks), dtype=np.int64, count=n) - starts
-        assert np.all(spans % self.hash_block_size == 0)
-        bids = np.fromiter(
-            (block_ids[i] for i in (starts // self.block_size).tolist()),
-            dtype=np.int64,
-            count=n,
-        )
-        return spans, bids
-
-    def prepare_values(
-        self,
-        chunks: Sequence[tuple[int, int]],
-        block_ids: list[int],
-        shard_ids: Sequence[StoreShardId],
-    ) -> tuple[list[list[int]], list[list[int]], list[int]]:
-        if not chunks:
-            return [], [], []
-        assert len(chunks) == len(shard_ids) and all(
-            shard_id == 0 for shard_id in shard_ids
-        )
-        base = np.asarray(self.kv_caches_base_addr, dtype=np.int64)
-        length = len(self.block_stride)
-        stride = np.asarray(
-            [self.block_stride[i % length] for i in range(base.shape[0])],
-            dtype=np.int64,
-        )
-        blen = np.asarray(
-            [self.block_len[i % length] for i in range(base.shape[0])],
-            dtype=np.int64,
-        )
-        spans, bids = self._chunk_blocks(chunks, block_ids)
-        addrs = base[None, :] + bids[:, None] * stride[None, :]
-        block_counts = (spans + self.block_size - 1) // self.block_size
-        # A chunk spanning several consecutive blocks also copies the
-        # padding between them.
-        sizes = stride[None, :] * (block_counts[:, None] - 1) + blen[None, :]
-        return addrs.tolist(), sizes.tolist(), bids.tolist()
-
-
-class LayerRangeStoreLayout(RankLocalStoreLayout):
     """Rank-local Store payload stored as one object per layer range, holding
     its layers' blocks in Store object order without the padding between
     layers."""
 
     def __init__(
         self,
-        metadata: KeyMetadata,
         block_size: int,
         hash_block_size: int,
         range_objects: LayerRangeObjects,
     ) -> None:
-        super().__init__(metadata, block_size, hash_block_size)
+        super().__init__(block_size, hash_block_size)
         self.range_objects = range_objects
         self._key_prefixes = [PoolKey.build_prefix(m) for m in range_objects.metadata]
         self._shard_ids = tuple(range(len(self._key_prefixes)))
@@ -425,8 +274,7 @@ class LayerRangeStoreLayout(RankLocalStoreLayout):
             cache = kv_caches[cache_index]
             buffer = cache.untyped_storage().data_ptr()
             segments = ranges[range_index]
-            layer_segments, _ = _layer_block_segments(cache, num_blocks)
-            for addr, block_stride, length in layer_segments:
+            for addr, block_stride, length in _layer_block_segments(cache, num_blocks):
                 last = segments[-1] if segments else None
                 if (
                     last is not None
@@ -459,8 +307,16 @@ class LayerRangeStoreLayout(RankLocalStoreLayout):
             return [], [], []
         if len(chunks) != len(shard_ids):
             raise ValueError("Each Store chunk must have one shard ID")
-        spans, bids = self._chunk_blocks(chunks, block_ids)
+        n = len(chunks)
+        starts = np.fromiter((c[0] for c in chunks), dtype=np.int64, count=n)
+        spans = np.fromiter((c[1] for c in chunks), dtype=np.int64, count=n) - starts
+        assert np.all(spans % self.hash_block_size == 0)
         assert np.all(spans <= self.block_size)
+        bids = np.fromiter(
+            (block_ids[i] for i in (starts // self.block_size).tolist()),
+            dtype=np.int64,
+            count=n,
+        )
         shards = np.asarray(shard_ids, dtype=np.int64)
         addrs: list[list[int]] = [[] for _ in chunks]
         sizes: list[list[int]] = [[] for _ in chunks]
@@ -491,7 +347,7 @@ class TPShardedStoreLayout(StoreLayout):
         store_chunk_size: int | None = None,
         range_objects: LayerRangeObjects | None = None,
     ) -> None:
-        super().__init__(metadata, block_size, hash_block_size)
+        super().__init__(block_size, hash_block_size)
         self.store_chunk_size = store_chunk_size or block_size
         if block_size % self.store_chunk_size:
             raise ValueError("Store chunk size must divide the local block size")
@@ -768,9 +624,10 @@ class AttentionStoreLayout(TPShardedStoreLayout):
     def _cache_strides(
         cache: torch.Tensor, spec: AttentionSpec, num_blocks: int
     ) -> _AttentionCache:
+        cache = group_kernel_blocks(cache, num_blocks)
         if cache.ndim == 4:
             cache = cache.unsqueeze(1)
-        if cache.ndim != 5 or cache.shape[0] != num_blocks:
+        if cache.ndim != 5:
             raise ValueError(
                 "TP-shared attention cache needs logical shape "
                 "(blocks, kernel_blocks, heads, states, content)"
