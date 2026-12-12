@@ -308,6 +308,20 @@ def test_policy_receives_extended_stats_without_losing_inputs(model_state, use_a
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
+def test_async_rebalance_rejects_policy_output_of_the_wrong_shape(model_state):
+    """The worker finds the changed layers by comparing the two placements row by
+    row, so a policy output with another shape must fail instead of broadcasting."""
+
+    class Policy(DefaultEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            return super().rebalance_experts(stats, old_global_expert_indices)[:, :-1]
+
+    model_state.eplb_stats = EplbStats(torch.tensor([[13, 3, 4, 3]]), 6, 1, 1, 2)
+    current = torch.tensor([[0, 1, 2, 3, 0, 1]])
+    with pytest.raises(AssertionError, match=r"shape \(1, 5\), expected \(1, 6\)"):
+        run_rebalance_experts(model_state, _State(Policy()), current, None)
+
+
 @pytest.mark.parametrize("fail_commit", [False, True])
 def test_async_commit_updates_maps_before_buffer_acknowledgement(
     model_state, fail_commit
@@ -325,7 +339,13 @@ def test_async_commit_updates_maps_before_buffer_acknowledgement(
         stream=None,
         is_profile=False,
     )
-    result = AsyncEplbLayerResult(0, target[0], metadata, CpuGpuEvent())
+    result = AsyncEplbLayerResult(
+        layer_idx=0,
+        new_physical_to_logical_map=target[0],
+        transfer_metadata=metadata,
+        completes_cycle=True,
+        consumed_event=CpuGpuEvent(),
+    )
     model_state.pending_result = result
     model_state.rebalanced = True
     if fail_commit:
@@ -511,10 +531,17 @@ def test_async_policy_cancellation_is_coordinated_across_ranks(
                 worker.join(timeout=5)
 
 
-@pytest.mark.parametrize("in_flight", [False, True])
-def test_shutdown_cancels_inflight_and_idle_rebalance(cpu_group, in_flight):
+@pytest.mark.parametrize("pending", [None, "layer", "empty cycle"])
+def test_shutdown_cancels_inflight_and_idle_rebalance(cpu_group, pending):
     """Stopping an in-process worker cancels further transfers and reaps the child."""
-    state = _State()
+
+    class RollingPolicy(DefaultEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            return old_global_expert_indices.roll(1, dims=1)
+
+    # The default policy keeps this valid placement, so its cycle transfers no
+    # layer; the rolling policy changes the layer.
+    state = _State(RollingPolicy() if pending == "layer" else None)
     state.is_async = True
     model = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
     state.model_states["test"] = model
@@ -524,7 +551,7 @@ def test_shutdown_cancels_inflight_and_idle_rebalance(cpu_group, in_flight):
     state.async_worker = worker
     worker.start()
     try:
-        if in_flight:
+        if pending is not None:
             model.rebalanced = True
             model.eplb_stats = EplbStats(torch.tensor([[9, 1, 2, 1]]), 4, 1, 1, 1)
             state.rearrange_event.record()
@@ -555,7 +582,9 @@ def test_ft_reset_skips_subsequent_model_planning_and_retired_group(
     class Policy(DefaultEplbPolicy):
         def rebalance_experts(self, stats, old_global_expert_indices=None):
             calls.append(int(stats.global_expert_load_window.sum().item()))
-            return super().rebalance_experts(stats, old_global_expert_indices)
+            # The default policy keeps this valid placement, and an unchanged
+            # layer is not transferred, so roll it for the reset to hit a transfer.
+            return old_global_expert_indices.roll(1, dims=1)
 
     state = _State(Policy())
     state.is_async = True
