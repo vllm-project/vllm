@@ -13,6 +13,7 @@ from __future__ import annotations
 import pytest
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from tests.v1.kv_connector.unit.utils import as_single_stage
 from tests.v1.simple_kv_offload.test_scheduler import (
     _BYTES_PER_BLOCK,
     BLOCK_SIZE,
@@ -145,11 +146,13 @@ def _make_mixed_kv_cache_config(
             )
         )
 
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
     )
+
+    return as_single_stage(kv_cache_config)
 
 
 def make_events_scheduler(
@@ -178,7 +181,7 @@ def make_events_scheduler(
 
     sched = SimpleCPUOffloadScheduler(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=virtual_block_size,
         hash_block_size=virtual_block_size,

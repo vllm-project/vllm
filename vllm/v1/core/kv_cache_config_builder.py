@@ -25,7 +25,7 @@ class KVCacheConfigBuilder(ABC):
 
     Subclasses normally inherit from `DefaultKVCacheConfigBuilder` and
     override only the hooks they need. The cross-worker planning flow
-    (`vllm.v1.core.kv_cache_planning.get_kv_cache_configs`) is Core-owned;
+    (`vllm.v1.core.kv_cache_planning.get_scheduler_kv_cache_config`) is Core-owned;
     this builder supplies the placement decisions: how layers are split into
     groups and how a group list is materialized into tensors for a given block
     count. Grouping coordination lives in `DefaultKVCacheConfigBuilder` (a
