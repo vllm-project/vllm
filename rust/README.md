@@ -43,8 +43,9 @@ For example:
 VLLM_USE_RUST_FRONTEND=1 vllm serve Qwen/Qwen3-0.6B
 ```
 
-To also expose the Rust frontend's gRPC inference, control, and KV event
-services, add `--grpc-port`. The HTTP listener remains on `--port`:
+To also expose the Rust frontend's gRPC inference, control, KV event, and
+iteration details services, add `--grpc-port`. The HTTP listener remains on
+`--port`:
 
 ```bash
 VLLM_USE_RUST_FRONTEND=1 vllm serve Qwen/Qwen3-0.6B \
@@ -61,9 +62,13 @@ frontend process and cannot be combined with `--headless` or
 
 The separate `vllm serve MODEL --grpc --port 50051` command launches the Python
 SMG `VllmEngine` gRPC server in place of HTTP. The Rust listener exposes the
-`vllm.Inference`, `vllm.Control`, and `vllm.KvEvents` services alongside HTTP.
+`vllm.Inference`, `vllm.Control`, `vllm.KvEvents`, and `vllm.IterationDetails`
+services alongside HTTP.
 `vllm.KvEvents` streams the KV cache events of engines started with
-`--kv-events-config`; see [the protocol notes](proto/README.md#kv-cache-events). These are different
+`--kv-events-config`; see [the protocol notes](proto/README.md#kv-cache-events).
+`vllm.IterationDetails` streams the iteration details of engines started with
+`--enable-logging-iteration-details`; see
+[the protocol notes](proto/README.md#iteration-details). These are different
 gRPC APIs; `--grpc` and `--grpc-port` are mutually exclusive.
 
 ### gRPC health checks

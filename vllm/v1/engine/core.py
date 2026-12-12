@@ -2222,6 +2222,7 @@ class EngineCoreProc(EngineCore):
         parallel_config = self.vllm_config.parallel_config
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
+        observability_config = self.vllm_config.observability_config
         return EngineCoreReadyResponse(
             max_model_len=self.vllm_config.model_config.max_model_len,
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
@@ -2305,6 +2306,10 @@ class EngineCoreProc(EngineCore):
             ),
             kv_cache_metrics=self.vllm_config.observability_config.kv_cache_metrics,
             kv_cache_groups=self._kv_cache_group_metadata(),
+            reports_iteration_details=(
+                self.collect_stats
+                and observability_config.enable_logging_iteration_details
+            ),
         )
 
     def process_input_sockets(

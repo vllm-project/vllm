@@ -44,11 +44,34 @@ pub struct PrefillStats {
     pub num_cache_creation_tokens: u32,
 }
 
+/// KV context lengths of the requests scheduled in one iteration.
+///
+/// Original Python definition:
+/// <https://github.com/vllm-project/vllm/blob/a51307ae9ca2893add808d978c3c69a21a3c7c7d/vllm/v1/metrics/iteration_workload.py#L16-L32>
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledWorkload {
+    pub sum_prefill_kv_tokens: u64,
+    pub var_prefill_length: f64,
+    pub sum_decode_kv_tokens: u64,
+    pub var_decode_kv_tokens: f64,
+}
+
+/// Requests in the waiting queues when the scheduler stats were made.
+///
+/// Original Python definition:
+/// <https://github.com/vllm-project/vllm/blob/a51307ae9ca2893add808d978c3c69a21a3c7c7d/vllm/v1/metrics/iteration_workload.py#L35-L54>
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueuedWorkload {
+    pub num_prefill_requests: u64,
+    pub sum_prefill_tokens: u64,
+    pub var_prefill_length: f64,
+    pub num_decode_requests: u64,
+    pub sum_decode_kv_tokens: u64,
+    pub var_decode_kv_tokens: f64,
+}
+
 /// Scheduler-side details for one engine iteration, which the frontend logs
 /// one line each.
-///
-/// `scheduled_workload` is not decoded: Python hands it only to custom stat
-/// loggers.
 ///
 /// Original Python definition:
 /// <https://github.com/vllm-project/vllm/blob/f9d1824a770f01e681fef8adb4b4bbe506e080aa/vllm/v1/metrics/stats.py#L198-L213>
@@ -68,12 +91,15 @@ pub struct SchedulerIterationDetails {
     pub num_encoder_output_tokens: u64,
     #[serde(default)]
     pub is_dummy: bool,
+    /// `None` for dummy iterations.
+    #[serde(default)]
+    pub scheduled_workload: Option<ScheduledWorkload>,
 }
 
 /// Stats associated with the scheduler.
 ///
 /// Original Python definition:
-/// <https://github.com/vllm-project/vllm/blob/906a8c15d0beded2cca8b357877266c631340f74/vllm/v1/metrics/stats.py#L170-L196>
+/// <https://github.com/vllm-project/vllm/blob/a51307ae9ca2893add808d978c3c69a21a3c7c7d/vllm/v1/metrics/stats.py#L226-L271>
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerStats {
     /// Number of requests in model execution batches.
@@ -113,6 +139,16 @@ pub struct SchedulerStats {
     /// the GPU by the output worker, or untimed from EngineCore.
     #[serde(default)]
     pub iteration_records: Vec<SchedulerIterationDetails>,
+    /// The waiting requests when these stats were made, which is later than
+    /// the iterations in `iteration_records` ran. Only with
+    /// `--enable-logging-iteration-details`.
+    #[serde(default)]
+    pub queued_workload: Option<QueuedWorkload>,
+    /// `true` on the stats the engine sends when it stops stepping, `false`
+    /// on those it sends when it resumes, `None` on all others. Only with
+    /// `--enable-logging-iteration-details`.
+    #[serde(default)]
+    pub engine_idle: Option<bool>,
     /// CUDA graph runtime stats when graph metrics are enabled.
     pub cudagraph_stats: Option<CudagraphStats>,
     /// Estimated MFU/performance stats, when enabled.
@@ -121,7 +157,10 @@ pub struct SchedulerStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{KvFetchReqsByStage, SchedulerIterationDetails, SchedulerStats};
+    use super::{
+        KvFetchReqsByStage, QueuedWorkload, ScheduledWorkload, SchedulerIterationDetails,
+        SchedulerStats,
+    };
 
     #[test]
     fn scheduler_stats_kv_fetch_reqs_by_stage_defaults_and_decodes() {
@@ -166,7 +205,10 @@ mod tests {
                     "num_generation_requests": 2, "num_generation_tokens": 2,
                     "elapsed_ms": 1.5, "num_encoder_inputs": 1,
                     "num_encoder_output_tokens": 64, "is_dummy": false,
-                    "scheduled_workload": {"num_prefill_tokens": 8}
+                    "scheduled_workload": {
+                        "sum_prefill_kv_tokens": 4, "var_prefill_length": 0.25,
+                        "sum_decode_kv_tokens": 30, "var_decode_kv_tokens": 6.25
+                    }
                 },
                 {
                     "iteration_index": 8, "num_ctx_requests": 0, "num_ctx_tokens": 0,
@@ -176,7 +218,11 @@ mod tests {
                     "scheduled_workload": null
                 }
             ],
-            "queued_workload": {"num_waiting_tokens": 3}
+            "queued_workload": {
+                "num_prefill_requests": 1, "sum_prefill_tokens": 7, "var_prefill_length": 0.5,
+                "num_decode_requests": 2, "sum_decode_kv_tokens": 20, "var_decode_kv_tokens": 4.0
+            },
+            "engine_idle": false
         });
 
         let wire = rmp_serde::to_vec_named(&payload).unwrap();
@@ -194,6 +240,12 @@ mod tests {
                     num_encoder_inputs: 1,
                     num_encoder_output_tokens: 64,
                     is_dummy: false,
+                    scheduled_workload: Some(ScheduledWorkload {
+                        sum_prefill_kv_tokens: 4,
+                        var_prefill_length: 0.25,
+                        sum_decode_kv_tokens: 30,
+                        var_decode_kv_tokens: 6.25,
+                    }),
                 },
                 SchedulerIterationDetails {
                     iteration_index: 8,
@@ -202,5 +254,17 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(
+            stats.queued_workload,
+            Some(QueuedWorkload {
+                num_prefill_requests: 1,
+                sum_prefill_tokens: 7,
+                var_prefill_length: 0.5,
+                num_decode_requests: 2,
+                sum_decode_kv_tokens: 20,
+                var_decode_kv_tokens: 4.0,
+            })
+        );
+        assert_eq!(stats.engine_idle, Some(false));
     }
 }

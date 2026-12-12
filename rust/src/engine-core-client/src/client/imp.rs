@@ -26,6 +26,7 @@ use crate::client::state::{
 use crate::client::stream::{EngineCoreOutputStream, EngineCoreStreamOutput};
 use crate::client::{AbortCause, AbortRequest};
 use crate::error::{client_closed, dispatcher_closed, unexpected_dispatcher_output};
+use crate::iteration_details::IterationDetailsRelays;
 use crate::metrics::{EngineSleepState, IterationMetricHandles, SchedulerStatsRecorder};
 use crate::protocol::output::{EngineCoreOutput, EngineCoreOutputs};
 use crate::protocol::request::{EngineCoreRequest, EngineCoreRequestType};
@@ -597,9 +598,13 @@ fn output_iteration_tokens(output: &EngineCoreOutput) -> u64 {
 
 /// Background loop that listens for engine-core outputs and dispatches them to
 /// the corresponding request streams based on their `request_id`.
+///
+/// `iteration_details_relays` is passed only when an engine reports iteration
+/// details.
 pub(crate) async fn run_output_dispatcher_loop(
     inner: Arc<ClientInner>,
     mut output_rx: mpsc::Receiver<Result<EngineCoreOutputs>>,
+    iteration_details_relays: Option<Arc<IterationDetailsRelays>>,
 ) {
     // LoRA phases come from request lifecycle events, which engines only emit
     // when they record stats.
@@ -652,15 +657,18 @@ pub(crate) async fn run_output_dispatcher_loop(
                         drop(inner.finish_requests(finished_requests));
                     }
 
-                    if let Some(scheduler_stats) = batch.scheduler_stats.as_ref() {
-                        if !inner.apply_scheduler_stats(batch.engine_index, scheduler_stats) {
+                    if let Some(scheduler_stats) = batch.scheduler_stats {
+                        if !inner.apply_scheduler_stats(batch.engine_index, &scheduler_stats) {
                             debug!(
                                 engine_index = batch.engine_index,
                                 "dropping scheduler stats for unknown engine"
                             );
                         }
                         if let Some(recorder) = &inner.scheduler_stats_recorder {
-                            recorder.record(batch.engine_index, scheduler_stats);
+                            recorder.record(batch.engine_index, &scheduler_stats);
+                        }
+                        if let Some(relays) = &iteration_details_relays {
+                            relays.publish(batch.engine_index, scheduler_stats);
                         }
                     }
 

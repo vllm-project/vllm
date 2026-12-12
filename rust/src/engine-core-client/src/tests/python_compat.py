@@ -584,6 +584,7 @@ class EngineCoreReadyResponse:
     device_type: str | None = None
     kv_connectors: list[str] = field(default_factory=list)
     kv_cache_metrics: bool = False
+    reports_iteration_details: bool = False
 
 
 ready_response = EngineCoreReadyResponse(
@@ -641,6 +642,7 @@ ready_response = EngineCoreReadyResponse(
     device_type="cpu",
     kv_connectors=["NixlConnector", "OffloadingConnector"],
     kv_cache_metrics=True,
+    reports_iteration_details=True,
 )
 
 nixl_stats = {

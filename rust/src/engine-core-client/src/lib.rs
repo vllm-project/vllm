@@ -4,6 +4,7 @@
 mod client;
 mod coordinator;
 mod error;
+pub mod iteration_details;
 pub mod kv_events;
 mod metrics;
 pub mod mock_engine;
