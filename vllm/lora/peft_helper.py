@@ -101,15 +101,37 @@ class PEFTHelper:
         )
 
     def __post_init__(self):
-        if self.r <= 0:
+        if isinstance(self.r, bool) or not isinstance(self.r, int) or self.r <= 0:
             raise ValueError(f"LoRA rank `r` must be a positive integer, got {self.r}.")
-        self.rank_pattern = self.rank_pattern or {}
-        self.alpha_pattern = self.alpha_pattern or {}
+        if isinstance(self.lora_alpha, bool) or not isinstance(
+            self.lora_alpha, (int, float)
+        ):
+            raise ValueError(
+                f"LoRA `lora_alpha` must be a number, got {self.lora_alpha!r}."
+            )
+        if self.rank_pattern is None:
+            self.rank_pattern = {}
+        elif not isinstance(self.rank_pattern, dict):
+            raise ValueError(
+                f"LoRA `rank_pattern` must be a dict, got {self.rank_pattern!r}."
+            )
+        if self.alpha_pattern is None:
+            self.alpha_pattern = {}
+        elif not isinstance(self.alpha_pattern, dict):
+            raise ValueError(
+                f"LoRA `alpha_pattern` must be a dict, got {self.alpha_pattern!r}."
+            )
         for key, rank in self.rank_pattern.items():
-            if not isinstance(rank, int) or rank <= 0:
+            if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
                 raise ValueError(
                     f"LoRA rank for `{key}` in `rank_pattern` must be a positive "
                     f"integer, got {rank}."
+                )
+        for key, alpha in self.alpha_pattern.items():
+            if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):
+                raise ValueError(
+                    f"LoRA alpha for `{key}` in `alpha_pattern` must be a number, "
+                    f"got {alpha!r}."
                 )
         # PEFT adds the classification head to modules_to_save whenever it
         # loads a SEQ_CLS or TOKEN_CLS adapter, even if the config omits it.

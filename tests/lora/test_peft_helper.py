@@ -258,3 +258,38 @@ def test_peft_helper_invalid_rank_pattern(bad_rank):
             target_modules=["q_proj"],
             rank_pattern={"q_proj": bad_rank},
         )
+
+
+@pytest.mark.parametrize("bad_alpha", [[], None, "16", True])
+def test_peft_helper_rejects_non_numeric_lora_alpha(bad_alpha):
+    with pytest.raises(ValueError, match="lora_alpha"):
+        PEFTHelper.from_dict({"r": 8, "lora_alpha": bad_alpha, "target_modules": ["q_proj"]})
+
+
+@pytest.mark.parametrize(
+    "bad_pattern",
+    [{"q_proj": "bad"}, {"q_proj": True}, [], ["q_proj"]],
+)
+def test_peft_helper_rejects_invalid_alpha_pattern(bad_pattern):
+    with pytest.raises(ValueError, match="alpha_pattern"):
+        PEFTHelper.from_dict(
+            {
+                "r": 8,
+                "lora_alpha": 16,
+                "alpha_pattern": bad_pattern,
+                "target_modules": ["q_proj"],
+            }
+        )
+
+
+@pytest.mark.parametrize("bad_pattern", [[], ["q_proj"]])
+def test_peft_helper_rejects_non_dict_rank_pattern(bad_pattern):
+    with pytest.raises(ValueError, match="rank_pattern"):
+        PEFTHelper.from_dict(
+            {
+                "r": 8,
+                "lora_alpha": 16,
+                "rank_pattern": bad_pattern,
+                "target_modules": ["q_proj"],
+            }
+        )
