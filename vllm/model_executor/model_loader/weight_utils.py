@@ -24,7 +24,8 @@ import huggingface_hub.constants
 import numpy as np
 import regex as re
 import torch
-from safetensors.torch import load, load_file, safe_open
+from safetensors import deserialize
+from safetensors.torch import load_file, safe_open
 from tqdm.auto import tqdm
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 
@@ -1103,6 +1104,50 @@ def _prefetch_all_checkpoints(
     threading.Thread(target=_run_prefetch, daemon=True).start()
 
 
+# safetensors.torch.load(bytes) has no F8_E8M0/F4 entries
+# (safetensors/safetensors#839), so the eager path decodes bytes itself.
+_SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "C64": torch.complex64,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U64": torch.uint64,
+    "U32": torch.uint32,
+    "U16": torch.uint16,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E4M3FNUZ": torch.float8_e4m3fnuz,
+    "F8_E5M2": torch.float8_e5m2,
+    "F8_E5M2FNUZ": torch.float8_e5m2fnuz,
+    "F8_E8M0": torch.float8_e8m0fnu,
+    "F4": torch.float4_e2m1fn_x2,
+}
+
+
+def _load_safetensors_bytes(data: bytes) -> dict[str, torch.Tensor]:
+    """Like `safetensors.torch.load`, but also decodes F8_E8M0 and F4."""
+    state_dict: dict[str, torch.Tensor] = {}
+    for name, view in deserialize(data):
+        dtype = _SAFETENSORS_DTYPES[view["dtype"]]
+        shape = list(view["shape"])
+        if view["dtype"] == "F4" and shape:
+            # The header counts FP4 values; float4_e2m1fn_x2 packs two per byte.
+            shape[-1] //= 2
+        if len(view["data"]) == 0:
+            state_dict[name] = torch.empty(shape, dtype=dtype)
+        else:
+            state_dict[name] = torch.frombuffer(view["data"], dtype=dtype).reshape(
+                shape
+            )
+    return state_dict
+
+
 def safetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
@@ -1201,7 +1246,7 @@ def safetensors_weights_iterator(
     ):
         if safetensors_load_strategy == "eager":
             with open(st_file, "rb") as f:
-                state_dict = load(f.read())
+                state_dict = _load_safetensors_bytes(f.read())
             for name, param in state_dict.items():
                 if not should_skip_weight(name, local_expert_ids):
                     yield name, param
