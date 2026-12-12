@@ -279,7 +279,9 @@ This endpoint is **only available when the `--enable-tokenizer-info-endpoint` fl
 These endpoints are **only available when the environment variable `VLLM_SERVER_DEV_MODE` is set to `1`**. They are intended for development and debugging purposes and should never be enabled in general production serving. The RL endpoints in this list (from `/pause` to `/get_world_size`) are registered only in this mode, so [RL training](../training/README.md) deployments must set it. See [Minimize Exposed Endpoints](#1-minimize-exposed-endpoints) for how to run those deployments:
 
 - `/server_info` - Get detailed server configuration
-- `/reset_prefix_cache` - Reset prefix cache (can disrupt service)
+- `/reset_prefix_cache` - Reset the local prefix cache (can disrupt service).
+  Connector-managed caches are preserved by default; pass
+  `reset_external=true` to request that they be reset too.
 - `/reset_mm_cache` - Reset multimodal cache (can disrupt service)
 - `/reset_encoder_cache` - Reset encoder cache (can disrupt service)
 - `/sleep` - Put engine to sleep (causes denial of service)
