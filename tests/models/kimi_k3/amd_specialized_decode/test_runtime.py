@@ -113,6 +113,7 @@ def _vllm_config(**over) -> SimpleNamespace:
         compilation_config=SimpleNamespace(
             mode=CompilationMode.VLLM_COMPILE,
             cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            decode_cudagraph_capture_request_sizes=[1, 2, 4, 8, 16, 24, 32],
         ),
     )
     for path, v in over.items():
@@ -317,7 +318,108 @@ def test_regular_decode_config_is_accepted(on_mi355x, dcp, cache_dtype, m1):
             "cache_config.cache_dtype": cache_dtype,
         },
     )
-    assert specialized_decode_config(cfg) == DecodeConfig(q=1, m1=m1)
+    assert specialized_decode_config(cfg) == DecodeConfig(
+        q=1, m1=m1, served=(1, 2, 4, 8, 16)
+    )
+
+
+_ALL = tuple(range(1, 17))
+
+
+@pytest.mark.parametrize(
+    "mode, sizes, want",
+    [
+        # a step pads to a captured width, so only those are run
+        (CUDAGraphMode.FULL_AND_PIECEWISE, [1, 2, 4, 8, 16, 24, 32], (1, 2, 4, 8, 16)),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [4, 8, 64], (4, 8)),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, [*_ALL, 24], _ALL),
+        # a step wider than the largest captured size runs eagerly, kernels included
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 2, 4, 8], (1, 2, 4, 8, *range(9, 17))),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [4], tuple(range(4, 17))),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [], _ALL),
+        # not captured as FULL graphs: every width is built
+        (CUDAGraphMode.PIECEWISE, [1, 2, 4], _ALL),
+        (CUDAGraphMode.NONE, [1, 2, 4], _ALL),
+        (None, [1, 2, 4], _ALL),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, None, _ALL),
+    ],
+)
+def test_regular_decode_widths_follow_the_captured_graphs(on_mi355x, mode, sizes, want):
+    cfg = _vllm_config(
+        speculative_config=None,
+        **{
+            "scheduler_config.max_num_seqs": 128,
+            "compilation_config.cudagraph_mode": mode,
+            "compilation_config.decode_cudagraph_capture_request_sizes": sizes,
+        },
+    )
+    decode_config = specialized_decode_config(cfg)
+    assert decode_config is not None
+    assert decode_config.widths == want
+
+
+def test_speculative_decode_builds_every_width(on_mi355x):
+    cfg = _vllm_config(
+        **{
+            "scheduler_config.max_num_seqs": 2,
+            "compilation_config.decode_cudagraph_capture_request_sizes": [8],
+        }
+    )
+    decode_config = specialized_decode_config(cfg)
+    assert decode_config is not None
+    assert decode_config.widths == (8, 16)
+
+
+def _step_width(rows: int, captured: list[int]) -> int:
+    """The width a uniform regular-decode step of `rows` requests runs at. The V2
+    runner (`CudaGraphManager.dispatch`) replays the smallest captured graph that
+    covers it, padded with whole requests; wider than every graph, a step runs
+    eagerly at its own width."""
+    covering = [size for size in captured if size >= rows]
+    return min(covering) if covering else rows
+
+
+@pytest.mark.parametrize(
+    "mode", [CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE]
+)
+@pytest.mark.parametrize(
+    "captured",
+    [
+        [1, 2, 4, 8, 16, 24, 32, 64],
+        [1, 4, 16],
+        [8, 16, 32],
+        [1, 2, 4, 8],
+        [4],
+    ],
+    ids=["stock", "sparse", "starts-at-8", "ends-at-8", "single"],
+)
+def test_every_batch_size_runs_at_a_built_width(on_mi355x, mode, captured):
+    """Batch sizes outside the captured set (3, 5..7, 9..15, ...) pad to a captured
+    width or run eagerly at their own: each runs at a width that has kernels."""
+    cfg = _vllm_config(
+        speculative_config=None,
+        **{
+            "scheduler_config.max_num_seqs": 128,
+            "compilation_config.cudagraph_mode": mode,
+            "compilation_config.decode_cudagraph_capture_request_sizes": captured,
+        },
+    )
+    decode_config = specialized_decode_config(cfg)
+    assert decode_config is not None
+    runs_at = {
+        rows: _step_width(rows, captured) for rows in range(1, runtime.MAX_ROWS + 1)
+    }
+    unbuilt = {
+        rows: width
+        for rows, width in runs_at.items()
+        if width <= runtime.MAX_ROWS and width not in decode_config.widths
+    }
+    assert not unbuilt, f"steps run at widths without kernels (rows: width) {unbuilt}"
+    if mode == CUDAGraphMode.FULL_DECODE_ONLY:
+        # nothing is built that no step runs at
+        assert set(decode_config.widths) == {
+            width for width in runs_at.values() if width <= runtime.MAX_ROWS
+        }
 
 
 @pytest.mark.parametrize("dcp", [1, 8])
@@ -390,6 +492,13 @@ def test_mla_without_m1_runs_vllm_ops(on_mi355x, monkeypatch, over, env, why):
             "torch.compile",
         ),
         ({"model_config.hf_text_config.hidden_size": 4096}, "model shapes"),
+        (
+            {
+                "speculative_config": None,
+                "compilation_config.decode_cudagraph_capture_request_sizes": [24, 32],
+            },
+            "plain decode without a FULL decode graph of <= 16 requests",
+        ),
     ],
 )
 def test_refusals(on_mi355x, over, reason):
@@ -737,6 +846,25 @@ def test_plan_runs_regular_decode_above_max_rows_stock(monkeypatch):
         uniform_spec_sequence_length=None,
     )
     assert _decode(monkeypatch, md=md, q=1).plan(torch.zeros(width), None) is None
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24])
+def test_plan_runs_kernels_only_at_served_widths(monkeypatch, rows):
+    """The executor has kernels at 4 and 8 (the served widths): a regular-decode
+    step at any other width runs vLLM's decode."""
+    md = _kda_metadata(
+        spec_sequence_masks=None,
+        num_decodes=rows,
+        num_spec_decodes=0,
+        spec_state_indices_tensor=None,
+        non_spec_state_indices_tensor=torch.arange(rows, dtype=torch.int32),
+        uniform_spec_sequence_length=None,
+    )
+    step = _decode(monkeypatch, md=md, q=1).plan(torch.zeros(rows), None)
+    if rows in (4, 8):
+        assert step is not None and step.width == rows
+    else:
+        assert step is None
 
 
 @pytest.mark.parametrize(
