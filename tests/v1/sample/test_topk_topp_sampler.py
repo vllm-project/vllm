@@ -82,6 +82,189 @@ def test_topk_impl_equivalence():
     assert torch.allclose(result1, result2)
 
 
+@pytest.fixture(params=["cpu", "cuda"])
+def pytorch_fallback_device(request):
+    if request.param == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    return request.param
+
+
+@pytest.mark.parametrize("allow_cpu_sync", [False, True])
+@pytest.mark.parametrize("with_top_p", [False, True])
+@pytest.mark.parametrize("k_dtype", [torch.int32, torch.int64])
+def test_pytorch_topk_ties_prefer_lower_token_ids(
+    pytorch_fallback_device, allow_cpu_sync: bool, with_top_p: bool, k_dtype
+):
+    device = pytorch_fallback_device
+    neginf = float("-inf")
+    logits = torch.tensor(
+        [
+            [5, 4, 4, 4, 3, 2, 1, 0],
+            [4, 1, 4, 4, 0, 0, 0, 0],
+            [1] * 8,
+            [neginf, 2, neginf, 2, neginf, 1, neginf, neginf],
+            [neginf, 2, neginf, 2, neginf, 1, neginf, neginf],
+            [8, 7, 6, 5, 4, 3, 2, 1],
+            [neginf] * 8,
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    k = torch.tensor([3, 1, 3, 2, 5, 8, 3], dtype=k_dtype, device=device)
+    p = torch.ones(7, device=device) if with_top_p else None
+    expected = torch.full_like(logits, neginf)
+    kept_ids: tuple[list[int], ...] = (
+        [0, 1, 2],
+        [0],
+        [0, 1, 2],
+        [1, 3],
+        [1, 3, 5],
+        list(range(8)),
+        [],
+    )
+    for row, ids in enumerate(kept_ids):
+        expected[row, ids] = logits[row, ids]
+    parameters = [param for param in (k, p) if param is not None]
+    snapshots = [(param.clone(), param._version) for param in parameters]
+
+    actual = apply_top_k_top_p_pytorch(
+        logits.clone(), k, p, allow_cpu_sync=allow_cpu_sync
+    )
+
+    assert torch.equal(actual, expected)
+    _assert_exact_filter(logits, actual, k, p)
+    for param, (original, version) in zip(parameters, snapshots):
+        assert torch.equal(param, original)
+        assert param._version == version
+
+    empty = torch.empty((0, 8), dtype=torch.float32, device=device)
+    empty_k = torch.empty((0,), dtype=k_dtype, device=device)
+    empty_p = torch.empty((0,), device=device) if with_top_p else None
+    assert apply_top_k_top_p_pytorch(
+        empty, empty_k, empty_p, allow_cpu_sync=allow_cpu_sync
+    ).shape == (0, 8)
+
+
+@pytest.mark.parametrize(
+    "case", ["no_tie", "window", "overflow", "signed_zero", "mixed"]
+)
+def test_pytorch_topk_cpu_tie_regimes(case: str):
+    neginf = -float("inf")
+    logits = torch.full((6, 4096), -5.0, device="cpu")
+    logits[0, [4000, 17, 5]] = torch.tensor([9.0, 8.0, 7.0])
+    logits[1, 4000] = 3.0
+    logits[1, [5, 1025, 3000]] = 2.0
+    logits[2, 4000] = 3.0
+    logits[2, 2000:4000] = 2.0
+    logits[3] = neginf
+    logits[3, :4] = torch.tensor([-0.0, 0.0, -0.0, -1.0])
+    logits[4] = torch.arange(4096, dtype=torch.float32, device="cpu")
+    logits[5] = neginf
+    k = torch.tensor([2, 2, 2, 2, 5000, 3], dtype=torch.int32, device="cpu")
+    if case != "mixed":
+        row = {"no_tie": 0, "window": 1, "overflow": 2, "signed_zero": 3}[case]
+        logits = logits[row : row + 1]
+        k = k[row : row + 1]
+
+    sort_ref = apply_top_k_top_p_pytorch(logits.clone(), k, None, allow_cpu_sync=False)
+    actual = apply_top_k_top_p_pytorch(logits.clone(), k, None, allow_cpu_sync=True)
+
+    assert torch.equal(actual, sort_ref)
+    assert torch.equal(torch.signbit(actual), torch.signbit(sort_ref))
+    _assert_exact_filter(logits, actual, k, None)
+
+
+@pytest.mark.parametrize("with_top_k", [False, True])
+def test_pytorch_topp_ties_and_disabled_rows(pytorch_fallback_device, with_top_k: bool):
+    device = pytorch_fallback_device
+    logits = torch.tensor(
+        [[0] * 8, [2, 1, 2, 1, 0, 0, 0, 0]],
+        dtype=torch.float32,
+        device=device,
+    )
+    k = torch.tensor([5, 3], device=device) if with_top_k else None
+    p = torch.tensor([0.61, 0.7], device=device)
+    expected = torch.full_like(logits, float("-inf"))
+    expected[0, : 4 if with_top_k else 5] = 0
+    ids = [0, 2] if with_top_k else [0, 1, 2]
+    expected[1, ids] = logits[1, ids]
+
+    actual = apply_top_k_top_p_pytorch(logits.clone(), k, p)
+    assert torch.equal(actual, expected)
+    _assert_exact_filter(logits, actual, k, p)
+
+    vocab_size = 128 * 1024
+    tail_logits = torch.linspace(-40, 40, vocab_size, device=device).repeat(2, 1)
+    tail_logits[1, 0] = 0
+    tail_logits[1, 1:] = -1000
+    tail_k = (
+        torch.full((2,), vocab_size, dtype=torch.int32, device=device)
+        if with_top_k
+        else None
+    )
+    tail_p = torch.tensor([0.9999, 1.0], device=device)
+    tail_mass = tail_logits[0].double().softmax(-1).cumsum(-1)
+    expected_mask = tail_mass > (1 - tail_p[0].double())
+    assert (~expected_mask).sum() > vocab_size // 2
+
+    tail_actual = apply_top_k_top_p_pytorch(tail_logits.clone(), tail_k, tail_p)
+    assert torch.equal(torch.isfinite(tail_actual[0]), expected_mask)
+    assert torch.equal(tail_actual[1], tail_logits[1])
+
+
+@pytest.mark.parametrize("mode", ["topk", "topp", "joint"])
+def test_pytorch_excludes_nan_before_filtering(pytorch_fallback_device, mode):
+    device = pytorch_fallback_device
+    nan, neginf, posinf = float("nan"), -float("inf"), float("inf")
+    logits = torch.tensor(
+        [
+            [nan, 5, 5, 3],
+            [nan, neginf, 2, neginf],
+            [nan] * 4,
+            [nan, -0.0, 0.0, neginf],
+            [neginf, posinf, nan, neginf],
+        ],
+        device=device,
+    )
+    expected = torch.full_like(logits, neginf)
+    expected[0, 1], expected[1, 2] = 5, 2
+    expected[3, 1], expected[4, 1] = -0.0, posinf
+    k = torch.tensor([1], device=device) if mode == "topk" else None
+    if mode == "joint":
+        k = torch.tensor([2, 3, 3, 4, 4], device=device)
+    p = torch.tensor([0.4], device=device) if mode != "topk" else None
+    for allow_cpu_sync in (False, True) if p is None else (False,):
+        actual = apply_top_k_top_p_pytorch(
+            logits.clone(), k, p, allow_cpu_sync=allow_cpu_sync
+        )
+        assert torch.equal(actual, expected)
+        assert torch.equal(torch.signbit(actual), torch.signbit(expected))
+
+
+@pytest.mark.parametrize("noise_dtype", [torch.float32, torch.float64])
+def test_pytorch_topk_paths_sample_identically(pytorch_fallback_device, noise_dtype):
+    device = pytorch_fallback_device
+    logits = torch.tensor(
+        [[3, 2, 2, 2, 1, 0], [1, 1, 1, 0, 0, 0]],
+        dtype=torch.float32,
+        device=device,
+    )
+    k = torch.tensor([3, 2], device=device)
+    sorted_result = apply_top_k_top_p_pytorch(logits.clone(), k, None)
+    topk_result = apply_top_k_top_p_pytorch(
+        logits.clone(), k, None, allow_cpu_sync=True
+    )
+    _assert_exact_filter(logits, sorted_result, k, None)
+    assert torch.equal(sorted_result, topk_result)
+    assert torch.equal(sorted_result.log_softmax(-1), topk_result.log_softmax(-1))
+    generator = Generator(device=device).manual_seed(42)
+    q = torch.empty(logits.shape, dtype=noise_dtype, device=device)
+    q.exponential_(generator=generator)
+    sorted_sample = sorted_result.softmax(-1).to(noise_dtype).div(q).argmax(dim=-1)
+    topk_sample = topk_result.softmax(-1).to(noise_dtype).div(q).argmax(dim=-1)
+    assert torch.equal(sorted_sample, topk_sample)
+
+
 @pytest.mark.skipif(
     not FLASHINFER_TOPK_TOPP_SUPPORTED,
     reason="Requires CUDA and flashinfer",
@@ -169,6 +352,23 @@ class TestTritonTopkTopp:
         torch.set_default_device(DEVICE_TYPE)
         self.generator = Generator(device=DEVICE_TYPE).manual_seed(42)
 
+    def test_topk_cutoff_ties_match_pytorch(self):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab_size = 1024
+        token_ids = torch.arange(vocab_size, device=DEVICE_TYPE)
+        logits = (token_ids % 7).float().repeat(2, 1)
+        logits[:, :4] = torch.tensor([12, 11, 10, 9], device=DEVICE_TYPE)
+        k = torch.tensor([17, 63], dtype=torch.int32, device=DEVICE_TYPE)
+
+        actual = apply_top_k_top_p_triton(logits.clone(), k, None)
+        _assert_exact_filter(logits, actual, k, None)
+        for allow_cpu_sync in (False, True):
+            fallback = apply_top_k_top_p_pytorch(
+                logits.clone(), k, None, allow_cpu_sync=allow_cpu_sync
+            )
+            assert torch.equal(fallback, actual)
+
     def _compare_results(
         self,
         logits: torch.Tensor,
@@ -200,17 +400,7 @@ class TestTritonTopkTopp:
         triton_kept = (result_triton != float("-inf")).sum(dim=-1)
 
         if p is None:
-            # Top-k only: Triton keeps exactly k (index-ordered tie-break at
-            # the k-th value) while the sort-based reference keeps all ties,
-            # so PyTorch may only keep extra tokens tied with the k-th value.
-            pytorch_mask = result_pytorch != float("-inf")
-            triton_mask = result_triton != float("-inf")
-            kth = torch.where(triton_mask, logits.float(), float("inf"))
-            kth = kth.amin(dim=-1, keepdim=True).expand_as(logits)
-            extra = pytorch_mask & ~triton_mask
-            assert not (triton_mask & ~pytorch_mask).any() and torch.equal(
-                logits.float()[extra], kth[extra]
-            ), (
+            assert torch.equal(result_pytorch, result_triton), (
                 f"Top-k mask mismatch: PyTorch kept {pytorch_kept.tolist()}, "
                 f"Triton kept {triton_kept.tolist()}"
             )
@@ -1142,7 +1332,7 @@ class TestTritonTopkTopp:
 
         monkeypatch.setattr(tt, "_MAX_VOCAB_SIZE", max_vocab)
         monkeypatch.setattr(tt, "apply_top_k_top_p_triton", spy)
-        source = torch.randn(8, 32000, generator=self.generator)
+        source = _make_logits("bf16", 8, 32000, self.generator)
         k = torch.full((8,), 50, dtype=torch.int32)
         actual = apply_top_k_top_p(source.clone(), k, None)
         assert len(calls) == kernel_calls
