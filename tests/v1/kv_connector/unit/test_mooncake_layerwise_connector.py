@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import contextlib
 import ctypes
 import queue
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, Lock
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import msgspec
@@ -43,6 +44,7 @@ from vllm.v1.request import RequestStatus
 
 from .test_mooncake_connector import (
     _BootstrapClientStub,
+    _live_peer_monitor,
     _make_test_kv_cache_config,
     _make_worker_vllm_config,
     _remote_prefill_request,
@@ -206,6 +208,216 @@ async def test_layerwise_missing_layers_only_fail_the_affected_request(num_peers
         assert all(pull.pull_tasks_count == 0 for pull in pulls.values())
         assert worker.finished_recving_reqs == set(pulls)
         assert worker.get_block_ids_with_load_errors() == {3}
+
+
+def _layerwise_ack_frames(
+    worker, req_ids: list[str], covered_layers: list[str]
+) -> list[bytes]:
+    return [
+        worker._encoder.encode(
+            MooncakeXferResponse(
+                status=(
+                    MooncakeXferResponseStatus.CONTINUE
+                    if idx + 1 < len(req_ids)
+                    else MooncakeXferResponseStatus.FINISH
+                ),
+                ok_reqs=[req_id],
+                covered_layers=covered_layers,
+            )
+        )
+        for idx, req_id in enumerate(req_ids)
+    ]
+
+
+def _drive_layerwise_pull(
+    worker,
+    metadata: MooncakeConnectorMetadata,
+    *,
+    req_order: list[str],
+    peer_layers: list[list[str]],
+) -> None:
+    engine_id = next(iter(metadata.reqs_to_recv))
+    peer_replies = {
+        f"tcp://producer-{pp_rank}:1234": _layerwise_ack_frames(
+            worker, req_order, layers
+        )
+        for pp_rank, layers in enumerate(peer_layers)
+    }
+    bootstrap_workers = {
+        "0": {
+            "engine_id": engine_id,
+            "worker_addr": {
+                "0": {str(pp_rank): addr for pp_rank, addr in enumerate(peer_replies)}
+            },
+        }
+    }
+    remaining = len(peer_replies)
+    lock = Lock()
+    done = Event()
+
+    def open_socket(_ctx, addr, *_args, **_kwargs):
+        sock = AsyncMock()
+        sock.setsockopt = MagicMock()
+        sock.get_monitor_socket = MagicMock(return_value=_live_peer_monitor())
+        sock.disable_monitor = MagicMock()
+        sock.recv.side_effect = list(peer_replies[addr])
+
+        @contextlib.contextmanager
+        def managed():
+            try:
+                yield sock
+            finally:
+                nonlocal remaining
+                with lock:
+                    remaining -= 1
+                    if remaining == 0:
+                        done.set()
+
+        return managed()
+
+    async def drain_receiver_tasks():
+        pending = [
+            task
+            for task in asyncio.all_tasks(worker.receiver_loop)
+            if task is not asyncio.current_task()
+        ]
+        if pending:
+            await asyncio.gather(*pending)
+
+    with (
+        patch.object(
+            mooncake_connector.httpx,
+            "AsyncClient",
+            lambda **kwargs: _BootstrapClientStub(bootstrap_workers),
+        ),
+        patch.object(
+            mooncake_connector,
+            "make_zmq_socket",
+            side_effect=open_socket,
+        ),
+    ):
+        worker.start_load_kv(metadata)
+        assert done.wait(timeout=5.0)
+        asyncio.run_coroutine_threadsafe(
+            drain_receiver_tasks(), worker.receiver_loop
+        ).result(timeout=5.0)
+
+
+@pytest.mark.parametrize("num_peers", [1, 2])
+@pytest.mark.parametrize("release_blocks", [[], [[]]], ids=["empty", "empty_group"])
+def test_layerwise_release_only_pull_does_not_fail_batch(num_peers, release_blocks):
+    names = ("model.layers.0.self_attn", "model.layers.1.self_attn")
+    with _layerwise_copy_worker(names=names, kv_role="kv_consumer") as worker:
+        pulls = {
+            "release": PullReqMeta(
+                d_req_id="release",
+                transfer_id="release",
+                local_block_ids=list(release_blocks),
+                num_external_tokens=0,
+                remote_engine_id="prefill-engine",
+                remote_bootstrap_addr="http://bootstrap:8998",
+            ),
+            "healthy": PullReqMeta(
+                d_req_id="healthy",
+                transfer_id="healthy",
+                local_block_ids=[[4]],
+                num_external_tokens=worker.logical_block_size,
+                remote_engine_id="prefill-engine",
+                remote_bootstrap_addr="http://bootstrap:8998",
+            ),
+        }
+        metadata = MooncakeConnectorMetadata()
+        metadata.reqs_to_recv["prefill-engine"] = pulls
+        peer_layers = [list(names)] if num_peers == 1 else [[names[0]], [names[1]]]
+
+        _drive_layerwise_pull(
+            worker,
+            metadata,
+            req_order=["release", "healthy"],
+            peer_layers=peer_layers,
+        )
+
+        results = worker.get_transfer_results()
+        assert results.finished_recving == {"healthy"}
+        assert results.failed_recving == set()
+        assert worker.get_block_ids_with_load_errors() == set()
+        assert worker.get_kv_connector_stats() is None
+        assert not pulls["release"].failed
+        assert not pulls["healthy"].failed
+
+
+@pytest.mark.parametrize("trigger", ["local_prefix_hit", "aborted_before_schedule"])
+def test_layerwise_scheduler_release_only_pull_roundtrip(trigger):
+    names = ("model.layers.0.self_attn", "model.layers.1.self_attn")
+    with _layerwise_copy_worker(names=names, kv_role="kv_consumer") as consumer:
+        config = consumer.vllm_config
+        config.scheduler_config.async_scheduling = False
+        config.cache_config.enable_prefix_caching = trigger == "local_prefix_hit"
+        scheduler = create_scheduler(
+            config, num_blocks=64, kv_cache_config=consumer.kv_cache_config
+        )
+        size = consumer.logical_block_size
+
+        if trigger == "local_prefix_hit":
+            warm = create_request(
+                request_id="warm",
+                num_tokens=2 * size,
+                common_prefix_len=2 * size,
+                max_tokens=1,
+                block_size=size,
+            )
+            scheduler.add_request(warm)
+            warm_step = scheduler.schedule()
+            scheduler.update_from_output(warm_step, create_model_runner_output([warm]))
+
+            release_req = create_request(
+                request_id="release",
+                num_tokens=size + 1,
+                common_prefix_len=size + 1,
+                max_tokens=1,
+                block_size=size,
+                do_remote_prefill=True,
+            )
+            assert release_req.kv_transfer_params is not None
+            release_req.kv_transfer_params.update(
+                {
+                    "transfer_id": "xfer-release",
+                    "remote_bootstrap_addr": "http://prefill:8998",
+                    "remote_num_tokens": size,
+                }
+            )
+            scheduler.add_request(release_req)
+        else:
+            release_req = _remote_prefill_request(1, size)
+            scheduler.add_request(release_req)
+            scheduler.finish_requests(
+                release_req.request_id, RequestStatus.FINISHED_ABORTED
+            )
+
+        normal_req = _remote_prefill_request(2, size)
+        scheduler.add_request(normal_req)
+        scheduled = scheduler.schedule()
+        metadata = scheduled.kv_connector_metadata
+        assert isinstance(metadata, MooncakeConnectorMetadata)
+        pulls = metadata.reqs_to_recv["my-engine-id"]
+        assert set(pulls) == {release_req.request_id, normal_req.request_id}
+        assert pulls[release_req.request_id].local_block_ids == []
+        assert any(pulls[normal_req.request_id].local_block_ids)
+
+        _drive_layerwise_pull(
+            consumer,
+            metadata,
+            req_order=[release_req.request_id, normal_req.request_id],
+            peer_layers=[list(names)],
+        )
+
+        results = consumer.get_transfer_results()
+        assert results.finished_recving == {normal_req.request_id}
+        assert results.failed_recving == set()
+        assert consumer.get_block_ids_with_load_errors() == set()
+        assert consumer.get_kv_connector_stats() is None
+        assert not pulls[release_req.request_id].failed
+        assert not pulls[normal_req.request_id].failed
 
 
 @pytest.mark.asyncio

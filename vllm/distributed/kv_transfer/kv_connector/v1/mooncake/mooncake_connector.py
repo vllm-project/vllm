@@ -4781,7 +4781,7 @@ class MooncakeConnectorWorker:
         missing_layer_reqs: list[ReqId] = []
         for req_id in response.ok_reqs or ():
             pull = pull_metas.get(req_id)
-            if pull is None:
+            if pull is None or not any(pull.local_block_ids):
                 continue
             covered = self._received_layers.setdefault(pull.d_req_id, set())
             covered.update(response.covered_layers)
