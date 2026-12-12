@@ -33,6 +33,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    make_kv_cache_config,
     set_mtp_config,
 )
 from tests.v1.spec_decode.utils import attach_speculator_config
@@ -200,7 +201,7 @@ def test_unregistered_request_finishes_without_prefix_keys():
     request = create_request(num_tokens=128, block_size=4)
     assert request.block_hashes
     request.num_computed_tokens = request.num_prompt_tokens
-    scheduler.request_finished(request)
+    scheduler.request_finished(request, ([],))
     ctx = _as_mock(scheduler.manager.on_request_finished).call_args.args[0]
     assert not ctx.get_prefix_keys(ctx.num_computed_tokens)
 
@@ -314,7 +315,9 @@ def test_swa_offload_window_covers_unaligned_hit(
                     ),
                 )
                 for i, group in enumerate(groups)
-            )
+            ),
+            # Common grid of the 256/64/8 block sizes above.
+            cache=SimpleNamespace(scheduler_block_size=256),
         ),
         tokens_per_block=(256, 64, 8),
         tokens_per_hash=8,
@@ -655,7 +658,7 @@ def _final_swa_tail_store_block_ids(
         request.append_output_token_ids(0)
 
     request.status = finish_status
-    scheduler.request_finished(request)
+    scheduler.request_finished(request, ([],))
     finish = SchedulerOutput.make_empty()
     finish.finished_req_ids = {request.request_id}
     if not reuse_while_running:
@@ -2678,7 +2681,7 @@ def test_partial_tail_round_trip_serves_mamba_checkpoint(cow_on_completion_step)
         producer.num_computed_tokens = 30
         run_step({"req": 1}, handoffs={"req": [(1, 99, 28)]})
     producer.is_finished.return_value = True
-    scheduler.request_finished(producer)
+    scheduler.request_finished(producer, ([],))
     run_step({}, finished={"req"})
 
     stored_positions = {
@@ -3087,7 +3090,7 @@ def _finish_drain_request(scheduler, num_chunks: int, blocks_per_chunk: int = 1)
     req_status.group_states[0].block_ids[:] = list(
         range(11, 11 + num_chunks * blocks_per_chunk)
     )
-    scheduler.request_finished(request)
+    scheduler.request_finished(request, ([],))
 
 
 def _drain_step(scheduler, output: SchedulerOutput):
@@ -3184,7 +3187,7 @@ def test_handoff_partial_tail_skips_a_zeroed_source():
     _as_mock(scheduler.manager.prepare_store).side_effect = (
         lambda keys, req_context, trigger, **_: generate_store_output(keys)
     )
-    scheduler.request_finished(request)
+    scheduler.request_finished(request, ([],))
 
     output = SchedulerOutput.make_empty()
     output.finished_req_ids = {"req"}
@@ -4317,7 +4320,7 @@ def test_req_context_counts_snapshot_per_call_and_freeze_at_finish(registered):
 
     req_id = request.request_id
     request.status = RequestStatus.FINISHED_STOPPED
-    scheduler.request_finished(request)
+    scheduler.request_finished(request, ([],))
     request.num_computed_tokens = 0
     request.num_in_flight_tokens = 0
     if registered:
@@ -6969,7 +6972,7 @@ def test_reset_cache_finalizes_finished_request_with_pending_store(
     # Finish the request while its store is still in flight. The manager hook
     # is deferred because the final store decision has not happened yet.
     req_status.req.status = RequestStatus.FINISHED_STOPPED
-    cs.request_finished(req_status.req)
+    cs.request_finished(req_status.req, ([],))
     assert finalized == []
     assert req_id in cs._req_status
 
@@ -8819,7 +8822,7 @@ class TestMambaHybridOffloadServing:
         req.num_computed_tokens = self.PROMPT_TOKENS
         req.num_tokens = self.PROMPT_TOKENS + 1
         req.is_finished.return_value = True
-        scheduler.request_finished(req)
+        scheduler.request_finished(req, ([],))
         out2 = SimpleNamespace(num_scheduled_tokens={}, finished_req_ids={"A"})
         _store_jobs(scheduler, out2)
         complete_all_jobs()
@@ -8998,3 +9001,328 @@ def test_lookahead_partial_store_uses_checkpoint_hash(lookahead):
         make_offload_key(request.block_hashes[boundary // 4 - 1], g) in offered
         for g in [0, 1]
     )
+
+
+def _make_sparse_mamba_offload_engine(
+    offload_prompt_only=False, *, async_scheduling=False, num_blocks=100
+):
+    config = create_vllm_config(
+        block_size=16,
+        max_num_batched_tokens=160,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "offload_prompt_only": offload_prompt_only,
+        },
+    )
+    config.scheduler_config.async_scheduling = async_scheduling
+    config.scheduler_config.scheduler_reserve_full_isl = False
+    config.cache_config.prefix_cache_retention_interval = 0
+    caches = make_kv_cache_config(
+        block_size=16,
+        num_blocks=num_blocks,
+        mamba_enabled=True,
+        enable_prefix_caching=True,
+    )
+    caches.prefix_cache_retention_interval = 0
+    caches.cache_hit_alignment_tokens = 16
+    init_none_hash(sha256)
+    return create_scheduler(
+        config, num_blocks=num_blocks, kv_cache_config=caches, hash_block_size=16
+    )
+
+
+def _sparse_mamba_runner_output(request, completed_stores=()):
+    result = create_model_runner_output(
+        [request],
+        token_id=request.num_tokens,
+        kv_connector_worker_meta=OffloadingWorkerMetadata(
+            completed_jobs=dict.fromkeys(completed_stores, 1),
+        ),
+    )
+    if request.num_computed_tokens < request.num_tokens:
+        result.sampled_token_ids = [[]]
+    return result
+
+
+def _finish_sparse_mamba_producer(engine, max_offload_tokens=None, max_tokens=56):
+    producer = Request(
+        "producer",
+        list(range(52)),
+        SamplingParams(
+            max_tokens=max_tokens,
+            extra_args={
+                "kv_transfer_params": {"max_offload_tokens": max_offload_tokens}
+            }
+            if max_offload_tokens is not None
+            else None,
+        ),
+        None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+    engine.add_request(producer)
+    for _ in range(64):
+        output = engine.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        engine.update_from_output(
+            output, _sparse_mamba_runner_output(producer, meta.store_jobs)
+        )
+        if producer.is_finished():
+            return producer
+    pytest.fail("producer did not finish after crossing the 96-token boundary")
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "prompt_only,write_limit,attention_tokens,external_tokens,max_tokens",
+    [
+        # 56 output tokens stop past the 96 boundary; 45 stop on it.
+        (False, None, 96, 96, 56),
+        (True, None, 48, 48, 56),
+        (False, 80, 80, 48, 56),
+        (False, None, 96, 96, 45),
+    ],
+)
+def test_sparse_mamba_decode_checkpoint_roundtrip(
+    prompt_only, write_limit, attention_tokens, external_tokens, max_tokens
+):
+    """Resume the last retained decode state after clearing GPU prefix keys."""
+    engine = _make_sparse_mamba_offload_engine(prompt_only)
+    try:
+        connector = engine.connector
+        assert isinstance(connector, OffloadingConnector)
+        producer = _finish_sparse_mamba_producer(engine, write_limit, max_tokens)
+        assert producer.num_computed_tokens == (96 if max_tokens == 45 else 107)
+        for _ in range(4):
+            if not engine.has_requests():
+                break
+            output = engine.schedule()
+            meta = output.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            engine.update_from_output(
+                output,
+                create_model_runner_output(
+                    [],
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(meta.store_jobs, 1),
+                    ),
+                ),
+            )
+        assert not engine.has_requests()
+
+        manager = connector.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        context = ReqContext(req_id="probe")
+
+        def cpu_hit(group, boundary):
+            key = make_offload_key(producer.block_hashes[boundary // 16 - 1], group)
+            return manager.lookup(key, context) is LookupResult.HIT
+
+        assert cpu_hit(1, 48)
+        assert cpu_hit(0, attention_tokens)
+        assert not any(cpu_hit(0, t) for t in range(attention_tokens + 16, 97, 16))
+
+        followup = Request(
+            "followup",
+            [*producer.all_token_ids, 200, 201],
+            SamplingParams(max_tokens=1),
+            None,
+            block_hasher=get_request_block_hasher(16, sha256),
+        )
+        _, gpu_hit, _ = engine.kv_cache_manager.get_computed_blocks(followup)
+        assert gpu_hit == 96
+        assert engine.reset_prefix_cache(reset_connector=False)
+        engine.add_request(followup)
+        output = engine.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        [(job_id, job)] = meta.load_jobs.items()
+        assert job.req_id == followup.request_id and not job.sync
+        assert followup.prefill_stats is not None
+        assert followup.prefill_stats.num_local_cached_tokens == 0
+        assert followup.prefill_stats.num_external_cached_tokens == external_tokens
+        assert cpu_hit(1, 96) == (external_tokens == 96)
+        assert not cpu_hit(1, 64) and not cpu_hit(1, 80)
+        engine.update_from_output(
+            output,
+            create_model_runner_output(
+                [],
+                finished_recving={followup.request_id},
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs={job_id: 1}
+                ),
+            ),
+        )
+        recomputed_tokens = 0
+        for _ in range(4):
+            resume = engine.schedule()
+            recomputed_tokens += resume.num_scheduled_tokens[followup.request_id]
+            engine.update_from_output(resume, _sparse_mamba_runner_output(followup))
+            if followup.is_finished():
+                break
+        assert followup.is_finished()
+        assert recomputed_tokens == followup.num_prompt_tokens - external_tokens
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("reuse_in_store_step", [True, False])
+def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
+    """The checkpoint can be reallocated before its store reports completion."""
+    engine = _make_sparse_mamba_offload_engine(num_blocks=12)
+    try:
+        producer = _finish_sparse_mamba_producer(engine)
+        pool = engine.kv_cache_manager.block_pool
+        assert pool.get_num_free_blocks() == 11
+        block_hash = producer.block_hashes[5]
+        sources = pool.get_cached_block(block_hash, [1])
+        assert sources is not None
+        [source] = sources
+        assert source.ref_cnt == 0
+
+        connector = engine.connector
+        assert isinstance(connector, OffloadingConnector)
+        manager = connector.scheduler.manager
+        context = ReqContext(req_id="probe")
+        key = make_offload_key(block_hash, 1)
+        if not reuse_in_store_step:
+            store_step = engine.schedule()
+            store_meta = store_step.kv_connector_metadata
+            assert isinstance(store_meta, OffloadingConnectorMetadata)
+            [checkpoint_job] = [
+                job_id
+                for job_id, job in store_meta.store_jobs.items()
+                if isinstance(job.src_spec, GPULoadStoreSpec)
+                and job.src_spec.block_ids.tolist() == [source.block_id]
+            ]
+            assert checkpoint_job not in (store_meta.jobs_to_flush or ())
+            _report_jobs(engine, store_step, set())
+
+        consumer = create_request(
+            request_id=97, num_tokens=161, block_size=16, max_tokens=1
+        )
+        engine.add_request(consumer)
+        reuse_step = engine.schedule()
+        [scheduled] = reuse_step.scheduled_new_reqs
+        assert scheduled.req_id == consumer.request_id
+        assert source.block_id in chain.from_iterable(scheduled.block_ids)
+        meta = reuse_step.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        if reuse_in_store_step:
+            [checkpoint_job] = [
+                job_id
+                for job_id, job in meta.store_jobs.items()
+                if isinstance(job.src_spec, GPULoadStoreSpec)
+                and job.src_spec.block_ids.tolist() == [source.block_id]
+                and job.req_id == producer.request_id
+            ]
+        assert checkpoint_job in (meta.jobs_to_flush or ())
+        assert manager.lookup(key, context) is LookupResult.HIT_PENDING
+        engine.update_from_output(
+            reuse_step,
+            _sparse_mamba_runner_output(consumer, {checkpoint_job, *meta.store_jobs}),
+        )
+        assert manager.lookup(key, context) is LookupResult.HIT
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_sparse_mamba_decode_checkpoint_reset_flushes_store():
+    """A connector reset drains the store after Core has freed the request."""
+    engine = _make_sparse_mamba_offload_engine()
+    try:
+        producer = _finish_sparse_mamba_producer(engine)
+        block_hash = producer.block_hashes[5]
+        pool = engine.kv_cache_manager.block_pool
+        sources = pool.get_cached_block(block_hash, [1])
+        assert sources is not None
+        [source] = sources
+        assert engine.reset_prefix_cache(reset_connector=False)
+
+        connector = engine.connector
+        assert isinstance(connector, OffloadingConnector)
+        manager = connector.scheduler.manager
+        context = ReqContext(req_id="probe")
+        key = make_offload_key(block_hash, 1)
+        output = engine.schedule()
+        jobs = output.kv_connector_metadata.store_jobs
+        [job_id] = [
+            job_id
+            for job_id, job in jobs.items()
+            if job.src_spec.block_ids.tolist() == [source.block_id]
+        ]
+        assert manager.lookup(key, context) is LookupResult.HIT_PENDING
+        _report_jobs(engine, output, set(jobs) - {job_id})
+
+        assert engine.reset_connector_cache()
+        output = engine.schedule()
+        assert job_id in output.kv_connector_metadata.jobs_to_flush
+        _report_jobs(engine, output, {job_id})
+        assert manager.lookup(key, context) is LookupResult.MISS
+        assert not engine.has_requests()
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_sparse_mamba_decode_checkpoint_stores_confirmed_boundary_in_flight_stop():
+    """An EOS with a later decode in flight still stores the confirmed state.
+
+    Processed tokens are 108, so Core keeps `state@96` for this request; the
+    connector must store the same block instead of skipping the request.
+    """
+    engine = _make_sparse_mamba_offload_engine(async_scheduling=True)
+    try:
+        producer = create_request(num_tokens=52, block_size=16, max_tokens=64)
+        engine.add_request(producer)
+        for _ in range(64):
+            output = engine.schedule()
+            meta = output.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            engine.update_from_output(
+                output, _sparse_mamba_runner_output(producer, meta.store_jobs)
+            )
+            if producer.num_computed_tokens == 107:
+                break
+        assert producer.num_computed_tokens == 107
+        assert producer.num_in_flight_tokens == 0
+
+        stop_step = engine.schedule()
+        later_step = engine.schedule()
+        assert stop_step.num_scheduled_tokens == {producer.request_id: 1}
+        assert later_step.num_scheduled_tokens == {producer.request_id: 1}
+        engine.update_from_output(
+            stop_step,
+            create_model_runner_output(
+                [producer],
+                use_eos=True,
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs=dict.fromkeys(
+                        stop_step.kv_connector_metadata.store_jobs, 1
+                    )
+                ),
+            ),
+        )
+        assert producer.status == RequestStatus.FINISHED_STOPPED
+        assert producer.num_in_flight_tokens == 1
+        connector = engine.connector
+        assert isinstance(connector, OffloadingConnector)
+
+        _report_jobs(
+            engine, later_step, set(later_step.kv_connector_metadata.store_jobs)
+        )
+        finish = engine.schedule()
+        _report_jobs(engine, finish, set(finish.kv_connector_metadata.store_jobs))
+        assert not engine.has_requests()
+        manager = connector.scheduler.manager
+        context = ReqContext(req_id="probe")
+        prompt_key = make_offload_key(producer.block_hashes[2], 1)
+        decode_key = make_offload_key(producer.block_hashes[5], 1)
+        assert manager.lookup(prompt_key, context) is LookupResult.HIT
+        assert manager.lookup(decode_key, context) is LookupResult.HIT
+    finally:
+        engine.shutdown()

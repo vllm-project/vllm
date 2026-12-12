@@ -39,6 +39,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
     OnHandoffStoreHandler,
     StoreTriggerHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    collect_finished_decode_states,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -269,6 +272,15 @@ class OffloadingConnectorScheduler:
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
+        # Core keeps the latest common-grid decode state only when retention
+        # is 0. Snapshot that block in request_finished, before it is freed.
+        self._store_finished_decode = (
+            vllm_config.cache_config.enable_prefix_caching
+            and self.config.retention_interval == 0
+            and self.config.supports_handoff
+            and not self.config.offload_prompt_only
+            and vllm_config.speculative_config is None
+        )
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
         # Requests loading synchronously in the current engine step
         self._current_batch_sync_loads: set[ReqId] = set()
@@ -1582,7 +1594,7 @@ class OffloadingConnectorScheduler:
         )
 
         if req_status.req.is_finished():
-            # Register non-sliding-window blocks for flush detection.
+            # A finished source can already be allocated this step.
             for bid in job_status.deferred_fence_block_ids or ():
                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
                 if bid in self._current_batch_write_candidate_block_ids:
@@ -1710,6 +1722,7 @@ class OffloadingConnectorScheduler:
                     continue
                 if req_id in self._draining_req_ids:
                     continue
+                req_status.finished_decode_states = None
                 req_status.finished_signaled = True
                 self.manager.on_request_finished(req_status.make_req_context())
                 if not req_status.transfer_jobs:
@@ -1935,6 +1948,7 @@ class OffloadingConnectorScheduler:
     def request_finished(
         self,
         request: Request,
+        block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Called when a request has finished, before its blocks are freed.
 
@@ -1960,6 +1974,12 @@ class OffloadingConnectorScheduler:
         req_status.freeze_context()
 
         self._maybe_observe_lookup_async_delay(req_status)
+
+        if self._store_finished_decode and block_ids:
+            # Save the exact sources before Core drops the request block table.
+            req_status.finished_decode_states = collect_finished_decode_states(
+                self.config, req_status, block_ids
+            )
 
         # Keep req_status alive: the store handlers process finished_req_ids
         # on the next step, and the cleanup follows their store jobs.

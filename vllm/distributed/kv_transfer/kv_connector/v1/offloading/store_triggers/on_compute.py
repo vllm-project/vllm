@@ -20,6 +20,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
     StoreTriggerHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    build_aligned_boundary_store_jobs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     StoreCandidates,
     final_swa_tail_start_chunk,
@@ -55,7 +58,7 @@ class _OfferResult(NamedTuple):
 
 
 class OnComputeStoreHandler(StoreTriggerHandler):
-    """Offers each chunk when its KV data is computed (StoreTrigger.ON_COMPUTE)."""
+    """Stores computed chunks and retained recurrent states at request finish."""
 
     trigger = StoreTrigger.ON_COMPUTE
 
@@ -211,6 +214,23 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             req_status = req_states.get(req_id)
             if req_status is not None:
                 self._offer(req_status, scheduler_output, sink, drain=False)
+
+        # Recurrent groups are not in the chunk drain. The finish callback
+        # snapshotted the last retained decode block before Core freed it.
+        finished_decode_states = {}
+        for req_id in finished:
+            req_status = req_states.get(req_id)
+            if req_status is not None and req_status.finished_decode_states:
+                finished_decode_states[req_id] = req_status.finished_decode_states
+        if finished_decode_states:
+            build_aligned_boundary_store_jobs(
+                self._config,
+                self._events_tracker,
+                finished_decode_states,
+                req_states,
+                sink,
+                finished_source=True,
+            )
 
     @override
     def draining_req_ids(self) -> Collection[ReqId]:

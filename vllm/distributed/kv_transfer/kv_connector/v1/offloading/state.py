@@ -112,6 +112,7 @@ class SchedulerOffloadConfig(NamedTuple):
     num_workers: int
     offload_prompt_only: bool
     supports_partial_tail: bool
+    scheduler_block_size: int
     alignment_tokens: int | None = None
     retention_interval: int | None = None
     dcp_world_size: int = 1
@@ -170,6 +171,10 @@ class SchedulerOffloadConfig(NamedTuple):
                 alignment_tokens = max(all_tokens_per_chunk)
 
         retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
+        # Same common grid Core rounds the retained decode state to; resolved
+        # once by `build_offloading_config`.
+        scheduler_block_size = spec.config.cache.scheduler_block_size
+        assert scheduler_block_size > 0, "scheduler block size not resolved"
 
         kv_group_configs_list: list[GroupOffloadConfig] = []
         for group in spec.config.groups:
@@ -269,6 +274,7 @@ class SchedulerOffloadConfig(NamedTuple):
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
+            scheduler_block_size=scheduler_block_size,
         )
 
 
@@ -485,6 +491,8 @@ class RequestOffloadState:
     # In-flight job IDs. Per the connector's invariant, at any given time
     # this contains either a single load job, or one or more store jobs.
     transfer_jobs: set[int] = field(default_factory=set)
+    # Last eligible recurrent decode states selected by the finish callback.
+    finished_decode_states: list[tuple[int, int, int]] | None = None
     # time.monotonic() of this request's first deferred offload lookup;
     # None once consumed (observed) or while no lookup is pending.
     deferred_lookup_start_time: float | None = None
