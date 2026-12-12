@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A layer that compute logits from hidden_stats."""
 
+import struct
 from collections.abc import Callable
 from functools import cache
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -20,7 +22,14 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
+    TritonWarmupTensor,
+    triton_kernel_dispatcher_with_warmup,
+)
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import tldevice as libdevice
 from vllm.utils.flashinfer import has_flashinfer
 
 logger = init_logger(__name__)
@@ -51,6 +60,92 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     if impl is None or not scores.is_cuda:
         return torch.topk(scores, k, dim=-1)
     return impl(scores, k, sorted=True, deterministic=True)
+
+
+@triton.jit
+def _soft_cap_kernel(x_ptr, stride, n_cols, inv_cap, cap, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    ptrs = x_ptr + row * stride + cols
+    x = tl.load(ptrs, mask=mask)
+    tl.store(ptrs, libdevice.tanh(x * inv_cap) * cap, mask=mask)
+
+
+def _fp32(value: float) -> float:
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+def _soft_cap_warmup_inputs() -> list[dict[str, Any]]:
+    # stride and n_cols keep Triton's divisible-by-16 specialization (8-14%
+    # faster than without); warm both classes of each.
+    return [
+        dict(
+            logits=TritonWarmupTensor(torch.float32, shape=(2, n), strides=(s, 1)),
+            cap=1.0,
+        )
+        for s in (4096, 4097)
+        for n in (4096, 4095)
+    ]
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_soft_cap_kernel, warmup_inputs=_soft_cap_warmup_inputs
+)
+def _soft_cap_triton_(logits: torch.Tensor, cap: float) -> DispatchSpec:
+    rows, cols = logits.shape
+    block = 4096
+    return (
+        (rows, triton.cdiv(cols, block)),
+        dict(
+            x_ptr=logits,
+            stride=logits.stride(0),
+            n_cols=cols,
+            # Same fp32 reciprocal torch uses for `div_(cap)`.
+            inv_cap=_fp32(1.0 / _fp32(cap)),
+            cap=_fp32(cap),
+            BLOCK=block,
+            num_warps=8,
+            enable_fp_fusion=False,
+            enable_reflect_ftz=False,
+        ),
+        logits,
+    )
+
+
+# Below this many elements one Triton launch costs more host time than the
+# three ATen ops it replaces. Wall time per call (eager, fp32, L40S), torch vs
+# Triton, vocab 262144: 12 rows 20.0 vs 21.0 us, 16 rows 25.1 vs 22.3 us; the
+# tie is at ~3.5M elements for vocab 131072 too.
+_SOFT_CAP_MIN_NUMEL = 1 << 22
+_SOFT_CAP_TRITON = HAS_TRITON and current_platform.is_cuda()
+
+
+def soft_cap_(logits: torch.Tensor, cap: float) -> torch.Tensor:
+    """In-place `tanh(logits / cap) * cap`.
+
+    Large fp32 CUDA logits take one Triton pass instead of three. It is bitwise
+    equal to `div_(cap).tanh_().mul_(cap)`, as torch divides by a scalar as a
+    multiply by its fp32 reciprocal and `tanh_` is libdevice `tanhf`. If
+    test_logits_soft_cap fails after a torch/Triton bump, the two toolchains
+    diverged: relax the test to allclose or drop this fast path.
+    """
+    if (
+        logits.numel() < _SOFT_CAP_MIN_NUMEL
+        or logits.dtype != torch.float32
+        or not logits.is_cuda
+        or not _SOFT_CAP_TRITON
+    ):
+        return logits.div_(cap).tanh_().mul_(cap)
+    x = logits
+    if x.dim() != 2:
+        if not x.is_contiguous():
+            return logits.div_(cap).tanh_().mul_(cap)
+        x = x.view(-1, x.shape[-1])
+    if x.stride(-1) != 1:
+        return logits.div_(cap).tanh_().mul_(cap)
+    _soft_cap_triton_(x, cap)
+    return logits
 
 
 # --8<-- [start:logits_processor]
@@ -94,6 +189,12 @@ class LogitsProcessor(PluggableLayer):
         # required for RL training-inference consistency.
         model_config = get_current_vllm_config().model_config
         self.head_dtype = model_config.head_dtype if model_config is not None else None
+        if (
+            soft_cap is not None
+            and self.head_dtype == torch.float32
+            and _SOFT_CAP_TRITON
+        ):
+            _soft_cap_triton_.register_warmup()
 
     def forward(
         self,
@@ -115,9 +216,9 @@ class LogitsProcessor(PluggableLayer):
                 # logits-sized tensor is live.
                 if self.logits_as_input:
                     logits = logits / self.soft_cap
+                    logits.tanh_().mul_(self.soft_cap)
                 else:
-                    logits.div_(self.soft_cap)
-                logits.tanh_().mul_(self.soft_cap)
+                    soft_cap_(logits, self.soft_cap)
 
             if self.scale != 1.0:
                 logits *= self.scale
@@ -239,7 +340,7 @@ class LogitsProcessor(PluggableLayer):
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         # In place, so that no second logits-sized tensor is live.
         if self.soft_cap is not None:
-            logits.div_(self.soft_cap).tanh_().mul_(self.soft_cap)
+            soft_cap_(logits, self.soft_cap)
         if self.scale != 1.0:
             logits *= self.scale
 
@@ -297,9 +398,9 @@ class LogitsProcessor(PluggableLayer):
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if return_log_probs:
             if self.soft_cap is not None:
-                logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+                soft_cap_(logits, self.soft_cap)
             if self.scale != 1.0:
-                logits = logits * self.scale
+                logits *= self.scale
 
         self._mask_outside_vocab(logits, lm_head)
 
