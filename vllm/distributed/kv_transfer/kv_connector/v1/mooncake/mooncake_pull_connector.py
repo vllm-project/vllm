@@ -58,6 +58,8 @@ logger = init_logger(__name__)
 
 # Give a clean teardown time to flush its last MooncakePullDone through the ROUTER.
 _DONE_LINGER_MS: Final[int] = 1000
+# Upper bound on waiting for P's inline DoneAck after FINISH.
+_DONE_ACK_TIMEOUT_S: Final[float] = 10.0
 
 # Identifies one reader worker: (engine_id, tp_rank, pp_rank).
 ReaderKey = tuple[EngineId, int, int]
@@ -90,20 +92,41 @@ class ReadLeases:
         return True
 
     def renew(
-        self, transfer_id: TransferId, reader: ReaderKey, now: float | None = None
-    ) -> None:
+        self,
+        transfer_id: TransferId,
+        reader: ReaderKey,
+        timeout: float | None = None,
+        now: float | None = None,
+    ) -> bool:
         """Extend the lease of a reader that is still reading this transfer."""
         readers = self._held.get(transfer_id)
         if readers is None or reader not in readers:
-            return
-        readers[reader] = time.perf_counter() if now is None else now
-
-    def report(self, transfer_id: TransferId, reader: ReaderKey) -> None:
-        """Record that `reader` is done with this transfer, whatever the outcome."""
-        readers = self._held.get(transfer_id)
-        if readers is not None:
+            return False
+        ts = time.perf_counter() if now is None else now
+        if timeout is not None and ts - readers[reader] > timeout:
             readers.pop(reader, None)
+            return False
+        readers[reader] = ts
+        return True
+
+    def report(
+        self,
+        transfer_id: TransferId,
+        reader: ReaderKey,
+        timeout: float | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Record that `reader` is done; return whether its lease was still live."""
+        readers = self._held.get(transfer_id)
+        seen = readers.pop(reader, None) if readers is not None else None
         self._reported.setdefault(transfer_id, set()).add(reader)
+        if seen is None:
+            return False
+        if timeout is not None:
+            ts = time.perf_counter() if now is None else now
+            if ts - seen > timeout:
+                return False
+        return True
 
     def reported(self, transfer_id: TransferId) -> int:
         """How many readers reported this transfer as done."""
@@ -191,6 +214,18 @@ class MooncakePullReading(
     transfer_ids: list[TransferId]
 
 
+class MooncakePullDoneAck(
+    msgspec.Struct,
+    tag="done_ack",
+    tag_field="kind",
+    omit_defaults=True,  # type: ignore[call-arg]
+):
+    """Prefiller to decoder: confirms which reported transfers still held leases."""
+
+    transfer_ids: list[TransferId]
+    expired_ids: list[TransferId] | None = None
+
+
 PullMessage = MooncakePullRequest | MooncakePullDone | MooncakePullReading
 
 
@@ -249,6 +284,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         super().__init__(vllm_config, engine_id, kv_cache_config)
 
         self._pull_message_decoder = msgspec.msgpack.Decoder(PullMessage)
+        self._done_ack_decoder = msgspec.msgpack.Decoder(MooncakePullDoneAck)
 
         # Prefiller side: the leases of the readers that were handed block ids.
         self._leases = ReadLeases()
@@ -314,9 +350,12 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
 
     def _mark_reader_done(
         self, send_meta: SendBlockMeta, readers_key: ReaderKey
-    ) -> None:
-        self._leases.report(send_meta.transfer_id, readers_key)
+    ) -> bool:
+        held = self._leases.report(
+            send_meta.transfer_id, readers_key, timeout=self._read_lease_timeout()
+        )
         self._complete_transfer_if_read_by_all(send_meta)
+        return held
 
     def _on_transfer_dropped(self, transfer_id: TransferId) -> None:
         self._leases.forget(transfer_id)
@@ -349,7 +388,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             self._handle_read_lease(message)
             return True
         if isinstance(message, MooncakePullDone):
-            self._handle_read_done(message)
+            await self._handle_read_done(identity, sock, message)
             return True
         return False
 
@@ -588,16 +627,28 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
     def _handle_read_lease(self, message: MooncakePullReading) -> None:
         """Extend the lease of transfers this reader is still reading."""
         readers_key: ReaderKey = (message.engine_id, message.tp_rank, message.pp_rank)
+        timeout = self._read_lease_timeout()
         for transfer_id in message.transfer_ids:
-            self._leases.renew(transfer_id, readers_key)
+            self._leases.renew(transfer_id, readers_key, timeout=timeout)
 
-    def _handle_read_done(self, message: MooncakePullDone) -> None:
-        """Release the blocks a reader reported. Nothing is answered."""
+    async def _handle_read_done(
+        self,
+        identity: bytes,
+        sock: zmq.asyncio.Socket,
+        message: MooncakePullDone,
+    ) -> None:
+        """Release reported blocks and confirm which leases were still live."""
         readers_key: ReaderKey = (message.engine_id, message.tp_rank, message.pp_rank)
+        expired: list[TransferId] = []
         for transfer_id in message.transfer_ids:
             send_meta = self.reqs_need_send.get(transfer_id)
-            if send_meta is not None:
-                self._mark_reader_done(send_meta, readers_key)
+            if send_meta is None or not self._mark_reader_done(send_meta, readers_key):
+                expired.append(transfer_id)
+        ack = MooncakePullDoneAck(
+            transfer_ids=message.transfer_ids,
+            expired_ids=expired or None,
+        )
+        await sock.send_multipart((identity, self._encoder.encode(ack)))
 
     ############################################################
     # Decoder side: read the peer's blocks
@@ -679,6 +730,9 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
 
         read_over = asyncio.Event()
         lease_task: asyncio.Task | None = None
+        lease_timeout = self._read_lease_timeout()
+        awaiting_ack: dict[TransferId, set[ReqId]] = {}
+        ack_deadline: float | None = None
         peer_lost = False
         loop = asyncio.get_running_loop()
 
@@ -689,6 +743,12 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 if needs_data.get(req_id, False)
                 and pull_meta.transfer_id not in done_sent
             ]
+
+        def unsettled_reqs() -> set[ReqId]:
+            unsettled = req_ids - answered_reqs
+            for reqs in awaiting_ack.values():
+                unsettled.update(reqs)
+            return unsettled
 
         try:
             with (
@@ -711,17 +771,40 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 await sock.send(self._encoder.encode(request))
                 try:
                     while True:
-                        ret_msg = await _recv_unless_lost(sock, monitor)
+                        if ack_deadline is not None:
+                            try:
+                                remaining = ack_deadline - time.monotonic()
+                                if remaining <= 0:
+                                    raise TimeoutError
+                                ret_msg = await asyncio.wait_for(
+                                    _recv_unless_lost(sock, monitor),
+                                    timeout=remaining,
+                                )
+                            except TimeoutError:
+                                self._fail_requests(
+                                    pull_metas,
+                                    unsettled_reqs(),
+                                    "timed out waiting for lease confirmation",
+                                )
+                                break
+                        else:
+                            ret_msg = await _recv_unless_lost(sock, monitor)
                         if ret_msg is None:
                             peer_lost = True
                             raise _PeerLostError(
                                 f"lost connection to prefill worker {worker_addr}"
                             )
-                        response = self._xfer_resp_decoder.decode(ret_msg)
+                        reply = self._decode_pull_reply(ret_msg)
+                        if isinstance(reply, MooncakePullDoneAck):
+                            self._apply_done_ack(reply, awaiting_ack, pull_metas)
+                            if ack_deadline is not None and not awaiting_ack:
+                                break
+                            continue
+                        response = reply
                         if response.status == MooncakeXferResponseStatus.ERROR:
                             self._fail_requests(
                                 pull_metas,
-                                req_ids - answered_reqs,
+                                unsettled_reqs(),
                                 response.err_msg or "transfer error",
                             )
                             await self._report_done(sock, unfinished(), done_sent)
@@ -739,18 +822,15 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         if layout_err is not None:
                             self._fail_requests(
                                 pull_metas,
-                                req_ids - answered_reqs,
+                                unsettled_reqs(),
                                 layout_err,
                             )
                             await self._report_done(sock, unfinished(), done_sent)
                             return
                         assert meta is not None and layout is not None
+                        if layout.lease_timeout_s is not None:
+                            lease_timeout = min(lease_timeout, layout.lease_timeout_s)
                         if active and lease_task is None:
-                            lease_timeout = self._read_lease_timeout()
-                            if layout.lease_timeout_s is not None:
-                                lease_timeout = min(
-                                    lease_timeout, layout.lease_timeout_s
-                                )
                             lease_task = asyncio.create_task(
                                 self._hold_read_lease(
                                     sock, worker_addr, active, read_over, lease_timeout
@@ -826,12 +906,26 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                                     f"read failed: {e}",
                                 )
                             active.difference_update(wave_reqs.values())
-                            # A failed done report must not fail KV that was read
-                            # successfully, and a transfer is reported once.
-                            with contextlib.suppress(Exception):
+                            unconfirmed = {
+                                req_id: transfer_id
+                                for req_id, transfer_id in wave_reqs.items()
+                                if not pull_metas[req_id].failed
+                            }
+                            try:
                                 await self._report_done(
                                     sock, wave_reqs.values(), done_sent
                                 )
+                            except Exception as e:
+                                self._fail_requests(
+                                    pull_metas,
+                                    list(unconfirmed),
+                                    f"failed to confirm read lease: {e}",
+                                )
+                            else:
+                                for req_id, transfer_id in unconfirmed.items():
+                                    awaiting_ack.setdefault(transfer_id, set()).add(
+                                        req_id
+                                    )
                         if response.status == MooncakeXferResponseStatus.FINISH:
                             missing = req_ids - answered_reqs
                             if missing:
@@ -840,7 +934,12 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                                     missing,
                                     "prefiller finished without resolving request",
                                 )
-                            break
+                            if not awaiting_ack:
+                                break
+                            if ack_deadline is None:
+                                ack_deadline = time.monotonic() + min(
+                                    max(lease_timeout, 1.0), _DONE_ACK_TIMEOUT_S
+                                )
                 except Exception as e:
                     if not isinstance(e, (_PeerLostError, zmq.ContextTerminated)):
                         # Release every transfer that never got a done report.
@@ -861,20 +960,44 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             if layout is not None and self._peer_layouts.get(worker_addr) is layout:
                 self._peer_layouts.pop(worker_addr, None)
             self._forget_peer_agents(worker_addr)
-            self._fail_requests(pull_metas, req_ids - answered_reqs, str(e))
+            self._fail_requests(pull_metas, unsettled_reqs(), str(e))
         except msgspec.DecodeError as e:
             self._fail_requests(
                 pull_metas,
-                req_ids - answered_reqs,
+                unsettled_reqs(),
                 f"undecodable response from {worker_addr}: {e}. The peer may run "
                 "another Mooncake connector mode than this decoder.",
             )
         except zmq.ContextTerminated:
             logger.debug("ZMQ context terminated, exiting Mooncake receiver thread.")
         except Exception as e:
-            self._fail_requests(
-                pull_metas, req_ids - answered_reqs, f"pull failed: {e}"
-            )
+            self._fail_requests(pull_metas, unsettled_reqs(), f"pull failed: {e}")
+
+    def _decode_pull_reply(
+        self, payload: bytes
+    ) -> MooncakeXferResponse | MooncakePullDoneAck:
+        """Decode either a wave response or a done-ack from the prefiller."""
+        try:
+            return self._xfer_resp_decoder.decode(payload)
+        except msgspec.ValidationError:
+            return self._done_ack_decoder.decode(payload)
+
+    def _apply_done_ack(
+        self,
+        ack: MooncakePullDoneAck,
+        awaiting_ack: dict[TransferId, set[ReqId]],
+        pull_metas: dict[ReqId, PullReqMeta],
+    ) -> None:
+        """Settle confirmed transfers and fail any whose lease had lapsed."""
+        expired = set(ack.expired_ids or ())
+        for transfer_id in ack.transfer_ids:
+            reqs = awaiting_ack.pop(transfer_id, ())
+            if reqs and transfer_id in expired:
+                self._fail_requests(
+                    pull_metas,
+                    reqs,
+                    "read lease expired on prefiller before read finished",
+                )
 
     def _resolve_peer_layout(
         self,
@@ -925,9 +1048,13 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         done_sent: set[TransferId],
     ) -> None:
         """Tell the prefiller which transfers this reader is finished with."""
-        fresh = [
-            transfer_id for transfer_id in transfer_ids if transfer_id not in done_sent
-        ]
+        fresh = list(
+            dict.fromkeys(
+                transfer_id
+                for transfer_id in transfer_ids
+                if transfer_id not in done_sent
+            )
+        )
         if not fresh:
             return
         done = MooncakePullDone(
@@ -1082,7 +1209,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         lease_timeout_s: float,
     ) -> None:
         """Tell the prefiller the transfers still being read are alive."""
-        interval = max(lease_timeout_s / 3, 0.5)
+        interval = min(max(lease_timeout_s / 3, 0.05), lease_timeout_s / 2)
         try:
             while not read_over.is_set():
                 with contextlib.suppress(TimeoutError):

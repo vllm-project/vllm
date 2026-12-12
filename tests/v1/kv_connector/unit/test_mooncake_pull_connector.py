@@ -1102,3 +1102,78 @@ async def test_finish_without_resolving_a_request_fails_it(pair):
 
     assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-missing"}
     assert decoder.get_block_ids_with_load_errors() == {10}
+
+
+def test_read_leases_rejects_expired_renew_and_report():
+    leases = ReadLeases()
+    reader = ("d-engine", 0, 0)
+
+    assert leases.hand_out("xfer-renew", reader, now=10.0)
+    assert leases.renew("xfer-renew", reader, timeout=1.0, now=10.5)
+    assert not leases.renew("xfer-renew", reader, timeout=1.0, now=12.0)
+    assert not leases.holders("xfer-renew")
+    assert not leases.report("xfer-renew", reader, timeout=1.0, now=12.1)
+
+    assert leases.hand_out("xfer-late", reader, now=10.0)
+    assert not leases.report("xfer-late", reader, timeout=1.0, now=11.5)
+
+    assert leases.hand_out("xfer-live", reader, now=10.0)
+    assert leases.report("xfer-live", reader, timeout=1.0, now=10.5)
+
+
+@pytest.mark.asyncio
+async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair):
+    """Overwritten KV read after lease expiry is invalidated by DoneAck."""
+    producer = pair.producer
+    decoder = pair.decoder
+    producer._kv_lease_duration = 0.2
+    pair.producer_kv[2].fill_(7)
+
+    gate = threading.Event()
+    pair.engine.read_gates = [gate]
+
+    async def no_renew(*args, **kwargs) -> None:
+        return None
+
+    decoder._hold_read_lease = no_renew  # type: ignore[method-assign]
+    send_meta = pair.ready("xfer-stale", "p-req-stale", [[2]])
+    send_meta.expire_time = time.perf_counter() + 0.2
+    pair.read({"d-req-stale": ("xfer-stale", [[10]])})
+    await wait_read_start(pair.engine, 0)
+
+    await asyncio.sleep(0.25)
+
+    async def expire_sends() -> None:
+        producer._expire_sends()
+
+    await run_on(producer.sender_loop, expire_sends())
+    assert finished_sent(producer) == {"p-req-stale"}
+    assert "xfer-stale" not in producer.reqs_need_send
+
+    # Simulate the prefiller reusing block 2 before the delayed read copies.
+    pair.producer_kv[2].fill_(99)
+    gate.set()
+
+    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-stale"}
+    assert decoder.get_block_ids_with_load_errors() == {10}
+
+
+@pytest.mark.asyncio
+async def test_missing_done_ack_fails_unconfirmed_request_within_timeout(pair):
+    """Without DoneAck from the prefiller, the decoder fails within the bound."""
+    producer = pair.producer
+    decoder = pair.decoder
+    producer._kv_lease_duration = 0.2
+    pair.producer_kv[2].fill_(7)
+
+    async def drop_ack(identity, sock, message) -> None:
+        return None
+
+    producer._handle_read_done = drop_ack  # type: ignore[method-assign]
+    pair.ready("xfer-no-ack", "p-req-no-ack", [[2]])
+    pair.read({"d-req-no-ack": ("xfer-no-ack", [[10]])})
+
+    assert await wait_for(lambda: finished_recved(decoder), timeout=3.0) == {
+        "d-req-no-ack"
+    }
+    assert decoder.get_block_ids_with_load_errors() == {10}
