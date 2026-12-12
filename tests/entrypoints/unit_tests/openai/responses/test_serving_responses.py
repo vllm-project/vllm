@@ -245,6 +245,20 @@ def test_safety_identifier_defaults_to_none() -> None:
     assert _echoed_response()["safety_identifier"] is None
 
 
+def test_null_service_tier_echoes_default() -> None:
+    assert _echoed_response(service_tier=None)["service_tier"] == "auto"
+
+
+@pytest.mark.parametrize("tier", ["fast", "ultrafast"])
+def test_spec_service_tier_is_echoed(tier: str) -> None:
+    assert _echoed_response(service_tier=tier)["service_tier"] == tier
+
+
+def test_service_tier_request_schema_accepts_null() -> None:
+    schema = ResponsesRequest.model_json_schema()["properties"]["service_tier"]
+    assert {"type": "null"} in schema["anyOf"]
+
+
 @pytest.mark.parametrize(
     "sent, echoed",
     [("in_memory", "in_memory"), ("in-memory", "in_memory"), ("24h", "24h")],
@@ -269,6 +283,11 @@ def test_prompt_cache_options_echo_applied_defaults() -> None:
         "ttl": "30m",
         "comparison_response_id": None,
     }
+
+
+def test_prompt_cache_options_12h_ttl_is_echoed() -> None:
+    response = _echoed_response(prompt_cache_options={"ttl": "12h"})
+    assert response["prompt_cache_options"]["ttl"] == "12h"
 
 
 def test_prompt_cache_options_rejects_unknown_ttl() -> None:
