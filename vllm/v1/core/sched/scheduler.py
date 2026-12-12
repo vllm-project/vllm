@@ -818,9 +818,47 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
+        # A running chunked prefill otherwise spends the whole step budget before
+        # the waiting loop runs. Reserve the uncached tail (capped at one fair
+        # share) so admissible requests can join mid-prefill. Nothing is reserved
+        # at the active-request cap or for queued requests under PAUSED_NEW.
+        reserved_budget = 0
+        num_active_reqs = len(self.running) + self.num_waiting_for_streaming_input
+        # Under PAUSED_NEW only KV-holding requests drain; queued ones stay put.
+        reservation_queues = (
+            (self.waiting, self.kv_holding_waiting, self.async_kv_waiting)
+            if self._pause_state == PauseState.UNPAUSED
+            else (self.kv_holding_waiting,)
+        )
+        running_loras: set[int] = set()
+        if self.lora_config:
+            running_loras = {
+                req.lora_request.lora_int_id
+                for req in self.running
+                if req.lora_request and req.lora_request.lora_int_id > 0
+            }
+        reservable_reqs = [
+            request
+            for request in itertools.chain(*reservation_queues)
+            if self._is_reservable_waiting_request(request, running_loras)
+        ]
+        if reservable_reqs and num_active_reqs < self.max_num_active_reqs:
+            fair_share = input_budget // (num_running + len(reservable_reqs))
+            for request in reservable_reqs:
+                remaining = max(
+                    0, request.num_tokens_with_spec - request.num_computed_tokens
+                )
+                if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                    # A load that finished this step can only be promoted if the
+                    # waiting loop runs, which needs a nonzero budget.
+                    reserved_budget += max(1, min(remaining, fair_share))
+                else:
+                    reserved_budget += min(remaining, fair_share)
+            reserved_budget = min(reserved_budget, token_budget)
+
         # First, schedule the RUNNING requests.
         req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
+        while req_index < len(self.running) and token_budget > reserved_budget:
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
@@ -858,7 +896,9 @@ class Scheduler(SchedulerInterface):
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(
-                num_new_tokens, token_budget, input_budget - draft_slots
+                num_new_tokens,
+                token_budget - reserved_budget,
+                input_budget - draft_slots,
             )
 
             # Make sure the input position does not exceed the max model len.
@@ -4090,6 +4130,22 @@ class Scheduler(SchedulerInterface):
             grammar = struct_output_req.grammar if struct_output_req else None
             return grammar is not None and not isinstance(grammar, Exception)
         return request.status != RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    def _is_reservable_waiting_request(
+        self, request: Request, running_loras: set[int]
+    ) -> bool:
+        """Whether the waiting loop should reserve budget for this request."""
+        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            if request.num_stale_output_tokens and not request.drop_stale_output:
+                return False
+        elif not self._can_start_waiting(request):
+            return False
+        return not (
+            self.lora_config
+            and request.lora_request
+            and len(running_loras) == self.lora_config.max_loras
+            and request.lora_request.lora_int_id not in running_loras
+        )
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if
