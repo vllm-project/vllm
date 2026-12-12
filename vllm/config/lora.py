@@ -4,6 +4,7 @@
 import os
 from typing import TYPE_CHECKING, Any, Literal, Self
 
+import regex as re
 import torch
 from pydantic import ConfigDict, Field, model_validator
 
@@ -66,6 +67,8 @@ class LoRAConfig:
     """Data type for LoRA. If auto, will default to base model dtype."""
     target_modules: list[str] | None = None
     """Restrict LoRA to specific module suffixes (e.g., ["o_proj", "qkv_proj"]).
+    Entries of the form `re:<pattern>` match full module names with
+    `re.fullmatch`, e.g. `re:.*[.]layers[.]3[0-9][.]self_attn[.]o_proj`.
     An explicit list takes precedence over `enable_lora_embedding_modules`."""
     enable_embedding_modules: bool = False
     """Enable LoRA on input embeddings and `lm_head` alongside the default
@@ -158,6 +161,14 @@ class LoRAConfig:
                 f"max_expert_lora_rank ({self.max_expert_lora_rank}) must be at most "
                 f"max_lora_rank ({self.max_lora_rank})."
             )
+        for target in self.target_modules or ():
+            if target.startswith("re:"):
+                try:
+                    re.compile(target[3:])
+                except re.error as e:
+                    raise ValueError(
+                        f"target_modules entry {target!r} is not a valid regex: {e}"
+                    ) from e
         if self.max_cpu_loras is None:
             self.max_cpu_loras = self.max_loras
         elif self.max_cpu_loras < self.max_loras:

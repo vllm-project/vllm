@@ -1417,6 +1417,31 @@ def test_target_modules_multiple(default_vllm_config, dist_init, dummy_model, de
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_target_modules_regex(default_vllm_config, dist_init, dummy_model, device):
+    """A `re:` entry selects modules by full name, so same-suffix modules
+    outside the matched layers stay unwrapped."""
+    _test_target_modules(
+        dummy_model,
+        ["re:layer1[.]dense[12]"],
+        device,
+        expected_lora=[
+            ("layer1.dense1", ColumnParallelLinearWithLoRA),
+            ("layer1.dense2", RowParallelLinearWithLoRA),
+        ],
+        expected_no_lora=[
+            ("dense1", ColumnParallelLinearWithLoRA),
+            ("dense2", RowParallelLinearWithLoRA),
+        ],
+        vllm_config=default_vllm_config,
+    )
+
+
+def test_target_modules_invalid_regex():
+    with pytest.raises(ValueError, match="not a valid regex"):
+        LoRAConfig(target_modules=["re:layers[.(0"])
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_target_modules_none_uses_defaults(
     default_vllm_config, dist_init, dummy_model, device
 ):
