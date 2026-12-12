@@ -12,6 +12,9 @@ from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
 from vllm.forward_context import BatchDescriptor, DPMetadata, create_forward_context
+from vllm.lora.ops.triton_ops.lora_kernel_metadata import LoRAKernelMeta
+from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
+from vllm.lora.punica_wrapper.punica_gpu import PunicaWrapperGPU
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
@@ -297,6 +300,8 @@ class DeepseekV41ModelState(DefaultModelState):
                 tuple[list[list[AttentionGroup]], list[list[AttentionGroup]]] | None
             ) = None
         layers = self.decoder_replay_layers
+        self._replay_punica: PunicaWrapperGPU | None = None
+        self._replay_lora_meta: LoRAKernelMeta | None = None
         compilation_config = vllm_config.compilation_config
         self.replay_cudagraphs: DecoderReplayCudaGraphManager | None = None
         if (
@@ -305,8 +310,6 @@ class DeepseekV41ModelState(DefaultModelState):
             and compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
             and is_breakable_cudagraph_enabled(compilation_config)
             and get_pp_group().is_first_rank
-            # The graphs' fixed inputs hold no LoRA mapping and no None input ids.
-            and vllm_config.lora_config is None
             and not vllm_config.model_config.enable_prompt_embeds
         ):
             threshold = compilation_config.decoder_replay_trim_threshold
@@ -316,13 +319,24 @@ class DeepseekV41ModelState(DefaultModelState):
                     f"of {layers.window} tokens: smaller graphs have nothing to trim"
                 )
             self.replay_cudagraphs = DecoderReplayCudaGraphManager(
-                vllm_config, device, layers
+                vllm_config,
+                device,
+                layers,
+                vllm_config.lora_config.max_loras + 1 if vllm_config.lora_config else 0,
             )
             layers.trim_threshold = threshold
         self._skip_tail_min_remaining: int | None = None
         if layers is not None:
             self._skip_tail_min_remaining = _skip_tail_min_remaining(
                 vllm_config, layers.window
+            )
+
+    def set_language_lora_wrapper(self, wrapper: PunicaWrapperBase) -> None:
+        if self.decoder_replay_layers is not None:
+            assert isinstance(wrapper, PunicaWrapperGPU)
+            self._replay_punica = wrapper
+            self._replay_lora_meta = LoRAKernelMeta.make_fixed_slots(
+                wrapper.max_loras, self.max_num_tokens, self.device
             )
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
@@ -556,6 +570,7 @@ class DeepseekV41ModelState(DefaultModelState):
         query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])
         seq_lens = input_batch.seq_lens_cpu_upper_bound[:num_reqs].numpy()
         keeps_rows = self._keeps_rows_np[idx_mapping_np]
+        is_dummy = not prefilling.any() and bool((seq_lens == query_lens).all())
         pcp = input_batch.pcp
         num_padded: int | None = None
         if pcp is not None:
@@ -600,7 +615,6 @@ class DeepseekV41ModelState(DefaultModelState):
             computed = input_batch.num_computed_prefill_tokens_np[:num_reqs]
             floored = kv_floor > np.maximum(computed - layers.window + 1, 0)
             # Idle DP batches have stale request slots and no context; keep one row.
-            is_dummy = not prefilling.any() and bool((seq_lens == query_lens).all())
             if is_dummy and capture_desc is None:
                 kept_lens = np.zeros_like(kept_lens)
                 kept_lens[0] = 1
@@ -610,20 +624,30 @@ class DeepseekV41ModelState(DefaultModelState):
         num_tokens = int(kept_lens.sum())
         if num_padded is None:
             num_padded = num_tokens
+        punica = self._replay_punica
+        # Each real request keeps at least one row. PCP with LoRA is unsupported.
+        has_lora = (
+            capture_desc.num_active_loras > 0
+            if capture_desc is not None
+            else punica is not None and not is_dummy and punica.has_active_lora()
+        )
         dp_tokens = None
         if self.vllm_config.parallel_config.data_parallel_size > 1:
-            needs_replay_batch, dp_tokens = self._agree_across_dp(
-                needs_replay_batch, num_padded
+            needs_replay_batch, dp_tokens, has_lora = self._agree_across_dp(
+                needs_replay_batch, num_padded, has_lora
             )
         if not needs_replay_batch:
             return
 
+        lora_case = punica.max_loras + 1 if has_lora and punica is not None else 0
         cudagraphs, run_graph = self.replay_cudagraphs, None
         cg_mode = CUDAGraphMode.NONE
         if cudagraphs is not None:
             # Every rank runs the graph that fits the largest rank's batch.
             dp_max_tokens = num_padded if dp_tokens is None else int(dp_tokens.max())
-            desc = capture_desc or cudagraphs.dispatch(num_reqs, dp_max_tokens, None, 0)
+            desc = capture_desc or cudagraphs.dispatch(
+                num_reqs, dp_max_tokens, None, lora_case
+            )
             if desc.cg_mode == CUDAGraphMode.PIECEWISE:
                 num_padded, cg_mode = desc.num_tokens, desc.cg_mode
                 run_graph = cudagraphs.run
@@ -676,15 +700,31 @@ class DeepseekV41ModelState(DefaultModelState):
             is_padding = self._kept_is_padding[:num_padded]
             is_padding[:num_real].fill_(False)
             is_padding[num_real:].fill_(True)
+        rows = self._kept_rows[:num_tokens]
+        lora_override = None
+        if punica is not None:
+            meta = self._replay_lora_meta
+            assert meta is not None
+            punica.prepare_replay_lora(
+                meta,
+                rows,
+                num_padded,
+                has_lora=has_lora,
+                dummy=capture_desc is not None or is_dummy,
+            )
+            lora_override = (punica, meta)
         layers.replay_batch = ReplayBatch(
-            self._kept_rows[:num_tokens],
+            rows,
             create_forward_context(
                 attn_metadata,
                 self.vllm_config,
                 dp_metadata=dp_metadata,
                 is_padding=is_padding,
                 cudagraph_runtime_mode=cg_mode,
-                batch_descriptor=BatchDescriptor(num_tokens=num_padded),
+                batch_descriptor=BatchDescriptor(
+                    num_tokens=num_padded, num_active_loras=lora_case
+                ),
+                lora_token_mapping_override=lora_override,
                 slot_mapping=build_slot_mappings_by_layer(
                     kept_slot_mappings, kv_cache_config
                 ),
@@ -798,19 +838,19 @@ class DeepseekV41ModelState(DefaultModelState):
         return kept_batch, kept_slot_mappings
 
     def _agree_across_dp(
-        self, needs_replay_batch: bool, num_tokens: int
-    ) -> tuple[bool, torch.Tensor | None]:
-        """Whether any rank needs a replay batch and, if so, each rank's token count."""
+        self, needs_replay_batch: bool, num_tokens: int, has_lora: bool
+    ) -> tuple[bool, torch.Tensor | None, bool]:
+        """Agree on replay, the replay row counts, and whether any rank has LoRA."""
         parallel_config = self.vllm_config.parallel_config
-        agreed = torch.zeros(2, parallel_config.data_parallel_size, dtype=torch.int32)
+        agreed = torch.zeros(3, parallel_config.data_parallel_size, dtype=torch.int32)
         agreed[:, parallel_config.data_parallel_rank] = torch.tensor(
-            [needs_replay_batch, num_tokens]
+            [needs_replay_batch, num_tokens, has_lora]
         )
         if not should_skip_dp_coordination():
             dist.all_reduce(agreed, group=get_dp_group().cpu_group)
         if not agreed[0].any():
-            return False, None
-        return True, agreed[1]
+            return False, None, False
+        return True, agreed[1], bool(agreed[2].any())
 
     def _init_replay_attn_groups(
         self,

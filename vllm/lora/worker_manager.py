@@ -17,6 +17,7 @@ from vllm.lora.model_manager import (
     create_lora_manager,
 )
 from vllm.lora.peft_helper import PEFTHelper
+from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 from vllm.lora.request import LoRARequest, _TensorLoRARequest
 from vllm.lora.utils import get_adapter_absolute_path
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -78,6 +79,10 @@ class WorkerLoRAManager:
         self._cached_dummy_lora = None
         yield
         self._cached_dummy_lora = False
+
+    @property
+    def language_punica_wrapper(self) -> PunicaWrapperBase:
+        return self._adapter_manager.language_punica_wrapper
 
     @property
     def is_enabled(self) -> bool:

@@ -471,6 +471,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
+        if self.lora_config is not None:
+            self.model_state.set_language_lora_wrapper(
+                self.lora_manager.language_punica_wrapper
+            )
         if self.pp_handler is not None:
             self.pp_handler.relay_positions = (
                 self.model_state.positions_depend_on_encoder

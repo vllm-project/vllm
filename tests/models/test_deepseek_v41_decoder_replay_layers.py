@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from vllm.config import CompilationConfig, CUDAGraphMode
+from vllm.config import CompilationConfig, CUDAGraphMode, LoRAConfig
 from vllm.config.kernel import FLASHINFER_MOE_EP_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed.parallel_state import GraphCaptureContext
 from vllm.forward_context import (
@@ -17,6 +17,9 @@ from vllm.forward_context import (
     get_forward_context,
     override_forward_context,
 )
+from vllm.lora.layers import LoRAMapping
+from vllm.lora.ops.triton_ops.lora_kernel_metadata import LoRAKernelMeta
+from vllm.lora.punica_wrapper.punica_gpu import PunicaWrapperGPU
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
@@ -24,6 +27,7 @@ from vllm.models.deepseek_v41.decoder_replay_layers import (
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu import cudagraph_utils
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -148,17 +152,19 @@ def test_piecewise_graphs_break_out_by_size():
 
 
 @pytest.mark.parametrize(
-    ("moe_backend", "ids_dtype"),
+    ("moe_backend", "ids_dtype", "with_lora"),
     [
-        ("auto", torch.int32),
-        *((b, torch.int64) for b in sorted(NATIVE_MEGA_MOE_BACKENDS)),
-        *((b, torch.int32) for b in sorted(FLASHINFER_MOE_EP_BACKENDS)),
+        ("auto", torch.int32, False),
+        ("auto", torch.int32, True),
+        *((b, torch.int64, False) for b in sorted(NATIVE_MEGA_MOE_BACKENDS)),
+        *((b, torch.int32, False) for b in sorted(FLASHINFER_MOE_EP_BACKENDS)),
     ],
     ids=str,
 )
-def test_replay_graph_matches_eager(monkeypatch, moe_backend, ids_dtype):
+def test_replay_graph_matches_eager(monkeypatch, moe_backend, ids_dtype, with_lora):
     """The replay graph of the next captured size pads and runs the rows. Input ids
     arrive as the model passes them: int32, cast to int64 for native MegaMoE only."""
+    current_platform.reset_global_graph_pool()
     monkeypatch.setattr(cudagraph_utils, "get_pp_group", MagicMock)
 
     @contextmanager
@@ -176,30 +182,91 @@ def test_replay_graph_matches_eager(monkeypatch, moe_backend, ids_dtype):
     cfg.use_cumem_cudagraph_pool = False
     cfg.scheduler_config = MagicMock(max_num_seqs=2, max_num_batched_tokens=64)
     cfg.cache_config.use_kda_recoverssm = False
-    cfg.model_config.hf_config = MagicMock(hc_mult=HC, hidden_size=HIDDEN)
-    cfg.model_config.dtype = torch.float32
+    width = 64 if with_lora else HIDDEN
+    cfg.model_config.hf_config = MagicMock(hc_mult=HC, hidden_size=width)
+    cfg.model_config.dtype = torch.bfloat16 if with_lora else torch.float32
     cfg.model_config.max_model_len = 64
     cfg.kernel_config.moe_backend = moe_backend
 
+    punica = None
+    meta = None
+    lora_case = 0
+    if with_lora:
+        config = LoRAConfig(max_loras=2, max_lora_rank=8)
+        punica = PunicaWrapperGPU(12, 3, DEVICE, lora_config=config)
+        meta = LoRAKernelMeta.make_fixed_slots(config.max_loras, 4, DEVICE)
+        lora_case = config.max_loras + 1
+        a = torch.zeros(2, 1, 8, width, dtype=torch.bfloat16, device=DEVICE)
+        b = a.new_zeros(2, 1, width, 8)
+        a[:, 0, 0, 0] = 1
+        b[:, 0, 0, 0] = b.new_tensor([2, 3])
+
     def run_layers(hidden, positions, ids, pre, post, mix, residual):
-        return residual + hidden[:, None] + positions[:, None, None], pre + ids[:, None]
+        delta = torch.zeros_like(hidden)
+        if punica is not None:
+            punica.add_lora_linear(delta, hidden, (a,), (b,), 1.0, (width,))
+        return (
+            residual + hidden[:, None] + positions[:, None, None] + delta[:, None],
+            pre + ids[:, None],
+        )
 
     layers = DecoderReplayLayers(4, run_layers, MagicMock(), set(), "swa")
-    manager = DecoderReplayCudaGraphManager(cfg, DEVICE, layers)
+    manager = DecoderReplayCudaGraphManager(cfg, DEVICE, layers, lora_case)
+
+    def context(desc, rows, *, dummy):
+        forward = _graph_context(desc.num_tokens)
+        forward.batch_descriptor = BatchDescriptor(
+            num_tokens=desc.num_tokens, num_active_loras=desc.num_active_loras
+        )
+        if punica is not None:
+            assert meta is not None
+            punica.prepare_replay_lora(
+                meta,
+                rows,
+                desc.num_tokens,
+                has_lora=desc.num_active_loras > 0,
+                dummy=dummy,
+            )
+            forward.lora_token_mapping_override = (punica, meta)
+        return forward
 
     def prepare(desc):
-        rows = torch.arange(desc.num_tokens)
-        layers.replay_batch = ReplayBatch(rows, _graph_context(desc.num_tokens))
+        rows = torch.arange(desc.num_tokens, device=DEVICE)
+        layers.replay_batch = ReplayBatch(rows, context(desc, rows, dummy=True))
 
     manager.capture_replay_graphs(prepare)
-    states = [
-        torch.randn(12, *b.shape[1:], device=DEVICE).to(b.dtype)
-        for b in manager.input_buffers
+    captured = {
+        key: entry.capture for key, entry in manager.breakable_cg_runner.entries.items()
+    }
+    assert captured.keys() == {
+        BatchDescriptor(num_tokens=4, num_active_loras=case) for case in {0, lora_case}
+    }
+    states = [buf.new_ones((12, *buf.shape[1:])) for buf in manager.input_buffers]
+    assert states[2].dtype == ids_dtype
+    states[1] = torch.arange(12, device=DEVICE)
+    states[2] = torch.arange(12, device=DEVICE, dtype=ids_dtype)
+    cases = [
+        ([11, 2, 7], (1,) * 4 + (2,) * 4 + (0,) * 4),
+        ([3, 8], (0,) * 4 + (1,) * 4 + (2,) * 4),
+        ([1, 6, 9], (0,) * 12),
+        ([0, 5, 10], (2,) * 4 + (0,) * 4 + (1,) * 4),
     ]
-    states[2] = torch.arange(12, device=DEVICE, dtype=ids_dtype)  # input_ids
-    rows = torch.tensor([11, 2, 7], device=DEVICE)
-    desc = manager.dispatch(2, 3, None, 0)
-    with override_forward_context(_graph_context(desc.num_tokens)):
-        actual = manager.run(rows, states)
-    for a, e in zip(actual, run_layers(*(t[rows] for t in states))):
-        torch.testing.assert_close(a, e, rtol=0, atol=0)
+    for row_indices, adapters in cases if with_lora else cases[:1]:
+        if punica is not None:
+            punica.update_metadata(
+                LoRAMapping(adapters, (0,)), [1, 2], max_loras=3, vocab_size=64
+            )
+        rows = torch.tensor(row_indices, device=DEVICE)
+        full = run_layers(*states)
+        case = lora_case if any(adapters) else 0
+        desc = manager.dispatch(2, rows.numel(), None, case)
+        assert desc.cg_mode == CUDAGraphMode.PIECEWISE
+        forward = context(desc, rows, dummy=False)
+        with override_forward_context(forward):
+            actual = manager.run(rows, states)
+        for a_out, expected in zip(actual, full):
+            torch.testing.assert_close(a_out, expected[rows], rtol=0, atol=0)
+
+    assert {
+        key: entry.capture for key, entry in manager.breakable_cg_runner.entries.items()
+    } == captured

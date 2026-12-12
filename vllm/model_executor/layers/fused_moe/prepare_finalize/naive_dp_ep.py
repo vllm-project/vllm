@@ -7,6 +7,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.distributed import get_ep_group
+from vllm.forward_context import get_lora_token_mapping_override
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
@@ -200,11 +201,15 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         lora_ctx = self._lora_context
         local_token_lora_mapping = None
         if lora_ctx is not None:
-            local_token_lora_mapping = (
-                lora_ctx.punica_wrapper.token_mapping_meta.token_lora_mapping[
-                    : a1.shape[0]
-                ]
-            )
+            lora_ctx.local_token_lora_mapping = None
+            replay_meta = get_lora_token_mapping_override(lora_ctx.punica_wrapper)
+            # Only replay's flag is agreed across DP. The ordinary flag is local.
+            if replay_meta is None or not replay_meta.no_lora_flag_cpu.item():
+                local_token_lora_mapping = (
+                    lora_ctx.punica_wrapper.token_mapping_meta.token_lora_mapping[
+                        : a1.shape[0]
+                    ]
+                )
 
         extra_tensors: list[torch.Tensor] | None = None
         if scales is not None:

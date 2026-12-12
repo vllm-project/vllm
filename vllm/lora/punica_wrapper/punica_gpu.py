@@ -10,12 +10,12 @@ from typing import Any, final
 
 import torch
 
+from vllm.forward_context import get_lora_token_mapping_override
 from vllm.lora.layers import LoRAMapping
 from vllm.lora.ops.torch_ops import lora_grouped_linear as lora_grouped_linear_torch
 from vllm.lora.utils import get_captured_lora_counts
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, triton
-from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 
 if HAS_TRITON:
@@ -30,6 +30,20 @@ if HAS_TRITON:
 from vllm import _custom_ops as ops
 
 from .punica_base import PunicaWrapperBase
+
+
+def _active_slots(
+    adapter_ids: tuple[int, ...], lora_index_to_id: list[int | None]
+) -> list[int]:
+    requested = set(adapter_ids)
+    slots = [
+        slot
+        for slot, adapter_id in enumerate(lora_index_to_id)
+        if adapter_id in requested
+    ]
+    if any(adapter_id <= 0 for adapter_id in requested):
+        slots.insert(0, -1)
+    return slots
 
 
 @final
@@ -56,7 +70,7 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             self.max_loras, self.lora_config.specialize_active_lora
         )
 
-        self.token_mapping_meta = LoRAKernelMeta.make(
+        self.full_token_mapping_meta = LoRAKernelMeta.make(
             self.max_loras,
             max_num_batched_tokens,
             device=device,
@@ -89,11 +103,36 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         self.is_prefill = mapping.is_prefill
         self._update_base_metadata(mapping, lora_index_to_id, max_loras)
 
-        # TODO avoid gpu<->cpu sync here
-        with gpu_sync_allowed():
-            # Prepare cuda kernel metadata tensors
-            self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
-            self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
+        self.full_token_mapping_meta.prepare_tensors(
+            self.token_lora_indices,
+            active_slots=_active_slots(mapping.index_mapping, lora_index_to_id),
+        )
+        self.prompt_mapping_meta.prepare_tensors(
+            self.sampler_indices,
+            active_slots=_active_slots(mapping.prompt_mapping, lora_index_to_id),
+        )
+
+    @property
+    def token_mapping_meta(self) -> "LoRAKernelMeta":
+        return get_lora_token_mapping_override(self) or self.full_token_mapping_meta
+
+    def has_active_lora(self) -> bool:
+        return not self.full_token_mapping_meta.no_lora_flag_cpu.item()
+
+    def prepare_replay_lora(
+        self,
+        meta: "LoRAKernelMeta",
+        rows: torch.Tensor,
+        num_tokens: int,
+        *,
+        has_lora: bool,
+        dummy: bool,
+    ) -> None:
+        meta.no_lora_flag_cpu.fill_(not has_lora)
+        mapping = self.full_token_mapping_meta.token_lora_mapping
+        meta.prepare_replay(
+            mapping if has_lora and not dummy else None, rows, num_tokens
+        )
 
     def add_shrink(
         self,
@@ -290,7 +329,11 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             and x.dtype == lora_a_stacked.dtype == lora_b_stacked.dtype == y.dtype
         ):
             lora_grouped_linear_torch(
-                y, x, lora_a_stacked, lora_b_stacked, self.token_lora_indices
+                y,
+                x,
+                lora_a_stacked,
+                lora_b_stacked,
+                self.token_mapping_meta.token_lora_mapping,
             )
             return
 
@@ -584,6 +627,10 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         torch.Tensor | None,
         torch.Tensor | None,
     ]:
+        _, _, no_lora, _ = self._moe_meta_args(num_tokens, token_lora_mapping)
+        if no_lora:
+            return None, None, None, None
+
         import functools
 
         from vllm.lora.layers.utils import try_get_optimal_moe_lora_config
@@ -715,6 +762,10 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         use_tuned_config: bool,
         add_inputs: bool = True,
     ) -> None:
+        _, _, no_lora, _ = self._moe_meta_args(num_tokens, token_lora_mapping)
+        if no_lora:
+            return
+
         import functools
 
         from vllm.lora.layers.utils import try_get_optimal_moe_lora_config
