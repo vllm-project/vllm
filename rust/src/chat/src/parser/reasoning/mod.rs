@@ -13,6 +13,7 @@ pub use vllm_parser::reasoning::{
     MiniMaxM2ReasoningParser, MiniMaxM3ReasoningParser, MistralReasoningParser,
     NemotronV3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta, ReasoningError,
     ReasoningParser, SeedOssReasoningParser, Step3ReasoningParser, Step3p5ReasoningParser,
+    ZayaReasoningParser,
 };
 use vllm_tokenizer::DynTokenizer;
 
@@ -41,6 +42,7 @@ pub mod names {
     pub const STEP3: &str = "step3";
     pub const STEP3P5: &str = "step3p5";
     pub const STEP5: &str = "step5";
+    pub const ZAYA: &str = "zaya";
 }
 
 /// Constructor of one registered reasoning parser implementation, as a registry
@@ -76,7 +78,8 @@ pub(crate) fn register_builtin(registry: &mut ReasoningParserRegistry) {
         .register(names::SEED_OSS, SeedOssReasoningParser::create)
         .register(names::STEP3, Step3ReasoningParser::create)
         .register(names::STEP3P5, Step3p5ReasoningParser::create)
-        .register(names::STEP5, DeepSeekV3ReasoningParser::create);
+        .register(names::STEP5, DeepSeekV3ReasoningParser::create)
+        .register(names::ZAYA, ZayaReasoningParser::create);
 
     registry
         .auto_by_model_id("deepseek-r1", names::DEEPSEEK_R1)
@@ -112,7 +115,8 @@ pub(crate) fn register_builtin(registry: &mut ReasoningParserRegistry) {
         .auto_by_model_id("cohere", names::COHERE_CMD)
         .auto_by_model_id("command", names::COHERE_CMD)
         .auto_by_model_id("nano", names::NEMOTRON_V3)
-        .auto_by_model_id("nemotron", names::NEMOTRON_V3);
+        .auto_by_model_id("nemotron", names::NEMOTRON_V3)
+        .auto_by_model_id("zaya", names::ZAYA);
 }
 
 impl ReasoningParserRegistry {

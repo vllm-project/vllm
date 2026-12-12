@@ -1,0 +1,62 @@
+{
+  "model_id": "Zyphra/ZAYA1-8B",
+  "vocab_size": 262272,
+  "all_stop_token_ids": [106],
+  "grammars": [
+    {
+      "grammar": {
+        "format": {
+          "type": "sequence",
+          "elements": [
+            {
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think>",
+                    "<zyphra_tool_call>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think>"
+                },
+                {
+                  "type": "const_string",
+                  "value": "\n\n"
+                }
+              ]
+            },
+            {
+              "type": "json_schema",
+              "json_schema": {
+                "type": "object",
+                "properties": {
+                  "answer": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "answer"
+                ]
+              },
+              "style": "json",
+              "any_order": false,
+              "max_whitespace_cnt": null,
+              "excludes": []
+            }
+          ]
+        },
+        "coverage": "from_token_zero"
+      },
+      "generations": {
+        "none_schema": {
+          "completion": "Need call the weather and add tools.\n</think>\n\n{\"answer\":\"sunny\"}",
+          "generation_token_ids": [30134, 2246, 506, 7606, 532, 1138, 6436, 236761, 107, 262146, 108, 14937, 14433, 12375, 185060, 25938, 106]
+        }
+      }
+    }
+  ]
+}

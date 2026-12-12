@@ -14,6 +14,7 @@ pub use vllm_parser::tool::{
     HermesToolParser, Internlm2ToolParser, KimiK2ToolParser, Llama3JsonToolParser, MiMoToolParser,
     MinimaxM2ToolParser, MinimaxM3ToolParser, MistralToolParser, Qwen3CoderToolParser,
     Qwen3JsonToolParser, SeedOssToolParser, Step5ToolParser, ToolParser, ToolParserError,
+    ZayaToolParser,
 };
 
 use crate::parser::registered;
@@ -50,6 +51,9 @@ pub mod names {
     pub const QWEN4: &str = "qwen4";
     pub const SEED_OSS: &str = "seed_oss";
     pub const STEP5: &str = "step5";
+    pub const ZAYA: &str = "zaya";
+    // An alias of `zaya`, the name the ZAYA1 model cards use.
+    pub const ZAYA_XML: &str = "zaya_xml";
 }
 
 /// Constructor of one registered tool parser implementation, as a registry
@@ -86,7 +90,9 @@ pub(crate) fn register_builtin(registry: &mut ToolParserRegistry) {
         .register(names::QWEN4, Qwen3CoderToolParser::create)
         .register(names::QWEN3_JSON, Qwen3JsonToolParser::create)
         .register(names::STEP5, Step5ToolParser::create)
-        .register(names::SEED_OSS, SeedOssToolParser::create);
+        .register(names::SEED_OSS, SeedOssToolParser::create)
+        .register(names::ZAYA, ZayaToolParser::create)
+        .register(names::ZAYA_XML, ZayaToolParser::create);
 
     registry
         .auto_by_model_id("mistral-", names::MISTRAL)
@@ -129,7 +135,8 @@ pub(crate) fn register_builtin(registry: &mut ToolParserRegistry) {
         .auto_by_model_id("step-5", names::STEP5)
         .auto_by_model_id("step5", names::STEP5)
         .auto_by_model_id("seed-oss", names::SEED_OSS)
-        .auto_by_model_id("seedoss", names::SEED_OSS);
+        .auto_by_model_id("seedoss", names::SEED_OSS)
+        .auto_by_model_id("zaya", names::ZAYA);
 }
 
 impl ToolParserRegistry {

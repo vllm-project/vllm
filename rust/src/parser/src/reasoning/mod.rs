@@ -33,6 +33,7 @@ mod mistral;
 mod qwen3;
 mod seed_oss;
 mod step3p5;
+mod zaya;
 
 use auto_impl::auto_impl;
 use thiserror::Error;
@@ -59,6 +60,7 @@ pub use self::mistral::MistralReasoningParser;
 pub use self::qwen3::Qwen3ReasoningParser;
 pub use self::seed_oss::SeedOssReasoningParser;
 pub use self::step3p5::Step3p5ReasoningParser;
+pub use self::zaya::ZayaReasoningParser;
 
 /// Nemotron V3 and Step3p5 frame all three reasoning boundaries with one newline.
 pub type NemotronV3ReasoningParser = Step3p5ReasoningParser;

@@ -12,6 +12,7 @@ const SEED_OSS_CONFIG: QwenCoderConfig = QwenCoderConfig {
     first_tool_call_framing: "\n\n",
     next_tool_call_framing: "\n",
     tool_call_end: "</seed:tool_call>",
+    consume_trailing_framing: false,
     trim_parameter_newlines: true,
     structural_tag_builder: None,
 };
