@@ -11,6 +11,10 @@ import pytest
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.kernels.linear import MPLinearLayerConfig
+from vllm.model_executor.kernels.linear.mixed_precision import (
+    CutlassW4A8LinearKernel,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     convert_packed_uint4b8_to_signed_int4_inplace,
     pack_cols,
@@ -36,7 +40,7 @@ IS_SUPPORTED_BY_GPU = (
 )
 
 MNK_SHAPES = [
-    (1, 128, 128),
+    (1, 128, 256),
     (1, 512, 1024),
     (1, 4096, 4096),
     (1, 8192, 28672),
@@ -326,3 +330,64 @@ def test_convert_packed_uint4b8_to_signed_int4_inplace(shape):
 
     assert torch.equal(ref, out)
     assert not torch.equal(ref, t)
+
+
+@pytest.mark.skipif(
+    not IS_SUPPORTED_BY_GPU, reason="CUTLASS W4A8 is not supported on this GPU type."
+)
+@pytest.mark.parametrize(
+    "part_shape",
+    [(3200, 5120), (2176, 5120)],
+    ids=["k-3200", "k-2176"],
+)
+def test_cutlass_w4a8_rejects_k_not_divisible_by_256(part_shape):
+    """K % 256 == 128 shards read out of bounds in the weight shuffle."""
+    config = MPLinearLayerConfig(
+        full_weight_shape=part_shape,
+        partition_weight_shape=part_shape,
+        act_type=torch.float8_e4m3fn,
+        weight_type=scalar_types.int4,
+        group_size=128,
+        zero_points=False,
+        out_type=torch.bfloat16,
+    )
+    can_impl, reason = CutlassW4A8LinearKernel.can_implement(config)
+    assert not can_impl
+    assert reason is not None
+    assert "divisible by 256" in reason
+
+
+@pytest.mark.skipif(
+    not IS_SUPPORTED_BY_GPU, reason="CUTLASS W4A8 is not supported on this GPU type."
+)
+def test_cutlass_w4a8_accepts_k_divisible_by_256():
+    config = MPLinearLayerConfig(
+        full_weight_shape=(4096, 4096),
+        partition_weight_shape=(4096, 4096),
+        act_type=torch.float8_e4m3fn,
+        weight_type=scalar_types.int4,
+        group_size=128,
+        zero_points=False,
+        out_type=torch.bfloat16,
+    )
+    can_impl, _ = CutlassW4A8LinearKernel.can_implement(config)
+    assert can_impl
+
+
+@pytest.mark.skipif(
+    not IS_SUPPORTED_BY_GPU, reason="CUTLASS W4A8 is not supported on this GPU type."
+)
+@pytest.mark.parametrize(
+    "shape,expected_msg",
+    [
+        ((16, 128), "logical k must be divisible by 256"),
+        ((32, 8), "n must be divisible by 16"),
+    ],
+    ids=["k-128", "n-8"],
+)
+def test_cutlass_encode_and_reorder_int4b_rejects_misaligned(shape, expected_msg):
+    """The C++ guard must reject shapes the shuffle cannot handle."""
+    with pytest.raises(RuntimeError, match=expected_msg):
+        ops.cutlass_encode_and_reorder_int4b(
+            torch.zeros(shape, dtype=torch.int32, device="cuda")
+        )
