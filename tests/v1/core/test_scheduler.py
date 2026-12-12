@@ -1728,6 +1728,39 @@ def test_cache_aware_admission_skipped_below_threshold():
     assert [r.req_id for r in output.scheduled_new_reqs] == ["cold", "warm"]
 
 
+def test_cache_aware_admission_waits_for_a_running_slot():
+    """With every running slot taken nothing can leave the waiting queue, so
+    the queue is left in arrival order (and the prefix cache unprobed) until
+    the step that can admit.
+    """
+    scheduler, warm, cold = _setup_cache_aware(
+        cache_aware_admission_window=4, max_num_seqs=1
+    )
+    holder = create_requests(num_requests=3, num_tokens=48, req_ids=["a", "b", "h"])[2]
+    scheduler.add_request(holder)
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["h"]
+
+    scheduler.add_request(cold)
+    scheduler.add_request(warm)
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=["h"],
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    scheduler.schedule()
+    assert [r.request_id for r in scheduler.waiting] == ["cold", "warm"]
+
+    scheduler.finish_requests("h", RequestStatus.FINISHED_ABORTED)
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["warm"]
+
+
 def test_cache_aware_admission_is_safe_on_a_mamba_spec():
     """The probe must not assume full attention.
 
