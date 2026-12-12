@@ -101,7 +101,7 @@ struct cutlass_3x_gemm_sm90_fp8 {
 
 template <typename InType, typename OutType, bool EnableBias>
 struct sm90_fp8_config_default {
-  // M in (128, inf)
+  // Every M above 128 that the configs below do not take
   static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
   using KernelSchedule =
       cutlass::gemm::KernelTmaWarpSpecializedPingpongFP8FastAccum;
@@ -129,6 +129,45 @@ struct sm90_fp8_config_M8192_K6144 {
   using TileShape = Shape<_256, _128, _128>;
   using ClusterShape = Shape<_2, _1, _1>;
 
+  using Cutlass3xGemm = conditional_t<
+      EnableBias,
+      cutlass_3x_gemm_sm90_fp8<InType, OutType, c3x::ScaledEpilogueBias,
+                               TileShape, ClusterShape, KernelSchedule,
+                               EpilogueSchedule>,
+      cutlass_3x_gemm_sm90_fp8<InType, OutType, c3x::ScaledEpilogue, TileShape,
+                               ClusterShape, KernelSchedule, EpilogueSchedule>>;
+};
+
+template <typename InType, typename OutType, bool EnableBias>
+struct sm90_fp8_config_M960 {
+  // M in (128, 960] with 1 to 192 rows in the last block of 256 rows.
+  // The default config pads M to a multiple of 256 (128-row tiles in a 2x1
+  // cluster); 64-row tiles without a cluster pad it to a multiple of 64.
+  static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
+  using KernelSchedule =
+      cutlass::gemm::KernelTmaWarpSpecializedPingpongFP8FastAccum;
+  using EpilogueSchedule = typename cutlass::epilogue::TmaWarpSpecialized;
+  using TileShape = Shape<_64, _256, _128>;
+  using ClusterShape = Shape<_1, _1, _1>;
+  using Cutlass3xGemm = conditional_t<
+      EnableBias,
+      cutlass_3x_gemm_sm90_fp8<InType, OutType, c3x::ScaledEpilogueBias,
+                               TileShape, ClusterShape, KernelSchedule,
+                               EpilogueSchedule>,
+      cutlass_3x_gemm_sm90_fp8<InType, OutType, c3x::ScaledEpilogue, TileShape,
+                               ClusterShape, KernelSchedule, EpilogueSchedule>>;
+};
+
+template <typename InType, typename OutType, bool EnableBias>
+struct sm90_fp8_config_M192_N5120 {
+  // M in (128, 192], N in [1, 5120]
+  // Narrower tiles give a narrow N enough CTAs to keep the SMs busy.
+  static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
+  using KernelSchedule =
+      cutlass::gemm::KernelTmaWarpSpecializedPingpongFP8FastAccum;
+  using EpilogueSchedule = typename cutlass::epilogue::TmaWarpSpecialized;
+  using TileShape = Shape<_64, _128, _128>;
+  using ClusterShape = Shape<_1, _1, _1>;
   using Cutlass3xGemm = conditional_t<
       EnableBias,
       cutlass_3x_gemm_sm90_fp8<InType, OutType, c3x::ScaledEpilogueBias,
@@ -301,6 +340,11 @@ inline void cutlass_gemm_sm90_fp8_dispatch(
                                            EnableBias>::Cutlass3xGemm;
   using Cutlass3xGemmM128 =
       typename sm90_fp8_config_M128<InType, OutType, EnableBias>::Cutlass3xGemm;
+  using Cutlass3xGemmM192_N5120 =
+      typename sm90_fp8_config_M192_N5120<InType, OutType,
+                                          EnableBias>::Cutlass3xGemm;
+  using Cutlass3xGemmM960 =
+      typename sm90_fp8_config_M960<InType, OutType, EnableBias>::Cutlass3xGemm;
 
   using Cutlass3xGemmM64_N1280 =
       typename sm90_fp8_config_M64_N1280<InType, OutType,
@@ -339,11 +383,19 @@ inline void cutlass_gemm_sm90_fp8_dispatch(
     // m in (64, 128]
     return cutlass_gemm_caller_sm90_fp8<Cutlass3xGemmM128>(
         out, a, b, a_scales, b_scales, std::forward<EpilogueArgs>(args)...);
+  } else if (m <= 192 && n <= 5120) {
+    // m in (128, 192], n in [1, 5120]
+    return cutlass_gemm_caller_sm90_fp8<Cutlass3xGemmM192_N5120>(
+        out, a, b, a_scales, b_scales, std::forward<EpilogueArgs>(args)...);
+  } else if (m <= 960 && (m - 1) % 256 < 192 && (m <= 768 || n >= 4096)) {
+    // m in (128, 192], (256, 448], (512, 704] and (768, 960].
+    // In (768, 960] the default config is faster for n < 4096.
+    return cutlass_gemm_caller_sm90_fp8<Cutlass3xGemmM960>(
+        out, a, b, a_scales, b_scales, std::forward<EpilogueArgs>(args)...);
   } else if (m >= 8192 && k >= 6144) {
     return cutlass_gemm_caller_sm90_fp8<Cutlass3xGemmM8192_K6144>(
         out, a, b, a_scales, b_scales, std::forward<EpilogueArgs>(args)...);
   } else {
-    // m in (128, inf)
     return cutlass_gemm_caller_sm90_fp8<Cutlass3xGemmDefault>(
         out, a, b, a_scales, b_scales, std::forward<EpilogueArgs>(args)...);
   }
