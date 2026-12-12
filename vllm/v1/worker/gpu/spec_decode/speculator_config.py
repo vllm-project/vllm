@@ -11,10 +11,14 @@ they're used in every process. Custom speculators are registered with
 `register_speculative_method`.
 """
 
+import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, final, get_args
 
+from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
+
+logger = init_logger(__name__)
 
 # vllm.config imports this module, so it imports vllm.config lazily.
 if TYPE_CHECKING:
@@ -224,6 +228,50 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             return draft
         raise ValueError(
             "num_speculative_tokens was provided but without speculative model."
+        )
+
+    @classmethod
+    def apply_options(cls, spec: "SpeculativeConfig") -> None:
+        """Read ``draft_temperature_scale`` from the drafter's spec config.
+
+        A checkpoint may ship a calibrated scale for its draft distribution.
+        The CLI wins whenever it sets the scale explicitly; otherwise the
+        checkpoint default is applied here and selects probabilistic drafting
+        for a positive scale.
+        """
+        if spec.draft_temperature_scale is not None or spec.draft_model_config is None:
+            return
+        speculators_config = (
+            spec.draft_model_config.hf_config.to_dict().get("speculators_config") or {}
+        )
+        if not isinstance(speculators_config, dict):
+            speculators_config = speculators_config.model_dump()
+        scale = speculators_config.get("draft_temperature_scale")
+        if scale is None:
+            return
+        scale = float(scale)
+        if not math.isfinite(scale) or scale < 0:
+            raise ValueError(
+                "draft_temperature_scale in the drafter config must be a finite "
+                f"non-negative number, got {scale!r}"
+            )
+        spec.draft_temperature_scale = scale
+        explicit = getattr(spec, "__pydantic_fields_set__", set())
+        if scale == 0:
+            if "draft_sample_method" not in explicit:
+                spec.draft_sample_method = "greedy"
+        else:
+            if (
+                "draft_sample_method" in explicit
+                and spec.draft_sample_method != "probabilistic"
+            ):
+                raise ValueError(
+                    "A positive draft_temperature_scale from the drafter config "
+                    "requires draft_sample_method='probabilistic'."
+                )
+            spec.draft_sample_method = "probabilistic"
+        logger.info(
+            "Using draft_temperature_scale=%s from the drafter config", scale
         )
 
     @classmethod

@@ -5605,6 +5605,41 @@ def test_positive_draft_temperature_scale_requires_probabilistic_sampling():
         SpeculativeConfig(method="draft_model", draft_temperature_scale=0.5)
 
 
+def _set_drafter_temperature_scale(path: Path, scale: float) -> None:
+    config_path = path / "config.json"
+    config = json.loads(config_path.read_text())
+    config.setdefault("speculators_config", {})["draft_temperature_scale"] = scale
+    config_path.write_text(json.dumps(config))
+
+
+@pytest.mark.skip_global_cleanup
+def test_draft_temperature_scale_from_drafter_config(draft_temperature_config, tmp_path):
+    _set_drafter_temperature_scale(tmp_path, 0.5)
+    config = draft_temperature_config()
+    assert config.draft_temperature_scale == 0.5
+    assert config.draft_sample_method == "probabilistic"
+
+
+@pytest.mark.skip_global_cleanup
+def test_cli_draft_temperature_scale_overrides_drafter_config(
+    draft_temperature_config, tmp_path
+):
+    _set_drafter_temperature_scale(tmp_path, 0.5)
+    config = draft_temperature_config(
+        draft_sample_method="probabilistic", draft_temperature_scale=0.8
+    )
+    assert config.draft_temperature_scale == 0.8
+
+
+@pytest.mark.skip_global_cleanup
+def test_drafter_temperature_scale_rejects_explicit_greedy(
+    draft_temperature_config, tmp_path
+):
+    _set_drafter_temperature_scale(tmp_path, 0.5)
+    with pytest.raises(ValueError, match="positive draft_temperature_scale"):
+        draft_temperature_config(draft_sample_method="greedy")
+
+
 @pytest.mark.parametrize("method", ["ngram", "suffix"])
 @pytest.mark.skip_global_cleanup
 def test_draft_temperature_scale_requires_a_draft_model(method):

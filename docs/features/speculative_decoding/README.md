@@ -284,6 +284,10 @@ produce draft temperatures of `0.375` and `0.5`, respectively. Requests with
 different target temperatures can share a batch, and a greedy target (`T=0`)
 always gets greedy drafts.
 
+A drafter checkpoint may also ship `draft_temperature_scale` in its
+`config.json`. When the option is omitted from the speculative config, vLLM
+uses that checkpoint value; an explicit CLI value takes precedence.
+
 After scaling, positive draft temperatures are clamped to at least `0.01`,
 matching regular temperature handling. A zero target temperature or scale still
 selects greedy drafting.
