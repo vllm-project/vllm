@@ -1565,15 +1565,23 @@ class Scheduler(SchedulerInterface):
                     )
 
                 reserved_blocks = 0
+                # Parked loads whose exclusive blocks this prefix hit will
+                # share. Usually empty.
+                shared_extra = self._extra_reservation_for_prefix_share(
+                    new_computed_blocks
+                )
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations)
                     # plus its own spec decode step blocks, to avoid deadlock and
-                    # predictable preemptions.
+                    # predictable preemptions. Also keep blocks a prefix hit
+                    # will stop a parked load from recycling: sharing raises
+                    # `ref_cnt` only once this allocation touches them.
                     reserved_blocks = (
                         self._inflight_prefill_reserved_blocks()
                         + self._spec_decode_step_blocks
+                        + sum(shared_extra.values())
                     )
 
                 # Replayed tokens are already counted in the adopted hit; a
@@ -1607,6 +1615,15 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
                     break
+
+                # The prefix hit adopted above raised ref_cnt on blocks these
+                # parked loads were counting as recyclable. Refresh only them:
+                # a pass over every parked load per admission is quadratic in
+                # a burst.
+                for shared_request_id in shared_extra:
+                    shared_request = self.requests.get(shared_request_id)
+                    if shared_request in self._parked_reservations:
+                        self._reserve_parked(shared_request)
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -3983,8 +4000,13 @@ class Scheduler(SchedulerInterface):
         )
 
     def _reserve_parked(self, request: Request) -> None:
-        """Cache a parked async KV load's reservation. Set when parked and refreshed
-        at promotion, the only points where the load's held blocks change."""
+        """Cache a parked async KV load's reservation.
+
+        Set when the load is parked, refreshed when a later admission shares
+        one of its exclusive blocks (`ref_cnt` rises without a block-table
+        change), and refreshed again at promotion. A sharer releasing a block
+        only lowers the estimate, so in between the cache is an upper bound.
+        """
         if self.kv_cache_config.hisparse_host_num_blocks is not None:
             # HiSparse's depends on free host blocks, so it is summed on demand.
             self._inflight_prefills.add(request)
@@ -3993,6 +4015,20 @@ class Scheduler(SchedulerInterface):
         cached = self._parked_reservations.get(request, 0)
         self._parked_reserved_blocks += blocks - cached
         self._parked_reservations[request] = blocks
+
+    def _extra_reservation_for_prefix_share(
+        self, new_computed_blocks
+    ) -> dict[str, int]:
+        """Per parked load, blocks to add to its reservation before this
+        prefix hit lands."""
+        if not self._parked_reservations and not self._inflight_prefills:
+            return {}
+        # Lazy: the coordinator reads the ids only if the hit can share a block.
+        parked = itertools.chain(self._parked_reservations, self._inflight_prefills)
+        return self.kv_cache_manager.coordinator.extra_reservation_for_shared_blocks(
+            (request.request_id for request in parked),
+            new_computed_blocks.blocks,
+        )
 
     def _unreserve_parked(self, request: Request) -> None:
         self._parked_reserved_blocks -= self._parked_reservations.pop(request, 0)
