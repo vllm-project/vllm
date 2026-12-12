@@ -3510,13 +3510,13 @@ def test_top_k_per_row_prefill_canonical_and_repeatable(
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
-@pytest.mark.parametrize("num_cols,top_k", [(4096, 512), (16384, 2048)])
+@pytest.mark.parametrize("num_cols,top_k", [(4096, 512), (16384, 2048), (262144, 2048)])
 @pytest.mark.parametrize("ties", [False, True])
 @torch.inference_mode()
 def test_top_k_per_row_decode_canonical_and_repeatable(
     num_cols: int, top_k: int, ties: bool
 ) -> None:
-    """Same contract for single-block decode rows."""
+    """Same contract for decode rows, including the split path (>= 200K)."""
     set_random_seed(0)
     batch_size = 32
     logits = torch.randn(batch_size, num_cols, device="cuda", dtype=torch.float32)

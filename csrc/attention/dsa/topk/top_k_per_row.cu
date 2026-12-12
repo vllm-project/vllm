@@ -349,18 +349,21 @@ static inline __device__ uint32_t rankKey(float x) {
   return (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
 }
 
-// Deterministic final pass for single-block rows. The histogram steps only
+// Deterministic final pass (CUDA kernels). The histogram steps only
 // locate the k-th key; this finds it exactly, then emits every element above
 // it plus the lowest-index elements tied with it, in ascending index order:
 // output slots come from a block prefix sum in index order, not from atomics,
 // so the result depends only on the logits.
 template <int kNumThreadsPerBlock, int kNumFinalItems, bool useRadixSort,
-          typename SmemFinalType>
-static __device__ void emitOrdered(
-    const float* logits, int rowStart, int rowEnd, int* outIndices, int stride1,
-    int topK, uint32_t logitPattern, int thresholdBinIdx, bool reachedStep3,
-    SmemFinalType& smemFinal, int* smemFoundTopKValues, int* smemFinalDstIdx,
-    uint32_t* smemKthKey, int* smemTiesTaken, int* smemEmitted) {
+          bool multipleBlocksPerRow, bool mergeBlocks, typename SmemFinalType>
+static __device__ void emitOrdered(const int* indices, const float* logits,
+                                   int rowStart, int rowEnd, int* outIndices,
+                                   float* outLogits, int stride1, int topK,
+                                   uint32_t logitPattern, int thresholdBinIdx,
+                                   bool reachedStep3, SmemFinalType& smemFinal,
+                                   int* smemFoundTopKValues,
+                                   int* smemFinalDstIdx, uint32_t* smemKthKey,
+                                   int* smemTiesTaken, int* smemEmitted) {
   const int found = smemFoundTopKValues[0];
   if (reachedStep3) {
     // Step 3 resolved all 32 bits: the threshold bin is the k-th key.
@@ -437,28 +440,63 @@ static __device__ void emitOrdered(
   const int ties = smemTiesTaken[0];
   const int rowLen = rowEnd - rowStart;
 
-  // Four contiguous columns per thread per step; one prefix sum per step
+  // Eight contiguous columns per thread per step; one prefix sum per step
   // gives every selected column its output slot in index order.
-  constexpr int kPer = 4;
+  constexpr int kPer = 8;
+  const float* rowLogits = logits + static_cast<int64_t>(rowStart) * stride1;
+  auto load = [&](int j) {
+    return stride1 == 1 ? rowLogits[j]
+                        : rowLogits[static_cast<int64_t>(j) * stride1];
+  };
+  const bool vectorized =
+      stride1 == 1 && (reinterpret_cast<uintptr_t>(rowLogits) & 15) == 0;
+  // A split block emits absolute columns with their logits; the merge emits
+  // the candidates' original columns. Split blocks cover contiguous chunks in
+  // order, so candidate positions in the merge follow column order too.
+  auto emit = [&](int slot, int j) {
+    if constexpr (mergeBlocks) {
+      outIndices[slot] = indices[j];
+    } else if constexpr (multipleBlocksPerRow) {
+      outIndices[slot] = rowStart + j;
+      outLogits[slot] = load(j);  // cached: read just above
+    } else {
+      outIndices[slot] = j;
+    }
+  };
   using Scan = cub::BlockScan<int, kNumThreadsPerBlock>;
   auto& scanStorage =
       *reinterpret_cast<typename Scan::TempStorage*>(&smemFinal);
+  // Running totals: the scan's block aggregate is known to every thread.
+  int aboveDone = 0;  // columns above the k-th key
+  int tiesSeen = 0;   // columns equal to it
   for (int base = 0; base < rowLen; base += kNumThreadsPerBlock * kPer) {
-    const int aboveDone = smemEmitted[0];
-    const int tiesSeen = smemEmitted[1];
     if (aboveDone + min(tiesSeen, ties) >= topK) break;
     const int j0 = base + threadIdx.x * kPer;
-    uint32_t keys[kPer];
+    float v[kPer];
+    if (vectorized && j0 + kPer <= rowLen) {
+      const float4 lo = *reinterpret_cast<const float4*>(rowLogits + j0);
+      const float4 hi = *reinterpret_cast<const float4*>(rowLogits + j0 + 4);
+      v[0] = lo.x, v[1] = lo.y, v[2] = lo.z, v[3] = lo.w;
+      v[4] = hi.x, v[5] = hi.y, v[6] = hi.z, v[7] = hi.w;
+    } else {
+#pragma unroll
+      for (int e = 0; e < kPer; ++e)
+        v[e] = j0 + e < rowLen ? load(j0 + e) : 0.f;
+    }
+    // 2 bits per column: 1 above the k-th key, 2 equal to it.
+    int cls = 0;
     int counts = 0;  // above in the low 16 bits, ties in the high 16 bits
 #pragma unroll
     for (int e = 0; e < kPer; ++e) {
-      const int j = j0 + e;
-      keys[e] = 0xffffffffu;
-      if (j < rowLen) {
-        const float logit = stride1 == 1 ? logits[rowStart + j]
-                                         : logits[(rowStart + j) * stride1];
-        keys[e] = rankKey(logit);
-        counts += keys[e] < kth ? 1 : keys[e] == kth ? (1 << 16) : 0;
+      if (j0 + e < rowLen) {
+        const uint32_t key = rankKey(v[e]);
+        if (key < kth) {
+          cls |= 1 << (2 * e);
+          counts += 1;
+        } else if (key == kth) {
+          cls |= 2 << (2 * e);
+          counts += 1 << 16;
+        }
       }
     }
     int offset, total;
@@ -467,27 +505,26 @@ static __device__ void emitOrdered(
     int tie = tiesSeen + (offset >> 16);
 #pragma unroll
     for (int e = 0; e < kPer; ++e) {
-      if (keys[e] < kth) {
+      const int k = (cls >> (2 * e)) & 3;
+      if (k == 1) {
         const int slot = above + min(tie, ties);
-        if (slot < topK) outIndices[slot] = j0 + e;
+        if (slot < topK) emit(slot, j0 + e);
         ++above;
-      } else if (keys[e] == kth) {
-        if (tie < ties && above + tie < topK) outIndices[above + tie] = j0 + e;
+      } else if (k == 2) {
+        if (tie < ties && above + tie < topK) emit(above + tie, j0 + e);
         ++tie;
       }
     }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      smemEmitted[0] = aboveDone + (total & 0xffff);
-      smemEmitted[1] = tiesSeen + (total >> 16);
-    }
-    __syncthreads();
+    aboveDone += total & 0xffff;
+    tiesSeen += total >> 16;
+    __syncthreads();  // before the scan storage is reused
   }
   // Every slot is written. Only rows with sign-set NaN logits can come up
   // short: step 0 ranks them through FP16, which drops a NaN's sign.
-  const int emitted = smemEmitted[0] + min(smemEmitted[1], ties);
+  const int emitted = aboveDone + min(tiesSeen, ties);
   for (int i = emitted + threadIdx.x; i < topK; i += kNumThreadsPerBlock) {
     outIndices[i] = -1;
+    if constexpr (multipleBlocksPerRow) outLogits[i] = -FLT_MAX;
   }
 }
 
@@ -549,10 +586,9 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
   // previous iterations
   __shared__ int smemFoundTopKValues[1];
 
-  // Single-block rows emit their selection in index order (see
-  // emitOrdered below): no atomic output slots, no sort of the output.
-  constexpr bool deterministic = !multipleBlocksPerRow && !mergeBlocks &&
-                                 !deviceLengthAware && !useTopK512Optimization;
+  // Rows, split chunks and the merge emit their selection in index order
+  // (see emitOrdered): no atomic output slots, no sort of the output.
+  constexpr bool deterministic = !deviceLengthAware && !useTopK512Optimization;
   // Deterministic mode: elements above the threshold bin, the k-th key and
   // the number of elements tied with it that are taken.
   __shared__ int smemThresholdPrefix[1];
@@ -644,10 +680,12 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
   }
 
   if constexpr (deterministic) {
-    emitOrdered<kNumThreadsPerBlock, kNumFinalItems, useRadixSort>(
-        logits, rowStart, rowEnd, outIndices, stride1, topK, logitPattern,
-        thresholdBinIdx, continueToNextStep, smemFinal, smemFoundTopKValues,
-        smemFinalDstIdx, smemKthKey, smemTiesTaken, smemEmitted);
+    emitOrdered<kNumThreadsPerBlock, kNumFinalItems, useRadixSort,
+                multipleBlocksPerRow, mergeBlocks>(
+        indices, logits, rowStart, rowEnd, outIndices, outLogits, stride1, topK,
+        logitPattern, thresholdBinIdx, continueToNextStep, smemFinal,
+        smemFoundTopKValues, smemFinalDstIdx, smemKthKey, smemTiesTaken,
+        smemEmitted);
     return;
   }
 
