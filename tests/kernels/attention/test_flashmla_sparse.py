@@ -723,7 +723,9 @@ def test_flashinfer_sparse_forward_reads_packed_kv_rows(model, page_padding):
 
 def _make_rope_quant_attn(mod, num_rows: int, device: str):
     """A bare DSv4 FlashInfer layer set up for RopeQuant: 128 heads, fp8 KV."""
-    from types import SimpleNamespace
+    from types import MethodType, SimpleNamespace
+
+    from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 
     heads, groups, rank = 128, 16, 256
     angles = torch.arange(2048, device=device, dtype=torch.float32)[:, None] * 0.05
@@ -751,6 +753,10 @@ def _make_rope_quant_attn(mod, num_rows: int, device: str):
             torch.float8_e4m3fn
         ),
         weight_scale=torch.ones((groups, rank, 32), device=device),
+    )
+    # `_o_proj` calls `wo_a.grouped_forward`, which only reads the weights.
+    attn.wo_a.grouped_forward = MethodType(
+        DeepseekV4GroupedWoA.grouped_forward, attn.wo_a
     )
     attn.wo_b = lambda z: z
     return attn
