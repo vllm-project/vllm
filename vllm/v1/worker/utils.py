@@ -274,6 +274,8 @@ class AttentionGroup:
     # Persistent per ubatch: CUDA graphs capture the mapped block table.
     kernel_block_table: torch.Tensor | None = None
     kernel_block_offsets: torch.Tensor | None = None
+    # Mapped ahead of the next map_to_kernel_block_table call, which returns it.
+    premapped_kernel_block_table: torch.Tensor | None = None
     # When ubatching is enabled we will have a metadata builder for each ubatch
     # so that if they use internal persistent buffers for cudagraphs, and they
     # won't have to worry about conflicting with the other ubatches.
@@ -373,6 +375,9 @@ class AttentionGroup:
     def map_to_kernel_block_table(
         self, block_table: torch.Tensor, ubatch_idx: int = 0
     ) -> torch.Tensor:
+        if (out := self.premapped_kernel_block_table) is not None:
+            self.premapped_kernel_block_table = None
+            return out
         if self.kernel_block_size is None:
             return block_table
         assert self.kernel_block_table is not None

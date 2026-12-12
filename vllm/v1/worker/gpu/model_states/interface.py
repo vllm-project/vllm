@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -23,6 +23,12 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
+    from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 
 class ModelSpecificAttnMetadata:
@@ -272,6 +278,47 @@ class ModelState(ABC):
     def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Project the sampled hidden states to the logits fed to the sampler."""
         return cast(Any, self.model).compute_logits(hidden_states)
+
+    def prepare_fused_step(
+        self,
+        runner: "GPUModelRunner",
+        scheduler_output: "SchedulerOutput",
+        batch_req_state: "BatchReqState",
+        batch_desc: "BatchExecutionDescriptor",
+    ) -> tuple[InputBatch, tuple[tuple[torch.Tensor, ...], torch.Tensor]] | None:
+        """The step's input batch, block tables and slot mappings, prepared by
+        the state in place of the runner's `prepare_inputs` and `prepare_attn`;
+        None for the runner's."""
+        return None
+
+    def fused_sample(
+        self,
+        runner: "GPUModelRunner",
+        sample_hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: "GrammarOutput | None",
+    ) -> "SamplerOutput | None":
+        """The sampler output from the hidden states of the logits rows, computed
+        by the state; None for the runner's logits and sampler."""
+        return None
+
+    reuse_draft_tokens: bool = False
+    """Pass the drafter's proposal on as it is, without reading it back from
+    the request state (the same values)."""
+
+    def build_attn_metadata(self, **kwargs: Any) -> dict[str, Any]:
+        """`attn_utils.build_attn_metadata`, for the target and draft models."""
+        from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+
+        return build_attn_metadata(**kwargs)
+
+    def map_kernel_block_tables(
+        self, attn_groups: list[list[AttentionGroup]], block_tables: list[torch.Tensor]
+    ) -> None:
+        """Refresh the persistent kernel block tables a FULL graph reads."""
+        for groups in attn_groups:
+            for group in groups:
+                group.map_to_kernel_block_table(block_tables[group.kv_cache_group_id])
 
     def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
         """Run a model-specific sampler profiling pass.

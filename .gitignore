@@ -230,6 +230,8 @@ _build/
 *.hip
 !csrc/attention/octave_rdna4/*.hip
 *_hip*
+!vllm/models/muse_spark/amd/ops/*_hip*
+!vllm/models/muse_spark/amd/ops/hip/*.hip
 hip_compat.h
 
 # Benchmark dataset

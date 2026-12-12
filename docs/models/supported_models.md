@@ -861,6 +861,14 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `--monokernel` or `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
 
 !!! note
+    On ROCm gfx950 (MI355X) without `--enable-expert-parallel`, `--monokernel` runs
+    each decoder layer of a one-request `MuseSparkForConditionalGeneration` verify
+    step as one FlyDSL launch, all-reduces included. It needs tensor parallel size 8,
+    `--kv-cache-dtype fp8_e4m3`, the `ROCM_AITER_FA` attention backend and
+    speculative decoding with 7 draft tokens, without LoRA or `ulysses_prefill`;
+    otherwise startup fails with the reasons.
+
+!!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to
     the same vLLM implementation.
     Audio inputs are only supported by the Omni variants; `NemotronH_Nano_VL_V2`

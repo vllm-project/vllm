@@ -92,15 +92,15 @@ def _run_build(
         uniform_token_count=num_query_per_req,
     )
 
-    with patch.object(base_speculator, "build_attn_metadata", fake_build_attn_metadata):
-        EagleSpeculator._build_uniform_attn_metadata(
-            fake,
-            batch_desc=batch_desc,
-            num_reqs=num_reqs,
-            num_query_per_req=num_query_per_req,
-            seq_lens_cpu_upper_bound=base,
-            step=step,
-        )
+    fake.model_state = SimpleNamespace(build_attn_metadata=fake_build_attn_metadata)
+    EagleSpeculator._build_uniform_attn_metadata(
+        fake,
+        batch_desc=batch_desc,
+        num_reqs=num_reqs,
+        num_query_per_req=num_query_per_req,
+        seq_lens_cpu_upper_bound=base,
+        step=step,
+    )
     return captured
 
 

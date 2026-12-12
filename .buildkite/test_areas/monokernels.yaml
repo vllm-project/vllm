@@ -344,3 +344,26 @@ steps:
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_forward_dispatch.py
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_gdn.py
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_full.py
+
+- label: ':amd: (MI355) Muse Spark Fused Decode Tail TP8'
+  key: muse-spark-fused-decode-tail-tp8-amd
+  automatic_shard: true
+  dind: false
+  device: mi355_8
+  num_devices: 8
+  timeout_in_minutes: 30
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/muse_spark/amd/ops/fused_decode_tail.py
+  - vllm/models/muse_spark/amd/ops/hip/
+  - vllm/models/muse_spark/amd/mono/peer.py
+  # The stock verify the fused one must match bit for bit.
+  - vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+  - vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py
+  - vllm/v1/worker/gpu/sample/states.py
+  - vllm/v1/worker/gpu/input_batch.py
+  - tests/distributed/test_muse_spark_fused_decode_tail.py
+  commands:
+  - pytest -v -s tests/distributed/test_muse_spark_fused_decode_tail.py
