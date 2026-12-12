@@ -39,6 +39,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     SlidingWindowManager,
     get_kv_cache_kind,
@@ -87,6 +88,8 @@ class TransferMeta:
     gpu_block_ids: list[int]
     cpu_block_ids: list[int]
     block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None
+    draft_gpu_block_ids: list[int] = field(default_factory=list)
+    draft_pool_block_ids: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -107,6 +110,7 @@ class StoreRequestState:
     num_stored_blocks: list[int]
     store_events: set[int] = field(default_factory=set)
     finished: bool = False
+    prompt_window_queued: bool = False
 
 
 class _StoreAdmission(Enum):
@@ -154,6 +158,9 @@ class SimpleCPUOffloadScheduler:
         disk_capacity_bytes: int = 0,
         use_page_cache: bool = False,
         num_cpu_blocks: int | None = None,
+        cpu_bytes_per_block: int | None = None,
+        draft_window: int = 0,
+        draft_window_pool_blocks: int = 0,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
@@ -176,7 +183,7 @@ class SimpleCPUOffloadScheduler:
         # Derive a CPU KVCacheConfig from the GPU config and build a coordinator
         assert kv_cache_config is not None
         self.cpu_kv_cache_config = self._derive_cpu_config(
-            kv_cache_config, offload_capacity, num_cpu_blocks
+            kv_cache_config, offload_capacity, num_cpu_blocks, cpu_bytes_per_block
         )
         self.num_cpu_blocks = self.cpu_kv_cache_config.num_blocks
         self.prefix_cacheable_group_ids = (
@@ -226,6 +233,40 @@ class SimpleCPUOffloadScheduler:
         self.cpu_block_pool: BlockPool = self.cpu_coordinator.block_pool
         # GPU block pool reference - bound after scheduler builds kv_cache_manager
         self._gpu_block_pool: BlockPool | None = None
+
+        # With draft_window set, CPU blocks hold no draft-layer pages. The pages
+        # of the blocks that a request continuing a saved prompt reads through
+        # the draft's sliding window go into this pool, keyed by the same
+        # block hashes and evicted in its own LRU order.
+        self._draft_window_config = DFlashSlidingWindowManager.config(
+            sliding_window=draft_window
+        )
+        self.draft_pool: BlockPool | None = None
+        self._pending_draft_hits: dict[str, tuple[list[KVCacheBlock], int, int]] = {}
+        self._pending_draft_stores: list[TransferMeta] = []
+        self._in_flight_draft_gpu_blocks: set[int] = set()
+        self._draft_stats = SimpleCPUOffloadStats()
+        if draft_window_pool_blocks:
+            if (
+                len(self.cpu_kv_cache_config.kv_cache_groups) != 1
+                or self.hash_block_size != self.block_size
+                or lazy_offload
+            ):
+                raise ValueError(
+                    "draft_window_pool_windows needs one KV cache group, hash "
+                    "blocks equal to scheduler blocks and eager offload"
+                )
+            self.draft_pool = BlockPool(
+                num_gpu_blocks=draft_window_pool_blocks,
+                enable_caching=True,
+                hash_block_size=self.hash_block_size,
+            )
+            logger.info(
+                "SimpleCPUOffloadScheduler: draft window pool of %d blocks, "
+                "window %d tokens",
+                draft_window_pool_blocks - 1,
+                draft_window,
+            )
 
         # Load metadata
         self._reqs_to_load: dict[str, LoadRequestState] = {}
@@ -282,11 +323,13 @@ class SimpleCPUOffloadScheduler:
         gpu_config: "KVCacheConfig",
         cpu_capacity_bytes: int,
         num_cpu_blocks: int | None = None,
+        cpu_bytes_per_block: int | None = None,
     ) -> "KVCacheConfig":
         """Derive a CPU KVCacheConfig from the GPU config.
         Same kv_cache_groups, num_blocks scaled by CPU/GPU memory ratio.
 
-        An explicit `num_cpu_blocks` is checked against local capacity."""
+        An explicit `num_cpu_blocks` is checked against local capacity, in
+        blocks of `cpu_bytes_per_block` when CPU blocks are smaller."""
         # Import here to avoid potential circular imports
         from vllm.v1.kv_cache_interface import KVCacheTensor
 
@@ -296,6 +339,8 @@ class SimpleCPUOffloadScheduler:
         local_capacity = (
             num_gpu_blocks * cpu_capacity_bytes // gpu_total_bytes(gpu_config)
         )
+        if cpu_bytes_per_block is not None:
+            local_capacity = cpu_capacity_bytes // cpu_bytes_per_block
         if num_cpu_blocks is None:
             num_cpu_blocks = num_offload_blocks(
                 gpu_config,
@@ -367,6 +412,7 @@ class SimpleCPUOffloadScheduler:
         if stale := self._pending_cpu_hits.pop(request.request_id, None):
             self._free_pending_cpu_hit(stale)
         self._pending_local_hits.pop(request.request_id, None)
+        self._pop_pending_draft_hit(request.request_id)
 
         if request.skip_reading_external_kv:
             return 0, False
@@ -422,6 +468,14 @@ class SimpleCPUOffloadScheduler:
         ):
             request.shared_prefix_boundary = junction
 
+        if hit_length > 0 and self.draft_pool is not None:
+            hit_length = self._cut_at_draft_window(
+                request, num_computed_tokens, hit_length
+            )
+            cpu_hit_blocks = tuple(
+                grp[: hit_length // self.block_size] for grp in cpu_hit_blocks
+            )
+
         if hit_length > 0:
             pin_blocks = [
                 blk for grp in cpu_hit_blocks for blk in grp if not blk.is_null
@@ -435,6 +489,113 @@ class SimpleCPUOffloadScheduler:
             return hit_length, True
         return 0, False
 
+    def _cut_at_draft_window(
+        self, request: "Request", num_computed_tokens: int, hit_length: int
+    ) -> int:
+        """Cut a CPU hit at the first block of the request's draft window
+        whose draft pages the pool lacks, and pin the pool blocks of the rest."""
+        pool = self.draft_pool
+        assert pool is not None
+        first = num_computed_tokens // self.block_size
+        # Blocks below `first` are GPU hits, which keep their draft pages.
+        blocks_by_group, kept = DFlashSlidingWindowManager.find_longest_cache_hit(
+            request.block_hashes[first : first + hit_length // self.block_size],
+            hit_length,
+            [self.fa_gidx],
+            pool,
+            self.block_size,
+            self._draft_window_config,
+            alignment_tokens=self.block_size,
+            num_request_tokens=request.num_tokens - num_computed_tokens,
+        )
+        found = [b for b in blocks_by_group[0] if not b.is_null]
+        if kept == hit_length and not found:
+            return hit_length
+        pool.touch(found)
+        start = first + len(blocks_by_group[0]) - len(found)
+        self._pending_draft_hits[request.request_id] = (found, start, hit_length - kept)
+        return kept
+
+    def _pop_pending_draft_hit(
+        self, req_id: str
+    ) -> tuple[list["KVCacheBlock"], int, int] | None:
+        """Release the lookup pin on a request's draft pool blocks."""
+        hit = self._pending_draft_hits.pop(req_id, None)
+        if hit is not None:
+            assert self.draft_pool is not None
+            self.draft_pool.free_blocks(reversed(hit[0]))
+        return hit
+
+    def _queue_draft_window_store(
+        self, request: "Request", fa_ids: list[int], num_tokens: int
+    ) -> None:
+        """Queue the draft pages of the blocks that the first draft pass of a
+        request continuing after `num_tokens` tokens reads, refreshing those
+        the pool already holds."""
+        pool, gpu_pool = self.draft_pool, self._gpu_block_pool
+        if pool is None or gpu_pool is None:
+            return
+        end = min(num_tokens // self.block_size, len(fa_ids), len(request.block_hashes))
+        reach = DFlashSlidingWindowManager.sliding_window_reach(
+            self._draft_window_config
+        )
+        start = max(0, num_tokens - reach) // self.block_size
+        held: list[KVCacheBlock] = []
+        gpu_ids: list[int] = []
+        for gpu_id in fa_ids[start:end]:
+            gpu_block = gpu_pool.blocks[gpu_id]
+            if (
+                gpu_block.is_null
+                or gpu_block.block_hash is None
+                or gpu_id in self._in_flight_draft_gpu_blocks
+            ):
+                continue
+            cached = pool.cached_block_hash_to_block.get_one_block(gpu_block.block_hash)
+            if cached is not None:
+                held.append(cached)
+            else:
+                gpu_ids.append(gpu_id)
+        pool.touch(held)
+        pool.free_blocks(reversed(held))
+        num_free = pool.get_num_free_blocks()
+        if len(gpu_ids) > num_free:
+            self._draft_stats.increase_counter(
+                MetricName.DRAFT_POOL_BLOCKS, len(gpu_ids) - num_free, ("dropped",)
+            )
+            gpu_ids = gpu_ids[len(gpu_ids) - num_free :]
+        if not gpu_ids:
+            return
+        pool_blocks = pool.get_new_blocks(len(gpu_ids))
+        gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
+        self._in_flight_draft_gpu_blocks.update(gpu_ids)
+        self._pending_draft_stores.append(
+            TransferMeta(
+                [],
+                [],
+                draft_gpu_block_ids=gpu_ids,
+                draft_pool_block_ids=[b.block_id for b in pool_blocks],
+            )
+        )
+
+    def _process_draft_store_completion(self, transfer: TransferMeta) -> None:
+        pool, gpu_pool = self.draft_pool, self._gpu_block_pool
+        assert pool is not None and gpu_pool is not None
+        pool_blocks = [pool.blocks[bid] for bid in transfer.draft_pool_block_ids]
+        gpu_blocks = [gpu_pool.blocks[bid] for bid in transfer.draft_gpu_block_ids]
+        for gpu_block, pool_block in zip(gpu_blocks, pool_blocks):
+            assert gpu_block.block_hash is not None
+            pool._insert_block_hash(
+                gpu_block.block_hash,
+                pool_block,
+                num_tokens=gpu_block.block_hash_num_tokens,
+            )
+        self._in_flight_draft_gpu_blocks.difference_update(transfer.draft_gpu_block_ids)
+        self._draft_stats.increase_counter(
+            MetricName.DRAFT_POOL_BLOCKS, len(pool_blocks), ("stored",)
+        )
+        pool.free_blocks(reversed(pool_blocks))
+        gpu_pool.free_blocks(gpu_blocks)
+
     # TODO(yifan): this API now only matches the suffix part of the prefix cache. A more
     # general API should scan blocks in both GPU and CPU block pool in a single pass.
     def update_state_after_alloc(
@@ -446,6 +607,7 @@ class SimpleCPUOffloadScheduler:
         req_id = request.request_id
         block_ids_by_group = blocks.get_block_ids()
         num_groups = len(block_ids_by_group)
+        draft_hit = self._pop_pending_draft_hit(req_id)
 
         # Store tracking (eager mode only). Register the request;
         # block IDs are accumulated from scheduler_output in
@@ -550,9 +712,32 @@ class SimpleCPUOffloadScheduler:
             [self._gpu_block_pool.blocks[bid] for bid in gpu_block_ids]
         )
 
+        transfer_meta = TransferMeta(gpu_block_ids, cpu_block_ids)
+        if draft_hit is not None:
+            # Draft pages of the loaded window blocks; blocks below the window
+            # are loaded without them.
+            pool_blocks, start, cut_tokens = draft_hit
+            end = (num_computed_tokens + num_external_tokens) // self.block_size
+            pool_blocks = pool_blocks[: max(0, end - start)]
+            assert self.draft_pool is not None
+            self.draft_pool.touch(pool_blocks)
+            fa_gpu_ids = block_ids_by_group[self.fa_gidx]
+            transfer_meta.draft_gpu_block_ids = [
+                fa_gpu_ids[start + k] for k in range(len(pool_blocks))
+            ]
+            transfer_meta.draft_pool_block_ids = [b.block_id for b in pool_blocks]
+            stats = self._draft_stats
+            stats.increase_counter(
+                MetricName.DRAFT_POOL_LOOKUPS, 1, ("cut" if cut_tokens else "kept",)
+            )
+            stats.increase_counter(MetricName.DRAFT_POOL_CUT_TOKENS, cut_tokens)
+            stats.increase_counter(
+                MetricName.DRAFT_POOL_BLOCKS, len(pool_blocks), ("loaded",)
+            )
+
         assert self._reqs_to_load.get(req_id) is None
         self._reqs_to_load[req_id] = LoadRequestState(
-            request=request, transfer_meta=TransferMeta(gpu_block_ids, cpu_block_ids)
+            request=request, transfer_meta=transfer_meta
         )
 
     def build_connector_meta(
@@ -572,12 +757,18 @@ class SimpleCPUOffloadScheduler:
                 store_meta.extend(transfer.block_meta)
         store_req_ids.extend(self._pending_finished_stores)
         self._pending_finished_stores.clear()
+        draft_store_gpu: list[int] = []
+        draft_store_pool: list[int] = []
+        for transfer in self._pending_draft_stores:
+            draft_store_gpu.extend(transfer.draft_gpu_block_ids)
+            draft_store_pool.extend(transfer.draft_pool_block_ids)
+        self._pending_draft_stores.clear()
 
-        if store_gpu:
+        if store_gpu or draft_store_gpu:
             store_event = self._store_event_counter
             self._store_event_counter += 1
             self._store_event_to_blocks[store_event] = TransferMeta(
-                store_gpu, store_cpu, store_meta
+                store_gpu, store_cpu, store_meta, draft_store_gpu, draft_store_pool
             )
             if store_req_ids:  # For eager mode only, track req->blocks mapping
                 self._store_event_to_reqs[store_event] = store_req_ids
@@ -591,12 +782,16 @@ class SimpleCPUOffloadScheduler:
         load_gpu: list[int] = []
         load_cpu: list[int] = []
         load_req_ids: list[str] = []
+        load_draft_gpu: list[int] = []
+        load_draft_pool: list[int] = []
         for req_id, load_state in self._reqs_to_load.items():
             if load_state.load_event is not None:
                 continue
             assert load_state.transfer_meta is not None
             load_gpu.extend(load_state.transfer_meta.gpu_block_ids)
             load_cpu.extend(load_state.transfer_meta.cpu_block_ids)
+            load_draft_gpu.extend(load_state.transfer_meta.draft_gpu_block_ids)
+            load_draft_pool.extend(load_state.transfer_meta.draft_pool_block_ids)
             load_req_ids.append(req_id)
         if load_req_ids:
             load_event = self._load_event_counter
@@ -616,6 +811,10 @@ class SimpleCPUOffloadScheduler:
             store_event=store_event,
             store_gpu_blocks=store_gpu,
             store_cpu_blocks=store_cpu,
+            load_draft_gpu_blocks=load_draft_gpu,
+            load_draft_pool_blocks=load_draft_pool,
+            store_draft_gpu_blocks=draft_store_gpu,
+            store_draft_pool_blocks=draft_store_pool,
             need_flush=bool(scheduler_output.preempted_req_ids),
         )
         return result
@@ -811,6 +1010,22 @@ class SimpleCPUOffloadScheduler:
             block_ids_by_group = state.block_ids
             if not block_ids_by_group:
                 continue
+
+            # Branches at the prompt end (same document, new question) read
+            # the prompt's last window, which the finish-time window can miss.
+            request = state.request
+            if (
+                self.draft_pool is not None
+                and not state.prompt_window_queued
+                and request.num_computed_tokens - request.num_output_placeholders
+                >= request.num_prompt_tokens
+            ):
+                state.prompt_window_queued = True
+                self._queue_draft_window_store(
+                    request,
+                    block_ids_by_group[self.fa_gidx],
+                    request.num_prompt_tokens,
+                )
 
             gpu_block_ids, advanced_per_group, block_meta = (
                 self._select_eager_blocks_to_store(state, block_ids_by_group)
@@ -1063,6 +1278,12 @@ class SimpleCPUOffloadScheduler:
         )
         stats.set_gauge(MetricName.PENDING_STORE_BLOCKS, pending)
         stats.set_gauge(MetricName.INFO, 1, self._info_labelvalues)
+        if self.draft_pool is not None:
+            stats.aggregate(self._draft_stats)
+            self._draft_stats = SimpleCPUOffloadStats()
+            stats.set_gauge(
+                MetricName.DRAFT_POOL_FREE_BLOCKS, self.draft_pool.get_num_free_blocks()
+            )
         return stats
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -1109,6 +1330,8 @@ class SimpleCPUOffloadScheduler:
             transfer.cpu_block_ids,
             transfer.block_meta,
         )
+        if transfer.draft_pool_block_ids:
+            self._process_draft_store_completion(transfer)
         logger.debug(
             "Store event %d completed: cached %d blocks to CPU",
             event_idx,
@@ -1246,11 +1469,23 @@ class SimpleCPUOffloadScheduler:
         self._gpu_block_pool.free_blocks(
             self._gpu_block_pool.blocks[bid] for bid in transfer.gpu_block_ids
         )
+        if transfer.draft_pool_block_ids:
+            assert self.draft_pool is not None
+            self.draft_pool.free_blocks(
+                self.draft_pool.blocks[bid] for bid in transfer.draft_pool_block_ids
+            )
+            self._gpu_block_pool.free_blocks(
+                self._gpu_block_pool.blocks[bid] for bid in transfer.draft_gpu_block_ids
+            )
+            self._in_flight_draft_gpu_blocks.difference_update(
+                transfer.draft_gpu_block_ids
+            )
 
     def has_pending_stores(self) -> bool:
         """Return True if a store transfer is queued or in flight."""
         return bool(
             self._pending_finished_stores
+            or self._pending_draft_stores
             or self._store_event_to_blocks
             or self._abandoned_store_event_to_blocks
         )
@@ -1270,6 +1505,7 @@ class SimpleCPUOffloadScheduler:
         if pending is not None:
             self._free_pending_cpu_hit(pending)
         self._pending_local_hits.pop(req_id, None)
+        self._pop_pending_draft_hit(req_id)
 
         # Handle load: defer cleanup if load is in-flight
         load_state = self._reqs_to_load.get(req_id)
@@ -1297,6 +1533,12 @@ class SimpleCPUOffloadScheduler:
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         self._queue_finished_eager_store(request, block_ids)
+        if self.draft_pool is not None:
+            self._queue_draft_window_store(
+                request,
+                block_ids[self.fa_gidx],
+                request.num_computed_tokens - request.num_output_placeholders,
+            )
         return self.request_finished(request, block_ids=[])
 
     def _queue_finished_eager_store(
@@ -1453,6 +1695,12 @@ class SimpleCPUOffloadScheduler:
                 self._gpu_block_pool.blocks[bid]
                 for bid in state.transfer_meta.gpu_block_ids
             )
+            if state.transfer_meta.draft_pool_block_ids:
+                assert self.draft_pool is not None
+                self.draft_pool.free_blocks(
+                    self.draft_pool.blocks[bid]
+                    for bid in reversed(state.transfer_meta.draft_pool_block_ids)
+                )
 
         if state.load_event is None:
             return 0
@@ -1514,11 +1762,16 @@ class SimpleCPUOffloadScheduler:
             self._free_pending_cpu_hit(pending)
         self._pending_cpu_hits.clear()
         self._pending_local_hits.clear()
+        for req_id in list(self._pending_draft_hits):
+            self._pop_pending_draft_hit(req_id)
 
         self._abandoned_store_event_to_blocks.update(self._store_event_to_blocks)
         for transfer in self._pending_finished_stores.values():
             self._release_transfer_refs(transfer)
         self._pending_finished_stores.clear()
+        for transfer in self._pending_draft_stores:
+            self._release_transfer_refs(transfer)
+        self._pending_draft_stores.clear()
 
         self._store_event_to_blocks.clear()
         self._in_flight_store_gpu_blocks.clear()
@@ -1561,4 +1814,8 @@ class SimpleCPUOffloadScheduler:
         if self._abandoned_store_event_to_blocks or self._abandoned_reqs_to_load:
             return False
 
-        return self.cpu_block_pool.reset_prefix_cache()
+        # Windows outliving their CPU blocks are only evicted later; a pool
+        # emptied under a kept tier would cut every hit.
+        if not self.cpu_block_pool.reset_prefix_cache():
+            return False
+        return self.draft_pool is None or self.draft_pool.reset_prefix_cache()

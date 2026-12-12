@@ -3,7 +3,7 @@
 """Worker-side handler for SimpleCPUOffloadConnector."""
 
 import mmap
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -22,7 +22,7 @@ from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
     SimpleCPUOffloadWorkerMetadata,
 )
-from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+from vllm.v1.simple_kv_offload.sizing import draft_window_layers, num_offload_blocks
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -45,6 +45,7 @@ class SimpleCPUOffloadWorker:
         use_page_cache: bool = False,
         num_cpu_blocks: int | None = None,
         cpu_hugepage_size: int | None = None,
+        draft_window_pool_blocks: int = 0,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
@@ -56,6 +57,9 @@ class SimpleCPUOffloadWorker:
         self.use_page_cache = use_page_cache
         self.disk_mode = kv_offload_backend == "disk"
         self.cpu_hugepage_size = cpu_hugepage_size
+        self.num_draft_pool_blocks = draft_window_pool_blocks
+        self.draft_gpu_caches: dict[str, torch.Tensor] = {}
+        self.draft_cpu_caches: dict[str, torch.Tensor] = {}
 
         self.gpu_kv_caches: dict[str, torch.Tensor] | None = None
         self.cpu_kv_caches: dict[str, torch.Tensor] | None = None
@@ -121,6 +125,12 @@ class SimpleCPUOffloadWorker:
         # region is a [num_blocks, block_bytes] view. Block bytes come from each
         # tensor's placement -- layers in one allocation can differ in page size.
         unique_gpu_caches: dict[str, torch.Tensor] = {}
+        draft_names: list[str] = []
+        draft_layers = (
+            draft_window_layers(self.kv_cache_config, self.vllm_config)[0]
+            if self.num_draft_pool_blocks
+            else set()
+        )
         seen: set[tuple[torch.device, int]] = set()
         for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
             name = next((n for n in kv_cache_tensor.layers if n in kv_caches), None)
@@ -166,6 +176,11 @@ class SimpleCPUOffloadWorker:
                     else f"{layer_name}.{idx % groups_per_layer}"
                 )
                 unique_gpu_caches[key_name] = region
+                if layer_name in draft_layers:
+                    draft_names.append(key_name)
+
+        # Draft regions live in the draft window pool, not in the CPU blocks.
+        self.draft_gpu_caches = {n: unique_gpu_caches.pop(n) for n in draft_names}
 
         # Compute per-tensor bytes_per_block. Tensors may have different
         # page_size_bytes (e.g., layers of one group with varying head_size).
@@ -253,7 +268,22 @@ class SimpleCPUOffloadWorker:
                 "Pinned memory not available. CPU offload performance may be degraded."
             )
 
-        self.cpu_kv_caches = self._alloc_cpu_caches(unique_gpu_caches, pin_memory)
+        self.cpu_kv_caches = self._alloc_cpu_caches(
+            unique_gpu_caches, pin_memory, self.num_cpu_blocks
+        )
+        if self.draft_gpu_caches:
+            self.draft_cpu_caches = self._alloc_cpu_caches(
+                self.draft_gpu_caches, pin_memory, self.num_draft_pool_blocks
+            )
+            logger.info(
+                "SimpleCPUOffloadWorker [CPU]: draft window pool of %d blocks "
+                "for %d draft regions (%.2f GB)",
+                self.num_draft_pool_blocks,
+                len(self.draft_gpu_caches),
+                self.num_draft_pool_blocks
+                * sum(t[0].nbytes for t in self.draft_gpu_caches.values())
+                / (1024**3),
+            )
 
         self._backend = DmaCopyBackend()
         self._backend.init(
@@ -262,21 +292,24 @@ class SimpleCPUOffloadWorker:
             device,
             self.load_stream,
             self.store_stream,
+            draft_gpu_caches=self.draft_gpu_caches,
+            draft_cpu_caches=self.draft_cpu_caches,
         )
 
     def _alloc_cpu_caches(
-        self, unique_gpu_caches: dict[str, torch.Tensor], pin_memory: bool
+        self,
+        unique_gpu_caches: dict[str, torch.Tensor],
+        pin_memory: bool,
+        num_blocks: int,
     ) -> dict[str, torch.Tensor]:
         """Carve per-layer caches out of one mapping, pinned in bounded chunks."""
-        layer_bytes = [
-            self.num_cpu_blocks * t[0].nbytes for t in unique_gpu_caches.values()
-        ]
+        layer_bytes = [num_blocks * t[0].nbytes for t in unique_gpu_caches.values()]
         buf = alloc_host_buffer(sum(layer_bytes), self.cpu_hugepage_size)
 
         cpu_kv_caches = {}
         offset = 0
         for size, (name, gpu_tensor) in zip(layer_bytes, unique_gpu_caches.items()):
-            cpu_shape = (self.num_cpu_blocks,) + gpu_tensor.shape[1:]
+            cpu_shape = (num_blocks,) + gpu_tensor.shape[1:]
             view = buf[offset : offset + size].view(gpu_tensor.dtype)
             cpu_kv_caches[name] = view.view(cpu_shape)
             offset += size
@@ -285,7 +318,7 @@ class SimpleCPUOffloadWorker:
             try:
                 for start, end in host_registration_ranges(
                     layer_bytes,
-                    self.num_cpu_blocks,
+                    num_blocks,
                     buf.nbytes,
                     page_size=self.cpu_hugepage_size or mmap.PAGESIZE,
                 ):
@@ -296,7 +329,7 @@ class SimpleCPUOffloadWorker:
                 for tensor in reversed(registered):
                     unpin_tensor(tensor)
                 raise
-            self._pinned_host_ranges = registered
+            self._pinned_host_ranges.extend(registered)
         return cpu_kv_caches
 
     def shutdown(self) -> None:
@@ -342,6 +375,9 @@ class SimpleCPUOffloadWorker:
                 is_store=False,
                 event_idx=metadata.load_event,
                 events_list=self._load_events,
+                **self._draft_blocks(
+                    metadata.load_draft_pool_blocks, metadata.load_draft_gpu_blocks
+                ),
             )
 
     def wait_for_save(self) -> None:
@@ -353,7 +389,9 @@ class SimpleCPUOffloadWorker:
         #45704 for the bug and #39306 for the srcAccessOrder rationale.
         """
         metadata = self._connector_metadata
-        if metadata is not None and metadata.store_gpu_blocks:
+        if metadata is not None and (
+            metadata.store_gpu_blocks or metadata.store_draft_gpu_blocks
+        ):
             backend = self._backend
             assert backend is not None
             if self._store_compute_done is None:
@@ -366,7 +404,13 @@ class SimpleCPUOffloadWorker:
                 event_idx=metadata.store_event,
                 events_list=self._store_events,
                 wait_event=self._store_compute_done,
+                **self._draft_blocks(
+                    metadata.store_draft_gpu_blocks, metadata.store_draft_pool_blocks
+                ),
             )
+
+    def _draft_blocks(self, src: list[int], dst: list[int]) -> dict[str, Any]:
+        return {"draft_blocks": (src, dst)} if self.draft_cpu_caches else {}
 
     def get_finished(
         self, finished_req_ids: set[str]
