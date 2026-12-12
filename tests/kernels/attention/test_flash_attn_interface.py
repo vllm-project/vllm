@@ -85,3 +85,94 @@ def test_fa4_descale_layout(
             torch.testing.assert_close(actual, original, rtol=0, atol=0)
             if original.stride(1) == 1:
                 assert actual is original
+
+
+@pytest.mark.parametrize("fa_version", [2, 3, 4])
+@pytest.mark.parametrize(
+    ("num_blocks_per_seq", "page_size", "max_seqlen_k"),
+    [
+        (2, 16, 128),  # issue #70762 repro dimensions
+        (2, 16, 33),  # off-by-one past addressable capacity
+        (0, 16, 1),  # empty block_table with non-zero max_seqlen_k
+    ],
+)
+def test_paged_kv_rejects_short_block_table(
+    flash_attn_interface,
+    monkeypatch,
+    fa_version: int,
+    num_blocks_per_seq: int,
+    page_size: int,
+    max_seqlen_k: int,
+):
+    """Reject paged calls whose block_table cannot address max_seqlen_k."""
+    q = torch.empty(1, 2, 128, dtype=torch.bfloat16, device="cpu")
+    kv = torch.empty(4, page_size, 2, 128, dtype=torch.bfloat16, device="cpu")
+    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device="cpu")
+    seqused_k = torch.empty(1, dtype=torch.int32, device="meta")
+    block_table = torch.zeros(1, num_blocks_per_seq, dtype=torch.int32, device="cpu")
+
+    fwd = Mock(side_effect=AssertionError("kernel must not be invoked"))
+    if fa_version == 4:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+        cute_interface = ModuleType("vllm.vllm_flash_attn.cute.interface")
+        monkeypatch.setattr(cute_interface, "_flash_attn_fwd", fwd, raising=False)
+        monkeypatch.setitem(sys.modules, cute_interface.__name__, cute_interface)
+
+    with pytest.raises(ValueError, match="block_table"):
+        flash_attn_interface.flash_attn_varlen_func(
+            q,
+            kv,
+            kv,
+            max_seqlen_q=1,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_k=max_seqlen_k,
+            seqused_k=seqused_k,
+            block_table=block_table,
+            fa_version=fa_version,
+        )
+    fwd.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("num_blocks_per_seq", "page_size", "max_seqlen_k"),
+    [
+        (2, 16, 32),  # exact addressable capacity
+        (2, 16, 17),  # strictly within capacity
+        (0, 16, 0),  # zero-length KV with empty block_table
+        (2, 16, None),  # FA4 call without host max_seqlen_k
+    ],
+)
+def test_paged_kv_accepts_block_table_within_capacity(
+    flash_attn_interface,
+    monkeypatch,
+    num_blocks_per_seq: int,
+    page_size: int,
+    max_seqlen_k: int | None,
+):
+    """Valid paged calls pass validation without reading device seqused_k."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    q = torch.empty(1, 2, 128, dtype=torch.bfloat16, device="cpu")
+    kv = torch.empty(4, page_size, 2, 128, dtype=torch.bfloat16, device="cpu")
+    out = torch.empty_like(q)
+    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device="cpu")
+    # Meta tensor ensures validation never inspects seqused_k values (no D2H sync).
+    seqused_k = torch.empty(1, dtype=torch.int32, device="meta")
+    block_table = torch.zeros(1, num_blocks_per_seq, dtype=torch.int32, device="cpu")
+
+    fwd = Mock(return_value=(out, None, None, None, None))
+    cute_interface = ModuleType("vllm.vllm_flash_attn.cute.interface")
+    monkeypatch.setattr(cute_interface, "_flash_attn_fwd", fwd, raising=False)
+    monkeypatch.setitem(sys.modules, cute_interface.__name__, cute_interface)
+
+    flash_attn_interface.flash_attn_varlen_func(
+        q,
+        kv,
+        kv,
+        max_seqlen_q=1,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_k=max_seqlen_k,
+        seqused_k=seqused_k,
+        block_table=block_table,
+        fa_version=4,
+    )
+    fwd.assert_called_once()
