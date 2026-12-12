@@ -14,6 +14,7 @@ def test_watchdog_config_defaults():
     assert config.timeout == 300
     assert config.check_interval == 10
     assert config.dump_dir == ""
+    assert config.abort_on_timeout is False
 
 
 def test_watchdog_config_custom_values():
@@ -22,6 +23,12 @@ def test_watchdog_config_custom_values():
     assert config.timeout == 60
     assert config.check_interval == 5
     assert config.dump_dir == "/tmp/dumps"
+
+
+@pytest.mark.parametrize("dump_dir", ["", "/tmp/dumps"])
+def test_watchdog_config_accepts_abort_on_timeout(dump_dir):
+    config = WatchdogConfig(dump_dir=dump_dir, abort_on_timeout=True)
+    assert config.abort_on_timeout is True
 
 
 @pytest.mark.parametrize(
