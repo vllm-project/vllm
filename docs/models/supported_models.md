@@ -88,6 +88,10 @@ To make your model compatible with the Transformers modeling backend:
         - Inherit from `nn.ModuleList` (naive).
         - Or contain all 3D `nn.Parameters` (packed).
     3. `MyExperts.forward` must accept `hidden_states`, `top_k_index`, `top_k_weights`.
+    4. vLLM runs the experts' activation, which must be one `FusedMoE` has (others fail at load):
+        - `act_fn` (naive experts: their GLU's activation), or SiLU if there is none, on the gate, or on `up_proj` alone if `has_gate=False`.
+        - A softcapped SwiGLU `act_fn(gate, up)`, with submodules `gate_softcap` and `up_softcap`, each with a float `softcap`.
+        - If `MyExperts` overrides `_apply_gate`, its clamp and SwiGLU-OAI parameters, read as Transformers' `FP8Experts` reads them: the experts' `limit` or `swiglu_limit` and `swiglu_alpha` or `alpha`, else the config's `swiglu_limit` and `swiglu_alpha`, plus `limit_after_act`.
 4. If your model is multimodal:
     1. The config must nest the text config (e.g. in `text_config`), otherwise vLLM uses the text-only class.
     2. The base model (`MyModel`) must implement `get_<modality>_features` (e.g. `get_audio_features`), which accepts `return_dict=True` and returns the embeddings in `pooler_output`.
