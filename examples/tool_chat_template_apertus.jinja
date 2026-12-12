@@ -100,7 +100,7 @@
         {%- if tool.function is defined -%}
             {#- Chat Completions format: {"type": "function", "function": {...}} #}
             {%- set func = tool.function -%}
-            {%- if func.description is defined -%}
+            {%- if func.description is string -%}
                 {{- "// " + func.description + "\n" }}
             {%- endif -%}
             {{- "type "+ func.name + " = " }}

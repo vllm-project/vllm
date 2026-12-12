@@ -48,7 +48,7 @@
     {%- if tool.return is defined %}
         {{- " -> " + json_to_python_type(tool.return) }}
     {%- endif %}
-    {{- " - " + tool.description + "\n\n" }}
+    {{- " - " + (tool.description or "") + "\n\n" }}
     {%- if tool.parameters is defined %}
         {%- for param_name, param_fields in tool.parameters.properties|items %}
             {%- if loop.first %}
@@ -64,7 +64,7 @@
 {%- endmacro %}
 
 {%- macro simple_description(tool) %}
-    {{- tool.description }}
+    {{- tool.description or "" }}
 {%- endmacro %}
 
 {%- macro function_description(tool) %}

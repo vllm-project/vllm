@@ -15,7 +15,7 @@ Available functions:
 {%- if tool.type == 'function' %}
 
 Function: {{ tool.function.name }}
-Description: {{ tool.function.description | default('No description provided') }}
+Description: {{ tool.function.description if tool.function.description is string else 'No description provided' }}
 Parameters: {{ tool.function.parameters | tojson }}
 {%- endif %}
 {%- endfor %}

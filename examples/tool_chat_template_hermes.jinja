@@ -51,7 +51,7 @@
         {%- if tool.return is defined %}
             {{- " -> " + json_to_python_type(tool.return) }}
         {%- endif %}
-        {{- " - " + tool.description + "\n\n" }}
+        {{- " - " + (tool.description or "") + "\n\n" }}
         {%- for param_name, param_fields in tool.parameters.properties|items %}
             {%- if loop.first %}
                 {{- "    Args:\n" }}
