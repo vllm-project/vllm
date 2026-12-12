@@ -262,10 +262,15 @@ class NemotronShortcutMTP(
         self.vllm_config = vllm_config
         # The draft head attends in the target's KV cache group, with the
         # target's SDSA config. An hf_overrides of the target's config does not
-        # reach the draft's config, so take the target's SDSA fields.
+        # reach the draft's config, so take the target's SDSA fields, except an
+        # indexer dtype that sdsa_mtp_indexer_dtype sets for the head alone.
         target_config = vllm_config.model_config.hf_text_config
         config.index_topk = target_config.index_topk
-        config.sdsa_indexer_dtype = getattr(target_config, "sdsa_indexer_dtype", "auto")
+        config.sdsa_indexer_dtype = getattr(
+            target_config,
+            "sdsa_mtp_indexer_dtype",
+            getattr(target_config, "sdsa_indexer_dtype", "auto"),
+        )
         config.sdsa_decode_core = getattr(target_config, "sdsa_decode_core", "auto")
         config.sdsa_decode_fused = getattr(target_config, "sdsa_decode_fused", "auto")
         config.sdsa_prefill_core = getattr(target_config, "sdsa_prefill_core", "auto")
