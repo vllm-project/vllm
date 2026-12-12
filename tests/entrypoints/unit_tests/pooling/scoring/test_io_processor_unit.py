@@ -103,9 +103,10 @@ def scoring_tokenizer():
 
 
 @pytest.fixture
-def llm_reranker_processor(tmp_path, scoring_tokenizer):
+def llm_reranker_processor(tmp_path, scoring_tokenizer, request):
     Qwen3Config(
-        architectures=["Qwen3ForSequenceClassification"], use_sep_token=False
+        architectures=["Qwen3ForSequenceClassification"],
+        use_sep_token=getattr(request, "param", False),
     ).save_pretrained(tmp_path)
     scoring_tokenizer.save_pretrained(tmp_path)
     config = VllmConfig(
@@ -203,6 +204,17 @@ def test_llm_reranker_tokenization_is_independent_of_nonbinding_doc_limit(
     expected = [1, 3, 5, 6, 2]
     assert uncapped["prompt_token_ids"] == expected
     assert nonbinding["prompt_token_ids"] == expected
+
+
+@pytest.mark.parametrize("llm_reranker_processor", [True], indirect=True)
+def test_paired_scoring_can_skip_prompt_decode(llm_reranker_processor):
+    processor = llm_reranker_processor
+    text, expected = processor.get_score_prompt("a", "bc", {})
+    skipped, prompt = processor.get_score_prompt("a", "bc", {}, decode_prompt=False)
+
+    assert text == processor.tokenizer.decode(expected["prompt_token_ids"])
+    assert skipped is None
+    assert prompt == expected
 
 
 @pytest.mark.parametrize(
