@@ -25,7 +25,7 @@
 """Inference-only DeepseekV2/DeepseekV3 model."""
 
 import typing
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from itertools import islice
 
 import torch
@@ -37,6 +37,7 @@ import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -58,6 +59,9 @@ from vllm.model_executor.layers.fused_moe import (
     GateLinear,
     RoutedScaleMode,
     fused_moe_make_expert_params_mapping,
+)
+from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+    fused_topk_bias,
 )
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
@@ -131,6 +135,11 @@ from .utils import (
     make_layers,
     maybe_prefix,
 )
+
+if typing.TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        MegaMoEWeightFormat,
+    )
 
 logger = init_logger(__name__)
 
@@ -300,6 +309,7 @@ class DeepseekV2MoE(nn.Module):
         reduce_results: bool = True,
         prefix: str = "",
         routed_scale_mode: RoutedScaleMode = RoutedScaleMode.ROUTER,
+        allow_mega_moe: bool = False,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -345,8 +355,25 @@ class DeepseekV2MoE(nn.Module):
 
         self.is_rocm_aiter_moe_enabled = rocm_aiter_ops.is_fused_moe_enabled()
 
+        vllm_config = get_current_vllm_config()
+        self.use_mega_moe = (
+            vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
+        )
+        if self.use_mega_moe and not allow_mega_moe:
+            raise NotImplementedError(
+                f"moe_backend={vllm_config.kernel_config.moe_backend!r} is only "
+                "supported for the DSA models (DeepSeek-V3.2, GLM-5.x) so far."
+            )
+        if self.use_mega_moe and routed_scale_mode != RoutedScaleMode.ROUTER:
+            # The MegaMoE routing applies routed_scaling_factor to the weights.
+            raise NotImplementedError(
+                "DeepGEMM MegaMoE supports routed_scale_mode=ROUTER only, "
+                f"got {routed_scale_mode}."
+            )
+
         self.is_fused_shared_expert_enabled = False
-        if config.n_shared_experts is not None:
+        # MegaMoE runs the shared expert as a separate MLP (see _init_mega_moe).
+        if config.n_shared_experts is not None and not self.use_mega_moe:
             self.is_fused_shared_expert_enabled = resolve_layer_fused_shared_expert(
                 quant_config, prefix
             )
@@ -373,6 +400,10 @@ class DeepseekV2MoE(nn.Module):
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
             )
+
+        if self.use_mega_moe:
+            self._init_mega_moe(vllm_config, config, quant_config, prefix)
+            return
 
         self.experts = FusedMoEFactory(
             shared_experts=self.shared_experts,
@@ -411,6 +442,167 @@ class DeepseekV2MoE(nn.Module):
                 self.gate.e_score_correction_bias.data.to(self.gate.out_dtype)
             )
 
+    def _init_mega_moe(
+        self,
+        vllm_config: VllmConfig,
+        config: DeepseekV2Config | DeepseekV3Config,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> None:
+        """DeepGEMM MegaMoE for the routed experts: one kernel dispatches
+        across the EP group, runs the expert GEMMs and combines.
+
+        Block-FP8 experts are requantized to MXFP8 (FP8xFP8); NVFP4 experts
+        load straight into the NVFP4 kernel layout and unquantized experts
+        (e.g. a BF16 MTP layer) run the BF16 kernel.
+
+        Routing (``scoring_func`` + ``e_score_correction_bias``, renormalized,
+        times ``routed_scaling_factor``) runs before the kernel; the shared
+        expert runs as a separate MLP. Works with data and prefill context
+        parallelism: every EP rank calls the kernel once per layer per step.
+        """
+        from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+            DeepGemmMegaMoEExperts,
+            MegaMoEActivation,
+        )
+        from vllm.models.glm5next.nvidia.mega_moe import Glm5NextMegaMoEExperts
+
+        parallel_config = vllm_config.parallel_config
+        if not parallel_config.enable_expert_parallel:
+            raise NotImplementedError(
+                "DeepGEMM MegaMoE requires expert parallel. Enable it with "
+                "--enable-expert-parallel, or pick a different moe backend."
+            )
+        if self.tp_size != 1:
+            raise NotImplementedError(
+                "DeepGEMM MegaMoE requires tensor_parallel_size=1 "
+                "(data or prefill context parallel with expert parallel)."
+            )
+        if self.is_sequence_parallel:
+            raise NotImplementedError(
+                "DeepGEMM MegaMoE does not support sequence-parallel MoE."
+            )
+        if (getattr(config, "n_group", 1) or 1) > 1 or (
+            getattr(config, "topk_group", 1) or 1
+        ) > 1:
+            raise NotImplementedError("DeepGEMM MegaMoE requires one expert group.")
+        weight_format = self._mega_moe_weight_format(quant_config, prefix)
+        weight_block_size = getattr(quant_config, "weight_block_size", None)
+        if weight_format is None and weight_block_size is None:
+            raise NotImplementedError(
+                "DeepGEMM MegaMoE requires block-FP8, NVFP4 (ModelOpt or "
+                "compressed-tensors) or unquantized routed experts; "
+                f"{prefix}.experts is none of these."
+            )
+        if self.gate.e_score_correction_bias is None:
+            raise NotImplementedError(
+                "DeepGEMM MegaMoE requires noaux_tc routing (e_score_correction_bias)."
+            )
+        if self.n_physical_experts % self.ep_size != 0:
+            raise ValueError(
+                f"n_physical_experts={self.n_physical_experts} must be divisible "
+                f"by ep_size={self.ep_size}."
+            )
+        self.mega_top_k = config.num_experts_per_tok
+        self.mega_renormalize = config.norm_topk_prob
+        self.mega_scoring_func = getattr(config, "scoring_func", "softmax")
+        ep_rank = get_ep_group().rank_in_group
+        if weight_format is not None:
+            # Unquantized experts quantized to NVFP4 while loading have no
+            # calibrated L2 input scale.
+            online_nvfp4 = weight_format.uses_nvfp4_api and _online_nvfp4_experts(
+                quant_config, prefix
+            )
+            self.experts = DeepGemmMegaMoEExperts(
+                vllm_config,
+                num_experts=self.n_physical_experts,
+                num_local_experts=self.n_local_physical_experts,
+                experts_start_idx=ep_rank * self.n_local_physical_experts,
+                num_logical_experts=self.n_logical_experts,
+                top_k=self.mega_top_k,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                activation=MegaMoEActivation("swiglu"),
+                weight_format=weight_format,
+                shared_experts=None,
+                l2_input_scale=_ONLINE_L2_INPUT_AMAX / _NVFP4_MAX
+                if online_nvfp4
+                else None,
+                prefix=f"{prefix}.experts",
+            )
+            self.experts.online_nvfp4 = online_nvfp4
+            return
+        assert weight_block_size is not None
+        self.experts = Glm5NextMegaMoEExperts(
+            vllm_config,
+            num_experts=self.n_physical_experts,
+            num_local_experts=self.n_local_physical_experts,
+            experts_start_idx=ep_rank * self.n_local_physical_experts,
+            num_logical_experts=self.n_logical_experts,
+            top_k=self.mega_top_k,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.moe_intermediate_size,
+            weight_block_size=tuple(weight_block_size),
+            activation=MegaMoEActivation("swiglu"),
+            shared_experts=None,
+            prefix=f"{prefix}.experts",
+        )
+
+    @staticmethod
+    def _mega_moe_weight_format(
+        quant_config: QuantizationConfig | None, prefix: str
+    ) -> "MegaMoEWeightFormat | None":
+        """MegaMoE format loaded as is, or None for block-FP8 experts, which
+        are requantized after loading."""
+        from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+            MEGA_MOE_BF16,
+            MEGA_MOE_NVFP4,
+        )
+
+        if quant_config is None:
+            return MEGA_MOE_BF16
+        name = quant_config.get_name()
+        if name == "modelopt_fp4":
+            return MEGA_MOE_NVFP4
+        resolve_quant_algo = getattr(quant_config, "_resolve_quant_algo", None)
+        if name == "modelopt_mixed" and resolve_quant_algo is not None:
+            algo = resolve_quant_algo(f"{prefix}.experts")
+            if algo == "NVFP4":
+                return MEGA_MOE_NVFP4
+            if algo is None:
+                online = _online_nvfp4_experts(quant_config, prefix)
+                return MEGA_MOE_NVFP4 if online else MEGA_MOE_BF16
+        if name == "compressed-tensors":
+            return _compressed_tensors_mega_moe_format(quant_config, prefix)
+        return None
+
+    def finalize_mega_moe_weights(self) -> None:
+        if self.use_mega_moe and getattr(self.experts, "_pending_online", None):
+            experts = sorted(self.experts._pending_online)
+            raise RuntimeError(
+                f"{self.experts.prefix}: experts {experts} got only one of "
+                "gate_proj/up_proj; NVFP4 quantization needs both."
+            )
+        if self.use_mega_moe and hasattr(self.experts, "requantize_block_fp8"):
+            self.experts.requantize_block_fp8()
+
+    def _forward_mega_moe(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        router_logits = self.gate(hidden_states)
+        if isinstance(router_logits, tuple):
+            router_logits = router_logits[0]
+        bias = self.gate.e_score_correction_bias
+        topk_weights, topk_ids = fused_topk_bias(
+            hidden_states=hidden_states,
+            gating_output=router_logits,
+            scoring_func=self.mega_scoring_func,
+            e_score_correction_bias=bias.data if bias is not None else None,
+            topk=self.mega_top_k,
+            renormalize=self.mega_renormalize,
+            indices_type=torch.int64,
+            routed_scaling_factor=self.routed_scaling_factor,
+        )
+        return self.experts(hidden_states, topk_weights, topk_ids, self.shared_experts)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -418,6 +610,8 @@ class DeepseekV2MoE(nn.Module):
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
+        if self.use_mega_moe:
+            return self._forward_mega_moe(hidden_states).view(num_tokens, hidden_dim)
 
         # Chunk the hidden states so they aren't replicated across TP ranks.
         # This avoids duplicate computation in self.experts.
@@ -1715,7 +1909,6 @@ class DeepseekV2Model(nn.Module):
 
                         if is_pp_missing_parameter(name_mapped, self):
                             continue
-
                         param = params_dict[name_mapped]
                         # We should ask the weight loader to return success or
                         # not here since otherwise we may skip experts with
@@ -1945,3 +2138,168 @@ class DeepseekV3ForCausalLM(DeepseekV2ForCausalLM):
 
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
     pass
+
+
+_MEGA_MOE_PROJ_TO_SHARD = {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"}
+
+
+def _compressed_tensors_mega_moe_format(
+    quant_config: typing.Any, prefix: str
+) -> "MegaMoEWeightFormat | None":
+    """MegaMoE format of a compressed-tensors MoE layer, None if unsupported."""
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        MEGA_MOE_BF16,
+        MEGA_MOE_NVFP4,
+    )
+
+    # Schemes may target the class name; the expert projections are Linears.
+    linear = nn.Linear(1, 1, bias=False, device="meta")
+    schemes = [
+        quant_config.get_scheme_dict(linear, f"{prefix}.experts.0.{proj}")
+        for proj in _MEGA_MOE_PROJ_TO_SHARD
+    ]
+    if all(scheme is None for scheme in schemes):
+        # Ignored by the recipe, e.g. a BF16 MTP layer.
+        online = _online_nvfp4_experts(quant_config, prefix)
+        return MEGA_MOE_NVFP4 if online else MEGA_MOE_BF16
+    # W4A16 NVFP4 has no input scales; the kernel quantizes activations.
+    if all(
+        scheme is not None
+        and quant_config._is_nvfp4_format(scheme.get("weights"))
+        and quant_config._is_nvfp4_format(scheme.get("input_activations"))
+        for scheme in schemes
+    ):
+        return MEGA_MOE_NVFP4
+    return None
+
+
+# E2M1 max times E4M3 max: largest value over its NVFP4 global scale.
+_NVFP4_MAX = 6.0 * 448.0
+# Largest L2 input the fixed scale of online-quantized experts represents.
+# GLM-5.3's MTP layer accepts drafts alike from 16 to 2048.
+_ONLINE_L2_INPUT_AMAX = 256.0
+
+
+def _online_nvfp4_experts(quant_config: typing.Any, prefix: str) -> bool:
+    """Whether `--quantization-config` selects NVFP4 with per-token activation
+    scales for the routed experts of `prefix`."""
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4DynamicToken,
+        kNvfp4Static,
+    )
+
+    online = getattr(quant_config, "online_quantization_config", None)
+    if online is None:
+        return False
+    target = online.resolve_quant_method_cls(RoutedExperts, f"{prefix}.experts")
+    if target is None:
+        return False
+    spec = target[3]
+    if spec.weight != kNvfp4Static or spec.activation != kNvfp4DynamicToken:
+        raise NotImplementedError(
+            "DeepGEMM MegaMoE quantizes experts online to nvfp4_per_token only, "
+            f"got {spec} for {prefix}.experts."
+        )
+    return True
+
+
+def _quantize_mega_moe_shard(
+    experts: typing.Any, expert_id: int, shard: str, weight: torch.Tensor
+) -> list[tuple[str, torch.Tensor]]:
+    """NVFP4 checkpoint tensors of one unquantized expert shard.
+
+    w1 and w3 take one global scale, so the first of the two waits.
+    """
+    from vllm.model_executor.layers.quantization.online.nvfp4 import (
+        _quantize_moe_weight_to_nvfp4,
+    )
+
+    if not experts._map_global_expert_id(expert_id):
+        return []
+    weight = weight.to(experts.w13_weight.device, torch.bfloat16)
+    shards = [(shard, weight)]
+    if shard != "w2":
+        pending = experts.__dict__.setdefault("_pending_online", {})
+        first = pending.pop(expert_id, None)
+        if first is None or first[0] == shard:
+            pending[expert_id] = (shard, weight.clone())
+            return []
+        shards.insert(0, first)
+    stacked = torch.cat([w for _, w in shards])[None]
+    values, scales, scale_2 = _quantize_moe_weight_to_nvfp4(stacked)
+    n, out = len(shards), []
+    for (name, _), v, s in zip(shards, values[0].chunk(n), scales[0].chunk(n)):
+        prefix = f"{expert_id}.{name}"
+        out += [
+            (f"{prefix}.weight", v),
+            (f"{prefix}.weight_scale", s),
+            (f"{prefix}.weight_scale_2", scale_2),
+        ]
+    if shard == "w2":
+        out.append((f"{expert_id}.w2.input_scale", torch.ones(1)))
+    return out
+
+
+def load_mega_moe_expert_weight(
+    modules: Mapping[str, nn.Module], name: str, weight: torch.Tensor
+) -> list[str] | None:
+    """Load one per-expert checkpoint tensor into as-is MegaMoE experts.
+
+    Returns the names of the parameters it belongs to, which is empty for a
+    tensor the kernel does not take (`w1`/`w3` input scales), or None if `name`
+    is not such a tensor and the caller should load it.
+    """
+    prefix, sep, rest = name.partition(".mlp.experts.")
+    if not sep:
+        return None
+    moe = modules.get(f"{prefix}.mlp")
+    if not isinstance(moe, DeepseekV2MoE) or not moe.use_mega_moe:
+        return None
+    if hasattr(moe.experts, "requantize_block_fp8"):
+        return None
+    expert_id, proj, suffix = rest.split(".", 2)
+    shard = _MEGA_MOE_PROJ_TO_SHARD[proj]
+    tensors = [(f"{expert_id}.{shard}.{suffix}", weight)]
+    if getattr(moe.experts, "online_nvfp4", False):
+        assert suffix == "weight", name
+        tensors = _quantize_mega_moe_shard(moe.experts, int(expert_id), shard, weight)
+    return [
+        f"{prefix}.mlp.experts.{param}" for param in moe.experts.load_weights(tensors)
+    ]
+
+
+def mega_moe_routed_experts_prefix(mlps: Iterable[nn.Module]) -> str:
+    """Submodule of ``mlp.experts`` that holds the routed expert weights:
+    MegaMoE registers them on the experts module itself."""
+    use_mega_moe = any(getattr(mlp, "use_mega_moe", False) for mlp in mlps)
+    return "" if use_mega_moe else "routed_experts"
+
+
+def finalize_mega_moe_weights(mlps: Iterable[nn.Module]) -> None:
+    """Requantize the block-FP8 shards loaded into MegaMoE experts; call from
+    the model's ``process_weights_after_loading``."""
+    for mlp in mlps:
+        if isinstance(mlp, DeepseekV2MoE):
+            mlp.finalize_mega_moe_weights()
+
+
+def reject_mega_moe_reload(model: nn.Module, model_config) -> None:
+    """Refuse a layerwise reload (in-place reload, weight transfer) of a model
+    with MegaMoE experts, after putting its previous weights back.
+
+    The reload replays block-FP8 shards into the experts, but nothing
+    requantizes them until it calls the model's process_weights_after_loading.
+    """
+    from vllm.model_executor.model_loader.reload import finalize_layerwise_reload
+
+    # TODO: Remove once vllm-project/vllm#57733 lands.
+    if any(
+        isinstance(m, DeepseekV2MoE) and m.use_mega_moe and m.experts.w13_weight.is_meta
+        for m in model.modules()
+    ):
+        finalize_layerwise_reload(model, model_config)
+        raise NotImplementedError(
+            "DeepGEMM MegaMoE does not support layerwise weight reload or weight "
+            "transfer yet"
+        )
