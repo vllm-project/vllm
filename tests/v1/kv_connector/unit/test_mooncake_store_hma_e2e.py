@@ -1527,6 +1527,19 @@ def _store_full_history(worker, store):
     return hs
 
 
+@pytest.mark.parametrize("selective", [False, True])
+def test_save_dedup_respects_selective_lease(monkeypatch, selective):
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", str(int(selective)))
+    store = _LeaseTrackingStore()
+    service = MooncakeStoreService(store)
+    service.put(["old"], [[0]], [[1]], None)
+    keys = ["old", "new", "old"]
+
+    assert service.check_save_exists(keys) == [1, 0, 1]
+    assert store.probed == (keys if selective else [])
+    assert store.lease_calls == ([] if selective else [keys])
+
+
 def test_lookup_leases_every_probed_key_by_default():
     """Without the flag, the lookup leases every candidate it finds, including
     the Mamba states at earlier block boundaries."""
