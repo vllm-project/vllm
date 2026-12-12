@@ -412,6 +412,11 @@ class EngineCoreOutputs(
     # cu_num_generated_tokens; slice_request(i) gives output i's rows.
     packed_logprobs: LogprobsLists | None = None
 
+    # In DP case, signals that this engine started a drain shutdown: to the
+    # coordinator so it drains the whole group, and to front-ends so they stop
+    # admitting requests.
+    dp_shutdown: bool = False
+
     def __post_init__(self):
         if self.timestamp == 0.0:
             self.timestamp = time.monotonic()
@@ -432,6 +437,12 @@ class EngineCoreRequestType(enum.Enum):
     WAKEUP = b"\x05"
     # Enter fault recovery at a busy-loop step boundary.
     FT_PAUSE = b"\x06"
+    # DP coordinator -> engines: drain shutdown of the whole DP group.
+    DP_SHUTDOWN = b"\x07"
+    # DP coordinator -> engines: coordinator liveness.
+    DP_HEARTBEAT = b"\x08"
+    # DP coordinator -> engines: a DP rank stopped responding.
+    DP_PEER_LOST = b"\x09"
 
 
 class ReconfigureDistributedRequest(msgspec.Struct):

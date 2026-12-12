@@ -320,6 +320,10 @@ struct WireEngineCoreOutputs {
     /// back as `new_logprobs`, and [`Self::extract`] gathers them.
     #[serde(default)]
     packed_logprobs: Option<WireLogprobs>,
+    /// In DP mode, signals that the engine started a drain shutdown, which
+    /// drains every DP engine.
+    #[serde(default)]
+    dp_shutdown: bool,
 }
 
 impl WireEngineCoreOutputs {
@@ -367,6 +371,8 @@ impl WireEngineCoreOutputs {
 pub enum DpControlMessage {
     WaveComplete(u32),
     StartWave(u32),
+    /// The engine started a drain shutdown of the whole DP group.
+    Shutdown,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -439,8 +445,9 @@ impl TryFrom<WireEngineCoreOutputs> for EngineCoreOutputs {
             &value.utility_output,
             &value.wave_complete,
             &value.start_wave,
+            value.dp_shutdown,
         ) {
-            (true, None, None, None) => Ok(RequestBatchOutputs {
+            (true, None, None, None, false) => Ok(RequestBatchOutputs {
                 engine_index: value.engine_index,
                 outputs: value.outputs,
                 scheduler_stats: value.scheduler_stats,
@@ -449,22 +456,28 @@ impl TryFrom<WireEngineCoreOutputs> for EngineCoreOutputs {
                 weight_version: value.weight_version.map(Arc::from),
             }
             .into()),
-            (false, Some(_), None, None) => Ok(UtilityCallOutput {
+            (false, Some(_), None, None, false) => Ok(UtilityCallOutput {
                 engine_index: value.engine_index,
                 timestamp: value.timestamp,
                 output: value.utility_output.unwrap(),
             }
             .into()),
-            (false, None, Some(_), None) => Ok(DpControlOutput {
+            (false, None, Some(_), None, false) => Ok(DpControlOutput {
                 engine_index: value.engine_index,
                 timestamp: value.timestamp,
                 control: DpControlMessage::WaveComplete(value.wave_complete.unwrap()),
             }
             .into()),
-            (false, None, None, Some(_)) => Ok(DpControlOutput {
+            (false, None, None, Some(_), false) => Ok(DpControlOutput {
                 engine_index: value.engine_index,
                 timestamp: value.timestamp,
                 control: DpControlMessage::StartWave(value.start_wave.unwrap()),
+            }
+            .into()),
+            (false, None, None, None, true) => Ok(DpControlOutput {
+                engine_index: value.engine_index,
+                timestamp: value.timestamp,
+                control: DpControlMessage::Shutdown,
             }
             .into()),
 
@@ -495,15 +508,17 @@ impl From<EngineCoreOutputs> for WireEngineCoreOutputs {
                 ..Default::default()
             },
             EngineCoreOutputs::DpControl(control) => {
-                let (wave_complete, start_wave) = match control.control {
-                    DpControlMessage::WaveComplete(wave) => (Some(wave), None),
-                    DpControlMessage::StartWave(wave) => (None, Some(wave)),
+                let (wave_complete, start_wave, dp_shutdown) = match control.control {
+                    DpControlMessage::WaveComplete(wave) => (Some(wave), None, false),
+                    DpControlMessage::StartWave(wave) => (None, Some(wave), false),
+                    DpControlMessage::Shutdown => (None, None, true),
                 };
                 Self {
                     engine_index: control.engine_index,
                     timestamp: control.timestamp,
                     wave_complete,
                     start_wave,
+                    dp_shutdown,
                     ..Default::default()
                 }
             }
@@ -982,6 +997,11 @@ mod tests {
                 engine_index: 0,
                 timestamp: 1.0,
                 control: DpControlMessage::WaveComplete(4),
+            }),
+            EngineCoreOutputs::DpControl(DpControlOutput {
+                engine_index: 1,
+                timestamp: 1.0,
+                control: DpControlMessage::Shutdown,
             }),
         ] {
             let frames = outputs.clone().into_frames(0).unwrap();
