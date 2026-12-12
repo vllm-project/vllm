@@ -2313,7 +2313,7 @@ def test_parallel_group_paths():
     ("sizes", "error"),
     [
         ({"tensor_parallel_group_sizes": {"q_proj": 3}}, "tp.q_proj=3"),
-        ({"tensor_parallel_group_sizes": {"attention": 1}}, "tp.attention:"),
+        ({"tensor_parallel_group_sizes": {"attention": 1}}, "tp.attention=1"),
         (
             {
                 "decode_context_parallel_size": 2,

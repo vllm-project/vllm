@@ -1273,22 +1273,17 @@ class EngineArgs:
             "placement groups for GPU selection instead.",
         )
         group_sizes_kwargs = dict(action=_SizeOrGroupSizes, type=parse_type(json.loads))
-        parser.set_defaults(
-            tensor_parallel_group_sizes={},
-            prefill_context_parallel_group_sizes={},
-            decode_context_parallel_group_sizes={},
-        )
-        parallel_group.add_argument(
-            "--tensor-parallel-size",
-            "-tp",
-            **(parallel_kwargs["tensor_parallel_size"] | group_sizes_kwargs),
-        )
-        parallel_group.add_argument(
-            "--decode-context-parallel-size",
-            "-dcp",
-            "-kvp",
-            **(parallel_kwargs["decode_context_parallel_size"] | group_sizes_kwargs),
-        )
+        for name, *aliases in (
+            ("tensor_parallel", "-tp"),
+            ("decode_context_parallel", "-dcp", "-kvp"),
+            ("prefill_context_parallel", "-pcp", "-qp"),
+        ):
+            parser.set_defaults(**{f"{name}_group_sizes": {}})
+            parallel_group.add_argument(
+                f"--{name.replace('_', '-')}-size",
+                *aliases,
+                **(parallel_kwargs[f"{name}_size"] | group_sizes_kwargs),
+            )
         parallel_group.add_argument(
             "--dcp-comm-backend",
             **parallel_kwargs["dcp_comm_backend"],
@@ -1303,12 +1298,6 @@ class EngineArgs:
                 **parallel_kwargs["cp_kv_cache_interleave_size"],
                 "default": None,
             },
-        )
-        parallel_group.add_argument(
-            "--prefill-context-parallel-size",
-            "-pcp",
-            "-qp",
-            **(parallel_kwargs["prefill_context_parallel_size"] | group_sizes_kwargs),
         )
         parallel_group.add_argument(
             "--data-parallel-size", "-dp", **parallel_kwargs["data_parallel_size"]

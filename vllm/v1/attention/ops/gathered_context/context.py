@@ -23,6 +23,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -93,8 +94,7 @@ def gathers_context(layer: Any, vllm_config: "VllmConfig") -> bool:
     return parallel_config.for_group(
         getattr(layer, "parallel_group", None)
     ).decode_context_parallel_size > 1 and (
-        parallel_config.prefill_context_parallel_size > 1
-        or _splits_tokens(layer, vllm_config)
+        parallel_config.prefill_context_parallel_size > 1 or _splits_tokens(layer)
     )
 
 
@@ -115,17 +115,20 @@ _region_token_bytes: tuple[int, int] | None = None
 def _regions(vllm_config: "VllmConfig") -> tuple[int, int]:
     global _region_token_bytes
     if _region_token_bytes is None:
-        caches = [
-            config.spec
-            for layer in vllm_config.compilation_config.static_forward_context.values()
-            if gathers_context(layer, vllm_config)
-            and (config := layer.get_kv_cache_config(vllm_config)) is not None
-        ]
-        index = [s.cache_role is SparseCacheRole.INDEXER for s in caches]
-        _region_token_bytes = (
-            max((_token_bytes(s) for s, i in zip(caches, index) if not i), default=0),
-            max((_token_bytes(s) for s, i in zip(caches, index) if i), default=0),
-        )
+        mla = index = 0
+        for layer in vllm_config.compilation_config.static_forward_context.values():
+            if not isinstance(layer, AttentionLayerBase) or not gathers_context(
+                layer, vllm_config
+            ):
+                continue
+            config = layer.get_kv_cache_config(vllm_config)
+            if config is None or not isinstance(config.spec, MLAAttentionSpec):
+                continue
+            if config.spec.cache_role is SparseCacheRole.INDEXER:
+                index = max(index, _token_bytes(config.spec))
+            else:
+                mla = max(mla, _token_bytes(config.spec))
+        _region_token_bytes = mla, index
     return _region_token_bytes
 
 

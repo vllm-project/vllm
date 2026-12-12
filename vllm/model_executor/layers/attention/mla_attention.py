@@ -334,6 +334,9 @@ from vllm.v1.kv_cache_interface import (
 )
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonMetadata,
+    )
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
@@ -668,7 +671,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         # A layer whose impl can split prefill tokens by rank joins the
         # attention group, and so do its indexer's (attention.indexer). Under
         # DCP its rows attend a gathered context of the caches.
-        indexer_cache = getattr(getattr(indexer, "indexer_op", None), "k_cache", None)
+        indexer_cache = getattr(indexer, "k_cache", None)
         self.use_attention_pcp = (
             getattr(impl, "use_attention_pcp", False)
             and not non_causal_multi_token_decode
@@ -676,6 +679,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         )
         if self.use_attention_pcp:
             self.parallel_group = ParallelGroup.ATTENTION
+            if indexer_cache is not None:
+                indexer_cache.use_attention_pcp = True
         self.gathers_context = gathers_context(self, get_current_vllm_config())
         # The layouts remap_parallelism moves attention PCP steps' activations
         # between.
@@ -1226,25 +1231,16 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         )
         num_mqa_tokens = attn_metadata.num_decode_tokens
         num_mha_tokens = q.size(0) - num_mqa_tokens
-        use_mha = True
-
-        if self.impl.is_sparse and num_mha_tokens > 0:
-            use_mha = self._use_sparse_mha(attn_metadata)
-            if not use_mha:
-                num_mqa_tokens = q.size(0)
-                num_mha_tokens = 0
+        if (
+            self.impl.is_sparse
+            and num_mha_tokens > 0
+            and not self._use_sparse_mha(attn_metadata)
+        ):
+            num_mqa_tokens = q.size(0)
+            num_mha_tokens = 0
         assert deferred_rope_kv_cache is None or (
             num_mha_tokens == 0 and mqa_q_prepared is None and q_dcp_replicated is None
         ), "a deferred RoPE + KV-cache write needs a pure decode step"
-
-        prefill_rows: PrefillRows | None = getattr(attn_metadata, "prefill_rows", None)
-        # A DCP attention PCP step exchanges the local heads' query instead of
-        # gathering it.
-        exchanges_local_query = (
-            prefill_rows is not None
-            and prefill_rows.exchange is not None
-            and prefill_rows.context is not None
-        )
 
         mha_use_quant_output = (
             quant_key is not None
@@ -1281,11 +1277,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             )
 
         if num_mqa_tokens > 0:
-            has_mla_lora = hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
-            use_fused_v_up_proj = (
-                self.W_UV_dcp is not None and not has_mla_lora and prefill_rows is None
-            )
-            mqa_output_slice = output[:num_mqa_tokens]
+            if not self.impl.is_sparse:
+                assert attn_metadata.decode is not None
+            rows = getattr(attn_metadata, "prefill_rows", None)
+            if rows is not None and rows.exchange is not None:
+                # Exchange only the local heads, even with replicated Q.
+                q_dcp_replicated = None
             if deferred_rope_kv_cache is not None:
                 mqa_q = self._prepare_mqa_query_with_rope_kv_cache(
                     q[:num_mqa_tokens],
@@ -1296,7 +1293,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 )
             elif mqa_q_prepared is not None:
                 mqa_q = mqa_q_prepared[:num_mqa_tokens]
-            elif q_dcp_replicated is not None and not exchanges_local_query:
+            elif q_dcp_replicated is not None:
                 mqa_q = self._prepare_mqa_query(
                     q_dcp_replicated[:num_mqa_tokens], qrep_decode=True
                 )
@@ -1305,73 +1302,16 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     q[:num_mqa_tokens],
                     qrep_decode=False,
                     fused_q_heads=self._fused_decode_query_heads(attn_metadata),
-                    gather_query=not exchanges_local_query,
                 )
 
-            # call decode attn
-            if not self.impl.is_sparse:
-                assert attn_metadata.decode is not None
-            if prefill_rows is not None:
-                attn_out, lse = self._forward_prefill_rows(
-                    mqa_q, kv_cache, attn_metadata, prefill_rows
-                )
-            else:
-                attn_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                    mqa_q, kv_cache, attn_metadata, self
-                )
-
-            # correct dcp attn_out with lse.
-            if self.impl.dcp_world_size > 1:
-                assert lse is not None
-                assert self.dcp_manager is not None
-                decode_metadata = attn_metadata.decode
-                if not use_mha and not attn_metadata.pcp_partitioned:
-                    seq_lens = cast(torch.Tensor, attn_metadata.seq_lens)  # type: ignore[attr-defined]
-                    query_start_loc = attn_metadata.query_start_loc
-                else:
-                    seq_lens = (
-                        decode_metadata.seq_lens
-                        if decode_metadata is not None
-                        else cast(torch.Tensor, attn_metadata.seq_lens)[  # type: ignore[attr-defined]
-                            : attn_metadata.num_decodes
-                        ]
-                    )
-                    query_start_loc = attn_metadata.query_start_loc[
-                        : attn_metadata.num_decodes + 1
-                    ]
-                # Prefill rows that attended separately have no LSE: only the
-                # decode rows that gathered their query take part in the merge.
-                num_merge_rows = lse.shape[0]
-                if use_fused_v_up_proj:
-                    assert self.dcp_manager.v_up_proj_combine is not None
-                    self.dcp_manager.v_up_proj_combine(
-                        attn_out,
-                        lse,
-                        self.W_UV_dcp,
-                        mqa_output_slice,
-                        seq_lens=seq_lens,
-                        query_start_loc=query_start_loc,
-                    )
-                elif num_merge_rows == attn_out.shape[0]:
-                    attn_out = self.dcp_manager.combine(
-                        attn_out,
-                        lse,
-                        seq_lens=seq_lens,
-                        query_start_loc=query_start_loc,
-                    )
-                elif num_merge_rows > 0:
-                    attn_out[:num_merge_rows] = self.dcp_manager.combine(
-                        attn_out[:num_merge_rows],
-                        lse,
-                        seq_lens=seq_lens,
-                        query_start_loc=query_start_loc,
-                    )
-                if self.use_pcp:
-                    attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
-
-            # v_up projection, unless the DCP merge already applied it
-            if not use_fused_v_up_proj:
-                self._v_up_proj(attn_out, out=mqa_output_slice)
+            self._forward_mqa(
+                mqa_q,
+                kv_cache,
+                attn_metadata,
+                output[:num_mqa_tokens],
+                query_gathered=mqa_q_prepared is not None
+                or q_dcp_replicated is not None,
+            )
 
         if quant_key is not None:
             quant_idx = num_mqa_tokens if mha_use_quant_output else num_actual_toks
@@ -1421,95 +1361,133 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             output_padded[num_actual_toks:].zero_()
         return output_padded
 
+    def _forward_mqa(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: torch.Tensor,
+        metadata: "MLACommonMetadata",
+        output: torch.Tensor,
+        *,
+        query_gathered: bool = False,
+    ) -> None:
+        """Attend the ordinary batch (or just its decode prefix) over local KV.
+        Separately planned prefills attend complete KV and need no DCP merge.
+        """
+        rows: PrefillRows | None = getattr(metadata, "prefill_rows", None)
+        exchange = rows.exchange if rows else None
+        dcp = self.dcp_manager
+        gather_tp = self.use_pcp and self.impl.dcp_world_size > self.impl.pcp_world_size
+        gather_dcp = dcp is not None and not self.use_pcp
+        exchange_q = exchange is not None and not exchange.sequence_parallel
+        if isinstance(q, tuple) and (gather_tp or gather_dcp or exchange_q):
+            q = torch.cat(q, dim=-1)
+        if gather_tp:
+            assert isinstance(q, torch.Tensor)
+            q = get_tp_group().all_gather(q, dim=1)
+
+        out = None
+        if rows is None or rows.num_decode_tokens:
+            local_q = q
+            if rows is not None:
+                n = rows.num_decode_tokens
+                local_q = (q[0][:n], q[1][:n]) if isinstance(q, tuple) else q[:n]
+            if gather_dcp and not query_gathered:
+                assert dcp is not None and dcp.query_gather is not None
+                assert isinstance(local_q, torch.Tensor)
+                local_q = dcp.query_gather(local_q)
+            out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
+                local_q, kv_cache, metadata, self
+            )
+            if dcp is not None:
+                assert lse is not None
+                seq_lens, query_start_loc = self._dcp_mask(metadata)
+                if (
+                    self.W_UV_dcp is not None
+                    and rows is None
+                    and not hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
+                ):
+                    assert dcp.v_up_proj_combine is not None
+                    dcp.v_up_proj_combine(
+                        out,
+                        lse,
+                        self.W_UV_dcp,
+                        output,
+                        seq_lens=seq_lens,
+                        query_start_loc=query_start_loc,
+                    )
+                    return
+                # ROCm PCP+DCP returns LSE only for the decode prefix.
+                n = lse.shape[0]
+                if n:
+                    combined = dcp.combine(
+                        out[:n], lse, seq_lens=seq_lens, query_start_loc=query_start_loc
+                    )
+                    if n == out.shape[0]:
+                        out = combined
+                    else:
+                        out[:n] = combined
+
+        if rows is not None:
+            out = self._forward_prefill_rows(q, kv_cache, rows, out)
+        assert out is not None
+        if self.use_pcp and dcp is not None:
+            out = finalize_mla_pcp_decode(out, self.num_heads)
+        self._v_up_proj(out, output)
+
+    def _dcp_mask(
+        self, metadata: "MLACommonMetadata"
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Sequence lengths and row boundaries of the DCP partials."""
+        rows = metadata.prefill_rows
+        if self.impl.is_sparse and rows is None and not self.use_pcp:
+            # Only the sparse backend knows whether this rank owns any
+            # selected keys. It returns (0, -inf) for empty rows.
+            return None, None
+        n = metadata.num_decodes
+        if rows is not None and rows.exchange is not None:
+            n = rows.exchange.num_decodes
+        if metadata.decode is not None:
+            seq_lens = metadata.decode.seq_lens
+        else:
+            sparse = cast("SparseMLACommonMetadata", metadata)
+            assert sparse.seq_lens is not None
+            seq_lens = sparse.seq_lens[:n]
+        return seq_lens, metadata.query_start_loc[: n + 1]
+
     def _forward_prefill_rows(
         self,
-        mqa_q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv_cache: torch.Tensor,
-        attn_metadata: "MLACommonMetadata",
-        prefill_rows: "PrefillRows",
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The MQA of a step whose prefill rows attend as their own batch: the
-        decode rows keep their path, and the prefill rows, exchanged by token
-        under attention PCP, attend over the gathered context under DCP. Only
-        decode rows whose query was gathered for DCP have an LSE."""
-        num_decode_tokens = prefill_rows.num_decode_tokens
-        exchange = prefill_rows.exchange
-        if isinstance(mqa_q, tuple) and exchange is not None:
-            mqa_q = torch.cat(mqa_q, dim=-1)
-
-        def rows(rows: slice):
-            if isinstance(mqa_q, tuple):
-                return tuple(part[rows] for part in mqa_q)
-            return mqa_q[rows]
-
-        decode_out = lse = None
-        if num_decode_tokens:
-            decode_q = rows(slice(num_decode_tokens))
-            if exchange is not None and prefill_rows.context is not None:
-                # The DCP path from the local heads' query.
-                decode_out = self._forward_dcp_decode(
-                    decode_q, kv_cache, attn_metadata, exchange.num_decodes
-                )
-            else:
-                decode_out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-                    decode_q, kv_cache, attn_metadata, self
-                )
-                if exchange is not None:
-                    lse = None
-        if exchange is not None:
+        rows: "PrefillRows",
+        decode_out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        exchange = rows.exchange
+        if exchange is None:
+            n = rows.num_decode_tokens
+            q = (q[0][n:], q[1][n:]) if isinstance(q, tuple) else q[n:]
+        elif not exchange.sequence_parallel:
+            assert isinstance(q, torch.Tensor)
             q = remap_parallelism(
-                mqa_q,
-                self.q_proj_parallel_config,
-                self.attention_parallel_config,
-                exchange,
+                q, self.q_proj_parallel_config, self.attention_parallel_config, exchange
             )
-        else:
-            q = rows(slice(num_decode_tokens, None))
-        if prefill_rows.context is not None:
-            # Every rank's KV shard of the rows' requests, the step's new tokens
-            # included.
-            kv_cache = prefill_rows.context.gather(kv_cache)
+        if rows.context is not None:
+            kv_cache = rows.context.gather(kv_cache)
         # Last: the output may be a view of the backend's workspace.
-        attn_out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
-            q, kv_cache, prefill_rows.attn_metadata, self
+        out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
+            q, kv_cache, rows.attn_metadata, self
         )
         if exchange is not None:
-            attn_out = remap_parallelism(
-                attn_out,
+            out = remap_parallelism(
+                out,
                 self.attention_parallel_config,
                 self._vllm_config.parallel_config,
                 exchange,
             )
             if decode_out is not None:
-                attn_out[:num_decode_tokens] = decode_out
+                out[: rows.num_decode_tokens] = decode_out
         elif decode_out is not None:
-            attn_out = torch.cat((decode_out, attn_out))
-        if lse is None:
-            lse = attn_out.new_empty((0, attn_out.shape[1]), dtype=torch.float32)
-        return attn_out, lse
-
-    def _forward_dcp_decode(
-        self,
-        q: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: "MLACommonMetadata",
-        num_decodes: int,
-    ) -> torch.Tensor:
-        """The attention output of the leading `num_decodes` requests' tokens
-        (head-sharded query) on the DCP path: query gather, the DCP-local
-        partials, LSE combine."""
-        assert self.dcp_manager is not None
-        assert self.dcp_manager.query_gather is not None
-        out, lse = self.impl.forward_mqa(  # type: ignore[attr-defined]
-            self.dcp_manager.query_gather(q), kv_cache, attn_metadata, self
-        )
-        assert lse is not None
-        return self.dcp_manager.combine(
-            out,
-            lse,
-            seq_lens=attn_metadata.seq_lens[:num_decodes],  # type: ignore[attr-defined]
-            query_start_loc=attn_metadata.query_start_loc[: num_decodes + 1],
-        )
+            out = torch.cat((decode_out, out))
+        return out
 
     def prepare_mqa_query(
         self, q: torch.Tensor, kv_c_normed: torch.Tensor, k_pe: torch.Tensor
@@ -1548,7 +1526,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             fused_q_heads=self._fused_decode_query_heads(attn_metadata),
         )
         # Concat here rather than into the backend's shared workspace.
-        return torch.cat(mqa_q, dim=-1) if isinstance(mqa_q, tuple) else mqa_q
+        q = torch.cat(mqa_q, dim=-1) if isinstance(mqa_q, tuple) else mqa_q
+        if self.dcp_manager is not None:
+            assert self.dcp_manager.query_gather is not None
+            q = self.dcp_manager.query_gather(q)
+        return q
 
     def _fused_decode_query_heads(self, attn_metadata: Any) -> int | None:
         # The impl picks the decode path per batch, so this stays per step.
@@ -1595,9 +1577,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         mqa_q: torch.Tensor,
         qrep_decode: bool,
         fused_q_heads: int | None = None,
-        gather_query: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Absorb the MQA query (and, with `gather_query`, DCP-gather it)."""
+        """Absorb the MQA query."""
         fp8_attention = is_quantized_kv_cache(self.kv_cache_dtype)
         mqa_q_nope, mqa_q_pe = mqa_q.split(
             [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
@@ -1698,23 +1679,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 )
             else:
                 mqa_q = (mqa_ql_nope, mqa_q_pe)
-        if not gather_query:
-            return mqa_q
-        # concatenate nope + pe -> (B, N, L + P) (fp8 op above may have fused)
-        if self.impl.dcp_world_size > 1:
-            assert self.dcp_manager is not None
-            if self.use_pcp:
-                if self.impl.dcp_world_size > self.impl.pcp_world_size:
-                    if isinstance(mqa_q, tuple):
-                        mqa_q = torch.cat(mqa_q, dim=-1)
-                    mqa_q = get_tp_group().all_gather(mqa_q, dim=1)
-            else:
-                if isinstance(mqa_q, tuple):
-                    # concatenate mqa_ql_nope and mqa_q_pe -> (B, N, L + P)
-                    mqa_q = torch.cat(mqa_q, dim=-1)
-                if not qrep_decode:
-                    assert self.dcp_manager.query_gather is not None
-                    mqa_q = self.dcp_manager.query_gather(mqa_q)
         return mqa_q
 
     def _use_sparse_mha(self, attn_metadata: "MLACommonMetadata") -> bool:

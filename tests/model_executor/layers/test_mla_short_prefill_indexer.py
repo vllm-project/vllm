@@ -372,7 +372,7 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         _k_scale=None,
         _k_scale_float=1.0,
         _q_scale=None,
-        _fp8_kv=True,
+        _fp8_query=True,
         _fp8_kv_needs_view=False,
         _index_rope_interleave=False,
         num_local_heads=num_heads,
@@ -392,14 +392,12 @@ def test_rocm_short_prefill_skips_indexer_q_and_scoring(
         _run_indexer=call("run_indexer"),
         reserve_profile_memory=call("reserve_profile_memory"),
         forward_impl=call("dense_mha"),
-        _build_q_for_attn=call("build_q"),
-        _forward_sparse_mqa=call("sparse_mqa"),
+        _forward_mqa=call("sparse_mqa"),
         hisparse_cache=None,
         impl=SimpleNamespace(
             prepare_for_batch=lambda attn_metadata: None,
             record_logical_topk_ready=lambda: None,
         ),
-        _compute_uv_out=call("uv_out"),
     )
 
     index_k = torch.zeros(num_tokens, 4)
