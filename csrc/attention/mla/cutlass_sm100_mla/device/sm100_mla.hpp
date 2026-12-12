@@ -74,13 +74,15 @@ public:
 
   using Kernel = Kernel_;
 
+  static constexpr int kMaxSplits = 256;
+
   using ReductionKernel = cutlass::fmha::kernel::Sm100FmhaMlaReductionKernel<
       typename Kernel::ElementOut,
       typename Kernel::ElementAcc,
       typename Kernel::ElementAcc,
       Kernel::TileShapeH::value,
       Kernel::TileShapeL::value,
-      256 /*Max split*/
+      kMaxSplits
   >;
 
   /// Argument structure: User API
@@ -161,6 +163,9 @@ public:
   /// Determines whether the GEMM can execute the given problem.
   static Status
   can_implement(Arguments const& args) {
+    if (args.split_kv > kMaxSplits) {
+      return Status::kInvalid;
+    }
     if (! Kernel::can_implement(args)) {
       return Status::kInvalid;
     }
