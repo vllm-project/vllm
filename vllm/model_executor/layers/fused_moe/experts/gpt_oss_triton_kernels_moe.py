@@ -93,6 +93,30 @@ def _constrain_sm12x_block_m(num_rows: int, num_experts: int) -> None:
     )
 
 
+# Triton <= 3.9 builds ragged TMA descriptors in Blackwell's large-allocation
+# mode, whose loads need 128 KiB of mapped memory from the tensor's start even
+# for the rows they zero-fill (triton-lang/triton#12700).
+_RAGGED_TMA_MIN_BYTES = 128 * 1024
+
+
+def _ragged_tma_input(
+    buf: torch.Tensor | None, rows: int, cols: int, like: torch.Tensor
+) -> torch.Tensor:
+    """A (rows, cols) view of `buf`, or of a new buffer if `buf` is too small,
+    that a ragged TMA load can read without running off mapped memory."""
+    nbytes = max(rows * cols * like.element_size(), _RAGGED_TMA_MIN_BYTES)
+    if (
+        buf is not None
+        and buf.numel() >= rows * cols
+        and buf.untyped_storage().nbytes() - buf.storage_offset() * buf.element_size()
+        >= nbytes
+    ):
+        return _resize_cache(buf, (rows, cols))
+    return like.new_empty((triton.cdiv(nbytes, cols * like.element_size()), cols))[
+        :rows
+    ]
+
+
 # gfx942 has no FP4 instructions, so the mxfp4 matmul upcasts inside the kernel and
 # the default tiles are slow. Use a small tile for decode-sized batches and a
 # block_m=64 tile above that. Tiles and the 512-row switch were swept on MI325X
@@ -838,17 +862,10 @@ def triton_kernel_fused_experts(
     if global_num_experts == -1:
         global_num_experts = E
 
-    if intermediate_cache is None:
-        intermediate_cache = torch.empty(
-            (batch_dim, M * topk, N // 2),
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
-        )
-
     # Add batch_dim to output buffer because matmul_ogs expects 3D output
-    intermediate_cache = _resize_cache(
-        intermediate_cache, (batch_dim, M * topk, N // 2)
-    )
+    intermediate_cache = _ragged_tma_input(
+        intermediate_cache, M * topk, N // 2, hidden_states
+    ).view(batch_dim, M * topk, N // 2)
     output_tensor = _resize_cache(output_tensor, (batch_dim, M, K))
 
     act = (
@@ -1578,8 +1595,13 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
         # Set n_expts_act to 1 to unfuse the sum so we can do it manually via moe_sum.
         routing_data.n_expts_act = 1
 
+        w2_input = intermediate_cache2[gather_indx.src_indx]
+        if w2_input.nbytes < _RAGGED_TMA_MIN_BYTES:
+            w2_input = _ragged_tma_input(None, *w2_input.shape, w2_input).copy_(
+                w2_input
+            )
         matmul_ogs(
-            intermediate_cache2[gather_indx.src_indx],
+            w2_input,
             w2,
             quant_config.w2_bias,
             routing_data,
