@@ -46,6 +46,7 @@ from vllm.entrypoints.openai.responses.protocol import (
     OutputTokensDetails,
     ResponseCompletedEvent,
     ResponseCreatedEvent,
+    ResponseFailedEvent,
     ResponseIncompleteEvent,
     ResponseInProgressEvent,
     ResponseInputOutputItem,
@@ -97,6 +98,11 @@ from vllm.utils import random_uuid
 from vllm.utils.collection_utils import as_list
 
 logger = init_logger(__name__)
+
+_ACTIVE_RESPONSE_STATUSES = frozenset(("queued", "in_progress"))
+_TERMINAL_STREAM_EVENT_TYPES = frozenset(
+    ("response.completed", "response.incomplete", "response.failed")
+)
 
 
 class OpenAIServingResponses(GenerateBaseServing):
@@ -157,11 +163,16 @@ class OpenAIServingResponses(GenerateBaseServing):
         # behavior in OpenAI's Responses API is to store the response, but
         # vLLM's default behavior is not.
         self.enable_store = envs.VLLM_ENABLE_RESPONSES_API_STORE
+        self.max_store_entries = envs.VLLM_RESPONSES_API_STORE_MAX_ENTRIES
+        if self.enable_store and self.max_store_entries <= 0:
+            raise ValueError(
+                "VLLM_RESPONSES_API_STORE_MAX_ENTRIES must be greater than 0"
+            )
         if self.enable_store:
             logger.warning_once(
-                "`VLLM_ENABLE_RESPONSES_API_STORE` is enabled. This may "
-                "cause a memory leak since we never remove responses from "
-                "the store."
+                "`VLLM_ENABLE_RESPONSES_API_STORE` is enabled. Retaining at most "
+                "%d completed responses in memory.",
+                self.max_store_entries,
             )
 
         self.use_harmony = self.model_config.hf_config.model_type == "gpt_oss"
@@ -171,20 +182,11 @@ class OpenAIServingResponses(GenerateBaseServing):
                 "and always enable tool use."
             )
         self.enable_auto_tools = enable_auto_tools
-        # HACK(woosuk): This is a hack. We should use a better store.
-        # FIXME: If enable_store=True, this may cause a memory leak since we
-        # never remove responses from the store.
         self.response_store: dict[str, ResponsesResponse] = {}
         self.response_store_lock = asyncio.Lock()
 
-        # HACK(woosuk): This is a hack. We should use a better store.
-        # FIXME: If enable_store=True, this may cause a memory leak since we
-        # never remove messages from the store.
         self.msg_store: dict[str, ResponsesPreviousMessages] = {}
 
-        # HACK(wuhang): This is a hack. We should use a better store.
-        # FIXME: If enable_store=True, this may cause a memory leak since we
-        # never remove events from the store.
         self.event_store: dict[
             str, tuple[deque[StreamingResponsesResponse], asyncio.Event]
         ] = {}
@@ -192,6 +194,68 @@ class OpenAIServingResponses(GenerateBaseServing):
         self.background_tasks: dict[str, asyncio.Task] = {}
 
         self.tool_server = tool_server
+
+    def _remove_stored_response(self, response_id: str) -> None:
+        self.response_store.pop(response_id, None)
+        self.msg_store.pop(response_id, None)
+        self.event_store.pop(response_id, None)
+
+    def _evict_stored_responses(self) -> None:
+        max_entries = getattr(self, "max_store_entries", 0)
+        if max_entries <= 0:
+            return
+        completed_response_ids = [
+            response_id
+            for response_id, response in self.response_store.items()
+            if response.status not in _ACTIVE_RESPONSE_STATUSES
+        ]
+        if len(completed_response_ids) > max_entries:
+            for response_id in completed_response_ids[:-max_entries]:
+                self._remove_stored_response(response_id)
+
+    async def _store_response(
+        self,
+        response: ResponsesResponse,
+        *,
+        messages: ResponsesPreviousMessages | None = None,
+        preserve_cancelled: bool = False,
+    ) -> None:
+        async with self.response_store_lock:
+            stored_response = self.response_store.get(response.id)
+            if (
+                preserve_cancelled
+                and stored_response is not None
+                and stored_response.status == "cancelled"
+            ):
+                return
+            self.response_store.pop(response.id, None)
+            self.response_store[response.id] = response
+            if messages is not None:
+                self.msg_store[response.id] = messages
+            self._evict_stored_responses()
+
+    async def _get_stored_response(self, response_id: str) -> ResponsesResponse | None:
+        async with self.response_store_lock:
+            response = self.response_store.pop(response_id, None)
+            if response is not None:
+                self.response_store[response_id] = response
+            return response
+
+    async def _mark_background_response_failed(
+        self, response_id: str
+    ) -> ResponsesResponse | None:
+        async with self.response_store_lock:
+            stored_response = self.response_store.get(response_id)
+            if stored_response is None:
+                return None
+            if stored_response.status not in ("completed", "cancelled"):
+                stored_response.status = "failed"
+                self.response_store.pop(response_id, None)
+                self.response_store[response_id] = stored_response
+                snapshot = stored_response.model_copy()
+                self._evict_stored_responses()
+                return snapshot
+            return None
 
     def _effective_chat_template_kwargs(
         self, request: ResponsesRequest
@@ -340,8 +404,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         # Handle the previous response ID.
         prev_response_id = request.previous_response_id
         if prev_response_id is not None:
-            async with self.response_store_lock:
-                prev_response = self.response_store.get(prev_response_id)
+            prev_response = await self._get_stored_response(prev_response_id)
             if prev_response is None:
                 return self._make_not_found_error(prev_response_id)
         else:
@@ -511,9 +574,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         assert len(generators) == 1
         (result_generator,) = generators
 
-        # Store the input messages.
-        if request.store:
-            self.msg_store[request.request_id] = messages
+        stored_messages = messages if request.store else None
 
         if request.background:
             created_time = int(time.time())
@@ -526,8 +587,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 status="queued",
                 usage=None,
             )
-            async with self.response_store_lock:
-                self.response_store[response.id] = response
+            await self._store_response(response, messages=stored_messages)
 
             # Run the request in the background.
             if request.stream:
@@ -570,6 +630,9 @@ class OpenAIServingResponses(GenerateBaseServing):
                 return self.responses_background_stream_generator(request.request_id)
             return response
 
+        store_kwargs = (
+            {"stored_messages": stored_messages} if stored_messages is not None else {}
+        )
         if request.stream:
             return self.responses_stream_generator(
                 request,
@@ -579,6 +642,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 model_name,
                 tokenizer,
                 request_metadata,
+                **store_kwargs,
             )
 
         return await self.responses_full_generator(
@@ -589,6 +653,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             model_name,
             tokenizer,
             request_metadata,
+            **store_kwargs,
         )
 
     async def _render_next_turn(
@@ -751,6 +816,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
         created_time: int | None = None,
+        stored_messages: ResponsesPreviousMessages | None = None,
     ) -> ErrorResponse | ResponsesResponse:
         if created_time is None:
             created_time = int(time.time())
@@ -925,11 +991,11 @@ class OpenAIServingResponses(GenerateBaseServing):
         )
 
         if request.store:
-            async with self.response_store_lock:
-                stored_response = self.response_store.get(response.id)
-                # If the response is already cancelled, don't update it.
-                if stored_response is None or stored_response.status != "cancelled":
-                    self.response_store[response.id] = response
+            await self._store_response(
+                response,
+                messages=stored_messages,
+                preserve_cancelled=True,
+            )
         return response
 
     def _topk_logprobs(
@@ -1113,6 +1179,23 @@ class OpenAIServingResponses(GenerateBaseServing):
             async for event in generator:
                 event_deque.append(event)
                 new_event_signal.set()  # Signal new event available
+        except Exception:
+            failed_response = await self._mark_background_response_failed(
+                request.request_id
+            )
+            if failed_response is not None and (
+                not event_deque
+                or getattr(event_deque[-1], "type", None)
+                not in _TERMINAL_STREAM_EVENT_TYPES
+            ):
+                event_deque.append(
+                    ResponseFailedEvent(
+                        type="response.failed",
+                        sequence_number=len(event_deque),
+                        response=failed_response,
+                    )
+                )
+            raise
         finally:
             new_event_signal.set()
 
@@ -1122,16 +1205,15 @@ class OpenAIServingResponses(GenerateBaseServing):
         *args,
         **kwargs,
     ):
-        response = await self.responses_full_generator(request, *args, **kwargs)
+        try:
+            response = await self.responses_full_generator(request, *args, **kwargs)
+        except Exception:
+            await self._mark_background_response_failed(request.request_id)
+            raise
 
         if isinstance(response, ErrorResponse):
             # If the request has failed, update the status to "failed".
-            response_id = request.request_id
-            async with self.response_store_lock:
-                stored_response = self.response_store.get(response_id)
-                assert stored_response is not None
-                if stored_response.status not in ("completed", "cancelled"):
-                    stored_response.status = "failed"
+            await self._mark_background_response_failed(request.request_id)
 
     async def responses_background_stream_generator(
         self,
@@ -1156,10 +1238,7 @@ class OpenAIServingResponses(GenerateBaseServing):
             while current_index < len(event_deque):
                 event = event_deque[current_index]
                 yield event
-                if getattr(event, "type", "unknown") in (
-                    "response.completed",
-                    "response.incomplete",
-                ):
+                if getattr(event, "type", "unknown") in _TERMINAL_STREAM_EVENT_TYPES:
                     return
                 current_index += 1
 
@@ -1175,8 +1254,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         | ResponsesResponse
         | AsyncGenerator[StreamingResponsesResponse, None]
     ):
-        async with self.response_store_lock:
-            response = self.response_store.get(response_id)
+        response = await self._get_stored_response(response_id)
 
         if response is None:
             return self._make_not_found_error(response_id)
@@ -1207,6 +1285,9 @@ class OpenAIServingResponses(GenerateBaseServing):
 
             # Update the status to "cancelled".
             response.status = "cancelled"
+            self.response_store.pop(response_id, None)
+            self.response_store[response_id] = response
+            self._evict_stored_responses()
 
         # Abort the request.
         if task := self.background_tasks.get(response_id):
@@ -1383,6 +1464,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
         created_time: int | None = None,
+        stored_messages: ResponsesPreviousMessages | None = None,
     ) -> AsyncGenerator[StreamingResponsesResponse, None]:
         # TODO:
         # 1. Handle disconnect
@@ -1470,6 +1552,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 tokenizer,
                 request_metadata,
                 created_time=created_time,
+                stored_messages=stored_messages,
             )
             terminal_event: StreamingResponsesResponse
             if (

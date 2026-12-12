@@ -58,6 +58,20 @@ def test_chat_template_fuel_is_not_compile_factor(monkeypatch: pytest.MonkeyPatc
     assert "VLLM_CHAT_TEMPLATE_FUEL" not in envs.compile_factors()
 
 
+def test_responses_api_store_env_defaults_and_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("VLLM_RESPONSES_API_STORE_MAX_ENTRIES", raising=False)
+    assert envs.VLLM_RESPONSES_API_STORE_MAX_ENTRIES == 1000
+
+    monkeypatch.setenv("VLLM_ENABLE_RESPONSES_API_STORE", "1")
+    monkeypatch.setenv("VLLM_RESPONSES_API_STORE_MAX_ENTRIES", "256")
+    assert envs.VLLM_RESPONSES_API_STORE_MAX_ENTRIES == 256
+    factors = envs.compile_factors()
+    assert "VLLM_ENABLE_RESPONSES_API_STORE" not in factors
+    assert "VLLM_RESPONSES_API_STORE_MAX_ENTRIES" not in factors
+
+
 def test_frontend_and_install_envs_are_not_compile_factors(
     monkeypatch: pytest.MonkeyPatch,
 ):
