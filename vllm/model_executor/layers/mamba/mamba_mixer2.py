@@ -3,6 +3,9 @@
 
 
 import itertools
+from collections.abc import Callable, Sequence
+from functools import cache
+from typing import Self
 
 import torch
 from torch import nn
@@ -26,7 +29,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.abstract import MambaBase, ReplaySSMPlan
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
@@ -43,6 +46,7 @@ from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_outpu
     selective_state_update_replayssm_output_only,
 )
 from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (  # noqa: E501
+    replayssm_materialize,
     selective_state_update_replayssm_spec,
 )
 from vllm.model_executor.layers.mamba.ops.ssd_combined import (
@@ -80,7 +84,9 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.worker.replayssm_utils import _cuda_i64_ptrs, _cuda_i64_slot_strides
 
 logger = init_logger(__name__)
 
@@ -360,6 +366,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
             )
 
         self.n_groups = n_groups
+        # n_groups before extra groups pad it to a multiple of the TP size.
+        self.model_n_groups = n_groups
         if n_groups % self.tp_size != 0:
             # - for TP we shard conv_dim by sharding on n_groups,
             # - but if n_groups cannot divide tp_size, we need to
@@ -1311,7 +1319,11 @@ class MambaMixer2(MambaBase, PluggableLayer):
         conv, temporal = spec.shapes
         x = temporal[0] * temporal[1]
         groups = (conv[0 if is_conv_state_dim_first() else 1] - x) // 2
-        return create_conv_temporal_state_spec(spec, {"x": x, "B": groups, "C": groups})
+        return create_conv_temporal_state_spec(
+            spec,
+            {"x": x, "B": groups, "C": groups},
+            conv_part_max_tp_shards=dict.fromkeys("BC", self.model_n_groups),
+        )
 
     @property
     def ssm_state_scale(self) -> torch.Tensor:
@@ -1337,6 +1349,121 @@ class MambaMixer2(MambaBase, PluggableLayer):
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
         return MambaAttentionBackendEnum.MAMBA2
+
+    def make_replayssm_materializer(
+        self, layers: Sequence[Self], plan: ReplaySSMPlan
+    ) -> Callable[[int], None]:
+        assert all(layer.A.dtype == self.A.dtype for layer in layers), (
+            "ReplaySSM trackers require equal materialization geometry"
+        )
+        if self.use_flashinfer_replayssm:
+            # FlashInfer reads the SSM state and the x and B rings with 16-byte
+            # copies. The page layout makes them aligned for supported models;
+            # fail clearly instead of faulting inside the kernel otherwise.
+            for layer in layers:
+                for name, state in zip(
+                    ("ssm state", "x ring", "B ring"),
+                    (layer.kv_cache[1], *layer.kv_cache[-4:-2]),
+                ):
+                    slot_stride = state.stride(0) * state.element_size()
+                    if state.data_ptr() % 16 or slot_stride % 16:
+                        raise ValueError(
+                            f"FlashInfer ReplaySSM needs a 16-byte-aligned {name}, "
+                            f"but layer {layer.prefix} has base address "
+                            f"{state.data_ptr():#x} and slot stride {slot_stride} "
+                            "bytes: this model's Mamba page layout is not aligned."
+                        )
+        # Per layer: the SSM state's and the x, B and dt rings' base pointers and
+        # slot strides, then A. The rings precede the ring trackers, the last state.
+        tables: list[torch.Tensor] = []
+        for idx in (1, -4, -3, -2):
+            states = [layer.kv_cache[idx] for layer in layers]
+            tables += [_cuda_i64_ptrs(states), _cuda_i64_slot_strides(states)]
+        tables.append(_cuda_i64_ptrs([layer.A for layer in layers]))
+        state, x_ring, B_ring = self.kv_cache[1], self.kv_cache[-4], self.kv_cache[-3]
+        state_dtype, input_dtype, A_dtype = state.dtype, x_ring.dtype, self.A.dtype
+        num_heads, dim, dstate = state.shape[1:]
+        heads_per_group = num_heads // B_ring.size(1)
+        ring_buffer_len = x_ring.size(2)
+
+        if not self.use_flashinfer_replayssm:
+
+            def materialize(num_reqs: int) -> None:
+                replayssm_materialize(
+                    *tables,
+                    *plan,
+                    num_reqs=num_reqs,
+                    state_dtype=state_dtype,
+                    input_dtype=input_dtype,
+                    matrixA_dtype=A_dtype,
+                    num_heads=num_heads,
+                    dim=dim,
+                    dstate=dstate,
+                    heads_per_group=heads_per_group,
+                    ring_buffer_len=ring_buffer_len,
+                )
+
+            return materialize
+
+        device = state.device
+        if self.ssm_state_quantized:
+            # 8-bit SSM state: each layer's FP32 scale page.
+            scales = [layer.ssm_state_scale for layer in layers]
+            tables += [_cuda_i64_ptrs(scales), _cuda_i64_slot_strides(scales)]
+        else:
+            zero_table = torch.zeros(len(layers), dtype=torch.int64, device=device)
+            tables += [zero_table, zero_table]
+        mamba_config = self.mamba_config
+        max_window = self.replayssm_buffer_len
+        assert max_window is not None
+
+        def materialize_flashinfer(num_reqs: int) -> None:
+            rand_seed = None
+            philox_rounds = 0
+            if mamba_config.enable_stochastic_rounding:
+                rand_seed = torch.randint(
+                    0, 2**32, (1,), device=device, dtype=torch.int64
+                )
+                philox_rounds = mamba_config.stochastic_rounding_philox_rounds or 10
+            _load_flashinfer_replayssm_materialize()(
+                *tables,
+                *plan,
+                state_dtype=state_dtype,
+                input_dtype=input_dtype,
+                matrixA_dtype=A_dtype,
+                dim=dim,
+                dstate=dstate,
+                num_heads=num_heads,
+                heads_per_group=heads_per_group,
+                max_window=max_window,
+                ring_buffer_len=ring_buffer_len,
+                pad_slot_id=NULL_BLOCK_ID,
+                rand_seed=rand_seed,
+                philox_rounds=philox_rounds,
+            )
+
+        return materialize_flashinfer
+
+    def replayssm_prefilling_rows(
+        self, attn_metadata: object, num_reqs: int
+    ) -> torch.Tensor:
+        assert isinstance(attn_metadata, Mamba2AttentionMetadata)
+        # Decodes run first; every later row rewrote its canonical state.
+        return torch.arange(num_reqs, device="cpu") >= attn_metadata.num_decodes
+
+
+@cache
+def _load_flashinfer_replayssm_materialize() -> Callable[..., None]:
+    try:
+        from flashinfer.mamba.replayssm_materialize import (
+            replayssm_materialize as flashinfer_replayssm_materialize,
+        )
+    except ImportError as e:
+        raise ImportError(
+            "FlashInfer ReplaySSM prefix caching requires "
+            "flashinfer.mamba.replayssm_materialize"
+        ) from e
+    return flashinfer_replayssm_materialize
 
 
 @eager_break_during_capture

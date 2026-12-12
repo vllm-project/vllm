@@ -128,7 +128,8 @@ Notes and current limits:
 - **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector` and `MooncakeConnector` carry checksums on their transfer side channels.
 - **Topology support:** Checksums match across different tensor-parallel (TP) sizes, pipeline-parallel (PP) sizes, block sizes, and KV cache layouts.
 - **Platform requirements:** `enable_kv_checksum` requires Triton on CUDA, ROCm, or XPU.
-- **Unsupported setups:** Startup rejects `enable_kv_checksum` when `prefill_context_parallel_size > 1` or `decode_context_parallel_size > 1`. Hybrid models skip Mamba state groups and still verify attention groups, while pure-Mamba models fail verification.
+- **Mamba state support:** Hybrid and Mamba models verify each request's transferred Mamba state slot. Layers that declare TP-sharded components (`MambaSpec.component_specs`, such as Gated Delta Net, Mamba2, linear attention, and short conv) match across different TP sizes and conv state layouts. Other Mamba layers verify when both sides use the same TP size or replicate state across TP, and fail verification otherwise.
+- **Unsupported setups:** Startup rejects `enable_kv_checksum` when `prefill_context_parallel_size > 1` or `decode_context_parallel_size > 1`.
 
 ## Development
 
