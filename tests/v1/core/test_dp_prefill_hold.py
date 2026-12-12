@@ -368,7 +368,7 @@ def test_full_prefix_hit_excluded(num_spec_tokens: int | None):
 
     scheduler.add_request(dup)
     row = hold.local_row()
-    assert row.queued == 0 and row.x == 0
+    assert row.work == 0 and row.queued == 0 and row.x == 0
 
     hold.hold = True
     output = scheduler.schedule()
@@ -376,6 +376,97 @@ def test_full_prefix_hit_excluded(num_spec_tokens: int | None):
     _finish_step(scheduler, output)
     row = hold.local_row()
     assert row.done == 1 and row.done_tokens == 0
+
+
+def test_full_prefix_hit_does_not_mark_rank_blocked_in_policy():
+    """A rank with only a full prefix hit reports work=0, so it neither breaks
+    an idle hold as blocked nor removes itself from `avail` in DP waste math."""
+    scheduler, hold = _hold_scheduler(
+        num_blocks=40,
+        block_size=16,
+        max_model_len=512,
+        enable_prefix_caching=True,
+    )
+    first, dup = create_requests(
+        num_requests=2, num_tokens=33, req_ids=["r0", "r1"], same_prompt=True
+    )
+    scheduler.add_request(first)
+    _finish_step(scheduler, scheduler.schedule())
+    scheduler.add_request(dup)
+
+    row0 = hold.local_row()
+    assert row0.work == 0 and row0.x == 0 and row0.queued == 0
+
+    # Warm a 2-rank policy with pure a*M overhead (F=0, b=0): excluding rank 0
+    # from `avail` drops n_avail 2 -> 1 and collapses a_waste to 0.
+    policy = _policy()
+    truth = (0.0, 20.0, 0.0)
+    for _ in range(4):
+        policy.update([_row(done=1, period=T_DEC, decodes=16)] * 2)
+    rng = random.Random(0)
+    for _ in range(40):
+        n_work = rng.randint(1, 2)
+        tokens = [rng.randint(256, 4096) if r < n_work else 0 for r in range(2)]
+        period = T_DEC + _extra_ms(tokens, truth) / 1e3
+        policy.update(
+            [_row(done=1, period=period, done_tokens=t, decodes=16) for t in tokens]
+        )
+
+    row0_busy_dec = row0._replace(period=T_DEC, decodes=16.0)
+    assert policy.update([row0_busy_dec, _row(period=T_DEC, decodes=16.0)]) == "idle"
+    assert policy.hold
+
+    peer_prefill = _row(period=T_DEC, decodes=16.0, work=1.0, x=2048.0, queued=1.0)
+    assert policy.update([row0_busy_dec, peer_prefill]) == "wait"
+    assert policy.hold
+
+
+def test_full_prefix_hit_respects_slot_scan_stop(monkeypatch):
+    """Full prefix hits still consume admission slots: when slots run out,
+    the scan stops without probing queued requests behind the limit."""
+    scheduler, hold = _hold_scheduler(
+        max_num_seqs=2,
+        num_blocks=40,
+        block_size=16,
+        max_model_len=512,
+        enable_prefix_caching=True,
+    )
+    first, hit1, hit2 = create_requests(
+        num_requests=3,
+        num_tokens=33,
+        req_ids=["d0", "hit1", "hit2"],
+        same_prompt=True,
+    )
+    scheduler.add_request(first)
+    _finish_step(scheduler, scheduler.schedule())
+
+    probed: list[str] = []
+    orig_probe = scheduler.kv_cache_manager.get_num_cached_tokens
+
+    def counted_probe(req):
+        probed.append(req.request_id)
+        return orig_probe(req)
+
+    monkeypatch.setattr(
+        scheduler.kv_cache_manager, "get_num_cached_tokens", counted_probe
+    )
+
+    # 1 free slot: hit1 consumes it (remaining=1), real hits slots < 0 without
+    # being probed and marks the rank capacity-blocked.
+    (real,) = create_requests(num_requests=1, num_tokens=20, req_ids=["real"])
+    scheduler.add_request(hit1)
+    scheduler.add_request(real)
+    row = hold.local_row()
+    assert row.work == 1 and row.x == 0 and row.queued == 0
+    assert probed == ["hit1"]
+
+    # Admit hit1 so slots == 0; waiting requests stop immediately with 0 probes.
+    _finish_step(scheduler, scheduler.schedule())
+    probed.clear()
+    scheduler.add_request(hit2)
+    row = hold.local_row()
+    assert row.work == 1 and row.x == 0 and row.queued == 0
+    assert probed == []
 
 
 def test_finished_step_reports_prefill_chunks_only():
