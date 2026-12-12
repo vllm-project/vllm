@@ -108,7 +108,7 @@ def get_attn_spec_kind(
     return KVCacheSpecKind.FULL_ATTENTION
 
 
-def get_attn_backend(
+def get_attn_selector_config(
     head_size: int,
     dtype: torch.dtype,
     kv_cache_dtype: str | None,
@@ -118,10 +118,9 @@ def get_attn_backend(
     use_mm_prefix: bool = False,
     use_per_head_quant_scales: bool = False,
     attn_type: str | None = None,
-    num_heads: int | None = None,
     has_sliding_window: bool = False,
-) -> type[AttentionBackend]:
-    """Selects which attention backend to use and lazily imports it."""
+) -> AttentionSelectorConfig:
+    """Build the capability inputs used to select or validate a backend."""
     if kv_cache_dtype is not None:
         assert is_known_kv_cache_dtype(kv_cache_dtype), (
             f"Invalid kv_cache_dtype: {kv_cache_dtype}. "
@@ -157,7 +156,7 @@ def get_attn_backend(
         use_adaptive_verification = model_tag != "dspark_head"
 
     attn_type = attn_type or AttentionType.DECODER
-    attn_selector_config = AttentionSelectorConfig(
+    return AttentionSelectorConfig(
         head_size=head_size,
         dtype=dtype,
         kv_cache_dtype=cast(CacheDType | None, kv_cache_dtype),
@@ -184,6 +183,39 @@ def get_attn_backend(
         ),
     )
 
+
+def get_attn_backend(
+    head_size: int,
+    dtype: torch.dtype,
+    kv_cache_dtype: str | None,
+    use_mla: bool = False,
+    has_sink: bool = False,
+    use_sparse: bool = False,
+    use_mm_prefix: bool = False,
+    use_per_head_quant_scales: bool = False,
+    attn_type: str | None = None,
+    num_heads: int | None = None,
+    has_sliding_window: bool = False,
+) -> type[AttentionBackend]:
+    """Selects which attention backend to use and lazily imports it."""
+    attn_selector_config = get_attn_selector_config(
+        head_size=head_size,
+        dtype=dtype,
+        kv_cache_dtype=kv_cache_dtype,
+        use_mla=use_mla,
+        has_sink=has_sink,
+        use_sparse=use_sparse,
+        use_mm_prefix=use_mm_prefix,
+        use_per_head_quant_scales=use_per_head_quant_scales,
+        attn_type=attn_type,
+        has_sliding_window=has_sliding_window,
+    )
+
+    from vllm.config import get_current_vllm_config
+
+    vllm_config = get_current_vllm_config()
+    cache_config = vllm_config.cache_config
+
     # A per-KV-group override (keyed by KVCacheSpecKind) takes precedence over
     # the global backend; kinds not present in the map fall back to it.
     attention_config = vllm_config.attention_config
@@ -192,7 +224,7 @@ def get_attn_backend(
         kind = get_attn_spec_kind(
             use_mla=use_mla,
             has_sliding_window=has_sliding_window,
-            attn_type=attn_type,
+            attn_type=attn_selector_config.attn_type,
         )
         backend = attention_config.backend_per_kind.get(kind.value, backend)
 
