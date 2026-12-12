@@ -1941,7 +1941,11 @@ def test_abort_requests(runner: str, abort_by: str, finish_reason, dummy_test_ve
         assert output.finished
         if runner == "pooling":
             assert output.outputs.data.numel() == 0
-            if finish_reason == FinishReason.ERROR:
+            if abort_by == "engine" and finish_reason == FinishReason.ABORT:
+                assert output.error is not None
+                assert output.error.code == "request_aborted"
+                assert output.error.retryable
+            elif finish_reason == FinishReason.ERROR:
                 assert output.error is not None
                 assert output.error.code == "engine_error"
                 assert output.error.retryable
