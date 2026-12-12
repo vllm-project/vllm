@@ -1697,3 +1697,123 @@ class TestFSPromotion:
         # The claim still reflects the full originally-requested set
         assert set(job.keys) == set(all_keys)
         assert list(job.chunk_ids) == [0, 1, 2, 3]
+
+
+# --- errno of failed jobs (JobResult.error_errno) ---
+
+
+def _raise(exc):
+    def task():
+        raise exc
+
+    return task
+
+
+def _wait_finished(pool, n):
+    pool.wait_idle()
+    finished = pool.get_finished()
+    assert len(finished) == n
+    return {f.job_id: f for f in finished}
+
+
+def test_thread_pool_reports_first_failing_errno():
+    pool = DualQueueThreadPool(n_read_threads=1, n_write_threads=0)
+    try:
+        pool.enqueue_store(1, 1, [lambda: None])
+        pool.enqueue_store(2, 1, [_raise(OSError(errno.ENOSPC, "full"))])
+        pool.enqueue_store(3, 1, [_raise(ValueError("not an OSError"))])
+        pool.enqueue_load(4, 1, [_raise(OSError("no errno"))])
+        results = _wait_finished(pool, 4)
+    finally:
+        pool.shutdown()
+
+    assert results[1].success is True and results[1].error_errno is None
+    assert results[2].success is False and results[2].error_errno == errno.ENOSPC
+    assert results[3].success is False and results[3].error_errno is None
+    assert results[4].success is False and results[4].error_errno is None
+
+
+def test_thread_pool_keeps_errno_of_first_failed_task():
+    # One thread runs the tasks in order, so EDQUOT fails first.
+    pool = DualQueueThreadPool(n_read_threads=1, n_write_threads=0)
+    try:
+        pool.enqueue_store(
+            7,
+            3,
+            [
+                lambda: None,
+                _raise(OSError(errno.EDQUOT, "quota")),
+                _raise(OSError(errno.EIO, "io")),
+            ],
+        )
+        results = _wait_finished(pool, 1)
+    finally:
+        pool.shutdown()
+
+    assert results[7].success is False
+    assert results[7].error_errno == errno.EDQUOT
+
+
+def _select_io_path(monkeypatch, use_c_ext):
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    if use_c_ext and not io_mod._HAS_FSIO_C:
+        pytest.skip("fs_io_C extension not built")
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", use_c_ext)
+
+
+def _tier(tmp_path, num_blocks=2):
+    tensor = _page_aligned_zero_tensor(num_blocks, _BLOCK_ELEMENTS)
+    return FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=1,
+        n_write_threads=1,
+    )
+
+
+def _job(job_id, n, is_promotion=False):
+    keys = [key(100 * job_id + i) for i in range(n)]
+    return make_job(job_id, keys, list(range(n)), is_promotion=is_promotion)
+
+
+@pytest.mark.parametrize("use_c_ext", [True, False])
+def test_fs_tier_reports_store_errno(tmp_path, monkeypatch, use_c_ext):
+    _select_io_path(monkeypatch, use_c_ext)
+    tier = _tier(tmp_path)
+    job = _job(1, 1)
+    # A regular file where a parent of the block's directory should be makes
+    # creating that directory fail with ENOTDIR.
+    block_dir = os.path.dirname(tier.file_mapper.get_file_name(next(iter(job.keys))))
+    parent = os.path.dirname(block_dir)
+    os.makedirs(os.path.dirname(parent), exist_ok=True)
+    open(parent, "w").close()
+    try:
+        tier.submit_store(job)
+        (result,) = drain(tier)
+    finally:
+        tier.shutdown()
+
+    assert result.success is False
+    assert result.error_errno == errno.ENOTDIR
+
+
+@pytest.mark.parametrize("use_c_ext", [True, False])
+def test_fs_tier_reports_load_errno_and_none_on_success(
+    tmp_path, monkeypatch, use_c_ext
+):
+    _select_io_path(monkeypatch, use_c_ext)
+    tier = _tier(tmp_path)
+    try:
+        tier.submit_store(_job(1, 1))
+        (stored,) = drain(tier)
+        # Nothing was stored under job 2's keys, so the load cannot open them.
+        tier.submit_load(_job(2, 1, is_promotion=True))
+        (loaded,) = drain(tier)
+    finally:
+        tier.shutdown()
+
+    assert stored.success is True and stored.error_errno is None
+    assert loaded.success is False and loaded.error_errno == errno.ENOENT

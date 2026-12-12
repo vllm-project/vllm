@@ -61,6 +61,10 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.io_errors import (
+    classify_errno,
+    indicates_tier_pressure,
+)
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -89,6 +93,10 @@ _TIER_POLL_BACKOFF_S = 1.0
 _TIER_POLL_ERROR_LOG_INTERVAL_S = 30.0
 # How long shutdown() waits for the thread to finish its round.
 _TIER_POLL_JOIN_TIMEOUT_S = 5.0
+# Consecutive transient store failures (e.g. EMFILE) a tier tolerates before
+# further ones count as back-pressure. Short bursts don't throttle a healthy
+# tier; a lasting one does, so stores stop failing one by one.
+_TRANSIENT_STORE_FAILURES_IGNORED = 10
 
 
 @dataclass(slots=True)
@@ -496,6 +504,11 @@ class TieringOffloadingManager(OffloadingManager):
         self._tier_index: dict[SecondaryTierManager, int] = {
             tier: i for i, tier in enumerate(self.secondary_tiers)
         }
+        # Consecutive transient store failures per tier (see
+        # _TRANSIENT_STORE_FAILURES_IGNORED).
+        self._transient_store_failures: dict[SecondaryTierManager, int] = {
+            tier: 0 for tier in self.secondary_tiers
+        }
 
         # Tiers that serve external requests, and so must also be serviced
         # between engine steps.
@@ -884,8 +897,27 @@ class TieringOffloadingManager(OffloadingManager):
             if finished_at is None:
                 finished_at = time.monotonic()
             detector.update(finished_at - tj.submit_time, num_bytes)
+            self._transient_store_failures[tier] = 0
         else:
-            detector.on_store_failed()
+            kind = classify_errno(completed_job.error_errno)
+            if indicates_tier_pressure(kind):
+                self._transient_store_failures[tier] = 0
+                detector.on_store_failed()
+            elif (
+                self._transient_store_failures[tier]
+                >= _TRANSIENT_STORE_FAILURES_IGNORED
+            ):
+                detector.on_store_failed()
+            else:
+                self._transient_store_failures[tier] += 1
+                logger.debug(
+                    "Tier %s store job %s failed with a %s error (errno %s); "
+                    "not counted as back-pressure",
+                    tier.tier_type,
+                    completed_job.job_id,
+                    kind.value,
+                    completed_job.error_errno,
+                )
         if detector.is_under_pressure() != was_under_pressure:
             tier_idx = self._tier_index[tier]
             logger.info(

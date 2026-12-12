@@ -333,6 +333,7 @@ class FileSystemTierManager(SecondaryTierManager):
                         transfer_time=finished.transfer_time,
                         transfer_bytes=transfer_bytes,
                         finished_at=finished.finished_at,
+                        error_errno=finished.error_errno,
                     )
                 )
                 continue
@@ -343,6 +344,7 @@ class FileSystemTierManager(SecondaryTierManager):
                     transfer_time=finished.transfer_time,
                     transfer_bytes=transfer_bytes,
                     finished_at=finished.finished_at,
+                    error_errno=None if finished.success else finished.error_errno,
                 )
             )
         return results

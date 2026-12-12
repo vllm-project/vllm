@@ -7,6 +7,7 @@ until explicitly released, allowing precise control over when the manager
 observes store completions and their apparent latency.
 """
 
+import errno
 import threading
 import time
 from collections.abc import Iterable
@@ -39,6 +40,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.manager import (
+    _TRANSIENT_STORE_FAILURES_IGNORED,
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
@@ -101,6 +103,8 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
         # When True, stores complete with success=False, like a tier whose
         # writes are rejected (e.g. ENOSPC on a full filesystem).
         self.fail_stores = False
+        # errno reported with failed stores; None means the tier doesn't know.
+        self.fail_errno: int | None = None
         self.num_store_submissions = 0
 
     def lookup(self, key, req_context):
@@ -112,7 +116,11 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
             for key in job_metadata.keys:
                 self.blocks[key] = True
         self._held_jobs.append(
-            JobResult(job_id=job_metadata.job_id, success=not self.fail_stores)
+            JobResult(
+                job_id=job_metadata.job_id,
+                success=not self.fail_stores,
+                error_errno=self.fail_errno if self.fail_stores else None,
+            )
         )
 
     def submit_load(self, job_metadata: TransferJob) -> None:
@@ -654,6 +662,57 @@ class TestBackpressure:
         assert self.tier.num_store_submissions == _BP_FAILURE_THRESHOLD
         statuses = [self.primary._policy.get(k) for k in keys]
         assert all(s is not None and s.ref_cnt == 0 for s in statuses)
+
+    def _fail_stores_with(self, fail_errno, num_stores, first_key=920):
+        bp = _ema_detector(self.tier)
+        bp._decay_half_life_s = 0.0
+        bp._completions = _BP_WARMUP
+        self.tier.fail_stores = True
+        self.tier.fail_errno = fail_errno
+        for i in range(num_stores):
+            self._store_and_complete(to_keys([first_key + i]))
+        return bp
+
+    @pytest.mark.parametrize("fail_errno", [errno.ENOSPC, errno.EDQUOT, errno.EIO])
+    def test_capacity_and_persistent_failures_activate_pressure(
+        self, setup, fail_errno
+    ):
+        """A full tier (ENOSPC/EDQUOT) or one that rejects writes (EIO) is
+        throttled after the failure threshold, as for an unknown errno."""
+        bp = self._fail_stores_with(fail_errno, _BP_FAILURE_THRESHOLD)
+        assert bp.is_under_pressure() is True
+
+    @pytest.mark.parametrize("fail_errno", [errno.EMFILE, errno.EAGAIN, errno.EINTR])
+    def test_transient_failures_do_not_activate_pressure(self, setup, fail_errno):
+        """Errors that say nothing about the tier (e.g. the process ran out of
+        file descriptors) must not throttle stores to it."""
+        bp = self._fail_stores_with(fail_errno, 3 * _BP_FAILURE_THRESHOLD)
+        assert bp.is_under_pressure() is False
+        assert bp.stats["consecutive_store_failures"] == 0
+        assert self.tier.num_store_submissions == 3 * _BP_FAILURE_THRESHOLD
+
+    def test_lasting_transient_failures_activate_pressure(self, setup):
+        """A run of transient failures longer than the tolerated burst still
+        throttles the tier, so stores stop failing one by one."""
+        n = _TRANSIENT_STORE_FAILURES_IGNORED + _BP_FAILURE_THRESHOLD
+        bp = self._fail_stores_with(errno.EMFILE, n - 1)
+        assert bp.is_under_pressure() is False
+        self._store_and_complete(to_keys([999]))
+        assert bp.is_under_pressure() is True
+
+    @pytest.mark.parametrize("interrupt_errno", [None, errno.EIO])
+    def test_transient_run_restarts_after_another_outcome(self, setup, interrupt_errno):
+        """A successful store (None), or a failure that counts anyway, ends a
+        run of transient failures, so the next run is tolerated in full again."""
+        n = _TRANSIENT_STORE_FAILURES_IGNORED
+        self._fail_stores_with(errno.EMFILE, n)
+        if interrupt_errno is None:
+            self.tier.fail_stores = False
+            self._store_and_complete(to_keys([950]))
+        else:
+            self._fail_stores_with(interrupt_errno, 1, first_key=950)
+        bp = self._fail_stores_with(errno.EMFILE, n, first_key=960)
+        assert bp.is_under_pressure() is False
 
 
 class TestStoreFailures:
