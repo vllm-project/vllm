@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
@@ -128,9 +129,13 @@ def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     q_scale = torch.empty((n_rows, 1), dtype=torch.float32, device=q.device)
     if n_rows == 0:
         return q_fp8, q_scale
-    BLOCK_R = 32
+    # Rows are independent, so the tiling does not change the output. On ROCm
+    # the kernel is latency-bound at decode sizes and small tiles are faster.
+    BLOCK_R, num_warps = (2, 1) if current_platform.is_rocm() else (32, 2)
     grid = (triton.cdiv(n_rows, BLOCK_R),)
-    _fwht_quant_kernel[grid](q, q_fp8, q_scale, n_rows, BLOCK_R=BLOCK_R, num_warps=2)
+    _fwht_quant_kernel[grid](
+        q, q_fp8, q_scale, n_rows, BLOCK_R=BLOCK_R, num_warps=num_warps
+    )
     return q_fp8, q_scale
 
 
