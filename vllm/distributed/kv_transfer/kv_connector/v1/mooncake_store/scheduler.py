@@ -180,7 +180,7 @@ class MooncakeStoreScheduler:
             self.enable_partial_hash_hits = self._store_coord.enable_partial_hash_hits
 
         self._gpu_block_pool: BlockPool | None = None
-        self._num_workers = vllm_config.parallel_config.world_size
+        self._num_workers = vllm_config.parallel_config.world_size_within_dp
         self._next_store_job_id = 0
         # store_job_id -> (referenced block ids, ranks yet to report completion)
         self._pinned_saves: dict[int, tuple[list[int], int]] = {}
