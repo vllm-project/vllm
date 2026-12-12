@@ -544,6 +544,24 @@ class FusedRMSNormGated(CustomOp):
             residual_in_fp32=residual_in_fp32,
         )
 
+    def forward_oot(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor:
+        # The kernel is Triton, so out-of-tree platforms can run it too. The
+        # base class would send them to forward_native instead.
+        return self.forward_cuda(
+            x,
+            g,
+            residual=residual,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
+        )
+
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
 @triton.autotune(
