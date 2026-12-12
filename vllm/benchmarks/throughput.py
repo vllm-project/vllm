@@ -417,7 +417,7 @@ def run_hf(
     dtype: torch.dtype | None = torch.float16,
     enable_torch_compile: bool = False,
     warmup_requests: list[SampleRequest] | None = None,
-) -> float:
+) -> tuple[float, int]:
     assert isinstance(tokenizer, PreTrainedTokenizerBase), (
         "the hf backend only supports HF tokenizers"
     )
@@ -442,10 +442,21 @@ def run_hf(
             disable_detokenize,
         )
 
-    elapsed_time, _ = _run_hf_requests(
+    return _run_hf_requests(
         llm, tokenizer, requests, n, max_batch_size, disable_detokenize
     )
-    return elapsed_time
+
+
+def _count_hf_output_tokens(
+    sequences: list[list[int]], prompt_width: int, eos_token_ids: set[int]
+) -> int:
+    count = 0
+    for sequence in sequences:
+        for token_id in sequence[prompt_width:]:
+            count += 1
+            if token_id in eos_token_ids:
+                break
+    return count
 
 
 def _run_hf_requests(
@@ -455,7 +466,11 @@ def _run_hf_requests(
     n: int,
     max_batch_size: int,
     disable_detokenize: bool,
-) -> tuple[float, None]:
+) -> tuple[float, int]:
+    eos = llm.generation_config.eos_token_id
+    eos_token_ids = {eos} if isinstance(eos, int) else set(eos or ())
+    output_tokens = 0
+    accounting_time = 0.0
     pbar = tqdm(total=len(requests))
     start = time.perf_counter()
     batch: list[str] = []
@@ -483,7 +498,7 @@ def _run_hf_requests(
 
         # Generate the sequences.
         input_ids = tokenizer(batch, return_tensors="pt", padding=True).input_ids
-        llm_outputs = llm.generate(
+        outputs = llm.generate(
             input_ids=input_ids.to(current_platform.device_type),
             do_sample=True,
             num_return_sequences=n,
@@ -492,9 +507,27 @@ def _run_hf_requests(
             use_cache=True,
             max_new_tokens=max_output_len,
         )
+        sequences = outputs if isinstance(outputs, torch.Tensor) else outputs.sequences
+        decoded_ids = None
         if not disable_detokenize:
             # Include the decoding time.
-            tokenizer.batch_decode(llm_outputs, skip_special_tokens=True)
+            decoded_ids = sequences.tolist()
+            tokenizer.batch_decode(decoded_ids, skip_special_tokens=True)
+
+        # Keep reporting work outside the measured throughput.
+        accounting_start = time.perf_counter()
+        prompt_width = input_ids.shape[1]
+        if not eos_token_ids:
+            output_tokens += sequences.shape[0] * (sequences.shape[1] - prompt_width)
+        elif decoded_ids is None:
+            output_tokens += _count_hf_output_tokens(
+                sequences[:, prompt_width:].tolist(), 0, eos_token_ids
+            )
+        else:
+            output_tokens += _count_hf_output_tokens(
+                decoded_ids, prompt_width, eos_token_ids
+            )
+        accounting_time += time.perf_counter() - accounting_start
         pbar.update(len(batch))
 
         # Clear the batch.
@@ -503,7 +536,7 @@ def _run_hf_requests(
         max_output_len = 0
     pbar.close()
     end = time.perf_counter()
-    return end - start, None
+    return end - start - accounting_time, output_tokens
 
 
 def save_to_pytorch_benchmark_format(
@@ -1050,6 +1083,7 @@ def main(args: argparse.Namespace):
     requests = get_requests(args, tokenizer)
     is_multi_modal = any(request.multi_modal_data is not None for request in requests)
     request_outputs: list[RequestOutput] | None = None
+    hf_output_tokens: int | None = None
     if args.backend == "vllm":
         if args.async_engine:
             elapsed_time = uvloop.run(
@@ -1076,7 +1110,7 @@ def main(args: argparse.Namespace):
         assert args.tensor_parallel_size == 1
         if args.profile:
             raise NotImplementedError("Profiling not implemented yet for backend='hf'.")
-        elapsed_time = run_hf(
+        elapsed_time, hf_output_tokens = run_hf(
             requests,
             args.model,
             tokenizer,
@@ -1117,11 +1151,14 @@ def main(args: argparse.Namespace):
                 for o in ro.outputs
                 if o is not None and o.token_ids is not None
             )
-        total_num_tokens = total_prompt_tokens + total_output_tokens
     else:
-        total_num_tokens = sum(r.prompt_len + r.expected_output_len for r in requests)
-        total_output_tokens = sum(r.expected_output_len for r in requests)
-        total_prompt_tokens = total_num_tokens - total_output_tokens
+        total_prompt_tokens = sum(r.prompt_len for r in requests)
+        total_output_tokens = (
+            hf_output_tokens
+            if hf_output_tokens is not None
+            else sum(r.expected_output_len for r in requests)
+        )
+    total_num_tokens = total_prompt_tokens + total_output_tokens
 
     if is_multi_modal and args.backend != "vllm-chat":
         print(
