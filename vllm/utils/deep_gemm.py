@@ -456,6 +456,14 @@ def get_mk_alignment_for_contiguous_layout() -> list[int]:
     return [mk_align_size, mk_align_size]
 
 
+@functools.cache
+def _has_single_argument_alignment_schema(fn: Callable[..., Any]) -> bool:
+    if not isinstance(fn, torch._ops.OpOverloadPacket):
+        return False
+    schema = fn._schemas.get("")
+    return schema is not None and len(schema.arguments) == 1
+
+
 def get_theoretical_mk_alignment_for_contiguous_layout(
     expected_m: int | None = None,
     num_groups: int | None = None,
@@ -477,6 +485,13 @@ def get_theoretical_mk_alignment_for_contiguous_layout(
         return _get_theoretical_mk_alignment_for_contiguous_layout_impl(expected_m)
     if num_groups <= 0:
         raise ValueError(f"num_groups must be positive, got {num_groups}")
+    # torch.library reports an arity mismatch as RuntimeError, which can
+    # also signal a real backend failure. Use its registered schema.
+    if _has_single_argument_alignment_schema(
+        _get_theoretical_mk_alignment_for_contiguous_layout_impl
+    ):
+        per_group_m = None if expected_m is None else cdiv(expected_m, num_groups)
+        return _get_theoretical_mk_alignment_for_contiguous_layout_impl(per_group_m)
     try:
         return _get_theoretical_mk_alignment_for_contiguous_layout_impl(
             expected_m, num_groups
