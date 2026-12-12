@@ -372,6 +372,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
+        select_rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
         if prev_block_output is None:
             assert prev_injection is None
@@ -411,7 +412,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
             attn_out = self.self_attn(
                 hidden_states=block_input,
                 positions=positions,
+                select_rows=select_rows,
             )
+            if select_rows is not None:
+                sel = select_rows.long()
+                hidden_states = hidden_states.index_select(0, sel)
+                if injection is not None:
+                    injection = injection.index_select(0, sel)
         else:
             raise ValueError("Invalid layer_type")
 

@@ -185,6 +185,7 @@ class Qwen4ExpQSANvidiaMetadata(AttentionMetadata):
     flashinfer_prefill: Qwen4ExpQSAFlashInferPrefillMetadata | None
     nvfp4_primts: QSAPrimTSMetadata | None = None
     seq_lens: torch.Tensor | None = None
+    num_reqs: int = 0
 
 
 class Qwen4ExpQSANvidiaMetadataBuilder(
@@ -295,6 +296,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
             num_decode_tokens=num_decode_tokens,
             flashinfer_prefill=None,
             seq_lens=cm.seq_lens[: cm.num_reqs],
+            num_reqs=cm.num_reqs,
         )
         if self.is_nvfp4 and cm.num_actual_tokens:
             spec = cast(AttentionSpec, self.kv_cache_spec)
@@ -1004,6 +1006,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         output: torch.Tensor,
         output_gate: torch.Tensor | None,
         qkv: torch.Tensor,
+        select_rows: torch.Tensor | None = None,
     ) -> None:
         # query/key/value/output_gate are None when the fused prepare runs
         # inside the indexer launch.
@@ -1071,26 +1074,51 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 num_tokens, slot_mapping.shape[0]
             )
             main_kv_cache = self.impl.kv_view(device_view)
-        selected, main_outputs = self.indexer(
-            projected_qk,
-            positions,
-            self.topk_indices_buffer[:num_tokens],
-            attn=self,
-            qkv=qkv,
-            slot_mapping=slot_mapping,
-            main_kv_cache=main_kv_cache,
-        )
-        if selected.shape != (num_tokens, self.indexer.block_topk):
-            raise RuntimeError("QSA indexer returned an invalid selection shape")
-        positions_buffer = self.topk_positions_buffer
-        if positions_buffer is None:
-            selected_positions = indexer_metadata.logical_positions[:num_tokens]
-        else:
-            if not self.indexer.skip_topk:
-                positions_buffer[:num_tokens].copy_(
-                    indexer_metadata.logical_positions[:num_tokens]
+        if select_rows is not None:
+            num_sel = select_rows.shape[0]
+            selected, main_outputs = self.indexer(
+                projected_qk,
+                positions,
+                self.topk_indices_buffer[:num_sel],
+                attn=self,
+                qkv=qkv,
+                slot_mapping=slot_mapping,
+                main_kv_cache=main_kv_cache,
+                select_rows=select_rows,
+            )
+            if selected.shape != (num_sel, self.indexer.block_topk):
+                raise RuntimeError(
+                    "QSA indexer returned an invalid sliced selection shape"
                 )
-            selected_positions = positions_buffer[:num_tokens]
+            logical_pos = indexer_metadata.logical_positions[:num_tokens]
+            sel_log_pos = logical_pos.index_select(0, select_rows.long())
+            positions_buffer = self.topk_positions_buffer
+            if positions_buffer is None:
+                selected_positions = sel_log_pos
+            else:
+                positions_buffer[:num_sel].copy_(sel_log_pos)
+                selected_positions = positions_buffer[:num_sel]
+        else:
+            selected, main_outputs = self.indexer(
+                projected_qk,
+                positions,
+                self.topk_indices_buffer[:num_tokens],
+                attn=self,
+                qkv=qkv,
+                slot_mapping=slot_mapping,
+                main_kv_cache=main_kv_cache,
+            )
+            if selected.shape != (num_tokens, self.indexer.block_topk):
+                raise RuntimeError("QSA indexer returned an invalid selection shape")
+            positions_buffer = self.topk_positions_buffer
+            if positions_buffer is None:
+                selected_positions = indexer_metadata.logical_positions[:num_tokens]
+            else:
+                if not self.indexer.skip_topk:
+                    positions_buffer[:num_tokens].copy_(
+                        indexer_metadata.logical_positions[:num_tokens]
+                    )
+                selected_positions = positions_buffer[:num_tokens]
         if main_outputs is None:
             assert key is not None and value is not None
             num_rows = slot_mapping.shape[0]
@@ -1106,6 +1134,32 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if self.index_group is not None:
             self.index_group.cache(0).finish_kv_update()
         assert query is not None and output_gate is not None
+        if select_rows is not None:
+            num_sel = select_rows.shape[0]
+            sel = select_rows.long()
+            q_sel = query[:num_tokens].index_select(0, sel)
+            gate_sel = output_gate[:num_tokens].index_select(0, sel)
+            t2r_sel = indexer_metadata.token_to_req[:num_tokens].index_select(0, sel)
+            sliced_metadata = replace(
+                main_metadata,
+                num_actual_tokens=num_sel,
+                num_decode_tokens=num_sel,
+                flashinfer_prefill=None,
+                nvfp4_primts=None,
+            )
+            self.impl.forward(
+                self,
+                q_sel,
+                self.kv_cache,
+                sliced_metadata,
+                output,
+                token_to_req=t2r_sel,
+                use_prefill_config=False,
+                output_gate=gate_sel,
+                block_indices=selected,
+                positions=selected_positions,
+            )
+            return
         self.impl.forward(
             self,
             query,
@@ -1123,6 +1177,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        select_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         if self.fuse_indexer_projection:
@@ -1141,7 +1196,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         else:
             # Norm/RoPE/gate and the K/V cache write happen inside _run_qsa.
             query = key = value = gate = None
-        attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
+        out_rows = select_rows.shape[0] if select_rows is not None else num_tokens
+        attn_output = qkv.new_empty(out_rows, self.num_heads, self.head_dim)
         self._run_qsa(
             projected_qk,
             positions,
@@ -1151,8 +1207,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             attn_output,
             gate,
             qkv,
+            select_rows=select_rows,
         )
-        flat_output = attn_output.view(num_tokens, -1)
+        flat_output = attn_output.view(out_rows, -1)
         output, _ = self.o_proj(flat_output)
         return output
 
