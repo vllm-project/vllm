@@ -280,8 +280,9 @@ pub trait ToolParser: Send {
         None
     }
 
-    /// Return the parser-provided ID for a tool call by index, if the model
-    /// emitted one.
+    /// Return the ID a tool call must carry, by index: one the model emitted,
+    /// or one the parser assigned because its chat format accepts no other
+    /// form. `None` leaves the ID to the caller.
     fn tool_call_id(&self, _tool_index: usize) -> Option<&str> {
         None
     }

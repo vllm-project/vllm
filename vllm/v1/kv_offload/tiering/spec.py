@@ -463,11 +463,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 # Create primary tier (CPU-based)
                 primary_tier = CPUPrimaryTierOffloadingManager(
                     num_chunks=self.num_chunks,
-                    cache_policy=self.eviction_policy,
-                    cache_policy_module_path=self.cache_policy_module_path,
-                    enable_events=self.kv_events_config.enable_kv_cache_events,
                     mmap_region=scheduler_mmap,
-                    info=self.cpu_info,
+                    **self._cpu_manager_kwargs(),
                 )
 
                 # Create secondary tiers. The lock is shared by the tiers and

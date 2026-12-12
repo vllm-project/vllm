@@ -68,11 +68,12 @@ Native offload core
    you touch and add no new ones. Deployment: an engine resets only its own
    cache; instances share KV only when model, dtype, and parallel layout match.
 4. **Ownership.** `RequestOffloadState` is the adapter scheduler's per-request
-   record. `ReqContext` is the manager-facing per-request context: token counts,
-   transfer params, hints, the session id, the tier filter, type-keyed scratch
-   space, and key positions. `RequestOffloadingContext` is the manager's
-   `on_new_request` return: the offload policy it applies to that request, not
-   stored state. Managers and tiers key their own per-request state by `req_id`.
+   record. `ReqContext` is the frozen manager-facing context the adapter builds
+   for each call: token counts (fixed once the request finishes), transfer
+   params, hints, the session id, the tier filter, and key positions.
+   `RequestOffloadingContext` is the manager's `on_new_request` return: the
+   offload policy it applies to that request, not stored state. Managers and
+   tiers key their own per-request state by `req_id`.
    Each layer uses the other's public accessors, never its private fields. Hit
    and admission policy live in the manager; per-tier policy is enforced by the
    tiering manager.
@@ -84,8 +85,8 @@ Native offload core
    vLLM KV-cache spec classes. Group layout and sharding stay in the adapter.
 7. **API stability.** Target: the `OffloadingManager` boundary is small and
    serializable, plain values only, with no vLLM objects, locks, tensors, or
-   callbacks. Today `ReqContext` still carries a type-keyed scratch dict and
-   live token properties, so this is directional. The beta-API policy and the
+   callbacks. Today `ReqContext` still carries the request's key positions, so
+   this is directional. The beta-API policy and the
    wire-protocol exception are in
    [CODE_PRINCIPLES](CODE_PRINCIPLES.md#api-stability).
 
