@@ -787,6 +787,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
+        if getattr(moe_config, "apply_router_weight_on_input", False):
+            return False, "kernel does not support apply_router_weight_on_input"
         # Check the gemm type first: the base check warns about activation
         # quantization fallbacks of kernels it accepts.
         if cls._supports_current_device():

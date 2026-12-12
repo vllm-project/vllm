@@ -1378,6 +1378,7 @@ class FusedMoEConfig:
     max_num_tokens: int = SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS_FOR_BATCHED_DP
     elastic_ep_max_dp_size: int | None = None
     has_bias: bool = False
+    apply_router_weight_on_input: bool = False
     is_lora_enabled: bool = False
     has_hash_routing: bool = False
     # Routes are adjusted between routing and expert execution.
