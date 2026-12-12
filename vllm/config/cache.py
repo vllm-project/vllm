@@ -396,6 +396,12 @@ class CacheConfig:
     gpu_memory_utilization. Note that kv_cache_memory_bytes
     (when not-None) ignores gpu_memory_utilization"""
 
+    limit_kv_cache_to_workload: bool = False
+    """Cap the device KV cache at the blocks needed for max_num_seqs requests
+    at max_model_len, subject to available memory. This can leave fewer blocks
+    for caching prefixes across requests. Incompatible with kv_cache_memory_bytes
+    and num_gpu_blocks_override."""
+
     enable_extensible_kv_cache: bool = Field(default=None)  # type: ignore[assignment]
     """Reserve the KV cache address range with device virtual memory and commit
     physical pages after warmup, so the cache is sized from the memory actually
@@ -436,6 +442,7 @@ class CacheConfig:
             # Runtime/derived knobs that don't affect compiled graph shape
             "gpu_memory_utilization",
             "kv_cache_memory_bytes",
+            "limit_kv_cache_to_workload",
             "is_attention_free",
             "num_gpu_blocks_override",
             "enable_prefix_caching",
@@ -495,6 +502,18 @@ class CacheConfig:
             self.block_size = self.DEFAULT_BLOCK_SIZE
         else:
             self.user_specified_block_size = True
+        return self
+
+    @model_validator(mode="after")
+    def _validate_workload_limit(self) -> "CacheConfig":
+        if self.limit_kv_cache_to_workload and (
+            self.kv_cache_memory_bytes is not None
+            or self.num_gpu_blocks_override is not None
+        ):
+            raise ValueError(
+                "limit_kv_cache_to_workload cannot be combined with "
+                "kv_cache_memory_bytes or num_gpu_blocks_override."
+            )
         return self
 
     @property

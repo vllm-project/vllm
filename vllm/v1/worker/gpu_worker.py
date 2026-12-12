@@ -1242,7 +1242,7 @@ class Worker(WorkerBase):
                 f"into requested memory, or `--kv-cache-memory="
                 f"{kv_cache_memory_bytes_to_gpu_limit}` "
                 f"({format_gib(kv_cache_memory_bytes_to_gpu_limit)} GiB) to fully "
-                f"utilize gpu memory. Current kv cache memory in use is "
+                f"utilize gpu memory. The profiled KV cache budget is "
                 f"{format_gib(self.available_kv_cache_memory_bytes)} GiB."
             )
 
