@@ -5,12 +5,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from math import prod
-from typing import Any, final
+from typing import TYPE_CHECKING, Any, final
 
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -48,7 +47,8 @@ from vllm.v1.worker.ubatching import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
-logger = init_logger(__name__)
+if TYPE_CHECKING:
+    pass
 
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
@@ -141,6 +141,16 @@ class FusedMoEActivationFormat(Enum):
         return self == FusedMoEActivationFormat.BatchedExperts
 
 
+class RouterWeightApplication(Enum):
+    """Stage applying per-token topk weights for input-side router weighting.
+
+    RoutedScaleMode separately controls the layer's routed_scaling_factor.
+    """
+
+    PREPARE = "prepare"
+    GEMM1 = "gemm1"
+
+
 @dataclass(slots=True)
 class ExpertTokensMetadata:
     """Metadata regarding expert-token routing."""
@@ -151,6 +161,8 @@ class ExpertTokensMetadata:
     # local->global expert-id offset, set when globalization is deferred to the
     # experts' fused align kernel.
     rank_expert_offset: int | None = None
+    expert_input_alignment: int | None = None
+    """Alignment of input rows already grouped by expert, including padding."""
 
     @staticmethod
     def make_from_list(
@@ -222,6 +234,17 @@ PrepareMonolithicResultType = tuple[
 ]
 
 ReceiverType = Callable[[], PrepareResultType]
+
+# (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias) returned by
+# `prepare_mxfp4_weights`. Triton backends return `PrecisionConfig` scales.
+Mxfp4MoEWeights = tuple[
+    torch.Tensor,
+    torch.Tensor,
+    Any,
+    Any,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]
 
 ################################################################################
 # Prepare/Finalize
@@ -597,6 +620,15 @@ class FusedMoEExperts(ABC):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
         pass
 
+    # Experts whose kernels need a load-time FP8 weight layout may define
+    # `prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale,
+    # w2_input_scale) -> (w13, w2, w13_scale, w2_scale)` as a static method.
+    # It is optional: without it, the loaded weights are used as is.
+    # Experts that run MXFP4 weights must define `prepare_mxfp4_weights(layer,
+    # w13, w2, w13_scale, w2_scale, w13_bias, w2_bias, activation_key) ->
+    # Mxfp4MoEWeights`. `activation_key` is the activation the experts run.
+    # Anything else they need comes from `layer.moe_config`.
+
     # Tensors this object allocates that its kernels read.
     kept_constants: tuple[str, ...] = ()
 
@@ -642,6 +674,9 @@ class FusedMoEExperts(ABC):
         Sample subclasses that override are AITER and FlashInfer CUTLASS.
         """
         return False
+
+    def router_weight_application(self) -> RouterWeightApplication:
+        return RouterWeightApplication.PREPARE
 
     @staticmethod
     @abstractmethod
@@ -691,6 +726,18 @@ class FusedMoEExperts(ABC):
             return False, _make_reason("hash routing")
         elif moe_config.require_decomposed_backend and cls.is_monolithic():
             return False, _make_reason("routes adjusted after routing")
+        elif (
+            moe_config.require_partial_expert_execution
+            and cls.is_monolithic()
+            and not cls.supports_partial_expert_execution(moe_config)
+        ):
+            return False, _make_reason("partial expert execution")
+        elif (
+            moe_config.require_routing_replay_capture
+            and cls.is_monolithic()
+            and not cls.supports_routing_replay_capture()
+        ):
+            return False, _make_reason("routing replay capture")
         elif not cls._supports_routing_method(
             moe_config.routing_method, weight_key, executed_key
         ):
@@ -717,6 +764,26 @@ class FusedMoEExperts(ABC):
         ):
             return False, reason
         return True, None
+
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        """Whether monolithic routing can execute only a local expert range.
+
+        Route over `global_num_experts`, but access weights/scales only for
+        the configured local range. Selected experts outside that range add
+        zero without changing the original routing weights. An entirely
+        nonlocal selection must produce zero output, without dummy weights.
+        """
+        return False
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        """Whether the kernel can capture its selected logical expert IDs.
+
+        Monolithic kernels exposing `routing_replay_out` should override.
+        Captured IDs must include selections outside the local expert range.
+        """
+        return False
 
     @staticmethod
     @abstractmethod
@@ -1147,14 +1214,6 @@ class FusedMoEExpertsMonolithic(FusedMoEExperts):
     def is_monolithic() -> bool:
         return True
 
-    def supports_routing_replay_capture(self) -> bool:
-        """Whether this expert supports routing replay capture.
-
-        Subclasses backed by a kernel that exposes routed expert IDs
-        (e.g. FlashInfer's `routing_replay_out`) should override.
-        """
-        return False
-
     def supports_precomputed_routing(self) -> bool:
         """Whether `apply_precomputed_routing` is implemented."""
         return False
@@ -1218,6 +1277,8 @@ class FusedMoEKernelModularImpl:
     ):
         self.prepare_finalize = prepare_finalize
         self.fused_experts = fused_experts
+        self.router_weight_application = fused_experts.router_weight_application()
+
         # Experts that globalize recv_topk_idx themselves let a capable prepare
         # stage skip its standalone launch.
         from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
@@ -1230,6 +1291,7 @@ class FusedMoEKernelModularImpl:
             and hasattr(prepare_finalize, "defer_globalize")
         ):
             prepare_finalize.defer_globalize = True
+
         self.shared_experts: SharedExperts | None = None
         moe_parallel_config = fused_experts.moe_config.moe_parallel_config
         self.moe_parallel_config = moe_parallel_config
@@ -1640,9 +1702,9 @@ class FusedMoEKernelModularImpl:
             expert_map (Optional[torch.Tensor]): A tensor mapping expert indices
                 from the global expert space to the local expert space of the
                 expert parallel shard.
-            apply_router_weight_on_input (bool): When true, the topk weights are
-                applied directly on the inputs. This is only applicable when
-                topk is 1.
+            apply_router_weight_on_input (bool): Apply router weights before
+                activation. The expert selects whether prepare or GEMM1 applies
+                them; GEMM2 and finalize must not apply them again.
             shared_experts: SharedExperts | None. The shared experts if any.
             shared_experts_input (Optional[torch.Tensor]): Optional separate
                 input for shared experts. For latent MoE, this is the original
@@ -1665,13 +1727,17 @@ class FusedMoEKernelModularImpl:
         if global_num_experts == -1:
             global_num_experts = local_num_experts
 
+        apply_router_weight_in_prepare = (
+            apply_router_weight_on_input
+            and self.router_weight_application == RouterWeightApplication.PREPARE
+        )
         a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
             hidden_states,
             topk_weights,
             topk_ids,
             global_num_experts,
             expert_map,
-            apply_router_weight_on_input,
+            apply_router_weight_in_prepare,
         )
 
         # Stash the original unquantized hidden states on the LoRA context

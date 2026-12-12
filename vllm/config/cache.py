@@ -174,7 +174,9 @@ def is_known_kv_cache_dtype(name: str) -> bool:
 
 
 MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
-MambaCacheMode = Literal["align", "none"]
+MambaSSMDType = Literal["auto", "float32", "float16", "bfloat16", "int8", "fp8"]
+QUANTIZED_MAMBA_SSM_DTYPES: tuple[str, ...] = ("int8", "fp8")
+"""SSM state dtypes stored with an FP32 scale per state row."""
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
 
@@ -211,6 +213,10 @@ class CacheConfig:
     `block_size` is divisible by it, enabling cache hits at boundaries
     inside a physical block. It controls matching granularity only, not how
     often states are stored.
+
+    An explicit value fails at startup if prefix-cache hits would fall back
+    to the scheduler block size (for example, when a sliding-window group
+    requires block-aligned lookups).
 
     This equals to the `hash_block_size` used throughout the KV cache code.
     """
@@ -286,10 +292,11 @@ class CacheConfig:
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)
     """Token interval between retained sliding-window and Mamba prefix-cache
     checkpoints. `0` retains only semantic checkpoints, including the latest
-    replay boundary and shared-prefix junctions. Positive values additionally
-    retain periodic checkpoints at the specified interval, which must be a
-    multiple of the scheduler block size. `None` retains checkpoints densely.
-    Applies only to sliding-window and Mamba cache groups."""
+    replay boundary and shared-prefix junctions. `None` retains checkpoints
+    densely. Positive values additionally retain periodic checkpoints at the
+    specified interval, which must be a multiple of the scheduler block size;
+    positive values apply only to sliding-window cache groups (Mamba and hybrid
+    Mamba models only allow `0` or `None`)."""
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
@@ -308,36 +315,34 @@ class CacheConfig:
     """The data type to use for the Mamba cache (both the conv as well as the
     ssm state). If set to 'auto', the data type will be inferred from the model
     config."""
-    mamba_ssm_cache_dtype: MambaDType = "auto"
+    mamba_ssm_cache_dtype: MambaSSMDType = "auto"
     """The data type to use for the Mamba cache (ssm state only, conv state will
     still be controlled by mamba_cache_dtype). If set to 'auto', the data type
-    for the ssm state will be determined by mamba_cache_dtype."""
-    mamba_cache_mode: MambaCacheMode = "none"
-    """The cache strategy for Mamba layers, derived from `enable_prefix_caching`:
-
-    - "none": prefix caching is disabled.
-    - "align": prefix caching is enabled. Only cache the mamba state of the last
-      token of each scheduler step and when the token is at position
-      i * block_size.
-    """
+    for the ssm state will be determined by mamba_cache_dtype. 'int8' and 'fp8'
+    (E4M3FN) store one FP32 scale per state row; only Mamba2 decode and prefill
+    backends that declare these dtypes accept them (currently FlashInfer
+    ReplaySSM with Triton prefill). Decode writes honor the Mamba
+    stochastic-rounding settings; prefill uses nearest rounding."""
     enable_mamba_shared_prefix_checkpoint: bool = False
-    """Also register a Mamba "align" checkpoint at the shared-prefix junction --
-    where an EAGLE/MTP sibling was observed to resume -- instead of only at the
-    prompt tail. Off by default; only takes effect with prefix caching enabled,
-    EAGLE on the Mamba group, and a prefix match unit smaller than the Mamba
-    block size."""
+    """Also register a Mamba checkpoint at the shared-prefix junction --
+    where a sibling request was observed to resume -- instead of only at the
+    prompt tail. Off by default; only takes effect with prefix caching enabled
+    and a prefix match unit smaller than the Mamba block size."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
-    """ReplaySSM logical history length B for Mamba2. Triton standard decode
-    uses B physical rows; FlashInfer and Triton speculative decoding use B+T,
-    where T is the target verification length. Kimi-K3 speculative decode does
-    not use B. Default 16."""
+    """ReplaySSM logical history length B. Mamba2 Triton standard decode and
+    Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
+    DeltaNet; FlashInfer and Triton speculative decoding use B+T, where T is
+    the target verification length. Kimi-K3 speculative decode does not use B.
+    Default 16."""
     use_replayssm: bool = False
-    """Use the ReplaySSM Mamba2 decode kernel: cache recent SSM inputs and skip
-    the per-step full-state store, writing the checkpoint back only on flush.
-    Triton and FlashInfer support the 'none' and 'align' Mamba cache modes.
-    Mamba2 speculative decoding supports both backends. Pipeline parallelism is not
-    supported. Flushes are most efficient when mamba_block_size is a
-    multiple of replayssm_buffer_len, but this is not required."""
+    """Use the ReplaySSM decode kernels for Mamba2 and Gated DeltaNet (Qwen3.5,
+    Qwen4Exp): cache recent SSM inputs and skip the per-step full-state store,
+    writing the checkpoint back only on flush. Triton and FlashInfer support
+    Mamba prefix caching on and off. Mamba2 speculative decoding supports both
+    backends; Gated DeltaNet supports Triton standard and speculative decode.
+    Pipeline parallelism is not supported. Flushes are most efficient when
+    mamba_block_size is a multiple of replayssm_buffer_len, but this is not
+    required."""
     use_kda_recoverssm: bool = field(default=False, init=False)
     """Whether Kimi-K3 KDA uses RecoverSSM speculative decode."""
 
@@ -346,9 +351,6 @@ class CacheConfig:
     """The number of blocks to allocate for GPU memory."""
     num_cpu_blocks: int | None = field(default=None, init=False)
     """The number of blocks to allocate for CPU memory."""
-
-    simple_cpu_offload_num_blocks: int | None = field(default=None, init=False)
-    """Worker-aligned offload block count for `SimpleCPUOffloadConnector`."""
 
     # Set after KV cache initialization.
     effective_attention_block_size: int | None = field(default=None, init=False)
@@ -398,15 +400,15 @@ class CacheConfig:
     """Reserve the KV cache address range with device virtual memory and commit
     physical pages after warmup, so the cache is sized from the memory actually
     free after CUDA graph capture rather than from a profiling estimate. If
-    unspecified, enabled on CUDA and ROCm unless kv_cache_memory_bytes is set,
-    or NIXL on device memory has no IMEX channel; falls back to estimate-based
-    sizing where the driver lacks VMM support. Explicitly requesting it where
-    unsupported is an error. On unpartitioned discrete ROCm GPUs, the sizing
-    adds back free memory that HIP hides by counting each allocation as at
-    least 2 MiB, so gpu_memory_utilization bounds exact device memory use
-    there. When a KV connector registers the KV cache for RDMA or exports it to
-    another process, each segment is backed by a single physical allocation;
-    connectors declare this by overriding
+    unspecified, enabled on CUDA and ROCm (off on XPU) unless kv_cache_memory_bytes is
+    set, or NIXL on device memory has no IMEX channel; falls back to
+    estimate-based sizing where the driver lacks VMM support. Explicitly
+    requesting it where unsupported is an error. On unpartitioned discrete ROCm
+    GPUs, the sizing adds back free memory that HIP hides by counting each
+    allocation as at least 2 MiB, so gpu_memory_utilization bounds exact device
+    memory use there. When a KV connector registers the KV cache for RDMA or
+    exports it to another process, each segment is backed by a single physical
+    allocation; connectors declare this by overriding
     `KVConnectorBase_V1.kv_cache_access`."""
 
     kv_offloading_size: float | None = None
@@ -450,7 +452,6 @@ class CacheConfig:
             # Post-init/derived counters
             "num_gpu_blocks",
             "num_cpu_blocks",
-            "simple_cpu_offload_num_blocks",
             "effective_attention_block_size",
             "kv_cache_size_tokens",
             "kv_cache_max_concurrency",

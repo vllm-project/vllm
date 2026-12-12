@@ -17,7 +17,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.logger import init_logger
 from vllm.model_executor.kernels.mhc.tilelang import (
     hc_head_fused_kernel_tilelang,
     mhc_fused_post_pre_tilelang,
@@ -90,8 +89,6 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
-
-logger = init_logger(__name__)
 
 
 class MegaGateRoutingMetadata(typing.NamedTuple):
@@ -976,10 +973,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # of shape (num_tokens, hc_mult, hidden_size) — V4 expands the
         # token embedding to hc_mult streams before the first decoder
         # layer and keeps that shape until hc_head() collapses it.
+        # With sequence parallelism, each TP rank receives its own rows.
+        rows = batch_size
+        if self.use_sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         return IntermediateTensors(
             {
                 "hidden_states": torch.zeros(
-                    (batch_size, self.hc_mult, self.config.hidden_size),
+                    (rows, self.hc_mult, self.config.hidden_size),
                     dtype=dtype,
                     device=device,
                 ),
@@ -1010,9 +1011,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
+                    forward_context.is_padding, positions
                 )
-            hidden_states = sp_shard(hidden_states)
+            if get_pp_group().is_first_rank:
+                hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
 
         mega_gate_metadata = None
@@ -1061,9 +1063,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     hidden_states, residual, post_mix, res_mix
                 )
 
-        if self.use_sequence_parallel:
-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
                 {
@@ -1071,6 +1070,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     **self.pack_local_aux_hidden_states(aux_hidden_states),
                 }
             )
+
+        if self.use_sequence_parallel:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         if self._mtp_hidden_buffer is not None:
             num_tokens = hidden_states.shape[0]
@@ -1352,6 +1354,8 @@ class DeepseekV4ForCausalLM(
     DeepseekV4MixtureOfExperts,
 ):
     model_cls = DeepseekV4Model
+    # MegaMoE routing reads token ids on every PP stage.
+    requires_raw_input_tokens = True
 
     # Default mapper assumes the original FP4-expert checkpoint layout.
     # Overridden per-instance in __init__ when expert_dtype != "fp4".

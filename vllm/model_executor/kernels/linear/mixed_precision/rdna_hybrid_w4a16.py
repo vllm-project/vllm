@@ -3,9 +3,9 @@
 """Hybrid W4A16 kernel: Triton for prefill, HIP skinny for decode.
 
 Routes based on the activation shape:
-  M <= MAX_SKINNY_BATCH_SIZE and K*M <= MEDIUM_SKINNY_LIMIT_ELEMENTS:
+  M <= _max_skinny_batch_size() and K*M <= MEDIUM_SKINNY_LIMIT_ELEMENTS:
       HIP skinny GEMM (wvSplitK_int4_g)
-  M >= MIN_DENSE_M:  dense GEMM on a cached dequantized copy, when
+  M >= MIN_DENSE_M[dtype]:  dense GEMM on a cached dequantized copy, when
       `KernelConfig.rdna_hybrid_w4a16_prefill_dequant` is "enable"
   otherwise: Triton W4A16 fused dequant GEMM
 
@@ -20,6 +20,7 @@ from contextlib import AbstractContextManager, nullcontext
 
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -82,7 +83,8 @@ def _profile_scope(name: str) -> AbstractContextManager:
     return torch.profiler.record_function(name)
 
 
-# Maximum activation rows supported by HIP skinny (Python M maps to C++ N_in).
+# Maximum activation rows routed to HIP skinny (Python M maps to C++ N_in),
+# except on gfx1151, which uses MAX_SKINNY_BATCH_SIZE_GFX1151.
 # When K*M exceeds regular LDS capacity, the C++ medium kernel caches the
 # prefix in LDS and reads the remaining activation elements from global memory.
 # On gfx115x the K*M term is dropped entirely: deep-K shapes stage every
@@ -90,14 +92,18 @@ def _profile_scope(name: str) -> AbstractContextManager:
 # multiple of the kernel's row tile does the medium kernel fall back to reading
 # the rows that do not fit from global memory.
 MAX_SKINNY_BATCH_SIZE = 5
+# On gfx1151 HIP beats Triton up to 8 rows and is level with it by 16. Other
+# gfx115x are untested and keep 5.
+MAX_SKINNY_BATCH_SIZE_GFX1151 = 8
 # 64 KiB per-workgroup LDS limit expressed in fp16 elements.
 # (AMD RDNA has 128 KiB total LDS per CU, but 64 KiB per workgroup.)
 LDS_CAPACITY_ELEMENTS = 64 * 1024 // 2  # 32768 fp16 elements
 MEDIUM_SKINNY_LIMIT_ELEMENTS = int(LDS_CAPACITY_ELEMENTS * 1.2)
 # M counts tokens in the forward pass, not requests: one long prefill qualifies.
 # The dense copy reads 4x the weight bytes of int4, so it only pays off once
-# the GEMM is compute bound.
-MIN_DENSE_M = 256
+# the Triton GEMM is compute bound. On gfx1151 that happens much earlier for
+# bf16, which dequantizes in scalar ALU (no packed bf16 FMA on RDNA3).
+MIN_DENSE_M = {torch.float16: 256, torch.bfloat16: 65}
 
 
 # ---------------------------------------------------------------------------
@@ -647,13 +653,8 @@ def _act_pad_bytes(row_bytes: int) -> int:
     return _STRIDE_PAD_BYTES
 
 
-def pack_skinny_int4(unpacked: torch.Tensor) -> torch.Tensor:
-    """Pack [N, K] uint4 into the skinny weight layout the kernels consume.
-
-    ExLlama shuffle to [N, K//8] int32, viewed as int8 [N, K//2]. On gfx1151
-    the row stride is nudged off the cliff (see `_weight_pad_bytes`).
-    """
-    shuffled = pack_int4_exllama_shuffle(unpacked)
+def _to_skinny_int4(shuffled: torch.Tensor) -> torch.Tensor:
+    """View shuffled [N, K//8] int32 weights as int8, padding gfx1151 rows."""
     n_rows, k8 = shuffled.shape
     pad_int32 = _weight_pad_bytes(k8 * 4) // 4
     if not (pad_int32 and _on_gfx1151()):
@@ -721,6 +722,12 @@ def pack_scale_zp_carrier(scales: torch.Tensor, zp: torch.Tensor) -> torch.Tenso
 # ---------------------------------------------------------------------------
 
 
+def _max_skinny_batch_size() -> int:
+    if _on_gfx1151():
+        return MAX_SKINNY_BATCH_SIZE_GFX1151
+    return MAX_SKINNY_BATCH_SIZE
+
+
 def _pad_activation_rows(x_2d: torch.Tensor) -> torch.Tensor:
     """Copy `x_2d` into a row-padded buffer when its row stride is on the cliff.
 
@@ -765,17 +772,19 @@ def _rdna_hybrid_w4a16_apply_impl(
     K = x_2d.shape[1]
     N = w_q.shape[0]
 
-    if M <= MAX_SKINNY_BATCH_SIZE and (
+    symmetry = "asym" if w_zp is not None else "sym"
+
+    if _max_skinny_batch_size() >= M and (
         K * M <= MEDIUM_SKINNY_LIMIT_ELEMENTS or _on_gfx115x()
     ):
-        with _profile_scope(f"wvsplitk_int4 {M}x{N}x{K}"):
+        with _profile_scope(f"wvsplitk_int4 {M}x{N}x{K} g={group_size} {symmetry}"):
             return ops.wvSplitK_int4_g(w_q, x_2d, w_s, cu_count, group_size, w_zp, bias)
 
-    if w_dequant is not None and M >= MIN_DENSE_M:
+    if w_dequant is not None and MIN_DENSE_M[x_2d.dtype] <= M:
         with _profile_scope(f"hybrid_dequant_w4a16 {M}x{N}x{K}"):
             return rocm_unquantized_gemm_impl(x_2d, w_dequant, bias)
 
-    with _profile_scope(f"hybrid_triton_w4a16 {M}x{N}x{K}"):
+    with _profile_scope(f"hybrid_triton_w4a16 {M}x{N}x{K} g={group_size} {symmetry}"):
         output = triton_w4a16_skinny_fmt_gemm(
             a=_pad_activation_rows(x_2d),
             b_q=w_q.view(torch.int32),
@@ -913,16 +922,22 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
 
         w_q_raw = getattr(layer, self.w_q_name)
 
-        unpacked = unpack_quantized_values_into_int32(
-            w_q_raw.data, c.weight_type, packed_dim=w_q_raw.packed_dim
-        )
-        # AWQ weights arrive as (K, N) with output_dim=1;
-        # compressed-tensors arrive as (N, K) with output_dim=0.
-        if getattr(w_q_raw, "output_dim", 0) != 0:
-            unpacked = unpacked.t().contiguous()
+        kernel_config = get_current_vllm_config().kernel_config
+        cache_dequant = kernel_config.rdna_hybrid_w4a16_prefill_dequant == "enable"
+        if cache_dequant:
+            unpacked = unpack_quantized_values_into_int32(
+                w_q_raw.data, c.weight_type, packed_dim=w_q_raw.packed_dim
+            )
+            if getattr(w_q_raw, "output_dim", 0) != 0:
+                unpacked = unpacked.t().contiguous()
 
-        # Store as int8; Triton reinterprets via .view(torch.int32) at apply time.
-        w_q_skinny = pack_skinny_int4(unpacked)
+        packed = w_q_raw.data
+        if w_q_raw.packed_dim != 0:
+            packed = packed.t()
+        # GPTQ shuffle mutates a contiguous [K//8, N] tensor.
+        packed = packed.clone(memory_format=torch.contiguous_format)
+        ops.gptq_shuffle(packed, 4)
+        w_q_skinny = _to_skinny_int4(packed.t())
 
         # Permute via `_transform_param`, so the loader params keep their dims.
         if c.zero_points:
@@ -944,8 +959,7 @@ class RDNAHybridW4A16LinearKernel(MPLinearKernel):
             ).data.contiguous(),
         )
 
-        kernel_config = get_current_vllm_config().kernel_config
-        if kernel_config.rdna_hybrid_w4a16_prefill_dequant == "enable":
+        if cache_dequant:
             _, w_s, w_zp = self._get_weight_params(layer)
             self._cache_dequant_weight(
                 layer, unpacked, w_s.data, w_zp.data if w_zp is not None else None

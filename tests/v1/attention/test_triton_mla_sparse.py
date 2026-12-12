@@ -593,7 +593,6 @@ def test_indexer_skips_deepgemm_metadata_when_deepgemm_unsupported(monkeypatch):
     builder = object.__new__(indexer_mod.DeepseekV32IndexerMetadataBuilder)
     builder.dcp_world_size = 1
     builder.compress_ratio = 1
-    builder.num_sms = 108
     builder.arange_buffer = torch.arange(num_reqs + 1, dtype=torch.int32)
     builder.kv_cache_spec = SimpleNamespace(num_states=64)
 

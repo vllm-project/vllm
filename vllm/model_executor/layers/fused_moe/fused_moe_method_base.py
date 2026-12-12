@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -22,8 +21,6 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 
-logger = init_logger(__name__)
-
 
 class FusedMoEMethodBase(QuantizeMethodBase):
     accepts_quantized_input: bool = False
@@ -33,6 +30,16 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         self.moe: FusedMoEConfig = moe
         self.moe_quant_config: FusedMoEQuantConfig | None = None
         self.moe_kernel: mk.FusedMoEKernel | None = None
+
+    @property
+    def supports_expert_substitution(self) -> bool:
+        """Whether constant novice experts can replace expert weight rows.
+
+        Requires every per-expert tensor (weights and scales)
+        to load through the expert-ID mapping so compact physical rows stay
+        consistent. Execution backend capabilities are checked separately.
+        """
+        return False
 
     @property
     def supports_internal_mk(self) -> bool:

@@ -17,7 +17,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
-from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -35,8 +34,6 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
-logger = init_logger(__name__)
-
 
 class OffloadingConnectorWorker:
     """Implementation of Worker side methods."""
@@ -51,11 +48,17 @@ class OffloadingConnectorWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.worker: OffloadingWorker | None = None
-        # Non-writers still ack: pending_count waits for world_size per job.
+        # In the direct replicated layout the first mp rank on each host writes
+        # its shared copy. Other ranks still ack since pending_count is world_size.
+        parallel = self.spec.config.parallel
         self._is_store_writer = (
             not self.spec.replicated_layout
             or self.spec.config.canonical_layout
-            or self.spec.config.parallel.rank == 0
+            or parallel.rank == 0
+            or (
+                self.spec.config.replicated_layout
+                and parallel.rank % parallel.local_world_size == 0
+            )
         )
 
         # job_id -> req_id for in-flight loads (None for sync loads).
@@ -118,19 +121,28 @@ class OffloadingConnectorWorker:
                     if isinstance(layer_kv_cache_spec, AttentionSpec)
                     else page
                 )
-                tensors_per_block[layer_name] = (
+                # LHBNC keeps the head dim outside the block dim, so a block is
+                # contiguous only within a head: register one tensor per head.
+                num_heads = 1
+                head_stride_bytes = 0
+                if block_stride_bytes < page:
+                    num_heads = kv_caches[layer_name].shape[1]
+                    head_stride_bytes = kv_caches[layer_name].stride(1) * elem_size
+                    assert block_stride_bytes * num_heads == page
+                tensors_per_block[layer_name] = tuple(
                     torch.tensor([], dtype=torch.int8, device=ref.device).set_(
                         ref.untyped_storage(),
-                        byte_offset,
-                        (num_blocks, page),
+                        byte_offset + head * head_stride_bytes,
+                        (num_blocks, page // num_heads),
                         (block_stride_bytes, 1),
-                    ),
+                    )
+                    for head in range(num_heads)
                 )
-                page_size_bytes[layer_name] = page
+                page_size_bytes[layer_name] = page // num_heads
 
                 if isinstance(layer_kv_cache_spec, AttentionSpec):
                     unpadded_page_size_bytes[layer_name] = (
-                        layer_kv_cache_spec.unpadded_page_size_bytes
+                        layer_kv_cache_spec.unpadded_page_size_bytes // num_heads
                     )
                 elif isinstance(layer_kv_cache_spec, MambaSpec):
                     unpadded_page_size_bytes[layer_name] = replace(
@@ -145,8 +157,8 @@ class OffloadingConnectorWorker:
         packed_layer_name = next(
             (
                 layer_name
-                for layer_name, (tensor,) in tensors_per_block.items()
-                if tensor.stride(0) != tensor.shape[1]
+                for layer_name, tensors in tensors_per_block.items()
+                if tensors[0].stride(0) != tensors[0].shape[1]
             ),
             None,
         )

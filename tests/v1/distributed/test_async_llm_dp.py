@@ -68,7 +68,7 @@ async def generate(
     "model",
     [
         "ibm-research/PowerMoE-3b",
-        "vllm-project/tiny-random-LlamaForCausalLM",
+        "vllm/tiny-random-LlamaForCausalLM",
     ],
 )
 @pytest.mark.parametrize(
@@ -154,7 +154,8 @@ async def test_load(
 
         request_ids = [f"request-{i}" for i in range(NUM_REQUESTS)]
 
-        # Create concurrent requests.
+        # Submit the whole burst back to back: until a request finishes, the
+        # router splits by in-flight count alone, regardless of engine speed.
         tasks = []
         for request_id in request_ids:
             tasks.append(
@@ -164,8 +165,6 @@ async def test_load(
                     )
                 )
             )
-            # Short sleep to ensure that requests are distributed.
-            await asyncio.sleep(0.01)
         # Confirm that we got all the EXPECTED tokens from the requests.
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
         for task in pending:
@@ -272,7 +271,7 @@ async def test_dp_prefill_schedule_interval(prefill_schedule_interval: int):
 # When expert_parallel=False: uses non-MoE model (DP replicas as separate engines).
 # When expert_parallel=True: uses MoE model + EP (DPEngineCoreProc, sync pause path).
 
-DP_PAUSE_MODEL = "vllm-project/tiny-random-LlamaForCausalLM"
+DP_PAUSE_MODEL = "vllm/tiny-random-LlamaForCausalLM"
 DP_PAUSE_MODEL_MOE = "ibm-research/PowerMoE-3b"
 DP_PAUSE_PROMPT = "This is a test of data parallel pause"
 

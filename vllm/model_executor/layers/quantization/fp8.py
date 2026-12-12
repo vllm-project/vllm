@@ -13,8 +13,8 @@ from vllm.model_executor.kernels.linear import (
     fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    MarlinFP8ScaledMMLinearKernel,
+from vllm.model_executor.kernels.linear.fp8 import (
+    MarlinFp8LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -33,6 +33,7 @@ from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     resolve_fp8_moe_weight_block_shape,
     select_fp8_moe_backend,
 )
+from vllm.model_executor.layers.fusion.quant_activation import expose_input_quant_key
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
@@ -206,6 +207,16 @@ class Fp8Config(QuantizationConfig):
                 and self.weight_block_size is not None
                 and current_platform.is_rocm()
             ):
+                from vllm.model_executor.layers.quantization.online.requantization import (  # noqa: E501
+                    is_requantization_source,
+                )
+
+                if is_requantization_source():
+                    raise ValueError(
+                        f"{prefix}: VLLM_FP8_MOE_REQUANT=mxfp4 conflicts with the "
+                        "online MoE quantization in --quantization-config; set "
+                        "only one."
+                    )
                 from vllm.model_executor.layers.quantization.online.fp8_requant import (  # noqa: E501
                     Fp8BlockExpertsAsMxfp4FusedMoE,
                 )
@@ -361,7 +372,10 @@ class Fp8LinearMethod(LinearMethodBase):
             module_name=self.__class__.__name__,
         )
 
-        self.use_marlin = isinstance(self.fp8_linear, MarlinFP8ScaledMMLinearKernel)
+        self.use_marlin = isinstance(self.fp8_linear, MarlinFp8LinearKernel)
+        if self.block_quant:
+            # Here, not after loading, so pre-processed weights also fuse.
+            expose_input_quant_key(layer, self.fp8_linear)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if is_weights_pre_processed():
@@ -685,7 +699,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
     ) -> None:
         # Shuffle weights to runtime format.
         w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            experts_cls=self.experts_cls,
             layer=layer,
             w13=w13,
             w2=w2,

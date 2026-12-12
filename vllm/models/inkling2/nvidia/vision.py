@@ -7,7 +7,6 @@ Module names mirror the checkpoint, so `model.visual.<name>` loads into
 `q_proj`/`k_proj`/`v_proj` load into one fused `qkv_proj`.
 """
 
-from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any, NamedTuple
 
@@ -18,12 +17,14 @@ from torch import nn
 
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.models.inkling2.nvidia.ops import use_sm100_kernels
+from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
 from vllm.models.inkling2.nvidia.ops.vision import (
     apply_rotary_qk_,
     embed_tokens,
     gather_patches,
     scaled_residual_norm_,
 )
+from vllm.platforms import current_platform
 
 _CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
 _CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
@@ -32,8 +33,20 @@ _CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
 _PROCESSOR_CLIP_STD = (0.26862954, 0.2613026, 0.2757771)
 
 
+class _SM120Linear(nn.Linear):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Keep the accumulation order independent of encoder graph padding.
+        out = linear_k_groups(x, self.weight)
+        if self.bias is not None:
+            out = out + self.bias.float()
+        return out.to(x.dtype)
+
+
 def _linear(in_features: int, out_features: int, bias: bool = True) -> nn.Linear:
-    return nn.Linear(in_features, out_features, bias=bias, dtype=torch.bfloat16)
+    cls = (
+        _SM120Linear if current_platform.is_device_capability_family(120) else nn.Linear
+    )
+    return cls(in_features, out_features, bias=bias, dtype=torch.bfloat16)
 
 
 class VisionMetadata(NamedTuple):
@@ -61,7 +74,7 @@ class Inkling2VisionAttention(nn.Module):
         qkv = self.qkv_proj(hidden)
         apply_rotary_qk_(qkv, metadata.meta, self.num_heads)
         q, k, v = qkv.view(-1, 3, self.num_heads, self.head_dim).unbind(1)
-        kwargs = dict(
+        kwargs: dict[str, Any] = dict(
             cu_seqlens_q=metadata.cu_seqlens,
             cu_seqlens_k=metadata.cu_seqlens,
             max_seqlen_q=metadata.max_seqlen,
@@ -75,9 +88,10 @@ class Inkling2VisionAttention(nn.Module):
 
             out, _ = fa4(q, k, v, **kwargs)
         else:
-            from vllm.vllm_flash_attn import flash_attn_varlen_func as fa3
+            from vllm.vllm_flash_attn import flash_attn_varlen_func
 
-            out = fa3(q, k, v, fa_version=3, **kwargs)
+            version = 3 if current_platform.is_device_capability_family(90) else 2
+            out = flash_attn_varlen_func(q, k, v, fa_version=version, **kwargs)
         return self.out_proj(out.view(hidden.shape))
 
 
@@ -269,7 +283,6 @@ class Inkling2VisionEncoder(nn.Module):
         """Load `model.visual.*` checkpoint tensors with that prefix stripped."""
         params = dict(self.named_parameters())
         loaded: set[str] = set()
-        qkv_shards: Counter[str] = Counter()
         for name, weight in weights:
             for shard, proj in enumerate(("q_proj", "k_proj", "v_proj")):
                 if f".self_attn.{proj}." in name:
@@ -279,11 +292,10 @@ class Inkling2VisionEncoder(nn.Module):
                     default_weight_loader(
                         param.data[shard * size : (shard + 1) * size], weight
                     )
-                    qkv_shards[name] += 1
                     break
             else:
                 if name not in params:
                     raise ValueError(f"Unexpected vision checkpoint tensor: {name}")
                 default_weight_loader(params[name], weight)
-                loaded.add(name)
-        return loaded | {name for name, count in qkv_shards.items() if count == 3}
+            loaded.add(name)
+        return loaded

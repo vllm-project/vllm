@@ -34,7 +34,6 @@ from vllm.compilation.decorators import (
 from vllm.config import VllmConfig
 from vllm.distributed import parallel_state
 from vllm.distributed import utils as dist_utils
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -59,9 +58,6 @@ from .utils import (
     init_vllm_registered_model,
     maybe_prefix,
 )
-
-logger = init_logger(__name__)
-
 
 # === Vision Encoder === #
 
@@ -250,7 +246,6 @@ class Exaone4_5_VisionBlock(nn.Module):
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
         max_seqlen: int | None = None,  # Only used for Flash Attention
-        seqlens: list[int] | None = None,  # Only used for xFormers
         # Only used for FlashInfer CuDNN backend
         sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:

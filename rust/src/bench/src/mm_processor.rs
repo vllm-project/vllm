@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 
 use vllm_chat::{
     ChatContent, ChatContentPart, ChatLlm, ChatMessage, ChatRequest, LoadModelBackendsOptions,
-    load_model_backends,
+    ModelRegistry, load_model_backends, register_builtin_models,
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, TransportMode};
 use vllm_llm::EngineCoreLlm;
@@ -201,12 +201,15 @@ async fn run_mm_processor_with_engine(
         .context("failed to load tokenizer")?;
 
     // Frontend backends: model configs + multimodal processor metadata.
+    let mut registry = ModelRegistry::new();
+    registry.register(register_builtin_models);
     let backends = load_model_backends(
         &args.model,
         LoadModelBackendsOptions {
             chat_template: args.chat_template.clone(),
             ..LoadModelBackendsOptions::default()
         },
+        &registry,
     )
     .await
     .context("failed to load model backends")?;
@@ -236,6 +239,7 @@ async fn run_mm_processor_with_engine(
         model_name: args.model.clone(),
         client_index: 0,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     })
     .await
     .context("failed to connect to engine core")?;

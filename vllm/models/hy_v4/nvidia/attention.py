@@ -25,6 +25,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.hpc import hpc_gated_mla_gemm, hpc_gated_mla_supported
@@ -48,15 +49,15 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.model_executor.models.utils import compute_skip_topk_layers
-from vllm.models.hy_v4.nvidia.indexer_fusion import (
-    fused_indexer_k_norm_rope,
-    fused_indexer_q_rope_quant,
-)
-from vllm.models.hy_v4.nvidia.mrope import (
+from vllm.models.hy_v4.common.mrope import (
     apply_mrope,
     fused_mrope_norm,
     rope_into,
     token_rope,
+)
+from vllm.models.hy_v4.nvidia.indexer_fusion import (
+    fused_indexer_k_norm_rope,
+    fused_indexer_q_rope_quant,
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
@@ -64,13 +65,7 @@ from vllm.v1.attention.selector import get_attn_backend
 
 logger = init_logger(__name__)
 
-_SPARSE_LAYER_TYPES = (
-    "sparse_attention",
-    "sparse",
-    "indexed_attention",
-    # TODO: Delete below once Transformers 5.18.0 is the minimum required version.
-    "deepseek_sparse_attention",
-)
+_SPARSE_LAYER_TYPES = ("sparse_attention", "sparse", "indexed_attention")
 _WEIGHT_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
@@ -295,6 +290,7 @@ class HYV4MLAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         layer_idx: int = 0,
         reduce_results: bool = True,
+        kv_sharing_target_layer_name: str | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -519,6 +515,8 @@ class HYV4MLAAttention(nn.Module):
             indexer=self.indexer,
             topk_indices_buffer=topk_indices_buffer,
             attn_backend=sink_backend,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
+            writes_shared_kv_cache=True,
             **extra_impl_args,
         )
         self.post_proj_norm = (
@@ -593,6 +591,11 @@ class HYV4MLAAttention(nn.Module):
 
         if selected_cls.supports_sink():
             return selected_cls
+        if selected_cls.get_name() == "FLASHINFER_MLA_SPARSE_SM120":
+            # Capability 12: the same FlashInfer kernel takes a per-head sink.
+            from vllm.models.hy_v4_flash.nvidia.sm120 import FlashSM120SparseBackend
+
+            return FlashSM120SparseBackend
 
         from .flashmla_sparse import HYV4FlashMLASparseBackend
 
@@ -772,7 +775,7 @@ class HYV4MLAAttention(nn.Module):
                     attn_out = attn_out * torch.sigmoid(gate_score)
                     attn_out = attn_out.reshape(*attn_out.shape[:-2], -1)
                 else:
-                    attn_out = attn_out * torch.sigmoid(gate_score)
+                    attn_out, _ = fused_sigmoid_gate_mul(attn_out, gate_score)
 
         out, _ = self.o_proj(attn_out)
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out

@@ -42,6 +42,7 @@ from .attention.plan import (
     back_scratch,
     flag_stride,
     front_scratch,
+    index_qx_bytes,
 )
 from .common.arch import GFX942
 from .common.mx import clamp_fp8
@@ -55,6 +56,9 @@ from .stages.moe_shape import EXPERTS, SORT_NETS, TOPK, MoeBuild, route_shape
 
 _STREAM = fx.Stream(None)
 MAX_TOKENS = 48
+# routed experts and top-k of the DSpark draft's layers, on the tuned paths at
+# TP4 / TP8
+DRAFT_ROUTING = (128, 3)
 X_WORDS = HIDDEN // 4
 X_GROUPS = HIDDEN // 32
 SLICES = seam.SLICES  # 160
@@ -62,8 +66,9 @@ SLICES = seam.SLICES  # 160
 # launches share the MoE's (placed later); any other name is one region, so a
 # word is never a tag to one launch and data to another
 SHARED_REGIONS = ("x8", "x8s")
-COUNTER_WORDS = 2 * 256  # the MoE's ug queue and down counts, a word a slot
-COUNTERS = ("ugq", "dq")
+# the MoE's ug queue, down arrival count and down unit queue, a word a slot
+COUNTERS = ("ugq", "dq") if GFX942 else ("ugq", "dq", "dnq")
+COUNTER_WORDS = len(COUNTERS) * 256
 # the epoch buffer, in words: the epoch, a mark a CTA (back.EPOCH_MARKS), then on
 # lines of their own the MoE's counters
 EPOCH_COUNTERS = -(-(mb_back.EPOCH_MARKS + BLOCKS) // 64) * 64
@@ -101,19 +106,31 @@ class MonoBuild:
     swa_width: int = WINDOW
     # the generic code where the tuned paths would apply (the tests' reference)
     generic: bool = False
+    # plain fp8 KV rows (--kv-cache-dtype fp8_e4m3) and fp8 q, with fp8 MFMAs in
+    # the attention (`back.stage_split_plain`), instead of fp8_ds_mla records
+    plain_fp8_kv: bool = False
+    # the FFN launch (`build_mono_ffn`): its MoE and scratch are the generic ones
+    ffn: bool = False
 
     @property
     def tuned(self) -> bool:
-        """A target layer of compress ratio 2 at TP2 on gfx950: its tuned paths
-        are on (bit-exact against the generic ones). Its scratch layout is its
-        own (`scratch_layout`)."""
+        """A layer on gfx950 whose tuned paths are on (bit-exact against the
+        generic ones): a target layer at TP2, or a target or DSpark draft layer
+        at TP4 / TP8. No tuned path reads the compress ratio, so every ratio
+        takes them. Its scratch layout is its own (`scratch_layout`)."""
+        target = (self.experts, self.topk, self.swa_width) == (EXPERTS, TOPK, WINDOW)
         return (
             not GFX942
             and not self.generic
-            and self.tp == 2
-            and self.ratio == 2
-            and (self.experts, self.topk, self.ug_groups, self.swa_width)
-            == (EXPERTS, TOPK, 2, WINDOW)
+            and not self.ffn
+            and (
+                (self.tp == 2 and target and self.ug_groups == 2)
+                or (
+                    self.tp in (4, 8)
+                    and self.ug_groups in (1, 2)
+                    and (target or (self.experts, self.topk) == DRAFT_ROUTING)
+                )
+            )
             # the shared offload needs that many CTAs (``moe.DSH_RANKS``)
             and moe.DSH_RANKS <= BLOCKS
         )
@@ -156,13 +173,20 @@ def _ffn_symbol_params(key: MonoBuild) -> dict:
 
 def _front_key(key: MonoBuild):
     return mb_front.FrontBuild(
-        key.tokens, key.tp, key.ratio, key.timeline, key.swa_width, key.tuned_front
+        key.tokens,
+        key.tp,
+        key.ratio,
+        key.timeline,
+        key.swa_width,
+        key.tuned_front,
+        key.plain_fp8_kv,
     )
 
 
 def _symbol_params(key: MonoBuild) -> dict:
-    """The kernel symbol's draft-only parameters (none for a target layer)."""
-    out = {}
+    """The kernel symbol's draft-only parameters and the KV format (none for
+    a target layer over fp8_ds_mla records)."""
+    out: dict[str, int | str] = {}
     if key.experts != EXPERTS:
         out["e"] = key.experts
     if key.topk != TOPK:
@@ -171,11 +195,27 @@ def _symbol_params(key: MonoBuild) -> dict:
         out["g"] = key.ug_groups
     if key.swa_width != WINDOW:
         out["w"] = key.swa_width
+    if key.plain_fp8_kv:
+        out["kv"] = "fp8"
     return out
 
 
 def _back_key(key: MonoBuild):
-    return mb_back.BackBuild(key.tokens, key.tp, key.ratio, key.timeline, key.tuned)
+    return mb_back.BackBuild(
+        key.tokens,
+        key.tp,
+        key.ratio,
+        key.timeline,
+        key.tuned,
+        key.plain_fp8_kv,
+        # the window's keys in one split chunk: no combine stage
+        fuse=not GFX942
+        and key.ratio == 0
+        and not key.index
+        and key.swa_width == WINDOW
+        and key.tp in (4, 8)
+        and mb_back.chunk_keys(Dims(key.tp), key.tokens) >= WINDOW,
+    )
 
 
 def scratch_layout(
@@ -223,6 +263,8 @@ def scratch_layout(
     place({"normed": (0, s * HIDDEN * 2), "xrdy_moe": (s * HIDDEN * 2 + 256, s * 8)})
     place({"krdy": (0, s * 8)})
     place({"fmix": (0, s * seam.MIX * 8)})
+    if not GFX942:
+        place({"qx8b": (0, index_qx_bytes(s))})
     return out
 
 
@@ -258,6 +300,18 @@ def peer_half_bytes(tp: int) -> int:
 
 def _epoch(epoch):
     return fx.Int32(bo.buffer_load(rsrc(epoch), 0, vec_width=1, dtype=T.i32))
+
+
+class _Once:
+    """`f()` on the first call, the same value after."""
+
+    def __init__(self, f):
+        self.f, self.value, self.done = f, None, False
+
+    def __call__(self):
+        if not self.done:
+            self.value, self.done = self.f(), True
+        return self.value
 
 
 # ---------------------------------------------------------------- K1
@@ -316,14 +370,20 @@ def _k1_tasks(key: MonoBuild):
     return NORM0, GATE0
 
 
+def _rls(tp: int) -> int:
+    """The LDS row stride of the seam's `rl` / `fl`."""
+    return seam.RL_STRIDE if tp in (4, 8) and not GFX942 else seam.KT
+
+
 def _k1_lds(key: MonoBuild):
     s = key.tokens
+    stride = _rls(key.tp)
 
     @fx.struct
     class SeamLds:
         red: fx.Array[fx.Float32, seam.red_words(s, key.tuned_front), 16]
-        rl: fx.Array[fx.Float32, s * seam.KT, 16]
-        fl: fx.Array[fx.Float32, seam.MIX * seam.KT, 16]
+        rl: fx.Array[fx.Float32, s * stride, 16]
+        fl: fx.Array[fx.Float32, seam.MIX * stride, 16]
 
     return SeamLds, mb_front.front_lds(s, Dims(key.tp))
 
@@ -367,12 +427,17 @@ def _k1_body(
         "kt": A["kt"],
         "klen": A["klen"],
         "qr_out": A["qr_out"],
+        "kv_scale": A["kv_scale"],
+        "q_scale_inv": A["q_scale_inv"],
     }
     flayout = {n: layout[n] for n in front_scratch(s, Dims(tp), key.tuned_front)}
+    if not GFX942:
+        flayout["qx8b"] = layout["qx8b"]
     c = mb_front.front_context(fkey, front_view(), fargs, scratch, tag, flayout)
     if const_expr(tid is not None):
         c["tid"], c["lane"], c["wave"] = tid, tid % 64, tid // 64
     c["index"] = key.index
+    c["qx"] = key.index and not GFX942  # K1 emits the MXFP8 qr bytes (gfx950)
     amb = Mailbox(tag)
     if const_expr(tid is None):
         tid = fx.thread_idx.x
@@ -384,6 +449,7 @@ def _k1_body(
         "wave": tid // 64,
         "rl": sl.rl.ptr,
         "fl": sl.fl.ptr,
+        "rls": _rls(tp),
         "red": sl.red.ptr,
         "put": amb.put,
         "put_bf": amb.put_bf,
@@ -506,6 +572,8 @@ def build_mono_k1(key: MonoBuild):
         klen: Int64,
         normed_out: Int64,
         qr_out: Int64,
+        kv_scale: Int64,
+        q_scale_inv: Int64,
         scratch: Int64,
         epoch: Int64,
         tl: Int64,
@@ -550,6 +618,8 @@ def build_mono_k1(key: MonoBuild):
             klen=klen,
             normed_out=normed_out,
             qr_out=qr_out,
+            kv_scale=kv_scale,
+            q_scale_inv=q_scale_inv,
             scratch=scratch,
             tl=tl,
         )
@@ -600,6 +670,8 @@ def build_mono_k1(key: MonoBuild):
         klen: Int64,
         normed_out: Int64,
         qr_out: Int64,
+        kv_scale: Int64,
+        q_scale_inv: Int64,
         scratch: Int64,
         epoch: Int64,
         tl: Int64,
@@ -644,6 +716,8 @@ def build_mono_k1(key: MonoBuild):
             klen,
             normed_out,
             qr_out,
+            kv_scale,
+            q_scale_inv,
             scratch,
             epoch,
             tl,
@@ -681,13 +755,13 @@ def store_normed(normed, t, col, ys, live, wide=False):
             )
 
 
-def _seam_lds(s, tuned=False):
+def _seam_lds(s, tuned=False, stride=seam.KT):
     @fx.struct
     class SeamLds:
         # a token tile's mix partials, tuned every tile's (``seam.slice_mix_all``)
         red: fx.Array[fx.Float32, seam.red_words(s, tuned), 16]
-        rl: fx.Array[fx.Float32, s * seam.KT, 16]
-        fl: fx.Array[fx.Float32, seam.MIX * seam.KT, 16]
+        rl: fx.Array[fx.Float32, s * stride, 16]
+        fl: fx.Array[fx.Float32, seam.MIX * stride, 16]
         pl: fx.Array[fx.Float32, s * seam.COLS, 16]
 
     return SeamLds
@@ -771,6 +845,8 @@ def run_ffn(
         "wave": tid // 64,
         "rl": sl.rl.ptr,
         "fl": sl.fl.ptr,
+        "rls": _rls(tp),
+        "early_fl": tp in (4, 8) and not GFX942,
         "red": sl.red.ptr,
         "pend_lds": sl.pl.ptr,
         "tuned": key.tuned_seam,
@@ -875,6 +951,7 @@ def run_ffn(
         # the MoE counter slot 128 launch pairs ahead: its last use long
         # done, its next use far off
         slot = (ep + 128) & 255
+        # clear every counter, also those this build does not use
         for region in COUNTERS:
             gstore(cb[region].value + fx.Int64(slot * 4), fx.Int32(0), words=1)
 
@@ -883,17 +960,13 @@ def run_ffn(
 
 
 @traced
-def _k2_body(key: MonoBuild, lds, A: dict, ep, fuse=False):
+def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
     s, tp = key.tokens, key.tp
     layout = _layout(key)
     bkey = _back_key(key)
     half = peer_half_bytes(tp)
     scratch, peers, rank, tl = A["scratch"], A["peers"], A["rank"], A["tl"]
     bid = fx.block_idx.x
-    tag = (ep << 1) + 2
-    par = fx.Int64(ep & 1) * fx.Int64(half)
-    bases = [b + par for b in peer_bases(peers, tp)]
-    own = A["sym"] + par
     bargs = {
         n: A[n]
         for n in (
@@ -909,6 +982,8 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep, fuse=False):
             "pos",
             "sink",
             "qk_scale",
+            "kv_scale",
+            "q_scale",
             "cos_sin",
             "woa",
             "woa_s",
@@ -920,8 +995,33 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep, fuse=False):
     blayout = {
         n: layout[n] for n in back_scratch(s, Dims(tp), start=0, tuned=key.tuned)
     }
+    # the split unit's first loads go out ahead of the epoch and peer table
+    # loads (gfx950 TP4 / TP8)
+    ahead = not GFX942 and tp in (4, 8)
+    pre = rows = None
+    if const_expr(not ahead):
+        ep = ep_of()
+        tag = (ep << 1) + 2
+        par = fx.Int64(ep & 1) * fx.Int64(half)
+        bases = [b + par for b in peer_bases(peers, tp)]
+        own = A["sym"] + par
     views = {"split": lds.split.peek(), "gemv": lds.gemv.peek()}
-    c = mb_back.back_context(bkey, views, bargs, scratch, tag, blayout)
+    c = mb_back.back_context(
+        bkey, views, bargs, scratch, None if ahead else tag, blayout
+    )
+    if const_expr(ahead):
+        n_split = mb_back.back_plan(bkey)[1]
+        if const_expr(not key.index and n_split <= BLOCKS):
+            pre = mb_back.split_head(c, fx.min(bid, n_split - 1))
+        ep = ep_of()
+        table = peer_bases(peers, tp)
+        if const_expr(pre is not None and key.plain_fp8_kv):
+            rows = mb_back.split_rows(c, bid, pre)
+        tag = (ep << 1) + 2
+        par = fx.Int64(ep & 1) * fx.Int64(half)
+        bases = [b + par for b in table]
+        own = A["sym"] + par
+        c["mb"] = mb_back.Mailbox(tag)
     amb = Mailbox(tag)
 
     def push(t, col, v0, v1):
@@ -933,7 +1033,8 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep, fuse=False):
     c["wob_out"] = push
     if const_expr(key.timeline):
         c["tl"], c["tl_points"] = tl, K2_POINTS
-    mb_back.epoch_begin(c, A["epoch"], ep)
+    if const_expr(not ahead):
+        mb_back.epoch_begin(c, A["epoch"], ep)
     if const_expr(key.index):
         # the key table, from the top-k vLLM's indexer selected after K1,
         # on the last CTAs: each split task waits on its token's
@@ -964,8 +1065,11 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep, fuse=False):
         for t in range(first_task(bid, BLOCKS - s), s, BLOCKS):
             mb_front.stage_kt(ckt, t)
             mb_back.publish(c, c["krdy"], t)
-    mb_back.run_back(c, bkey, bid)
+    mb_back.run_back(c, bkey, bid, pre, rows)
     gpu.barrier()
+    if const_expr(ahead):
+        # after the first loads, which the mark's store would hold back
+        mb_back.epoch_begin(c, A["epoch"], ep)
 
     ffn = {
         n: A[n]
@@ -1022,7 +1126,7 @@ def build_mono_k2(key: MonoBuild):
     SplitLds, GemvLds = BackM["split"], BackM["gemv"]
     MoeLds = moe.moe_smem(s, rs, False)
     assert SLICES + 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s, key.tuned_seam)
+    SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
 
     @fx.union
     class K2Lds:
@@ -1063,6 +1167,8 @@ def build_mono_k2(key: MonoBuild):
         pos: Int64,
         sink: Int64,
         qk_scale: Int32,
+        kv_scale: Int64,
+        q_scale: Int64,
         cos_sin: Int64,
         woa: Int64,
         woa_s: Int64,
@@ -1121,6 +1227,8 @@ def build_mono_k2(key: MonoBuild):
             pos=pos,
             sink=sink,
             qk_scale=qk_scale,
+            kv_scale=kv_scale,
+            q_scale=q_scale,
             cos_sin=cos_sin,
             woa=woa,
             woa_s=woa_s,
@@ -1157,7 +1265,7 @@ def build_mono_k2(key: MonoBuild):
             epoch=epoch,
             tl=tl,
         )
-        _k2_body(key, lds, A, _epoch(epoch))
+        _k2_body(key, lds, A, _Once(lambda: _epoch(epoch)))
 
     @flyc.jit
     def launch(
@@ -1180,6 +1288,8 @@ def build_mono_k2(key: MonoBuild):
         pos: Int64,
         sink: Int64,
         qk_scale: Int32,
+        kv_scale: Int64,
+        q_scale: Int64,
         cos_sin: Int64,
         woa: Int64,
         woa_s: Int64,
@@ -1238,6 +1348,8 @@ def build_mono_k2(key: MonoBuild):
             pos,
             sink,
             qk_scale,
+            kv_scale,
+            q_scale,
             cos_sin,
             woa,
             woa_s,
@@ -1292,7 +1404,7 @@ def build_mono_ffn(key: MonoBuild):
     MoeLds = moe.moe_smem(s, rs, False)
     half = peer_half_bytes(tp)
     assert SLICES + 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s, key.tuned_seam)
+    SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
 
     @fx.union
     class FfnLds:
@@ -1478,6 +1590,8 @@ K2K1_ARGS = (
     "klen",
     "normed_out",
     "qr_out",
+    "kv_scale",
+    "q_scale_inv",
     "tl",
     "res_in",
     "pend",
@@ -1513,6 +1627,8 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
     assert (nkey.tokens, nkey.tp) == (s, tp) and nkey.fold
     assert (key.tuned, key.tuned_front) == (nkey.tuned, nkey.tuned_front)
     assert key.tuned_front and key.tuned_seam
+    # a model's layers share one KV format
+    assert key.plain_fp8_kv == nkey.plain_fp8_kv
     assert (key.experts, key.topk, key.ug_groups, key.swa_width) == (
         nkey.experts,
         nkey.topk,
@@ -1528,7 +1644,7 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
     SplitLds, GemvLds = BackM["split"], BackM["gemv"]
     MoeLds = moe.moe_smem(s, rs, False)
     assert SLICES + 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s, key.tuned_seam)
+    SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
     Seam1Lds, FrontLds = _k1_lds(nkey)
     _k1_tasks(nkey)
 
@@ -1576,6 +1692,8 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
         pos: Int64,
         sink: Int64,
         qk_scale: Int32,
+        kv_scale: Int64,
+        q_scale: Int64,
         cos_sin: Int64,
         woa: Int64,
         woa_s: Int64,
@@ -1615,7 +1733,7 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
     ):
         _ = keyed
         lds = fx.SharedAllocator().allocate(K2K1Lds)
-        ep = _epoch(epoch)
+        ep_of = _Once(lambda: _epoch(epoch))
         A = dict(
             q=q,
             swa=swa,
@@ -1636,6 +1754,8 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
             pos=pos,
             sink=sink,
             qk_scale=qk_scale,
+            kv_scale=kv_scale,
+            q_scale=q_scale,
             cos_sin=cos_sin,
             woa=woa,
             woa_s=woa_s,
@@ -1672,7 +1792,8 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
             epoch=epoch,
             tl=tl,
         )
-        _k2_body(key, lds, A, ep, fuse=True)
+        _k2_body(key, lds, A, ep_of, fuse=True)
+        ep = ep_of()
         B = _k1_args_from_block(k1_args)
         gpu.barrier()
         par = fx.Int64(ep & 1) * fx.Int64(peer_half_bytes(tp))
@@ -1714,6 +1835,8 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
         pos: Int64,
         sink: Int64,
         qk_scale: Int32,
+        kv_scale: Int64,
+        q_scale: Int64,
         cos_sin: Int64,
         woa: Int64,
         woa_s: Int64,
@@ -1773,6 +1896,8 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
             pos,
             sink,
             qk_scale,
+            kv_scale,
+            q_scale,
             cos_sin,
             woa,
             woa_s,

@@ -7,7 +7,7 @@ from numbers import Integral
 from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsProcessor
 
 
-class NoRepeatNGramLogitsProcessor(LogitsProcessor):
+class NoRepeatNGramLogitsProcessor(LogitsProcessor):  # unref: ignore[unused-class]
     @classmethod
     def validate_params(cls, sampling_params):
         size = (sampling_params.extra_args or {}).get("no_repeat_ngram_size", 0)

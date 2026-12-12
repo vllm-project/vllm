@@ -4,10 +4,11 @@
 DSparkSpeculator._sample_sequential.
 
 Both paths run on the same random Markov head, base logits and sampling
-state, for 1 and 2 requests at temperatures 0, 0.6 and 1.0. vLLM's bias is
-the server's GEMV (rocm_unquantized_gemm). The fused launch adds the bias's
-256 products in another order, so a bias value can differ in its last bf16
-bit, and then a draft token can differ. That changes only what the draft
+state, for 1 and 2 requests at temperatures 0, 0.6 and 1.0, and at the
+architecture's row limit, one row past which the fused launch must decline.
+vLLM's bias is the server's GEMV (rocm_unquantized_gemm). The fused launch
+adds the bias's 256 products in another order, so a bias value can differ in
+its last bf16 bit, and then a draft token can differ. That changes only what the draft
 proposes, because the rejection sampler checks every draft token against the
 target. So against vLLM's loop the test allows at most 1 in 1000 cached
 logits of each request and draft step to differ, and a draft token may differ
@@ -29,7 +30,7 @@ pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(), reason="the fused launch is for ROCm"
 )
 
-VOCAB, RANK, N_SPEC, MAX_REQS = 129280, 256, 5, 4
+VOCAB, RANK, N_SPEC, MAX_REQS = 129280, 256, 5, 8
 
 
 def _set_gate(monkeypatch, on: bool):
@@ -110,9 +111,13 @@ def _speculator(temp: float, seed: int):
     s.sample_indices = torch.arange(MAX_REQS * N_SPEC, dtype=torch.int64, device=dev)
     # Request slots in another order than the rows, and positions past a
     # long context, as in the server.
-    slots = torch.tensor([2, 0, 3, 1], dtype=torch.int32, device=dev)
+    slots = torch.tensor([2, 0, 3, 1, 6, 4, 7, 5], dtype=torch.int32, device=dev)
     s.sample_idx_mapping = slots.repeat_interleave(N_SPEC)
-    ctx = torch.tensor([131072, 40000, 7, 99999], dtype=torch.int64, device=dev)
+    ctx = torch.tensor(
+        [131072, 40000, 7, 99999, 1, 65536, 300000, 12345],
+        dtype=torch.int64,
+        device=dev,
+    )
     steps = torch.arange(N_SPEC, device=dev)
     s.sample_pos = (ctx[:, None] + 1 + steps[None, :]).flatten()
     s.input_buffers = SimpleNamespace(
@@ -126,6 +131,30 @@ def _speculator(temp: float, seed: int):
 @pytest.mark.parametrize("temp", [0.0, 0.6, 1.0])
 @pytest.mark.parametrize("num_reqs", [1, 2])
 def test_fused_markov_matches_vllm_loop(monkeypatch, num_reqs, temp):
+    _check_matches_vllm_loop(monkeypatch, num_reqs, temp)
+
+
+def test_fused_markov_row_limit(monkeypatch):
+    from vllm.models.deepseek_v41.amd.ops import fused_markov
+    from vllm.platforms.rocm import get_cdna_version
+
+    cdna4 = get_cdna_version() == 4
+    max_rows = fused_markov.MAX_ROWS_GFX950 if cdna4 else fused_markov.MAX_ROWS
+    _check_matches_vllm_loop(monkeypatch, max_rows, 1.0)
+
+    s = _speculator(1.0, seed=0)
+    hidden = torch.zeros(MAX_REQS * N_SPEC, 8, device="cuda")
+    _set_gate(monkeypatch, on=True)
+    try:
+        assert not fused_markov.sample_sequential(s, max_rows + 1, hidden)
+    finally:
+        _set_gate(monkeypatch, on=False)
+    torch.accelerator.synchronize()
+    assert not s.draft_tokens.any()
+    assert not s.draft_logits.values.any()
+
+
+def _check_matches_vllm_loop(monkeypatch, num_reqs, temp):
     from vllm.models.deepseek_v41.amd.ops import fused_markov
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 

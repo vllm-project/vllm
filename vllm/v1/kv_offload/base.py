@@ -3,7 +3,7 @@
 """Core abstractions for KV cache offloading in vLLM v1."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields
 from enum import Enum, auto
@@ -14,7 +14,6 @@ from typing import (
     NamedTuple,
     NewType,
     Protocol,
-    TypeVar,
     runtime_checkable,
 )
 
@@ -27,7 +26,7 @@ if TYPE_CHECKING:
     )
 
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadAccessMode, OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 # `OffloadKey` identifies an offloaded block. It combines a block hash with
@@ -49,9 +48,6 @@ def get_offload_block_hash(key: OffloadKey) -> bytes:
 def get_offload_group_idx(key: OffloadKey) -> int:
     """Extract the group index from an `OffloadKey`."""
     return int.from_bytes(key[-4:], "big", signed=False)
-
-
-_T = TypeVar("_T")
 
 
 class Medium(Enum):
@@ -97,59 +93,44 @@ class TierFilter:
 TierFilter.ALL = TierFilter(matchers=(TierMatcher(),))
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class ReqContext:
-    """Per-request offloading state with optional token counts.
-
-    Counts are live until the scheduler finishes the request, then frozen.
-    """
+    """Call-scoped request metadata passed to the offloading manager."""
 
     req_id: str
     kv_transfer_params: dict[str, Any] | None = None
     kv_hints: KvHintsEnvelope | None = None
+    # Stable session identity the caller set on the request, if any. Keyword
+    # only: a positional field here would shift `load_tier_filter`.
+    session_id: str | None = field(default=None, kw_only=True)
     load_tier_filter: TierFilter = TierFilter.ALL
-    # Per-request scratch space keyed by value type, so a tier can parse
-    # kv_transfer_params and kv_hints once (in on_new_request) and read the
-    # result back on later calls for the same request.
-    _state: dict[type, Any] = field(default_factory=dict, repr=False, init=False)
-    # End-token position for each key in this request. The scheduler records
-    # these positions so managers can recover prefix order even when store
-    # calls arrive out of order (for example, SWA backfills).
+    # Scheduler's computed token count, including in-flight work.
+    num_computed_tokens: int | None = None
+    # Scheduled tokens whose output has not yet been processed.
+    num_in_flight_tokens: int | None = None
+    # Number of prompt tokens.
+    num_prompt_tokens: int | None = None
+    # Number of prompt and output tokens, excluding speculative tokens.
+    num_tokens: int | None = None
+    # End-token position for each key in this request, so managers can recover
+    # prefix order even when store calls arrive out of order (for example, SWA
+    # backfills).
     _offload_key_positions: dict[OffloadKey, int] = field(
-        default_factory=dict, repr=False, init=False
+        default_factory=dict, repr=False, compare=False, kw_only=True
     )
-
-    @property
-    def num_computed_tokens(self) -> int | None:
-        """Scheduler's computed token count, including in-flight work."""
-        return None
-
-    @property
-    def num_in_flight_tokens(self) -> int | None:
-        """Scheduled tokens whose output has not yet been processed."""
-        return None
-
-    @property
-    def num_prompt_tokens(self) -> int | None:
-        """Number of prompt tokens."""
-        return None
-
-    @property
-    def num_tokens(self) -> int | None:
-        """Number of prompt and output tokens, excluding speculative tokens."""
-        return None
-
-    def set_state(self, val: Any) -> None:
-        self._state[type(val)] = val
-
-    def get_state(self, cls: type[_T]) -> _T | None:
-        return self._state.get(cls)
-
-    def set_offload_key_position(self, key: OffloadKey, end_token: int) -> None:
-        self._offload_key_positions[key] = end_token
 
     def get_offload_key_position(self, key: OffloadKey) -> int | None:
         return self._offload_key_positions.get(key)
+
+    def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
+        """Return the request's chunk keys ending at or before end_token, in order."""
+        positions = self._offload_key_positions
+        keys = (
+            key
+            for key, position in positions.items()
+            if end_token is None or position <= end_token
+        )
+        return sorted(keys, key=positions.__getitem__)
 
 
 class LookupResult(Enum):
@@ -192,6 +173,10 @@ class ScheduleEndContext(NamedTuple):
     new_req_ids: Collection[str]
     # Request IDs preempted this step.
     preempted_req_ids: Collection[str]
+    # Requests whose committed plan stays live this step: those scheduled,
+    # and those whose async load was accepted but deferred. A plan whose
+    # request is absent releases its commit pins.
+    live_plan_req_ids: Collection[str]
 
 
 class LoadStoreSpec:
@@ -205,6 +190,11 @@ class PrepareStoreOutput:
     keys_to_store: list[OffloadKey]
     store_spec: LoadStoreSpec
     evicted_keys: list[OffloadKey]
+    # Offered keys to offer again because the manager had no room. Within a
+    # group (get_offload_group_idx), they are the offered keys from the first
+    # one that did not fit on, by token position, including keys that are
+    # already stored. Disjoint from keys_to_store.
+    keys_to_retry: list[OffloadKey] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -219,8 +209,44 @@ class OffloadingEvent:
     removal_expected: bool = False
     # Failed allocations release metadata without announcing a public eviction.
     metadata_only: bool = False
-    # Originating request context for a stored event.
-    req_context: ReqContext | None = field(default=None, repr=False, compare=False)
+    # Originating request ID and per-key end-token positions for stored events.
+    # A key without a recorded position has None.
+    req_id: str | None = None
+    positions: list[int | None] | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CompletedTransfer:
+    """A store or load job that every worker has finished."""
+
+    keys: Collection[OffloadKey]
+    req_context: ReqContext
+    # The trigger given to prepare_store(), or None for a load.
+    trigger: StoreTrigger | None
+    # False if a worker reported the job as failed.
+    success: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class StepEndContext:
+    """Completion info passed to on_step_end()."""
+
+    # The jobs workers finished since the previous call, in report order.
+    transfers: Sequence[CompletedTransfer] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StepResult:
+    """What on_step_end() reports to the connector."""
+
+    # Whether the engine must keep stepping with no requests scheduled.
+    # Must stay True while any job the manager runs can still emit stored
+    # events: once False, the connector drops the contexts of removed requests.
+    pending: bool = False
+    # Events collected since the previous StepResult, in emission order.
+    events: list[OffloadingEvent] = field(default_factory=list)
+    # Metrics collected since the previous StepResult, or None if disabled.
+    stats: "OffloadingConnectorStats | None" = None
 
 
 """
@@ -235,13 +261,11 @@ The class provides the following primitives:
         The given blocks will be protected from eviction.
         This function returns a LoadSpec which encapsulates
         information required for performing the load.
-    complete_load() - mark blocks which were previously prepared to be
-        loaded as done loading. This is to re-allow their eviction.
     prepare_store() - prepare the given blocks to be written.
         Returns a StoreSpec encapsulating offloading information,
         as well as a list of blocks that were evicted as a result.
-    complete_store() - marks a previous store as completed.
-        Following this call, the given blocks will become loadable.
+    on_step_end() - completes the loads and stores workers finished, and
+        returns the manager's pending work, events and stats.
 
 Exclusion:
     lock is a context manager guarding a manager's whole state subtree: the
@@ -358,17 +382,36 @@ class OffloadingManager(ABC):
         """
         pass
 
-    def get_load_source(
-        self, key: OffloadKey, req_context: ReqContext
-    ) -> CacheHitSource:
-        """Return the cache tier that supplied a successful lookup.
+    @abstractmethod
+    def commit_hits(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+        """Commit to reading `keys` after a converged `lookup`.
 
-        This is queried only after `lookup` resolves to `HIT`. Composing
-        managers can override it to retain the origin across asynchronous
-        promotion into a primary tier. The default keeps out-of-tree managers
-        compatible while making unknown provenance explicit.
+        The caller looks keys up first, then commits to the set it will read.
+        Keys may still be HIT_PENDING; the caller loads them only once all
+        are readable.
+
+        Timing: this runs while the request is being considered for
+        scheduling, after `on_new_request` and before its device blocks are
+        allocated. A manager that pins (the tiering manager does; the CPU
+        manager does not yet) reserves the offloaded side only: an
+        unscheduled request's pins are released at the end of the step, and
+        its plan at finish or cache reset. An empty `keys` releases the plan, so it must
+        be handled as a release, not a no-op. A repeat call re-pins recorded
+        keys that are readable now.
+
+        Args:
+            keys: Every key the load will read.
+            req_context: per-request context (e.g. kv_transfer_params).
+
+        Returns:
+            A mapping from each key to the tier it came from, or None if the
+            set cannot be committed. None means the caller prefills; a
+            committed set is never empty, so an empty `keys` returns None.
+
         """
-        return CacheHitSource.EXTERNAL_UNSPECIFIED
+        pass
 
     @abstractmethod
     def prepare_load(
@@ -378,7 +421,7 @@ class OffloadingManager(ABC):
     ) -> LoadStoreSpec:
         """Prepare the given blocks to be read.
         The given blocks will be protected from eviction until
-        complete_load is called.
+        on_step_end() completes the load.
         It assumes all given blocks are offloaded.
 
         Args:
@@ -392,16 +435,6 @@ class OffloadingManager(ABC):
         """
         pass
 
-    def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext):
-        """Marks previous blocks that were prepared to load as done loading.
-
-        Args:
-            keys: the keys identifying the blocks.
-            req_context: per-request context (e.g. kv_transfer_params).
-
-        """
-        return
-
     @abstractmethod
     def prepare_store(
         self,
@@ -409,46 +442,30 @@ class OffloadingManager(ABC):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         """Prepare the given blocks to be offloaded.
         The given blocks will be protected from eviction until
-        complete_store is called.
+        on_step_end() completes the store.
 
         Args:
             keys: the keys identifying the blocks.
             req_context: per-request context (e.g. kv_transfer_params).
             trigger: why the connector asks for the store.
+            drain: whether the store continues a finished request's tail. A
+                manager that evicts should not evict the request's own chunks
+                for it: the suffix cannot be hit without the prefix.
 
         Returns:
             A PrepareStoreOutput indicating which blocks need storing,
             where to store them (LoadStoreSpec), and list of blocks that
-            were evicted as a result.
+            were evicted as a result. A manager short on room may store
+            only some of the keys and report the rest in keys_to_retry,
+            under the constraints documented on that field.
             None is returned if the blocks cannot be stored.
 
         """
         pass
-
-    def complete_store(
-        self,
-        keys: Collection[OffloadKey],
-        req_context: ReqContext,
-        *,
-        trigger: StoreTrigger,
-        success: bool = True,
-    ):
-        """Marks blocks which were previously prepared to be stored, as stored.
-        Following this call, the blocks become loadable.
-        If success is False, blocks that were not marked as stored will be
-        removed.
-
-        Args:
-            keys: the keys identifying the blocks.
-            req_context: per-request context (e.g. kv_transfer_params).
-            trigger: the trigger given to the matching prepare_store.
-            success: whether the blocks were stored successfully.
-
-        """
-        return
 
     @abstractmethod
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
@@ -468,8 +485,8 @@ class OffloadingManager(ABC):
 
         By the time this is called, the scheduler will issue no more
         submit-side calls for this request, such as prepare_store() and
-        prepare_load(). Completion callbacks for already-submitted transfers
-        (complete_store() and complete_load()) may still arrive afterward.
+        prepare_load(). on_step_end() may still complete transfers already
+        submitted for it afterward.
 
         This hook does NOT imply the data has been persisted. Asynchronous
         transfers already submitted for this request may still be in flight.
@@ -483,38 +500,54 @@ class OffloadingManager(ABC):
         """
         return
 
-    def take_events(self) -> Iterable[OffloadingEvent]:
-        """Take the offloading events from the manager.
+    @abstractmethod
+    def on_step_end(self, context: StepEndContext) -> StepResult:
+        """Complete the transfers workers finished since the previous call.
 
-        A tier manager emits only events for storage state it owns. A
+        A completed load re-allows eviction of its blocks. A completed store
+        makes its blocks loadable, or removes the ones not stored if it failed.
+
+        The connector calls this after each worker report. It also calls it
+        with no transfers when it needs a newer result: on a step whose output
+        carried no report, and outside a step, such as on a cache reset.
+
+        A tier manager reports only events for storage state it owns. A
         composing manager may aggregate child event streams, but should not
         synthesize events on behalf of a child tier.
 
-        Yields:
-            New OffloadingEvents collected since the last call.
+        Args:
+            context: the transfers to complete.
+
+        Returns:
+            The pending work, events and stats that follow these completions.
 
         """
-        return ()
+        pass
 
-    def on_schedule_end(self, context: ScheduleEndContext) -> None:
-        """Called once at the end of each scheduler step.
+    def on_schedule_end(self, context: ScheduleEndContext) -> bool:
+        """Called once at the end of each schedule().
 
-        This is the last manager call of a step: every lookup(), prepare_load(),
-        prepare_store() and on_request_finished() for the step has already been
-        issued.
+        This is the last manager call of schedule(): every lookup(),
+        prepare_load(), prepare_store() and on_request_finished() for the step
+        has already been issued.
 
         Managers may override this to flush deferred work accumulated
         during the step (e.g., batched promotions).
-        """
-        return
 
-    def has_pending_work(self) -> bool:
-        """Whether this manager needs the engine to keep stepping.
+        `ScheduleEndContext.live_plan_req_ids` names the requests whose
+        committed plan is still live, so a manager that pins committed keys can
+        release the rest.
 
-        While True, on_schedule_end() and get_finished_jobs() continue
-        to be called even when no requests are scheduled.
+        Returns:
+            Whether the engine must keep stepping with no requests scheduled,
+            as StepResult.pending.
+
         """
         return False
+
+    def on_workers_ready(self) -> None:
+        """Called with `lock` held once all workers can take transfers."""
+        return
 
     def reset_cache(self) -> None:
         """Evict all tracked blocks and reset internal state."""
@@ -524,10 +557,6 @@ class OffloadingManager(ABC):
         """Called once workers have reported every job in flight at the last
         reset_cache(); blocks it freed are no longer written by them."""
         return
-
-    def get_stats(self) -> "OffloadingConnectorStats | None":
-        """Return collected metrics since last call, or None if disabled."""
-        return None
 
     def config_info(self) -> Sequence[ConfigInfoMapping]:
         """Return the info metric labels, one mapping for each series.
@@ -780,6 +809,8 @@ class OffloadingWorker(ABC):
 class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
+    supports_canonical_layout: ClassVar[bool] = False
+
     @classmethod
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
@@ -800,6 +831,12 @@ class OffloadingSpec(ABC):
         return ()
 
     def __init__(self, config: OffloadingConfig):
+        if config.canonical_layout and not self.supports_canonical_layout:
+            raise ValueError(
+                f"canonical_layout is not supported by {type(self).__name__}. "
+                "Remove canonical_layout from kv_connector_extra_config or use "
+                "a spec that supports it."
+            )
         self.config = config
         self.extra_config = config.extra_config
         self.replicated_layout: bool = False
@@ -819,6 +856,13 @@ class OffloadingSpec(ABC):
         # reasoning models that strip thinking).
         self.offload_prompt_only: bool = bool(
             self.extra_config.get("offload_prompt_only", True)
+        )
+
+        # Direction(s) in which this connector's managers may transfer data.
+        # A read-only manager never accepts stores; a write-only manager never
+        # serves loads.
+        self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(
+            self.extra_config.get("access_mode")
         )
 
         self.tokens_per_block = tuple(group.tokens_per_block for group in config.groups)
