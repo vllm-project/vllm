@@ -5,7 +5,7 @@ meta:
   provider: "Qwen"
   description: "Qwen4 multimodal MoE (35B with 3B active, plus 20B N-gram embeddings and 2B MTP) with a native NVFP4 KV cache, built-in MTP and a 1M-token context window"
   date_added: 2026-12-04
-  date_updated: 2026-12-08
+  date_updated: 2026-12-12
   tasks:
     - multimodal
     - text
@@ -86,6 +86,10 @@ features:
         args:
           - "--speculative-config"
           - '{"method":"mtp","num_speculative_tokens":3}'
+      rtx_pro_6000:
+        args:
+          - "--speculative-config"
+          - '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true,"draft_lm_head_quantization":"nvfp4"}'
   text_only:
     description: "Skip the vision encoder for text-only workloads and leave more memory for KV cache"
     args:
@@ -277,6 +281,11 @@ guide: |
     NVFP4 QSA support on SM121 and needs `--kv-cache-dtype fp8`. The vision
     encoder needs an R595+ driver (CUDA 13.2). GPU and CPU share memory, so
     `--gpu-memory-utilization 0.75` leaves room for the host.
+  - **RTX PRO 6000:** MTP drafts with an NVFP4 copy of the `lm_head`
+    (`draft_lm_head_quantization`); the target still verifies with its BF16
+    head, so only the acceptance rate can change. The 1 GB BF16 head is
+    otherwise read once per draft token: the copy gives +15% output tokens/s
+    at concurrency 1 and +3% at 64 on the FP8 checkpoint.
   - **MI350X / MI355X:** both checkpoints serve the routed experts as MXFP4. The
     default command serves the BF16 checkpoint with `--quantization mxfp4`,
     which quantizes them at load; its `--quantization-config` keeps attention
