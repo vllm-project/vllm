@@ -724,6 +724,28 @@ steps:
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/hy_v4/test_sequence_parallel.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/test_hyv4_rocm.py -m 'distributed(num_gpus=2)'
 
+- label: ":nvidia: (B200) DCP ShardQ"
+  key: dcp-shardq-2xb200
+  automatic_shard: true
+  timeout_in_minutes: 30
+  device: b200-k8s
+  working_dir: "/vllm-workspace/"
+  num_devices: 2
+  source_file_dependencies:
+  - vllm/models/deepseek_v32/
+  - vllm/model_executor/layers/attention/
+  - vllm/model_executor/layers/sparse_attn_indexer.py
+  - vllm/v1/attention/ops/shardq.py
+  - vllm/v1/attention/ops/dcp_shardq/
+  - vllm/v1/attention/backends/mla/
+  - vllm/v1/worker/gpu/spec_decode/
+  - vllm/config/attention.py
+  - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
+  - tests/v1/attention/test_dcp_shardq.py
+  commands:
+  - pytest -v -s tests/models/deepseek_v32/test_shardq_sequence_parallel.py -k dcp_shardq
+  - pytest -v -s tests/v1/attention/test_dcp_shardq.py -k dsa_layer_runs_dcp_prefill_as_shardq
+
 - label: ":nvidia: (H100) [Nightly] Distributed Features"
   key: distributed-tests-2xh100-2xmi300
   automatic_shard: true

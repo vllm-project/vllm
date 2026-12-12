@@ -1194,17 +1194,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         shardq = getattr(attn_metadata, "shardq", None)
         gathered_context = None if shardq is None else shardq.gathered_context
         if gathered_context is not None:
-            # A DCP ShardQ step's prefill tokens attend a gathered copy of
-            # their context, which still lacks the step's new tokens; every
-            # rank writes all of them.
-            num_dcp_decode_tokens = gathered_context.num_decode_tokens
-            self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
-                k_c_normed[num_dcp_decode_tokens:],
-                k_pe[num_dcp_decode_tokens:],
-                gathered_context.mla_view(kv_cache),
-                gathered_context.slot_mapping,
-                self.kv_cache_dtype,
-                self._k_scale,
+            self._complete_gathered_context(
+                gathered_context, k_c_normed, k_pe, kv_cache, attn_metadata
             )
 
         mha_use_quant_output = (
@@ -1392,6 +1383,37 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if self.use_pcp and output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()
         return output_padded
+
+    def _complete_gathered_context(
+        self,
+        gathered_context: "DcpShardQContext",
+        k_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: "MLACommonMetadata",
+    ) -> None:
+        """Make this layer's MLA KV the gathered context of a DCP ShardQ step,
+        which every layer attends in turn."""
+        # The gathered context still lacks the step's new tokens; every rank
+        # writes all of them. A layer that does not write its KV cache
+        # gathers them from it instead.
+        if not self.shardq_index_entry_bytes:
+            # No indexer gathered this layer's context.
+            gathered_context.gather_without_index(
+                kv_cache,
+                attn_metadata.block_table,  # ty: ignore[missing-attribute]
+                mla_new_tokens=not self.writes_kv_cache,
+            )
+        if self.writes_kv_cache:
+            num_dcp_decode_tokens = gathered_context.num_decode_tokens
+            self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+                k_c_normed[num_dcp_decode_tokens:],
+                k_pe[num_dcp_decode_tokens:],
+                gathered_context.mla_view(kv_cache),
+                gathered_context.slot_mapping,
+                self.kv_cache_dtype,
+                self._k_scale,
+            )
 
     def _forward_dcp_decode(
         self,

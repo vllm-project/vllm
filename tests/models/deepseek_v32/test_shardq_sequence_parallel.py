@@ -12,9 +12,10 @@ import torch
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM, DeepseekV32Config
 
-from tests.models.utils import check_logprobs_close
+from tests.models.utils import check_logprobs_close, check_logprobs_shift
 from vllm import SamplingParams
 from vllm.outputs import CompletionOutput
+from vllm.platforms import current_platform
 
 
 @pytest.fixture(scope="module")
@@ -342,3 +343,208 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
         name_0="Below SP threshold",
         name_1="Above SP threshold",
     )
+
+
+@pytest.fixture(scope="module")
+def shared_indexer_checkpoint(shardq_mtp_checkpoint, tmp_path_factory):
+    """Layer 1 reuses layer 0's top-k, as IndexShare checkpoints do."""
+    path = tmp_path_factory.mktemp("deepseek_v32_shared_indexer")
+    config = DeepseekV32Config.from_pretrained(shardq_mtp_checkpoint)
+    config.indexer_types = ["full", "shared"]
+    weights = load_file(Path(shardq_mtp_checkpoint) / "model.safetensors")
+    config.save_pretrained(path)
+    save_file(
+        {
+            name: tensor
+            for name, tensor in weights.items()
+            if not name.startswith("model.layers.1.self_attn.indexer.")
+        },
+        path / "model.safetensors",
+        metadata={"format": "pt"},
+    )
+    return str(path)
+
+
+def _record_gathered_contexts(worker):
+    """Record, per target layer forward, the leading decode tokens of the DCP
+    ShardQ gathered context its tokens attend (None: the DCP path)."""
+    from vllm.forward_context import get_forward_context
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonMetadata,
+    )
+
+    layers = worker.model_runner.model.model.layers
+    worker.gathered_contexts = [[] for _ in layers]
+
+    def record(module, args, *, layer_name, seen):
+        metadata = get_forward_context().attn_metadata
+        assert isinstance(metadata, dict)
+        layer_metadata = metadata[layer_name]
+        assert isinstance(layer_metadata, SparseMLACommonMetadata)
+        context = layer_metadata.dcp_gathered_context
+        seen.append(context and context.num_decode_tokens)
+
+    for layer, seen in zip(layers, worker.gathered_contexts):
+        layer.self_attn.q_b_proj.register_forward_pre_hook(
+            partial(record, layer_name=layer.self_attn.layer_name, seen=seen)
+        )
+
+
+def _gathered_contexts(worker):
+    return worker.gathered_contexts
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100)
+    or torch.accelerator.device_count() < 2,
+    reason="DCP ShardQ needs 2 SM100 GPUs",
+)
+@pytest.mark.parametrize(
+    ("spec_method", "enforce_eager"),
+    [(None, True), ("mtp", False)],
+    ids=["eager", "mtp-cudagraph"],
+)
+def test_dcp_shardq_layer_reusing_top_k_attends_its_own_kv(
+    vllm_runner,
+    shared_indexer_checkpoint,
+    monkeypatch,
+    spec_method,
+    enforce_eager,
+):
+    """Under DCP, a ShardQ layer reusing another layer's top-k (IndexShare)
+    attends its own KV: logprobs match the DCP path through chunked and mixed
+    decode/prefill steps, prefix hits, and steps whose requests exceed the
+    gathered-context workspace and so keep the DCP path. MTP drafts stay as
+    acceptable as on the DCP path."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # An in-process engine steps only once every prompt is queued, so the
+    # request grouping, and with it each step's path, repeats from run to run.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    num_logprobs = 16
+
+    def tokens(n, seed):
+        return [2 + (seed + 7 * i) % 997 for i in range(n)]
+
+    long = tokens(3000, 0)
+    # (prompts, whether their prefill steps attend a gathered context, whether
+    # to score every prompt position, which keeps the prefix cache unread)
+    batches = [
+        # The short requests decode while the long one's second chunk prefills
+        # over its first chunk's KV.
+        ([tokens(3, 1), tokens(17, 2), tokens(1537, 3)], True, True),
+        ([long], True, False),
+        # Prefix hits that together exceed the workspace's 68 pages.
+        ([long[:2944] + tokens(56, seed) for seed in (4, 5)], False, False),
+        ([long[:1024] + tokens(600, 6)], True, False),
+    ]
+    outputs: list[list[tuple]] = []
+    acceptance: list[tuple[float, float]] = []
+    for use_shardq in (False, True):
+        runs: list[tuple] = []
+        with vllm_runner(
+            shared_indexer_checkpoint,
+            skip_tokenizer_init=True,
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+            dtype="bfloat16",
+            enforce_eager=enforce_eager,
+            speculative_config={"method": spec_method, "num_speculative_tokens": 3}
+            if spec_method
+            else None,
+            disable_log_stats=False,
+            max_model_len=4096,
+            max_num_batched_tokens=1024,
+            max_num_seqs=4,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+            block_size=64,
+            kv_cache_dtype="fp8_e4m3",
+            attention_config={
+                "backend": "FLASHINFER_MLA_SPARSE",
+                "sparse_mla_shard_q": use_shardq,
+                "sparse_mla_shard_q_min_tokens": 64,
+            },
+            gpu_memory_utilization=0.1,
+        ) as runner:
+            layers = runner.llm.collective_rpc(
+                lambda worker: [
+                    (layer.self_attn.indexer is not None, layer.self_attn.use_shardq)
+                    for layer in worker.model_runner.model.model.layers
+                ]
+            )
+            assert layers == [[(True, use_shardq), (False, use_shardq)]] * 2
+            # CUDA graph replays do not run module hooks.
+            if enforce_eager:
+                runner.llm.collective_rpc(_record_gathered_contexts)
+            num_seen, mixed = 0, False
+            for prompts, attends_gathered_context, score_prompt in batches:
+                result = runner.llm.generate(
+                    [{"prompt_token_ids": prompt} for prompt in prompts],
+                    SamplingParams(
+                        temperature=0,
+                        max_tokens=8,
+                        ignore_eos=True,
+                        logprobs=num_logprobs,
+                        prompt_logprobs=num_logprobs if score_prompt else None,
+                    ),
+                    use_tqdm=False,
+                )
+                runs.extend(
+                    (
+                        list(r.outputs[0].token_ids),
+                        "",
+                        r.outputs[0].logprobs,
+                        *([r.prompt_logprobs] if score_prompt else []),
+                    )
+                    for r in result
+                )
+                if not enforce_eager:
+                    continue
+                seen, *other_ranks = runner.llm.collective_rpc(_gathered_contexts)
+                assert all(rank == seen for rank in other_ranks)
+                # The layer without an indexer attends every gathered context.
+                assert seen[0] == seen[1]
+                new, num_seen = seen[0][num_seen:], len(seen[0])
+                assert any(context is not None for context in new) == (
+                    use_shardq and attends_gathered_context
+                )
+                mixed |= any(new)
+            if enforce_eager:
+                assert mixed == use_shardq
+            if spec_method:
+                metrics = {m.name: m.value for m in runner.llm.get_metrics()}
+                accepted = metrics["vllm:spec_decode_num_accepted_tokens"]
+                assert accepted > 0
+                acceptance.append(
+                    (
+                        accepted / metrics["vllm:spec_decode_num_draft_tokens"],
+                        1 + accepted / metrics["vllm:spec_decode_num_drafts"],
+                    )
+                )
+        outputs.append(runs)
+    # Both paths read the same fp8 KV, so their logprobs differ only by rounding.
+    check_logprobs_shift(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="DCP",
+        name_1="DCP ShardQ",
+        num_logprobs=num_logprobs,
+        max_mean_shift=0.03,
+        max_shift=0.3,
+    )
+    check_logprobs_close(
+        outputs_0_lst=[run[:3] for run in outputs[0]],
+        outputs_1_lst=[run[:3] for run in outputs[1]],
+        name_0="DCP",
+        name_1="DCP ShardQ",
+    )
+    if spec_method:
+        (dcp_rate, dcp_length), (shardq_rate, shardq_length) = acceptance
+        print(
+            f"MTP acceptance rate / mean length: DCP {dcp_rate:.3f} / "
+            f"{dcp_length:.2f}, DCP ShardQ {shardq_rate:.3f} / {shardq_length:.2f}"
+        )
+        assert shardq_rate >= 0.9 * dcp_rate
+        assert shardq_length >= 0.9 * dcp_length
