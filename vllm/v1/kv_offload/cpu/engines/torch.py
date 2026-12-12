@@ -30,6 +30,7 @@ class TorchEngineConfig:
     copy_fn: Callable[..., None]
     ptr_dtype: torch.dtype = torch.int64
     clear_error: Callable[[], None] | None = None
+    stream_factory: Callable[[], torch.Stream] | None = None
 
 
 class TorchCopyStream(CopyStream):
@@ -37,7 +38,10 @@ class TorchCopyStream(CopyStream):
 
     def __init__(self, engine: "TorchCopyEngine"):
         self._engine = engine
-        self._stream = engine.config.device_module.Stream()
+        stream_factory = (
+            engine.config.stream_factory or engine.config.device_module.Stream
+        )
+        self._stream = stream_factory()
         self._start = torch.Event(enable_timing=True)
         self._end = torch.Event(enable_timing=True)
 
@@ -46,7 +50,8 @@ class TorchCopyStream(CopyStream):
 
     def wait_for(self, previous: CopyStream) -> None:
         assert isinstance(previous, TorchCopyStream)
-        self._stream.wait_event(previous._end)
+        if self._stream != previous._stream:
+            self._stream.wait_event(previous._end)
 
     def submit(self, batch: CopyBatch, num_ops: int) -> None:
         config = self._engine.config

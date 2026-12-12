@@ -26,7 +26,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
-from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine
+from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchCopyStream
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
@@ -1094,4 +1094,85 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
     finally:
         if engine.config.clear_error is not None:
             engine.config.clear_error()
+        worker.shutdown()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_xpu(),
+    reason="requires an XPU device",
+)
+@pytest.mark.parametrize("device_to_cpu", [True, False])
+@torch.inference_mode()
+def test_transfer_burst_exceeds_stream_pool(
+    default_vllm_config, device_to_cpu: bool
+) -> None:
+    """Queue >32 concurrent transfers without exhausting the stream pool.
+
+    PyTorch XPU's 32-stream NORMAL pool places the default compute stream at
+    slot 31, so a burst exceeding 32 transfers would alias compute work and
+    wrap around if a new stream were drawn per concurrent transfer.
+    """
+    num_transfers = 40
+    page_size_bytes = 64 * 1024
+    set_random_seed(0)
+
+    gpu_tensor = torch.zeros(
+        (num_transfers, page_size_bytes), dtype=torch.int8, device=DEVICES[0]
+    )
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(tensor=gpu_tensor, page_size_bytes=page_size_bytes)
+        ],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size_bytes)]
+        ],
+    )
+    worker = CPUOffloadingWorker(
+        kv_caches=kv_caches,
+        blocks_per_chunk=1,
+        num_cpu_chunks=num_transfers,
+    )
+    handler = worker._store_handler if device_to_cpu else worker._load_handler
+    cpu_tensor = handler.cpu_tensors[0]
+    gpu_tensor.random_()
+    cpu_tensor.random_()
+
+    try:
+        for i in range(num_transfers):
+            gpu_spec = GPULoadStoreSpec([i], group_sizes=(1,), block_indices=(0,))
+            device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
+            cpu_spec = CPULoadStoreSpec([i])
+            if device_to_cpu:
+                assert worker.submit_store(i + 1, device_ptrs, cpu_spec)
+            else:
+                assert worker.submit_load(i + 1, cpu_spec, device_ptrs)
+
+        assert len(handler._transfers) == num_transfers
+        compute_stream = torch.xpu.current_stream()
+        streams = set()
+        for transfer in handler._transfers:
+            assert isinstance(transfer.stream, TorchCopyStream)
+            assert transfer.stream._stream != compute_stream
+            streams.add(transfer.stream._stream)
+        assert len(streams) == 1
+
+        finished: list[TransferResult] = []
+        deadline = time.time() + 30
+        while len(finished) < num_transfers and time.time() < deadline:
+            finished.extend(worker.get_finished())
+            if len(finished) < num_transfers:
+                time.sleep(0.005)
+
+        assert [r.job_id for r in finished] == list(range(1, num_transfers + 1))
+        for r in finished:
+            assert r.success
+            assert r.transfer_size == page_size_bytes
+            assert r.transfer_time is not None
+            assert r.transfer_time > 0
+
+        src, dst = (
+            (gpu_tensor, cpu_tensor) if device_to_cpu else (cpu_tensor, gpu_tensor)
+        )
+        assert torch.equal(dst.cpu(), src.cpu())
+    finally:
         worker.shutdown()
