@@ -33,7 +33,6 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferInitInfo,
     WeightTransferUpdateInfo,
 )
-from vllm.distributed.weight_transfer.sparse_common import chunk_elements
 from vllm.distributed.weight_transfer.sparse_nccl_engine import SparseWeightPatch
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_default_torch_num_threads
@@ -420,7 +419,7 @@ class _HostCopy:
         boxes = torch.tensor(slots, device=self.device)
         ends = counts.cumsum(0)
         ends_list = ends.tolist()
-        chunk = chunk_elements(self.device, _APPLY_CHUNK)
+        chunk = _chunk_elements(self.device)
         for lo in range(0, indices.numel(), chunk):
             hi = min(lo + chunk, indices.numel())
             first = max(lo - 1, 0)  # with the last element before, for the order
@@ -474,6 +473,19 @@ class _HostCopy:
                     for n in self.fallbacks
                 ]
             )
+
+
+def _chunk_elements(device: torch.device) -> int:
+    """Patch elements to map at once: about 200 bytes each of free device
+    memory, within bounds."""
+    from vllm.platforms import current_platform
+
+    if device.type == "cpu":
+        return _APPLY_CHUNK
+    free = current_platform.free_device_memory(device)
+    free += torch.accelerator.memory_reserved(device)
+    free -= torch.accelerator.memory_allocated(device)
+    return max(1 << 20, min(_APPLY_CHUNK, free // 200))
 
 
 @dataclass
