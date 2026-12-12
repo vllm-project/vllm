@@ -79,13 +79,6 @@ class RequestLoadPlan:
 
 
 @dataclass
-class PendingLookup:
-    num_computed_tokens: int
-    num_tokens: int
-    matches: dict[int, tuple[int, bool]]
-
-
-@dataclass
 class AsyncLoadProgress:
     unfinished_connector_indices: set[int]
     has_error: bool = False
@@ -268,7 +261,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # load the request from (if any).
         self._requests_to_connector: dict[str, int] = {}
         self._load_plans: dict[str, RequestLoadPlan] = {}
-        self._pending_lookups: dict[str, PendingLookup] = {}
         self._async_load_connectors_to_send: dict[str, tuple[int, ...]] = {}
         self._async_load_progress: dict[str, AsyncLoadProgress] = {}
 
@@ -801,65 +793,42 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         req_id = request.request_id
         self._load_plans.pop(req_id, None)
-        lookup = self._pending_lookups.get(req_id)
-        if (
-            lookup is None
-            or lookup.num_computed_tokens != num_computed_tokens
-            or lookup.num_tokens != request.num_tokens
-        ):
-            lookup = PendingLookup(num_computed_tokens, request.num_tokens, {})
-            self._pending_lookups[req_id] = lookup
-        for i, c in enumerate(self._connectors):
-            if i in lookup.matches:
-                continue
-            toks, load_async = c.get_num_new_matched_tokens(
-                request, num_computed_tokens
-            )
-            if toks is not None:
-                lookup.matches[i] = (toks, load_async)
-
-        if len(lookup.matches) != len(self._connectors):
-            for i, c in enumerate(self._connectors):
-                if not c.supports_cross_step_lookup:
-                    lookup.matches.pop(i, None)
+        raw_matches = [
+            c.get_num_new_matched_tokens(request, num_computed_tokens)
+            for c in self._connectors
+        ]
+        if any(toks is None for toks, _ in raw_matches):
             return (None, False)
-        matches = [lookup.matches[i] for i in range(len(self._connectors))]
-        del self._pending_lookups[req_id]
+        matches = [
+            (toks, load_async) for toks, load_async in raw_matches if toks is not None
+        ]
 
         covered = num_computed_tokens
         ranges: dict[int, KVLoadRange] = {}
         for i, ((toks, _), connector) in enumerate(zip(matches, self._connectors)):
             endpoint = num_computed_tokens + toks
-            if endpoint <= covered:
+            if endpoint <= covered or not connector.supports_load_range:
                 continue
+            alignment = self._effective_load_range_alignment(connector)
             if ranges:
-                if not connector.supports_load_range:
-                    continue
-                alignment = self._effective_load_range_alignment(connector)
                 previous_connector = next(reversed(ranges))
-                previous = self._connectors[previous_connector]
-                if previous.supports_load_range:
-                    alignment = lcm(
-                        alignment,
-                        self._effective_load_range_alignment(previous),
-                    )
+                alignment = lcm(
+                    alignment,
+                    self._effective_load_range_alignment(
+                        self._connectors[previous_connector]
+                    ),
+                )
                 if covered % alignment:
                     aligned_covered = covered // alignment * alignment
                     previous_range = ranges[previous_connector]
-                    if (
-                        not previous.supports_load_range
-                        or aligned_covered <= previous_range.start_token
-                    ):
+                    if aligned_covered <= previous_range.start_token:
                         continue
                     ranges[previous_connector] = KVLoadRange(
                         previous_range.start_token,
                         aligned_covered,
                     )
                     covered = aligned_covered
-            elif (
-                connector.supports_load_range
-                and covered % self._effective_load_range_alignment(connector)
-            ):
+            elif covered % alignment:
                 continue
             ranges[i] = KVLoadRange(covered, endpoint)
             covered = endpoint
@@ -888,8 +857,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         prefix_plan = RequestLoadPlan(
             assignments=tuple(
-                ConnectorLoad(i, load_range, self._connectors[i].supports_load_range)
-                for i, load_range in ranges.items()
+                ConnectorLoad(i, load_range, True) for i, load_range in ranges.items()
             ),
             is_async=bool(async_loads),
             fallback_index=terminal_connector,
@@ -983,7 +951,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 c.update_state_after_alloc(request, blocks, 0)
 
     def on_new_request(self, request: "Request") -> None:
-        self._pending_lookups.pop(request.request_id, None)
         for c in self._connectors:
             c.on_new_request(request)
 
@@ -1097,7 +1064,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         self._requests_to_connector.pop(request.request_id, None)
         self._load_plans.pop(request.request_id, None)
-        self._pending_lookups.pop(request.request_id, None)
         self._async_load_connectors_to_send.pop(request.request_id, None)
 
         return async_saves > 0, kv_txfer_params
@@ -1268,5 +1234,4 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def reset_cache(self) -> bool:
         results = [c.reset_cache() is not False for c in self._connectors]
-        self._pending_lookups.clear()
         return all(results)

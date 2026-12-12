@@ -359,10 +359,6 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         self.completions = KVConnectorTransferResults()
 
     @property
-    def supports_cross_step_lookup(self):
-        return self.options.get("stable_lookup", True)
-
-    @property
     def supports_load_range(self):
         return self.options.get("range", True)
 
@@ -378,7 +374,7 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         if path := self.options.get("lookup_poll_log"):
             with Path(path).open("a") as log:
                 log.write(request.request_id + "\n")
-            assert len(self.lookups) <= 4, "Completed lookup was repeatedly restarted"
+            assert len(self.lookups) <= 4, "Lookup did not make progress"
         return (
             None if endpoint is None else max(0, endpoint - num_computed_tokens),
             self.options.get("async", True),
@@ -561,7 +557,7 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             [{"endpoint": 64, "range": False}, {"endpoint": 96}],
             0,
             96,
-            [64, KVLoadRange(64, 96)],
+            [0, 96],
         ),
         (
             [{"endpoint": 64}, {"endpoint": 96}],
@@ -583,14 +579,14 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             ],
             0,
             128,
-            [48, 0, KVLoadRange(48, 128)],
+            [0, KVLoadRange(0, 64), KVLoadRange(64, 128)],
         ),
         ([{"endpoint": 64}, {"endpoint": 96}], 0, 0, [0, 0]),
         (
             [{"endpoint": 64, "range": False}, {"endpoint": 96}],
             32,
             64,
-            [32, KVLoadRange(64, 96)],
+            [0, 64],
         ),
         (
             [{"endpoint": 60}, {"endpoint": 96}],
@@ -623,7 +619,7 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             [{"endpoint": 64, "range": False}, {"endpoint": 96}, {"endpoint": 128}],
             0,
             128,
-            [64, KVLoadRange(64, 96), KVLoadRange(96, 128)],
+            [0, KVLoadRange(0, 96), KVLoadRange(96, 128)],
         ),
         (
             [
@@ -633,13 +629,13 @@ def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDUL
             ],
             0,
             128,
-            [64, 0, KVLoadRange(64, 128)],
+            [0, 0, 128],
         ),
         (
             [{"endpoint": 64, "range": False}, {"endpoint": 70}],
             0,
             70,
-            [64, KVLoadRange(64, 70)],
+            [0, 70],
         ),
         ([{"endpoint": 96}, {"endpoint": 96}], 0, 96, [96, 0]),
         ([{"endpoint": 96}, {"endpoint": 64}], 0, 96, [96, 0]),
@@ -681,7 +677,7 @@ def test_range_assignments(options, local, adopted, expected):
 def test_step_scoped_match_is_polled_again_before_alloc():
     connector = _range_connector(
         [
-            {"lookup_responses": [64, 0], "stable_lookup": False},
+            {"lookup_responses": [64, 0]},
             {"lookup_responses": [None, 96]},
         ]
     )
@@ -725,21 +721,19 @@ def test_range_lookup_waits_for_all_sources():
 @pytest.mark.parametrize("ready_first", [0, 1])
 @pytest.mark.parametrize("first_hit", [0, 64])
 @pytest.mark.cpu_test
-def test_range_lookup_retains_completed_sources(ready_first, first_hit):
-    """Consume each source's result once, even when polls complete out of phase."""
+def test_range_lookup_repolls_completed_sources(ready_first, first_hit):
+    """Repoll both children when a connector is still waiting on its lookup."""
     endpoints = [first_hit, 96]
     connector = _range_connector(
         [
-            {"lookup_responses": [end, None] if i == ready_first else [None, end]}
+            {"lookup_responses": [end, end] if i == ready_first else [None, end]}
             for i, end in enumerate(endpoints)
         ]
     )
     request = create_request(num_tokens=160)
     assert connector.get_num_new_matched_tokens(request, 0) == (None, False)
     assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
-    assert [c.lookups for c in connector.sub_connectors] == [
-        [0] if i == ready_first else [0, 0] for i in range(2)
-    ]
+    assert [c.lookups for c in connector.sub_connectors] == [[0, 0], [0, 0]]
     connector.update_state_after_alloc(request, KVCacheBlocks(([],)), 96)
     assert _range_loads(connector) == (
         [[KVLoadRange(0, 64)], [KVLoadRange(64, 96)]] if first_hit else [[0], [96]]
@@ -748,11 +742,11 @@ def test_range_lookup_retains_completed_sources(ready_first, first_hit):
 
 @pytest.mark.parametrize("change", ["computed", "tokens", "finish", "new", "reset"])
 @pytest.mark.cpu_test
-def test_range_lookup_invalidates_completed_results(change):
+def test_range_lookup_repolls_all_sources_after_step_changes(change):
     connector = _range_connector(
         [
-            {"lookup_responses": [64, None]},
-            {"lookup_responses": [None, 96]},
+            {"lookup_responses": [64, None, 64, None]},
+            {"lookup_responses": [None, 96, 96, None]},
         ]
     )
     request = create_request(request_id=99124, num_tokens=160)
@@ -773,11 +767,11 @@ def test_range_lookup_invalidates_completed_results(change):
     assert connector.get_num_new_matched_tokens(request, local) == (96 - local, True)
     assert [c.lookups for c in connector.sub_connectors] == [
         [0, local, local],
-        [0, local],
+        [0, local, local],
     ]
     # A completed round is not a permanent cache, even for the same request.
     assert connector.get_num_new_matched_tokens(request, local) == (None, False)
-    assert [len(c.lookups) for c in connector.sub_connectors] == [4, 3]
+    assert [len(c.lookups) for c in connector.sub_connectors] == [4, 4]
 
 
 @pytest.mark.cpu_test
@@ -861,7 +855,10 @@ def test_legacy_window_loader_cannot_race_terminal_source(groups):
     request = create_request(num_tokens=160)
     assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
     connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 96)
-    assert _range_loads(connector) == [[0], [96]]
+    assert _range_loads(connector) == [
+        [0],
+        [KVLoadRange(0, 96, window_group_ids=(1,), window_end_token=96)],
+    ]
 
 
 @pytest.mark.parametrize("policy", [None, "range_aware"])
@@ -1214,12 +1211,12 @@ def test_failed_load_model_recomputes(
 
 @pytest.mark.timeout(240)
 def test_async_lookup_model_makes_progress(vllm_runner, tmp_path, monkeypatch):
-    """Out-of-phase lookup misses must reach real model execution exactly once."""
+    """Connector-cached misses reach the same model output as immediate misses."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     outputs = []
     for name, responses in (
         ("ready", ([0], [0])),
-        ("alternating", ([0, None], [None, 0])),
+        ("staggered", ([0], [None, 0])),
     ):
         logs = [tmp_path / f"{name}-{i}.log" for i in range(2)]
         transfer = KVTransferConfig(
@@ -1252,7 +1249,7 @@ def test_async_lookup_model_makes_progress(vllm_runner, tmp_path, monkeypatch):
         ) as model:
             outputs.append(model.generate_greedy(PROMPTS[:1], max_tokens=8))
         assert [len(log.read_text().splitlines()) for log in logs] == (
-            [1, 1] if name == "ready" else [1, 2]
+            [1, 1] if name == "ready" else [2, 2]
         )
     assert outputs[0] == outputs[1]
 
@@ -2162,7 +2159,6 @@ def test_multi_connector_overrides_all_base_methods(mc):
         "supports_checkpoint",
         "checkpoint_prepare",
         "checkpoint_restore",
-        "supports_cross_step_lookup",
         "supports_load_range",
         "load_range_alignment",
         "update_state_after_alloc_for_range",

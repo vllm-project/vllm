@@ -729,11 +729,6 @@ class KVConnectorBase_V1(ABC):
         pass
 
     @property
-    def supports_cross_step_lookup(self) -> bool:
-        """Whether a completed lookup remains usable after the scheduler step."""
-        return False
-
-    @property
     def supports_load_range(self) -> bool:
         """Whether this connector accepts an explicitly assigned load range.
 
