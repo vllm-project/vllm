@@ -1771,6 +1771,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
+            out = self.model_state.fused_sample(
+                self, sample_hidden_states, input_batch, grammar_output
+            )
+            if out is not None:
+                return out, out.num_sampled, out.num_rejected
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
@@ -1981,10 +1986,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Prepare all the inputs and copy to the input buffers.
             if self.observability_config.cudagraph_metrics:
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
-            input_batch = self.prepare_inputs(
-                scheduler_output, batch_req_state, batch_desc, num_active_loras
+            prepared = self.model_state.prepare_fused_step(
+                self, scheduler_output, batch_req_state, batch_desc
             )
-            block_tables, slot_mappings = self.prepare_attn(input_batch)
+            if prepared is None:
+                input_batch = self.prepare_inputs(
+                    scheduler_output, batch_req_state, batch_desc, num_active_loras
+                )
+                prepared = input_batch, self.prepare_attn(input_batch)
+            input_batch, (block_tables, slot_mappings) = prepared
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -2398,7 +2408,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
-            self._get_num_drafted_and_verified(input_batch)
+            sampler_output.num_drafted_and_verified
+            or self._get_num_drafted_and_verified(input_batch)
         )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
@@ -2492,7 +2503,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            if self.speculator is None or not self.model_state.reuse_draft_tokens:
+                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch, draft_tokens[:, :num_spec_tokens]
             )

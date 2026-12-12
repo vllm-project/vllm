@@ -28,7 +28,6 @@ from vllm.v1.watermarking.spec_decode import (
     create_speculative_draft_watermarker,
 )
 from vllm.v1.worker.gpu.attn_utils import (
-    build_attn_metadata,
     build_slot_mappings_by_layer,
     init_attn_backend,
 )
@@ -545,7 +544,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.block_tables.cp_rank,
                 self.block_tables.cp_interleave,
             )
-        attn_metadata = build_attn_metadata(
+        attn_metadata = self.model_state.build_attn_metadata(
             attn_groups=self.attn_groups,
             num_reqs=num_reqs_padded,
             num_tokens=num_tokens,
@@ -807,8 +806,6 @@ class DraftModelSpeculator(BaseSpeculator):
 
     def _map_kernel_block_tables(self) -> None:
         """Refresh the persistent kernel block tables a FULL graph reads."""
-        for groups in self.attn_groups:
-            for group in groups:
-                group.map_to_kernel_block_table(
-                    self.block_tables.input_block_tables[group.kv_cache_group_id]
-                )
+        self.model_state.map_kernel_block_tables(
+            self.attn_groups, self.block_tables.input_block_tables
+        )

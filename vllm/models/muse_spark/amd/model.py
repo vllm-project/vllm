@@ -90,6 +90,7 @@ from .muse_moe_runner import (
     MuseSparkRoutedExperts,
     token_sharded_moe_output,
 )
+from .ops.fused_bnd_p2p import PrecomputedFinalOut
 from .ops.fused_norm_expand import fused_rmsnorm_expand
 from .ops.fused_qk_norm_rope_kv import rocm_fused_qk_norm_rope_kv_insert
 from .ops.router_bf16x3 import (
@@ -1537,7 +1538,9 @@ class MuseSparkModel(LlamaModel):
                 }
             )
 
-        if isinstance(x, torch.Tensor):
+        if isinstance(x, PrecomputedFinalOut):  # --monokernel: layer 61's launch
+            output = x.output
+        elif isinstance(x, torch.Tensor):
             output = self.norm(x, out_dtype=self.default_dtype)
         else:
             output, _ = norm_residual_then_norm(
@@ -1686,6 +1689,17 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
                 moe.n_physical_experts = num_physical_experts
                 moe.n_redundant_experts = self.num_redundant_experts
                 moe.experts.update_expert_map()
+
+    def get_model_state_cls(self) -> type:
+        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+        from .model_state import MuseSparkFusedTailModelState
+        from .mono.fused_layer import MuseSparkFusedLayers
+
+        # --monokernel on TP8: the fused layers' decode tail; else the default.
+        if isinstance(self.model.mono, MuseSparkFusedLayers):
+            return MuseSparkFusedTailModelState
+        return DefaultModelState
 
     def compute_logits(
         self,
