@@ -500,10 +500,10 @@ class UnlimitedOCRForCausalLMConfig(VerifyAndUpdateConfig):
         compilation = vllm_config.compilation_config
         breakable = is_breakable_cudagraph_enabled()
         if not vllm_config.model_config.enforce_eager:
-            if compilation.mode not in (None, CompilationMode.NONE):
+            if compilation.mode:
                 raise ValueError("Unlimited-OCR-2 currently requires compile mode NONE")
             compilation.mode = CompilationMode.NONE
-            if compilation.cudagraph_mode is None:
+            if config_utils.is_runtime_default(compilation.cudagraph_mode):
                 compilation.cudagraph_mode = (
                     CUDAGraphMode.FULL_AND_PIECEWISE
                     if breakable
@@ -1030,20 +1030,6 @@ class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
         if ERGO_STRICT_THINKING not in processors:
             model_config.logits_processors = [*processors, ERGO_STRICT_THINKING]
 
-    @staticmethod
-    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        # The per-expert output norm hooks into TRTLLM-Gen on SM100; on other
-        # CUDA GPUs the MXFP4 auto pick (Humming on SM90) has no hook, so use
-        # Marlin.
-        kernel_config = vllm_config.kernel_config
-        if (
-            vllm_config.model_config.quantization == "mxfp4"
-            and kernel_config.moe_backend == "auto"
-            and current_platform.is_cuda()
-            and not current_platform.is_device_capability_family(100)
-        ):
-            kernel_config.moe_backend = "marlin"
-
 
 class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     """Route MXFP4-checkpointed Kimi-K3 MoE experts to the MXFP4 interface.
@@ -1116,9 +1102,21 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         # The prompt attends bidirectionally during prefill, so its KV is not a
         # causal function of the prefix.
-        if vllm_config.scheduler_config.enable_chunked_prefill:
+        scheduler_config = vllm_config.scheduler_config
+        if scheduler_config.enable_chunked_prefill:
             logger.info("HRM-Text: disabling chunked prefill (non-causal prefill).")
-            vllm_config.scheduler_config.enable_chunked_prefill = False
+            scheduler_config.enable_chunked_prefill = False
+        # As EngineArgs does with chunked prefill off, raise the step budget to
+        # --max-model-len so a full prompt fits in one step.
+        max_model_len = vllm_config.model_config.max_model_len
+        if scheduler_config.max_num_batched_tokens < max_model_len:
+            logger.info(
+                "HRM-Text: raising max_num_batched_tokens from %d to %d: each "
+                "prompt is prefilled in one step.",
+                scheduler_config.max_num_batched_tokens,
+                max_model_len,
+            )
+            scheduler_config.max_num_batched_tokens = max_model_len
         if vllm_config.cache_config.enable_prefix_caching:
             logger.info("HRM-Text: disabling prefix caching (non-causal prefill).")
             vllm_config.cache_config.enable_prefix_caching = False
@@ -2077,9 +2075,9 @@ class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
         compilation_config = vllm_config.compilation_config
-        if compilation_config.mode is None:
+        if config_utils.is_runtime_default(compilation_config.mode):
             compilation_config.mode = CompilationMode.NONE
-        if compilation_config.cudagraph_mode is None:
+        if config_utils.is_runtime_default(compilation_config.cudagraph_mode):
             compilation_config.cudagraph_mode = CUDAGraphMode.FULL
 
 
