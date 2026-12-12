@@ -14,6 +14,7 @@ import pytest
 import ray
 import torch
 
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import (
     broadcast_tensor_dict,
     get_pp_group,
@@ -30,6 +31,8 @@ from vllm.distributed.parallel_state import (
     single_pp_stage,
 )
 from vllm.distributed.pp_transport import AsyncIntermediateTensors
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.platforms import current_platform
 
 from ..utils import (
@@ -129,6 +132,35 @@ def all_gather_test_worker(
         t = all_tensors[rank % tp_size]
         t = tensor_model_parallel_all_gather(t, all_gather_dimension)
         torch.testing.assert_close(t, expected)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def get_top_tokens_test_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: str,
+):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    device = torch.device(f"cuda:{rank}")
+    torch.accelerator.set_device_index(device)
+    init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+    gen = torch.Generator(device=device).manual_seed(0)
+    # Integer logits tie across shards; vocab 9990 masks head rows.
+    for vocab_size in (10000, 9990):
+        with set_current_vllm_config(VllmConfig()), torch.device(device):
+            lm_head = ParallelLMHead(10000, 64, params_dtype=torch.bfloat16)
+            processor = LogitsProcessor(vocab_size)
+        weight = torch.randint(-2, 3, (10000, 64), generator=gen, device=device)
+        lm_head.weight_loader(lm_head.weight, weight.to(torch.bfloat16))
+        for num_tokens in (1, 32):
+            hidden = torch.randint(
+                -1, 2, (num_tokens, 64), generator=gen, device=device
+            )
+            hidden = hidden.to(torch.bfloat16)
+            top = processor.get_top_tokens(lm_head, hidden)
+            assert torch.equal(top, processor(lm_head, hidden).argmax(-1))
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -999,7 +1031,12 @@ def send_recv_test_worker(
 @pytest.mark.parametrize("tp_size", [2])
 @pytest.mark.parametrize(
     "test_target",
-    [all_reduce_test_worker, all_gather_test_worker, broadcast_tensor_dict_test_worker],
+    [
+        all_reduce_test_worker,
+        all_gather_test_worker,
+        get_top_tokens_test_worker,
+        broadcast_tensor_dict_test_worker,
+    ],
 )
 def test_multi_process_tensor_parallel(
     monkeypatch: pytest.MonkeyPatch,

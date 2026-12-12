@@ -16,11 +16,13 @@ from vllm.distributed import (
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.local_argmax import pack_top, select_top
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.flashinfer import has_flashinfer
 
 logger = init_logger(__name__)
@@ -244,11 +246,15 @@ class LogitsProcessor(PluggableLayer):
             logits *= self.scale
 
         self._mask_outside_vocab(logits, lm_head)
+        vocab_start = lm_head.shard_indices.org_vocab_start_index
+
+        if tp_size > 1 and HAS_TRITON and logits.is_cuda:
+            pairs = pack_top(logits, vocab_start)
+            return select_top(tensor_model_parallel_all_gather(pairs, dim=0), tp_size)
 
         local_max_vals, local_max_indices = logits.max(dim=-1)
 
         # Convert shard-local indices to global vocab indices.
-        vocab_start = lm_head.shard_indices.org_vocab_start_index
         global_indices = local_max_indices + vocab_start
 
         if tp_size == 1:
