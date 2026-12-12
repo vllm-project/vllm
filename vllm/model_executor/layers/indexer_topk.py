@@ -151,8 +151,10 @@ def deep_select_topk(
 
 
 @functools.cache
-def get_indexer_topk(backend: str) -> "SparseIndexerTopk":
-    return SparseIndexerTopk(backend)
+def get_indexer_topk(
+    backend: str, allow_gfx942_aiter: bool = False
+) -> "SparseIndexerTopk":
+    return SparseIndexerTopk(backend, allow_gfx942_aiter=allow_gfx942_aiter)
 
 
 class SparseIndexerTopk(torch.nn.Module):
@@ -162,7 +164,9 @@ class SparseIndexerTopk(torch.nn.Module):
     kernel_config.sparse_indexer_topk_backend) and runs the chosen one.
     """
 
-    def __init__(self, backend: str | None = None) -> None:
+    def __init__(
+        self, backend: str | None = None, allow_gfx942_aiter: bool = False
+    ) -> None:
         super().__init__()
         vllm_config = get_current_vllm_config_or_none()
         if backend is None:
@@ -209,7 +213,14 @@ class SparseIndexerTopk(torch.nn.Module):
             from vllm._aiter_ops import rocm_aiter_ops
 
             self._aiter_enabled = bool(rocm_aiter_ops.is_enabled())
-            self._aiter_capable = bool(rocm_aiter_ops.is_indexer_top_k_enabled())
+            # On gfx942 only callers that warm FlyDSL at their shapes opt in.
+            self._aiter_capable = bool(
+                rocm_aiter_ops.is_indexer_top_k_enabled()
+                or (
+                    allow_gfx942_aiter
+                    and rocm_aiter_ops.is_gfx942_dsa_decode_top_k_enabled()
+                )
+            )
 
     def resolve_backend(
         self, logits: torch.Tensor, topk_tokens: int, num_rows: int
