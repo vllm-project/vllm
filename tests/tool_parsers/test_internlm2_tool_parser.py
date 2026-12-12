@@ -197,3 +197,50 @@ def test_streaming_arguments_match_final_arguments(
     streamed = reconstructor.tool_calls[0].function.arguments
     streamed += parser.get_remaining_unstreamed_args()
     assert streamed == '{"location": "Beijing", "days": 3}'
+
+
+def test_extract_tool_calls_rejects_unregistered_tool(
+    default_tokenizer: TokenizerLike,
+) -> None:
+    """Unregistered tool names must be rejected when tools are provided."""
+    registered_tool = MagicMock()
+    registered_tool.function.name = "get_weather"
+
+    valid_output = (
+        '<|action_start|><|plugin|>{"name": "get_weather", '
+        '"parameters": {"city": "Tokyo"}}<|action_end|>'
+    )
+    unknown_output = (
+        "Checking... "
+        '<|action_start|><|plugin|>{"name": "delete_database", '
+        '"parameters": {"force": true}}<|action_end|>'
+    )
+
+    # Tools passed to parser constructor
+    parser_with_tools = Internlm2ToolParser(default_tokenizer, tools=[registered_tool])
+    valid_res = parser_with_tools.extract_tool_calls(valid_output, request=None)
+    assert valid_res.tools_called is True
+    assert len(valid_res.tool_calls) == 1
+    assert valid_res.tool_calls[0].function.name == "get_weather"
+
+    rejected_res = parser_with_tools.extract_tool_calls(unknown_output, request=None)
+    assert rejected_res.tools_called is False
+    assert rejected_res.tool_calls == []
+    assert rejected_res.content == "Checking... "
+
+    # Tools passed via request.tools
+    parser_without_tools = Internlm2ToolParser(default_tokenizer)
+    request = MagicMock()
+    request.tools = [registered_tool]
+    rejected_req_res = parser_without_tools.extract_tool_calls(
+        unknown_output, request=request
+    )
+    assert rejected_req_res.tools_called is False
+    assert rejected_req_res.tool_calls == []
+    assert rejected_req_res.content == "Checking... "
+
+    # No tools provided: preserves backward-compatible extraction
+    unfiltered_res = parser_without_tools.extract_tool_calls(valid_output, request=None)
+    assert unfiltered_res.tools_called is True
+    assert len(unfiltered_res.tool_calls) == 1
+    assert unfiltered_res.tool_calls[0].function.name == "get_weather"

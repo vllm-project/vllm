@@ -215,7 +215,7 @@ class Internlm2ToolParser(ToolParser):
         request: ChatCompletionRequest,
     ) -> ExtractedToolCallInformation:
         text = model_output
-        tools = self.tools
+        tools = self.tools or (request.tools if request else None)
         if "<|action_start|><|plugin|>" in text:
             text, action = text.split("<|action_start|><|plugin|>")
             action = action.split("<|action_end|>".strip())[0]
@@ -229,8 +229,8 @@ class Internlm2ToolParser(ToolParser):
                 ),
             )
 
-            if not tools or name not in [t.function.name for t in tools]:
-                ExtractedToolCallInformation(
+            if tools and name not in [t.function.name for t in tools]:
+                return ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=text
                 )
 
