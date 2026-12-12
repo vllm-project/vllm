@@ -17,6 +17,7 @@ from vllm.entrypoints.speech_to_text.realtime.api_router import (
     router as realtime_router,
 )
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
+from vllm.model_executor.models.interfaces import StreamingTranscriptionPostProcessor
 from vllm.outputs import CompletionOutput, RequestOutput
 
 MODEL_NAME = "mistralai/Voxtral-Mini-4B-Realtime-2602"
@@ -49,7 +50,12 @@ def test_realtime_generation_preserves_watermarking(monkeypatch):
     connection = object.__new__(RealtimeConnection)
     connection.connection_id = "test"
     connection.serving = SimpleNamespace(
-        model_cls=SimpleNamespace(realtime_max_tokens=1),
+        model_cls=SimpleNamespace(
+            realtime_max_tokens=1,
+            get_streaming_post_processor_cls=(
+                lambda: StreamingTranscriptionPostProcessor
+            ),
+        ),
         engine_client=EngineClient(),
     )
     connection.audio_queue = asyncio.Queue()
@@ -117,7 +123,11 @@ class _RealtimeServing:
     def __init__(self, engine_client):
         self.engine_client = engine_client
         self.model_cls = SimpleNamespace(
-            realtime_max_tokens=1, validate_language=lambda language: language
+            realtime_max_tokens=1,
+            validate_language=lambda language: language,
+            get_streaming_post_processor_cls=lambda: (
+                StreamingTranscriptionPostProcessor
+            ),
         )
 
     def _is_model_supported(self, model):
