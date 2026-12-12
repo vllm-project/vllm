@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from enum import IntEnum
-from functools import lru_cache
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -33,6 +34,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
 )
+from vllm.triton_utils import tl, triton
 
 if TYPE_CHECKING:
     from aiter import ActivationType
@@ -281,6 +283,7 @@ _AITER_ACTIVATION_NAMES = {
     MoEActivation.SWIGLUOAI: "swiglu",
     MoEActivation.SWIGLUOAI_UNINTERLEAVE: "swiglu",
     MoEActivation.SITU: "situ",
+    MoEActivation.RELU2_NO_MUL: "relu2",
 }
 
 
@@ -459,6 +462,9 @@ def rocm_aiter_fused_experts(
             if rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
             else GateMode.SEPARATED.value
         )
+    elif activation == MoEActivation.RELU2_NO_MUL:
+        # AITER's gate-only ReLU² stage 1 only takes the separated layout.
+        gate_mode = GateMode.SEPARATED.value
     elif gate_mode_override is not None:
         gate_mode = gate_mode_override
     elif activation_interleave is not None:
@@ -502,6 +508,230 @@ def rocm_aiter_fused_experts(
         shared_expert_id=shared_expert_id,
         q_dtype_a=q_dtype_a,
     )
+
+
+def _relu2_routes_block_m(num_routes: int) -> int:
+    # Fastest CK-Tile block_m at Ergo's per-rank shapes on gfx950 (32 of 256
+    # experts, hidden 8192, intermediate 4096); block_m 128 is not supported.
+    return 16 if num_routes < 2048 else 32 if num_routes < 8192 else 64
+
+
+# (block_m, stage-1 tiles, stage-2 tiles) of the FlyDSL ReLU² route stages for
+# up to 64 tokens and above, fastest at Ergo's per-rank shapes on gfx950. They
+# need hidden % 1024 == 0 (stage-1 K over 4 waves) and intermediate % 512 == 0.
+_FLYDSL_RELU2_TILES = (
+    (
+        16,
+        {"tile_n": 64, "tile_k": 256, "k_wave": 4, "b_nt": 2, "xcd_swizzle": 1},
+        {"tile_n": 64, "tile_k": 256, "k_wave": 2, "b_nt": 2, "xcd_swizzle": 1},
+    ),
+    (
+        32,
+        {"tile_n": 256, "tile_k": 128, "xcd_swizzle": 4},
+        {"tile_n": 256, "tile_k": 128, "xcd_swizzle": 4, "prefetch": 2},
+    ),
+)
+
+
+@cache
+def _ones(numel: int, device: torch.device) -> torch.Tensor:
+    return torch.ones(numel, dtype=torch.float32, device=device)
+
+
+_ROUTE_BLOCK = 1024
+
+
+@triton.jit(do_not_specialize=["num_routes", "topk_ids_stride_m"])
+def _route_major_permuted_idx_kernel(
+    topk_ids,
+    expert_mask,
+    permuted_idx,
+    num_routes,
+    topk_ids_stride_m,
+    TOP_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    route = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = route < num_routes
+    ids = tl.load(
+        topk_ids + (route // TOP_K) * topk_ids_stride_m + route % TOP_K,
+        mask=valid,
+        other=-1,
+    )
+    local = ids >= 0
+    if expert_mask is not None:
+        local &= tl.load(expert_mask + tl.maximum(ids, 0), mask=valid, other=0) != 0
+    tl.store(permuted_idx + route, tl.where(local, route, -1), mask=valid)
+
+
+def _route_major_permuted_idx(
+    topk_ids: torch.Tensor, expert_mask: torch.Tensor | None
+) -> torch.Tensor:
+    """`[num_tokens, top_k]` int32: `t * top_k + k` for route (t, k), `-1` for
+    padding (`topk_ids < 0`) and for experts AITER's 0/1 mask puts elsewhere."""
+    num_tokens, top_k = topk_ids.shape
+    num_routes = num_tokens * top_k
+    permuted_idx = torch.empty(
+        num_tokens, top_k, dtype=torch.int32, device=topk_ids.device
+    )
+    _route_major_permuted_idx_kernel[(triton.cdiv(num_routes, _ROUTE_BLOCK),)](
+        topk_ids,
+        expert_mask,
+        permuted_idx,
+        num_routes,
+        topk_ids.stride(0),
+        TOP_K=top_k,
+        BLOCK=_ROUTE_BLOCK,
+    )
+    return permuted_idx
+
+
+def rocm_aiter_relu2_mxfp4_routes(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_mask: torch.Tensor | None,
+    ones: torch.Tensor,
+) -> torch.Tensor:
+    """One unweighted GEMM2 row per route, `[num_tokens * top_k, hidden]`, for
+    gate-only ReLU² MXFP4 experts with bf16 activations. Rows of routes to
+    experts on other ranks are unspecified.
+
+    With FlyDSL, both stages run on one top-k sort and stage 2 writes each
+    route's row. With CK-Tile, stage 1 runs on the top-k sort and stage 2 on its
+    output re-sorted as top-1 rows, so that it writes each route's row instead
+    of summing the routes.
+    """
+    from aiter import ActivationType
+    from aiter.fused_moe import (
+        cktile_moe_stage1,
+        cktile_moe_stage2,
+        get_inter_dim,
+        moe_sorting,
+    )
+
+    num_tokens, top_k = topk_ids.shape
+    _, hidden_size, inter_dim = get_inter_dim(w1.shape, w2.shape)
+    num_experts = w1.shape[0] if expert_mask is None else expert_mask.numel()
+    topk_ids = topk_ids.to(torch.int32)
+    if (
+        hidden_size % 1024 == 0
+        and inter_dim % 512 == 0
+        and rocm_aiter_ops.flydsl_moe_supports_relu2_routes()
+    ):
+        from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+
+        block_m, stage1_tiles, stage2_tiles = _FLYDSL_RELU2_TILES[num_tokens > 64]
+        sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
+            topk_ids,
+            ones.view(num_tokens, top_k),
+            num_experts,
+            hidden_size,
+            hidden_states.dtype,
+            block_size=block_m,
+            expert_mask=expert_mask,
+            accumulate=False,
+            # Stage 2 writes every row that is read: skip the sort's zero pass.
+            output=hidden_states.new_empty(0, 0),
+        )
+        act = flydsl_moe_stage1(
+            hidden_states,
+            w1,
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            topk=top_k,
+            tile_m=block_m,
+            a_dtype="bf16",
+            b_dtype="fp4",
+            out_dtype="bf16",
+            act="relu2",
+            gate_mode="gate_only",
+            w1_scale=w1_scale,
+            **stage1_tiles,
+        )
+        routes = hidden_states.new_empty(num_tokens * top_k, hidden_size)
+        flydsl_moe_stage2(
+            act,
+            w2,
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            routes,
+            top_k,
+            tile_m=block_m,
+            a_dtype="bf16",
+            b_dtype="fp4",
+            mode="reduce",
+            w2_scale=w2_scale,
+            return_per_slot=True,
+            **stage2_tiles,
+        )
+        return routes
+
+    block_m = _relu2_routes_block_m(num_tokens * top_k)
+
+    sorted_ids, _, sorted_expert_ids, num_valid_ids, _ = moe_sorting(
+        topk_ids,
+        ones.view(num_tokens, top_k),
+        num_experts,
+        hidden_size,
+        hidden_states.dtype,
+        block_size=block_m,
+        expert_mask=expert_mask,
+        accumulate=False,
+    )
+    act = torch.empty(
+        num_tokens,
+        top_k,
+        inter_dim,
+        dtype=hidden_states.dtype,
+        device=hidden_states.device,
+    )
+    cktile_moe_stage1(
+        hidden_states,
+        w1,
+        w2,
+        sorted_ids,
+        sorted_expert_ids,
+        num_valid_ids,
+        act,
+        top_k,
+        block_m,
+        None,
+        w1_scale,
+        activation=ActivationType.Relu2,
+        dtype=hidden_states.dtype,
+    )
+    # The second sort zeroes `routes`, which stage 2 accumulates into.
+    sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, routes = moe_sorting(
+        topk_ids.view(-1, 1),
+        ones,
+        num_experts,
+        hidden_size,
+        hidden_states.dtype,
+        block_size=block_m,
+        expert_mask=expert_mask,
+    )
+    cktile_moe_stage2(
+        act.view(num_tokens * top_k, 1, inter_dim),
+        w1,
+        w2,
+        sorted_ids,
+        sorted_expert_ids,
+        num_valid_ids,
+        routes,
+        1,
+        w2_scale,
+        None,
+        block_m,
+        activation=ActivationType.Relu2,
+        sorted_weights=sorted_weights,
+    )
+    return routes
 
 
 class AiterExperts(mk.FusedMoEExpertsModular):
@@ -655,12 +885,57 @@ class AiterExperts(mk.FusedMoEExpertsModular):
         else:
             num_local_tokens = None
 
+        num_tokens, top_k = topk_ids.shape
+        hooked = self._uses_post_gemm2_hook(num_tokens)
+        if hooked and apply_router_weight_on_input:
+            raise NotImplementedError(
+                "post_gemm2_hook needs unweighted GEMM2 rows; it does not "
+                "support router weights on the input."
+            )
+        if hooked and self._splits_relu2_routes(
+            hidden_states, activation, a1q_scale, num_local_tokens
+        ):
+            logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")
+            w1_scale = self.quant_config.w1_scale
+            w2_scale = self.quant_config.w2_scale
+            assert w1_scale is not None and w2_scale is not None
+            routes = rocm_aiter_relu2_mxfp4_routes(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_ids,
+                expert_map,
+                self._unit_route_weights(num_tokens * top_k, topk_ids.device),
+            )
+            self._finalize_routes(routes, topk_weights, topk_ids, expert_map, output)
+            return
+
+        if hooked:
+            # AITER's stage 2 sums the top-k routes. Run every route as its own
+            # top-1 row with weight 1 so that GEMM2 leaves one unweighted row
+            # per route, in route-major order, for the hook to reduce.
+            route_states = hidden_states.repeat_interleave(top_k, dim=0)
+            route_ids = topk_ids.reshape(-1, 1)
+            route_weights = self._unit_route_weights(
+                route_ids.shape[0], route_ids.device
+            )
+            if num_local_tokens is not None:
+                num_local_tokens = num_local_tokens * top_k
+        else:
+            route_states, route_ids, route_weights = (
+                hidden_states,
+                topk_ids,
+                topk_weights,
+            )
+
         result = rocm_aiter_fused_experts(
-            hidden_states=hidden_states,
+            hidden_states=route_states,
             w1=w1,
             w2=w2,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
+            topk_weights=route_weights,
+            topk_ids=route_ids,
             activation=activation,
             apply_router_weight_on_input=apply_router_weight_on_input,
             expert_mask=expert_map,
@@ -673,7 +948,69 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
             **self._extra_fused_moe_kwargs(),
         )
-        _write_moe_output(output, result)
+        if not hooked:
+            _write_moe_output(output, result)
+            return
+        self._finalize_routes(result, topk_weights, topk_ids, expert_map, output)
+
+    def _unit_route_weights(
+        self, num_routes: int, device: torch.device
+    ) -> torch.Tensor:
+        """`[num_routes, 1]` weights of 1.0, from a buffer shared by all layers."""
+        moe = self.moe_config
+        max_routes = moe.max_num_tokens * moe.dp_size * moe.experts_per_token
+        assert num_routes <= max_routes
+        return _ones(max_routes, device)[:num_routes].view(-1, 1)
+
+    def _splits_relu2_routes(
+        self,
+        hidden_states: torch.Tensor,
+        activation: MoEActivation,
+        a1q_scale: torch.Tensor | None,
+        num_local_tokens: torch.Tensor | None,
+    ) -> bool:
+        """Whether `rocm_aiter_relu2_mxfp4_routes` can produce the hook's
+        per-route rows without expanding the input."""
+        moe = self.moe_config
+        intermediate_is_unpadded = (
+            moe.intermediate_size_per_partition
+            == moe.intermediate_size_per_partition_unpadded
+            if moe.intermediate_pad is None
+            else moe.intermediate_pad == 0
+        )
+        return (
+            activation == MoEActivation.RELU2_NO_MUL
+            and self.quant_config.use_mxfp4_w4a16
+            and self.quant_config.w1_bias is None
+            and self.quant_config.w2_bias is None
+            and a1q_scale is None
+            and num_local_tokens is None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[1] == moe.hidden_dim_unpadded
+            and intermediate_is_unpadded
+        )
+
+    def _finalize_routes(
+        self,
+        routes: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        expert_map: torch.Tensor | None,
+        output: torch.Tensor,
+    ) -> None:
+        """Hand one unweighted row per route to the post-GEMM2 hook."""
+        # AITER takes the 0/1 expert mask, not the -1/local-slot map, and
+        # leaves the rows of routes to other ranks zero.
+        unfinalized = UnfinalizedMoEOutput(
+            gemm2_permuted=routes.view(topk_ids.numel(), routes.shape[-1]),
+            expert_weights=topk_weights,
+            expanded_idx_to_permuted_idx=_route_major_permuted_idx(
+                topk_ids, expert_map
+            ),
+            route_major=True,
+            topk_ids=topk_ids,
+        )
+        self._run_post_gemm2_hook(unfinalized, output)
 
 
 class AiterUnquantizedExperts(AiterExperts):
@@ -871,6 +1208,31 @@ class AiterMxfp4Experts(AiterExperts):
             w2.is_shuffled = True
             return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
 
+        if layer.moe_config.activation == MoEActivation.RELU2_NO_MUL:
+            # Gate-only W1 (no gate/up halves): both GEMMs take AITER's
+            # non-gate/up A16W4 layout, as the CK-Tile ReLU² stage 1 expects.
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            fp4_dtype = torch.float4_e2m1fn_x2
+            e8m0_dtype = torch.float8_e8m0fnu
+            w13 = rocm_aiter_ops.shuffle_weight_a16w4(
+                w13_weight.data.view(fp4_dtype), 16, False
+            )
+            w2 = rocm_aiter_ops.shuffle_weight_a16w4(
+                w2_weight.data.view(fp4_dtype), 16, False
+            )
+            w13_scale_raw = w13_weight_scale.data.view(e8m0_dtype)
+            w2_scale_raw = w2_weight_scale.data.view(e8m0_dtype)
+            w13_scale = rocm_aiter_ops.shuffle_scale_a16w4(
+                w13_scale_raw.reshape(-1, w13_scale_raw.shape[-1]), num_experts, False
+            )
+            w2_scale = rocm_aiter_ops.shuffle_scale_a16w4(
+                w2_scale_raw.reshape(-1, w2_scale_raw.shape[-1]), num_experts, False
+            )
+            w13.is_shuffled = True
+            w2.is_shuffled = True
+            return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
+
         from aiter.ops.shuffle import shuffle_scale as _shuf_s
         from aiter.ops.shuffle import shuffle_weight as _shuf_w
 
@@ -944,7 +1306,7 @@ class AiterMxfp4Experts(AiterExperts):
     def _uses_fixed_mxfp8(moe_config: FusedMoEConfig) -> bool:
         """Whether this model defaults to MXFP8 activation."""
         if (
-            moe_config.activation == MoEActivation.SITU
+            moe_config.activation in (MoEActivation.SITU, MoEActivation.RELU2_NO_MUL)
             or moe_config.use_mxfp4_w4a4_dsv4
         ):
             return False
@@ -962,12 +1324,17 @@ class AiterMxfp4Experts(AiterExperts):
         activation_key: QuantKey | None,
         activation_format: mk.FusedMoEActivationFormat,
     ) -> tuple[bool, str | None]:
+        executed_key = cls.executed_activation_key(weight_key, activation_key)
+        if moe_config.activation == MoEActivation.RELU2_NO_MUL:
+            if executed_key is not None or moe_config.in_dtype != torch.bfloat16:
+                return False, "AITER ReLU² MXFP4 requires BF16 activations"
+            if rocm_aiter_ops.get_aiter_activation_type("relu2") is None:
+                return False, "the installed AITER does not provide ReLU²"
         supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
         if not supported:
             return supported, reason
-        executed_key = cls.executed_activation_key(weight_key, activation_key)
         # This class also implements the distinct MXFP4-activation backend.
         if executed_key != kMxfp4Dynamic:
             fixed_mxfp8 = cls._uses_fixed_mxfp8(moe_config)
@@ -976,6 +1343,16 @@ class AiterMxfp4Experts(AiterExperts):
             if executed_key == kMxfp8Dynamic and not fixed_mxfp8:
                 return False, "this model or layout keeps its AITER activation policy"
         return True, None
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return True
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return AiterExperts._supports_activation(activation) or (
+            activation == MoEActivation.RELU2_NO_MUL
+        )
 
     def _extra_fused_moe_kwargs(self) -> dict:
         return mxfp4_w4a16_extra_kwargs(self.quant_config, self.moe_config)

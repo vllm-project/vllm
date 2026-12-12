@@ -2613,6 +2613,8 @@ class rocm_aiter_ops:
             "gelu": ActivationType.Gelu,
             "swiglu": ActivationType.Swiglu,
             "situ": getattr(ActivationType, "Situv2", None),
+            # Gate-only (non-gated) ReLU².
+            "relu2": getattr(ActivationType, "Relu2", None),
         }
         return mapping.get(name)
 
@@ -3377,6 +3379,24 @@ class rocm_aiter_ops:
         from aiter.fused_moe import fused_moe
 
         return "gate_mode" in inspect.signature(fused_moe).parameters
+
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
+    def flydsl_moe_supports_relu2_routes(cls) -> bool:
+        """Probe whether AITER's FlyDSL a16w4 MoE has the gate-only ReLU² stage 1
+        and the unweighted per-route stage 2.
+
+        Added in https://github.com/ROCm/aiter/pull/9594 (with `k_wave` and
+        `prefetch` on `flydsl_moe_stage2`).
+        """
+        import inspect
+
+        try:
+            from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage2
+        except ImportError:
+            return False
+        return "prefetch" in inspect.signature(flydsl_moe_stage2).parameters
 
     @classmethod
     @if_aiter_supported

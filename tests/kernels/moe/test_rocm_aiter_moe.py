@@ -936,6 +936,170 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
     assert fused_moe_mock.call_args.kwargs["q_dtype_a"] == expected_dtype
 
 
+def test_aiter_post_gemm2_hook_marks_remote_routes():
+    """The route map handed to the post-GEMM2 hook is `-1` for padding routes
+    and for routes to experts that AITER's 0/1 mask marks as remote."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.config import (
+        mxfp4_w4a16_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterMxfp4Experts,
+    )
+
+    _assert_aiter_supported()
+    num_experts, top_k, hidden_dim = 4, 2, 256
+    moe_config = make_dummy_moe_config(
+        num_experts=num_experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden_dim,
+        intermediate_size=512,
+    )
+    quant_config = mxfp4_w4a16_moe_quant_config(
+        w1_scale=torch.empty(0, device="cuda"), w2_scale=torch.empty(0, device="cuda")
+    )
+    experts = AiterMxfp4Experts(moe_config, quant_config)
+    captured = []
+    experts.post_gemm2_hook = lambda unfinalized, output: captured.append(unfinalized)
+    topk_ids = torch.tensor(
+        [[0, 1], [2, 3], [-1, -1], [3, 0]], dtype=torch.int32, device="cuda"
+    )
+    expert_mask = torch.tensor([1, 0, 1, 0, 0], dtype=torch.int32, device="cuda")
+    hidden_states = torch.zeros(4, hidden_dim, dtype=torch.bfloat16, device="cuda")
+    routes = torch.zeros(4 * top_k, hidden_dim, dtype=torch.bfloat16, device="cuda")
+    workspace = torch.empty(0, device="cuda")
+
+    with mock.patch.object(rocm_aiter_ops, "fused_moe", return_value=routes):
+        experts.apply(
+            output=torch.empty_like(hidden_states),
+            hidden_states=hidden_states,
+            w1=torch.empty(0, device="cuda"),
+            w2=torch.empty(0, device="cuda"),
+            topk_weights=torch.ones(4, top_k, device="cuda"),
+            topk_ids=topk_ids,
+            activation=moe_config.activation,
+            global_num_experts=num_experts,
+            expert_map=expert_mask,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=workspace,
+            workspace2=workspace,
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+
+    (unfinalized,) = captured
+    expected = torch.tensor(
+        [[0, -1], [2, -1], [-1, -1], [-1, 7]], dtype=torch.int32, device="cuda"
+    )
+    torch.testing.assert_close(unfinalized.expanded_idx_to_permuted_idx, expected)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 130, 1000])
+@pytest.mark.parametrize("use_mask", [False, True])
+@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
+def test_aiter_route_major_permuted_idx(num_tokens, use_mask, ids_dtype):
+    """Route (t, k) maps to `t * top_k + k`; padding routes and routes to
+    experts outside AITER's 0/1 mask map to `-1`, for strided `topk_ids` too."""
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        _route_major_permuted_idx,
+    )
+
+    num_experts, top_k = 64, 8
+    torch.manual_seed(num_tokens)
+    scores = torch.rand(num_tokens, num_experts, device="cuda")
+    topk_ids = scores.topk(top_k + 1, dim=-1).indices.to(ids_dtype)[:, :top_k]
+    topk_ids[::3] = -1
+    local = topk_ids >= 0
+    mask = None
+    if use_mask:
+        mask = torch.zeros(num_experts + 1, dtype=torch.int32, device="cuda")
+        mask[16:32] = 1
+        local &= mask[topk_ids.clamp(min=0)] == 1
+
+    idx = torch.arange(num_tokens * top_k, dtype=torch.int32, device="cuda")
+    expected = torch.where(local, idx.view(num_tokens, top_k), -1)
+    torch.testing.assert_close(
+        _route_major_permuted_idx(topk_ids, mask), expected, atol=0, rtol=0
+    )
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+@pytest.mark.parametrize("num_tokens", [4, 130])
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_aiter_relu2_mxfp4_routes(num_tokens, use_mask):
+    """One unweighted row per local route for gate-only ReLU² MXFP4 experts,
+    weights prepared as `AiterMxfp4Experts` prepares them."""
+    from aiter import QuantType, dtypes, get_torch_quant
+    from aiter.utility.fp4_utils import e8m0_to_f32, mxfp4_to_f32
+
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        _route_major_permuted_idx,
+        rocm_aiter_relu2_mxfp4_routes,
+    )
+
+    _assert_aiter_supported()
+    torch.set_default_device("cuda")
+    set_random_seed(0)
+    hidden_dim, inter_dim, num_experts, top_k = 1024, 512, 8, 4
+    expert_mask = None
+    local_experts = list(range(num_experts))
+    if use_mask:
+        expert_mask = torch.zeros(num_experts + 1, dtype=torch.int32)
+        expert_mask[1:num_experts:2] = 1
+        local_experts = local_experts[1::2]
+    num_local = len(local_experts)
+    kernel_weights, ref_weights = [], []
+    for rows, cols in ((inter_dim, hidden_dim), (hidden_dim, inter_dim)):
+        w = torch.randn(num_local * rows, cols, dtype=torch.bfloat16) / math.sqrt(cols)
+        w_q, w_scale = get_torch_quant(QuantType.per_1x32)(w, quant_dtype=dtypes.fp4x2)
+        w_scale = w_scale.view(torch.uint8)[: num_local * rows, : cols // 32]
+        ref_weights.append(
+            (
+                mxfp4_to_f32(w_q).view(-1, cols // 32, 32)
+                * e8m0_to_f32(w_scale).unsqueeze(-1)
+            ).view(num_local, rows, cols)
+        )
+        kernel_weights += [
+            rocm_aiter_ops.shuffle_weight_a16w4(
+                w_q.view(torch.float4_e2m1fn_x2).view(num_local, rows, -1), 16, False
+            ),
+            rocm_aiter_ops.shuffle_scale_a16w4(
+                w_scale.contiguous().view(torch.float8_e8m0fnu), num_local, False
+            ),
+        ]
+    w1, w1_scale, w2, w2_scale = kernel_weights
+    hidden_states = torch.randn(num_tokens, hidden_dim, dtype=torch.bfloat16)
+    topk_ids = _make_topk_ids(num_tokens, num_experts, top_k).to(torch.int32)
+
+    routes = rocm_aiter_relu2_mxfp4_routes(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_ids,
+        expert_mask,
+        torch.ones(num_tokens * top_k, 1, dtype=torch.float32),
+    )
+
+    expected = torch.zeros(num_tokens, top_k, hidden_dim)
+    for slot, expert in enumerate(local_experts):
+        tokens, ks = torch.where(topk_ids == expert)
+        gate = hidden_states[tokens].float() @ ref_weights[0][slot].float().T
+        act = gate.relu().square().bfloat16().float()
+        expected[tokens, ks] = act @ ref_weights[1][slot].float().T
+    local = _route_major_permuted_idx(topk_ids, expert_mask).view(-1) >= 0
+    torch.testing.assert_close(
+        routes[local].float(),
+        expected.view(-1, hidden_dim)[local],
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+
 @pytest.mark.skipif(
     # AITER only ships an asm tkw1 build for CDNA 3/4 today; not an
     # architectural limit, so widen this if gfx1250 gets one too.
@@ -1252,6 +1416,43 @@ def test_mxfp4_experts_check_accepts_aiter_deployments(
             rejections.append(str(e))
     # A backend may also list EP-only experts (MoRI); one class must accept.
     assert len(rejections) < len(experts_classes), rejections
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterMxfp4Experts,
+        AiterMxfp4Mxfp8Experts,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Static
+
+    _assert_aiter_supported()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+
+    config = make_dummy_moe_config(
+        num_experts=256,
+        experts_per_token=8,
+        hidden_dim=8192,
+        intermediate_size=2048,
+        activation=MoEActivation.RELU2_NO_MUL,
+    )
+    # The oracle supplies no activation key for either of these two candidates.
+    # The fixed MXFP8 variant still cannot execute gate-only ReLU².
+    supported, reason = AiterMxfp4Experts.is_supported_config(
+        AiterMxfp4Experts, config, kMxfp4Static, None, config.activation_format
+    )
+    assert supported, reason
+    supported, reason = AiterMxfp4Mxfp8Experts.is_supported_config(
+        AiterMxfp4Mxfp8Experts, config, kMxfp4Static, None, config.activation_format
+    )
+    assert not supported
+    assert reason == "AITER ReLU² MXFP4 requires BF16 activations"
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
