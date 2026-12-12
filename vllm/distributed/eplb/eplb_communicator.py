@@ -490,11 +490,10 @@ class NixlEplbCommunicator(EplbCommunicator):
         )
         # NIXL READs bypass device streams; wait for pending copies out of
         # the receive buffer before add_recv overwrites it.
-        if current_platform.is_rocm():
-            with gpu_sync_allowed():
-                torch.accelerator.current_stream().synchronize()
-                if self._stream is not None:
-                    self._stream.synchronize()
+        with gpu_sync_allowed():
+            torch.accelerator.current_stream().synchronize()
+            if self._stream is not None:
+                self._stream.synchronize()
         self._layer_idx = layer_idx
         n = self._num_local_experts
         rank_experts = old_indices[: self._world_size * n].reshape(self._world_size, n)
