@@ -92,7 +92,7 @@ pub(super) enum ContextEdit {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum InputMessage {
-    System { content: TextContent },
+    System { content: Content<SystemBlock> },
     User { content: UserContent },
     Assistant { content: AssistantContent },
 }
@@ -119,11 +119,34 @@ pub(super) type ToolResultContent = Content<ToolResultBlock>;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum TextBlock {
-    Text {
-        text: String,
-        #[expect(dead_code, reason = "Prefix caching is automatic")]
-        cache_control: Option<IgnoredAny>,
-    },
+    Text(SystemText),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SystemText {
+    pub(super) text: String,
+    #[expect(dead_code, reason = "Prefix caching is automatic")]
+    cache_control: Option<IgnoredAny>,
+}
+
+/// Tool changes are only valid in inline system messages. The top-level
+/// system prompt continues to accept text blocks only.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum SystemBlock {
+    Text(SystemText),
+    ToolAddition { tool: ToolChangeTarget },
+    ToolRemoval { tool: ToolChangeTarget },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ToolChangeTarget {
+    #[serde(rename = "tool_reference")]
+    Reference { name: String },
+    #[serde(rename = "tool_definition")]
+    Definition { definition: ClientTool },
 }
 
 #[derive(Debug, Deserialize)]

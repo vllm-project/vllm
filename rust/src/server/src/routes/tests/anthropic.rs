@@ -1167,3 +1167,211 @@ async fn log_outputs_logs_messages_tool_calls_and_stream_deltas() {
         INFO message=generated response stream="delta" output="[tool_calls: {\"city\":\"Paris\"}]" finish_reason="tool_use"
         INFO message=generated response stream="complete" output="[tool_calls: get_weather({\"city\":\"Paris\"})]" finish_reason="tool_use""#]].assert_eq(&logs.join("\n---\n"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_apply_inline_tool_changes_before_rendering() {
+    let backend = hf_chat_backend(concat!(
+        "{% for t in tools %}{% if not t.function.defer_loading %}{{ t.function.name }};{% endif %}{% endfor %}",
+        "{% for m in messages %}{{ m.content }};{% endfor %}",
+    )).await;
+    let expected = token_ids("get_weather;lookup;Hi;Ready;");
+    let expected_count = expected.len();
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
+    )
+    .await;
+    let mut weather = weather_tool();
+    weather["defer_loading"] = json!(true);
+    let weather_ref = json!({"type": "tool_reference", "name": "get_weather"});
+    let mut body = messages_request();
+    body["tools"] = json!([weather, {"name": "obsolete", "input_schema": {}}]);
+    body["tool_choice"] = json!({"type": "none"});
+    body["messages"] = json!([
+        {"role": "user", "content": "Hi"},
+        {"role": "system", "content": [
+            {"type": "tool_removal", "tool": weather_ref},
+            {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {"name": "lookup", "input_schema": {}}}}
+        ]},
+        {"role": "system", "content": [
+            {"type": "text", "text": "Ready"},
+            {"type": "tool_addition", "tool": weather_ref},
+            {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "obsolete"}}
+        ]}
+    ]);
+    let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert_eq!(count["input_tokens"], expected_count);
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_reject_invalid_tool_changes() {
+    let (mut app, _engine_task) = test_app().await;
+    let reference = json!({"type": "tool_reference", "name": "unknown"});
+    let definition = json!({"type": "tool_definition", "definition": weather_tool()});
+    for (role, block, expected_error) in [
+        ("system", json!({"type": "text"}), "missing field `text`"),
+        (
+            "system",
+            json!({"type": "tool_addition", "tool": {"type": "tool_reference"}}),
+            "missing field `name`",
+        ),
+        (
+            "system",
+            json!({"type": "tool_addition", "tool": reference}),
+            "Tool 'unknown' is not declared",
+        ),
+        (
+            "system",
+            json!({"type": "tool_removal", "tool": reference}),
+            "Tool 'unknown' is not declared",
+        ),
+        (
+            "system",
+            json!({"type": "tool_removal", "tool": definition}),
+            "tool_removal only accepts a tool_reference",
+        ),
+        (
+            "user",
+            json!({"type": "tool_addition", "tool": definition}),
+            "unknown variant `tool_addition`",
+        ),
+    ] {
+        let mut body = messages_request();
+        body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": role, "content": [block]}));
+        let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains(expected_error), "{message}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_keep_historical_tool_schemas_after_removal() {
+    let mut body = messages_request();
+    body["tools"] = json!([weather_tool(), {"name":"lookup", "input_schema":{}}]);
+    body["tool_choice"] = json!({"type":"none"});
+    body["messages"] = json!([
+        {"role":"user","content":"Find weather"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"lookup","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":[
+            {"type":"tool_reference","tool_name":"get_weather"},
+            {"type":"tool_reference","tool_name":"lookup"},
+            {"type":"text","text":"found"}
+        ]}]},
+        {"role":"system","content":[
+            {"type":"tool_removal","tool":{"type":"tool_reference","name":"get_weather"}},
+            {"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"lookup","description":"new","input_schema":{}}}}
+        ]}
+    ]);
+    let backend = hf_chat_backend(concat!(
+        "{% for t in tools %}{{ t.function.name }}:{{ t.function.description }};{% endfor %}|",
+        "{% for m in messages if m.role == 'tool' %}{{ m.content }}{% endfor %}",
+    ))
+    .await;
+    let expected = token_ids(&format!(
+        "lookup:new;|{}\n{}\nfound",
+        json!({"name":"get_weather","parameters":weather_tool()["input_schema"]}),
+        json!({"name":"lookup","parameters":{"type":"object"}})
+    ));
+    let count = expected.len();
+    let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+        move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+        move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
+    )
+    .await;
+    let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["input_tokens"], count);
+    let mut forced = body.clone();
+    forced["tool_choice"] = json!({"type":"tool","name":"get_weather"});
+    let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", forced).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("tool_choice function `get_weather` was not found")
+    );
+    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_reject_duplicate_initial_tools_with_inline_changes() {
+    let (mut app, _task) = test_app().await;
+    let mut body = messages_request();
+    body["tools"] = json!([weather_tool(), weather_tool()]);
+    body["messages"].as_array_mut().unwrap().push(json!({"role":"system","content":[
+        {"type":"tool_addition","tool":{"type":"tool_reference","name":"get_weather"}}
+    ]}));
+    let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate tool name `get_weather`")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn messages_redeclaring_a_tool_preserves_historical_schema_order() {
+    let backend = hf_chat_backend(concat!(
+        "{% for key in tools[0].function.parameters.anyOf[0].properties %}{{ key }};{% endfor %}|",
+        "{% for m in messages if m.role == 'tool' %}{{ m.content }}{% endfor %}",
+    ))
+    .await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        model: "backend-model".to_owned(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_owned()]),
+        max_model_len: None,
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        chat: ChatRequestProcessor::new(backend, None, None),
+        lora_modules: Vec::new(),
+    }));
+    let mut weather = weather_tool();
+    weather["input_schema"] =
+        json!({"type":"object","anyOf":[{"properties":{"city":{},"unit":{}}}]});
+    let mut body = json!({"model":"render-model","max_tokens":1,"tools":[weather],
+        "tool_choice":{"type":"none"},"messages":[
+        {"role":"user","content":"Find weather"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"get_weather","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[
+            {"type":"tool_reference","tool_name":"get_weather"}
+        ]}]}
+    ]});
+    let (status, before) = post_json(&mut app, "/v1/messages/render", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert!(!before["token_ids"].as_array().unwrap().is_empty());
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"system","content":[{
+            "type":"tool_addition","tool":{"type":"tool_definition","definition":weather}
+        }]}));
+    let (status, after) = post_json(&mut app, "/v1/messages/render", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["token_ids"], before["token_ids"]);
+    body["messages"][3]["content"][0]["tool"]["definition"]["input_schema"]["anyOf"][0]["properties"] =
+        json!({"unit": {}, "city": {}});
+    let (status, reordered) = post_json(&mut app, "/v1/messages/render", body).await;
+    assert_eq!(status, StatusCode::OK, "{reordered}");
+    let old_schema = json!({"name":"get_weather","parameters":weather["input_schema"]});
+    assert_eq!(
+        reordered["token_ids"],
+        json!(token_ids(&format!("unit;city;|{old_schema}")))
+    );
+}
