@@ -40,7 +40,9 @@ _FP8_BYTE_DTYPES = (
 
 # ---------------------------------------------------------------- formats
 def e8m0(codes: torch.Tensor) -> torch.Tensor:
-    return torch.exp2(codes.double() - 127)
+    """Decode OCP E8M0 scales, where byte 0xFF encodes NaN."""
+    scales = torch.exp2(codes.double() - 127)
+    return scales.masked_fill(codes == 0xFF, torch.nan)
 
 
 def _expand(scale: torch.Tensor, block: tuple[int, int]) -> torch.Tensor:
