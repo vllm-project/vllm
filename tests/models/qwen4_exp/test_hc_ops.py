@@ -491,3 +491,27 @@ def test_hc_channel_fp8_projections_dequantize_to_bf16(dist_init, transposed) ->
     for got, want in zip(hc.mix(hidden), expected.mix(hidden)):
         if want is not None:
             torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
+_HC_QUANT_SUFFIXES = ["weight_scale", "input_scale", "input_global_scale", "qzeros"]
+
+
+@pytest.mark.parametrize("suffix", ["weight", "qweight", *_HC_QUANT_SUFFIXES])
+def test_hc_checkpoint_mapper_stacks_every_quantized_tensor(suffix: str) -> None:
+    """Each tensor of a split HC projection loads into its fused shard."""
+    from vllm.models.qwen4_exp.nvidia.model import _EXTRA_WEIGHTS_MAPPER
+
+    prefix = "model.layers.0.attn_hyper_connection."
+    mixer = f"mtp.hyper_connection_mixer.input_mix_weight_down.{suffix}"
+    names = [
+        f"{prefix}input_mix_weight_down.{suffix}",
+        f"{prefix}block_inject_weight.{suffix}",
+        mixer,
+    ]
+    mapped = list(_EXTRA_WEIGHTS_MAPPER.apply((n, torch.empty(1)) for n in names))
+    fused = f"{prefix}input_mix_weight_down_block_inject.{suffix}"
+    assert [(n, getattr(t, "shard_id", None)) for n, t in mapped] == [
+        (fused, 0),
+        (fused, 1),
+        (mixer, None),
+    ]

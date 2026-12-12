@@ -161,12 +161,12 @@ _QWEN4_EXP_IGNORED_MISSING_SUFFIXES = [
 # into adjacent logical shards of a MergedColumnParallelLinear.
 _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
     orig_to_new_stacked={
-        "hyper_connection.input_mix_weight_down.weight": (
-            "hyper_connection.input_mix_weight_down_block_inject.weight",
+        "hyper_connection.input_mix_weight_down.": (
+            "hyper_connection.input_mix_weight_down_block_inject.",
             0,
         ),
-        "hyper_connection.block_inject_weight.weight": (
-            "hyper_connection.input_mix_weight_down_block_inject.weight",
+        "hyper_connection.block_inject_weight.": (
+            "hyper_connection.input_mix_weight_down_block_inject.",
             1,
         ),
         "ple.key_proj": ("ple.kv_proj", 0),
