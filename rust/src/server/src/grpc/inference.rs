@@ -204,6 +204,9 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .instrument(request_span.clone())
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "collection", error))?;
+        if let Some(status) = convert::finish_error_status(&collected.finish_reason) {
+            return Err(status);
+        }
         // Build the single aggregated response.
         let prompt_info = convert::to_prompt_info(
             &collected.prompt_token_ids,
@@ -232,7 +235,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             Some(&finish_info),
             collected.sampling_mask.as_ref(),
             &response_opts,
-        )?;
+        );
         info!(
             parent: &request_span,
             elapsed_ms = started_at.elapsed().as_millis() as u64,
@@ -307,8 +310,8 @@ async fn generate_stream_responses(
     let mut sampling_mask: Option<SamplingMask> = None;
 
     while let Some(event) = stream.next().await {
-        let response = match event {
-            Err(error) => Err(log_text_error(&request_span, started_at, "stream", error)),
+        let (response, finish_error) = match event {
+            Err(error) => return Err(log_text_error(&request_span, started_at, "stream", error)),
             Ok(DecodedTextEvent::Start {
                 prompt_token_ids,
                 prompt_cache_usage,
@@ -322,10 +325,11 @@ async fn generate_stream_responses(
                     std::mem::take(&mut prompt_media),
                     &response_opts,
                 );
-                Ok(pb::GenerateResponse {
+                let response = pb::GenerateResponse {
                     prompt_info: Some(prompt_info),
                     outputs: None,
-                })
+                };
+                (response, None)
             }
             Ok(DecodedTextEvent::TextDelta {
                 decoded,
@@ -338,24 +342,39 @@ async fn generate_stream_responses(
                     },
                 finished,
             }) => {
+                // An error before any token ends the RPC with the status alone.
+                if let Some(f) = finished.as_deref()
+                    && f.usage.output_token_count == 0
+                    && let Some(status) = convert::finish_error_status(&f.finish_reason)
+                {
+                    return Err(status);
+                }
                 if let Some(mut mask) = delta_sampling_mask {
                     sampling_mask.get_or_insert_default().rows.append(&mut mask.rows);
                 }
-                convert::to_sequence_output(
+                let outputs = convert::to_sequence_output(
                     &decoded.text,
                     &token_ids,
                     logprobs.as_ref(),
                     finished.as_deref(),
                     sampling_mask.as_ref().filter(|_| finished.is_some()),
                     &response_opts,
-                )
-                .map(|outputs| pb::GenerateResponse {
+                );
+                let response = pb::GenerateResponse {
                     prompt_info: None,
                     outputs: Some(outputs),
-                })
+                };
+                let finish_error =
+                    finished.and_then(|f| convert::finish_error_status(&f.finish_reason));
+                (response, finish_error)
             }
         };
-        y.yield_ok(response?).await;
+        y.yield_ok(response).await;
+        // The terminal `ERROR` output carries the usage; the status still fails
+        // the RPC.
+        if let Some(status) = finish_error {
+            return Err(status);
+        }
     }
     info!(
         parent: &request_span,

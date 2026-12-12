@@ -629,6 +629,62 @@ async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
     server_task.abort();
 }
 
+/// An engine error mid-stream reaches the frontend as an error finish with the
+/// usage, as from a local engine, not as a failed stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_engine_error_finishes_with_usage() {
+    let (llm, server_task, engine_task) =
+        remote_llm(FakeTextBackend::default(), true, |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                let outputs = vec![
+                    (vec![u32::from(b'h')], None),
+                    (vec![], Some(EngineCoreFinishReason::Error)),
+                ];
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(&request.request_id, outputs),
+                )
+                .await;
+            })
+        })
+        .await;
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    let mut request = TextRequest::for_test();
+    request.prompt = Prompt::Text("hello".to_string());
+    let prepared = processor.prepare(request).expect("prepare request");
+
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        llm.generate(prepared.generate_request).await?.collect_output().await
+    })
+    .await
+    .expect("the worker ends the request")
+    .expect("generate");
+
+    expect![[r#"
+        (
+            [
+                104,
+            ],
+            TokenUsage {
+                prompt_token_count: 5,
+                output_token_count: 1,
+                prompt_cache_usage: PromptCacheUsage {
+                    cached_token_count: 0,
+                    cache_creation_token_count: 0,
+                },
+            },
+            Error(
+                None,
+            ),
+        )
+    "#]]
+    .assert_debug_eq(&(output.token_ids, output.usage, output.finish_reason));
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
 /// `include_stop_str_in_output` stays in the frontend: the worker ends the
 /// request on the token that completes the stop string, and the frontend keeps
 /// the string in the text.

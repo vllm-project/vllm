@@ -1001,6 +1001,8 @@ async fn unary_generate_validates_repetition_detection_and_returns_repetition() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
+    use pb::finish_info::FinishReason as PbFinishReason;
+
     for streaming in [false, true] {
         for prefix in [vec![], vec![b'h' as u32]] {
             let mut output_specs = Vec::new();
@@ -1029,15 +1031,14 @@ async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
                 let mut stream =
                     client.generate_stream(request).await.expect("start stream").into_inner();
                 let mut received_tokens = Vec::new();
+                let mut finish = None;
                 let status = loop {
                     match stream.message().await {
                         Ok(Some(response)) => {
                             if let Some(output) = response.outputs {
-                                assert!(
-                                    output.finish_info.is_none(),
-                                    "error became a finish event"
-                                );
+                                assert!(finish.is_none(), "output after finish");
                                 received_tokens.extend(output.token_ids);
+                                finish = output.finish_info;
                             }
                         }
                         Ok(None) => panic!("engine error ended as a successful stream"),
@@ -1045,6 +1046,15 @@ async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
                     }
                 };
                 assert_eq!(received_tokens, prefix);
+                // After a token, the `ERROR` finish carries the usage before the
+                // status; before any token, the status comes alone.
+                if prefix.is_empty() {
+                    assert_eq!(finish, None);
+                } else {
+                    let finish = finish.expect("terminal ERROR output");
+                    assert_eq!(finish.finish_reason, PbFinishReason::Error as i32);
+                    assert_eq!(finish.num_output_tokens, prefix.len() as u32);
+                }
                 status
             } else {
                 client.generate(request).await.expect_err("engine error must fail the RPC")

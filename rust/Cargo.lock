@@ -5510,6 +5510,7 @@ name = "vllm-remote-llm"
 version = "0.1.0"
 dependencies = [
  "asynk-strim-attr",
+ "expect-test",
  "futures",
  "serde_json",
  "thiserror-ext",

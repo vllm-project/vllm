@@ -376,8 +376,8 @@ pub fn to_sequence_output(
     finished: Option<&Finished>,
     sampling_mask: Option<&SamplingMask>,
     opts: &ResponseOpts,
-) -> Result<pb::SequenceOutput, Status> {
-    let finish_info = finished.map(|f| to_finish_info(f, token_ids)).transpose()?;
+) -> pb::SequenceOutput {
+    let finish_info = finished.map(|f| to_finish_info(f, token_ids));
     let (lp_values, rank_values, candidates) = match logprobs {
         Some(lp) if opts.output_logprobs => output_logprobs_to_proto(lp),
         _ => (vec![], vec![], vec![]),
@@ -387,7 +387,7 @@ pub fn to_sequence_output(
         .map(|mask| mask.rows.iter().map(|row| pb::TokenIds { ids: row.clone() }).collect())
         .unwrap_or_default();
 
-    Ok(pb::SequenceOutput {
+    pb::SequenceOutput {
         index: 0, // TODO: multi-sequence (n > 1) not supported
         text: if opts.output_text {
             delta.to_string()
@@ -405,24 +405,41 @@ pub fn to_sequence_output(
         candidate_tokens: candidates,
         finish_info,
         sampling_mask,
+    }
+}
+
+/// The status that ends the RPC of a request the engine failed. A stream sends
+/// it after the terminal `ERROR` output once a token was generated.
+pub fn finish_error_status(finish_reason: &FinishReason) -> Option<Status> {
+    let FinishReason::Error(error) = finish_reason else {
+        return None;
+    };
+    Some(match error {
+        Some(error) if error.is_validation_error() => {
+            Status::invalid_argument(error.message.clone())
+        }
+        Some(error) if error.retryable => Status::unavailable(error.message.clone()),
+        _ => Status::internal("engine failed during generation"),
     })
 }
 
-fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishInfo, Status> {
+fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> pb::FinishInfo {
     use pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
 
     let finish_reason = match &finished.finish_reason {
         FinishReason::Stop(_) => PbFinishReason::Stop,
         FinishReason::Repetition(_) => PbFinishReason::Repetition,
         FinishReason::Length => PbFinishReason::Length,
-        FinishReason::Error(Some(error)) if error.is_validation_error() => {
-            return Err(Status::invalid_argument(error.message.clone()));
-        }
-        FinishReason::Error(Some(error)) if error.retryable => {
-            return Err(Status::unavailable(error.message.clone()));
-        }
-        FinishReason::Error(_) => return Err(Status::internal("engine failed during generation")),
+        FinishReason::Error(_) => PbFinishReason::Error,
         FinishReason::Abort => PbFinishReason::Aborted,
+    };
+    let error = match &finished.finish_reason {
+        FinishReason::Error(Some(error)) => Some(pb::EngineError {
+            code: error.code.clone(),
+            message: error.message.clone(),
+            retryable: error.retryable,
+        }),
+        _ => None,
     };
     let stop_reason = match finished.finish_reason.as_stop_reason() {
         Some(StopReason::TokenId(id)) => Some(PbStopReason::StopTokenId(*id)),
@@ -437,7 +454,7 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         None => None,
     };
 
-    Ok(pb::FinishInfo {
+    pb::FinishInfo {
         num_output_tokens: finished.usage.output_token_count as u32,
         finish_reason: finish_reason as i32,
         stop_reason,
@@ -456,7 +473,8 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
                 })
                 .collect(),
         }),
-    })
+        error,
+    }
 }
 
 // ========================================================================================
@@ -663,7 +681,8 @@ mod tests {
 
     use super::pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
     use super::{
-        ResponseOpts, json_to_proto_struct, pb, to_finish_info, to_sequence_output, to_text_request,
+        ResponseOpts, finish_error_status, json_to_proto_struct, pb, to_finish_info,
+        to_sequence_output, to_text_request,
     };
     use crate::model_names::ServedModelNames;
 
@@ -1281,7 +1300,7 @@ mod tests {
             ..finished(FinishReason::Length)
         };
 
-        let info = to_finish_info(&fin, &[]).expect("finish info");
+        let info = to_finish_info(&fin, &[]);
         // Existing readers keep the lossy `Struct`; the JSON text is exact.
         assert_eq!(info.kv_transfer_params, json_to_proto_struct(&params));
         assert_eq!(info.ec_transfer_params, json_to_proto_struct(&params));
@@ -1312,7 +1331,7 @@ mod tests {
         let fin = finished(FinishReason::Stop(None));
         let token_ids = [1_u32, 2, 3, 151643];
 
-        let info = to_finish_info(&fin, &token_ids).expect("finish info");
+        let info = to_finish_info(&fin, &token_ids);
 
         assert_eq!(info.finish_reason, PbFinishReason::Stop as i32);
         assert_eq!(info.stop_reason, Some(PbStopReason::EosTokenId(151643)));
@@ -1322,7 +1341,7 @@ mod tests {
     fn eos_stop_with_empty_token_ids_leaves_stop_reason_unset() {
         let fin = finished(FinishReason::Stop(None));
 
-        let info = to_finish_info(&fin, &[]).expect("finish info");
+        let info = to_finish_info(&fin, &[]);
 
         assert_eq!(info.finish_reason, PbFinishReason::Stop as i32);
         assert_eq!(info.stop_reason, None);
@@ -1333,7 +1352,7 @@ mod tests {
         let fin = finished(FinishReason::Stop(Some(StopReason::TokenId(42))));
         // Terminal token list should be ignored when an explicit stop reason is
         // present.
-        let info = to_finish_info(&fin, &[7, 42]).expect("finish info");
+        let info = to_finish_info(&fin, &[7, 42]);
 
         assert_eq!(info.finish_reason, PbFinishReason::Stop as i32);
         assert_eq!(info.stop_reason, Some(PbStopReason::StopTokenId(42)));
@@ -1343,7 +1362,7 @@ mod tests {
     fn explicit_stop_string_is_preserved() {
         let fin = finished(FinishReason::Stop(Some(StopReason::Text("</stop>".into()))));
 
-        let info = to_finish_info(&fin, &[1, 2, 3]).expect("finish info");
+        let info = to_finish_info(&fin, &[1, 2, 3]);
 
         assert_eq!(info.finish_reason, PbFinishReason::Stop as i32);
         assert_eq!(
@@ -1356,7 +1375,7 @@ mod tests {
     fn length_finish_has_no_stop_reason() {
         let fin = finished(FinishReason::Length);
 
-        let info = to_finish_info(&fin, &[1, 2, 3]).expect("finish info");
+        let info = to_finish_info(&fin, &[1, 2, 3]);
 
         assert_eq!(info.finish_reason, PbFinishReason::Length as i32);
         assert_eq!(info.stop_reason, None);
@@ -1366,7 +1385,7 @@ mod tests {
     fn abort_finish_is_mapped_to_aborted() {
         let fin = finished(FinishReason::Abort);
 
-        let info = to_finish_info(&fin, &[]).expect("finish info");
+        let info = to_finish_info(&fin, &[]);
 
         assert_eq!(info.finish_reason, PbFinishReason::Aborted as i32);
         assert_eq!(info.stop_reason, None);
@@ -1379,26 +1398,82 @@ mod tests {
             message: "Generation is paused.".to_string(),
             retryable: true,
         };
-        let fin = finished(FinishReason::Error(Some(Box::new(error))));
-        let status = to_finish_info(&fin, &[]).expect_err("retryable error");
-        assert_eq!(status.code(), tonic::Code::Unavailable);
+        let status = finish_error_status(&FinishReason::Error(Some(Box::new(error))));
+        assert_eq!(status.unwrap().code(), tonic::Code::Unavailable);
 
         let error = RequestError {
             code: RequestError::VALIDATION_ERROR.to_string(),
             message: "Invalid structured outputs: Grammar error: bad".to_string(),
             retryable: false,
         };
-        let fin = finished(FinishReason::Error(Some(Box::new(error))));
-        let status = to_finish_info(&fin, &[]).expect_err("invalid request");
+        let status = finish_error_status(&FinishReason::Error(Some(Box::new(error)))).unwrap();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert_eq!(
             status.message(),
             "Invalid structured outputs: Grammar error: bad"
         );
 
-        let fin = finished(FinishReason::Error(None));
-        let status = to_finish_info(&fin, &[]).expect_err("internal error");
-        assert_eq!(status.code(), tonic::Code::Internal);
+        let status = finish_error_status(&FinishReason::Error(None));
+        assert_eq!(status.unwrap().code(), tonic::Code::Internal);
+        assert!(finish_error_status(&FinishReason::Length).is_none());
+    }
+
+    /// An engine error finishes with `ERROR`, the usage, and the engine's error.
+    #[test]
+    fn engine_error_finish_carries_usage_and_error() {
+        let error = RequestError {
+            code: "engine_paused".to_string(),
+            message: "Generation is paused.".to_string(),
+            retryable: true,
+        };
+        let mut fin = finished(FinishReason::Error(Some(Box::new(error))));
+        fin.usage.output_token_count = 2;
+        fin.usage.prompt_cache_usage.cached_token_count = 3;
+
+        let infos = [
+            to_finish_info(&fin, &[7, 8]),
+            to_finish_info(&finished(FinishReason::Error(None)), &[]),
+        ];
+
+        expect_test::expect![[r#"
+            [
+                FinishInfo {
+                    num_output_tokens: 2,
+                    finish_reason: Error,
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    num_cached_tokens: Some(
+                        3,
+                    ),
+                    weight_versions: None,
+                    kv_transfer_params_json: None,
+                    ec_transfer_params_json: None,
+                    error: Some(
+                        EngineError {
+                            code: "engine_paused",
+                            message: "Generation is paused.",
+                            retryable: true,
+                        },
+                    ),
+                    stop_reason: None,
+                },
+                FinishInfo {
+                    num_output_tokens: 0,
+                    finish_reason: Error,
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    num_cached_tokens: Some(
+                        0,
+                    ),
+                    weight_versions: None,
+                    kv_transfer_params_json: None,
+                    ec_transfer_params_json: None,
+                    error: None,
+                    stop_reason: None,
+                },
+            ]
+        "#]]
+        .assert_debug_eq(&infos);
     }
 
     #[test]
@@ -1412,8 +1487,7 @@ mod tests {
             ..Default::default()
         };
 
-        let out = to_sequence_output("hello", &[10, 20, 30], None, Some(&fin), None, &opts)
-            .expect("sequence output");
+        let out = to_sequence_output("hello", &[10, 20, 30], None, Some(&fin), None, &opts);
         let out = pb::SequenceOutput::decode(out.encode_to_vec().as_slice()).unwrap();
 
         let finish = out.finish_info.expect("finish_info should be present");
@@ -1436,10 +1510,8 @@ mod tests {
             Some(&fin),
             Some(&mask),
             &ResponseOpts::default(),
-        )
-        .expect("terminal output");
-        let intermediate = to_sequence_output("", &[9], None, None, None, &ResponseOpts::default())
-            .expect("intermediate output");
+        );
+        let intermediate = to_sequence_output("", &[9], None, None, None, &ResponseOpts::default());
 
         assert_eq!(
             terminal.sampling_mask,
