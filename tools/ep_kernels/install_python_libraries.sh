@@ -10,13 +10,11 @@ set -ex
 CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 # Pinned in full: an abbreviated hash is not a ref, so a consumer that
 # fetches the pin directly ("git fetch origin <sha>") cannot resolve it.
-DEEPEP_COMMIT_HASH=${DEEPEP_COMMIT_HASH:-"a56d6156febcd9976e55adc85b5155bfac9f28f8"}
+DEEPEP_COMMIT_HASH=${DEEPEP_COMMIT_HASH:-"8d2998e915bf64793e560cc9579241478e1b6453"}
 
 NVSHMEM_VER=${NVSHMEM_VER:-"3.3.24"}  # Default supports both CUDA 12 and 13
 WORKSPACE=${WORKSPACE:-$(pwd)/ep_kernels_workspace}
 MODE=${MODE:-install}
-# Directory holding vendored DeepEP patches applied by this script
-PATCHES_DIR=${PATCHES_DIR:-"$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/patches"}
 CUDA_VERSION_MAJOR=$("${CUDA_HOME}"/bin/nvcc --version | grep -E -o "release [0-9]+" | cut -d ' ' -f 2)
 
 # Parse arguments
@@ -184,64 +182,11 @@ do_build() {
     clone_repo "$repo" "$name" "$key" "$commit"
     cd "$name"
 
-    # Upstream supplies the NVLink fence, but completion still signals only QP 0.
-    # Cover every context carrying RDMA puts until upstream provides that ordering.
-    # Apply only to the pinned source revision; skip loudly on any other ref.
-    if [[ "$name" == "DeepEP" ]]; then
-        local deepep_head
-        deepep_head=$(git rev-parse HEAD)
-        if [[ "$deepep_head" != a56d6156febcd9976e55adc85b5155bfac9f28f8 ]]; then
-            echo "WARNING: Skipping DeepEP GIN barrier data-visibility patch: HEAD is $deepep_head, expected a56d6156febcd9976e55adc85b5155bfac9f28f8." >&2
-        elif patch --batch --force --reverse --dry-run -p1 \
-            < "${PATCHES_DIR}/deepep-gin-barrier-data-visibility.patch" > /dev/null 2>&1; then
-            echo "DeepEP GIN barrier data-visibility patch is already applied."
-        elif ! patch --batch -p1 < "${PATCHES_DIR}/deepep-gin-barrier-data-visibility.patch"; then
-            echo "ERROR: Failed to apply DeepEP GIN barrier data-visibility patch; aborting build." >&2
-            exit 1
-        fi
-
-        # CUDA 13.5 cuobjdump emits FUNC/ENTRY instead of STT_FUNC/STO_ENTRY.
-        if [[ "$deepep_head" != a56d6156febcd9976e55adc85b5155bfac9f28f8 ]]; then
-            echo "WARNING: Skipping DeepEP CUDA symbol-parser patch: HEAD is $deepep_head, expected a56d6156febcd9976e55adc85b5155bfac9f28f8." >&2
-        elif patch --batch --force --reverse --dry-run -p1 \
-            < "${PATCHES_DIR}/deepep-cuda135-symbol-parser.patch" > /dev/null 2>&1; then
-            echo "DeepEP CUDA symbol-parser patch is already applied."
-        elif ! patch --batch -p1 < "${PATCHES_DIR}/deepep-cuda135-symbol-parser.patch"; then
-            echo "ERROR: Failed to apply DeepEP CUDA symbol-parser patch; aborting build." >&2
-            exit 1
-        fi
-    fi
-
-    # DeepEP CUDA 13 patch
-    if [[ "$name" == "DeepEP" && "${CUDA_VERSION_MAJOR}" -ge 13 ]]; then
-        sed -i "s|f'{nvshmem_dir}/include']|f'{nvshmem_dir}/include', '${CUDA_HOME}/include/cccl']|" "setup.py"
-    fi
-
-    # DeepEPv2 requires Linux 5.6+ at runtime for pidfd_getfd (pidfd_open was
-    # added in Linux 5.3), but manylinux headers predate both definitions.
-    # DeepEP is built as a separate wheel for the vLLM container image and is
-    # not included in the vLLM wheel, so this does not change its manylinux ABI.
-    if [[ "$name" == "DeepEP" ]] && \
-        ! grep -q "vLLM manylinux syscall compatibility" \
-            csrc/kernels/backend/symmetric.hpp; then
-        sed -i '1i\
-// vLLM manylinux syscall compatibility\
-#if defined(__x86_64__) || defined(__aarch64__)\
-#ifndef SYS_pidfd_open\
-#ifdef __NR_pidfd_open\
-#define SYS_pidfd_open __NR_pidfd_open\
-#else\
-#define SYS_pidfd_open 434\
-#endif\
-#endif\
-#ifndef SYS_pidfd_getfd\
-#ifdef __NR_pidfd_getfd\
-#define SYS_pidfd_getfd __NR_pidfd_getfd\
-#else\
-#define SYS_pidfd_getfd 438\
-#endif\
-#endif\
-#endif' csrc/kernels/backend/symmetric.hpp
+    local requested_head
+    if ! requested_head=$(git rev-parse --verify --end-of-options "${commit}^{commit}" 2>/dev/null) ||
+        [[ "$(git rev-parse HEAD)" != "$requested_head" ]]; then
+        echo "ERROR: $PWD is not at the requested $name revision ($commit). Use --workspace with a fresh directory." >&2
+        exit 1
     fi
 
     if [[ "$name" == "DeepEP" ]]; then
@@ -285,7 +230,7 @@ do_build() {
 
 # build DeepEP
 do_build \
-    "https://github.com/deepseek-ai/DeepEP" \
+    "https://github.com/vllm-project/DeepEP" \
     "DeepEP" \
     "setup.py" \
     "$DEEPEP_COMMIT_HASH" \

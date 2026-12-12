@@ -65,7 +65,7 @@
       "default": "cuda"
     },
     "DEEPEP_COMMIT_HASH": {
-      "default": "a56d6156febcd9976e55adc85b5155bfac9f28f8"
+      "default": "8d2998e915bf64793e560cc9579241478e1b6453"
     },
     "GIT_REPO_CHECK": {
       "default": "0"
