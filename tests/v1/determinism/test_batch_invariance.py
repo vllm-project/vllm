@@ -1251,3 +1251,67 @@ def test_pcp_batch_invariance_across_request_positions(vllm_runner):
             actual = output[position].outputs[0]
             assert actual.token_ids == baseline.token_ids, f"position={position}"
             assert actual.logprobs == baseline.logprobs, f"position={position}"
+
+
+@skip_unsupported
+@pytest.mark.timeout(1000)
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_prompt_logprobs_bitwise_batch_invariance_bs1_vs_bsN(backend):
+    """Prompt logprobs must not depend on what else is in the batch.
+
+    `prompt_logprobs` is the teacher-forced scoring path used by
+    loglikelihood evals: every prompt position goes through the LM head in
+    the prefill forward pass. The tests above check sampled-token logprobs;
+    this one checks the prefill scoring path. A prompt scored alone must give
+    bitwise-identical prompt logprobs (top-k ids and values) to the same
+    prompt scored in the middle of a batch of other prompts, for both short
+    and long prompts.
+    """
+    random.seed(int(os.getenv("VLLM_TEST_SEED", "12345")))
+    num_fillers = int(os.getenv("VLLM_PROMPT_LOGPROBS_NUM_FILLERS", "31"))
+
+    llm = LLM(
+        model=TEST_MODEL,
+        max_num_seqs=num_fillers + 1,
+        max_model_len=4096,
+        dtype="auto",
+        # Recompute the target every time instead of reusing cached blocks.
+        enable_prefix_caching=False,
+        attention_config={"backend": backend},
+    )
+    try:
+        # Short targets matter: scored alone, a short prompt's GEMMs run with a
+        # small M and can select a different kernel than the batched pass.
+        targets = [_prompt_with_tokens(random.randint(8, 32)) for _ in range(2)]
+        targets += [_prompt_with_tokens(random.randint(256, 1024)) for _ in range(2)]
+        fillers = [
+            _prompt_with_tokens(random.randint(16, 512)) for _ in range(num_fillers)
+        ]
+        sp = SamplingParams(temperature=0.0, max_tokens=1, prompt_logprobs=5)
+
+        failures = []
+        for i, target in enumerate(targets):
+            alone = llm.generate([target], sp, use_tqdm=False)[0]
+            slot = random.randint(0, num_fillers)
+            batch = fillers[:slot] + [target] + fillers[slot:]
+            batched = llm.generate(batch, sp, use_tqdm=False)[slot]
+            assert alone.prompt_token_ids == batched.prompt_token_ids
+            alone_lps, batched_lps = alone.prompt_logprobs, batched.prompt_logprobs
+            assert alone_lps is not None and batched_lps is not None
+
+            for pos in range(1, len(alone.prompt_token_ids)):
+                a = {t: lp.logprob for t, lp in alone_lps[pos].items()}
+                b = {t: lp.logprob for t, lp in batched_lps[pos].items()}
+                if a != b:
+                    failures.append(
+                        f"target {i} (batch slot {slot}/{len(batch)}), "
+                        f"prompt position {pos}: alone={a} batched={b}"
+                    )
+                    break
+
+        assert not failures, (
+            "prompt_logprobs changed with batch composition:\n" + "\n".join(failures)
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
