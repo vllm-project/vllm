@@ -915,8 +915,8 @@ def inference_receive_tensor(
 
 
 @pytest.mark.skipif(
-    torch.accelerator.device_count() < 2,
-    reason="Need at least 2 GPUs to run NCCL weight transfer test.",
+    not current_platform.is_cuda_alike() or torch.accelerator.device_count() < 2,
+    reason="Need at least 2 CUDA/ROCm GPUs to run NCCL weight transfer test.",
 )
 @pytest.mark.parametrize(
     "batch_invariant",
@@ -971,8 +971,8 @@ def test_nccl_weight_transfer_between_processes(batch_invariant):
 
 
 @pytest.mark.skipif(
-    torch.accelerator.device_count() < 2,
-    reason="Need at least 2 GPUs to run NCCL weight transfer test.",
+    not current_platform.is_cuda_alike() or torch.accelerator.device_count() < 2,
+    reason="Need at least 2 CUDA/ROCm GPUs to run NCCL weight transfer test.",
 )
 def test_nccl_weight_transfer_reinit_without_shutdown():
     """Re-initializing without shutdown, as a trainer that crashed and reconnected
@@ -1147,8 +1147,8 @@ def trainer_send_from_source(
 
 
 @pytest.mark.skipif(
-    torch.accelerator.device_count() < 4,
-    reason="Need 4 GPUs for two NCCL sources and two inference workers.",
+    not current_platform.is_cuda_alike() or torch.accelerator.device_count() < 4,
+    reason="Need 4 CUDA/ROCm GPUs for two NCCL sources and two inference workers.",
 )
 @pytest.mark.parametrize("packed", [False, True], ids=["unpacked", "packed"])
 def test_nccl_weight_transfer_from_multiple_sources(packed):
