@@ -316,6 +316,12 @@ class MoERunner(MoERunnerInterface):
         # AutoWeightsLoader qualify what this returns with the runner's prefix.
         for name in self.routed_experts.load_weights(weights):
             yield f"routed_experts.{name}"
+            if (
+                name == "e_score_correction_bias"
+                and getattr(self.router, name, None)
+                is self.routed_experts.e_score_correction_bias
+            ):
+                yield f"router.{name}"
 
     def _select_forward(self) -> Callable:
         if current_platform.is_tpu():
