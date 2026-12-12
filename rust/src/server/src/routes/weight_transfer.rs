@@ -26,6 +26,11 @@ pub(crate) struct UpdateWeightsRequest {
 }
 
 #[derive(Default, Deserialize)]
+pub(crate) struct StartWeightUpdateRequest {
+    weight_version: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
 pub(crate) struct FinishWeightUpdateRequest {
     weight_version: Option<String>,
     baseline: Option<BTreeMap<String, String>>,
@@ -104,11 +109,14 @@ pub async fn shutdown_weight_transfer_engine(
 /// Start a weight update transaction.
 pub async fn start_weight_update(
     State(state): State<Arc<AppState>>,
+    body: Option<Json<StartWeightUpdateRequest>>,
 ) -> Result<Json<MessageResponse>, ApiError> {
+    // HTTPVLLMWeightSyncClient omits the body when no version is supplied.
+    let request = body.map(|Json(request)| request).unwrap_or_default();
     let _recorder = METRICS.api_server.record_weight_operation("start");
     state
         .engine_core_client()
-        .start_weight_update()
+        .start_weight_update(request.weight_version.as_deref())
         .await
         .map_err(|error| utility_call_error("start_weight_update", error))?;
 
@@ -120,11 +128,13 @@ pub async fn start_weight_update(
 /// Start a draft-model weight update transaction.
 pub async fn start_draft_weight_update(
     State(state): State<Arc<AppState>>,
+    body: Option<Json<StartWeightUpdateRequest>>,
 ) -> Result<Json<MessageResponse>, ApiError> {
+    let request = body.map(|Json(request)| request).unwrap_or_default();
     let _recorder = METRICS.api_server.record_weight_operation("start_draft");
     state
         .engine_core_client()
-        .start_draft_weight_update()
+        .start_draft_weight_update(request.weight_version.as_deref())
         .await
         .map_err(|error| utility_call_error("start_draft_weight_update", error))?;
 
@@ -174,15 +184,9 @@ pub async fn finish_weight_update(
     let client = state.engine_core_client();
     let _recorder = METRICS.api_server.record_weight_operation("finish");
     client
-        .finish_weight_update()
+        .finish_weight_update(request.weight_version.as_deref())
         .await
         .map_err(|error| utility_call_error("finish_weight_update", error))?;
-    if let Some(version) = request.weight_version {
-        client
-            .set_weight_version(&version)
-            .await
-            .map_err(|error| utility_call_error("set_weight_version", error))?;
-    }
     let mismatches = match request.baseline {
         Some(baseline) => Some(mismatches(&weight_checksums(client).await?, &baseline)),
         None => None,

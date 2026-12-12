@@ -1560,13 +1560,18 @@ class AsyncLLM(EngineClient):
         """Release the trainer connection without shutting down inference."""
         await self.collective_rpc("shutdown_weight_transfer_engine")
 
-    async def start_weight_update(self) -> None:
-        """Start a new weight update."""
-        await self.collective_rpc("start_weight_update")
+    async def start_weight_update(self, weight_version: str | None = None) -> None:
+        """Start a new weight update. Repeating a start for this version does
+        nothing until the update receives a chunk."""
+        kwargs = None if weight_version is None else {"weight_version": weight_version}
+        await self.collective_rpc("start_weight_update", kwargs=kwargs)
 
-    async def start_draft_weight_update(self) -> None:
+    async def start_draft_weight_update(
+        self, weight_version: str | None = None
+    ) -> None:
         """Start a new weight update targeting the speculative draft model."""
-        await self.collective_rpc("start_draft_weight_update")
+        kwargs = None if weight_version is None else {"weight_version": weight_version}
+        await self.collective_rpc("start_draft_weight_update", kwargs=kwargs)
 
     async def update_weights(self, request: WeightTransferUpdateRequest) -> None:
         """Batched weight update for RL training.
@@ -1580,10 +1585,9 @@ class AsyncLLM(EngineClient):
         )
 
     async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
-        await self.collective_rpc("finish_weight_update")
-        if weight_version is not None:
-            await self.update_weight_version(weight_version)
+        """Finish the weight update and set its version if provided. Repeating
+        a finish that committed this version does nothing."""
+        await self.engine_core.finish_weight_update_async(weight_version)
 
     async def update_weight_version(self, new_version: str) -> None:
         """Set the weight version without updating weights."""

@@ -777,6 +777,11 @@ fn validate_lora_capabilities(engines: &[ConnectedEngine]) -> Result<()> {
     Ok(())
 }
 
+/// The keyword arguments that pass `weight_version`, if any, to a worker RPC.
+fn weight_version_kwargs(weight_version: Option<&str>) -> BTreeMap<&'static str, &str> {
+    weight_version.map(|version| ("weight_version", version)).into_iter().collect()
+}
+
 // Client API implementation.
 impl EngineCoreClient {
     /// Add a new request to the engine and return a per-request raw output
@@ -1005,27 +1010,30 @@ impl EngineCoreClient {
         Ok(())
     }
 
-    /// Start a weight update for the base model.
-    pub async fn start_weight_update(&self) -> Result<()> {
+    /// Start a weight update for the base model. Repeating a start for
+    /// `weight_version` does nothing until the update receives a chunk.
+    pub async fn start_weight_update(&self, weight_version: Option<&str>) -> Result<()> {
         self.collective_rpc_with(
             self.inner.readiness().withdraw_until_recheck(),
             "start_weight_update",
             None,
             Vec::<JsonValue>::new(),
-            BTreeMap::<String, JsonValue>::new(),
+            weight_version_kwargs(weight_version),
         )
         .await?;
         Ok(())
     }
 
-    /// Start a weight update for the speculative draft model.
-    pub async fn start_draft_weight_update(&self) -> Result<()> {
+    /// Start a weight update for the speculative draft model. Repeating a
+    /// start for `weight_version` does nothing until the update receives a
+    /// chunk.
+    pub async fn start_draft_weight_update(&self, weight_version: Option<&str>) -> Result<()> {
         self.collective_rpc_with(
             self.inner.readiness().withdraw_until_recheck(),
             "start_draft_weight_update",
             None,
             Vec::<JsonValue>::new(),
-            BTreeMap::<String, JsonValue>::new(),
+            weight_version_kwargs(weight_version),
         )
         .await?;
         Ok(())
@@ -1043,15 +1051,24 @@ impl EngineCoreClient {
         Ok(())
     }
 
-    /// Finish the current weight update.
-    pub async fn finish_weight_update(&self) -> Result<()> {
-        self.collective_rpc(
-            "finish_weight_update",
-            None,
-            Vec::<JsonValue>::new(),
-            BTreeMap::<String, JsonValue>::new(),
-        )
-        .await?;
+    /// Finish the current weight update on every engine and, once all have
+    /// finished, commit `weight_version`, if given, on each. Repeating a
+    /// finish that committed this version does nothing.
+    pub async fn finish_weight_update(&self, weight_version: Option<&str>) -> Result<()> {
+        // Fails if any engine fails, so no engine commits a version another
+        // one did not finish.
+        self.inner
+            .call_utility::<(), _>(
+                "finish_weight_update",
+                (weight_version,),
+                Some(self.inner.readiness().recheck_after_call()),
+            )
+            .await?;
+        if let Some(weight_version) = weight_version {
+            self.inner
+                .call_utility::<(), _>("commit_weight_version", (weight_version,), None)
+                .await?;
+        }
         Ok(())
     }
 
