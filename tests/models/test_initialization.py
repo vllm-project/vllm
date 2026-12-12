@@ -170,6 +170,14 @@ def can_initialize(
                 "(see #41376)"
             )
 
+    if model_arch == "NexN3ForCausalLM":
+        from vllm.platforms import current_platform
+
+        if not (
+            current_platform.is_cuda() and current_platform.has_device_capability(90)
+        ):
+            pytest.skip("Nex-N3 BF16 requires NVIDIA CUDA SM90+")
+
     if model_arch in ["DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"]:
         from vllm.platforms import current_platform
 

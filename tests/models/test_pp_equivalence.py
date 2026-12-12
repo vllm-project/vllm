@@ -107,6 +107,7 @@ SPARSE_MLA_ARCHS = (
 # Their CUDA attention has no path below Hopper.
 CUDA_SM90_ARCHS = {
     "InklingForCausalLM": "Inkling's FA4 attention (SM8x support: #55078)",
+    "NexN3ForCausalLM": "Nex-N3 BF16 sparse attention",
 }
 # Architectures whose model raises on ROCm.
 CUDA_ONLY_ARCHS = {"HYV4FlashForCausalLM": "HYV4 Flash requires NVIDIA CUDA"}

@@ -1015,6 +1015,10 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
                 )
 
 
+class NexN3ForCausalLMConfig(DeepseekV4ForCausalLMConfig):
+    pass
+
+
 ERGO_STRICT_THINKING = (
     "vllm.models.ergo.strict_thinking:ErgoStrictThinkingLogitsProcessor"
 )
@@ -2139,6 +2143,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     ),
     "NemotronLabsDiffusionForCausalLM": NemotronLabsDiffusionForBlockDiffusionConfig,
     "NemotronLabsDiffusionModel": NemotronLabsDiffusionForBlockDiffusionConfig,
+    "NexN3ForCausalLM": NexN3ForCausalLMConfig,
     "NomicBertModel": NomicBertModelConfig,
     "OmniEVIEBackbone": OmniEVIEConfig,
     "PixtralForConditionalGeneration": PixtralForConditionalGenerationConfig,

@@ -145,6 +145,7 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         super().__init__(*args, **kwargs)
         assert isinstance(self.kv_cache_spec, MLAAttentionSpec)
         self.block_size = self.kv_cache_spec.block_size
+        self.track_c128_boundary = self.block_size == 8
 
         self.token_to_req_indices = torch.zeros(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
@@ -178,7 +179,7 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
             num_decode_tokens=num_decode_tokens,
             c128_boundary=(
                 _get_c128_boundary(common_attn_metadata)
-                if self.block_size == 8 and not async_spec_decode
+                if self.track_c128_boundary and not async_spec_decode
                 else None
             ),
         )
@@ -270,6 +271,13 @@ class DeepseekCompressor(nn.Module):
     performance.
     """
 
+    kv_score_linear_cls: ClassVar[type[MergedColumnParallelLinear]] = (
+        DeepseekV4CompressorKVScoreLinear
+    )
+    ape_dtype: ClassVar[torch.dtype] = torch.float32
+    plain_bf16_cache: ClassVar[bool] = False
+    state_cache_cls: ClassVar[type[CompressorStateCache]] = CompressorStateCache
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -299,31 +307,15 @@ class DeepseekCompressor(nn.Module):
 
         self.overlap = compress_ratio == 4
         self.coff = 1 + self.overlap
-
-        # The head=512 cr>=128 no-overlap deep gather uses the two-stage
-        # compressor, which needs an fp32 scratch [max_batched, 512] for
-        # the intermediate compressed_kv.
-        # Currently only tested on ROCm
-        self._use_two_stage_fused_compressor = (
-            _prefer_two_stage_compressor() and head_dim == 512 and not self.overlap
-        )
         self.max_num_batched_tokens = (
             vllm_config.scheduler_config.max_num_batched_tokens
         )
-        self._compress_scratch: torch.Tensor | None = None
-        if self._use_two_stage_fused_compressor:
-            self._compress_scratch = torch.empty(
-                self.max_num_batched_tokens,
-                self.head_dim,
-                dtype=torch.float32,
-                device=self.device,
-            )
 
         state_dtype = torch.float32
         self.ape = nn.Parameter(
             torch.empty(
                 (compress_ratio, self.coff * self.head_dim),
-                dtype=state_dtype,
+                dtype=self.ape_dtype,
                 device=self.device,
             ),
             requires_grad=False,
@@ -331,11 +323,10 @@ class DeepseekCompressor(nn.Module):
 
         # CPU packs the weight for its GEMM and frees the raw copy, so it keeps
         # the quant-method forward and upcasts the BF16 output itself.
-        kv_score_linear = (
-            MergedColumnParallelLinear
-            if current_platform.is_cpu()
-            else DeepseekV4CompressorKVScoreLinear
-        )
+        if current_platform.is_cpu():
+            kv_score_linear = MergedColumnParallelLinear
+        else:
+            kv_score_linear = self.kv_score_linear_cls
         self.fused_wkv_wgate = kv_score_linear(
             self.hidden_size,
             [self.coff * self.head_dim, self.coff * self.head_dim],
@@ -347,7 +338,7 @@ class DeepseekCompressor(nn.Module):
         )
         self.norm = RMSNorm(self.head_dim, self.rms_norm_eps)
 
-        self.state_cache = CompressorStateCache(
+        self.state_cache = self.state_cache_cls(
             state_dim=2 * self.coff * self.head_dim,  # kv_state + score_state
             dtype=state_dtype,
             compress_ratio=compress_ratio,
@@ -359,23 +350,37 @@ class DeepseekCompressor(nn.Module):
         self._static_forward_context = (
             vllm_config.compilation_config.static_forward_context
         )
+        self._init_cache_kernels(vllm_config)
 
+    def _init_cache_kernels(self, vllm_config: VllmConfig) -> None:
+        # The two-stage ROCm compressor needs FP32 scratch for the intermediate KV.
+        self._use_two_stage_fused_compressor = (
+            _prefer_two_stage_compressor() and self.head_dim == 512 and not self.overlap
+        )
+        self._compress_scratch: torch.Tensor | None = None
+        if self._use_two_stage_fused_compressor:
+            self._compress_scratch = torch.empty(
+                self.max_num_batched_tokens,
+                self.head_dim,
+                dtype=torch.float32,
+                device=self.device,
+            )
         if self.head_dim == 512:
-            assert not use_fp4_cache, (
+            assert not self.use_fp4_cache, (
                 "MXFP4 cache is only supported for indexer (head=128)"
             )
             self._quant_block = 64
             self._token_stride = self.nope_head_dim + self.rope_head_dim * 2
             self._scale_dim = self.nope_head_dim // 64 + 1  # 7 real + 1 pad
         elif self.head_dim == 128:
-            if use_fp4_cache:
+            if self.use_fp4_cache:
                 self._quant_block = MXFP4_BLOCK_SIZE
                 self._token_stride = self.head_dim // 2
                 self._scale_dim = self.head_dim // MXFP4_BLOCK_SIZE
             else:
                 self._quant_block = 128
                 self._token_stride = self.head_dim
-                self._scale_dim = 4  # single float32 scale
+                self._scale_dim = 0 if self.plain_bf16_cache else 4
         else:
             raise ValueError(
                 f"Unsupported head_dim for fused quant+cache: {self.head_dim}"
@@ -385,6 +390,10 @@ class DeepseekCompressor(nn.Module):
             _SAVE_PARTIAL_STATES_KERNEL.register_warmup(
                 head_dim=self.head_dim,
                 compress_ratio=self.compress_ratio,
+                input_dtype=self.fused_wkv_wgate.weight.dtype
+                if self.plain_bf16_cache
+                else torch.float32,
+                ape_dtype=self.ape.dtype,
             )
             if current_platform.is_cuda() and self.head_dim == 512:
                 from vllm.models.deepseek_v4.nvidia.ops.sparse_attn_compress_cutedsl import (  # noqa: E501
@@ -403,7 +412,12 @@ class DeepseekCompressor(nn.Module):
                         else _SPARSE_ATTN_COMPRESS_NORM_ROPE_STORE_C4_KERNEL
                     ).register_warmup()
                 else:
-                    _SPARSE_ATTN_COMPRESS_C128_BLOCK8_KERNEL.register_warmup()
+                    if self.plain_bf16_cache:
+                        _SPARSE_ATTN_COMPRESS_C128_BLOCK8_KERNEL.register_warmup(
+                            vllm_config, state_cache_prefix=self.state_cache.prefix
+                        )
+                    else:
+                        _SPARSE_ATTN_COMPRESS_C128_BLOCK8_KERNEL.register_warmup()
                     if store_full_kv:
                         _SPARSE_ATTN_NORM_ROPE_STORE_FULL_KERNEL.register_warmup()
                     else:
@@ -417,7 +431,9 @@ class DeepseekCompressor(nn.Module):
                     _FUSED_KV_COMPRESS_NORM_ROPE_INSERT_INDEXER_TRITON_KERNEL,
                 )
 
-                _FUSED_KV_COMPRESS_NORM_ROPE_INSERT_INDEXER_TRITON_KERNEL.register_warmup()
+                _FUSED_KV_COMPRESS_NORM_ROPE_INSERT_INDEXER_TRITON_KERNEL.register_warmup(
+                    vllm_config, plain_bf16=self.plain_bf16_cache
+                )
 
     def forward(
         self,
