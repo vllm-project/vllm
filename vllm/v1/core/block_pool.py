@@ -157,6 +157,8 @@ class BlockPool:
             self.blocks
         )
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        # Local alias keys without a corresponding BlockStored event.
+        self._unpublished_partial_hashes: dict[int, set[BlockHashWithGroupId]] = {}
         # Physical blocks whose cached KV/state contents are populated by the
         # current step (via CoW or forward()) and therefore not yet materialized
         # on device before this step's forward pass starts.
@@ -286,7 +288,7 @@ class BlockPool:
                     and blk.block_hash_num_tokens < num_hash_tokens
                 )
                 removed_hashes = self._remove_cached_block_hashes(blk)
-                self._emit_block_removed_events(removed_hashes)
+                self._emit_block_removed_events(blk.block_id, removed_hashes)
             self._insert_block_hash(
                 block_hash_with_group_id,
                 blk,
@@ -483,6 +485,8 @@ class BlockPool:
         num_tokens: int,
         kv_cache_group_id: int,
         block_size: int,
+        *,
+        publish_event: bool = True,
     ) -> BlockHashWithGroupId | None:
         """Register a partial prefix-cache entry for an existing block.
 
@@ -510,6 +514,8 @@ class BlockPool:
                 entry hash itself is always the prefix-chain hash at
                 `num_tokens`; `block_size` must be a multiple of the hash
                 block size.
+            publish_event: Publish this key to KV event consumers. A key
+                already indexed for local lookup can be published later.
 
         Returns:
             The hash key with group ID if a partial entry can be registered;
@@ -541,7 +547,7 @@ class BlockPool:
             and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
         ):
             removed_hashes = self._remove_cached_block_hashes(block)
-            self._emit_block_removed_events(removed_hashes)
+            self._emit_block_removed_events(block.block_id, removed_hashes)
         self._insert_block_hash(
             block_hash_with_group_id,
             block,
@@ -549,7 +555,22 @@ class BlockPool:
         )
         if newly_populated:
             self._unmaterialized_block_ids.add(block.block_id)
-        if self.enable_kv_cache_events and not already_cached:
+        if self.enable_kv_cache_events:
+            if not publish_event:
+                if not already_cached:
+                    self._unpublished_partial_hashes.setdefault(
+                        block.block_id, set()
+                    ).add(block_hash_with_group_id)
+                return block_hash_with_group_id
+
+            unpublished = self._unpublished_partial_hashes.get(block.block_id)
+            if unpublished is not None and block_hash_with_group_id in unpublished:
+                unpublished.remove(block_hash_with_group_id)
+                if not unpublished:
+                    del self._unpublished_partial_hashes[block.block_id]
+            elif already_cached:
+                return block_hash_with_group_id
+
             parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
                 request, num_tokens
             )
@@ -643,11 +664,15 @@ class BlockPool:
 
     def _emit_block_removed_events(
         self,
+        block_id: int,
         block_hashes: list[BlockHashWithGroupId],
     ) -> None:
         if not self.enable_kv_cache_events:
             return
+        unpublished = self._unpublished_partial_hashes.pop(block_id, ())
         for block_hash in block_hashes:
+            if block_hash in unpublished:
+                continue
             self.kv_event_queue.append(
                 BlockRemoved(
                     block_hashes=[maybe_convert_block_hash(get_block_hash(block_hash))],
@@ -697,6 +722,9 @@ class BlockPool:
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
         if moved_hashes:
+            unpublished = self._unpublished_partial_hashes.pop(src_block.block_id, None)
+            if unpublished:
+                self._unpublished_partial_hashes[dst_block.block_id] = unpublished
             self._unmaterialized_block_ids.add(dst_block.block_id)
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
@@ -803,7 +831,7 @@ class BlockPool:
             # The block doesn't have hash, eviction is not needed
             return False
 
-        self._emit_block_removed_events(evicted_hashes)
+        self._emit_block_removed_events(block.block_id, evicted_hashes)
         return True
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
@@ -916,6 +944,7 @@ class BlockPool:
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
+        self._unpublished_partial_hashes.clear()
         self._unmaterialized_block_ids.clear()
         if self._reuse_watchers:
             self._notify_reuse(
