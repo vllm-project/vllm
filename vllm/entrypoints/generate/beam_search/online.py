@@ -247,7 +247,7 @@ class BeamSearchOnlineMixin(ABC):
             prompt=prompt_text,
             outputs=[
                 CompletionOutput(
-                    text=beam.text,  # type: ignore
+                    text=beam.text,
                     cumulative_logprob=beam.cum_logprob,
                     token_ids=beam.tokens[tokenized_length:],
                     index=i,

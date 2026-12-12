@@ -705,7 +705,7 @@ fn truncate_prompt_at_continue_final_message_tag(
     Ok(rendered)
 }
 
-fn to_template_tools(tools: &[ChatTool]) -> Vec<TemplateTool> {
+pub(super) fn to_template_tools(tools: &[ChatTool]) -> Vec<TemplateTool> {
     tools
         .iter()
         .map(|tool| TemplateTool {
@@ -726,7 +726,7 @@ mod tests {
     use std::collections::HashMap;
 
     use expect_test::expect;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use thiserror_ext::AsReport as _;
     use vllm_text::Prompt;
     use vllm_text::backend::hf::{HfSpecialTokens, NamedSpecialToken};
@@ -1675,29 +1675,43 @@ mod tests {
             .chat_options
             .template_kwargs
             .insert("enable_thinking".to_string(), Value::Bool(true));
-        request.chat_options.template_kwargs.extend([
-            ("reasoning_effort".to_string(), Value::Null),
-            ("mode".to_string(), Value::String("auto".to_string())),
-        ]);
 
         let renderer = HfChatRenderer::new(
-            Some(
-                "{{ enable_thinking }}|{{ default_only }}|{{ reasoning_effort is none }}|{{ mode }}"
-                    .to_string(),
-            ),
+            Some("{{ enable_thinking }}|{{ default_only }}".to_string()),
             HashMap::from([
                 ("enable_thinking".to_string(), Value::Bool(false)),
                 ("default_only".to_string(), Value::String("x".to_string())),
-                ("reasoning_effort".to_string(), Value::String("medium".to_string())),
-                ("mode".to_string(), Value::String("strict".to_string())),
-            ]), None,
+            ]),
+            None,
             ChatTemplateContentFormatOption::Auto,
         )
         .unwrap();
 
         let rendered = renderer.render(&request).unwrap().prompt;
 
-        assert_eq!(rendered, Prompt::Text("True|x|True|auto".to_string()));
+        assert_eq!(rendered, Prompt::Text("True|x".to_string()));
+    }
+
+    #[test]
+    fn chat_template_request_fields_override_template_kwargs() {
+        let renderer = HfChatRenderer::new(
+            Some("{{ documents[0].title }}|{{ add_generation_prompt }}".to_string()),
+            HashMap::new(),
+            None,
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let mut request = sample_request(vec![ChatMessage::text(ChatRole::User, "hello")]);
+        request.chat_options.template_kwargs = HashMap::from([
+            ("documents".to_string(), json!([{"title": "nested"}])),
+            ("add_generation_prompt".to_string(), json!(false)),
+        ]);
+        let render = |request: &ChatRequest| renderer.render(request).unwrap().prompt;
+
+        // Like Python's `merge_kwargs`, an unset request field leaves the kwarg.
+        assert_eq!(render(&request), Prompt::Text("nested|True".to_string()));
+        request.documents = Some(vec![[("title".to_string(), "top".to_string())].into()]);
+        assert_eq!(render(&request), Prompt::Text("top|True".to_string()));
     }
 
     #[test]

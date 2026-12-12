@@ -60,6 +60,8 @@ pub(super) struct ReadOptions {
     pub lora_request: Option<LoraRequest>,
     pub priority: i32,
     pub cache_salt: Option<String>,
+    /// The engine every read runs on, from `X-data-parallel-rank`.
+    pub data_parallel_rank: Option<u32>,
 }
 
 impl NextTokenReads {
@@ -224,11 +226,8 @@ fn sampling_params(label_ids: &[u32]) -> vllm_text::SamplingParams {
 /// label is the reply's first token.
 fn thinking_off(kwargs: Option<HashMap<String, Value>>) -> HashMap<String, Value> {
     let mut merged = HashMap::from([("enable_thinking".to_owned(), Value::Bool(false))]);
-    // Like Python's `merge_kwargs`, `null` and `"auto"` leave a value unset.
-    merged.extend(
-        (kwargs.unwrap_or_default().into_iter())
-            .filter(|(_, value)| !value.is_null() && value.as_str() != Some("auto")),
-    );
+    // `null` leaves a value unset, as on every chat route.
+    merged.extend((kwargs.unwrap_or_default().into_iter()).filter(|(_, value)| !value.is_null()));
     merged
 }
 
@@ -249,27 +248,16 @@ fn is_truthy(value: &Value) -> bool {
 fn chat_request(
     request_id: String,
     messages: Vec<ChatMessage>,
-    mut template_kwargs: HashMap<String, Value>,
+    template_kwargs: HashMap<String, Value>,
     options: &ReadOptions,
 ) -> ChatRequest {
     let tool_context = ResolvedToolContext::new(&messages, Vec::new(), None, true)
         .expect("plain text messages declare no tools");
-    // Like Python, a `chat_template` kwarg replaces the model's template, which
-    // the renderer refuses without `--trust-request-chat-template`.
-    let chat_template = match template_kwargs.remove("chat_template") {
-        Some(Value::String(template)) => Some(template),
-        Some(other) => {
-            template_kwargs.insert("chat_template".to_owned(), other);
-            None
-        }
-        None => None,
-    };
     ChatRequest {
         request_id,
         messages,
         sampling_params: vllm_text::SamplingParams::default(),
         chat_options: ChatOptions {
-            chat_template,
             template_kwargs,
             ..ChatOptions::default()
         },
@@ -285,8 +273,8 @@ fn chat_request(
         documents: None,
         cache_salt: options.cache_salt.clone(),
         add_special_tokens: false,
-        // Like Python, reads run on any engine and outside any session.
-        data_parallel_rank: None,
+        data_parallel_rank: options.data_parallel_rank,
+        // Like Python, reads run outside any session.
         session_id: None,
         lora_request: options.lora_request.clone(),
         return_prompt_text: false,

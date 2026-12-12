@@ -30,6 +30,11 @@ if TYPE_CHECKING:
     S3_ACCESS_KEY_ID: str | None = None
     S3_SECRET_ACCESS_KEY: str | None = None
     S3_ENDPOINT_URL: str | None = None
+    AZURE_STORAGE_CONNECTION_STRING: str | None = None
+    AZURE_STORAGE_ACCOUNT_NAME: str | None = None
+    AZURE_STORAGE_ENDPOINT_SUFFIX: str = "blob.core.windows.net"
+    AZURE_STORAGE_SAS_TOKEN: str | None = None
+    AZURE_STORAGE_ACCOUNT_KEY: str | None = None
     VLLM_MODEL_REDIRECT_PATH: str | None = None
     VLLM_CACHE_ROOT: str = os.path.expanduser("~/.cache/vllm")
     VLLM_CONFIG_ROOT: str = os.path.expanduser("~/.config/vllm")
@@ -179,7 +184,7 @@ if TYPE_CHECKING:
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
-    VLLM_USE_RUST_FRONTEND: bool = False
+    VLLM_USE_RUST_FRONTEND: bool | None = False
     VLLM_USE_RUST_BENCH: bool = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
@@ -192,6 +197,7 @@ if TYPE_CHECKING:
     VLLM_DP_RANK_LOCAL: int = -1
     VLLM_DP_SIZE: int = 1
     VLLM_USE_STANDALONE_COMPILE: bool = True
+    VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME: bool = False
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
@@ -225,8 +231,11 @@ if TYPE_CHECKING:
     ] = "relax"
     VLLM_USE_FUSED_MOE_GROUPED_TOPK: bool = True
     VLLM_MOE_SKIP_PADDING: bool = True
+    VLLM_DSV41_EXPERT_COUNTS: str = ""
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
+    VLLM_KIMI_K3_HYBRID_EP_MOE: bool = False
+    VLLM_KIMI_K3_LOW_LATENCY_DECODE: bool = False
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
@@ -285,10 +294,10 @@ if TYPE_CHECKING:
     VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB: int | None = None
     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB: int | None = None
+    VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM: int = 16
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
-    VLLM_LOOPBACK_IP: str = ""
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
     VLLM_ENABLE_RESPONSES_API_STORE: bool = False
     VLLM_ENABLE_COHERE_API: bool = False
@@ -584,14 +593,24 @@ def get_vllm_port() -> int | None:
 logger = logging.getLogger(__name__)
 
 
+def _use_rust_frontend() -> bool | None:
+    """VLLM_USE_RUST_FRONTEND: True or False when forced, None for "auto"."""
+    value = os.getenv("VLLM_USE_RUST_FRONTEND", "0")
+    if value.strip().lower() == "auto":
+        return None
+    return bool(int(value))
+
+
 def _resolve_rust_cli_path() -> str | None:
     """Resolve the vllm-rs binary path.
 
-    Returns None unless VLLM_USE_RUST_FRONTEND or VLLM_USE_RUST_BENCH is enabled.
-    When enabled, resolves VLLM_RUST_FRONTEND_PATH ("auto" by default)
-    to the actual binary path.
+    Returns None unless VLLM_USE_RUST_FRONTEND (1 or auto) or VLLM_USE_RUST_BENCH
+    is enabled. When enabled, resolves VLLM_RUST_FRONTEND_PATH ("auto" by
+    default) to the actual binary path, or None if discovery finds no binary,
+    rather than an error, since `enable_envs_cache` evaluates it in every
+    process; each consumer that needs the binary reports its absence.
     """
-    use_rust = bool(int(os.environ.get("VLLM_USE_RUST_FRONTEND", "0"))) or bool(
+    use_rust = _use_rust_frontend() is not False or bool(
         int(os.environ.get("VLLM_USE_RUST_BENCH", "0"))
     )
     raw = os.environ.get("VLLM_RUST_FRONTEND_PATH", "auto")
@@ -610,12 +629,7 @@ def _resolve_rust_cli_path() -> str | None:
         candidate = os.path.join(pkg_dir, "vllm-rs")
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
-
-        raise FileNotFoundError(
-            "VLLM_RUST_FRONTEND_PATH=auto but the vllm-rs binary was "
-            f"not found at {candidate}. "
-            "Build with setuptools-rust or set the path explicitly."
-        )
+        return None
     return raw
 
 
@@ -783,6 +797,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_STANDALONE_COMPILE": lambda: (
         os.environ.get("VLLM_USE_STANDALONE_COMPILE", "1") == "1"
     ),
+    # Experimental: set to 1 to warm up only the largest MRV2 CUDA graph
+    # in each capture regime. Defaults to warming up every capture size.
+    "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME": lambda: (
+        os.environ.get("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "0") == "1"
+    ),
     # Experimental: breakable cudagraph does not rely on torch.compile
     "VLLM_USE_BREAKABLE_CUDAGRAPH": lambda: (
         os.environ.get("VLLM_USE_BREAKABLE_CUDAGRAPH", "0") == "1"
@@ -851,6 +870,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "S3_ACCESS_KEY_ID": lambda: os.environ.get("S3_ACCESS_KEY_ID", None),
     "S3_SECRET_ACCESS_KEY": lambda: os.environ.get("S3_SECRET_ACCESS_KEY", None),
     "S3_ENDPOINT_URL": lambda: os.environ.get("S3_ENDPOINT_URL", None),
+    # Azure Blob connection string. Takes precedence over account-based settings.
+    "AZURE_STORAGE_CONNECTION_STRING": lambda: os.getenv(
+        "AZURE_STORAGE_CONNECTION_STRING"
+    ),
+    # Azure Blob storage account name, used when there is no connection string.
+    "AZURE_STORAGE_ACCOUNT_NAME": lambda: os.getenv("AZURE_STORAGE_ACCOUNT_NAME"),
+    # Azure Blob endpoint suffix for the storage account.
+    "AZURE_STORAGE_ENDPOINT_SUFFIX": lambda: os.getenv(
+        "AZURE_STORAGE_ENDPOINT_SUFFIX", "blob.core.windows.net"
+    ),
+    # Azure Blob SAS token, preferred over the account key when set.
+    "AZURE_STORAGE_SAS_TOKEN": lambda: os.getenv("AZURE_STORAGE_SAS_TOKEN"),
+    # Azure Blob account key. Falls back to DefaultAzureCredential when unset
+    # and no SAS token is provided.
+    "AZURE_STORAGE_ACCOUNT_KEY": lambda: os.getenv("AZURE_STORAGE_ACCOUNT_KEY"),
     # Usage stats collection
     "VLLM_USAGE_STATS_SERVER": lambda: os.environ.get(
         "VLLM_USAGE_STATS_SERVER", "https://stats.vllm.ai"
@@ -994,7 +1028,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_MEDIA_CACHE_TTL_HOURS", "24")
     ),
     # Maximum number of retries for fetching media (images, audio, video)
-    # from URLs. Each retry quadruples the timeout. Default is 3.
+    # from URLs. Each retry quadruples the timeout. Default is 3. If the
+    # last attempt still fails, the request fails with HTTP 422.
     "VLLM_MEDIA_FETCH_MAX_RETRIES": lambda: int(
         os.getenv("VLLM_MEDIA_FETCH_MAX_RETRIES", "3")
     ),
@@ -1257,7 +1292,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so that vLLM can verify if p2p is actually working.
     # See https://github.com/vllm-project/vllm/blob/a9b15c606fea67a072416ea0ea115261a2756058/vllm/distributed/device_communicators/custom_all_reduce_utils.py#L101-L108 for details. # noqa
     "VLLM_SKIP_P2P_CHECK": lambda: os.getenv("VLLM_SKIP_P2P_CHECK", "1") == "1",
-    # How a PP stage sends its intermediate tensors to the next stage.
+    # How a PP stage sends its intermediate tensors to the next stage (with CUDA
+    # copy engines, also the last stage's sampled and draft tokens to the other
+    # stages).
     # "copy_engine" uses copy engines instead of NCCL kernels: CUDA copy engines
     # over NVLink, or SDMA engines over xGMI on ROCm gfx950. It needs each PP
     # chain's GPUs directly connected: on one node, or with CUDA across nodes in
@@ -1506,6 +1543,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Custom quick allreduce kernel for MI3* cards
     # Choice of quantization level: FP, INT8, INT6, INT4, INT3 or NONE
+    # On PCIe-only TP4/TP8 groups, INT6 selects AITER's lossy FlyDSL ring with
+    # INT6 reduce-scatter/all-gather codecs. INT4 selects the ring with AITER's
+    # default codec pair (INT6 reduce-scatter and INT4 all-gather). Only
+    # contiguous, 16-byte-aligned eager BF16 all-reduces of
+    # VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB (default 4 MiB) or more use it.
+    # Smaller payloads and graph capture use the other backends.
     # Recommended for large models to get allreduce
     "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION": env_with_choices(
         "VLLM_ROCM_QUICK_REDUCE_QUANTIZATION",
@@ -1532,7 +1575,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Custom quick allreduce kernel for MI3* cards.
     # Controls the minimum allowed number of data bytes(MB) required to use
     # custom quick allreduce communication.
-    # If unset, use the built-in threshold table.
+    # If unset, HIP QuickReduce uses its built-in threshold table and the
+    # FlyDSL PCIe route uses 4 MiB.
     "VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB": lambda: maybe_convert_int(
         os.environ.get("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", None)
     ),
@@ -1550,6 +1594,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_PARALLEL_INDEX_TOPK": lambda: (
         os.getenv("VLLM_ROCM_PARALLEL_INDEX_TOPK", "0") == "1"
     ),
+    # FP8 ViT attention on ROCm with the AITER backend
+    # (--mm-encoder-attn-dtype fp8). 128 zero-pads Q/K/V head_dims below 128
+    # to 128 and runs AITER's asm FP8 head_dim-128 kernel instead of its CK-tile
+    # kernel (validated on gfx950 with head_dim 80 only; gfx942 is unmeasured).
+    # 16 (default; empty or 0 also mean 16) pads only to a multiple of 16.
+    # Other values are rejected.
+    # Opt-in: it only pays off for large images (break-even about 5k patches
+    # per single-image pass; 768x1024 is 0.86x vs BF16 on MI350X, 2048x1600
+    # 1.72x). Remove it once AITER has a native head_dim-80 asm FP8 kernel.
+    "VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM": lambda: (
+        int(
+            env_with_choices(
+                "VLLM_ROCM_VIT_FP8_PAD_HEAD_DIM", "16", ["", "0", "16", "128"]
+            )()
+            or 16
+        )
+        or 16
+    ),
     # If set, enable multiprocessing in LLM for the V1 code path.
     "VLLM_ENABLE_V1_MULTIPROCESSING": lambda: bool(
         int(os.getenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1"))
@@ -1561,16 +1623,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),
-    # If set, use the Rust frontend binary instead of the Python API server
-    # process(es).
-    "VLLM_USE_RUST_FRONTEND": lambda: bool(
-        int(os.getenv("VLLM_USE_RUST_FRONTEND", "0"))
-    ),
+    # Which frontend `vllm serve` runs: "1" the Rust frontend binary, "0" the
+    # Python API server process(es), and "auto" the Rust frontend when it can
+    # serve the configuration and the Python frontend otherwise, with the choice
+    # and its reason logged.
+    "VLLM_USE_RUST_FRONTEND": _use_rust_frontend,
     # If set, use the packaged Rust client for `vllm bench serve`.
     "VLLM_USE_RUST_BENCH": lambda: bool(int(os.getenv("VLLM_USE_RUST_BENCH", "0"))),
     # Path to the vllm-rs binary. Defaults to "auto" which discovers the
-    # binary installed with the vllm package. Used when VLLM_USE_RUST_FRONTEND=1
-    # or VLLM_USE_RUST_BENCH=1.
+    # binary installed with the vllm package. Used when VLLM_USE_RUST_FRONTEND is
+    # 1 or auto, or VLLM_USE_RUST_BENCH=1.
     "VLLM_RUST_FRONTEND_PATH": lambda: _resolve_rust_cli_path(),
     # If set, vllm will run in development mode, which will enable
     # some additional endpoints for developing and debugging,
@@ -1748,6 +1810,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Under DP, TRT-LLM block-FP8/MXFP8 monolithic MoE then takes vLLM's
     # routing instead of routing from logits; 0 restores the kernel's routing.
     "VLLM_MOE_SKIP_PADDING": lambda: bool(int(os.getenv("VLLM_MOE_SKIP_PADDING", "1"))),
+    # DeepSeek-V4.1 on ROCm with the AITER MegaMoE experts: a directory to write
+    # each DP rank's routed-expert load into (`expert_counts_dp<rank>.npz`,
+    # rewritten every 60 s and at exit), the input of the expert placement
+    # planner `python -m vllm.models.deepseek_v41.amd.expert_placement_plan`.
+    # Empty: nothing is counted.
+    "VLLM_DSV41_EXPERT_COUNTS": lambda: os.getenv("VLLM_DSV41_EXPERT_COUNTS", ""),
     # Step5 SP dense/shared MLPs: opt into TP-sharded weights with AG/RS
     # instead of replicated weights and local-token computation.
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT": lambda: bool(
@@ -1765,6 +1833,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT", "0"))
     ),
+    # Kimi K3 hybrid decode (TP attention + sequence-parallel MegaMoE layers with a
+    # replicated shared expert): run each MoE layer through the DEP MoE schedule
+    # (EpMoeLayer) up to its FRONT_MAX tokens per rank.
+    "VLLM_KIMI_K3_HYBRID_EP_MOE": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_HYBRID_EP_MOE", "0"))
+    ),
+    # Kimi K3 specialized decode: the opt-in options for low-latency TP8 x DCP8
+    # verify steps (DSpark k = 4, one to eight requests): the tensor-core sparse
+    # decode, the DCP8 value spread, top-k digits and local split, the scorer
+    # prefetch, 40-row query tiles, KdaSplitB and four-CTA KDA clusters, the o_proj
+    # options and the TP8 x DCP8 target-logits HeadGather. Some change the
+    # reduction order. Validated on GB300 only.
+    "VLLM_KIMI_K3_LOW_LATENCY_DECODE": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_LOW_LATENCY_DECODE", "0"))
+    ),
     # Kimi K3 only, and unrelated to the MoE flags above. Tap the pre-norm
     # AttnRes mixture, rather than the post-mixture sum, as the auxiliary
     # hidden state handed to a DFlash drafter. This changes the numerics the
@@ -1777,8 +1860,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_GEMM_AR": lambda: bool(int(os.getenv("VLLM_KIMI_K3_GEMM_AR", "1"))),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
-    # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``). All TP
-    # ranks must belong to one NVLink domain.
+    # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``, Ergo
+    # attention ``wo``). All TP ranks must belong to one NVLink domain.
     "VLLM_ENABLE_GEMM_RS": lambda: bool(int(os.getenv("VLLM_ENABLE_GEMM_RS", "0"))),
     # Allow use of FlashInfer FP8 block-scale GEMM for linear layers.
     # This uses TensorRT-LLM kernels and requires SM90+ (Hopper).
@@ -2063,8 +2146,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_CUDAGRAPH_GC": lambda: bool(
         int(os.getenv("VLLM_ENABLE_CUDAGRAPH_GC", "0"))
     ),
-    # Used to force set up loopback IP
-    "VLLM_LOOPBACK_IP": lambda: os.getenv("VLLM_LOOPBACK_IP", ""),
     # Used to set the process name prefix for vLLM processes.
     # This is useful for debugging and monitoring purposes.
     # The default value is "VLLM".
@@ -2534,10 +2615,15 @@ def compile_factors() -> dict[str, object]:
         "MAX_JOBS",
         "VLLM_PP_TRANSPORT",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
+        # Capture warmup frequency does not change the compiled model.
+        "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",
         "VLLM_RINGBUFFER_WARNING_INTERVAL",
         "VLLM_DEBUG_DUMP_PATH",
+        # Expert-load dump directory; the counting runs in eager or CUDA graph
+        # regions only (DeepSeek-V4.1 on ROCm is not torch.compiled).
+        "VLLM_DSV41_EXPERT_COUNTS",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
         # Runtime memory-plan persistence; does not affect compiled graphs.
@@ -2564,6 +2650,12 @@ def compile_factors() -> dict[str, object]:
         "S3_ACCESS_KEY_ID",
         "S3_SECRET_ACCESS_KEY",
         "S3_ENDPOINT_URL",
+        # Azure Blob connection settings and credentials are frontend-only.
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "AZURE_STORAGE_ACCOUNT_NAME",
+        "AZURE_STORAGE_ENDPOINT_SUFFIX",
+        "AZURE_STORAGE_SAS_TOKEN",
+        "AZURE_STORAGE_ACCOUNT_KEY",
         # Credential; never affects compiled artifacts and must not be
         # persisted in cache_key_factors.json.
         "VLLM_API_KEY",

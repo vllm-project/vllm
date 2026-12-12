@@ -243,7 +243,6 @@ class RoutedExperts(PluggableLayer):
         if loader is not None and loader.stages_shared_experts:
             loader.create_staging(self, params_dtype, weight_loader=self.weight_loader)
 
-        self.lora_base_layer_prefix = ""
         self._flag_padding_for_reload()
 
     def _flag_padding_for_reload(self) -> None:
@@ -1041,20 +1040,30 @@ class RoutedExperts(PluggableLayer):
         source_method = getattr(quant_method, "requantization_source", None)
 
         for expert_name, loaded_weight in weights:
-            qual_name = f"{self.layer_name}.{expert_name}"
+            # checkpoint names do not depend on LoRA wrapping; accept PEFT's too
+            qual_name = f"{self.layer_name}.{expert_name.replace('.base_layer.', '.')}"
+            has_single_experts_component = qual_name.count("experts.") == 1
             expert_key = qual_name.partition("experts.")[2].partition(".")[0]
             named_expert = (
                 mapping_by_expert.get(expert_key)
-                if qual_name.count("experts.") == 1
+                if has_single_experts_component
                 else None
+            )
+            # Checkpoint tensors may stack every expert under the module
+            # name without a per-expert index (``experts.gate_up_proj...``);
+            # they carry all experts in one tensor whatever their rank.
+            is_module_fused = has_single_experts_component and not (
+                expert_key.isdecimal()
             )
             # Encoded per-expert [N, K / block_size, bytes_per_block] weights
             # have the same rank as fused [E, N, K] weights. An explicit expert
             # name identifies the per-expert layout without treating N as E.
-            is_fused = loaded_weight.dim() == 3 and named_expert is None
+            is_fused = named_expert is None and (
+                loaded_weight.dim() == 3 or is_module_fused
+            )
             # Fused tensors and ambiguous names keep the full mapping.
             candidates = expert_mapping
-            if not is_fused and qual_name.count("experts.") == 1:
+            if not is_fused and has_single_experts_component:
                 candidates = named_expert or expert_mapping
 
             matched = False
@@ -1081,6 +1090,14 @@ class RoutedExperts(PluggableLayer):
                     and not _uses_global_input_scale(source_method, weight_name)
                 ):
                     continue
+                # Stacked MoNE checkpoints use gate_up_proj.weight_packed.
+                # Mapping gate_up_proj to w13_weight leaves an extra "weight.":
+                # w13_weight.weight_packed must become w13_weight_packed.
+                # Fused biases still require the model's weight mapper.
+                if not weight_name.endswith(".bias"):
+                    weight_name = weight_name.replace(".w13_weight.", ".w13_").replace(
+                        ".w2_weight.", ".w2_"
+                    )
                 param_name = weight_name.removeprefix(f"{self.layer_name}.")
                 if self.shared_expert_online_loader is not None:
                     param_name = self.shared_expert_online_loader.redirect_param_name(
@@ -1129,6 +1146,16 @@ class RoutedExperts(PluggableLayer):
 
                 # Unified loading logic for fused and non-fused experts
                 loaded_experts = experts_shard.unbind()
+                if is_fused:
+                    # Redundant physical experts replicate their logical one.
+                    physical_to_logical = (
+                        EplbState.build_initial_global_physical_to_logical_map(
+                            len(loaded_experts),
+                            self.moe_config.num_experts
+                            - self.moe_config.num_logical_experts,
+                        )
+                    )
+                    loaded_experts = [loaded_experts[i] for i in physical_to_logical]
                 for expert_id, loaded_expert in enumerate(loaded_experts, start=start):
                     success = param.weight_loader(
                         param=param,
@@ -1165,7 +1192,6 @@ class RoutedExperts(PluggableLayer):
             num_experts=moe_config.num_logical_experts + num_fused_shared_experts,
             num_redundant_experts=num_redundant_experts,
             routed_experts_prefix="",
-            lora_base_layer_prefix=self.lora_base_layer_prefix,
             include_fused=include_fused,
             is_gated=moe_config.is_act_and_mul,
         )
@@ -1184,8 +1210,8 @@ class RoutedExperts(PluggableLayer):
         scanning `model`'s parameters.
 
         Legacy entry point for models that still hand-roll `load_weights`; the
-        `RoutedExperts` weight loader uses `get_expert_mapping` /
-        `build_expert_params_mapping` instead (which take the prefix directly).
+        `RoutedExperts` weight loader uses `get_expert_mapping` instead, which
+        matches plain checkpoint names whatever the LoRA wrapping.
         See `build_expert_params_mapping` for the returned tuple format.
         """
         has_base_layer = any(".base_layer." in n for n, _ in model.named_parameters())
@@ -1237,11 +1263,7 @@ class RoutedExperts(PluggableLayer):
             lora_base_layer_prefix: LoRA `base_layer.` prefix for the
                 `weight_name` (checkpoint) side
             lora_base_layer_prefix_on_param_name: same, for the `param_name`
-                side. Independent because `get_expert_mapping` resolves
-                `param_name` via `getattr` against this layer's bare
-                `w13_weight`/`w2_weight` (no prefix), while
-                `make_expert_params_mapping` indexes the model-wide
-                `params_dict` (prefix included).
+                side (`make_expert_params_mapping` indexes live names)
             include_fused: Prepend the fused pre-fused-checkpoint entries
             is_gated: Whether w13 holds gate and up (gated activation) or a
                 single up projection. Selects the fused checkpoint layout.

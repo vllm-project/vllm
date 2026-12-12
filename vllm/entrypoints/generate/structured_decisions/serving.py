@@ -78,7 +78,6 @@ class ServingStructuredDecisions(BaseServingDecisions):
             error := renderer.validate_chat_template(
                 request_chat_template=None,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=renderer.trust_request_chat_template,
             )
         ) is not None:
             return error
@@ -90,6 +89,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
         request_id = f"decision-{base_id}"
         try:
             questions = parse_questions(request, self.limits)
+            read_kwargs = self._read_kwargs(request.read_kwargs)
             media = self._media(request)
             lora_request = self._maybe_get_adapters(request)  # type: ignore[arg-type]
             joint = self._admit(questions, request.joint)
@@ -98,11 +98,13 @@ class ServingStructuredDecisions(BaseServingDecisions):
                 if raw_request is None
                 else await self._get_trace_headers(raw_request.headers)
             )
+            state = self.strategy.render_state(request.state)
+            self._log_inputs(request_id, state, None, lora_request)
             read_fn = self.strategy.read_joint if joint else self.strategy.read
             reads = await read_fn(
                 questions,
                 request.instructions,
-                self.strategy.render_state(request.state),
+                state,
                 request_id=request_id,
                 chat_template_kwargs=request.chat_template_kwargs,
                 lora_request=lora_request,
@@ -110,6 +112,8 @@ class ServingStructuredDecisions(BaseServingDecisions):
                 cache_salt=request.cache_salt,
                 trace_headers=trace_headers,
                 media=media,
+                data_parallel_rank=self._get_data_parallel_rank(raw_request),
+                **read_kwargs,
             )
         except StructuredDecisionError as e:
             return self.create_error_response(e)

@@ -56,19 +56,44 @@ steps:
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
+  amd_run_all_exclude_patterns:
+  - csrc/
   source_file_dependencies:
   - docker/Dockerfile.rocm_base
   - vllm/models/deepseek_v41/amd/
   - vllm/models/deepseek_v41/nvidia/model_state.py
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
+  - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
+  - csrc/attention/dsa/topk/top_k_per_row.cu
+  - csrc/layernorm_kernels.cu
+  - csrc/moe/topk_softplus_sqrt.cu
+  - csrc/moe/topk_softplus_sqrt_f32_int32.cu
+  - csrc/moe/topk_softplus_sqrt_kernels.cuh
+  - csrc/rocm/skinny_gemms_wvsplitk.cu
+  - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+  - csrc/rocm/skinny_gemms.cuh
+  - csrc/core/
+  - csrc/cub_helpers.h
+  - csrc/dispatch_utils.h
+  - csrc/quantization/vectorization.cuh
+  - csrc/quantization/vectorization_utils.cuh
+  - csrc/torch_utils.h
+  - csrc/type_convert.cuh
+  - csrc/cuda_view.cu
   commands:
-  # only the TP8 cases; the 4-GPU step above runs TP2/TP4 (TP8 skips there)
-  - pytest -v -s "tests/models/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8]"
+  # only the TP8 cases; the 4-GPU step above runs TP2/TP4 (TP8 skips there).
+  # The 8-row cases also run the merged K2+K1 check.
   - >-
     pytest -v -s
-    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[8-8]"
-    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[8-28]"
+    "tests/models/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_ds_mla]"
+    "tests/models/test_dsv41_mono_numerics.py::test_mono_decode_layer_matches_vllm[8-fp8_e4m3]"
+  - >-
+    pytest -v -s
+    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[auto-8-8]"
+    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[auto-8-28]"
+    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[fp8_e4m3-8-8]"
+    "tests/models/test_dsv41_mono_layers.py::test_mono_decode_matches_the_model[fp8_e4m3-8-28]"
 
 - label: ':amd: (MI300) DeepSeek-V4.1 gfx942 Mono Decode Layers'
   key: dsv41-mono-decode-layers-gfx942-amd
@@ -86,6 +111,8 @@ steps:
   - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
+  - tests/kernels/models/amd/dsv41_largestep_reference.py
+  - tests/models/common/specialized_decode/reference.py
   commands:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
@@ -116,6 +143,8 @@ steps:
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py
   - tests/models/common/specialized_decode/reference.py
+  - tests/kernels/models/amd/test_dsv41_largestep_moe.py
+  - tests/kernels/models/amd/dsv41_largestep_reference.py
   - tests/models/common/specialized_decode/bounds.py
   commands:
   - >-
@@ -128,6 +157,52 @@ steps:
     tests/kernels/models/amd/test_dsv41_gfx942_draft_lm_head.py
     tests/kernels/models/amd/test_dsv41_mono_gfx942.py
     tests/models/deepseek_v41/amd/mono/test_primitives.py
+    tests/kernels/models/amd/test_dsv41_largestep_moe.py
+
+# The Triton ops of the step above that also run on gfx950: swa_decode_meta
+# builds every DSv41 decode's SWA metadata there, and fused_markov has its own
+# gfx950 row limit. Plus the CDNA4-only fused MXFP8 producers.
+- label: ':amd: (MI355) DeepSeek-V4.1 Decode Kernels'
+  key: dsv41-decode-kernels-mi355-amd
+  automatic_shard: true
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  optional: true
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - docker/Dockerfile.rocm_base
+  - vllm/_aiter_ops.py
+  - vllm/models/deepseek_v41/amd/ops/__init__.py
+  - vllm/models/deepseek_v41/amd/ops/swa_decode_meta.py
+  - vllm/models/deepseek_v41/amd/ops/topk_pack.py
+  - vllm/models/deepseek_v41/amd/ops/fused_markov.py
+  - vllm/models/deepseek_v41/amd/rocm.py
+  - vllm/models/deepseek_v41/amd/mhc.py
+  - vllm/models/deepseek_v4/amd/silu_and_mul_mxfp8.py
+  - vllm/models/deepseek_v4/amd/model.py
+  - vllm/model_executor/layers/mhc.py
+  - vllm/model_executor/layers/activation.py
+  - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
+  - vllm/v1/attention/backends/mla/sparse_swa.py
+  - vllm/v1/attention/backends/mla/compressor_utils.py
+  - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+  - vllm/v1/worker/gpu/spec_decode/dspark/
+  - vllm/v1/worker/gpu/spec_decode/draft_logits.py
+  - tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py
+  - tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py
+  - tests/kernels/models/amd/test_dsv41_mxfp8_input_fusion.py
+  commands:
+  # topk_pack.pack runs only on gfx942, so its full sweep stays on MI300.
+  - >-
+    pytest -v -s
+    tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py
+    tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py
+    tests/kernels/models/amd/test_dsv41_mxfp8_input_fusion.py
+    -k "not test_topk_pack_matches_vllm"
 
 - label: ':amd: (MI355) DeepSeek-V4-Pro Mono Decode Numerics'
   key: dsv4-mono-decode-numerics-amd
@@ -139,11 +214,33 @@ steps:
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
+  amd_run_all_exclude_patterns:
+  - csrc/
   source_file_dependencies:
   - docker/Dockerfile.rocm_base
   - vllm/models/deepseek_v4/amd/
   - tests/models/test_dsv4_mono_numerics.py
   - tests/models/test_dsv4_mono_layers.py
+  - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
+  - csrc/attention/dsa/topk/top_k_per_row.cu
+  - csrc/layernorm_kernels.cu
+  - csrc/moe/topk_softplus_sqrt.cu
+  - csrc/moe/topk_softplus_sqrt_f32_int32.cu
+  - csrc/moe/topk_softplus_sqrt_kernels.cuh
+  - csrc/rocm/skinny_gemms_wvsplitk.cu
+  - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+  - csrc/rocm/skinny_gemms.cuh
+  - csrc/activation_kernels.cu
+  - csrc/core/
+  - csrc/cub_helpers.h
+  - csrc/dispatch_utils.h
+  - csrc/quantization/vectorization.cuh
+  - csrc/quantization/vectorization_utils.cuh
+  - csrc/torch_utils.h
+  - csrc/type_convert.cuh
+  - csrc/async_util.cuh
+  - csrc/cuda_vec_utils.cuh
+  - csrc/cuda_view.cu
   commands:
   - pytest -v -s tests/models/test_dsv4_mono_numerics.py
   - pytest -v -s tests/models/test_dsv4_mono_layers.py
@@ -155,7 +252,7 @@ steps:
   timeout_in_minutes: 45
   device: mi355_4
   num_devices: 4
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
   source_file_dependencies:
@@ -169,11 +266,11 @@ steps:
   # counts it as covered, so nothing warns. Adding a file here is deliberate.
   - >-
     pytest -v -s
-    models/minimax_m3/amd_specialized_decode/test_ops.py
-    models/minimax_m3/amd_specialized_decode/test_model.py
-    models/minimax_m3/amd_specialized_decode/test_runtime.py
-  - pytest -v -s models/minimax_m3/test_mono_host.py
-  - pytest -v -s models/minimax_m3/test_dspark_drafter.py
+    tests/models/minimax_m3/amd_specialized_decode/test_ops.py
+    tests/models/minimax_m3/amd_specialized_decode/test_model.py
+    tests/models/minimax_m3/amd_specialized_decode/test_runtime.py
+  - pytest -v -s tests/models/minimax_m3/test_mono_host.py
+  - pytest -v -s tests/models/minimax_m3/test_dspark_drafter.py
 
 - label: ':amd: (MI355) Kimi-K3 Specialized Decode'
   key: kimi-k3-specialized-decode-amd
@@ -185,9 +282,37 @@ steps:
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
+  amd_run_all_exclude_patterns:
+  - csrc/
   source_file_dependencies:
   - vllm/models/kimi_k3/amd/
   - tests/models/kimi_k3/amd_specialized_decode/
+  - csrc/kimi_k3/
+  - csrc/fused_kimi_k3_mla_key_concat_kv_cache_kernel.cu
+  - csrc/attention/dsa/topk/top_k_per_row.cu
+  - csrc/attention/merge_attn_states.cu
+  - csrc/cache_kernels.cu
+  - csrc/layernorm_kernels.cu
+  - csrc/pos_encoding_kernels.cu
+  - csrc/rocm/skinny_gemms_wvsplitk.cu
+  - csrc/rocm/skinny_gemms_wvsplitkrc.cu
+  - csrc/rocm/skinny_gemms.cuh
+  - csrc/core/
+  - csrc/cub_helpers.h
+  - csrc/dispatch_utils.h
+  - csrc/quantization/vectorization.cuh
+  - csrc/quantization/vectorization_utils.cuh
+  - csrc/torch_utils.h
+  - csrc/type_convert.cuh
+  - csrc/concat_mla_q.cuh
+  - csrc/cuda_vec_utils.cuh
+  - csrc/quantization/utils.cuh
+  - csrc/quantization/w8a8/fp8/common.cuh
+  - csrc/quantization/w8a8/fp8/amd/quant_utils.cuh
+  - csrc/cuda_view.cu
+  - csrc/custom_all_reduce.cu
+  - csrc/custom_all_reduce.cuh
+  - csrc/custom_collective_common.cuh
   commands:
   # Named one by one, not as a directory: a directory selection silently adopts
   # every new file into this blocking 8-GPU step, and check_test_tethering.py
@@ -197,3 +322,25 @@ steps:
     tests/models/kimi_k3/amd_specialized_decode/test_numerics.py
     tests/models/kimi_k3/amd_specialized_decode/test_runtime.py
     tests/models/kimi_k3/amd_specialized_decode/test_engine_fault.py
+
+# A launch keeps one workgroup on each of the 256 CUs, so this needs a whole GPU.
+- label: ':amd: (MI355) Qwen4 Exp Specialized Decode'
+  key: qwen4-exp-specialized-decode-amd
+  automatic_shard: true
+  dind: false
+  device: mi355_1
+  num_devices: 1
+  optional: true
+  timeout_in_minutes: 40
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/
+  - tests/models/qwen4_exp/amd_specialized_decode/
+  commands:
+  - >-
+    pytest -v -s
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_forward_dispatch.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_gdn.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_full.py

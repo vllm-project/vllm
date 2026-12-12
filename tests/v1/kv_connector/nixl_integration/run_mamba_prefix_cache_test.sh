@@ -22,6 +22,8 @@ fi
 
 if [[ "$GPU_PLATFORM" == "xpu" ]]; then
   GPU_DEVICE_VAR="ZE_AFFINITY_MASK"
+  # Per-instance ZE_AFFINITY_MASK is incompatible with ze_ipc (see nixl_connector_usage.md).
+  export UCX_TLS="${UCX_TLS:-^ze_ipc}"
   ATTENTION_BACKEND=${ATTENTION_BACKEND:-FLASH_ATTN}
   # GPU IDs index into the CI-assigned mask so we stay on allocated devices.
   if [[ -n "${ZE_AFFINITY_MASK:-}" ]]; then

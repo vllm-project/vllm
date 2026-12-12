@@ -14,7 +14,6 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
@@ -32,7 +31,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
-from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
+from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
@@ -44,9 +43,35 @@ class DFlashSpeculator(DraftModelSpeculator):
         parallel_config = vllm_config.parallel_config
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
+        speculator_config = speculative_config.speculator_config
+        assert isinstance(speculator_config, DFlashSpeculatorConfig)
+        self._replicated_pcp_draft = (
+            parallel_config.prefill_context_parallel_size > 1
+            and speculator_config.base_method == "dflash"
+            and speculator_config.pcp_unsupported_reason(parallel_config) is None
+        )
+        if (
+            self._replicated_pcp_draft
+            and parallel_config.enable_eplb
+            and parallel_config.tensor_parallel_size == 1
+            and parallel_config.data_parallel_size == 1
+        ):
+            draft_uses_eplb = (
+                speculative_config.draft_enable_eplb
+                and speculator_config.supports_draft_eplb(
+                    speculative_config.draft_model_config
+                )
+            )
+            if not draft_uses_eplb:
+                # Apply draft-only settings before validating PCP=1.
+                draft_speculative_config = copy.copy(speculative_config)
+                draft_speculative_config.draft_enable_eplb = False
+                vllm_config = draft_speculative_config.apply_draft_eplb_overrides(
+                    vllm_config
+                )
         vllm_config = copy.copy(vllm_config)
         vllm_config.parallel_config = replace(
-            parallel_config,
+            vllm_config.parallel_config,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=speculative_config.draft_decode_context_parallel_size,
         )
@@ -66,8 +91,6 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         # Fill-in: bonus + N mask queries; anchor-first: N queries, the anchor
         # predicting the first draft token. See _prepare_dflash_inputs_kernel.
-        speculator_config = speculative_config.speculator_config
-        assert isinstance(speculator_config, DFlashSpeculatorConfig)
         self.sample_from_anchor = speculator_config.sample_from_anchor
         self.num_query_per_req = speculator_config.num_query_tokens
 
@@ -96,6 +119,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             aux_layers
             and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and not self.context_kv_only
+            and not self._replicated_pcp_draft
         ):
             self._aux_staging = torch.zeros(
                 self._num_graph_context_tokens(self.max_num_reqs),
@@ -141,6 +165,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         wants_full = (
             cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
             and not self.context_kv_only
+            and not self._replicated_pcp_draft
         )
         supports_full = (
             self.attn_cg_support.min_cg_support.value
@@ -304,20 +329,6 @@ class DFlashSpeculator(DraftModelSpeculator):
             kernel_block_sizes,
         )
 
-        # FlashAttention's AOT split schedule is wrong for a windowed drafter,
-        # and `_get_sliding_window_configs` leaves it on or off depending on
-        # whether the target also runs FlashAttention. Decide it here instead.
-        for groups in self.attn_groups:
-            for group in groups_with_metadata_builders(groups):
-                builder = group.get_metadata_builder()
-                kv_group = kv_cache_config.kv_cache_groups[group.kv_cache_group_id]
-                if getattr(builder, "aot_schedule", False) and issubclass(
-                    kv_group.manager_cls, SlidingWindowManager
-                ):
-                    # `aot_schedule` belongs to FlashAttention's builder, not
-                    # to the base class this loop is typed against.
-                    builder.aot_schedule = False  # type: ignore[attr-defined]
-
         self.draft_kv_cache_group_ids = [
             gid for gid, g in enumerate(self.attn_groups) if g
         ]
@@ -475,8 +486,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         inside the FULL graph, so it must not sync with the host."""
 
     def supports_batch_sharded_draft_logits(self) -> bool:
-        # Every draft logits write goes through sample_draft.
-        return True
+        # PCP draft synchronization indexes logits by request slot.
+        return not self._replicated_pcp_draft
 
     @torch.inference_mode()
     def propose(
@@ -552,10 +563,14 @@ class DFlashSpeculator(DraftModelSpeculator):
             )
             return self.draft_tokens[:num_reqs]
 
-        if self.pcp_manager is not None and not dummy_run:
-            self.block_tables.gather_block_tables(
-                input_batch.idx_mapping, num_reqs_padded=num_reqs
-            )
+        if self.pcp_manager is not None:
+            if not dummy_run:
+                self.block_tables.gather_block_tables(
+                    input_batch.idx_mapping, num_reqs_padded=num_reqs
+                )
+            elif self._replicated_pcp_draft:
+                # The target's dummy run only initializes PCP-local tables.
+                self.block_tables.get_dummy_block_tables(num_reqs)
 
         # The query slot mapping is written into the shared BlockTables slot_mappings.
         # That buffer's address is what the captured CUDA graph reads from at replay.
@@ -906,7 +921,9 @@ def _prepare_dflash_inputs_kernel(
     ).to(tl.int64)
     # A null block is never a writable cache slot. This can occur when a
     # sliding-window block table contains evicted/global padding entries.
-    q_resident = is_query & (q_block_id != 0)
+    # Neither is a position past the context limit: its clamped block lookup
+    # would land on the slot of an earlier position.
+    q_resident = is_query & (q_block_id != 0) & (query_pos < max_model_len)
     local_q_slot = cp_local_slot(
         query_pos,
         q_block_id,
@@ -952,9 +969,10 @@ def _prepare_dflash_inputs_kernel(
             tl.minimum(last_valid_pos + 1 + num_query_per_req, max_model_len),
         )
         # Copy sampling state.
+        draft_temp = tl.load(temperature_ptr + req_state_idx)
         tl.store(
             out_temperature_ptr + req_state_idx,
-            tl.load(temperature_ptr + req_state_idx),
+            draft_temp,
         )
         tl.store(out_seeds_ptr + req_state_idx, tl.load(seeds_ptr + req_state_idx))
 

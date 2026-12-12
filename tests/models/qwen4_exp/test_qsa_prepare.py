@@ -14,6 +14,7 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa import (
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
 )
+from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import qsa_store_nvfp4_cache
 from vllm.models.qwen4_exp.nvidia.ops.qsa_prepare import qsa_prepare
 from vllm.models.qwen4_exp.nvidia.qsa_indexer import apply_qsa_rope
 from vllm.platforms import current_platform
@@ -60,15 +61,17 @@ def assert_fp8_within_one_ulp(actual: torch.Tensor, expected: torch.Tensor) -> N
     assert bool(((code_diff <= 1) | (abs_diff <= 2**-8)).all())
 
 
-def _make_main_inputs(num_tokens: int, fp8_cache: bool) -> dict:
+def _make_main_inputs(
+    num_tokens: int, fp8_cache: bool, nvfp4_cache: bool = False
+) -> dict:
     """Random main-attention arguments with a paged cache in vLLM's layout."""
     num_blocks = num_tokens // MAIN_PAGE + 2
     cache = torch.zeros(
         num_blocks,
         MAIN_HK,
         MAIN_PAGE,
-        2 * MAIN_D,
-        dtype=torch.uint8 if fp8_cache else torch.bfloat16,
+        2 * (MAIN_D // 2 + MAIN_D // 16) if nvfp4_cache else 2 * MAIN_D,
+        dtype=torch.uint8 if fp8_cache or nvfp4_cache else torch.bfloat16,
         device="cuda",
     ).transpose(1, 2)
     slots = torch.randperm(num_blocks * MAIN_PAGE, device="cuda")[:num_tokens]
@@ -85,15 +88,18 @@ def _make_main_inputs(num_tokens: int, fp8_cache: bool) -> dict:
         main_q_norm_weight=norm_weights[0],
         main_k_norm_weight=norm_weights[1],
         main_eps=EPS,
-        main_kv_cache=cache.view(torch.float8_e4m3fn) if fp8_cache else cache,
+        main_kv_cache=(
+            cache.view(torch.float8_e4m3fn) if fp8_cache and not nvfp4_cache else cache
+        ),
         main_slot_mapping=slots,
         main_k_scale=0.5,
         main_v_scale=2.0,
+        main_nvfp4=nvfp4_cache,
     )
 
 
 def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
-    """Compare with fused_qk_rmsnorm_rope_gate + reshape_and_cache_flash; with
+    """Compare with standalone QK norm/RoPE and the matching cache writer; with
     an FP8 cache, Q is FP8 too, as in the layer."""
     from vllm._custom_ops import reshape_and_cache_flash
     from vllm.model_executor.layers.fused_qk_norm_rope import (
@@ -121,19 +127,29 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
     kv_cache = main["main_kv_cache"]
     fp8_cache = kv_cache.dtype == torch.float8_e4m3fn
     cache = torch.zeros_like(kv_cache.view(torch.uint8) if fp8_cache else kv_cache)
-    key_cache, value_cache = cache.split(MAIN_D, dim=-1)
-    reshape_and_cache_flash(
-        k.view(-1, MAIN_HK, MAIN_D),
-        v.view(-1, MAIN_HK, MAIN_D),
-        key_cache,
-        value_cache,
-        main["main_slot_mapping"],
-        "fp8" if fp8_cache else "auto",
-        torch.tensor(main["main_k_scale"], device="cuda"),
-        torch.tensor(main["main_v_scale"], device="cuda"),
-    )
+    if main["main_nvfp4"]:
+        key_cache, value_cache = cache.split(MAIN_D // 2 + MAIN_D // 16, dim=-1)
+        for rows, dst in ((k, key_cache), (v, value_cache)):
+            qsa_store_nvfp4_cache(
+                dst, main["main_slot_mapping"], rows.view(-1, MAIN_HK, MAIN_D)
+            )
+    else:
+        key_cache, value_cache = cache.split(MAIN_D, dim=-1)
+        reshape_and_cache_flash(
+            k.view(-1, MAIN_HK, MAIN_D),
+            v.view(-1, MAIN_HK, MAIN_D),
+            key_cache,
+            value_cache,
+            main["main_slot_mapping"],
+            "fp8" if fp8_cache else "auto",
+            torch.tensor(main["main_k_scale"], device="cuda"),
+            torch.tensor(main["main_v_scale"], device="cuda"),
+        )
     assert torch.equal(gate_out.flatten(1), gate)
-    if fp8_cache:
+    if main["main_nvfp4"]:
+        torch.testing.assert_close(q_out.flatten(1), q, rtol=RTOL, atol=ATOL)
+        torch.testing.assert_close(kv_cache, cache, rtol=0, atol=0)
+    elif fp8_cache:
         assert_fp8_within_one_ulp(q_out.flatten(1), q.to(torch.float8_e4m3fn))
         assert_fp8_within_one_ulp(kv_cache, cache.view(torch.float8_e4m3fn))
     else:
@@ -145,25 +161,46 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
 @pytest.mark.usefixtures("default_vllm_config")
 @pytest.mark.parametrize("indexer_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize(
-    "mrope,is_2d_positions,cache_rope_positions,state_size,seq_lens,query_lens,history_lens",
+    "mrope,is_2d_positions,cache_rope_positions,state_size,seq_lens,query_lens,history_lens,nvfp4_cache",
     [
-        pytest.param(True, True, True, 4, *MIXED_BATCH, id="mrope"),
-        pytest.param(False, False, False, 4, *MIXED_BATCH, id="text"),
-        pytest.param(True, False, True, 8, *MIXED_BATCH, id="mrope-model-1d"),
-        pytest.param(True, True, False, 4, *MIXED_BATCH, id="mrope-no-position-cache"),
+        pytest.param(True, True, True, 4, *MIXED_BATCH, False, id="mrope"),
+        pytest.param(False, False, False, 4, *MIXED_BATCH, False, id="text"),
+        pytest.param(True, False, True, 8, *MIXED_BATCH, False, id="mrope-model-1d"),
+        pytest.param(
+            True, True, False, 4, *MIXED_BATCH, False, id="mrope-no-position-cache"
+        ),
         pytest.param(
             True,
             False,
             False,
             8,
             *MIXED_BATCH,
+            False,
             id="mrope-model-1d-no-position-cache",
         ),
         pytest.param(
-            False, False, True, 4, *MIXED_BATCH, id="text-with-position-cache"
+            False, False, True, 4, *MIXED_BATCH, False, id="text-with-position-cache"
         ),
-        pytest.param(True, True, True, 4, [37], [37], [0], id="fresh"),
-        pytest.param(True, True, True, 4, [4097], [4097], [0], id="tiled"),
+        pytest.param(True, True, True, 4, [37], [37], [0], False, id="fresh"),
+        pytest.param(True, True, True, 4, [4097], [4097], [0], False, id="tiled"),
+        pytest.param(
+            False,
+            False,
+            False,
+            4,
+            *MIXED_BATCH,
+            True,
+            id="text-nvfp4",
+        ),
+        pytest.param(
+            True,
+            True,
+            True,
+            4,
+            *MIXED_BATCH,
+            True,
+            id="mrope-nvfp4",
+        ),
     ],
 )
 def test_qsa_fused_prepare_matches_unfused(
@@ -175,6 +212,7 @@ def test_qsa_fused_prepare_matches_unfused(
     seq_lens,
     query_lens,
     history_lens,
+    nvfp4_cache,
 ) -> None:
     from flashinfer.norm import gemma_rmsnorm
 
@@ -330,7 +368,9 @@ def test_qsa_fused_prepare_matches_unfused(
 
     fused_query = torch.empty(num_tokens, HQ, D, dtype=indexer_dtype, device=device)
     # The main-attention cache follows the recipe's pairing with the indexer.
-    main = _make_main_inputs(num_tokens, indexer_dtype == torch.float8_e4m3fn)
+    main = _make_main_inputs(
+        num_tokens, indexer_dtype == torch.float8_e4m3fn, nvfp4_cache
+    )
     main_q_out, main_gate_out = qsa_prepare(
         projected_qk[:, : HQ * D],
         projected_qk[:, HQ * D :],

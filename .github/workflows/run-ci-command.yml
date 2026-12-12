@@ -19,6 +19,7 @@ jobs:
       github.repository_owner == 'vllm-project' &&
       github.event.issue.pull_request &&
       (startsWith(github.event.comment.body, '/ci') ||
-      startsWith(github.event.comment.body, '/amd-ci'))
+      startsWith(github.event.comment.body, '/amd-ci') ||
+      startsWith(github.event.comment.body, '/intel-ci'))
     uses: vllm-project/vllm/.github/workflows/_reusable-run-ci-command.yml@main
     secrets: inherit

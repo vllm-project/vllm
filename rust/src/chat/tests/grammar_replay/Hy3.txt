@@ -1,6 +1,8 @@
 # auto (from_token_zero)
 sequence
-  tag `` text `</think:opensource>`
+  sequence
+    tokens excluding [`</think:opensource>`]
+    token `</think:opensource>`
   triggered_tags [`<tool_calls:opensource>`]
     tag `<tool_calls:opensource>\n` .. `\n</tool_calls:opensource>`
       tags_with_separator `\n` at_least_one
@@ -47,7 +49,9 @@ sequence
 
 # required (from_token_zero)
 sequence
-  tag `` text `</think:opensource>`
+  sequence
+    tokens excluding [`</think:opensource>`]
+    token `</think:opensource>`
   sequence
     `<tool_calls:opensource>\n`
     tags_with_separator `\n` at_least_one
@@ -95,7 +99,9 @@ sequence
 
 # named (from_token_zero)
 sequence
-  tag `` text `</think:opensource>`
+  sequence
+    tokens excluding [`</think:opensource>`]
+    token `</think:opensource>`
   sequence
     `<tool_calls:opensource>\n`
     tag `<tool_call:opensource>get_weather<tool_sep:opensource>\n` .. `</tool_call:opensource>`
@@ -113,7 +119,9 @@ sequence
 
 # auto_schema_calls (from_token_zero)
 sequence
-  tag `` text `</think:opensource>`
+  sequence
+    tokens excluding [`</think:opensource>`]
+    token `</think:opensource>`
   or
     sequence
       `<tool_calls:opensource>\n`

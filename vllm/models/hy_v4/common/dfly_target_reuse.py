@@ -6,7 +6,8 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 from vllm.v1.worker.utils import customize_attention_spec
@@ -16,6 +17,25 @@ from .dfly_inputs import build_dfly_reuse_indices
 if TYPE_CHECKING:
     from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
     from vllm.models.hy_v4.nvidia.dfly import HYV4DFlyForCausalLM
+
+
+def target_kv_layer_names(
+    vllm_config: VllmConfig, target_kv_layers: list[int]
+) -> list[str]:
+    """The target MLA layer whose KV storage each draft layer writes into.
+    Runs before the draft layers register, so the registered MLA layers are
+    the target's."""
+    target_layers = get_layers_from_vllm_config(vllm_config, MLAAttention)
+    names = []
+    for index in target_kv_layers:
+        suffix = f".layers.{index}.self_attn.attn"
+        matches = [name for name in target_layers if name.endswith(suffix)]
+        if len(matches) != 1:
+            raise ValueError(
+                f"DFly target KV layer {index} must be on the last pipeline stage"
+            )
+        names.append(matches[0])
+    return names
 
 
 class HYV4DFlyTargetReuse:
@@ -124,23 +144,8 @@ class HYV4DFlyTargetReuse:
             dtype=torch.int32,
             device=first.device,
         )
-        self._set_storage_aliases(True)
-
-    def _set_storage_aliases(self, enabled: bool) -> None:
-        """Toggle the KV-sharing alias on the draft layers.
-
-        The alias makes KV cache allocation bind each draft layer to its target
-        layer's storage, but MLA also skips the KV write for sharing layers. The
-        draft must write its query block KV, so the alias is only kept while the
-        KV cache is being allocated and bound.
-        """
-        for source, dest in self.layer_pairs:
-            dest.mla_attn.kv_sharing_target_layer_name = (
-                source.mla_attn.layer_name if enabled else None
-            )
 
     def validate_groups(self, config: KVCacheConfig) -> None:
-        self._set_storage_aliases(True)
         groups = {
             name: i
             for i, group in enumerate(config.kv_cache_groups)
@@ -165,7 +170,6 @@ class HYV4DFlyTargetReuse:
                 raise ValueError(
                     "DFly query and target KV must alias the same local layout"
                 )
-        self._set_storage_aliases(False)
 
     def update_indices(
         self,

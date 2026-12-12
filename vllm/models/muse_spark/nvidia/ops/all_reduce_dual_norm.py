@@ -338,15 +338,6 @@ class AllReduceDualNorm(LLColumnGather):
             current_cu_stream(),
         )
 
-    def fits(self, partial: torch.Tensor) -> bool:
-        return (
-            partial.dim() == 2
-            and 1 <= partial.shape[0] <= self.capacity_m
-            and partial.shape[1] == self.hidden_size
-            and partial.dtype == torch.bfloat16
-            and partial.is_contiguous()
-        )
-
     def __call__(
         self,
         partial: torch.Tensor,

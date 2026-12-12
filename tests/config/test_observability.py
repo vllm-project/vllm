@@ -3,6 +3,8 @@
 """Tests for ObservabilityConfig validation."""
 
 import logging
+import subprocess
+import sys
 
 import pytest
 from pydantic import ValidationError
@@ -62,3 +64,18 @@ def test_enable_layerwise_nvtx_tracing_is_deprecated(caplog_vllm):
         assert msg not in caplog_vllm.text
         ObservabilityConfig(enable_layerwise_nvtx_tracing=True)
     assert msg in caplog_vllm.text
+
+
+def test_otlp_traces_endpoint_requires_opentelemetry():
+    """A broken OpenTelemetry install must stop startup, not the first request."""
+    code = (
+        "import sys\n"
+        "sys.modules['opentelemetry.exporter.otlp.proto.grpc'] = None\n"
+        "from vllm.config.observability import ObservabilityConfig\n"
+        "ObservabilityConfig(otlp_traces_endpoint='http://localhost:4317')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "OpenTelemetry is not available" in result.stderr, result.stderr

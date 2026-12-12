@@ -53,6 +53,9 @@ EFA, set it per connector:
 `docker/Dockerfile.efa` builds the `-efa` images on top of such a
 `vllm-openai` image. It replaces DeepEP with the amazon-contributing fork for
 NCCL GIN over EFA and sets `NCCL_NET_PLUGIN=ofi` and `NCCL_TUNER_PLUGIN=ofi`.
+The DeepEP rebuild includes SM107 when the base image's CUDA compiler supports
+`sm_107a`. Set the `DEEPEP_CUDA_ARCH_LIST` build argument to override the
+default list.
 
 ```bash
 docker build -f docker/Dockerfile.efa \
