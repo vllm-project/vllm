@@ -182,13 +182,13 @@ class SpeculatorConfig:
         """Why prefill context parallelism can't be used, or None."""
         if self.supports_pcp:
             return None
-        return (
-            "MRV2 PCP only supports DSpark or single-module MTP speculative decoding."
-        )
+        return f"MRV2 PCP does not support {type(self).__name__}."
 
 
 class DraftModelSpeculatorConfig(SpeculatorConfig):
     """A speculator whose draft model is loaded from the `model` checkpoint."""
+
+    supported_options = frozenset({"draft_temperature_scale"})
 
     # The draft model takes the target's positions, so its
     # max_position_embeddings is raised to the target's max_model_len where its

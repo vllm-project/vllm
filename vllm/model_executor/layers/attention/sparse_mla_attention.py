@@ -390,34 +390,31 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             or getattr(attention_layer, "kv_cache_dtype", None)
             or vllm_config.cache_config.cache_dtype
         )
-        self.q_data_type = (
-            MLACommonMetadataBuilder.determine_prefill_query_data_type(
-                vllm_config,
-                self.model_config.dtype,
-                kv_cache_dtype=kv_cache_dtype,
-                prefill_backend_name=layer_prefill_backend.get_name(),
-            )
-            if layer_prefill_backend is not None
-            else self.model_config.dtype
-        )
+        self.q_data_type = self.model_config.dtype
         # Only a prefill backend (and the DCP gather it drives) writes the
         # workspace; without one, chunked-context planning needs only its size.
         workspace_rows = 0
         if layer_prefill_backend is not None:
             workspace_rows = self.chunked_prefill_workspace_size
+            self.q_data_type = (
+                MLACommonMetadataBuilder.determine_prefill_query_data_type(
+                    vllm_config,
+                    self.model_config.dtype,
+                    kv_cache_dtype=kv_cache_dtype,
+                    prefill_backend_name=layer_prefill_backend.get_name(),
+                )
+            )
         if workspace_rows and self.dcp_world_size > 1:
             # DCP gathers each rank's local KV shard into the workspace, so it
             # needs an extra 1/DCP rows beyond the TP allocation.
             assert self.chunked_prefill_workspace_size % self.dcp_world_size == 0
             workspace_rows += self.chunked_prefill_workspace_size // self.dcp_world_size
-        use_packed_ds_mla_cache = kv_cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla")
-        workspace_dtype = (
-            torch.bfloat16
-            if use_packed_ds_mla_cache
-            else (
-                self.model_config.dtype if self.dcp_world_size > 1 else self.q_data_type
-            )
-        )
+        # Packed caches are upconverted, and DCP gathers dequantized shards.
+        workspace_dtype = self.q_data_type
+        if kv_cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla"):
+            workspace_dtype = torch.bfloat16
+        elif self.dcp_world_size > 1:
+            workspace_dtype = self.model_config.dtype
         self.chunked_prefill_workspace = torch.empty(
             (workspace_rows, workspace_head_size),
             dtype=workspace_dtype,
@@ -533,6 +530,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         num_decodes: int,
         num_prefills: int,
         prefill_query_lens_cpu: torch.Tensor | None,
+        *,
+        align_indptr: bool = False,
     ) -> "MLACommonPrefillMetadata.ChunkedContextMetadata | None":
         if num_prefills == 0 or prefill_query_lens_cpu is None:
             return None
@@ -560,7 +559,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             dcp_local_block_size=self.dcp_local_block_size,
             dcp_virtual_block_size=self.dcp_virtual_block_size,
             dcp_manager=self.dcp_manager,
-            align_indptr=getattr(self, "_align_chunked_context_indptr", False),
+            align_indptr=align_indptr,
         )
 
     def build(
@@ -625,6 +624,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 num_decodes,
                 num_prefills,
                 prefill_query_lens_cpu,
+                align_indptr=self._align_chunked_context_indptr,
             )
             staging_plan = None
             if self.vllm_config.attention_config.hisparse_config is not None:
@@ -1185,7 +1185,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         )
         if (
             num_decode_tokens >= num_tokens
-            or index_group.cache(layer_index).all_context_pages_resident
+            or index_group.cache(layer_index).all_context_pages_on_device
         ):
             physical_topk, valid_counts = index_group.convert_logical_to_physical_topk(
                 layer_index,
