@@ -3436,3 +3436,113 @@ def test_decode_chunk_budget_disabled_fitting_and_invalid():
         _decode_chunk_ranges(32, 1024, -1, 2)
     with pytest.raises(ValueError, match="16 logits rows"):
         _decode_chunk_ranges(32, 1024, 1024, 2)
+
+
+def _canonical_topk_reference(
+    logits: torch.Tensor, row_ends: torch.Tensor, top_k: int
+) -> torch.Tensor:
+    """Every column above the k-th logit, then the lowest-index columns tied
+    with it, in ascending column order; -1 past a short row."""
+    cols = torch.arange(logits.shape[1], device=logits.device)
+    masked = logits.masked_fill(cols[None] >= row_ends[:, None], float("-inf"))
+    # Stable: equal logits keep ascending column order.
+    order = torch.sort(masked, dim=1, descending=True, stable=True).indices
+    ref = torch.sort(order[:, :top_k], dim=1).values.to(torch.int32)
+    short = row_ends < top_k
+    if short.any():
+        pos = torch.arange(top_k, device=logits.device)
+        ref[short] = torch.where(
+            pos[None] < row_ends[short, None], pos[None].to(torch.int32), -1
+        )
+    return ref
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize(
+    "num_rows,num_cols,top_k",
+    [
+        (64, 4096, 512),  # GLM-5.3 kpool shape (512 pools of 2048 tokens)
+        (64, 8192, 2048),
+        (16, 32768, 2048),
+        (13000, 4096, 2048),  # rows past 12288 take the radix-sort kernel
+        (32, 8192, 3000),
+    ],
+)
+@pytest.mark.parametrize("ties", [False, True])
+@torch.inference_mode()
+def test_top_k_per_row_prefill_canonical_and_repeatable(
+    num_rows: int, num_cols: int, top_k: int, ties: bool
+) -> None:
+    """The prefill top-k is the canonical top-k (ties at the k-th logit taken
+    by lowest index), in ascending index order, and bitwise identical across
+    calls."""
+    set_random_seed(0)
+    logits = torch.randn(num_rows, num_cols, device="cuda", dtype=torch.float32)
+    if ties:
+        # 64 distinct values (none zero): many ties at the k-th logit.
+        logits = torch.round(logits * 8) / 8 + 1 / 16
+    row_starts = torch.zeros(num_rows, dtype=torch.int32, device="cuda")
+    row_ends = torch.randint(
+        top_k // 2, num_cols + 1, (num_rows,), dtype=torch.int32, device="cuda"
+    )
+    row_ends[0] = num_cols
+
+    def run() -> torch.Tensor:
+        out = torch.full((num_rows, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.top_k_per_row_prefill(
+            logits,
+            row_starts,
+            row_ends,
+            out,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+        return out
+
+    first = run()
+    torch.testing.assert_close(
+        first, _canonical_topk_reference(logits, row_ends, top_k), rtol=0, atol=0
+    )
+    for _ in range(10):
+        assert torch.equal(run(), first)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize("num_cols,top_k", [(4096, 512), (16384, 2048)])
+@pytest.mark.parametrize("ties", [False, True])
+@torch.inference_mode()
+def test_top_k_per_row_decode_canonical_and_repeatable(
+    num_cols: int, top_k: int, ties: bool
+) -> None:
+    """Same contract for single-block decode rows."""
+    set_random_seed(0)
+    batch_size = 32
+    logits = torch.randn(batch_size, num_cols, device="cuda", dtype=torch.float32)
+    if ties:
+        logits = torch.round(logits * 8) / 8 + 1 / 16
+    seq_lens = torch.randint(
+        top_k // 2, num_cols + 1, (batch_size,), dtype=torch.int32, device="cuda"
+    )
+
+    def run() -> torch.Tensor:
+        out = torch.full((batch_size, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.top_k_per_row_decode(
+            logits,
+            1,
+            seq_lens,
+            out,
+            batch_size,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+        return out
+
+    first = run()
+    torch.testing.assert_close(
+        first, _canonical_topk_reference(logits, seq_lens, top_k), rtol=0, atol=0
+    )
+    for _ in range(10):
+        assert torch.equal(run(), first)
