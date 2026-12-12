@@ -254,7 +254,7 @@ class DFlash2Speculator(DFlashSpeculator):
             num_reqs, self.num_speculative_steps, -1
         )
         candidate_ids, unary_logits = self.model.compute_candidates(
-            hidden_states.flatten(0, 1)
+            self.to_head_dtype(hidden_states.flatten(0, 1))
         )
         candidate_ids = candidate_ids.view(
             num_reqs, self.num_speculative_steps, self.top_k
