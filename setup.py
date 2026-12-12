@@ -14,13 +14,27 @@ import sysconfig
 from pathlib import Path
 from shutil import which
 
-import torch
 from packaging.version import Version, parse
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
-from setuptools_rust.build import build_rust
+from setuptools.command.egg_info import egg_info
 from setuptools_scm import get_version
-from torch.utils.cpp_extension import CUDA_HOME, ROCM_HOME
+
+SKIP_NATIVE_BUILD = os.getenv("VLLM_SKIP_NATIVE_BUILD", "").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+if not SKIP_NATIVE_BUILD:
+    import torch
+    from setuptools_rust.build import build_rust
+    from torch.utils.cpp_extension import CUDA_HOME, ROCM_HOME
+else:
+    torch = None
+    build_rust = None
+    CUDA_HOME = None
+    ROCM_HOME = None
 
 # Select vLLM release tags, excluding crate tags such as "proto-v0.3.0".
 VLLM_GIT_DESCRIBE_COMMAND = [
@@ -54,8 +68,12 @@ PRECOMPILED_RUST_EXTENSION_MEMBER_REGEX = re.compile(r"vllm/_rust_[^/]*\.so$")
 # cannot import envs directly because it depends on vllm,
 #  which is not installed yet
 envs = load_module_from_path("envs", os.path.join(ROOT_DIR, "vllm", "envs.py"))
-rust_build = load_module_from_path(
-    "rust_build", os.path.join(ROOT_DIR, "tools", "build_rust.py")
+rust_build = (
+    None
+    if SKIP_NATIVE_BUILD
+    else load_module_from_path(
+        "rust_build", os.path.join(ROOT_DIR, "tools", "build_rust.py")
+    )
 )
 
 VLLM_TARGET_DEVICE = envs.VLLM_TARGET_DEVICE
@@ -107,7 +125,11 @@ elif not (sys.platform.startswith("linux") or sys.platform.startswith("darwin"))
         sys.platform,
     )
     VLLM_TARGET_DEVICE = "empty"
-elif sys.platform.startswith("linux") and os.getenv("VLLM_TARGET_DEVICE") is None:
+elif (
+    not SKIP_NATIVE_BUILD
+    and sys.platform.startswith("linux")
+    and os.getenv("VLLM_TARGET_DEVICE") is None
+):
     if torch.version.hip is not None:
         VLLM_TARGET_DEVICE = "rocm"
         logger.info("Auto-detected ROCm")
@@ -486,34 +508,49 @@ class precompiled_build_ext(build_ext):
         return
 
 
-class precompiled_build_rust(build_rust):
-    """Skips local Rust builds when all precompiled Rust artifacts are present."""
+class lazy_egg_info(egg_info):
+    """Reads install_requires only when package metadata is generated, so
+    commands that only compile (e.g. build_ext) need no requirements files."""
 
-    def run(self) -> None:
-        missing = []
-        if not PRECOMPILED_RUST_FRONTEND_PATH.exists():
-            missing.append(str(PRECOMPILED_RUST_FRONTEND_PATH))
-        missing_rust_extensions = get_missing_precompiled_rust_extension_modules()
-        if missing_rust_extensions:
-            missing.extend(
-                str(ROOT_DIR / "vllm" / f"{module_name}*.so")
-                for module_name in missing_rust_extensions
+    def finalize_options(self) -> None:
+        if not self.distribution.install_requires:
+            self.distribution.install_requires = get_requirements()
+            # Copies install_requires into the metadata that PKG-INFO and
+            # METADATA are written from.
+            self.distribution._finalize_requires()
+        super().finalize_options()
+
+
+if build_rust is not None:
+
+    class precompiled_build_rust(build_rust):
+        """Skips local Rust builds when all precompiled Rust artifacts are present."""
+
+        def run(self) -> None:
+            missing = []
+            if not PRECOMPILED_RUST_FRONTEND_PATH.exists():
+                missing.append(str(PRECOMPILED_RUST_FRONTEND_PATH))
+            missing_rust_extensions = get_missing_precompiled_rust_extension_modules()
+            if missing_rust_extensions:
+                missing.extend(
+                    str(ROOT_DIR / "vllm" / f"{module_name}*.so")
+                    for module_name in missing_rust_extensions
+                )
+
+            if not missing:
+                logger.info(
+                    "Skipping local Rust build: using precompiled %s and %s",
+                    PRECOMPILED_RUST_FRONTEND_PATH,
+                    get_precompiled_rust_extension_paths(),
+                )
+                return
+
+            logger.warning(
+                "Precompiled wheel did not provide all Rust artifacts (%s); "
+                "falling back to local Rust build.",
+                ", ".join(missing),
             )
-
-        if not missing:
-            logger.info(
-                "Skipping local Rust build: using precompiled %s and %s",
-                PRECOMPILED_RUST_FRONTEND_PATH,
-                get_precompiled_rust_extension_paths(),
-            )
-            return
-
-        logger.warning(
-            "Precompiled wheel did not provide all Rust artifacts (%s); "
-            "falling back to local Rust build.",
-            ", ".join(missing),
-        )
-        super().run()
+            super().run()
 
 
 class precompiled_wheel_utils:
@@ -1091,8 +1128,106 @@ class precompiled_wheel_utils:
         extract_extensions: bool,
         extract_rust_frontend: bool,
     ) -> dict:
+        """Copy prebuilt artifacts into the source tree.
+
+        `wheel_url_or_path` is a wheel URL, a local wheel, or a directory laid
+        out like a wheel's contents (e.g. `setup.py build_ext --build-lib`).
+        Returns the package_data entries of the copied files.
+        """
         import tempfile
         import zipfile
+
+        exact_members = set()
+        if extract_extensions:
+            exact_members.update(
+                {
+                    "vllm/_C.abi3.so",
+                    # x86 CPU wheels ship per-ISA variants of _C;
+                    # CpuPlatform.import_kernels() selects one at runtime.
+                    "vllm/_C_AVX512.abi3.so",
+                    "vllm/_C_AVX2.abi3.so",
+                    "vllm/_C_stable_libtorch.abi3.so",
+                    "vllm/_moe_C_stable_libtorch.abi3.so",
+                    "vllm/_flashmla_C.abi3.so",
+                    "vllm/_flashmla_extension_C.abi3.so",
+                    "vllm/_flashkda_C.abi3.so",
+                    "vllm/_sparse_flashmla_C.abi3.so",
+                    "vllm/_deepselect_C.abi3.so",
+                    "vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so",
+                    "vllm/vllm_flash_attn/_vllm_fa3_C.abi3.so",
+                    "vllm/cumem_allocator.abi3.so",
+                    "vllm/spinloop.abi3.so",
+                    "vllm/fs_io_C.abi3.so",
+                    # ROCm-specific libraries
+                    "vllm/_rocm_C.abi3.so",
+                }
+            )
+        if extract_rust_frontend:
+            exact_members.add("vllm/vllm-rs")
+
+        flash_attn_regex = re.compile(
+            r"vllm/vllm_flash_attn/(?:[^/.][^/]*/)*(?!\.)[^/]*\.py"
+        )
+        # __init__.py and flash_attn_interface.py are source-controlled
+        # in vllm and should not be overwritten (matches cmake exclusions)
+        flash_attn_files_to_skip = {
+            "vllm/vllm_flash_attn/__init__.py",
+            "vllm/vllm_flash_attn/flash_attn_interface.py",
+        }
+        triton_kernels_regex = re.compile(
+            r"vllm/third_party/triton_kernels/(?:[^/.][^/]*/)*(?!\.)[^/]*\.py"
+        )
+        flashmla_regex = re.compile(
+            r"vllm/third_party/flashmla/(?:[^/.][^/]*/)*(?!\.)[^/]*\.py"
+        )
+        # DeepGEMM: extract all files (.py, .so, .cuh, .h, .hpp, etc.)
+        deep_gemm_regex = re.compile(r"vllm/third_party/deep_gemm/.*")
+        fmha_sm100_regex = re.compile(r"vllm/third_party/fmha_sm100/.*")
+        tml_fa4_regex = re.compile(r"vllm/third_party/tml_fa4/.*")
+
+        def is_selected(name: str) -> bool:
+            if name in exact_members:
+                return True
+            if extract_rust_frontend and PRECOMPILED_RUST_EXTENSION_MEMBER_REGEX.match(
+                name
+            ):
+                return True
+            if not extract_extensions:
+                return False
+            return bool(
+                (
+                    flash_attn_regex.match(name)
+                    and name not in flash_attn_files_to_skip
+                )
+                or triton_kernels_regex.match(name)
+                or flashmla_regex.match(name)
+                or deep_gemm_regex.match(name)
+                or tml_fa4_regex.match(name)
+                or fmha_sm100_regex.match(name)
+            )
+
+        package_data_patch: dict[str, list[str]] = {}
+
+        def add_to_package_data(name: str) -> None:
+            pkg = os.path.dirname(name).replace("/", ".")
+            package_data_patch.setdefault(pkg, []).append(os.path.basename(name))
+
+        if os.path.isdir(wheel_url_or_path):
+            print(f"Using prebuilt artifacts in {wheel_url_or_path}")
+            names = sorted(
+                os.path.relpath(os.path.join(dirpath, f), wheel_url_or_path).replace(
+                    os.sep, "/"
+                )
+                for dirpath, _, files in os.walk(wheel_url_or_path)
+                for f in files
+            )
+            for name in filter(is_selected, names):
+                print(f"[copy] {name}")
+                target_path = os.path.join(".", name)
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                shutil.copy2(os.path.join(wheel_url_or_path, name), target_path)
+                add_to_package_data(name)
+            return package_data_patch
 
         temp_dir = None
         try:
@@ -1109,87 +1244,10 @@ class precompiled_wheel_utils:
                 wheel_path = wheel_url_or_path
                 print(f"Using existing wheel at {wheel_path}")
 
-            package_data_patch = {}
-
             with zipfile.ZipFile(wheel_path) as wheel:
-                exact_members = set()
-                if extract_extensions:
-                    exact_members.update(
-                        {
-                            "vllm/_C.abi3.so",
-                            # x86 CPU wheels ship per-ISA variants of _C;
-                            # CpuPlatform.import_kernels() selects one at runtime.
-                            "vllm/_C_AVX512.abi3.so",
-                            "vllm/_C_AVX2.abi3.so",
-                            "vllm/_C_stable_libtorch.abi3.so",
-                            "vllm/_moe_C_stable_libtorch.abi3.so",
-                            "vllm/_flashmla_C.abi3.so",
-                            "vllm/_flashmla_extension_C.abi3.so",
-                            "vllm/_flashkda_C.abi3.so",
-                            "vllm/_sparse_flashmla_C.abi3.so",
-                            "vllm/_deepselect_C.abi3.so",
-                            "vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so",
-                            "vllm/vllm_flash_attn/_vllm_fa3_C.abi3.so",
-                            "vllm/cumem_allocator.abi3.so",
-                            "vllm/spinloop.abi3.so",
-                            "vllm/fs_io_C.abi3.so",
-                            # ROCm-specific libraries
-                            "vllm/_rocm_C.abi3.so",
-                        }
-                    )
-                if extract_rust_frontend:
-                    exact_members.add("vllm/vllm-rs")
-
-                flash_attn_regex = re.compile(
-                    r"vllm/vllm_flash_attn/(?:[^/.][^/]*/)*(?!\.)[^/]*\.py"
-                )
-                # __init__.py and flash_attn_interface.py are source-controlled
-                # in vllm and should not be overwritten (matches cmake exclusions)
-                flash_attn_files_to_skip = {
-                    "vllm/vllm_flash_attn/__init__.py",
-                    "vllm/vllm_flash_attn/flash_attn_interface.py",
-                }
-                triton_kernels_regex = re.compile(
-                    r"vllm/third_party/triton_kernels/(?:[^/.][^/]*/)*(?!\.)[^/]*\.py"
-                )
-                flashmla_regex = re.compile(
-                    r"vllm/third_party/flashmla/(?:[^/.][^/]*/)*(?!\.)[^/]*\.py"
-                )
-                # DeepGEMM: extract all files (.py, .so, .cuh, .h, .hpp, etc.)
-                deep_gemm_regex = re.compile(r"vllm/third_party/deep_gemm/.*")
-                fmha_sm100_regex = re.compile(r"vllm/third_party/fmha_sm100/.*")
-                tml_fa4_regex = re.compile(r"vllm/third_party/tml_fa4/.*")
-                file_members = []
-                for member in wheel.filelist:
-                    if member.filename in exact_members:
-                        file_members.append(member)
+                for file in wheel.filelist:
+                    if not is_selected(file.filename):
                         continue
-                    if (
-                        extract_rust_frontend
-                        and PRECOMPILED_RUST_EXTENSION_MEMBER_REGEX.match(
-                            member.filename
-                        )
-                    ):
-                        file_members.append(member)
-                        continue
-
-                    if not extract_extensions:
-                        continue
-
-                    if (
-                        (
-                            flash_attn_regex.match(member.filename)
-                            and member.filename not in flash_attn_files_to_skip
-                        )
-                        or triton_kernels_regex.match(member.filename)
-                        or flashmla_regex.match(member.filename)
-                        or deep_gemm_regex.match(member.filename)
-                        or tml_fa4_regex.match(member.filename)
-                        or fmha_sm100_regex.match(member.filename)
-                    ):
-                        file_members.append(member)
-
-                for file in file_members:
                     print(f"[extract] {file.filename}")
                     target_path = os.path.join(".", file.filename)
                     os.makedirs(os.path.dirname(target_path), exist_ok=True)
@@ -1201,11 +1259,7 @@ class precompiled_wheel_utils:
                     mode = file.external_attr >> 16
                     if mode:
                         os.chmod(target_path, mode)
-
-                    pkg = os.path.dirname(file.filename).replace("/", ".")
-                    package_data_patch.setdefault(pkg, []).append(
-                        os.path.basename(file.filename)
-                    )
+                    add_to_package_data(file.filename)
 
             return package_data_patch
         finally:
@@ -1274,15 +1328,27 @@ def _no_device() -> bool:
     return VLLM_TARGET_DEVICE == "empty"
 
 
+def _cuda_version() -> str | None:
+    if torch is not None:
+        return torch.version.cuda
+    raw = os.getenv("VLLM_CUDA_VERSION", "").strip()
+    if not raw:
+        return None
+    parts = raw.split(".")
+    return ".".join(parts[:2])
+
+
 def _is_cuda() -> bool:
-    has_cuda = torch.version.cuda is not None
+    has_cuda = _cuda_version() is not None
     return VLLM_TARGET_DEVICE == "cuda" and has_cuda and not _is_tpu()
 
 
 def _is_hip() -> bool:
     return (
-        VLLM_TARGET_DEVICE == "cuda" or VLLM_TARGET_DEVICE == "rocm"
-    ) and torch.version.hip is not None
+        (VLLM_TARGET_DEVICE == "cuda" or VLLM_TARGET_DEVICE == "rocm")
+        and torch is not None
+        and torch.version.hip is not None
+    )
 
 
 def _is_tpu() -> bool:
@@ -1378,7 +1444,11 @@ def get_vllm_version() -> str:
             ):
                 version += f"{sep}precompiled"
             else:
-                cuda_version = str(get_nvcc_cuda_version())
+                cuda_version = (
+                    _cuda_version()
+                    if SKIP_NATIVE_BUILD
+                    else str(get_nvcc_cuda_version())
+                )
                 if cuda_version != envs.VLLM_MAIN_CUDA_VERSION:
                     cuda_version_str = cuda_version.replace(".", "")[:3]
                     # skip this for source tarball, required for pypi
@@ -1497,7 +1567,7 @@ def get_requirements() -> list[str]:
         requirements = _read_requirements("common.txt")
     elif _is_cuda():
         requirements = _read_requirements("cuda.txt")
-        cuda_major, cuda_minor = torch.version.cuda.split(".")
+        cuda_major, cuda_minor = _cuda_version().split(".")
         modified_requirements = []
         for req in requirements:
             if "vllm-flash-attn" in req and cuda_major != "12":
@@ -1536,7 +1606,7 @@ def get_cvcuda_requirements() -> list[str]:
     """CV-CUDA for Nemotron VL `device_resize`, built for this wheel's CUDA."""
     if not _is_cuda():
         return []
-    if torch.version.cuda.startswith("12."):
+    if (_cuda_version() or "").startswith("12."):
         return ["cvcuda-cu12==0.19.0"]
     return ["cvcuda-cu13==0.19.0"]
 
@@ -1561,20 +1631,20 @@ def get_rocm_device_requirements() -> list[str]:
 
 ext_modules = []
 
-if _is_cuda() or _is_hip():
+if not SKIP_NATIVE_BUILD and (_is_cuda() or _is_hip()):
     ext_modules.append(CMakeExtension(name="vllm.cumem_allocator"))
     # Optional since this doesn't get built (produce an .so file). This is just
     # copying the relevant .py files from the source repository.
     ext_modules.append(CMakeExtension(name="vllm.triton_kernels", optional=True))
 
-if not _is_xpu():
+if not SKIP_NATIVE_BUILD and not _is_xpu():
     ext_modules.append(CMakeExtension(name="vllm.spinloop"))
     ext_modules.append(CMakeExtension(name="vllm.fs_io_C"))
 
-if _is_hip():
+if not SKIP_NATIVE_BUILD and _is_hip():
     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
 
-if _is_cuda():
+if not SKIP_NATIVE_BUILD and _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
     if USE_PRECOMPILED_EXTENSIONS or (
         CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
@@ -1614,7 +1684,7 @@ if _is_cuda():
     # tml-fa4 is copied into an isolated vllm.third_party package.
     ext_modules.append(CMakeExtension(name="vllm.tml_fa4", optional=True))
 
-if _is_cpu():
+if not SKIP_NATIVE_BUILD and _is_cpu():
     import platform
 
     if platform.machine() in ("x86_64", "AMD64"):
@@ -1632,7 +1702,7 @@ if _is_cpu():
         ext_modules.append(CMakeExtension(name="vllm._C_SVE256"))
         ext_modules.append(CMakeExtension(name="vllm._C_SVE128"))
 
-if _build_custom_ops():
+if not SKIP_NATIVE_BUILD and _build_custom_ops():
     if _is_hip():
         # Only built when an Octave KV cache arch is targeted.
         ext_modules.append(CMakeExtension(name="vllm._C", optional=True))
@@ -1690,7 +1760,11 @@ def add_vllm_package_data(filename: str) -> None:
 
 
 # PEP 517 invokes setup.py for metadata before invoking the actual build.
-if USE_PRECOMPILED_RUST_FRONTEND and not is_metadata_only_build():
+if (
+    not SKIP_NATIVE_BUILD
+    and USE_PRECOMPILED_RUST_FRONTEND
+    and not is_metadata_only_build()
+):
     wheel_url, download_filename = precompiled_wheel_utils.determine_wheel_url()
     patch = precompiled_wheel_utils.extract_precompiled_and_patch_package(
         wheel_url,
@@ -1703,12 +1777,13 @@ if USE_PRECOMPILED_RUST_FRONTEND and not is_metadata_only_build():
 
 # If the rust frontend binary is already present in the source tree (e.g.,
 # pre-built in a separate Docker build stage), ship it as-is.
-if PRECOMPILED_RUST_FRONTEND_PATH.exists():
-    add_vllm_package_data("vllm-rs")
-for rust_extension_path in get_precompiled_rust_extension_paths():
-    add_vllm_package_data(rust_extension_path.name)
+if not SKIP_NATIVE_BUILD:
+    if PRECOMPILED_RUST_FRONTEND_PATH.exists():
+        add_vllm_package_data("vllm-rs")
+    for rust_extension_path in get_precompiled_rust_extension_paths():
+        add_vllm_package_data(rust_extension_path.name)
 
-if _no_device():
+if _no_device() or SKIP_NATIVE_BUILD:
     ext_modules = []
 
 if not ext_modules:
@@ -1719,30 +1794,32 @@ else:
         if USE_PRECOMPILED_EXTENSIONS
         else cmake_build_ext,
     }
-if (
+if not SKIP_NATIVE_BUILD and (
     USE_PRECOMPILED_RUST_FRONTEND
     or PRECOMPILED_RUST_FRONTEND_PATH.exists()
     or has_precompiled_rust_extensions()
 ):
     cmdclass["build_rust"] = precompiled_build_rust
+cmdclass["egg_info"] = lazy_egg_info
 
 # Resolve the Python version first because get_vllm_version() may set
 # SETUPTOOLS_SCM_PRETEND_VERSION, which the Rust version should inherit.
 vllm_version = get_vllm_version()
-rust_build.prepare_build_environment()
-
-# Rust artifacts, built via setuptools-rust and installed into the package
-# directory alongside the Python modules.
-rust_extensions = rust_build.rust_extensions(
-    optional=not should_require_rust_frontend()
-)
+if not SKIP_NATIVE_BUILD:
+    rust_build.prepare_build_environment()
+    # Rust artifacts, built via setuptools-rust and installed into the package
+    # directory alongside the Python modules.
+    rust_extensions = rust_build.rust_extensions(
+        optional=not should_require_rust_frontend()
+    )
+else:
+    rust_extensions = []
 
 setup(
     # static metadata should rather go in pyproject.toml
     version=vllm_version,
     ext_modules=ext_modules,
-    rust_extensions=rust_extensions,
-    install_requires=get_requirements(),
+    **({"rust_extensions": rust_extensions} if rust_extensions else {}),
     extras_require={
         # AMD Zen CPU optimizations via zentorch
         "zen": ["zentorch==2.14.0.3"],
