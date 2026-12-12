@@ -3548,3 +3548,61 @@ def test_pull_from_pp_stages_rejects_a_layer_no_stage_holds():
         decode.add_remote_agent(
             _pp_stage_metadata(stages[1], 1), remote_pp_rank=1, remote_pp_size=2
         )
+
+
+@pytest.mark.cpu_test
+def test_short_attention_ranges_split_coalesced_attention_pages():
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.attention_tail import (
+        attention_tail_variants,
+    )
+
+    page = 1088 * 16
+    # Indexer and two attention pages are adjacent within one physical block.
+    moved = {
+        (0, 0, (1, 1), ()): [
+            (100000, 200000, page, (0, 0), (0, 0)),
+            (100000 + page, 200000 + page, page, (1, 0), (1, 0)),
+            (100000 + 2 * page, 200000 + 2 * page, page, (2, 0), (2, 0)),
+        ],
+        (0, 1, (1, 1), ()): [(300008, 400008, 64, (3, 8), (3, 8))],
+    }
+    variants, groups = attention_tail_variants(
+        moved, {(1, 1, 0): "attention1", (2, 2, 0): "attention2"}, [page] * 4, 1088
+    )
+    assert groups == {0: {0: ["attention1", "attention2"]}}
+    assert list(variants) == [128, 256, 512]
+    full = [
+        (0, 0, (0, 0, 3 * page, 1), (0, 0, 3 * page, 1)),
+        (0, 1, (3, 8, 64, 1), (3, 8, 64, 1)),
+    ]
+    for bucket, ranges in variants.items():
+        size = bucket * 16
+        assert ranges == [
+            (0, 0, (0, 0, page + size, 1), (0, 0, page + size, 1)),
+            (0, 0, (2, 0, size, 1), (2, 0, size, 1)),
+            full[1],
+        ]
+        stride = 3 * page + 256
+        local, starts, _ = bw.NixlBaseConnectorWorker._byte_range_descs(
+            [r[2] for r in full + ranges],
+            [
+                (100000, page, stride, 5),
+                (100000 + page, page, stride, 5),
+                (100000 + 2 * page, page, stride, 5),
+                (300000, page, page, 5),
+            ],
+            0,
+        )
+        expanded = expand_strided_descs(local)
+        assert expanded[starts[ranges[0][2]] + 3].tolist() == [
+            100000 + 3 * stride,
+            page + size,
+            0,
+        ]
+        assert expanded[starts[ranges[1][2]] + 3].tolist() == [
+            100000 + 2 * page + 3 * stride,
+            size,
+            0,
+        ]
+        assert expanded[3].tolist() == [100000 + 3 * stride, 3 * page, 0]
+    assert attention_tail_variants(moved, {}, [page] * 4, 1088) == ({}, {})
