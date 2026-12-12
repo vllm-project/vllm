@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
-SchedulerPolicy = Literal["fcfs", "priority"]
+SchedulerPolicy = Literal["fcfs", "priority", "peek-lpm"]
 
 
 @config
@@ -204,7 +204,25 @@ class SchedulerConfig:
     - "fcfs" means first come first served, i.e. requests are handled in order 
       of arrival.
     - "priority" means requests are handled based on given priority (lower
-      value means earlier handling) and time of arrival deciding any ties)."""
+      value means earlier handling) and time of arrival deciding any ties).
+    - "peek-lpm" means longest-prefix-match: on each step that can admit a
+      request, the waiting queue is reordered so requests with the deepest
+      cached prefix are admitted first (ties by arrival). There is no bound
+      on waiting: under sustained load, requests without a cached prefix wait
+      while cached ones keep arriving. Unlike `cache_aware_admission_window`,
+      it ignores `cache_aware_admission_threshold`. Requests that hold KV
+      blocks, or that may load KV asynchronously while async KV load limits
+      are set, are queued separately and not reordered. The waiting queue is
+      kept as a radix tree of block hashes, so with a single full-attention
+      KV cache group one walk of it gives every request's cached prefix,
+      checking each shared block once. With a KV connector that publishes KV
+      cache events for its CPU tier (LMCache's multi-process connector as
+      the `lmcache` package provides it, or vLLM's CPU offloading with
+      `self_describing_kv_events`), a prefix there
+      counts past the GPU hit, in whole chunks the connector loads; at equal
+      depth the deeper GPU hit goes first. Disk or remote data counts once it
+      is back on CPU. Needs prefix caching (without it, runs as fcfs) and the
+      optional `peek-kv` package (`pip install vllm[peek]`)."""
 
     disable_chunked_mm_input: bool = False
     """If set to true and chunked prefill is enabled, we do not want to

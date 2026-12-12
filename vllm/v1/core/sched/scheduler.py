@@ -44,6 +44,7 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
 )
+from vllm.v1.core.kv_cache_coordinator import UnitaryKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -57,6 +58,7 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     SchedulerOutput,
 )
+from vllm.v1.core.sched.pending_tree import PendingTree, TierMirror
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
@@ -65,7 +67,10 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
@@ -461,6 +466,44 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
+        # peek-lpm reorders the waiting queue by cached-prefix depth, so it
+        # needs a prefix cache to consult; without one it runs as fcfs.
+        self.peek_lpm = (
+            self.policy == SchedulingPolicy.PEEK_LPM
+            and self.cache_config.enable_prefix_caching
+        )
+        self.pending_tree: PendingTree | None = None
+        # Prefixes a KV connector holds on its own tiers (e.g. LMCache's CPU
+        # tier), from its KV events; counted with the GPU prefix cache.
+        self.tier_mirror: TierMirror | None = None
+        # Whether one walk of the pending tree gives get_num_cached_tokens:
+        # a single full-attention group hashed at its own block size.
+        self.pending_tree_hits = False
+        if self.policy == SchedulingPolicy.PEEK_LPM:
+            if not self.peek_lpm:
+                logger.warning(
+                    "Scheduling policy 'peek-lpm' needs prefix caching; "
+                    "falling back to arrival (fcfs) order."
+                )
+            else:
+                coordinator = self.kv_cache_manager.coordinator
+                self.pending_tree_hits = (
+                    isinstance(coordinator, UnitaryKVCacheCoordinator)
+                    and type(coordinator.single_type_managers[0])
+                    is FullAttentionManager
+                    and coordinator.dcp_world_size == 1
+                    and coordinator.group_block_size
+                    == coordinator.block_pool.hash_block_size
+                )
+                # Elsewhere each request is probed and the tree is not needed.
+                if self.pending_tree_hits:
+                    self.pending_tree = PendingTree(self.policy.value)
+            if self.scheduler_config.cache_aware_admission_window:
+                logger.warning(
+                    "cache_aware_admission_window is ignored with scheduling "
+                    "policy 'peek-lpm', which reorders the whole waiting queue."
+                )
+            self.tier_mirror = self._make_tier_mirror()
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -1115,8 +1158,21 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
+        if self.pending_tree is not None and not self.waiting and self.pending_tree:
+            self._release_pending_tree()
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
-            if self.cache_aware_window and not defer_prefills:
+            if (
+                self.peek_lpm
+                and not defer_prefills
+                and self._pause_state == PauseState.UNPAUSED
+                and token_budget > 0
+                and input_budget > draft_slots
+                and len(self.running) + self.num_waiting_for_streaming_input
+                < self.max_num_active_reqs
+            ):
+                # Only when a waiting request may be admitted this step.
+                self._reorder_waiting_peek_lpm()
+            elif self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
             step_skipped_waiting: deque[Request] = deque()
@@ -2996,6 +3052,18 @@ class Scheduler(SchedulerInterface):
         # collect KV cache events from connector
         if self.connector is not None:
             connector_events = list(self.connector.take_events())
+            if connector_events and self.tier_mirror is not None:
+                try:
+                    self.tier_mirror.apply(connector_events)
+                except Exception:
+                    # The mirror only ranks; never fail a step over it.
+                    logger.exception(
+                        "%s: could not follow the KV connector's CPU tier "
+                        "from its KV events; ranking by the GPU prefix cache "
+                        "only from now on.",
+                        self.policy.value,
+                    )
+                    self.tier_mirror = None
             if connector_events:
                 if events is None:
                     events = connector_events
@@ -3165,6 +3233,293 @@ class Scheduler(SchedulerInterface):
         self.waiting.remove_requests(head)
         for request in reversed(reordered):
             self.waiting.prepend_request(request)
+
+    def _reorder_waiting_peek_lpm(self) -> None:
+        """Reorder the whole waiting queue by longest-prefix-match.
+
+        Deepest cached prefix first (GPU prefix cache, or a KV connector's
+        CPU tier past it), then the deeper GPU hit, then arrival. Only plain,
+        not-yet-computed WAITING requests move; others keep their exact
+        position. The waiting requests are held in a pending tree, so where
+        the cache layout allows, one walk of the tree gives every request's
+        cached prefix, checking each shared block once.
+        """
+        waiting = self.waiting
+        head = list(waiting)
+        slots = [
+            i
+            for i, request in enumerate(head)
+            if request.status == RequestStatus.WAITING
+            and not request.num_computed_tokens
+        ]
+        reqs = [head[i] for i in slots]
+        try:
+            if self.pending_tree_hits:
+                # Synced before any early return, so requests that left the
+                # queue are released even when nothing is left to reorder.
+                assert self.pending_tree is not None
+                self.pending_tree.sync(reqs)
+            if len(reqs) < 2:
+                return
+            gpu, hits = self._peek_hits(reqs)
+        except BaseException as exc:
+            self._drop_pending_tree(exc)
+            if len(reqs) < 2:
+                return
+            gpu, hits = self._peek_hits(reqs)
+        # At equal depth, a prefix on GPU goes ahead of one the connector must
+        # load from its CPU tier: ranking them alike costs GPU locality.
+        # Stable, so equal keys keep queue order.
+        keys = [(-hit, -g, r.arrival_time) for hit, g, r in zip(hits, gpu, reqs)]
+        order = sorted(range(len(reqs)), key=keys.__getitem__)
+        if order == list(range(len(reqs))):
+            return
+        reordered = list(head)
+        for slot, k in zip(slots, order):
+            reordered[slot] = reqs[k]
+        # One pass to drop the queue, then re-insert in the new order.
+        waiting.remove_requests(head)
+        for request in reversed(reordered):
+            waiting.prepend_request(request)
+
+    def _drop_pending_tree(self, exc: BaseException) -> None:
+        """After the pending tree (`peek-kv`) fails, rank each request by
+        probing the cache from now on, rather than fail the step. Re-raises
+        what is not an error (interrupts, cancellation)."""
+        # A Rust panic surfaces as pyo3's PanicException, a BaseException.
+        if not isinstance(exc, Exception) and type(exc).__name__ != "PanicException":
+            raise exc
+        logger.error(
+            "%s: the pending tree failed; ranking each request by probing "
+            "the cache from now on.",
+            self.policy.value,
+            exc_info=exc,
+        )
+        self.pending_tree = None
+        self.pending_tree_hits = False
+
+    def _release_pending_tree(self) -> None:
+        """Release the requests the pending tree still holds once the
+        waiting queue is empty, as reorders (which sync it) then stop."""
+        try:
+            assert self.pending_tree is not None
+            self.pending_tree.sync(())
+        except BaseException as exc:
+            self._drop_pending_tree(exc)
+
+    def _make_tier_mirror(self) -> TierMirror | None:
+        """A mirror of the KV connector's CPU tier, when its KV events report
+        it; None otherwise."""
+        if self.connector is None or not self.pending_tree_hits:
+            # Without a connector there is no tier; outside a single
+            # full-attention group, the tier's chunks need not be prefixes.
+            return None
+        if not self.enable_kv_cache_events:
+            logger.info(
+                "%s ranks by the GPU prefix cache only: enable KV cache events "
+                "(--kv-events-config) for the KV connector's CPU tier, such as "
+                "LMCache's or vLLM's CPU offloading, to count too.",
+                self.policy.value,
+            )
+            return None
+        if self.num_hash_lookahead_tokens or self.lora_config:
+            # Hashes then cover tokens past the block, or the connector's
+            # chunks may be stored under a LoRA its events do not name.
+            return None
+        transfer = self.vllm_config.kv_transfer_config
+        name = None if transfer is None else transfer.kv_connector
+        if name == "LMCacheMPConnector":
+            chunk_blocks = self._lmcache_tier_chunk_blocks()
+        elif name == "OffloadingConnector":
+            chunk_blocks = self._offloading_tier_chunk_blocks()
+        elif name == "SimpleCPUOffloadConnector":
+            # One event per vLLM block, loaded per block; with a disk tier
+            # its events name that medium, which the mirror skips.
+            chunk_blocks = 0
+        else:
+            # Other connectors' events may not report their tier's evictions.
+            chunk_blocks = None
+        if chunk_blocks is None:
+            return None
+        from vllm.utils.hashing import get_hash_fn_by_name
+
+        hash_fn = get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
+        return TierMirror(self.hash_block_size, hash_fn, chunk_blocks)
+
+    def _lmcache_tier_chunk_blocks(self) -> int | None:
+        """0 (the grid is LMCache's chunk, learned from its events) when the
+        mirror can follow LMCache's multi-process connector; None if not."""
+        transfer = self.vllm_config.kv_transfer_config
+        assert transfer is not None
+        servers = transfer.get_from_extra_config("lmcache.mp.server_urls", None)
+        if isinstance(servers, str):
+            servers = servers.split(",")
+        if servers and sum(1 for u in servers if str(u).strip()) > 1:
+            # A chunk loads only if every server holds it; the events do
+            # not say which server stored a chunk.
+            return None
+        # Parsed as the connector parses it. With eager prefetch, LMCache
+        # answers each request's lookup on arrival and keeps that answer,
+        # while the mirror follows the tier as it changes.
+        if bool(transfer.get_from_extra_config("lmcache.mp.eager_prefetch", False)):
+            return None
+        return 0
+
+    def _offloading_tier_chunk_blocks(self) -> int | None:
+        """The offloaded chunk size in vLLM blocks, when the mirror can follow
+        vLLM's native offloading connector; None if not."""
+        transfer = self.vllm_config.kv_transfer_config
+        assert transfer is not None
+        if not transfer.get_from_extra_config("self_describing_kv_events", False):
+            # Without it, stores are announced by key alone (no tokens).
+            logger.info(
+                "%s ranks by the GPU prefix cache only: set "
+                "kv_connector_extra_config.self_describing_kv_events for the "
+                "offloading connector's CPU tier to count too.",
+                self.policy.value,
+            )
+            return None
+        config = getattr(
+            getattr(self.connector, "connector_scheduler", None), "config", None
+        )
+        blocks_per_chunk = getattr(config, "blocks_per_chunk", None)
+        tokens_per_hash = getattr(config, "tokens_per_hash", None)
+        if not blocks_per_chunk or tokens_per_hash != self.hash_block_size:
+            return None
+        return blocks_per_chunk
+
+    def _peek_cached_tokens(self, reqs: list[Request]) -> list[int]:
+        """Each request's cached prefix: the GPU prefix cache's, as
+        `get_num_cached_tokens` gives it, extended through whole chunks on the
+        KV connector's CPU tier. The pending tree must hold exactly `reqs`."""
+        return self._peek_hits(reqs)[1]
+
+    def _peek_hits(self, reqs: list[Request]) -> tuple[list[int], list[int]]:
+        """Each request's GPU prefix-cache hit, and its cached prefix with the
+        CPU tier (see `_peek_cached_tokens`)."""
+        mirror = self.tier_mirror
+        tree = self.pending_tree
+        if not mirror or tree is None or not self.pending_tree_hits:
+            # No tier, or outside the walk's scope: per request.
+            hits = self._peek_gpu_cached_tokens(reqs)
+            if not mirror:
+                return hits, hits
+            return hits, [
+                self._peek_tier_hit(mirror, r, hit, -1) for hit, r in zip(hits, reqs)
+            ]
+        # A mirror is built only with the walk (pending_tree_hits): one walk
+        # each for the GPU cache and the tier, then one pass over requests.
+        kv_cache_manager = self.kv_cache_manager
+        bs = kv_cache_manager.block_pool.hash_block_size
+        cached_blocks = tree.cached_blocks(kv_cache_manager.block_pool)
+        tier_blocks = tree.tier_blocks(mirror)
+        lookup_enabled = kv_cache_manager.prefix_cache_lookup_enabled
+        hit_cap = self._peek_hit_cap if self._peek_custom_hit_cap else None
+        cb = mirror.chunk_blocks
+        gpu: list[int] = []
+        out: list[int] = []
+        # Inlined `_peek_tier_hit`: this runs for every waiting request.
+        for r, tree_id in zip(reqs, tree.tree_ids(reqs)):
+            if not lookup_enabled(r):
+                gpu.append(0)
+                out.append(0)
+                continue
+            # The GPU hit is capped as admission caps it; the tier hit, as the
+            # connector's, below the last token. A request with a hit limit
+            # (prompt logprobs) reads no external KV.
+            cap = r.num_tokens - 1
+            limit = r.prefix_cache_hit_limit
+            gpu_cap = cap if limit is None else min(cap, limit)
+            if hit_cap is not None:
+                gpu_cap = min(gpu_cap, hit_cap(r))
+            cap //= bs
+            hit_blocks = min(cached_blocks[tree_id], gpu_cap // bs)
+            gpu.append(hit_blocks * bs)
+            if limit is not None or hit_blocks == cap:
+                out.append(hit_blocks * bs)
+                continue
+            start = hit_blocks - hit_blocks % cb
+            blocks = tier_blocks[tree_id]
+            if blocks < start:
+                blocks = mirror.hit_blocks(r.block_hashes, start)
+            out.append(max(hit_blocks, min(blocks, cap)) * bs)
+        return gpu, out
+
+    def _peek_tier_hit(
+        self, mirror: TierMirror, request: Request, hit: int, walked: int
+    ) -> int:
+        """`request`'s cached prefix past its GPU `hit` through whole chunks on
+        the CPU tier; `walked` is the tier walk's depth from the first block
+        (-1 if none)."""
+        if request.skip_reading_external_kv:
+            return hit
+        bs = self.hash_block_size
+        cap = (request.num_tokens - 1) // bs
+        if hit >= cap * bs:
+            return hit
+        # The connector loads from where the GPU hit ends, chunk-aligned.
+        start = hit // bs
+        start -= start % mirror.chunk_blocks
+        blocks = walked
+        if blocks < start:
+            blocks = mirror.hit_blocks(request.block_hashes, start)
+        # Capped below the last token, as the GPU hit is (the connector may
+        # load a whole prompt; the cap is the same for every request).
+        return max(hit, min(blocks, cap) * bs)
+
+    def _peek_gpu_cached_tokens(self, reqs: list[Request]) -> list[int]:
+        """Each request's GPU prefix-cache hit, as admission would find it:
+        `get_num_cached_tokens`, within the request's hit limit."""
+        tree = self.pending_tree
+        kv_cache_manager = self.kv_cache_manager
+        block_size = kv_cache_manager.block_pool.hash_block_size
+        # Outside the walk's scope, probe each request instead. (Within it the
+        # walk is faster even when no prefix is shared.)
+        lookup_enabled = kv_cache_manager.prefix_cache_lookup_enabled
+        hit_cap = self._peek_hit_cap
+        if not self.pending_tree_hits or tree is None:
+            find = kv_cache_manager.coordinator.find_longest_cache_hit
+            hits = []
+            for r in reqs:
+                cap = hit_cap(r)
+                if cap >= r.num_tokens - 1:
+                    hits.append(kv_cache_manager.get_num_cached_tokens(r))
+                elif not lookup_enabled(r):
+                    hits.append(0)
+                else:
+                    # A tighter cap (hit limit, PrefixLM) is looked up as
+                    # admission does: with a sliding window, capping the
+                    # unbounded hit can differ.
+                    hits.append(find(r.block_hashes, cap, r.num_tokens)[1])
+            return hits
+        cached_blocks = tree.cached_blocks(kv_cache_manager.block_pool)
+        custom_cap = self._peek_custom_hit_cap
+        hits = []
+        for r, tree_id in zip(reqs, tree.tree_ids(reqs)):
+            if not lookup_enabled(r):
+                hits.append(0)
+                continue
+            cap = r.num_tokens - 1
+            limit = r.prefix_cache_hit_limit
+            if limit is not None:
+                cap = min(cap, limit)
+            if custom_cap:
+                cap = min(cap, hit_cap(r))
+            hits.append(min(cached_blocks[tree_id], cap // block_size) * block_size)
+        return hits
+
+    @property
+    def _peek_custom_hit_cap(self) -> bool:
+        """Whether a subclass caps hits further (`_peek_hit_cap`); the walk
+        inlines the default."""
+        return type(self)._peek_hit_cap is not Scheduler._peek_hit_cap
+
+    def _peek_hit_cap(self, request: Request) -> int:
+        """The longest GPU prefix-cache hit admission would take for
+        `request` (`_get_local_prefix_cache_hit`): below its last token and
+        within its hit limit. An aux output connector's bound is not applied:
+        reading it has side effects."""
+        return request.get_max_cache_hit_length()
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""
@@ -3765,6 +4120,9 @@ class Scheduler(SchedulerInterface):
 
         if self.connector.reset_cache() is False:
             return False
+        if self.tier_mirror is not None:
+            # Connectors report no evictions for a reset.
+            self.tier_mirror.clear()
 
         if self.collect_stats:
             assert self.connector_prefix_cache_stats is not None

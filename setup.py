@@ -1782,6 +1782,8 @@ setup(
         ],
         # extra quantization plugin
         "extra-quant": ["vllm-gguf-plugin>=0.0.2"],
+        # Optional deps for --scheduling-policy peek-lpm
+        "peek": ["peek-kv>=0.3.0"],
     },
     cmdclass=cmdclass,
     package_data=package_data,
