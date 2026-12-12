@@ -24,6 +24,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
     MultiModalEmbeddings,
     SupportsLoRA,
     SupportsMultiModal,
@@ -51,7 +52,7 @@ from .attention import InklingAttention, compute_log_scaling_tau
 from .layernorm import InklingRMSNorm
 from .logits_processor import InklingLogitsProcessor
 from .mlp import InklingDenseMLP
-from .moe import InklingMoE
+from .moe import InklingMoE, _inkling_moe_ep_size
 from .ops.lamport import get_lamport_rs_conv, initialize_lamport_rs_conv
 from .ops.norm import add_rmsnorm, embed_rmsnorm
 from .sconv_swa_attn import _ATTN, _MLP, InklingConvState, InklingSconvMetadata
@@ -367,7 +368,7 @@ class InklingModel(nn.Module):
         return self.norm(hidden_states)
 
 
-class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
+class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts):
     """Shared text-backbone causal-LM scaffolding for both entry classes."""
 
     hf_to_vllm_mapper = WeightsMapper(
@@ -449,6 +450,43 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.model.make_empty_intermediate_tensors
         )
+
+        # MixtureOfExperts metadata. Under EPLB, only the MoE layers it
+        # balances are listed.
+        parallel_config = vllm_config.parallel_config
+        model = self.model
+        self._moe_mlps = [
+            layer.mlp
+            for layer in model.layers[model.start_layer : model.end_layer]
+            if isinstance(layer.mlp, InklingMoE)
+            and (layer.mlp.enable_eplb or not parallel_config.enable_eplb)
+        ]
+        self.moe_layers = [mlp.experts for mlp in self._moe_mlps]
+        self.expert_weights = []
+        self.num_moe_layers = len(self.moe_layers)
+        self.num_expert_groups = 1
+        self.num_logical_experts = text_config.n_routed_experts
+        self.num_routed_experts = text_config.n_routed_experts
+        self.num_shared_experts = text_config.n_shared_experts
+        self.num_redundant_experts = parallel_config.eplb_config.num_redundant_experts
+        self.num_physical_experts = (
+            self.num_logical_experts + self.num_redundant_experts
+        )
+        self.num_local_physical_experts = (
+            self.num_physical_experts // _inkling_moe_ep_size()
+        )
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        self.num_physical_experts = num_physical_experts
+        self.num_local_physical_experts = num_local_physical_experts
+        self.num_redundant_experts = num_physical_experts - self.num_logical_experts
+        for mlp in self._moe_mlps:
+            mlp.n_redundant_experts = self.num_redundant_experts
+            mlp.experts.update_expert_map()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
