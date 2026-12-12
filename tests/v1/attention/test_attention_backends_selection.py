@@ -46,6 +46,7 @@ def test_replayssm_does_not_reserve_speculative_state_blocks(
             use_replayssm=use_replayssm,
         ),
         num_speculative_tokens=3,
+        num_spec_tokens_for_verification=3,
     )
 
     layer_config = MambaBase.get_kv_cache_config(layer, vllm_config)
@@ -56,12 +57,16 @@ def test_replayssm_does_not_reserve_speculative_state_blocks(
     assert manager_config.params.num_speculative_blocks == expected_blocks
 
 
+@pytest.mark.parametrize("mamba_ssm_cache_dtype", ["auto", "int8"])
 @pytest.mark.parametrize(
     "model_cls", [FalconH1ForCausalLM, GraniteMoeHybridForCausalLM, Zamba2ForCausalLM]
 )
-def test_mamba2_config_state_shape_includes_speculative_tokens(model_cls):
+def test_mamba2_config_state_shape_includes_speculative_tokens(
+    model_cls, mamba_ssm_cache_dtype
+):
     """The config-time shape sizes the padded Mamba page, so it must match
-    MambaMixer2.get_state_shape, whose conv state grows with spec tokens."""
+    MambaMixer2.get_state_shape, whose conv state grows with spec tokens and
+    which adds a scale page for 8-bit SSM state."""
     hf_config = SimpleNamespace(
         hidden_size=128,
         mamba_expand=2,
@@ -78,6 +83,7 @@ def test_mamba2_config_state_shape_includes_speculative_tokens(model_cls):
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=hf_config),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        cache_config=SimpleNamespace(mamba_ssm_cache_dtype=mamba_ssm_cache_dtype),
         num_speculative_tokens=2,
     )
 
@@ -92,6 +98,7 @@ def test_mamba2_config_state_shape_includes_speculative_tokens(model_cls):
         state_size=16,
         conv_kernel=4,
         num_spec=2,
+        mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
     )
 
 

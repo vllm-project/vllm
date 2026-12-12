@@ -122,7 +122,7 @@ def get_mamba_num_speculative_blocks(vllm_config: VllmConfig) -> int:
     # writes the baseline's per-draft-token state slots.
     if vllm_config.cache_config.use_replayssm:
         return 0
-    return vllm_config.num_speculative_tokens
+    return vllm_config.num_spec_tokens_for_verification
 
 
 def _get_mamba_checkpoint_alignment_info(

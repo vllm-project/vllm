@@ -25,12 +25,13 @@
 """Inference-only InternS1Pro model compatible with HuggingFace weights."""
 
 import functools
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar
 
 import torch
 from torch import nn
 from transformers import AutoProcessor, PreTrainedConfig
+from transformers.models.qwen3_vl.video_processing_qwen3_vl import smart_resize
 
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import (
@@ -60,6 +61,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.utils.math_utils import cdiv
 
 from .interfaces import MixtureOfExperts
 from .qwen3_moe import (
@@ -88,6 +90,33 @@ class InternS1ProProcessingInfo(Qwen3VLProcessingInfo):
 
     def get_hf_processor(self, **kwargs: object) -> AutoProcessor:
         return self.ctx.get_hf_processor(**kwargs)
+
+    def _get_num_video_patches(
+        self,
+        video_processor: Any,
+        num_frames: int,
+        height: int,
+        width: int,
+        videos_kwargs: Mapping[str, Any],
+    ) -> int:
+        # The remote-code video processor has no patch counter.
+        size = videos_kwargs.get("size", video_processor.size)
+        patch_size = videos_kwargs.get("patch_size", video_processor.patch_size)
+        merge_size = videos_kwargs.get("merge_size", video_processor.merge_size)
+        temporal_patch_size = videos_kwargs.get(
+            "temporal_patch_size", video_processor.temporal_patch_size
+        )
+        height, width = smart_resize(
+            num_frames=num_frames,
+            height=height,
+            width=width,
+            factor=patch_size * merge_size,
+            temporal_factor=temporal_patch_size,
+            min_pixels=size["shortest_edge"],
+            max_pixels=size["longest_edge"],
+        )
+        grid_t = cdiv(num_frames, temporal_patch_size)
+        return grid_t * (height // patch_size) * (width // patch_size)
 
 
 class InternS1ProMoeMLP(nn.Module):

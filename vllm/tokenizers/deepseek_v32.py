@@ -18,7 +18,7 @@ def get_deepseek_v32_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
 
     added_vocab = tokenizer.get_added_vocab()
 
-    class _DeepseekV32Tokenizer(tokenizer.__class__):  # type: ignore
+    class _DeepseekV32Tokenizer(tokenizer.__class__):
         def apply_chat_template(
             self,
             messages: list["ChatCompletionMessageParam"],
@@ -50,7 +50,7 @@ def get_deepseek_v32_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 continue_final_message=continue_final_message,
             )
 
-            prompt_str = encode_messages(messages, **encode_config)  # type: ignore
+            prompt_str = encode_messages(messages, **encode_config)
 
             if kwargs.get("tokenize", True):
                 tokenizer_kwargs = {

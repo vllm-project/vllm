@@ -452,6 +452,33 @@ def aiter_triton_kernel_w4a16_moe_forward(
 
 
 class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            prepare_triton_mxfp4_weights,
+        )
+
+        return prepare_triton_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+            interleave_gate_up=True,
+            scale_kwidth=8 if layer.moe_config.activation != MoEActivation.SILU else 4,
+        )
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,

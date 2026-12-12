@@ -86,6 +86,7 @@ def _make_runner(**overrides: Any) -> Any:
         compilation_config=runner.compilation_config,
         load_config=runner.load_config,
         model_config=runner.model_config,
+        num_spec_tokens_for_verification=0,
     )
     runner.lora_config = None
     runner.use_aux_hidden_state_outputs = False
@@ -104,6 +105,7 @@ def _make_runner(**overrides: Any) -> Any:
     runner.kv_connector = SimpleNamespace(
         set_disabled=lambda *_: None,
         post_forward=lambda *_, **__: None,
+        add_kv_checksums=lambda output: output,
     )
     runner.eplb = eplb.EPLBController(runner.parallel_config, runner.device)
     runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)

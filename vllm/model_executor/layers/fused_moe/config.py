@@ -1382,6 +1382,10 @@ class FusedMoEConfig:
     has_hash_routing: bool = False
     # Routes are adjusted between routing and expert execution.
     require_decomposed_backend: bool = False
+    # Monolithic routing must ignore selections outside the local expert range.
+    require_partial_expert_execution: bool = False
+    # Monolithic routing must expose its selected logical expert IDs.
+    require_routing_replay_capture: bool = False
     shared_expert_prefix: str | None = None
 
     # When True, the MoE skips its final cross-rank all-reduce (and the separate
@@ -1473,12 +1477,6 @@ class FusedMoEConfig:
                     f"VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4=1 only supports "
                     f"model_type in {_AITER_MOE_A4W4_DSV4_VALIDATED_MODEL_TYPES}, "
                     f"got {model_type!r}. Unset this env var for this model."
-                )
-            if not rocm_aiter_ops.fused_moe_supports_quant_dtype_a():
-                raise ValueError(
-                    "VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4=1 needs an AITER build "
-                    "with fused_moe(quant_dtype_a=...) support "
-                    "(ROCm/aiter#5439+). Upgrade AITER or unset this env var."
                 )
             self.use_mxfp4_w4a4_dsv4 = True
 

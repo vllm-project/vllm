@@ -57,7 +57,7 @@ def test_flash_swa_layer_serves_fp8_ds_mla(
         num_key_value_heads=NUM_HEADS,
         q_lora_rank=128,
         max_position_embeddings=8192,
-        layer_types=["deepseek_sparse_attention"],
+        layer_types=["indexed_attention"],
     )
     hf_config.architectures = ["HYV4ForCausalLM"]
     hf_config.save_pretrained(tmp_path)

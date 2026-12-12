@@ -150,3 +150,19 @@ def test_cute_dsl_mxfp8_experts_apply_the_clamp(
     assert torch.isfinite(output).all()
     error = (output.float() - expected).norm() / expected.norm()
     assert error < 0.05, error.item()
+
+    up, down, alpha = kernel._w1_sf, kernel._w2_sf, kernel._alpha
+    assert up is not None and down is not None and alpha is not None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_up = up.clone()
+        captured_down = down.clone()
+
+    for a, b in ((123, 124), (125, 122)):
+        weights.w13_weight_scale.fill_(a)
+        weights.w2_weight_scale.fill_(b)
+        kernel.process_weights_after_loading(weights)
+        graph.replay()
+        assert torch.all(captured_up == a)
+        assert torch.all(captured_down == b)
+        assert kernel._alpha is alpha

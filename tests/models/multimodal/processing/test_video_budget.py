@@ -193,7 +193,7 @@ def test_embedding_gemma2_video_budget_uses_effective_options(
     ("model_id", "max_model_len"),
     [
         ("zai-org/GLM-4.1V-9B-Thinking", 16384),
-        ("AIDC-AI/Ovis2.5-2B", 32768),
+        ("ATH-MaaS/Ovis2.5-2B", 32768),
         ("OpenGVLab/InternVL3-1B", 16384),
         ("internlm/Intern-S1", 16384),
         ("baidu/ERNIE-4.5-VL-28B-A3B-PT", 32768),

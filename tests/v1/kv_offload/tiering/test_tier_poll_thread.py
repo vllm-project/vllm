@@ -43,7 +43,9 @@ from vllm.v1.kv_offload.tiering.manager import (
 from .test_tiering_offloading import _mock_mmap_region
 
 _CTX = ReqContext(req_id="test")
-_EMPTY_SCHEDULE_END = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
+_EMPTY_SCHEDULE_END = ScheduleEndContext(
+    new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+)
 
 # Long enough that a 1ms-interval thread gets many rounds, short enough to keep
 # the suite quick.
