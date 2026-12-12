@@ -305,7 +305,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_FP8_MFMA_PAGE_ATTN: bool = False
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
-    VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool | None = None
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -2187,10 +2187,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER", "1"))
     ),
     # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce.
-    # This backend has a strict single-stream contract and is opt-in while its
-    # integration is being qualified.
-    "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
-        int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
+    # Unset (default): used for small all-reduces (up to 8 MiB at TP2, 16 KiB
+    # at TP4, 1 MiB at TP8) when all TP GPUs are RTX PRO Blackwell (SM 12.0) on
+    # one node with CUDA peer access between every pair and no NVLink, unless
+    # custom all-reduce is disabled. Peer access is verified with vLLM's cached
+    # write/readback P2P test even if VLLM_SKIP_P2P_CHECK=1. The first start
+    # on a machine runs a one-time tune (seconds, up to about a minute at TP8),
+    # cached in the FlashInfer autotune cache directory. Results are close to,
+    # but not bit-identical with, NCCL. VLLM_LOGGING_LEVEL=DEBUG logs why it is
+    # not used.
+    # "1": use it at TP 2, 4 or 8 on any GPU for every size it supports; fails
+    # at startup without peer access. "0": never use it.
+    "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: maybe_convert_bool(
+        os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", None)
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

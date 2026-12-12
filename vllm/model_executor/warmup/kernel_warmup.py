@@ -397,7 +397,10 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     # resolve every CUDA Graph bucket before capture begins.
     # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,
     # which initializes CUDA at import time and must not run at module scope.
-    if envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
+    if (
+        envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC is not False
+        and worker.vllm_config.parallel_config.tensor_parallel_size > 1
+    ):
         from vllm.distributed.device_communicators import (
             flashinfer_pcie_ipc_all_reduce,
         )
