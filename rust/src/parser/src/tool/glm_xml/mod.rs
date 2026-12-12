@@ -15,6 +15,7 @@ use crate::tool::Tool;
 
 mod glm45_moe;
 mod glm47_moe;
+mod structural_tag;
 
 pub use glm45_moe::Glm45MoeToolParser;
 pub use glm47_moe::Glm47MoeToolParser;
