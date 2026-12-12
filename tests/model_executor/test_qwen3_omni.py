@@ -14,6 +14,7 @@ from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoderConfig,
 )
 
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.config import ParallelConfig, SpeculativeConfig
 from vllm.multimodal.processing import InputProcessingContext
 from vllm.platforms import current_platform
@@ -415,6 +416,37 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
         loaded_model = dspark_utils.load_dspark_model(target_model, vllm_config)
 
     assert loaded_model.model.embed_tokens is target_embedding
+
+
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_qwen3_omni_audio_encoder_initializes_without_tensor_scalar(
+    device, monkeypatch, default_vllm_config
+):
+    from vllm.model_executor.models.qwen3_omni_moe_thinker import (
+        Qwen3OmniMoeAudioEncoder,
+    )
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    monkeypatch.setattr(
+        current_platform,
+        "get_vit_attn_backend",
+        lambda *args, **kwargs: AttentionBackendEnum.TORCH_SDPA,
+    )
+    config = Qwen3OmniMoeAudioEncoderConfig(
+        d_model=64,
+        encoder_layers=1,
+        encoder_attention_heads=4,
+        encoder_ffn_dim=128,
+        downsample_hidden_size=32,
+        output_dim=48,
+        n_window=50,
+        n_window_infer=800,
+    )
+    with override_parallel_groups(SingleRankGroup()), torch.device(device):
+        encoder = Qwen3OmniMoeAudioEncoder(config)
+
+    assert encoder.window_aftercnn == 104
+    assert encoder.device.type == device
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Requires a GPU")
