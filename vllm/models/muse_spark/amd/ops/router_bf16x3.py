@@ -9,6 +9,7 @@ import functools
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 # (max tokens, BLOCK_M, BLOCK_N, BLOCK_K, splits, num_warps) for the Muse router
@@ -18,7 +19,12 @@ _CONFIGS_CDNA4 = (
     (64, 64, 32, 128, 32, 2),
     (128, 64, 32, 128, 16, 2),
     (256, 64, 64, 128, 16, 4),
-    (1024, 128, 64, 128, 16, 8),
+    # 128/64/128 exceeds the 160 KiB of LDS on Triton 3.9, so ROCm splits it.
+    *(
+        ((512, 128, 64, 64, 16, 8), (1024, 128, 128, 64, 16, 8))
+        if current_platform.is_rocm()
+        else ((1024, 128, 64, 128, 16, 8),)
+    ),
     (4096, 128, 128, 64, 8, 8),
     (None, 128, 128, 64, 4, 8),
 )
