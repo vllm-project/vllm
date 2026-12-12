@@ -13,6 +13,10 @@ import torch
 
 from vllm.platforms import current_platform
 
+SKIPPING_WEIGHT_INIT: ContextVar[bool] = ContextVar(
+    "skipping_weight_init", default=False
+)
+
 _weights_pre_processed: ContextVar[bool] = ContextVar(
     "weights_pre_processed", default=False
 )
