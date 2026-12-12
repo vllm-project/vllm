@@ -107,6 +107,7 @@ th {
 | Prefix Repetition | ✅ | ✅ | `synthetic` |
 | HuggingFace-VisionArena | ✅ | ✅ | `lmarena-ai/VisionArena-Chat` |
 | HuggingFace-MMVU | ✅ | ✅ | `yale-nlp/MMVU` |
+| HuggingFace-DocVQA | ✅ | ✅ | `lmms-lab/DocVQA` (subsets `DocVQA`, `InfographicVQA`) |
 | HuggingFace-InstructCoder | ✅ | ✅ | `likaixin/InstructCoder` |
 | HuggingFace-AIMO | ✅ | ✅ | `project-numina/aimo-validation-aime`, `project-numina/NuminaMath-1.5`, `project-numina/NuminaMath-CoT` |
 | HuggingFace-Other | ✅ | ✅ | `lmms-lab/LLaVA-OneVision-Data`, `Aeala/ShareGPT_Vicuna_unfiltered` |
