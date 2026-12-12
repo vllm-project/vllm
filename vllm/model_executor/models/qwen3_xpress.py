@@ -301,6 +301,7 @@ class Qwen3XPressForCausalLM(DFlashQwen3ForCausalLM):
         self.config = self.draft_model_config.hf_config
         if getattr(self.config, "draft_vocab_size", None) is None:
             self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
+        assert self.config.draft_vocab_size is not None
         target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
         self.model = Qwen3XPressModel(
             vllm_config=vllm_config,

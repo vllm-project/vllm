@@ -627,7 +627,7 @@ def supports_multimodal(model: object) -> TypeIs[SupportsMultiModal]: ...
 
 def supports_multimodal(
     model: type[object] | object,
-) -> TypeIs[type[SupportsMultiModal]] | TypeIs[SupportsMultiModal]:
+) -> bool | TypeIs[type[SupportsMultiModal]] | TypeIs[SupportsMultiModal]:
     return getattr(model, "supports_multimodal", False)
 
 
@@ -645,7 +645,11 @@ def supports_multimodal_embeddings(
 
 def supports_multimodal_embeddings(
     model: type[object] | object,
-) -> TypeIs[type[SupportsMultiModalEmbeddings]] | TypeIs[SupportsMultiModalEmbeddings]:
+) -> (
+    bool
+    | TypeIs[type[SupportsMultiModalEmbeddings]]
+    | TypeIs[SupportsMultiModalEmbeddings]
+):
     return getattr(model, "supports_multimodal_embeddings", False)
 
 
@@ -673,7 +677,7 @@ def supports_multimodal_pruning(model: object) -> TypeIs[SupportsMultiModalPruni
 
 def supports_multimodal_pruning(
     model: type[object] | object,
-) -> TypeIs[type[SupportsMultiModalPruning]] | TypeIs[SupportsMultiModalPruning]:
+) -> bool | TypeIs[type[SupportsMultiModalPruning]] | TypeIs[SupportsMultiModalPruning]:
     return getattr(model, "supports_multimodal_pruning", False)
 
 
@@ -713,7 +717,7 @@ def supports_score_template(model: object) -> TypeIs[SupportsScoreTemplate]: ...
 
 def supports_score_template(
     model: type[object] | object,
-) -> TypeIs[type[SupportsScoreTemplate]] | TypeIs[SupportsScoreTemplate]:
+) -> bool | TypeIs[type[SupportsScoreTemplate]] | TypeIs[SupportsScoreTemplate]:
     return getattr(model, "supports_score_template", False)
 
 
@@ -754,7 +758,7 @@ def supports_kv_cache_grouping(
 
 def supports_kv_cache_grouping(
     model: type[object] | object,
-) -> TypeIs[type[SupportsKVCacheGrouping]] | TypeIs[SupportsKVCacheGrouping]:
+) -> bool | TypeIs[type[SupportsKVCacheGrouping]] | TypeIs[SupportsKVCacheGrouping]:
     return isinstance(model, SupportsKVCacheGrouping)
 
 
@@ -801,7 +805,7 @@ def supports_lora(model: object) -> TypeIs[SupportsLoRA]: ...
 
 def supports_lora(
     model: type[object] | object,
-) -> TypeIs[type[SupportsLoRA]] | TypeIs[SupportsLoRA]:
+) -> bool | TypeIs[type[SupportsLoRA]] | TypeIs[SupportsLoRA]:
     result = _supports_lora(model)
 
     if not result:
@@ -971,7 +975,7 @@ def supports_hc_sp(model: object) -> TypeIs[SupportsHCSP]: ...
 
 def supports_hc_sp(
     model: type[object] | object,
-) -> TypeIs[type[SupportsHCSP]] | TypeIs[SupportsHCSP]:
+) -> bool | TypeIs[type[SupportsHCSP]] | TypeIs[SupportsHCSP]:
     return getattr(model, "supports_hc_sp", False)
 
 
@@ -997,7 +1001,7 @@ def has_inner_state(model: object) -> TypeIs[HasInnerState]: ...
 
 def has_inner_state(
     model: type[object] | object,
-) -> TypeIs[type[HasInnerState]] | TypeIs[HasInnerState]:
+) -> bool | TypeIs[type[HasInnerState]] | TypeIs[HasInnerState]:
     return getattr(model, "has_inner_state", False)
 
 
@@ -1024,7 +1028,7 @@ def is_attention_free(model: object) -> TypeIs[IsAttentionFree]: ...
 
 def is_attention_free(
     model: type[object] | object,
-) -> TypeIs[type[IsAttentionFree]] | TypeIs[IsAttentionFree]:
+) -> bool | TypeIs[type[IsAttentionFree]] | TypeIs[IsAttentionFree]:
     return getattr(model, "is_attention_free", False)
 
 
@@ -1089,7 +1093,7 @@ def is_hybrid(model: object) -> TypeIs[IsHybrid]: ...
 
 def is_hybrid(
     model: type[object] | object,
-) -> TypeIs[type[IsHybrid]] | TypeIs[IsHybrid]:
+) -> bool | TypeIs[type[IsHybrid]] | TypeIs[IsHybrid]:
     return getattr(model, "is_hybrid", False)
 
 
@@ -1230,7 +1234,7 @@ def has_noops(model: object) -> TypeIs[HasNoOps]: ...
 
 def has_noops(
     model: type[object] | object,
-) -> TypeIs[type[HasNoOps]] | TypeIs[HasNoOps]:
+) -> bool | TypeIs[type[HasNoOps]] | TypeIs[HasNoOps]:
     return getattr(model, "has_noops", False)
 
 
@@ -1276,7 +1280,7 @@ def supports_replayssm(model: object) -> TypeIs[SupportsReplaySSM]: ...
 
 def supports_replayssm(
     model: type[object] | object,
-) -> TypeIs[type[SupportsReplaySSM]] | TypeIs[SupportsReplaySSM]:
+) -> bool | TypeIs[type[SupportsReplaySSM]] | TypeIs[SupportsReplaySSM]:
     return getattr(model, "supports_replayssm", False)
 
 
@@ -1380,7 +1384,7 @@ def supports_realtime(model: object) -> TypeIs[SupportsRealtime]: ...
 
 def supports_realtime(
     model: type[object] | object,
-) -> TypeIs[type[SupportsRealtime]] | TypeIs[SupportsRealtime]:
+) -> bool | TypeIs[type[SupportsRealtime]] | TypeIs[SupportsRealtime]:
     return getattr(model, "supports_realtime", False)
 
 
@@ -1624,7 +1628,7 @@ def supports_transcription(model: object) -> TypeIs[SupportsTranscription]: ...
 
 def supports_transcription(
     model: type[object] | object,
-) -> TypeIs[type[SupportsTranscription]] | TypeIs[SupportsTranscription]:
+) -> bool | TypeIs[type[SupportsTranscription]] | TypeIs[SupportsTranscription]:
     return getattr(model, "supports_transcription", False)
 
 
@@ -1667,7 +1671,7 @@ def supports_any_eagle(model: object) -> TypeIs[SupportsEagleBase]: ...
 
 def supports_any_eagle(
     model: type[object] | object,
-) -> TypeIs[type[SupportsEagleBase]] | TypeIs[SupportsEagleBase]:
+) -> bool | TypeIs[type[SupportsEagleBase]] | TypeIs[SupportsEagleBase]:
     """Check if model supports any EAGLE variant (1, 2, or 3)."""
     return supports_eagle(model) or supports_eagle3(model)
 
@@ -1811,7 +1815,7 @@ class EagleModelMixin:
 def _get_decoder_holder(model: object) -> object:
     parent_ref = model
     if hasattr(model, "get_language_model"):
-        parent_ref = model.get_language_model()
+        parent_ref = getattr(model, "get_language_model")()  # noqa: B009
     elif hasattr(model, "language_model"):
         parent_ref = model.language_model
     # The Transformers modeling backend's `.model` is the HF model, not the decoder
@@ -1854,7 +1858,7 @@ def supports_eagle(model: object) -> TypeIs[SupportsEagle]: ...
 
 def supports_eagle(
     model: type[object] | object,
-) -> TypeIs[type[SupportsEagle]] | TypeIs[SupportsEagle]:
+) -> bool | TypeIs[type[SupportsEagle]] | TypeIs[SupportsEagle]:
     return isinstance(model, SupportsEagle)
 
 
@@ -1901,7 +1905,7 @@ class SupportsEagle3(SupportsEagleBase, Protocol):
         assert hasattr(holder, "layers"), (
             "Model instance must have 'layers' attribute to get number of layers"
         )
-        num_layers = len(holder.layers)
+        num_layers = len(getattr(holder, "layers"))  # noqa: B009
         return (2, num_layers // 2, num_layers - 3)
 
 
@@ -1915,7 +1919,7 @@ def supports_eagle3(model: object) -> TypeIs[SupportsEagle3]: ...
 
 def supports_eagle3(
     model: type[object] | object,
-) -> TypeIs[type[SupportsEagle3]] | TypeIs[SupportsEagle3]:
+) -> bool | TypeIs[type[SupportsEagle3]] | TypeIs[SupportsEagle3]:
     return isinstance(model, SupportsEagle3)
 
 
@@ -1965,7 +1969,7 @@ def supports_mrope(model: object) -> TypeIs[SupportsMRoPE]: ...
 
 def supports_mrope(
     model: type[object] | object,
-) -> TypeIs[type[SupportsMRoPE]] | TypeIs[SupportsMRoPE]:
+) -> bool | TypeIs[type[SupportsMRoPE]] | TypeIs[SupportsMRoPE]:
     return isinstance(model, SupportsMRoPE)
 
 
@@ -2162,5 +2166,5 @@ def supports_encoder_cudagraph(
 
 def supports_encoder_cudagraph(
     model: type[object] | object,
-) -> TypeIs[type[SupportsEncoderCudaGraph]] | TypeIs[SupportsEncoderCudaGraph]:
+) -> bool | TypeIs[type[SupportsEncoderCudaGraph]] | TypeIs[SupportsEncoderCudaGraph]:
     return isinstance(model, SupportsEncoderCudaGraph)

@@ -458,7 +458,10 @@ class BertPoolingModel(BertModel):
     is_pooling_model = True
 
     # Unlike `BertModel`, this model has a pooler to load weights into.
-    hf_to_vllm_mapper = replace(BertModel.hf_to_vllm_mapper, orig_to_new_prefix={})
+    hf_to_vllm_mapper = replace(
+        BertModel.hf_to_vllm_mapper or WeightsMapper(),
+        orig_to_new_prefix={},
+    )
 
     def __init__(
         self,

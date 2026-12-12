@@ -259,7 +259,9 @@ def _configure_ling_fp8_quant_config(
     if not isinstance(hf_quant_config, dict):
         return
 
-    quant_config.is_scale_e8m0 = (  # type: ignore[attr-defined]
+    # `is_scale_e8m0` is not declared on Fp8Config: it is attached
+    # dynamically here and read back via getattr in Fp8LinearMethod.
+    quant_config.is_scale_e8m0 = (  # ty: ignore[missing-attribute]
         hf_quant_config.get("scale_fmt") == "ue8m0"
     )
 
@@ -1110,6 +1112,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 (q, k, v),
             )
         if spec_sequence_masks is not None:
+            assert q_spec is not None and k_spec is not None and v_spec is not None
             assert g1_spec is not None
             assert beta_spec is not None
             assert spec_query_start_loc is not None
@@ -1202,6 +1205,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
 
         if spec_sequence_masks is not None and out is not None:
             assert spec_token_indx is not None and non_spec_token_indx is not None
+            assert out_spec is not None
             merged_out = torch.empty(
                 (1, num_actual_tokens, *out_spec.shape[2:]),
                 dtype=out_spec.dtype,
@@ -1211,8 +1215,12 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             merged_out.index_copy_(1, non_spec_token_indx, out)
             core_attn_out[0, :num_actual_tokens] = merged_out[0, :num_actual_tokens]
         elif spec_sequence_masks is not None:
+            assert out_spec is not None
             core_attn_out[0, :num_actual_tokens] = out_spec[0, :num_actual_tokens]
         else:
+            # The non-speculative path always produces an output when
+            # there are no speculative sequences to merge.
+            assert out is not None
             core_attn_out[0, :num_actual_tokens] = out[0, :num_actual_tokens]
 
 

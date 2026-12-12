@@ -1924,6 +1924,9 @@ class Ernie4_5_VLMoeForConditionalGeneration(
         }
 
         if self.visual_token_mask is not None:
+            # The mask is only set by embed_input_ids, whose output is
+            # always passed back here as inputs_embeds.
+            assert inputs_embeds is not None
             if self.visual_token_mask.shape[0] != inputs_embeds.shape[0]:
                 padding_len = inputs_embeds.shape[0] - self.visual_token_mask.shape[0]
                 # right pad False

@@ -481,7 +481,9 @@ class NanoNemotronVLMultiModalProcessor(
             elif self.info.is_dynamic_tiler:
                 num_tokens_per_image = out_mm_data["num_tokens_per_image"]
                 assert isinstance(num_tokens_per_image, list)
-                feature_size = num_tokens_per_image[item_idx]
+                # Declared as list[int] on the inputs schema; the batched
+                # mapping only types it as nested tensors.
+                feature_size = cast(int, num_tokens_per_image[item_idx])
             else:
                 assert isinstance(images, ImageProcessorItems)
                 image_size = images.get_image_size(item_idx)

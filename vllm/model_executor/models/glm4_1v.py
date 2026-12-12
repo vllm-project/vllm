@@ -1871,6 +1871,9 @@ class Glm4vMultiModalProcessor(BaseMultiModalProcessor[Glm4vProcessingInfo]):
                     and metadata_overrides[i] is not None
                 ):
                     metadata = metadata_overrides[i]
+                # _video_timestamps indexes into the metadata dict, so a
+                # video without metadata cannot be timestamped.
+                assert metadata is not None
                 timestamps.append(self.info._video_timestamps(video_array, metadata))
             processed["timestamps"] = timestamps
         return processed

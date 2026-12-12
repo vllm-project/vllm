@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+import typing
+from collections.abc import Callable, Iterable
 from itertools import islice
+from typing import TYPE_CHECKING, TypeAlias
 
 import torch
 from torch import nn
@@ -71,6 +73,18 @@ from .utils import (
     make_layers,
     maybe_prefix,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.flash_attn_diffkv import (
+        FlashAttentionDiffKVBackend,
+    )
+    from vllm.v1.attention.backends.triton_attn_diffkv import (
+        TritonAttentionDiffKVBackend,
+    )
+
+    DiffKVBackendCls: TypeAlias = (
+        type[FlashAttentionDiffKVBackend] | type[TritonAttentionDiffKVBackend]
+    )
 
 logger = init_logger(__name__)
 
@@ -335,7 +349,12 @@ class MiMoV2Attention(nn.Module):
                         self.v_head_dim,
                         self.head_dim,
                     )
-                fa_backend = AttentionBackendEnum.FLASH_ATTN_DIFFKV.get_class()
+                # `get_class` only promises an AttentionBackend, which does
+                # not declare this DiffKV-only capability check.
+                fa_backend = typing.cast(
+                    "type[FlashAttentionDiffKVBackend]",
+                    AttentionBackendEnum.FLASH_ATTN_DIFFKV.get_class(),
+                )
                 assert hasattr(fa_backend, "is_supported_on_current_device")
                 if fa_backend.is_supported_on_current_device(
                     head_size=self.head_dim,
@@ -349,8 +368,11 @@ class MiMoV2Attention(nn.Module):
             if backend_enum.name.endswith("_DIFFKV"):
                 # DiffKV takes V's head size as a backend class attribute;
                 # unified attention reads it from the layer's KV spec.
+                # `get_class` only promises an AttentionBackend, which does
+                # not declare this DiffKV-only setter.
                 assert hasattr(attn_backend, "set_head_size_v")
-                attn_backend.set_head_size_v(self.v_head_dim)
+                diffkv_backend = typing.cast("DiffKVBackendCls", attn_backend)
+                diffkv_backend.set_head_size_v(self.v_head_dim)
             logger.info_once("Using %s for attention.", attn_backend.get_name())
         else:
             attn_backend = None
@@ -971,7 +993,13 @@ class MiMoV2Model(nn.Module, EagleModelMixin):
                     continue
 
                 param = params_dict[name_rewritten]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                # The stacked weight carries a sharded loader taking the
+                # shard id; `getattr` alone resolves to the 2-argument
+                # default loader for the type checker.
+                weight_loader = typing.cast(
+                    Callable[..., bool],
+                    getattr(param, "weight_loader", default_weight_loader),
+                )
                 weight_loader(param, loaded_weight, stacked_shard_id)
                 loaded_params.add(name_rewritten)
 

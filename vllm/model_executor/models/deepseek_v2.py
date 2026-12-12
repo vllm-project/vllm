@@ -1238,7 +1238,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         self.use_sequence_parallel_moe = (
             parallel_config.use_sequence_parallel_moe and is_moe_layer
         )
-        attn_kwargs = (
+        attn_kwargs: dict[str, typing.Any] = (
             {"index_group_builder": index_group_builder}
             if attn_cls is DeepseekV2MLAAttention
             else {}
