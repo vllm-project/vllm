@@ -12849,18 +12849,6 @@
     ],
     "vllm/v1/attention/backends/flash_attn.py": [
       {
-        "rule": "missing-module-member",
-        "startColumn": 65,
-        "endColumn": 83,
-        "lineCount": 1
-      },
-      {
-        "rule": "unknown-argument",
-        "startColumn": 24,
-        "endColumn": 42,
-        "lineCount": 1
-      },
-      {
         "rule": "invalid-argument-type",
         "startColumn": 16,
         "endColumn": 65,
