@@ -102,6 +102,10 @@ def get_layer_from_name(layer_name: str) -> MoERunnerInterface:
 if TYPE_CHECKING:
     from typing import TypeAlias
 
+    from vllm.model_executor.layers.fused_moe.rdna3_decode_tail import (
+        Rdna3MoEDecodeTail,
+    )
+
     _layer_name_type: TypeAlias = str | LayerName
 else:
     _layer_name_type = LayerName if _USE_LAYERNAME else str
@@ -223,6 +227,40 @@ direct_register_custom_op(
 )
 
 
+def _moe_forward_decode_tail(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    layer_name: _layer_name_type,
+) -> torch.Tensor:
+    layer = cast("MoERunner", get_layer_from_name(_resolve_layer_name(layer_name)))
+    assert layer._decode_tail is not None
+    if layer._decode_tail.supports(hidden_states):
+        return layer._decode_tail(hidden_states)
+    shared_output, fused_output = _unpack(
+        layer._forward_impl(hidden_states, router_logits, hidden_states)
+    )
+    return cast(torch.Tensor, shared_output) + cast(torch.Tensor, fused_output)
+
+
+def _moe_forward_decode_tail_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    layer_name: _layer_name_type,
+) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
+
+
+# The token count is only known at run time under torch.compile, so the
+# choice between the RDNA3 decode tail and the generic path is made inside
+# this op.
+direct_register_custom_op(
+    op_name="moe_forward_decode_tail",
+    op_func=_moe_forward_decode_tail,
+    fake_impl=_moe_forward_decode_tail_fake,
+    tags=(torch.Tag.needs_exact_strides,),
+)
+
+
 def _unpack(
     result: torch.Tensor
     | UnfinalizedMoEOutput
@@ -306,6 +344,12 @@ class MoERunner(MoERunnerInterface):
 
         self._forward_entry = self._select_forward()
 
+        self._decode_tail: Rdna3MoEDecodeTail | None = None
+        if current_platform.is_rocm():
+            from vllm.model_executor.layers.fused_moe import rdna3_decode_tail
+
+            self._decode_tail = rdna3_decode_tail.Rdna3MoEDecodeTail.maybe_create(self)
+
         # For smuggling this layer into the fused moe custom op
         register_layer_for_moe_forward_op(get_current_vllm_config(), self)
 
@@ -360,6 +404,8 @@ class MoERunner(MoERunnerInterface):
         every load or reload, refilling the fused tensor in place so captured
         CUDA graphs see updated gates.
         """
+        if self._decode_tail is not None:
+            self._decode_tail.process_weights_after_loading()
         if not self._fse_fuse_gate:
             return
         assert self.gate is not None and self.shared_expert_gate is not None
@@ -763,6 +809,16 @@ class MoERunner(MoERunnerInterface):
         1. pytorch cannot handle union types in custom op signatures so
            _moe_forward and _moe_forward_shared must be split.
         """
+        if (
+            self._decode_tail is not None
+            and self._decode_tail.enabled
+            and shared_experts_input is None
+        ):
+            result = torch.ops.vllm.moe_forward_decode_tail(
+                hidden_states, router_logits, self._encode_layer_name()
+            )
+            return self._maybe_reduce_final_output(result, None, False)
+
         # Apply transform for routed experts (e.g., latent projection for
         # latent MoE). When the caller pre-applies the routed input transform
         # outside the runner (e.g. to overlap it on a separate stream), it
