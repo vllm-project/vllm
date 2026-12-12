@@ -234,3 +234,259 @@ def test_naive_dp_modular_prepare_defers_quant_for_fp8_triton_lora():
     torch.testing.assert_close(
         lora_ctx.local_token_lora_mapping, torch.cat([local_mapping, local_mapping])
     )
+
+
+def _ref_scaled_fp8_quant(
+    input: torch.Tensor,
+    scale: torch.Tensor | None = None,
+    num_token_padding: int | None = None,
+    scale_ub: torch.Tensor | None = None,
+    use_per_token_if_dynamic: bool = False,
+    output: torch.Tensor | None = None,
+    group_shape: tuple[int, int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.platforms import current_platform
+
+    fp8_dtype = current_platform.fp8_dtype()
+    fmax = float(torch.finfo(fp8_dtype).max)
+    x = input.float()
+    if scale is None:
+        if use_per_token_if_dynamic:
+            scale = (x.abs().amax(dim=-1, keepdim=True) / fmax).clamp(min=1e-12)
+        else:
+            scale = (x.abs().amax().reshape(1) / fmax).clamp(min=1e-12)
+    q = (x / scale).clamp(-fmax, fmax).to(fp8_dtype)
+    return q, scale
+
+
+def _make_peer_ep_group(
+    peer_hidden: torch.Tensor,
+    peer_weights: torch.Tensor,
+    peer_ids: torch.Tensor,
+    peer_logits: torch.Tensor,
+    peer_extra_fn=None,
+) -> MagicMock:
+    def _all_gatherv_two(rank0_tensors: list[torch.Tensor], peer_tensors):
+        sizes = [rank0_tensors[0].shape[0], peer_tensors[0].shape[0]]
+        if sizes[0] != sizes[1]:
+            for t in rank0_tensors:
+                assert t.shape[0] == sizes[0], f"{t.shape[0]} != {sizes[0]}"
+            for t in peer_tensors:
+                assert t.shape[0] == sizes[1], f"{t.shape[0]} != {sizes[1]}"
+        return [
+            torch.cat([t0, t1], dim=0) for t0, t1 in zip(rank0_tensors, peer_tensors)
+        ]
+
+    def _peer_hidden_for(hidden: torch.Tensor) -> torch.Tensor:
+        if hidden.dtype == peer_hidden.dtype:
+            return peer_hidden
+        return _ref_scaled_fp8_quant(peer_hidden, None)[0]
+
+    def _dispatch(hidden, weights, ids, extra_tensors=None, **kwargs):
+        r0 = [hidden, weights, ids]
+        r1 = [_peer_hidden_for(hidden), peer_weights, peer_ids]
+        if extra_tensors is not None:
+            r0.extend(extra_tensors)
+            r1.extend(peer_extra_fn())
+        gathered = _all_gatherv_two(r0, r1)
+        if extra_tensors is None:
+            return gathered[0], gathered[1], gathered[2]
+        return gathered[0], gathered[1], gathered[2], gathered[3:]
+
+    def _dispatch_logits(hidden, logits, extra_tensors=None, **kwargs):
+        r0 = [hidden, logits]
+        r1 = [_peer_hidden_for(hidden), peer_logits]
+        if extra_tensors is not None:
+            r0.extend(extra_tensors)
+            r1.extend(peer_extra_fn())
+        gathered = _all_gatherv_two(r0, r1)
+        if extra_tensors is None:
+            return gathered[0], gathered[1]
+        return gathered[0], gathered[1], gathered[2:]
+
+    ep_group = MagicMock()
+    ep_group.dispatch.side_effect = _dispatch
+    ep_group.dispatch_router_logits.side_effect = _dispatch_logits
+    return ep_group
+
+
+@pytest.fixture
+def fp8_quant_patch():
+    from vllm.model_executor.layers.fused_moe import utils as moe_utils
+
+    dbo, capturing = _dbo_state(dbo_active=False, capturing=False)
+    with (
+        dbo,
+        capturing,
+        patch.object(moe_utils.ops, "scaled_fp8_quant", _ref_scaled_fp8_quant),
+    ):
+        yield
+
+
+def _fp8_cfg(a1_scale: torch.Tensor | None = None, per_act_token: bool = False):
+    from vllm.model_executor.layers.fused_moe.config import fp8_w8a8_moe_quant_config
+
+    return fp8_w8a8_moe_quant_config(
+        w1_scale=torch.ones(4),
+        w2_scale=torch.ones(4),
+        a1_scale=a1_scale,
+        per_act_token_quant=per_act_token,
+    )
+
+
+@pytest.mark.parametrize("entrypoint", ["modular", "monolithic", "monolithic_routed"])
+@pytest.mark.parametrize("rank_sizes", [(3, 5), (2, 2)])
+def test_dynamic_per_tensor_fp8_quantizes_after_dispatch(
+    entrypoint: str, rank_sizes: tuple[int, int], fp8_quant_patch
+):
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+        MoEPrepareAndFinalizeNaiveDPEPMonolithic,
+    )
+    from vllm.platforms import current_platform
+
+    m0, m1 = rank_sizes
+    torch.manual_seed(0)
+    h0 = torch.randn(m0, 8, dtype=torch.bfloat16)
+    h1 = (torch.randn(m1, 8, dtype=torch.bfloat16) + 2.0) * 64.0
+    w0, w1 = torch.rand(m0, 2), torch.rand(m1, 2)
+    ids0 = torch.zeros((m0, 2), dtype=torch.int32)
+    ids1 = torch.ones((m1, 2), dtype=torch.int32)
+    logits0, logits1 = torch.randn(m0, 4), torch.randn(m1, 4)
+    quant_config = _fp8_cfg()
+
+    ep_group = _make_peer_ep_group(
+        h1,
+        w1,
+        ids1,
+        logits1,
+        peer_extra_fn=lambda: [_ref_scaled_fp8_quant(h1, None)[1]],
+    )
+    with patch.object(naive_dp_ep, "get_ep_group", return_value=ep_group):
+        if entrypoint == "modular":
+            pf = MoEPrepareAndFinalizeNaiveDPEPModular()
+            a1q, a1q_scale, _, _, _ = pf.prepare(
+                h0, w0, ids0, 4, None, False, quant_config
+            )
+        elif entrypoint == "monolithic":
+            pf = MoEPrepareAndFinalizeNaiveDPEPMonolithic()
+            a1q, a1q_scale, _ = pf.prepare(h0, logits0, quant_config)
+        else:
+            pf = MoEPrepareAndFinalizeNaiveDPEPMonolithic()
+            a1q, a1q_scale, _, _ = pf.prepare_routed(
+                h0, w0, ids0, quant_config=quant_config
+            )
+
+    assert a1q.dtype == current_platform.fp8_dtype() and a1q.shape == (m0 + m1, 8)
+    assert a1q_scale is not None and a1q_scale.numel() == 1
+    torch.testing.assert_close(
+        a1q.float() * a1q_scale,
+        torch.cat([h0, h1], dim=0).float(),
+        rtol=0.15,
+        atol=2.0,
+    )
+
+
+def test_static_per_tensor_fp8_1d_scale_skips_scale_gather(fp8_quant_patch):
+    from vllm.platforms import current_platform
+
+    torch.manual_seed(1)
+    static_scale = torch.tensor([0.5], dtype=torch.float32)
+    h0 = torch.randn(3, 8, dtype=torch.bfloat16)
+    h1_q, _ = _ref_scaled_fp8_quant(
+        torch.randn(5, 8, dtype=torch.bfloat16), static_scale
+    )
+    ep_group = _make_peer_ep_group(
+        h1_q,
+        torch.rand(5, 2),
+        torch.ones((5, 2), dtype=torch.int32),
+        torch.randn(5, 4),
+        peer_extra_fn=lambda: [static_scale],
+    )
+    pf = MoEPrepareAndFinalizeNaiveDPEPModular()
+    with patch.object(naive_dp_ep, "get_ep_group", return_value=ep_group):
+        a1q, a1q_scale, _, _, _ = pf.prepare(
+            h0,
+            torch.rand(3, 2),
+            torch.zeros((3, 2), dtype=torch.int32),
+            4,
+            None,
+            False,
+            _fp8_cfg(a1_scale=static_scale),
+        )
+
+    assert ep_group.dispatch.call_args.kwargs["extra_tensors"] is None
+    assert a1q.dtype == current_platform.fp8_dtype() and a1q.shape == (8, 8)
+    assert a1q_scale is not None and torch.equal(a1q_scale, static_scale)
+
+
+def test_dynamic_per_token_fp8_gathers_scales(fp8_quant_patch):
+    from vllm.platforms import current_platform
+
+    torch.manual_seed(2)
+    h0 = torch.randn(3, 8, dtype=torch.bfloat16)
+    h1 = torch.randn(5, 8, dtype=torch.bfloat16) * 32.0
+    h1_q, h1_s = _ref_scaled_fp8_quant(h1, None, use_per_token_if_dynamic=True)
+    ep_group = _make_peer_ep_group(
+        h1_q,
+        torch.rand(5, 2),
+        torch.ones((5, 2), dtype=torch.int32),
+        torch.randn(5, 4),
+        peer_extra_fn=lambda: [h1_s],
+    )
+    pf = MoEPrepareAndFinalizeNaiveDPEPModular()
+    with patch.object(naive_dp_ep, "get_ep_group", return_value=ep_group):
+        a1q, a1q_scale, _, _, _ = pf.prepare(
+            h0,
+            torch.rand(3, 2),
+            torch.zeros((3, 2), dtype=torch.int32),
+            4,
+            None,
+            False,
+            _fp8_cfg(per_act_token=True),
+        )
+
+    assert a1q.dtype == current_platform.fp8_dtype() and a1q.shape == (8, 8)
+    assert a1q_scale is not None and a1q_scale.shape == (8, 1)
+    torch.testing.assert_close(
+        a1q.float() * a1q_scale,
+        torch.cat([h0, h1], dim=0).float(),
+        rtol=0.15,
+        atol=2.0,
+    )
+
+
+def test_dynamic_per_tensor_fp8_with_lora_and_defer_quant(fp8_quant_patch):
+    from vllm.platforms import current_platform
+
+    torch.manual_seed(3)
+    h0 = torch.randn(3, 8, dtype=torch.bfloat16)
+    h1 = (torch.randn(5, 8, dtype=torch.bfloat16) + 2.0) * 32.0
+    w0, w1 = torch.rand(3, 2), torch.rand(5, 2)
+    ids0 = torch.zeros((3, 2), dtype=torch.int32)
+    ids1 = torch.ones((5, 2), dtype=torch.int32)
+    lora0 = torch.tensor([0, 1, 0], dtype=torch.int32)
+    lora1 = torch.tensor([1, 1, 0, 2, 0], dtype=torch.int32)
+    lora_ctx = SimpleNamespace(
+        punica_wrapper=SimpleNamespace(
+            token_mapping_meta=SimpleNamespace(token_lora_mapping=lora0)
+        ),
+        local_token_lora_mapping=None,
+    )
+    ep_group = _make_peer_ep_group(
+        h1, w1, ids1, torch.randn(5, 4), peer_extra_fn=lambda: [lora1]
+    )
+    pf = MoEPrepareAndFinalizeNaiveDPEPModular()
+    pf.set_lora_context(lora_ctx)
+    quant_config = _fp8_cfg()
+    with patch.object(naive_dp_ep, "get_ep_group", return_value=ep_group):
+        a1q, a1q_scale, _, _, _ = pf.prepare(h0, w0, ids0, 4, None, False, quant_config)
+        deferred_a1, deferred_scale, _, _, _ = pf.prepare(
+            h0, w0, ids0, 4, None, False, quant_config, defer_input_quant=True
+        )
+
+    assert a1q.dtype == current_platform.fp8_dtype()
+    assert a1q_scale is not None and a1q_scale.numel() == 1
+    assert torch.equal(
+        lora_ctx.local_token_lora_mapping, torch.cat([lora0, lora1], dim=0)
+    )
+    assert deferred_a1.dtype == torch.bfloat16 and deferred_scale is None

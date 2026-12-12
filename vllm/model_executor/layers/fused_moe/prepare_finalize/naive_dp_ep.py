@@ -30,17 +30,14 @@ def _quantize_and_setup_dispatch(
     quant_config: FusedMoEQuantConfig,
     defer_input_quant: bool = False,
 ) -> tuple[torch.Tensor, list[torch.Tensor] | None, torch.Tensor | None]:
+    input_sf = (
+        quant_config.a1_gscale if quant_config.use_nvfp4_w4a4 else quant_config.a1_scale
+    )
     # Defer input quantization to the MoE kernel.
-    if defer_input_quant:
+    if defer_input_quant or quant_config.act_scale_is_tensor_wide(input_sf):
         a1q = a1
         a1q_scale = None
     else:
-        input_sf = (
-            quant_config.a1_gscale
-            if quant_config.use_nvfp4_w4a4
-            else quant_config.a1_scale
-        )
-
         # NOTE: swizzling pads the scales to multiple of 128
         # which makes the scales tensor different shape than
         # the hidden states, breaking the A2A kernel. So, we
@@ -55,13 +52,43 @@ def _quantize_and_setup_dispatch(
             mx_alignment=quant_config.mx_alignment,
         )
 
+    is_per_tensor_scale = quant_config.is_per_tensor and (
+        quant_config.use_fp8_w8a8 or quant_config.use_int8_w8a8
+    )
     # Skip gathering scales if we have static quantization
     # (the scale is a scalar, replicated on all ranks) or
     # if quantization is deferred.
-    skip_gather_scales = a1q_scale is None or a1q_scale.ndim == 0
+    skip_gather_scales = a1q_scale is None or a1q_scale.ndim == 0 or is_per_tensor_scale
     scales = None if skip_gather_scales else [a1q_scale]
 
     return a1q, scales, a1q_scale
+
+
+def _quantize_gathered_if_needed(
+    a1q: torch.Tensor,
+    a1q_scale: torch.Tensor | None,
+    quant_config: FusedMoEQuantConfig,
+    defer_input_quant: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if defer_input_quant or not quant_config.act_scale_is_tensor_wide(
+        quant_config.a1_scale
+    ):
+        return a1q, a1q_scale
+    if a1q.numel() == 0:
+        assert isinstance(quant_config.quant_dtype, torch.dtype)
+        return (
+            a1q.to(quant_config.quant_dtype),
+            torch.ones((1,), dtype=torch.float32, device=a1q.device),
+        )
+    return moe_kernel_quantize_input(
+        a1q,
+        None,
+        quant_dtype=quant_config.quant_dtype,
+        per_act_token_quant=quant_config.per_act_token_quant,
+        block_shape=quant_config.block_shape,
+        is_scale_swizzled=quant_config.is_scale_swizzled,
+        mx_alignment=quant_config.mx_alignment,
+    )
 
 
 def _unwrap_scale_and_prepare_for_moe(
@@ -226,7 +253,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         if extra_tensors is None:
             assert len(res) == 3
             a1q, topk_weights, topk_ids = res
-            a1q_scale = a1q_scale_orig
+            a1q, a1q_scale = _quantize_gathered_if_needed(
+                a1q, a1q_scale_orig, quant_config, defer_input_quant
+            )
         else:
             assert len(res) == 4
             a1q, topk_weights, topk_ids, gathered_extras = res
@@ -240,7 +269,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                     gathered_extras, quant_config
                 )
             else:
-                a1q_scale = a1q_scale_orig
+                a1q, a1q_scale = _quantize_gathered_if_needed(
+                    a1q, a1q_scale_orig, quant_config, defer_input_quant
+                )
 
         return a1q, a1q_scale, None, topk_ids, topk_weights
 
@@ -339,7 +370,9 @@ class MoEPrepareAndFinalizeNaiveDPEPMonolithic(mk.FusedMoEPrepareAndFinalizeMono
         if scales is None:
             assert len(res) == 2
             a1q, router_logits = res
-            a1q_scale = a1q_scale_orig
+            a1q, a1q_scale = _quantize_gathered_if_needed(
+                a1q, a1q_scale_orig, quant_config, defer_input_quant
+            )
         else:
             assert len(res) == 3
             a1q, router_logits, scales = res
@@ -372,7 +405,10 @@ class MoEPrepareAndFinalizeNaiveDPEPMonolithic(mk.FusedMoEPrepareAndFinalizeMono
         if scales is None:
             assert len(res) == 3
             a1q, topk_weights, topk_ids = res
-            return a1q, a1q_scale_orig, topk_weights, topk_ids
+            a1q, a1q_scale = _quantize_gathered_if_needed(
+                a1q, a1q_scale_orig, quant_config, defer_input_quant
+            )
+            return a1q, a1q_scale, topk_weights, topk_ids
         assert len(res) == 4
         a1q, topk_weights, topk_ids, gathered_scales = res
         a1q_scale = _unwrap_scale_and_prepare_for_moe(gathered_scales, quant_config)
