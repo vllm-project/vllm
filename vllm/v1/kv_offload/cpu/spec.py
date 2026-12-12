@@ -65,6 +65,14 @@ class CPUOffloadingSpec(OffloadingSpec):
                 ),
                 labelnames=("action_type", "outcome"),
             ),
+            CPUOffloadingMetrics.HINT_KEYS: OffloadingCounterMetadata(
+                documentation=(
+                    "Keys targeted by applied KV hint actions, labeled by "
+                    "action type and outcome (applied, not_cached, "
+                    "lease_limit, retained)."
+                ),
+                labelnames=("action_type", "outcome"),
+            ),
             CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
                     "Fraction of CPU KV-cache space currently pinned by active "
