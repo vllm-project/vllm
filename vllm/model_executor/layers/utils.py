@@ -435,6 +435,12 @@ def _skinny_gemm_max_weight_bytes() -> int:
     return _amd_l3_cache_bytes() or _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES
 
 
+def skinny_gemm_weight_permits(weight: torch.Tensor, n: int) -> bool:
+    """Whether weight keeps skinny GEMM at n activation rows.
+    Also works on meta tensors"""
+    return n <= 1 or weight.nbytes <= _skinny_gemm_max_weight_bytes()
+
+
 def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     """Should this weight still take the wvSplitK skinny path at n?
 
@@ -456,11 +462,9 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     cap; otherwise returns False after emitting a census WARNING (once per
     (shape, n) per process) naming the redirected site.
     """
-    if n <= 1:
+    if skinny_gemm_weight_permits(weight, n):
         return True
     max_bytes = _skinny_gemm_max_weight_bytes()
-    if weight.nbytes <= max_bytes:
-        return True
     key = (tuple(weight.shape), n)
     if key not in _skinny_guard_warned:
         _skinny_guard_warned.add(key)
