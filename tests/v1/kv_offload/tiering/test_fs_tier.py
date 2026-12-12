@@ -556,6 +556,15 @@ def test_read_access_mode_writes_nothing_and_serves_a_shared_cache(tmp_path):
         assert torch.allclose(reader_tensor[1], expected)
         # Reading does not create the config file the writer already made.
         assert os.path.exists(config_path)
+
+        # A short read invalidates the hit, but only a writer may unlink the file.
+        block = Path(stored_path)
+        block.write_bytes(b"short")
+        reader.submit_load(make_job(3, [key(7)], [1], is_promotion=True))
+        [result] = drain(reader)
+        assert not result.success
+        assert reader.lookup(key(7), _CTX) == LookupResult.MISS
+        assert block.read_bytes() == b"short"
     finally:
         reader.shutdown()
 

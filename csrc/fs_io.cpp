@@ -92,14 +92,11 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
 }
 
 // Core single-block load: dst/size are raw pointer + byte count. Returns 0
-// on success, or the errno of the failing step on failure. Removes the source
-// file ONLY on a provable short read (the read completed but returned fewer
-// bytes than requested): stores are atomic, so a too-short file is genuine
-// corruption. Open failures and read errors (bytes_read < 0) are
-// transient/ambiguous and leave the file untouched; a close failure after a
-// full read is harmless and does not fail the load.
+// on success, or the errno of the failing step on failure. Only writable
+// tiers remove short files. Open failures and read errors are ambiguous
+// and leave the file untouched.
 inline int _load_block(const char* source_path, char* dst, size_t size,
-                       bool use_o_direct) {
+                       bool use_o_direct, bool remove_on_short_read) {
   const int o_direct_flag = use_o_direct ? kODirectFlag : 0;
   const int fd = open(source_path, O_RDONLY | o_direct_flag, 0);
   if (fd < 0) {
@@ -114,9 +111,10 @@ inline int _load_block(const char* source_path, char* dst, size_t size,
     return err;
   }
   if (static_cast<size_t>(bytes_read) < size) {
-    // Provable short read: the block is genuinely corrupt, so remove it.
     close(fd);
-    unlink(source_path);
+    if (remove_on_short_read) {
+      unlink(source_path);
+    }
     return EIO;
   }
 
@@ -297,14 +295,17 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
 /// @param use_o_direct bool – whether to open files with O_DIRECT
 ///                     (default True). Ignored where O_DIRECT is unsupported
 ///                     by the platform.
+/// @param remove_on_short_read bool – remove truncated files (default True).
 /// @note Releases the GIL for the entire batch. Raises on first error.
 static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
   PyObject* source_paths_obj = nullptr;
   PyObject* buffers_obj = nullptr;
   int use_o_direct = 1;
+  int remove_on_short_read = 1;
 
-  if (!PyArg_ParseTuple(args, "O!O!|p", &PyList_Type, &source_paths_obj,
-                        &PyList_Type, &buffers_obj, &use_o_direct)) {
+  if (!PyArg_ParseTuple(args, "O!O!|pp", &PyList_Type, &source_paths_obj,
+                        &PyList_Type, &buffers_obj, &use_o_direct,
+                        &remove_on_short_read)) {
     return nullptr;
   }
 
@@ -331,7 +332,7 @@ static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
       char* buf = static_cast<char*>(buffers[i].buf);
       const int err =
           _load_block(source_paths[i], buf, static_cast<size_t>(buffers[i].len),
-                      use_o_direct);
+                      use_o_direct, remove_on_short_read);
       if (err != 0) {
         failed_index = i;
         failure_errno = err;
@@ -382,7 +383,8 @@ static PyMethodDef fs_io_C_methods[] = {
     {"batch_load_block", batch_load_block, METH_VARARGS,
      "batch_load_block(source_paths: list[str],\n"
      "                 buffers: list[writable bytes-like],\n"
-     "                 use_o_direct: bool = True) -> None\n"
+     "                 use_o_direct: bool = True,\n"
+     "                 remove_on_short_read: bool = True) -> None\n"
      "\n"
      "Load a batch of blocks from disk into corresponding buffers. "
      "Raises on first error."},
