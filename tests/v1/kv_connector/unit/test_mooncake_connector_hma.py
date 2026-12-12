@@ -33,7 +33,6 @@ from vllm.v1.kv_cache_interface import (
 
 from .offloading_connector.utils import make_kv_cache_group
 from .test_mooncake_connector import (
-    FakeMooncakeWrapper,
     _make_packed_mla_kv_cache_config,
     _xfer_meta,
     mooncake_register_worker,
@@ -230,11 +229,6 @@ def test_metadata_hma_block_ids():
 #  test_build_transfer_params_multi_group_trimming
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake"
-    ".mooncake_connector._load_transfer_engine",
-    return_value=FakeMooncakeWrapper,
-)
 async def test_build_transfer_params_multi_group_trimming(monkeypatch):
     """_build_transfer_params trims per-group blocks when local > remote."""
     monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
@@ -326,11 +320,6 @@ async def test_build_transfer_params_multi_group_trimming(monkeypatch):
 #  test_build_transfer_params_group_count_mismatch
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake"
-    ".mooncake_connector._load_transfer_engine",
-    return_value=FakeMooncakeWrapper,
-)
 async def test_build_transfer_params_group_count_mismatch(monkeypatch):
     """_build_transfer_params reports an error when group counts differ."""
     monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
