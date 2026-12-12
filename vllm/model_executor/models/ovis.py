@@ -338,12 +338,12 @@ class OvisMultiModalProcessor(BaseMultiModalProcessor[OvisProcessingInfo]):
         """Filter image indicators placeholders and convert them to corresponding
         tokens in visual tokenizer.
         For example, [-301, -300, -302, -300, -303, -300, -304, -300, -305]
-        should return [vocab_size-1, vocab_size-2, ..., vocab_size-5]
+        should return [vocab_size-5, vocab_size-4, ..., vocab_size-1]
         """
         hf_config = self.info.get_hf_config()
         vte_vocab_size = hf_config.visual_tokenizer_config.vocab_size
         # -300 is image_atom token, filter them out
-        return [vte_vocab_size + x + 300 for x in image_indicators if x < -300]
+        return [vte_vocab_size - 5 - (x + 301) for x in image_indicators if x < -300]
 
     def _postprocess_hf_mm_data(
         self,
