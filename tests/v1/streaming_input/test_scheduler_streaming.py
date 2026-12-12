@@ -173,7 +173,7 @@ class TestStreamingScheduler(unittest.TestCase):
 
         assert "test_request" in scheduler.requests
         assert request.status == RequestStatus.WAITING
-        assert len(scheduler.waiting) == 1
+        assert len(scheduler.added_requests) == 1
 
         next_request = DummyRequest(
             request_id="test_request",

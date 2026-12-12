@@ -247,6 +247,7 @@ def test_inflight_kv_loads_follow_connector_may_load_async(monkeypatch):
     scheduler_output = scheduler.schedule()
     for request in (early, late):
         scheduler.add_request(request)
+    scheduler._enqueue_added_requests()
     assert list(scheduler.async_kv_waiting) == [early]
     assert list(scheduler.waiting) == [late]
 
