@@ -120,15 +120,19 @@ def _store_block(
     )
     try:
         try:
-            written = os.write(fd, view_slice)
-            if written < len(view_slice):
-                # write(2) sets no errno on a short write, so name the likely
-                # cause. Keep in sync with the message in csrc/fs_io.cpp.
-                raise OSError(
-                    f"Encountered short-write error when writing {dest_path}. "
-                    "This could be a hardware error or the filesystem may be "
-                    "full (ENOSPC)"
-                )
+            remaining = view_slice
+            while remaining:
+                written = os.write(fd, remaining)
+                if written == 0:
+                    # write(2) sets no errno on a zero-byte write, so name the
+                    # likely cause. Keep in sync with the message in
+                    # csrc/fs_io.cpp.
+                    raise OSError(
+                        f"Encountered short-write error when writing {dest_path}. "
+                        "This could be a hardware error or the filesystem may be "
+                        "full (ENOSPC)"
+                    )
+                remaining = remaining[written:]
         finally:
             os.close(fd)
         try:
@@ -165,18 +169,26 @@ def _load_block(
 
     try:
         fd = os.open(source_path, os.O_RDONLY | o_direct)
-        bytes_read = os.readv(fd, [view_slice])
-        if bytes_read < block_size:
-            # A failure to remove must not mask the short-read error below.
-            try:
-                os.remove(source_path)
-            except OSError as cleanup_exc:
-                logger.warning(
-                    "Failed to remove short-read file %s: %s",
-                    source_path,
-                    cleanup_exc,
+        remaining = view_slice
+        total_read = 0
+        while remaining:
+            bytes_read = os.readv(fd, [remaining])
+            if bytes_read == 0:
+                # Provable premature EOF: the block is genuinely truncated.
+                # A failure to remove must not mask the short-read error below.
+                try:
+                    os.remove(source_path)
+                except OSError as cleanup_exc:
+                    logger.warning(
+                        "Failed to remove short-read file %s: %s",
+                        source_path,
+                        cleanup_exc,
+                    )
+                raise OSError(
+                    f"Short read: expected {block_size} bytes, read {total_read}"
                 )
-            raise OSError(f"Short read: expected {block_size} bytes, read {bytes_read}")
+            total_read += bytes_read
+            remaining = remaining[bytes_read:]
     finally:
         if fd is not None:
             os.close(fd)
