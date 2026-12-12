@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.v1.attention.backends.mla.prefill.base import (
     MLADimensions,
     MLAPrefillBackend,
@@ -20,6 +21,9 @@ if TYPE_CHECKING:
         MLACommonPrefillMetadata,
     )
     from vllm.platforms.interface import DeviceCapability
+
+
+logger = init_logger(__name__)
 
 
 def is_cute_dsl_mla_prefill_supported(
@@ -210,15 +214,22 @@ class TrtllmRaggedPrefillBackend(MLAPrefillBackend):
                 "TRTLLM ragged context prefill contains an empty query or KV row"
             )
 
-        if self._context_backend == "cute-dsl":
+        # Sparse MLA may keep BF16 queries even with an FP8 KV cache.
+        context_backend = self._context_backend
+        if context_backend == "cute-dsl":
             if not is_cute_dsl_mla_prefill_supported(q.shape[-1], v.shape[-1], q.dtype):
-                raise ValueError(
+                logger.warning_once(
                     "CuTe DSL context prefill does not support "
-                    f"Q/K head dimension {q.shape[-1]}, "
-                    f"V head dimension {v.shape[-1]}, and query dtype {q.dtype}."
+                    "Q/K head dimension %s, V head dimension %s, and query dtype %s; "
+                    "falling back to trtllm-gen for this input.",
+                    q.shape[-1],
+                    v.shape[-1],
+                    q.dtype,
                 )
-            # Generic MLA supplies V as a projection slice; CuTe requires packed V.
-            v = v.contiguous()
+                context_backend = "trtllm-gen"
+            else:
+                # Generic MLA supplies V as a projection slice; CuTe needs packed V.
+                v = v.contiguous()
 
         if out is None:
             out = torch.empty(
@@ -247,7 +258,7 @@ class TrtllmRaggedPrefillBackend(MLAPrefillBackend):
             cum_seq_lens_kv=chunk.cu_seq_lens,
             enable_pdl=False,
             is_causal=False,
-            backend=self._context_backend,
+            backend=context_backend,
             return_lse=True,
             out=out,
             skip_all_rows_active_check=True,
