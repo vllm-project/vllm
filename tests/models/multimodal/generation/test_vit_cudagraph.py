@@ -839,13 +839,14 @@ def _check_deepseek_ocr2_encoder_outputs(worker, batches):
         "local": [0, 144, 288],
     }
 
+    pixel_dtype = runner.model.input_norm.input_dtype or runner.dtype
     hits = [manager.get_cumulative_stats()["graph_hits"]]
     with torch.inference_mode():
         for batch in batches:
             kwargs = {
                 key: value.to(
                     device=runner.device,
-                    dtype=runner.dtype
+                    dtype=pixel_dtype
                     if key in ("pixel_values", "images_crop")
                     else value.dtype,
                 )
@@ -886,7 +887,12 @@ def test_deepseek_ocr2_encoder_cudagraph_paths(vllm_runner, monkeypatch):
     batches = []
     for i, size in enumerate(sizes):
         image = Image.new("RGB", size, color=(20 + i * 40, 80, 160))
-        processed = processor(prompt="<image>\nFree OCR.", images=[image])
+        processed = processor(
+            prompt="<image>\nFree OCR.",
+            images=[image],
+            do_rescale=False,
+            do_normalize=False,
+        )
         batches.append(
             {
                 key: processed[key]
