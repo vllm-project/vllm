@@ -1065,7 +1065,7 @@ def all_reduce_batch_invariant_worker(
 
     from vllm.distributed import get_tp_group
 
-    comm = get_tp_group().device_communicator
+    comm: Any = get_tp_group().device_communicator
     dtypes = (
         (torch.bfloat16, torch.uint16, 20, -8),
         (torch.float16, torch.uint16, 13, -13),
@@ -1074,8 +1074,9 @@ def all_reduce_batch_invariant_worker(
     # Use order-sensitive (+B, -B, tiny) terms so any rank-order reversal
     # (including numel%16!=0 vs numel%16==0 vectorization or CustomAllreduce
     # crossover on unaligned H=5) changes the rounded result.
-    for ca_comm, hidden_size in ((comm.ca_comm, 5), (None, 1024)):
-        monkeypatch.setattr(comm, "ca_comm", ca_comm)
+    for ca_comm, hidden_size in ((getattr(comm, "ca_comm", None), 5), (None, 1024)):
+        if hasattr(comm, "ca_comm"):
+            monkeypatch.setattr(comm, "ca_comm", ca_comm)
         for dtype, bits, log2_big, log2_tiny in dtypes:
             numel = 129 * hidden_size
             gen = torch.Generator().manual_seed(1234 + hidden_size)
