@@ -54,6 +54,9 @@ def _make_config(**parallel_kwargs):
         data_parallel_rank_local=0,
         data_parallel_index=0,
         data_parallel_size_local=1,
+        data_parallel_size=1,
+        data_parallel_rank=0,
+        data_parallel_external_lb=False,
         pipeline_parallel_size=1,
         tensor_parallel_size=1,
         prefill_context_parallel_size=1,
@@ -96,6 +99,58 @@ def test_get_numactl_args_with_cpu_binding():
         numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=1)
         == "--physcpubind=4-7 --membind=1"
     )
+
+
+def test_external_lb_rank_uses_its_gpu_binding():
+    vllm_config = _make_config(
+        numa_bind=True,
+        numa_bind_nodes=[0, 0, 1, 1],
+        numa_bind_cpus=["0-7", "8-15", "16-23", "24-31"],
+        data_parallel_external_lb=True,
+        data_parallel_size=4,
+        data_parallel_rank=1,
+        assigned_physical_gpu_ids=[2],
+    )
+    assert (
+        numa_utils._get_numactl_worker_args(vllm_config.parallel_config, local_rank=0)
+        == "--physcpubind=16-23 --membind=1"
+    )
+
+
+def test_external_lb_rank_reads_physical_gpu_from_visible_devices(monkeypatch):
+    monkeypatch.setattr(numa_utils, "_first_physical_gpu_index", lambda: 3)
+    vllm_config = _make_config(
+        numa_bind=True,
+        numa_bind_nodes=[0, 0, 1, 1],
+        data_parallel_external_lb=True,
+        data_parallel_size=4,
+        data_parallel_rank=3,
+    )
+    assert numa_utils._get_numa_node(vllm_config.parallel_config, 0) == 1
+
+
+def test_external_lb_sliced_child_list_is_not_reindexed():
+    vllm_config = _make_config(
+        numa_bind=True,
+        numa_bind_nodes=[1],
+        data_parallel_external_lb=True,
+        data_parallel_size=4,
+        data_parallel_rank=2,
+        assigned_physical_gpu_ids=[2],
+    )
+    assert numa_utils._get_numa_node(vllm_config.parallel_config, 0) == 1
+
+
+def test_external_lb_enginecore_uses_rank_gpu_node():
+    vllm_config = _make_config(
+        numa_bind=True,
+        numa_bind_nodes=[0, 0, 1, 1],
+        data_parallel_external_lb=True,
+        data_parallel_size=4,
+        data_parallel_rank=3,
+        assigned_physical_gpu_ids=[3],
+    )
+    assert numa_utils._get_enginecore_numa_nodes(vllm_config.parallel_config, 0) == [1]
 
 
 def _patch_pct_gates(
