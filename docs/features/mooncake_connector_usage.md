@@ -119,6 +119,12 @@ At the start of each step, P can send complete cached-prefix blocks, including b
 
 For multimodal Encode-Prefill-Decode with encoder embeddings, see [ECMooncakeConnector Usage Guide](mooncake_ec_connector_usage.md).
 
+For models such as Qwen3.5 that transfer Gated DeltaNet (GDN) state, the
+convolution state shape depends on the speculative token count. In pull mode
+with matching tensor parallel sizes and no pipeline parallelism, disable
+speculative decoding on both roles or configure the same
+`num_speculative_tokens` on both.
+
 ## HiSparse decoding (experimental)
 
 Keep the prefiller's `MooncakeConnector` configuration above. On the decoder,
