@@ -53,6 +53,31 @@ class StepPlan(NamedTuple):
     rows: int
 
 
+def _nvfp4_routed_experts(layer):
+    """The layer's routed experts if the NVFP4 oracle picked the AITER backend
+    for them (at model init), else None."""
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+
+    routed = layer.block_sparse_moe.experts.routed_experts
+    backend = getattr(routed.quant_method, "nvfp4_backend", None)
+    return routed if backend == NvFp4MoeBackend.AITER else None
+
+
+class _Nvfp4Moe(NamedTuple):
+    """A layer's routed experts on AiterNvFp4Experts, run on the glue routing."""
+
+    experts: Any  # RoutedExperts
+
+    def run(self, x, topk_ids, topk_weights, out):
+        from aiter.ops.moe_nvfp4 import moe_nvfp4
+
+        e = self.experts
+        # looked up per call: a weight reload builds a new experts object
+        kernel = e.quant_method.moe_kernel.fused_experts
+        weights = kernel.kernel_weights(e.w13_weight, e.w2_weight)
+        return moe_nvfp4(weights, x, topk_ids, topk_weights, out=out)
+
+
 def _tp_agree(ok: bool, group) -> bool:
     from vllm.models.deepseek_v41.amd.mono.common.peer_memory import tp_agree
 
@@ -111,6 +136,8 @@ class M3Glue:
             layer.block_sparse_moe.shared_experts is None for layer in layers
         ):
             reasons.append("no MoE layers or fused shared experts")
+        if len({_nvfp4_routed_experts(m) is None for m in layers}) > 1:
+            reasons.append("NVFP4 routed experts on some MoE layers only")
         return reasons
 
     def __init__(self, model, vllm_config) -> None:
@@ -134,7 +161,7 @@ class M3Glue:
         self.shared: dict[int, object] = {}  # layer id -> SharedWeights
         self.shared_fused: str | None = None  # "mxfp8": inside the MoE
         self._tls = threading.local()
-        self._moe: dict[int, object] = {}  # layer id -> AiterMoe (lazy, host only)
+        self._moe: dict[int, object] = {}  # layer id -> AiterMoe / _Nvfp4Moe (lazy)
         # width -> (tuned row, activation dtype), or None when refused
         self._decode_ok: dict[int, tuple | None] = {}
         self._since_reset = 0
@@ -142,6 +169,9 @@ class M3Glue:
         self._seen: set = set()
         self._loaded = False  # load_weights finished at least once
         self._ready = False  # the setup ran (first eager forward)
+        # NVFP4 routed experts: AITER moe_nvfp4 on the glue routing (decode only:
+        # SP feeds MXFP4 rows to the A4W4 MoE)
+        self.nvfp4 = _nvfp4_routed_experts(self.layers[0]) is not None
 
     # ------------------------------------------------------------ setup
     def after_load_weights(self) -> None:
@@ -209,18 +239,19 @@ class M3Glue:
             fused_shared_supported(layer.block_sparse_moe.shared_experts)
             for layer in self.layers
         }
-        self.shared_fused = fmts.pop() if len(fmts) == 1 else None
+        self.shared_fused = fmts.pop() if len(fmts) == 1 and not self.nvfp4 else None
         for layer in self.layers:  # SP: all-gathers in layer order on every rank
             self.shared[layer.layer_id] = build_shared_weights(
                 layer.block_sparse_moe.shared_experts,
                 True,
-                True,
+                not self.nvfp4,
                 self.group,
                 fused=self.shared_fused,
             )
         from .sp import SpPrefill
 
-        self.sp = SpPrefill(self.group, SP_MIN_ROWS, SP_MAX_ROWS)
+        if not self.nvfp4:
+            self.sp = SpPrefill(self.group, SP_MIN_ROWS, SP_MAX_ROWS)
         self._setup_decode()
         torch.accelerator.synchronize()
 
@@ -234,6 +265,7 @@ class M3Glue:
             self.group,
             device,
             shared_inter=inter_tp.shape[1] if self.shared_fused else 0,
+            nvfp4=self.nvfp4,
         )
         ok, err = True, None
         try:
@@ -252,10 +284,12 @@ class M3Glue:
         self.widths = glue.widths  # AITER's fused op: every width 1 .. AITER_MAX_ROWS
         glue.setup_post_moe()  # collective; agrees internally
         logger.info(
-            "MiniMax-M3 decode glue ready: %s, widths %d-%d, shared expert %s",
+            "MiniMax-M3 decode glue ready: %s, widths %d-%d, routed experts %s, "
+            "shared expert %s",
             "AITER fused op" if glue.fused is not None else "FlyDSL kernel",
             min(glue.widths),
             max(glue.widths),
+            "NVFP4 (AITER moe_nvfp4)" if self.nvfp4 else "A16W4",
             f"fused into the a16w4 MoE launches ({self.shared_fused})"
             if self.shared_fused
             else "separate (MXFP8 GEMMs)",
@@ -312,7 +346,7 @@ class M3Glue:
             and rows in self.decode.bufs
             and mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
             and self._pure_decode(ctx, rows)
-            and self._decode_row(rows) is not None
+            and (self.nvfp4 or self._decode_row(rows) is not None)
         ):
             return StepPlan(DECODE, rows)
         # SP: eager steps only (its collectives are not captured)
@@ -346,6 +380,10 @@ class M3Glue:
     def aiter_moe(self, layer):
         moe = self._moe.get(layer.layer_id)
         if moe is None:
+            if self.nvfp4:
+                moe = _Nvfp4Moe(_nvfp4_routed_experts(layer))
+                self._moe[layer.layer_id] = moe
+                return moe
             from .aiter_moe import AiterMoe
 
             mod = layer.block_sparse_moe
@@ -408,7 +446,8 @@ class M3Glue:
                 self.aiter_moe(layer),
                 self._next_norm(layer),
             )
-        md, q = self._decode_row(plan.rows)  # same tuned row for every layer
+        # same tuned row for every layer; NVFP4: moe_nvfp4 picks its own kernels
+        md, q = (None, None) if self.nvfp4 else self._decode_row(plan.rows)
         # a specialized decode kernel can take the next layer's place (it reads
         # all-reduced rows)
         special = getattr(self.model, "specialized_decode", None) is not None
