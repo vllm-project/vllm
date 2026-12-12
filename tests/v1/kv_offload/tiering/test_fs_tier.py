@@ -560,6 +560,155 @@ def test_read_access_mode_writes_nothing_and_serves_a_shared_cache(tmp_path):
         reader.shutdown()
 
 
+def test_read_access_mode_probes_o_direct_without_writing(tmp_path, monkeypatch):
+    """`read` must probe O_DIRECT read-only so it neither writes to a shared
+    cache nor silently disables O_DIRECT on a read-only mount."""
+    root = str(tmp_path)
+    writer_tensor = _page_aligned_rand_tensor(4, _BLOCK_ELEMENTS)
+    expected = writer_tensor[0].clone()
+    writer = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(writer_tensor.numpy())),
+        tier_type="fs",
+        root_dir=root,
+        n_read_threads=1,
+        n_write_threads=1,
+    )
+    try:
+        writer_o_direct = writer._use_o_direct
+        writer.submit_store(make_job(1, [key(7)], [0]))
+        assert all(r.success for r in drain(writer))
+    finally:
+        writer.shutdown()
+
+    # Simulate a read-only mount: any write open under root_dir fails with EROFS
+    # (works identically under root in CI containers where chmod 0555 does not).
+    real_open = os.open
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC
+    write_opens: list[str] = []
+
+    def readonly_open(path, flags, *args, **kwargs):
+        if str(path).startswith(root) and (flags & write_flags):
+            write_opens.append(str(path))
+            raise OSError(errno.EROFS, "Read-only file system", path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", readonly_open)
+
+    reader_tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
+    reader = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(reader_tensor.numpy())),
+        tier_type="fs",
+        root_dir=root,
+        n_read_threads=1,
+        n_write_threads=1,
+        access_mode="read",
+    )
+    try:
+        assert write_opens == []
+        assert reader._use_o_direct == writer_o_direct
+        reader.submit_load(make_job(2, [key(7)], [1], is_promotion=True))
+        assert all(r.success for r in drain(reader))
+        assert torch.allclose(reader_tensor[1], expected)
+        assert write_opens == []
+    finally:
+        reader.shutdown()
+
+
+def test_read_access_mode_defers_o_direct_probe_until_first_load(tmp_path, monkeypatch):
+    """A `read` tier started before the writer initializes the directory defers
+    O_DIRECT detection until the first existing block is loaded."""
+    root = str(tmp_path)
+    reader_tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
+    reader = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(reader_tensor.numpy())),
+        tier_type="fs",
+        root_dir=root,
+        n_read_threads=2,
+        n_write_threads=1,
+        access_mode="read",
+    )
+    try:
+        # On platforms without O_DIRECT (e.g. macOS), probing immediately
+        # resolves to False; on Linux it defers because config.json is absent.
+        if getattr(os, "O_DIRECT", 0):
+            assert reader._use_o_direct is None
+
+            # A failed load on a missing file must not permanently disable O_DIRECT.
+            reader.submit_load(make_job(1, [key(99)], [0], is_promotion=True))
+            results = drain(reader)
+            assert len(results) == 1 and not results[0].success
+            assert reader._use_o_direct is None
+
+        writer_tensor = _page_aligned_rand_tensor(4, _BLOCK_ELEMENTS)
+        expected = writer_tensor[0].clone()
+        writer = FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(writer_tensor.numpy())),
+            tier_type="fs",
+            root_dir=root,
+            n_read_threads=1,
+            n_write_threads=1,
+        )
+        try:
+            writer_o_direct = writer._use_o_direct
+            writer.submit_store(make_job(2, [key(7)], [0]))
+            assert all(r.success for r in drain(writer))
+        finally:
+            writer.shutdown()
+
+        reader.submit_load(make_job(3, [key(7)], [1], is_promotion=True))
+        assert all(r.success for r in drain(reader))
+        assert reader._use_o_direct == writer_o_direct
+        assert torch.allclose(reader_tensor[1], expected)
+    finally:
+        reader.shutdown()
+
+
+def test_read_access_mode_falls_back_to_buffered_io(tmp_path, monkeypatch):
+    """A `read` tier falls back to buffered I/O when read-only O_DIRECT fails."""
+    root = str(tmp_path)
+    writer_tensor = _page_aligned_rand_tensor(4, _BLOCK_ELEMENTS)
+    expected = writer_tensor[0].clone()
+    writer = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(writer_tensor.numpy())),
+        tier_type="fs",
+        root_dir=root,
+        n_read_threads=1,
+        n_write_threads=1,
+    )
+    try:
+        writer.submit_store(make_job(1, [key(7)], [0]))
+        assert all(r.success for r in drain(writer))
+    finally:
+        writer.shutdown()
+
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.tiering.fs.manager.probe_o_direct_read",
+        lambda _path: False,
+    )
+    reader_tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
+    reader = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(reader_tensor.numpy())),
+        tier_type="fs",
+        root_dir=root,
+        n_read_threads=1,
+        n_write_threads=1,
+        access_mode="read",
+    )
+    try:
+        assert reader._use_o_direct is False
+        reader.submit_load(make_job(2, [key(7)], [1], is_promotion=True))
+        assert all(r.success for r in drain(reader))
+        assert torch.allclose(reader_tensor[1], expected)
+    finally:
+        reader.shutdown()
+
+
 def test_failed_load_missing_file(fs_tier):
     """Test that loading a block whose file does not exist results in a failed job."""
     tier, _ = fs_tier

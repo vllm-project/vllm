@@ -66,6 +66,31 @@ def probe_o_direct(directory: str) -> bool:
             os.remove(path)
 
 
+def probe_o_direct_read(path: str) -> bool | None:
+    """Return whether `O_DIRECT` reads work on existing file *path*.
+
+    Returns `None` when *path* does not exist so read-only tiers started before
+    a writer initializes the cache do not mistake `ENOENT` for unsupported
+    `O_DIRECT`.
+    """
+    if not O_DIRECT:
+        return False
+    page = mmap.mmap(-1, mmap.PAGESIZE)
+    try:
+        fd = os.open(path, os.O_RDONLY | O_DIRECT)
+        try:
+            os.readv(fd, [page])
+        finally:
+            os.close(fd)
+        return True
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    finally:
+        page.close()
+
+
 def _ensure_dirs(path: str) -> None:
     """Create parent directories of *path* if they don't exist."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
