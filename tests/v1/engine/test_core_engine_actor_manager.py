@@ -15,6 +15,7 @@ import ray
 import zmq
 from torch.distributed import TCPStore
 
+from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_socket, split_zmq_path
 from vllm.v1.engine.core import EngineCoreActorMixin
 from vllm.v1.engine.core_client import BackgroundResources
@@ -256,6 +257,45 @@ def test_driver_nixl_side_channel_host_does_not_leak_to_engine_core_actor(
 
         assert actor_host != driver_marker
         assert actor_host == node_host
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        else:
+            for pg in created_placement_groups:
+                ray.util.remove_placement_group(pg)
+
+
+@pytest.mark.usefixtures("ray_context")
+def test_engine_actor_env_vars_include_platform_additional_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Platform-declared env vars must be copied into Ray engine actors."""
+    var_name = "PLATFORM_ONLY_ENV_VAR"
+    monkeypatch.setenv(var_name, "1")
+    monkeypatch.setattr(current_platform, "additional_env_vars", [var_name])
+    created_placement_groups: list[Any] = []
+    manager: CoreEngineActorManager | None = None
+
+    def create_dp_placement_groups(vllm_config: Any):
+        pg = _make_cpu_placement_group()
+        created_placement_groups.append(pg)
+        return [pg], [0]
+
+    monkeypatch.setattr("vllm.v1.engine.core.EngineCoreActor", _StubEngineCoreActor)
+    monkeypatch.setattr(
+        CoreEngineActorManager,
+        "create_dp_placement_groups",
+        staticmethod(create_dp_placement_groups),
+    )
+
+    try:
+        manager = CoreEngineActorManager(
+            vllm_config=_make_vllm_config(),
+            addresses=_make_addresses(),
+            executor_class=_DummyExecutor,
+            collect_stats=False,
+        )
+        assert manager.env_vars_dict[var_name] == "1"
     finally:
         if manager is not None:
             manager.shutdown()
