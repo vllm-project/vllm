@@ -8,7 +8,7 @@ checked at attach, the batch shape and the attention metadata counts.
 """
 
 import dataclasses
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
@@ -26,6 +26,7 @@ from vllm.models.muse_spark.common.layers import (
     norm_then_gated_residual,
 )
 
+from .. import fp8_dense
 from ..muse_moe_runner import MuseSparkQuarkOCPMXFusedMoE
 from .peer import PeerBuffer
 
@@ -39,18 +40,70 @@ K5_ROWS = (32, 64, 96, 128)
 WORLD_SIZE = 8
 NUM_CUS = 256
 KV_BLOCK_SIZE = 16
-HEALTH_POLL_INTERVAL = 64
+# The dtype of `fp8_per_channel` qkv / pooler / unpooler weights the launches
+# read W8A16 (with their fp32 row scales).
+FP8_DENSE_DTYPE = torch.float8_e4m3fn
 # Attention types whose verify attention runs inside the launch, per build.
 # Other builds and layer 1 run vLLM's attention op.
 FUSED_ATTENTION = {8: ("swa", "full"), 16: ("swa", "full"), 32: ("swa", "full")}
 SLIDING_WINDOW = (2047, 0)
 # Other launches' health checks (the DSpark drafter's), run by poll_health.
-_HEALTH_CHECKS: dict[int, Callable[[], None]] = {}
+_HEALTH_CHECKS: dict[int, Callable[[bool], None]] = {}
 
 
-def register_health_check(key: int, check: Callable[[], None]) -> None:
+def register_health_check(key: int, check: Callable[[bool], None]) -> None:
     _HEALTH_CHECKS[key] = check
 
+
+class HealthWords:
+    """The health words of a set of builds, one row each: word 0 is set when
+    a launch timed out waiting for a peer rank, then one 8-word record per
+    CTA. The kernels keep running on stale peer data after a timeout, so
+    `poll` runs every step: it checks the last asynchronous copy that has
+    landed and starts the next one.
+    """
+
+    def __init__(
+        self, name: str, rank: int, words: dict[int, int], device: torch.device
+    ) -> None:
+        self.name, self.rank = name, rank
+        self.words = torch.zeros(
+            len(words), max(words.values()), dtype=torch.int32, device=device
+        )
+        self.rows = {b: self.words[j, :n] for j, (b, n) in enumerate(words.items())}
+        self._host = torch.zeros_like(self.words, device="cpu").pin_memory()
+        # Word 0 of every row, checked with one host op per poll.
+        self._flags = self._host.numpy()[:, 0]
+        self._event = torch.cuda.Event()
+        self._pending = False
+
+    def _copy(self) -> None:
+        self._host.copy_(self.words, non_blocking=True)
+        self._event.record()
+        self._pending = True
+
+    def poll(self, wait: bool = False) -> None:
+        """Raise if a launch timed out; `wait`: check the launches so far."""
+        if wait:
+            self._copy()
+            self._event.synchronize()
+        if self._pending and self._event.query():
+            self._pending = False
+            if self._flags.any():
+                for b, host in zip(self.rows, self._host):
+                    if int(host[0]) != 0:
+                        records = host[8:].view(-1, 8)
+                        stuck = records[records[:, 0] != 0][:8].tolist()
+                        raise RuntimeError(
+                            f"{self.name}: rank {self.rank}, S={b}: a launch "
+                            f"timed out waiting for a peer rank {stuck}"
+                        )
+        if not self._pending:
+            self._copy()
+
+
+BF16_KV_DTYPES = ("auto", "bfloat16")
+FP8_KV_DTYPES = ("fp8", "fp8_e4m3")
 
 # The model shape the K3 build is specialized for.
 KERNEL_CONFIG: dict[str, float] = {
@@ -160,6 +213,17 @@ class LayerWeights:
     w_in: torch.Tensor
     w_qkvg: torch.Tensor
     next_rope: bool
+    # fp32 row scales of e4m3 pooler / unpooler / qkvg rows (fp8_per_channel);
+    # None for bf16 weights
+    w_pre_s: torch.Tensor | None = None
+    w_pp_s: torch.Tensor | None = None
+    w_qkvg_s: torch.Tensor | None = None
+    # EP ring1: copies of rank r + 1's w13, w13s, w2, w2s (read by K3 only)
+    ring1: tuple[torch.Tensor, ...] | None = None
+
+    @property
+    def fp8(self) -> bool:
+        return self.w_qkvg_s is not None
 
     def __post_init__(self) -> None:
         def ptrs(names: str) -> tuple[int, ...]:
@@ -167,12 +231,82 @@ class LayerWeights:
 
         # HA (and K3): attention boundary, router and pre-expert projection;
         # HM: the local experts; HB: post-expert projection, FFN boundary and
-        # the next QKV. Without EPLB replicas, the replica arguments are the
-        # own experts.
+        # the next QKV. Without ring1 copies, the replica arguments are the own
+        # experts.
         self.ha = ptrs("w_o alpha_a beta_a w_pffn w_r bias w_pre w_pren")
         self.hm = ptrs("w13 w13s w2 w2s w_post")
         self.hb = ptrs("w_pp w_pff alpha beta w_in w_qkvg")
         self.replicas = ptrs("w13 w13s w2 w2s w13")
+        if self.ring1 is not None:
+            rep = tuple(t.data_ptr() for t in self.ring1)
+            self.replicas = (*rep, rep[0])
+        # The row scales (read by fp8 builds only).
+        self.scales = ptrs("w_pre_s w_pp_s w_qkvg_s") if self.fp8 else (0, 0, 0)
+
+
+def ring1_exchange(
+    weights: dict[int, LayerWeights],
+    group: Any,
+    prev: dict[int, LayerWeights] | None = None,
+) -> dict[int, LayerWeights]:
+    """Give every layer's weights a copy of rank r + 1's experts (w13, w13s, w2,
+    w2s in the kernel layout). A refresh receives into `prev`'s copies. Collective
+    over the TP `GroupCoordinator` (send to r - 1, receive from r + 1)."""
+    import torch.distributed as dist
+
+    w, me = group.world_size, group.rank_in_group
+    src, dst = group.ranks[(me + 1) % w], group.ranks[(me - 1) % w]
+    out = {}
+    for i, lw in weights.items():
+        own = [lw.w13, lw.w13s, lw.w2, lw.w2s]
+        old = prev[i].ring1 if prev is not None and i in prev else None
+        if old is not None and [t.shape for t in old] == [t.shape for t in own]:
+            rep = list(old)
+        else:
+            rep = [torch.empty_like(t) for t in own]
+        ops = [
+            dist.P2POp(dist.isend, t.contiguous(), dst, group.device_group) for t in own
+        ]
+        ops += [dist.P2POp(dist.irecv, t, src, group.device_group) for t in rep]
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+        out[i] = dataclasses.replace(lw, ring1=tuple(rep))
+    torch.accelerator.synchronize()
+    return out
+
+
+def ring1_shared(
+    layers: Sequence[nn.Module], weights: dict[int, LayerWeights]
+) -> dict[int, LayerWeights] | None:
+    """Every layer's weights with ring1 views of the regular path's copies (the
+    "ring1" expert replica placement: each expert tensor's `[local + local]`
+    storage holds rank r + 1's whole tensor after the own experts, in its slot
+    order, so the same bytes `ring1_exchange` would receive). None unless every
+    layer has them and the own halves of those storages are the tensors the
+    kernels read."""
+    out = {}
+    for i, lw in weights.items():
+        rep = getattr(layers[i].feed_forward, "expert_replicas", None)
+        if rep is None or not rep.ring1:
+            return None
+        views = []
+        # storages: w13, w2, w13 scales, w2 scales. The kernels' tensors are byte
+        # views of the parameters, whose dtype (e.g. FP4 / E8M0) may differ, so
+        # the comparison is by bytes.
+        for t, st in zip((lw.w13, lw.w2, lw.w13s, lw.w2s), rep.storages):
+            n = t.numel() * t.element_size()
+            if (
+                not t.is_contiguous()
+                or not st.is_contiguous()
+                or st.data_ptr() != t.data_ptr()
+                or st.numel() * st.element_size() != 2 * n
+            ):
+                return None
+            half = st.view(torch.uint8).reshape(-1)[n:]
+            views.append(half.view(t.dtype).view(t.shape))
+        w13, w2, w13s, w2s = views
+        out[i] = dataclasses.replace(lw, ring1=(w13, w13s, w2, w2s))
+    return out
 
 
 def effective_norm_weight(norm: nn.Module) -> torch.Tensor:
@@ -192,6 +326,21 @@ def _rows(t: torch.Tensor, rank: int, n: int) -> torch.Tensor:
     return t.detach()[rank * n : (rank + 1) * n]
 
 
+def _scale_rows(lin: nn.Module, rank: int, n: int | None) -> torch.Tensor | None:
+    """The fp32 row scales of an e4m3 linear (this rank's n rows, or all); None
+    for bf16."""
+    if not fp8_dense.is_fp8(lin):
+        return None
+    scale = lin.weight_scale.detach().view(-1)
+    return scale if n is None else scale[rank * n : (rank + 1) * n]
+
+
+def dense_fp8(model: nn.Module) -> bool:
+    """Whether the launches read e4m3 qkv / pooler / unpooler weights
+    (`fp8_per_channel`); `layer_refusals` checks that every layer agrees."""
+    return fp8_dense.is_fp8(model.layers[FIRST_LAYER].self_attn.qkv_proj)
+
+
 def collect_layer_weights(
     layers: Sequence[nn.Module], i: int, rank: int, dims: MonoDims
 ) -> LayerWeights:
@@ -208,20 +357,23 @@ def collect_layer_weights(
         w_pffn=effective_norm_weight(layer.pre_ffn_norm),
         w_r=_rows(moe.router.weight, rank, dims.num_experts // w),
         bias=moe.expert_bias,
-        w_pre=_rows(moe.pooler.weight, rank, dims.pooled_size // w),
+        w_pre=_rows(fp8_dense.nk_weight(moe.pooler), rank, dims.pooled_size // w),
         w_pren=effective_norm_weight(moe.pre_expert_norm),
         w13=experts.w13_weight.detach().view(torch.uint8),
         w13s=experts.w13_weight_scale.detach().view(torch.uint8),
         w2=experts.w2_weight.detach().view(torch.uint8),
         w2s=experts.w2_weight_scale.detach().view(torch.uint8),
         w_post=effective_norm_weight(moe.post_expert_norm),
-        w_pp=_rows(moe.unpooler.weight, rank, dims.hidden_size // w),
+        w_pp=_rows(fp8_dense.nk_weight(moe.unpooler), rank, dims.hidden_size // w),
         w_pff=effective_norm_weight(layer.post_ffn_norm),
         alpha=layer.add_ffn.alpha,
         beta=layer.add_ffn.beta,
         w_in=effective_norm_weight(nxt.self_attn.pre_qkv_proj_norm),
-        w_qkvg=nxt.self_attn.qkv_proj.weight.detach(),
+        w_qkvg=fp8_dense.nk_weight(nxt.self_attn.qkv_proj).detach(),
         next_rope=nxt.self_attn.rotary_emb is not None,
+        w_pre_s=_scale_rows(moe.pooler, rank, dims.pooled_size // w),
+        w_pp_s=_scale_rows(moe.unpooler, rank, dims.hidden_size // w),
+        w_qkvg_s=_scale_rows(nxt.self_attn.qkv_proj, rank, None),
     )
 
 
@@ -281,8 +433,8 @@ def deployment_refusals(
     cache = vllm_config.cache_config
     if getattr(cache, "kv_offloading_size", None):
         reasons.append("KV offloading on")
-    if cache.cache_dtype not in ("auto", "bfloat16"):
-        reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16)")
+    if cache.cache_dtype not in BF16_KV_DTYPES + FP8_KV_DTYPES:
+        reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16, fp8_e4m3)")
     if vllm_config.model_config.dtype != torch.bfloat16:
         reasons.append(f"model dtype {vllm_config.model_config.dtype}")
     return reasons
@@ -305,9 +457,34 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
     bad = reasons.append
     h, p = dims.hidden_size, dims.pooled_size
 
+    # qkv_proj / pooler / unpooler: all bf16, or all e4m3 with fp32 row scales
+    # (fp8_per_channel) on every layer: one build set serves every layer.
+    fp8 = dense_fp8(model)
+
     def check_bf16(i: int, name: str, w: torch.Tensor, shape: tuple) -> None:
         if _shape(w) != shape or w.dtype != torch.bfloat16 or not w.is_contiguous():
             bad(f"layer {i}: {name} {_shape(w)} {w.dtype}")
+
+    def check_dense(i: int, name: str, lin: nn.Module, shape: tuple) -> None:
+        w = fp8_dense.nk_weight(lin)
+        if not fp8:
+            check_bf16(i, name, w, shape)
+            return
+        scale = getattr(lin, "weight_scale", None)
+        if (
+            _shape(w) != shape
+            or w.dtype != FP8_DENSE_DTYPE
+            or not w.is_contiguous()
+            or scale is None
+            or scale.dtype != torch.float32
+            or scale.numel() != shape[0]
+            or not scale.is_contiguous()
+        ):
+            bad(
+                f"layer {i}: {name} {_shape(w)} {w.dtype} scale {_shape(scale)} "
+                f"{getattr(scale, 'dtype', None)} (FP8 dense needs qkv_proj, "
+                "pooler and unpooler in e4m3 with fp32 row scales on every layer)"
+            )
 
     for i in range(FIRST_LAYER, LAST_LAYER + 2):
         layer, attn = layers[i], layers[i].self_attn
@@ -322,7 +499,7 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
         backend = getattr(getattr(attn.attn, "attn_backend", None), "__name__", None)
         if backend != "AiterFlashAttentionBackend":
             bad(f"layer {i}: attention backend {backend}")
-        check_bf16(i, "qkv_proj", attn.qkv_proj.weight, (dims.qkvg_rows, h))
+        check_dense(i, "qkv_proj", attn.qkv_proj, (dims.qkvg_rows, h))
         rope = attn.rotary_emb
         if rope is not None and (
             rope.cos_sin_cache.dtype != torch.float32
@@ -333,6 +510,10 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
             bad(f"layer {i}: RoPE cache {_shape(rope.cos_sin_cache)}")
         if not layer.self_attn.pre_qkv_proj_norm.has_weight:
             bad(f"layer {i}: weightless pre_qkv_proj_norm")
+        for name in ("_k_scale", "_v_scale"):
+            scale = getattr(attn.attn, name, None)
+            if scale is None or scale.dtype != torch.float32 or scale.numel() != 1:
+                bad(f"layer {i}: {name} {_shape(scale)}")
         if i > LAST_LAYER:
             continue
         check_bf16(i, "o_proj", attn.o_proj.weight, (h, dims.q_rows))
@@ -357,8 +538,8 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
             moe, "_router_multiplier_folded", False
         ):
             bad(f"layer {i}: router multiplier not folded")
-        check_bf16(i, "pooler", moe.pooler.weight, (p, h))
-        check_bf16(i, "unpooler", moe.unpooler.weight, (h, p))
+        check_dense(i, "pooler", moe.pooler, (p, h))
+        check_dense(i, "unpooler", moe.unpooler, (h, p))
         experts = _routed_experts(layer)
         if experts is None or not isinstance(
             getattr(experts, "quant_method", None), MuseSparkQuarkOCPMXFusedMoE
@@ -380,11 +561,13 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
     return reasons
 
 
-def kv_cache_refusal(kv_cache: torch.Tensor, kv_heads: int) -> str | None:
-    """K3 writes bf16 LBHNC pages: `[block][kv head][16 tokens][K | V]`."""
+def kv_cache_refusal(kv_cache: torch.Tensor, kv_heads: int, kv_fp8: bool) -> str | None:
+    """K3 writes LBHNC pages `[block][kv head][16 tokens][K | V]`: bf16, or
+    e4m3 (uint8 storage) with `kv_fp8`."""
     if kv_cache.numel() == 0:
         return "kv:unbound"
-    if kv_cache.dtype != torch.bfloat16:
+    dtypes = (torch.uint8, torch.float8_e4m3fn) if kv_fp8 else (torch.bfloat16,)
+    if kv_cache.dtype not in dtypes:
         return f"kv:{kv_cache.dtype}"
     want_shape = (kv_heads, KV_BLOCK_SIZE, 2 * 64)
     if tuple(kv_cache.shape[1:]) != want_shape:
@@ -515,7 +698,7 @@ class _FusedAttention:
         """The descriptor table of this step; `q_of(i)` = layer i's q."""
         rows = {}
         for i in self.layers:
-            md, _, kv_cache, _ = get_attention_context(
+            md, attn, kv_cache, _ = get_attention_context(
                 layers[i].self_attn.attn.layer_name
             )
             rows[i] = self.af.vllm_desc(
@@ -527,28 +710,30 @@ class _FusedAttention:
                 self.part,
                 num_reqs,
                 self.scales[i],
+                attn._k_scale,
+                attn._v_scale,
             )
         key = tuple((i, *w) for i, w in rows.items())
         table = self.tables.get(key)
         if table is not None:
             return table
-        host = torch.zeros(self.words, dtype=torch.int64)
-        n = self.af.DESC_WORDS
-        for i, w in rows.items():
-            host[i * n : (i + 1) * n] = torch.tensor(w, dtype=torch.int64)
-        table = torch.zeros(self.words, dtype=torch.int64, device=self.device)
+        # The copy's source is pinned and kept alive, so the copy does not
+        # block the host, whether captured or run eagerly.
         if torch.cuda.is_current_stream_capturing():
             if not self._pinned:
                 raise RuntimeError(
                     "Muse Spark monokernel: more fused-attention tables than "
                     "pinned buffers"
                 )
-            pinned = self._pinned.pop()
-            pinned.copy_(host)
-            self._keep.append(pinned)
-            table.copy_(pinned, non_blocking=True)
+            host = self._pinned.pop()
         else:
-            table.copy_(host)
+            host = torch.zeros(self.words, dtype=torch.int64, pin_memory=True)
+        n = self.af.DESC_WORDS
+        for i, w in rows.items():
+            host[i * n : (i + 1) * n] = torch.tensor(w, dtype=torch.int64)
+        self._keep.append(host)
+        table = torch.zeros(self.words, dtype=torch.int64, device=self.device)
+        table.copy_(host, non_blocking=True)
         self.tables[key] = table
         return table
 
@@ -568,12 +753,12 @@ class _Bucket:
         dims: MonoDims,
         device: torch.device,
         group: Any,
+        health: torch.Tensor,
     ) -> None:
         self.dims = dims
-        self.blocks = kernel.BLOCKS
         self.peers = PeerBuffer(peer_bytes + 256, group)
         self.epoch = torch.zeros(4, dtype=torch.int32, device=device)
-        self.health = torch.zeros(kernel.HEALTH_WORDS, dtype=torch.int32, device=device)
+        self.health = health
         self.timeline = torch.zeros(
             kernel.BLOCKS * kernel.TL_POINTS, dtype=torch.int64, device=device
         )
@@ -606,7 +791,13 @@ class _Bucket:
             _, _, kv_cache, slots = get_attention_context(nxt.attn.layer_name)
             rope = nxt.rotary_emb
             cos_sin = rope.cos_sin_cache if rope is not None else self.no_rope
-            ptrs = (slots.data_ptr(), cos_sin.data_ptr(), positions.data_ptr())
+            ptrs = (
+                slots.data_ptr(),
+                cos_sin.data_ptr(),
+                positions.data_ptr(),
+                nxt.attn._k_scale.data_ptr(),
+                nxt.attn._v_scale.data_ptr(),
+            )
             # The kernels take the block stride (elements) in the V slot.
             kv = (kv_cache.data_ptr(), kv_cache.stride(0), *ptrs)
             stream, q, g = self.layer(mono, i, kind, attn_o, g, stream, kv, aux_layers)
@@ -629,21 +820,34 @@ class _K3Bucket(_Bucket):
         dims: MonoDims,
         device: torch.device,
         group: Any,
+        health: torch.Tensor,
         fa: _FusedAttention | None = None,
         fused_kinds: Sequence[tuple[bool, str]] = (),
+        fp8: bool = False,
+        kv_fp8: bool = False,
+        ring1: int = 0,
     ) -> None:
         w = dims.world_size
-        super().__init__(k3, k3.peer_layout(rows, w)[1], dims, device, group)
-        self.launchers = {
-            next_rope: k3.build(k3.build_vllm(S=rows, W=w, next_rope=next_rope))
-            for next_rope in (True, False)
-        }
+        super().__init__(k3, k3.peer_layout(rows, w)[1], dims, device, group, health)
+        self.ring1 = ring1
+
+        def build(next_rope: bool, attn: str = ""):
+            return k3.build(
+                k3.build_vllm(
+                    S=rows,
+                    W=w,
+                    next_rope=next_rope,
+                    attn=attn,
+                    fp8=fp8,
+                    kv_fp8=kv_fp8,
+                    ring1=ring1,
+                )
+            )
+
+        self.launchers = {next_rope: build(next_rope) for next_rope in (True, False)}
         self.fa = fa
         self.fused_launchers = {
-            (next_rope, kind): k3.build(
-                k3.build_vllm(S=rows, W=w, next_rope=next_rope, attn=kind)
-            )
-            for next_rope, kind in fused_kinds
+            (next_rope, kind): build(next_rope, kind) for next_rope, kind in fused_kinds
         }
         self.scratch = torch.zeros(
             k3.scratch_layout(rows, w)[1] // 4 + 64, dtype=torch.int32, device=device
@@ -689,6 +893,7 @@ class _K3Bucket(_Bucket):
             mono.rank,
             g.stride(0),
             *a.replicas,
+            *a.scales,
             stream=torch.cuda.current_stream(),
         )
         return out["stream"], out["q"], out["g"]
@@ -708,12 +913,16 @@ class _K5Bucket(_Bucket):
         dims: MonoDims,
         device: torch.device,
         group: Any,
+        health: torch.Tensor,
         fa: _FusedAttention | None = None,
         fused_kinds: Sequence[str] = (),
+        fp8: bool = False,
+        kv_fp8: bool = False,
     ) -> None:
         w = dims.world_size
-        key = k5.build_vllm(S=rows, W=w, next_rope=True)
-        super().__init__(k5, k5.peer_layout(rows, w, key.bnd)[1], dims, device, group)
+        key = k5.build_vllm(S=rows, W=w, next_rope=True, fp8=fp8, kv_fp8=kv_fp8)
+        peer_bytes = k5.peer_layout(rows, w, key.bnd)[1]
+        super().__init__(k5, peer_bytes, dims, device, group, health)
         self.bnd = key.bnd
         self.launch_a, launch_b = k5.build(key)
         self.launch_b = {
@@ -723,7 +932,7 @@ class _K5Bucket(_Bucket):
         self.launch_m = k5m.build(k5m.build_vllm(S=rows, W=w))
         self.fa = fa
         self.fused_launch_a = {
-            kind: k5.build(k5.build_vllm(S=rows, W=w, next_rope=True, attn=kind))[0]
+            kind: k5.build(dataclasses.replace(key, attn=kind))[0]
             for kind in fused_kinds
         }
         i32, f32, bf16 = torch.int32, torch.float32, torch.bfloat16
@@ -772,6 +981,7 @@ class _K5Bucket(_Bucket):
             g.stride(0),
             s_full,
             nrows,
+            *a.scales[:1],
             stream=cur,
         )
         self.launch_m(
@@ -809,22 +1019,31 @@ class _K5Bucket(_Bucket):
             0,
             gather,
             nrows,
+            *a.scales[1:],
             stream=cur,
         )
         self.next_in = (self.sfull, 1) if self.bnd == 1 else (ts, int(self.bnd >= 2))
         return self.sfull[:nrows], q_out[:nrows], g_out[:nrows]
 
 
-def built_buckets(max_num_seqs: int) -> list[int]:
-    """The builds a server with `max_num_seqs` requests can use."""
-    max_rows = min(max_num_seqs, K5_ROWS[-1] // ROWS_PER_REQUEST) * ROWS_PER_REQUEST
-    return sorted(
-        {
-            b
-            for rows in range(ROWS_PER_REQUEST, max_rows + 1, ROWS_PER_REQUEST)
-            if (b := bucket_of(rows)) is not None
-        }
-    )
+def mono_rows(
+    max_num_seqs: int, requests: Collection[int] | None, fp8: bool = False
+) -> list[int]:
+    """The verify steps (rows) that run the kernels: those of `requests`
+    requests (None: every count a build serves) up to `max_num_seqs`. With FP8
+    dense weights, steps above the first HA + HB build run the stock FP8
+    layers."""
+    top = min(max_num_seqs, (K5_ROWS[0] if fp8 else K5_ROWS[-1]) // ROWS_PER_REQUEST)
+    return [
+        n * ROWS_PER_REQUEST
+        for n in range(1, top + 1)
+        if requests is None or n in requests
+    ]
+
+
+def built_buckets(rows: Collection[int]) -> list[int]:
+    """The builds that serve `rows`."""
+    return sorted({b for r in rows if (b := bucket_of(r)) is not None})
 
 
 class MuseSparkMono:
@@ -838,12 +1057,33 @@ class MuseSparkMono:
         group: Any,
         device: torch.device,
         dims: MonoDims,
-        buckets: Sequence[int],
+        rows: Collection[int],
         fused_attention: dict[int, str],
+        kv_fp8: bool = False,
+        ring1_group: Any = None,
+        ring1_exchange: bool = True,
     ) -> None:
         self.rank = rank
         self.dims = dims
+        self.fp8 = dense_fp8(model)
+        self.rows = frozenset(rows)
+        self.kv_fp8 = kv_fp8
+        # the TP GroupCoordinator when K3 runs EP ring1 (rank r + 1's experts);
+        # ring1_exchange: receive own copies where the regular path's can't be
+        # viewed (else run without ring1)
+        self.ring1_group = ring1_group
+        self.ring1_exchange = ring1_exchange
         self.refresh_weights(model)
+        buckets = built_buckets(rows)
+        self.health = HealthWords(
+            "Muse Spark monokernel",
+            rank,
+            {
+                b: (kernels.k3 if b in K3_ROWS else kernels.k5).HEALTH_WORDS
+                for b in buckets
+            },
+            device,
+        )
         self.buckets: dict[int, _Bucket] = {}
         for b in buckets:
             kinds = FUSED_ATTENTION.get(b, ())
@@ -859,7 +1099,18 @@ class MuseSparkMono:
                     {(self.weights[i].next_rope, t) for i, t in layers.items()}
                 )
                 self.buckets[b] = _K3Bucket(
-                    kernels.k3, b, dims, device, group, fa, k3_kinds
+                    kernels.k3,
+                    b,
+                    dims,
+                    device,
+                    group,
+                    self.health.rows[b],
+                    fa,
+                    k3_kinds,
+                    self.fp8,
+                    kv_fp8,
+                    # refresh_weights settled ring1 (it may have turned it off)
+                    int(self.ring1_group is not None),
                 )
             else:
                 self.buckets[b] = _K5Bucket(
@@ -869,25 +1120,91 @@ class MuseSparkMono:
                     dims,
                     device,
                     group,
+                    self.health.rows[b],
                     fa,
                     sorted(set(layers.values())),
+                    self.fp8,
+                    kv_fp8,
                 )
         self._validated: set[int] = set()
         self._fallbacks: set[str] = set()
         self._engaged: set[int] = set()
-        self._steps = 0
-        self._health_host = {
-            b: torch.zeros_like(buf.health, device="cpu").pin_memory()
-            for b, buf in self.buckets.items()
-        }
-        self._health_event: torch.cuda.Event | None = None
+        # The first poll waits for the copy, with or without graph capture.
+        self._sync_next_poll = True
 
     def refresh_weights(self, model: nn.Module) -> None:
-        """Re-take the views, e.g. after a weight reload replaced parameters."""
-        self.weights = {
+        """Re-take the views, e.g. after a weight reload replaced parameters (and
+        with EP ring1, re-receive rank r + 1's experts)."""
+        weights = {
             i: collect_layer_weights(model.layers, i, self.rank, self.dims)
             for i in range(FIRST_LAYER, LAST_LAYER + 1)
         }
+        if any(lw.fp8 != self.fp8 for lw in weights.values()):
+            raise RuntimeError(
+                "Muse Spark monokernel: a reload changed the qkv / pooler / "
+                "unpooler weight dtype (the builds read one dtype on every layer)"
+            )
+        shared = None
+        if self.ring1_group is not None:
+            # The regular path's EP ring1 copies hold the same bytes: view them
+            # rather than hold a second set. ring1_exchange is collective, so
+            # share only where every rank can.
+            from vllm.distributed import get_ep_group
+
+            shared = ring1_shared(model.layers, weights)
+            if get_ep_group().rank_in_group != self.rank:
+                shared = None  # the copies follow EP rank order
+            agree = torch.tensor([int(shared is not None)], dtype=torch.int32)
+            torch.distributed.all_reduce(
+                agree,
+                op=torch.distributed.ReduceOp.MIN,
+                group=self.ring1_group.cpu_group,
+            )
+            if not agree.item():
+                shared = None
+            if shared is not None:
+                weights = shared
+                logger.info(
+                    "Muse Spark monokernel EP ring1: rank %d holds rank %d's "
+                    "experts (+0.00 GiB, shared with the regular path's EP ring1 "
+                    "copies)",
+                    self.rank,
+                    (self.rank + 1) % self.dims.world_size,
+                )
+        if self.ring1_group is not None and shared is None and not self.ring1_exchange:
+            if getattr(self, "weights", None) is not None:
+                raise RuntimeError(
+                    "Muse Spark monokernel EP ring1: the regular path's ring1 copies "
+                    "can no longer be viewed"
+                )
+            logger.warning(
+                "Muse Spark monokernel: EP ring1 off (the ring1 expert placement's "
+                "copies cannot be viewed on every rank; set additional_config "
+                "monokernel_ep_ring1 to receive own copies)"
+            )
+            self.ring1_group = None
+        if self.ring1_group is not None and shared is None:
+            rep = getattr(
+                model.layers[FIRST_LAYER].feed_forward, "expert_replicas", None
+            )
+            if rep is not None and rep.ring1:
+                logger.warning(
+                    "Muse Spark monokernel EP ring1: the ring1 expert placement's "
+                    "copies cannot be viewed; receiving a second copy of rank r + 1's "
+                    "experts"
+                )
+            before = torch.accelerator.memory_allocated()
+            weights = ring1_exchange(
+                weights, self.ring1_group, getattr(self, "weights", None)
+            )
+            logger.info(
+                "Muse Spark monokernel EP ring1: rank %d holds rank %d's experts "
+                "(+%.2f GiB)",
+                self.rank,
+                (self.rank + 1) % self.dims.world_size,
+                (torch.accelerator.memory_allocated() - before) / 2**30,
+            )
+        self.weights = weights
 
     def _step_refusal(
         self, model: nn.Module, positions: torch.Tensor, x: Any
@@ -902,13 +1219,13 @@ class MuseSparkMono:
         reason = batch_refusal(rows, get_forward_context(), names)
         if reason is not None:
             return reason
-        if bucket_of(rows) not in self.buckets:
+        if rows not in self.rows:
             return f"rows:{rows}"
         if positions.dtype != torch.int64 or positions.shape != (rows,):
             return "positions"
         for name in names[1:]:
             _, _, kv_cache, slots = get_attention_context(name)
-            reason = kv_cache_refusal(kv_cache, self.dims.local_kv_heads)
+            reason = kv_cache_refusal(kv_cache, self.dims.local_kv_heads, self.kv_fp8)
             if reason is not None:
                 return reason
             if (
@@ -944,6 +1261,8 @@ class MuseSparkMono:
             )
         layers, aux_layers = model.layers, model.aux_hidden_state_layers
         bucket = self.buckets[rows]
+        # No step polls between the warmups and captures (see poll_health).
+        self._sync_next_poll |= torch.cuda.is_current_stream_capturing()
         bucket.epoch.add_(1)
 
         y = layers[0](positions, x)
@@ -951,12 +1270,19 @@ class MuseSparkMono:
             aux_hidden_states.append(norm_then_gated_residual(y))
         from ..model import norm_residual_then_norm  # model.py imports this package
 
-        attn = layers[FIRST_LAYER].self_attn
-        attn_input, stream = norm_residual_then_norm(
-            y, attn.pre_qkv_proj_norm, out_dtype=layers[FIRST_LAYER].default_dtype
-        )
-        qkv, _ = attn.qkv_proj(attn_input)
-        q, _, _, g = attn._qk_norm_rope_kv_insert(qkv, positions)
+        first = layers[FIRST_LAYER]
+        attn = first.self_attn
+        if fp8_dense.takes_fp8_input(attn.qkv_proj):
+            # The regular FP8 layer's prelude: the boundary norm straight to FP8,
+            # then the qkv-gate GEMM with its QK-norm / RoPE / KV insert.
+            xq, xs, stream = first._pre_attention_fp8(y)
+            q, _, _, g = attn.qkv_fp8(positions, xq, xs)
+        else:
+            attn_input, stream = norm_residual_then_norm(
+                y, attn.pre_qkv_proj_norm, out_dtype=first.default_dtype
+            )
+            qkv, _ = attn.qkv_proj(attn_input)
+            q, _, _, g = attn._qk_norm_rope_kv_insert(qkv, positions)
         o = attn.attn(q, None, None)
         self._validate(o, g, stream)
         stream, q, g = bucket.run(
@@ -964,8 +1290,12 @@ class MuseSparkMono:
         )
 
         last = layers[LAST_LAYER + 1]
+        # The regular layer's tail: the attention all-reduce fused with the
+        # boundary norms where it serves the step.
+        fused = last._fused_attention_boundary(stream, None)
         o = last.self_attn.attn(q, None, None)
-        y = last.after_attention(stream, last.self_attn.back(o, g))
+        attn_out = last.self_attn.back(o, g, None, reduce=fused is None)
+        y = last.after_attention(stream, attn_out, None, fused)
         if LAST_LAYER + 2 in aux_layers:
             aux_hidden_states.append(norm_then_gated_residual(y))
         return y
@@ -997,30 +1327,17 @@ class MuseSparkMono:
     def poll_health(self) -> None:
         """Raise if a launch timed out waiting for a peer rank.
 
-        Reads the health words with an asynchronous copy every
-        HEALTH_POLL_INTERVAL calls and checks the previous copy, so the step
-        never waits for the device.
+        The first poll, and the first after a graph capture, waits for the
+        copy, so a timeout in the startup warmups stops the server before a
+        step's output. Both run before the worker enables the GPU sync check;
+        steps only check copies that have already landed.
         """
         if torch.cuda.is_current_stream_capturing():
             return
+        wait, self._sync_next_poll = self._sync_next_poll, False
         for check in _HEALTH_CHECKS.values():
-            check()
-        self._steps += 1
-        if self._health_event is not None and self._health_event.query():
-            self._health_event = None
-            for b, host in self._health_host.items():
-                if int(host[0]) != 0:
-                    records = host[8:].view(self.buckets[b].blocks, 8)
-                    stuck = records[records[:, 0] != 0][:8].tolist()
-                    raise RuntimeError(
-                        f"Muse Spark monokernel: rank {self.rank}, S={b}: a launch "
-                        f"timed out waiting for a peer rank {stuck}"
-                    )
-        if self._health_event is None and self._steps % HEALTH_POLL_INTERVAL == 0:
-            for b, buf in self.buckets.items():
-                self._health_host[b].copy_(buf.health, non_blocking=True)
-            self._health_event = torch.cuda.Event()
-            self._health_event.record()
+            check(wait)
+        self.health.poll(wait)
 
     def close(self) -> None:
         for buf in self.buckets.values():

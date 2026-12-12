@@ -36,6 +36,7 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
 )
+from vllm.models.muse_spark.amd.ops import skinny_gemm
 from vllm.platforms import current_platform
 
 # Quick all-reduce levels whose error on top of the FP8 GEMMs costs too much accuracy.
@@ -76,9 +77,8 @@ def use_online_fp8(layer: LinearBase, quant_config: QuantizationConfig | None) -
             wrapper or weight-only FP8), a requantized checkpoint layer, or off
             gfx950 / without AITER.
         ValueError: With LoRA (its wrappers do not take the fused norms' FP8
-            input), `--monokernel` (it reads the BF16 weights), or a coarse quick
-            all-reduce (INT4 / INT3), whose quantization error on top of FP8 GEMMs
-            costs too much accuracy.
+            input) or a coarse quick all-reduce (INT4 / INT3), whose quantization
+            error on top of FP8 GEMMs costs too much accuracy.
 
     """
     if not online_target(layer, quant_config):
@@ -111,8 +111,6 @@ def use_online_fp8(layer: LinearBase, quant_config: QuantizationConfig | None) -
             "Muse Spark FP8 dense linears do not support LoRA: the fused norms feed "
             "the base layers pre-quantized FP8 input."
         )
-    if vllm_config.kernel_config.monokernel:
-        raise ValueError("Muse Spark FP8 dense linears do not support --monokernel.")
     level = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
     if level in _UNSUPPORTED_QUICK_REDUCE:
         raise ValueError(
@@ -121,6 +119,9 @@ def use_online_fp8(layer: LinearBase, quant_config: QuantizationConfig | None) -
             "quantization on top of FP8 GEMMs collapses accuracy. Use INT8, FP or "
             "NONE."
         )
+    # The skinny GEMMs' placement probe syncs, so it runs here, before any CUDA
+    # graph capture.
+    skinny_gemm.xcd_local_splits(torch.accelerator.current_device_index())
     return True
 
 
@@ -131,6 +132,20 @@ def is_fp8(layer: torch.nn.Module | None) -> bool:
 def takes_fp8_input(layer: torch.nn.Module | None) -> bool:
     """Whether `layer`'s kernel takes per-token FP8 rows (`fp8_input`)."""
     return layer is not None and get_input_quant_key(layer) == kFp8DynamicTokenSym
+
+
+def triton_gemm_weight(layer: torch.nn.Module | None) -> torch.Tensor | None:
+    """`layer`'s `[N, K]` FP8 weight where its GEMM is AITER's Triton per-token
+    FP8 GEMM, which reads it as stored; else None."""
+    kernel = getattr(getattr(layer, "quant_method", None), "fp8_linear", None)
+    if (
+        layer is None
+        or not isinstance(kernel, AiterPerTokenFp8LinearKernel)
+        or not kernel.use_triton
+        or getattr(layer, "bias", None) is not None
+    ):
+        return None
+    return layer.weight
 
 
 def fp8_input(
@@ -146,6 +161,21 @@ def fp8_input(
     )
 
 
+def linear_fp8_input(
+    layer: torch.nn.Module, xq: torch.Tensor, xs: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """`layer`'s output for per-token FP8 rows `xq` and scales `xs`: the skinny
+    GEMM where its table covers the weight and row count, else the layer's own
+    kernel."""
+    weight = triton_gemm_weight(layer)
+    cfg = None
+    if weight is not None and dtype == torch.bfloat16:
+        cfg = skinny_gemm.config(weight, xq.shape[0])
+    if cfg is not None:
+        return skinny_gemm.gemm(xq, xs, weight, layer.weight_scale, cfg)
+    return layer(fp8_input(xq, xs, dtype))[0]
+
+
 def require_plain_layout(layer: torch.nn.Module) -> None:
     """Refuse an FP8 kernel that reorders the weight bytes the Ulysses prefill
     gathers."""
@@ -157,12 +187,19 @@ def require_plain_layout(layer: torch.nn.Module) -> None:
         )
 
 
+def nk_weight(layer: torch.nn.Module) -> torch.Tensor:
+    """The layer's `[N, K]` weight: RowWise keeps the `[K, N]` view of the
+    `[N, K]` FP8 tensor; AiterPerToken (and BF16) store it directly."""
+    w = layer.weight.data
+    return w if w.is_contiguous() else w.t()
+
+
 def alias_weight_rows(layer: torch.nn.Module, full: torch.Tensor, rank: int) -> None:
     """Make the layer's `[N, K]` FP8 weight the view of rows `[rank*N, (rank+1)*N)`
     of `full`, the rank-major concatenation of all ranks' weights, keeping its
     layout (a `[K, N]` view for RowWise)."""
     w = layer.weight.data
-    wq = w if w.is_contiguous() else w.t()
+    wq = nk_weight(layer)
     rows = wq.shape[0]
     own = full[rank * rows : (rank + 1) * rows]
     if (
@@ -182,10 +219,7 @@ def full_weight_parts(layer: torch.nn.Module, group, world: int):
     """All-gather the `[N, K]` FP8 shards and their row scales: `([wq_r], [ws_r])`
     in rank order.
     """
-    w = layer.weight.data
-    # RowWise keeps the `[K, N]` view of the `[N, K]` tensor; AiterPerToken stores
-    # the `[N, K]` tensor itself.
-    wq = w if w.is_contiguous() else w.t()
+    wq = nk_weight(layer)
     assert wq.is_contiguous()
     ws = layer.weight_scale.data.view(-1)
     wparts = [torch.empty_like(wq.view(torch.uint8)) for _ in range(world)]

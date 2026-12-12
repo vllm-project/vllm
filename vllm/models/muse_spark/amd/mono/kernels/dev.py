@@ -42,6 +42,7 @@ from __future__ import annotations
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
+from aiter.ops.flydsl.kernels.kernels_common import LOG2E
 from flydsl._mlir.dialects import llvm
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import range_constexpr, rocdl
@@ -165,6 +166,51 @@ def wave_sum(v):
     return butterfly(v, (32, 16, 8, 4, 2, 1))
 
 
+def wave_max_i32(v):
+    """The wave max on every lane: row max by DPP (quad_perm, row_ror), then the
+    16 / 32 lane swaps. Needs all 64 lanes active (bound_ctrl reads 0 from an
+    inactive lane)."""
+    for ctrl in (0xB1, 0x4E, 0x124, 0x128):
+        v = fx.max(v, fx.Int32(update_dpp_i32(v, v, ctrl, 0xF, 0xF, True)))
+    return butterfly(v, (16, 32), fx.max)
+
+
+def reduce_scatter_all(vals, n, lane):
+    """S = n per-lane partials (n a power of two) -> the n wave sums, in `wave_sum`'s
+    pairing order per value (bitwise). Each split stage swaps one value pair per token
+    pair (`permlane_swap` at off >= 16, else 2 selects + one `xshfl`); the offsets below
+    64 / n finish as a butterfly. Returns (the sum, this lane's token, whether this lane
+    is its token's lowest lane)."""
+    m = n
+    off = 32
+    while m > 1:
+        half = m // 2
+        if off >= 16:
+            for j in range(half):
+                # the lo lane gets (own x, hi partner's x), the hi lane (lo partner's
+                # y, own y): every lane sums (lo-lane value, hi-lane value)
+                a, b = permlane_swap(
+                    off, vals[j].bitcast(fx.Int32), vals[j + half].bitcast(fx.Int32)
+                )
+                vals[j] = a.bitcast(fx.Float32) + b.bitcast(fx.Float32)
+        else:
+            bit = (lane & off) != 0
+            for j in range(half):
+                send = bit.select(vals[j], vals[j + half])
+                keep = bit.select(vals[j + half], vals[j])
+                vals[j] = keep + xshfl(send, off)
+        vals = vals[:half]
+        m = half
+        off //= 2
+    v = vals[0]
+    grp = 64 // n
+    for o in (4, 2, 1):
+        if o < grp:
+            v = xred(v, o, _add)
+    sh = grp.bit_length() - 1
+    return v, (lane >> sh) & (n - 1), (lane & (grp - 1)) == 0
+
+
 def ballot(pred):
     return fx.Int64(rocdl.ballot(T.i64, as_ir_value(pred)))
 
@@ -216,12 +262,70 @@ def bf16_pair(a, b):
     )
 
 
+E4M3_MAX = 448.0
+
+
+def e4m3_dword(a, b, inv):
+    """VLLM's fp8 KV insert of a lane's pair: bf16(a), bf16(b) times `inv`,
+    saturated to +-448, RNE to e4m3. Lane 2i returns the dword of lanes 2i and
+    2i + 1 (4 bytes in lane order); odd lanes return garbage. Both lanes of a
+    pair must be active."""
+    top = fx.Float32(E4M3_MAX)
+
+    def sat(x):
+        return as_ir_value(fx.Float32(fx.max(fx.min(bf16_round(x) * inv, top), -top)))
+
+    pair = fx.Int32(
+        rocdl.cvt_pk_fp8_f32(T.i32, sat(a), sat(b), as_ir_value(fx.Int32(0)), False)
+    )
+    lo = pair & fx.Int32(0xFFFF)
+    return lo | (xshfl(lo, 1) << 16)
+
+
+def e4m3x4_bf16(w):
+    """One dword of 4 e4m3 (low byte first) -> 2 bf16 pair words (exact)."""
+    out = []
+    for hi in (False, True):
+        f = fx.Vector(
+            rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), as_ir_value(fx.Int32(w)), hi)
+        )
+        out.append(bf16_pair(f[0], f[1]))
+    return out
+
+
+def inv_kv_scale(ptr):
+    """`1 / *ptr` (fp32, wave-uniform): the stock insert's `1.0f / *k_scale`."""
+    return fx.Float32(1.0) / uniform(ld_i32(ptr, 0)).bitcast(fx.Float32)
+
+
 def bf_lo(w):
     return (w << 16).bitcast(fx.Float32)
 
 
 def bf_hi(w):
     return (w & fx.Int32(-65536)).bitcast(fx.Float32)
+
+
+def o_ss(xv):
+    """The fp32 sum of squares of the bf16 pairs xv, in order (one gated o-norm lane)."""
+    ss = fx.Float32(0.0)
+    for w in xv:
+        ss = ss + bf_lo(w) * bf_lo(w) + bf_hi(w) * bf_hi(w)
+    return ss
+
+
+def o_apply(xv, gv, ss, hd, eps):
+    """bf16(x rms(x) sigmoid(g)) of the bf16 pairs xv / gv; ss = the head's sum of
+    squares over its hd values."""
+    rstd = fx.Float32(1.0) / hw_sqrt(ss * fx.Float32(1.0 / hd) + fx.Float32(eps))
+
+    def sig(x):
+        return fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(x * fx.Float32(-LOG2E)))
+
+    return [
+        bf16_pair(bf_lo(x) * rstd * sig(bf_lo(g)), bf_hi(x) * rstd * sig(bf_hi(g)))
+        for x, g in zip(xv, gv)
+    ]
 
 
 def fp4x8_bf16(word, scale_f32):
@@ -297,16 +401,18 @@ TIMEOUT_TICKS = 2 * 100_000_000  # 2 s at 100 MHz
 
 
 @traced
-def _spin_bounded(load_all, pending, health, region_id, index, tag):
+def _spin_bounded(load_all, pending, health, region_id, index, tag, v0=None, sleep=1):
     """Re-load until `pending` clears or TIMEOUT_TICKS pass; on a timeout the
     CTA's first record goes to `health` (word 0 = sticky FAILED, words
-    8 + 8 bid .. = record) and later waits of this launch exit at once."""
+    8 + 8 bid .. = record) and later waits of this launch exit at once.
+    `v0`: words already loaded (mb_issue), checked before the first re-load. `sleep`:
+    s_sleep between re-loads."""
     t0 = memrealtime()
-    v = load_all()
+    v = load_all() if v0 is None else v0
     late = fx.Int32(0)
     failed = ld_i32(health, 0, CM_DEV)
     while pending(v) & (late == 0) & (failed == 0):
-        rocdl.s_sleep(1)
+        rocdl.s_sleep(sleep)
         v = load_all()
         late = (memrealtime() - t0 > TIMEOUT_TICKS).select(fx.Int32(1), fx.Int32(0))
     if late != 0:
@@ -359,52 +465,118 @@ def mb_put2(tag, base, i, w0, w1):
     )
 
 
-def mb_poll(tag, health, specs, region_id=0, batch=16, oks=None, cm=CM_DEV):
+def _mb_load(specs, oks, cm):
+    """One load of every spec's pairs (see mb_poll)."""
+    words = []
+    for si, (b, i, n) in enumerate(specs):
+        idx = fx.Int32(i) * 2
+        if oks is not None:
+            idx = oks[si].select(idx, fx.Int32(OOB_DW))
+        w = fx.Vector(
+            bo.buffer_load(
+                rsrc(b, OOB_BOUND),
+                idx,
+                vec_width=2 * n,
+                dtype=T.i32,
+                cache_modifier=cm,
+            )
+        )
+        words += [w[e] for e in range(2 * n)]
+    return fx.Vector.from_elements(words, fx.Int32)
+
+
+def mb_issue(specs, oks=None, cm=CM_DEV):
+    """Issue mb_poll's first load of `specs` (at most one batch) without
+    waiting; pass the result to mb_poll(pre=...) with the same specs and
+    `oks`, so the round trip overlaps the work issued in between."""
+    assert len(specs) <= 16, len(specs)
+    return _mb_load(specs, oks, cm)
+
+
+def mb_poll(
+    tag,
+    health,
+    specs,
+    region_id=0,
+    batch=16,
+    oks=None,
+    cm=CM_DEV,
+    pre=None,
+    sleep=1,
+    expect=False,
+):
     """[(base, pair index, npairs in {1, 2})] -> value words, all re-loaded
     together until every tag matches (one round trip after the last lands).
     `oks` (optional, one traced bool a spec): a false spec is not loaded (an
     out-of-range buffer offset, no memory access), returns zeros, and is not
-    waited for."""
+    waited for. `pre`: the words of an earlier mb_issue of the same specs.
+    `expect` (with `oks`): the out-of-range index and the expected
+    tag (`tag`, or 0 for a false spec, whose load returns 0) are selected once
+    before the spin, so no per-spec predicate stays live across it."""
     if len(specs) == 0:
         return []
     if len(specs) > batch:
+        assert pre is None
         o1 = None if oks is None else oks[:batch]
         o2 = None if oks is None else oks[batch:]
-        return mb_poll(tag, health, specs[:batch], region_id, batch, o1, cm) + mb_poll(
-            tag, health, specs[batch:], region_id, batch, o2, cm
+        return mb_poll(
+            tag,
+            health,
+            specs[:batch],
+            region_id,
+            batch,
+            o1,
+            cm,
+            sleep=sleep,
+            expect=expect,
+        ) + mb_poll(
+            tag,
+            health,
+            specs[batch:],
+            region_id,
+            batch,
+            o2,
+            cm,
+            sleep=sleep,
+            expect=expect,
         )
 
-    def load_all():
-        words = []
-        for si, (b, i, n) in enumerate(specs):
-            idx = fx.Int32(i) * 2
-            if oks is not None:
-                idx = oks[si].select(idx, fx.Int32(OOB_DW))
-            w = fx.Vector(
-                bo.buffer_load(
-                    rsrc(b, OOB_BOUND),
-                    idx,
-                    vec_width=2 * n,
-                    dtype=T.i32,
-                    cache_modifier=cm,
-                )
-            )
-            words += [w[e] for e in range(2 * n)]
-        return fx.Vector.from_elements(words, fx.Int32)
+    exps, load_oks = None, oks
+    if expect:
+        assert oks is not None and pre is None
+        assert len(oks) == len(specs)
+        specs = [
+            (b, fresh(ok.select(fx.Int32(i), fx.Int32(OOB_DW // 2))), n)
+            for (b, i, n), ok in zip(specs, oks)
+        ]
+        exps = [fresh(ok.select(tag, fx.Int32(0))) for ok in oks]
+        load_oks = None
 
     def pending(v):
         bad = None
         e = 0
         for si, (_, _, n) in enumerate(specs):
             for q in range(n):
-                b1 = v[e + 2 * q + 1] != tag
-                if oks is not None:
-                    b1 = b1 & oks[si]
+                if exps is not None:
+                    b1 = v[e + 2 * q + 1] != exps[si]
+                else:
+                    b1 = v[e + 2 * q + 1] != tag
+                    if oks is not None:
+                        b1 = b1 & oks[si]
                 bad = b1 if bad is None else (bad | b1)
             e += 2 * n
         return bad
 
-    v = _spin_bounded(load_all, pending, health, region_id, specs[0][1], tag)
+    v = _spin_bounded(
+        lambda: _mb_load(specs, load_oks, cm),
+        pending,
+        health,
+        region_id,
+        specs[0][1],
+        tag,
+        pre,
+        sleep,
+    )
     outs, e = [], 0
     for _, _, n in specs:
         outs.append([v[e + 2 * q] for q in range(n)])

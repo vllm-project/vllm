@@ -16,17 +16,23 @@ from vllm.platforms import current_platform
 
 from .decoder import (
     FIRST_LAYER,
+    FP8_KV_DTYPES,
+    K3_ROWS,
+    K5_ROWS,
     LAST_LAYER,
     NUM_CUS,
+    ROWS_PER_REQUEST,
     MonoDims,
     MonoKernels,
     MuseSparkMono,
     _routed_experts,
     built_buckets,
     config_refusals,
+    dense_fp8,
     deployment_refusals,
     fused_attention_layers,
     layer_refusals,
+    mono_rows,
 )
 
 logger = init_logger(__name__)
@@ -53,6 +59,51 @@ def _load_kernels() -> tuple[MonoKernels | None, str | None]:
     except ImportError as e:
         return None, f"needs FlyDSL and AITER's FlyDSL helpers ({e})"
     return MonoKernels(**modules), None
+
+
+REQUESTS_OPTION = "monokernel_requests"
+
+
+def requests_option(vllm_config) -> list[int] | None:
+    """`additional_config["monokernel_requests"]`: the request counts of the
+    verify steps that run the monokernel; unset = every count a build serves.
+    """
+    extra = vllm_config.additional_config
+    value = extra.get(REQUESTS_OPTION) if isinstance(extra, dict) else None
+    if value is None:
+        return None
+    top = K5_ROWS[-1] // ROWS_PER_REQUEST
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(type(n) is not int or not 1 <= n <= top for n in value)
+    ):
+        raise ValueError(
+            f"additional_config {REQUESTS_OPTION!r} must be a non-empty list of "
+            f"request counts in 1..{top}, got {value!r}."
+        )
+    return value
+
+
+RING1_OPTION = "monokernel_ep_ring1"
+
+
+def ring1_option(vllm_config) -> bool:
+    """Whether the kernels run EP ring1: every rank also holds rank r + 1's routed
+    experts, and each 8 / 16-row launch runs some of rank r + 1's used experts on
+    rank r to even out the step's per-rank expert load.
+    `additional_config["monokernel_ep_ring1"]` decides; unset, it follows the
+    "ring1" expert replica placement, whose copies the kernels then view."""
+    extra = vllm_config.additional_config
+    if not isinstance(extra, dict) or RING1_OPTION not in extra:
+        replicas = vllm_config.parallel_config.expert_replica_config
+        return replicas.placement == "ring1"
+    value = extra[RING1_OPTION]
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"additional_config {RING1_OPTION!r} must be true or false, got {value!r}."
+        )
+    return value
 
 
 def static_refusals(lm: nn.Module, tp_rank: int, tp_size: int) -> list[str]:
@@ -110,7 +161,36 @@ def maybe_attach_mono(lm: nn.Module) -> None:
             + ("; ".join(reasons) or "a peer rank refused the deployment")
         )
     assert kernels is not None
-    buckets = built_buckets(lm.vllm_config.scheduler_config.max_num_seqs)
+    fp8 = dense_fp8(model)
+    rows = mono_rows(
+        lm.vllm_config.scheduler_config.max_num_seqs,
+        requests_option(lm.vllm_config),
+        fp8,
+    )
+    if not rows:
+        top = mono_rows(lm.vllm_config.scheduler_config.max_num_seqs, None, fp8)
+        raise ValueError(
+            f"--monokernel: additional_config {REQUESTS_OPTION!r} selects no "
+            f"request count the kernels serve (1..{len(top)}: max_num_seqs"
+            + (", and FP8 dense weights cap the kernels" if fp8 else "")
+            + ")"
+        )
+    ring1 = ring1_option(lm.vllm_config)
+    extra = lm.vllm_config.additional_config
+    explicit = isinstance(extra, dict) and RING1_OPTION in extra
+    has_k3 = any(b in K3_ROWS for b in built_buckets(rows))
+    if ring1 and not has_k3 and not explicit:
+        logger.info(
+            "Muse Spark monokernel: EP ring1 off (additional_config %r selects no "
+            "K3 build, 1 or 2 requests)",
+            REQUESTS_OPTION,
+        )
+        ring1 = False
+    if ring1 and not has_k3:
+        raise ValueError(
+            f"--monokernel: additional_config {RING1_OPTION!r} needs a K3 build "
+            f"(1 or 2 requests); {REQUESTS_OPTION!r} selects none"
+        )
     max_model_len = lm.vllm_config.model_config.max_model_len
     fused = fused_attention_layers(
         model.layers, max_model_len, kernels.attn_frag.VLLM_MAX_KEYS
@@ -129,17 +209,23 @@ def maybe_attach_mono(lm: nn.Module) -> None:
         group=group.cpu_group,
         device=torch.device("cuda", torch.accelerator.current_device_index()),
         dims=MonoDims.from_config(text_config, world_size),
-        buckets=buckets,
+        rows=rows,
         fused_attention=fused,
+        kv_fp8=lm.vllm_config.cache_config.cache_dtype in FP8_KV_DTYPES,
+        ring1_group=group if ring1 else None,
+        # set explicitly: receive own copies where the placement's can't be viewed
+        ring1_exchange=explicit,
     )
     logger.info(
-        "Muse Spark monokernel attached: layers %d-%d of verify steps with "
-        "up to %d rows run as FlyDSL launches (builds S=%s; MoE activations "
-        "in bf16)",
+        "Muse Spark monokernel attached: layers %d-%d of verify steps of %s "
+        "requests run as FlyDSL launches (builds S=%s; MoE activations in bf16; "
+        "%s qkv / pooler / unpooler weights; %s KV cache)",
         FIRST_LAYER,
         LAST_LAYER,
-        buckets[-1],
-        ",".join(map(str, buckets)),
+        ",".join(str(r // ROWS_PER_REQUEST) for r in rows),
+        ",".join(map(str, built_buckets(rows))),
+        "FP8 (row-scaled, W8A16)" if fp8 else "bf16",
+        "fp8 e4m3" if model.mono.kv_fp8 else "bf16",
     )
 
 

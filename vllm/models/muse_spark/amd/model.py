@@ -12,7 +12,7 @@ from torch import nn
 
 from vllm import envs
 from vllm.compilation.decorators import ignore_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -39,7 +39,12 @@ from vllm.model_executor.layers.quantization.online.base import (
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
-from vllm.model_executor.models.interfaces import MixtureOfExperts, SupportsLoRA
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+from vllm.model_executor.models.interfaces import (
+    MixtureOfExperts,
+    SupportsExpertReplicas,
+    SupportsLoRA,
+)
 from vllm.model_executor.models.llama import LlamaForCausalLM, LlamaMLP, LlamaModel
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -81,7 +86,13 @@ from vllm.transformers_utils.configs.muse_spark import (
 
 from . import fp8_dense
 from . import ulysses_sp as usp
-from .decode_moe import MuseSparkDecodeMoE
+from .decode_moe import MuseSparkDecodeMoE, prequant_split_replicas
+from .expert_replicas import (
+    PREFILL_SPLIT_MIN_TOKENS,
+    ExpertReplicaPlan,
+    LayerExpertReplicas,
+    attach_expert_replicas,
+)
 from .mono import MuseSparkMono, maybe_attach_mono
 from .muse_moe_runner import (
     MuseMoERunner,
@@ -90,8 +101,10 @@ from .muse_moe_runner import (
     MuseSparkRoutedExperts,
     token_sharded_moe_output,
 )
+from .ops import fused_allreduce, qkvg_gemm
 from .ops.fused_norm_expand import fused_rmsnorm_expand
 from .ops.fused_qk_norm_rope_kv import rocm_fused_qk_norm_rope_kv_insert
+from .ops.prefill_replicas import split_routes
 from .ops.router_bf16x3 import (
     router_bf16x3_gemm,
     split_fp32_to_bf16x3,
@@ -272,6 +285,36 @@ def _norm_residual_norm_fp8(
     )
 
 
+def _allreduce_norm_residual_norm_fp8(
+    fused: fused_allreduce.MuseFusedAllReduce,
+    x: MuseSparkResidualStream,
+    pre_norm: MuseSparkRMSNorm,
+    *,
+    out_dtype: torch.dtype,
+    next_linear: torch.nn.Module | None = None,
+):
+    """`_norm_residual_norm_fp8` of `x` whose branch is this rank's unreduced
+    partial, all-reduced in the same kernel, which also prefetches the weight of
+    `next_linear` (the GEMM that takes the FP8 output) where it can."""
+    post_norm, connection = x.post_norm, x.connection
+    return fused.boundary(
+        x.branch,
+        x.stream,
+        connection.alpha,
+        connection.beta,
+        post_norm.weight if post_norm.has_weight else None,
+        pre_norm.weight if pre_norm.has_weight else None,
+        post_norm.variance_epsilon,
+        pre_norm.variance_epsilon,
+        post_gain_center=post_norm.fused_gain_center,
+        pre_gain_center=pre_norm.fused_gain_center,
+        post_input_scale=post_norm.applies_weight_before_norm and post_norm.has_weight,
+        pre_input_scale=pre_norm.applies_weight_before_norm and pre_norm.has_weight,
+        out_dtype=out_dtype,
+        prefetch=fp8_dense.triton_gemm_weight(next_linear),
+    )
+
+
 class MuseSparkTorchLinearMethod(UnquantizedLinearMethod):
     """Run Muse Spark's compression projections through PyTorch linear."""
 
@@ -284,7 +327,7 @@ class MuseSparkTorchLinearMethod(UnquantizedLinearMethod):
         return F.linear(x, layer.weight, bias)
 
 
-class MuseSparkMoE(nn.Module):
+class MuseSparkMoE(nn.Module, WeightReloadValidator):
     post_norm_routed_experts_cls = MuseSparkRoutedExperts
     post_norm_runner_cls = MuseMoERunner
 
@@ -420,6 +463,15 @@ class MuseSparkMoE(nn.Module):
             reduce_results=not self.defer_reduce,
         )
         self.decode_moe = MuseSparkDecodeMoE.create(self)
+        # Set after weight loading when expert replicas are configured.
+        self.expert_replicas: LayerExpertReplicas | None = None
+
+    def validate_weight_reload(self) -> None:
+        if self.expert_replicas is not None:
+            raise RuntimeError(
+                "Muse Spark expert replicas are copied once at load and cannot "
+                "follow a weight reload; restart without expert_replica_config."
+            )
 
     def _load_router_weight(
         self, param: nn.Parameter, loaded_weight: torch.Tensor
@@ -486,7 +538,9 @@ class MuseSparkMoE(nn.Module):
         rows and scales `fp8_act` when given."""
         assert self.pooler is not None
         if fp8_act is not None:
-            return self.pooler(fp8_dense.fp8_input(*fp8_act, hidden_states.dtype))[0]
+            return fp8_dense.linear_fp8_input(
+                self.pooler, *fp8_act, hidden_states.dtype
+            )
         return self.pooler(hidden_states)[0]
 
     def _pool(
@@ -497,14 +551,8 @@ class MuseSparkMoE(nn.Module):
     ) -> torch.Tensor:
         if self.pooler is not None:
             hidden_states = self.pool_projection(hidden_states, fp8_act)
-        if (
-            isinstance(shard, UlyssesShard)
-            and self._experts_take_expanded_input
-            and issubclass(
-                self.experts.routed_experts.quant_method.experts_cls,
-                MuseSparkAiterMxfp4Experts,
-            )
-        ):
+        if self._gathers_mxfp4(shard):
+            assert isinstance(shard, UlyssesShard)
             return self._gather_mxfp4(hidden_states, shard)
         if shard is not None:
             hidden_states = shard.gather(hidden_states)
@@ -535,10 +583,50 @@ class MuseSparkMoE(nn.Module):
         )
         k = weights.shape[1]
         packed = usp.gather_bytes(torch.cat([weights.view(torch.int32), ids], 1), shard)
+        ids = packed[:, k:].contiguous()
+        replicas = self._split_replicas(shard)
+        if replicas is not None:
+            logger.info_once("Muse Spark MoE: prefill routes split over replicas.")
+            assert replicas.split is not None
+            ids = split_routes(replicas.split, ids)
         self.moe_router.set_precomputed_routes(
-            packed[:, :k].contiguous().view(torch.float32), packed[:, k:].contiguous()
+            packed[:, :k].contiguous().view(torch.float32), ids
         )
         return logits.new_empty(()).expand(shard.num_tokens, logits.shape[1])
+
+    def _gathers_mxfp4(self, shard: TokenShard | None) -> bool:
+        """Whether the step gathers pre-quantized MXFP4 expert inputs."""
+        return (
+            isinstance(shard, UlyssesShard)
+            and self._experts_take_expanded_input
+            and issubclass(
+                self.experts.routed_experts.quant_method.experts_cls,
+                MuseSparkAiterMxfp4Experts,
+            )
+        )
+
+    def _split_replicas(self, shard: TokenShard) -> LayerExpertReplicas | None:
+        """The expert replicas the step's routes are split over, if any (the
+        same on every rank): only on steps whose pre-quantized rows take the
+        native-routes experts, which run the copies. Captured routes keep their
+        logical ids."""
+        if (
+            self.expert_replicas is None
+            or self.expert_replicas.ring1
+            or shard.num_tokens < PREFILL_SPLIT_MIN_TOKENS
+            or self.moe_router.capture_fn is not None
+            or not self._gathers_mxfp4(shard)
+        ):
+            return None
+        routed = self.experts.routed_experts
+        return prequant_split_replicas(
+            self.expert_replicas,
+            shard.num_tokens,
+            self.top_k,
+            routed.w13_weight,
+            routed.moe_config.hidden_dim,
+            routed.expert_map,
+        )
 
     def _gather_mxfp4(self, pooled: torch.Tensor, shard: UlyssesShard) -> torch.Tensor:
         """Pre-expert norm and MXFP4 quantization on the token shard, then gather the
@@ -555,6 +643,7 @@ class MuseSparkMoE(nn.Module):
             placeholder,
             usp.gather_bytes(a1, shard).view(torch.float4_e2m1fn_x2),
             usp.gather_bytes(a1_scale, shard).view(torch.float8_e8m0fnu),
+            replicas=self._split_replicas(shard),
         )
         return placeholder
 
@@ -746,8 +835,7 @@ class MuseSparkAttention(nn.Module):
             reduce_results=not defer_reduce,
             prefix=f"{prefix}.o_proj",
         )
-        if not is_draft:
-            fp8_dense.use_online_fp8(self.qkv_proj, quant_config)
+        qkv_fp8 = not is_draft and fp8_dense.use_online_fp8(self.qkv_proj, quant_config)
 
         # GPT-J style: rotates interleaved adjacent channel pairs.
         self.rotary_emb: RotaryEmbedding | None = None
@@ -822,6 +910,14 @@ class MuseSparkAttention(nn.Module):
             and supports_fused_kv_insert(self.attn)
         )
         self.attn.kv_cache_update_bypass = self.fused_qk_norm_rope_kv_insert
+        # The qkv GEMM with that epilogue, on FP8 decode batches.
+        self.qkvg_epilogue = (
+            qkv_fp8
+            and self.fused_qk_norm_rope_kv_insert
+            and qkvg_gemm.available(
+                get_current_vllm_config().parallel_config.use_ubatching
+            )
+        )
 
     @staticmethod
     def compute_attn_temperature_scale(
@@ -841,6 +937,18 @@ class MuseSparkAttention(nn.Module):
             self.attn_temperature_tuning_floor_scale,
             self.attn_temperature_tuning_q_scale,
         )
+
+    def _split_qkvg(
+        self, qkv: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """`(q, k, v, o_gate)` views of `qkv`; Ulysses steps pass `[q|k|v]` rows
+        without the o-gate."""
+        qkv_size = self.q_size + 2 * self.kv_size
+        q, k, v = qkv[:, :qkv_size].split(
+            [self.q_size, self.kv_size, self.kv_size], dim=-1
+        )
+        og = qkv[:, qkv_size:] if self.use_o_gate and qkv.shape[1] > qkv_size else None
+        return q, k, v, og
 
     def _qk_norm_rope_kv_insert(
         self, qkv: torch.Tensor, positions: torch.Tensor
@@ -869,12 +977,7 @@ class MuseSparkAttention(nn.Module):
                 self.rms_norm_eps,
             )
 
-        # Ulysses steps pass [q|k|v] rows without the o-gate.
-        qkv_size = self.q_size + 2 * self.kv_size
-        q, k, v = qkv[:, :qkv_size].split(
-            [self.q_size, self.kv_size, self.kv_size], dim=-1
-        )
-        og = qkv[:, qkv_size:] if self.use_o_gate and qkv.shape[1] > qkv_size else None
+        q, k, v, og = self._split_qkvg(qkv)
         if self.fused_qk_norm_rope_kv_insert:
             return q, k, v, og
 
@@ -924,22 +1027,53 @@ class MuseSparkAttention(nn.Module):
         xq: torch.Tensor,
         xs: torch.Tensor,
         shard: TokenShard | None = None,
+        reduce: bool = True,
     ) -> torch.Tensor:
         """`forward` on the pre-qkv norm's per-token FP8 output `xq` / `xs`, for a
-        `qkv_proj` that takes FP8 input. `o_proj` stays BF16.
+        `qkv_proj` that takes FP8 input. `o_proj` stays BF16. Without `reduce`, a
+        deferred all-reduce is left to the caller (this rank's partial).
         """
         if isinstance(shard, UlyssesShard):
             return self.forward_ulysses(positions, (xq, xs), shard)
         if shard is not None:
             xq = usp.gather_bytes(xq, shard)
             xs = shard.gather(xs)
-        qkv, _ = self.qkv_proj(fp8_dense.fp8_input(xq, xs, self.o_proj.weight.dtype))
-        q, k, v, og = self._qk_norm_rope_kv_insert(qkv, positions)
+        q, k, v, og = self.qkv_fp8(positions, xq, xs)
         if self.fused_qk_norm_rope_kv_insert:
             attn_output = self.attn(q, None, None)
         else:
             attn_output = self.attn(q, k, v)
-        return self.back(attn_output, og, shard)
+        return self.back(attn_output, og, shard, reduce)
+
+    def qkv_fp8(
+        self, positions: torch.Tensor, xq: torch.Tensor, xs: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """`forward_fp8`'s qkv-gate GEMM (with the QK-norm / RoPE / KV-insert
+        epilogue where it serves the step), QK-norm, RoPE and KV insert:
+        `(q, k, v, og)`."""
+        qkv = None
+        if self.qkvg_epilogue:
+            qkv = qkvg_gemm.qkvg_norm_rope_kv(
+                xq,
+                xs,
+                self.qkv_proj,
+                positions,
+                self.rotary_emb.cos_sin_cache
+                if self.use_rope and self.rotary_emb
+                else None,
+                self.attn.layer_name,
+                self.num_heads,
+                self.num_kv_heads,
+                self.rms_norm_eps,
+            )
+        if qkv is not None:
+            q, k, v, og = self._split_qkvg(qkv)
+        else:
+            qkv, _ = self.qkv_proj(
+                fp8_dense.fp8_input(xq, xs, self.o_proj.weight.dtype)
+            )
+            q, k, v, og = self._qk_norm_rope_kv_insert(qkv, positions)
+        return q, k, v, og
 
     def build_ulysses_weights(self, output_only: bool = False) -> int:
         """Build the full FP8 weights `forward_ulysses` uses; returns the bytes they
@@ -1068,8 +1202,10 @@ class MuseSparkAttention(nn.Module):
         attn_output: torch.Tensor,
         og: torch.Tensor | None,
         shard: TokenShard | None = None,
+        reduce: bool = True,
     ) -> torch.Tensor:
-        """O-norm, O-gate and the output projection."""
+        """O-norm, O-gate and the output projection (and its deferred all-reduce,
+        with `reduce`)."""
         if self.fuse_o_norm_gate:
             assert og is not None
             attn_output = attn_output.reshape(-1, self.num_heads, self.head_dim)
@@ -1098,7 +1234,7 @@ class MuseSparkAttention(nn.Module):
         output, _ = self.o_proj(attn_output)
         if shard is not None:
             return shard.reduce_scatter(output)
-        if self.defer_reduce:
+        if self.defer_reduce and reduce:
             output = tensor_model_parallel_all_reduce(output)
         return output
 
@@ -1249,8 +1385,11 @@ class MuseSparkDecoderLayer(nn.Module):
         # whose kernels take per-token FP8 rows.
         if fp8_dense.takes_fp8_input(self.self_attn.qkv_proj):
             xq, xs, stream = self._pre_attention_fp8(x)
-            attn_out = self.self_attn.forward_fp8(positions, xq, xs, shard)
-            return self.after_attention(stream, attn_out, shard)
+            fused = self._fused_attention_boundary(stream, shard)
+            attn_out = self.self_attn.forward_fp8(
+                positions, xq, xs, shard, reduce=fused is None
+            )
+            return self.after_attention(stream, attn_out, shard, fused)
         if isinstance(x, torch.Tensor):
             stream = x
             attn_input = self.self_attn.pre_qkv_proj_norm(
@@ -1304,13 +1443,43 @@ class MuseSparkDecoderLayer(nn.Module):
         xq, xs = usp.quant_rows(attn_input)
         return xq, xs, stream
 
+    def _fused_attention_boundary(
+        self, stream: torch.Tensor, shard: TokenShard | None
+    ) -> fused_allreduce.MuseFusedAllReduce | None:
+        """The fused all-reduce of the attention output and the boundary after it,
+        where it serves this step."""
+        fused = fused_allreduce.get()
+        connection = self.add_attn
+        if (
+            fused is None
+            or shard is not None
+            or not self.self_attn.defer_reduce
+            or not fp8_dense.takes_fp8_input(getattr(self.feed_forward, "pooler", None))
+            or not fused.boundary_applies(stream.shape[0])
+            or stream.shape[-1] != fused_allreduce.BOUNDARY_HIDDEN
+            or not isinstance(connection, MuseSparkNormPreservingResidualConnection)
+            or not getattr(connection, "_coefficients_ready", False)
+            or not isinstance(connection.alpha, torch.Tensor)
+            or connection.beta.numel() != stream.shape[-1]
+            or not self.post_attn_norm.supports_fused_kernel(stream)
+            or not self.pre_ffn_norm.supports_fused_kernel(stream)
+        ):
+            return None
+        logger.info_once(
+            "Muse Spark attention boundary: all-reduce fused with the "
+            "post-attention and pre-FFN norms."
+        )
+        return fused
+
     def after_attention(
         self,
         stream: torch.Tensor,
         attn_out: torch.Tensor,
         shard: TokenShard | None = None,
+        fused: fused_allreduce.MuseFusedAllReduce | None = None,
     ) -> MuseSparkResidualStream:
-        """Attention boundary and FFN; the FFN boundary is returned unblended."""
+        """Attention boundary and FFN; the FFN boundary is returned unblended.
+        With `fused`, `attn_out` is this rank's unreduced partial."""
         if fp8_dense.takes_fp8_input(getattr(self.feed_forward, "pooler", None)):
             boundary = MuseSparkResidualStream(
                 stream=stream,
@@ -1318,9 +1487,18 @@ class MuseSparkDecoderLayer(nn.Module):
                 post_norm=self.post_attn_norm,
                 connection=self.add_attn,
             )
-            out = _norm_residual_norm_fp8(
-                boundary, self.pre_ffn_norm, out_dtype=self.default_dtype
-            )
+            if fused is not None:
+                out = _allreduce_norm_residual_norm_fp8(
+                    fused,
+                    boundary,
+                    self.pre_ffn_norm,
+                    out_dtype=self.default_dtype,
+                    next_linear=getattr(self.feed_forward, "pooler", None),
+                )
+            else:
+                out = _norm_residual_norm_fp8(
+                    boundary, self.pre_ffn_norm, out_dtype=self.default_dtype
+                )
             if out is not None:
                 ffn_in, stream, fq, fs = out
                 branch = self.feed_forward(ffn_in, shard, fp8_act=(fq, fs))
@@ -1387,6 +1565,16 @@ def _drop_gate_up_stacking(base: WeightsMapper) -> WeightsMapper:
         },
         orig_to_new_prefix=base.orig_to_new_prefix,
         orig_to_new_suffix=base.orig_to_new_suffix,
+    )
+
+
+def _uses_fused_allreduce(layer: nn.Module) -> bool:
+    """Whether a decoder layer has an op `fused_allreduce` can serve: an attention
+    boundary feeding an FP8 pooler, or a decode MoE whose finalize fits."""
+    ffn = getattr(layer, "feed_forward", None)
+    decode_moe = getattr(ffn, "decode_moe", None)
+    return fp8_dense.takes_fp8_input(getattr(ffn, "pooler", None)) or (
+        decode_moe is not None and decode_moe.fuses_allreduce
     )
 
 
@@ -1550,7 +1738,9 @@ class MuseSparkModel(LlamaModel):
         return output
 
 
-class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
+class MuseSparkForCausalLM(
+    LlamaForCausalLM, SupportsLoRA, MixtureOfExperts, SupportsExpertReplicas
+):
     model_cls = MuseSparkModel
     decoder_layer_cls = MuseSparkDecoderLayer
     supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (
@@ -1594,8 +1784,11 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
             )
         if layer_type is None:
             layer_type = self.decoder_layer_cls
+        # Validated before the layers allocate anything.
+        expert_replica_plan = ExpertReplicaPlan.from_vllm_config(vllm_config)
 
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=layer_type)
+        self.expert_replica_plan = expert_replica_plan
         if isinstance(vllm_config.quant_config, OnlineQuantizationConfig):
             _reject_online_quantized_linears(self)
         self.vllm_config = vllm_config
@@ -1760,11 +1953,18 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         # quant finalize, which runs between load_weights and this hook. The
         # monokernel also needs the cached coefficients and the folded router
         # weights from above.
+        attach_expert_replicas(self)
         maybe_attach_mono(self)
+        layers = self.model.layers[self.model.start_layer : self.model.end_layer]
+        # Before the KV cache sizing: the fused all-reduces hold IPC inboxes.
+        if any(_uses_fused_allreduce(layer) for layer in layers):
+            fused_allreduce.init(
+                next(self.parameters()).device,
+                micro_batched=self.vllm_config.parallel_config.use_ubatching,
+            )
         if self.model.ulysses_prefill:
             # Built here rather than on the first Ulysses step, so that the KV
             # cache sizing accounts for them whatever shape the profile run has.
-            layers = self.model.layers[self.model.start_layer : self.model.end_layer]
             output_only = self.model.ulysses_output_only
             nbytes = sum(
                 layer.self_attn.build_ulysses_weights(output_only) for layer in layers
