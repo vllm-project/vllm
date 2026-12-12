@@ -8,18 +8,12 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 45
   source_file_dependencies:
-  - tests/evals/gsm8k/spec_decode_metrics.py
-  - tests/evals/gsm8k/test_spec_decode_metrics.py
   - csrc/
   - vllm/model_executor/layers/quantization
   autorun_on_main: true
   working_dir: "/vllm-workspace/"
   commands:
-  - >-
-    pytest -v -s
-    tests/evals/gsm8k/test_spec_decode_metrics.py
-    tests/evals/gsm8k/test_gsm8k_correctness.py
-    --config-list-file=configs/models-small.yaml
+  - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-small.yaml
   mirror:
     amd:
       automatic_shard: true
@@ -60,6 +54,20 @@ steps:
   - .buildkite/lm-eval-harness/
   commands:
   - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-small-rocm.txt
+
+- label: ":computer: (CPU) GSM8K Spec Decode Metrics"
+  key: gsm8k-spec-decode-metrics
+  device: cpu-small
+  depends_on:
+  - image-build-cpu
+  working_dir: /vllm-workspace
+  timeout_in_minutes: 5
+  source_file_dependencies:
+  - .buildkite/test_areas/lm_eval.yaml
+  - tests/evals/gsm8k/spec_decode_metrics.py
+  - tests/evals/gsm8k/test_spec_decode_metrics.py
+  commands:
+  - pytest -v -s tests/evals/gsm8k/test_spec_decode_metrics.py
 
 - label: ":nvidia: (H200 MIG 35GB) LM Eval Watermarking"
   device: h200_35gb
@@ -520,6 +528,7 @@ steps:
   - tests/evals/gsm8k/configs/models-replayssm.txt
   - tests/evals/gsm8k/configs/Nemotron-3-Super-120B-A12B-NVFP4-ReplaySSM-align.yaml
   - tests/evals/gsm8k/test_gsm8k_correctness.py
+  - tests/evals/gsm8k/spec_decode_metrics.py
   - tests/evals/gsm8k/gsm8k_eval.py
   - tests/evals/gsm8k/conftest.py
   - vllm/model_executor/layers/mamba/abstract.py
@@ -551,6 +560,7 @@ steps:
       - tests/evals/gsm8k/configs/models-mi355-replayssm.txt
       - tests/evals/gsm8k/configs/Nemotron-3-Super-120B-A12B-FP8-ReplaySSM-align-MI355.yaml
       - tests/evals/gsm8k/test_gsm8k_correctness.py
+      - tests/evals/gsm8k/spec_decode_metrics.py
       - tests/evals/gsm8k/gsm8k_eval.py
       - tests/evals/gsm8k/conftest.py
       - vllm/model_executor/layers/mamba/abstract.py
