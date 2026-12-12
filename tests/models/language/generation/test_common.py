@@ -29,6 +29,126 @@ AITER_MODEL_LIST = [
 ]
 
 
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_xpu() or not torch.ops._xpu_C.is_xe2_arch(),
+    reason="Requires native Xe2 kernels",
+)
+@pytest.mark.parametrize("tp_size,enable_ep", [(1, False), (2, False), (2, True)])
+def test_batched_xpu_moe_generation(vllm_runner, tp_size, enable_ep):
+    """The opt-in native backend preserves real MoE model generation."""
+    prompts = ["The capital of France is", "A short story about a curious robot:"]
+    results = []
+    for backend in ("triton", "batched_xpu"):
+        with vllm_runner(
+            "axolotl-ai-co/tiny-mixtral-30m",
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=256,
+            max_num_batched_tokens=256,
+            max_num_seqs=4,
+            gpu_memory_utilization=0.5,
+            seed=7,
+            kernel_config={"moe_backend": backend},
+            tensor_parallel_size=tp_size,
+            enable_expert_parallel=enable_ep,
+            all2all_backend="allgather_reducescatter",
+        ) as model:
+            results.append(model.generate_greedy_logprobs(prompts, 16, 5))
+    check_logprobs_close(
+        outputs_0_lst=results[0],
+        outputs_1_lst=results[1],
+        name_0="triton",
+        name_1="batched_xpu",
+        always_check_logprobs=True,
+    )
+
+
+def _batched_xpu_dp_rank(rank, ports, tp_size, enable_ep, barrier):
+    from tests.conftest import VllmRunner
+
+    prompts = [
+        "The capital of France is",
+        "A short story about a curious robot:",
+        "One plus one equals",
+    ][: 1 if rank == 0 else 3]
+    results = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_DP_RANK", str(rank))
+        patch.setenv("VLLM_DP_RANK_LOCAL", str(rank))
+        patch.setenv("VLLM_DP_SIZE", "2")
+        patch.setenv("VLLM_DP_MASTER_IP", "127.0.0.1")
+        for backend, port in zip(("triton", "batched_xpu"), ports):
+            patch.setenv("VLLM_DP_MASTER_PORT", str(port))
+            with VllmRunner(
+                "axolotl-ai-co/tiny-mixtral-30m",
+                dtype="bfloat16",
+                enforce_eager=True,
+                max_model_len=256,
+                max_num_batched_tokens=256,
+                max_num_seqs=4,
+                gpu_memory_utilization=0.5,
+                seed=7,
+                tensor_parallel_size=tp_size,
+                enable_expert_parallel=enable_ep,
+                all2all_backend="allgather_reducescatter",
+                kernel_config={"moe_backend": backend},
+            ) as model:
+                # Different token counts and decode lengths exercise idle DP ranks.
+                results.append(model.generate_greedy_logprobs(prompts, 8 + rank * 4, 5))
+                barrier.wait(timeout=180)
+            barrier.wait(timeout=180)
+    check_logprobs_close(
+        outputs_0_lst=results[0],
+        outputs_1_lst=results[1],
+        name_0="triton",
+        name_1="batched_xpu",
+        always_check_logprobs=True,
+    )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_xpu() or not torch.ops._xpu_C.is_xe2_arch(),
+    reason="Requires native Xe2 kernels",
+)
+@pytest.mark.parametrize(
+    "tp_size,enable_ep", [(1, False), (1, True), (2, False), (2, True)]
+)
+def test_batched_xpu_moe_dp_generation(tp_size, enable_ep):
+    """DP and DP+EP preserve outputs with unequal requests on each rank."""
+    import multiprocessing
+    import time
+
+    from vllm.utils.network_utils import get_open_port
+
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(2)
+    ports = [get_open_port(), get_open_port()]
+    processes = [
+        context.Process(
+            target=_batched_xpu_dp_rank,
+            args=(rank, ports, tp_size, enable_ep, barrier),
+        )
+        for rank in range(2)
+    ]
+    try:
+        for process in processes:
+            process.start()
+        deadline = time.monotonic() + 600
+        for process in processes:
+            process.join(timeout=max(0, deadline - time.monotonic()))
+            assert process.exitcode == 0, (
+                f"DP worker {process.pid} failed or timed out: {process.exitcode}"
+            )
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+            if process.pid is not None:
+                process.join(timeout=10)
+
+
 def _input_embeds(hf_model, model: str, prompts: list[str]) -> list[torch.Tensor]:
     """Prompt embeddings for the vLLM inputs_embeds path, off the HF model."""
     embeds = []

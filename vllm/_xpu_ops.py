@@ -26,6 +26,20 @@ else:
     except ImportError:
         from torch.library import impl_abstract as register_fake
 
+if hasattr(torch.ops._xpu_C, "cutlass_batched_gemm_interface"):
+
+    @register_fake("_xpu_C::cutlass_batched_gemm_interface")
+    def _cutlass_batched_gemm_fake(
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        output: torch.Tensor,
+        rows_per_expert: torch.Tensor,
+        tile_m: int = 0,
+    ) -> None:
+        return None
+
+
 if hasattr(torch.ops._xpu_C, "fp8_gemm"):
 
     @register_fake("_xpu_C::fp8_gemm")
