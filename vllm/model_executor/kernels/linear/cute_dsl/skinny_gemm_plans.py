@@ -16,7 +16,8 @@ from vllm.platforms import current_platform
 
 SkinnyGemmPlan = dict[int, SkinnyGemmConfig]
 
-# DGX Spark (GB10), measured on GLM-5.3-Flash local shapes at TP=2.
+# DGX Spark (GB10), measured on GLM-5.3-Flash local shapes at TP=2 and on dense
+# Qwen3 local shapes at TP=1.
 SM121_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     # Shared-expert fused gate/up and MLA fused q_a/kv_a projections.
     (2048, 4096): {
@@ -58,6 +59,68 @@ SM121_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         1: SkinnyGemmConfig(1, 256, 1, static_k=4096),
         2: SkinnyGemmConfig(2, 256, 1, k_unroll=2),
         4: SkinnyGemmConfig(4, 256, 1, k_unroll=2),
+    },
+    # Dense Qwen3 at TP=1: cuBLAS streams one-token projections at ~150-175 GB/s
+    # on GB10. Qwen3-4B and larger only gained end to end at one token.
+    # Qwen3-0.6B o.
+    (1024, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=4, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 32, 1, vector_width=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 1, k_unroll=4, vector_width=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 1, vector_width=2, static_k=2048),
+        16: SkinnyGemmConfig(16, 64, 1, static_k=2048),
+    },
+    # Qwen3-0.6B gate/up.
+    (6144, 1024): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=2, static_k=1024),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=4, vector_width=2, static_k=1024),
+        4: SkinnyGemmConfig(4, 256, 1, vector_width=2, static_k=1024),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=4, vector_width=2, static_k=1024),
+        16: SkinnyGemmConfig(16, 64, 1, k_unroll=4, static_k=1024),
+    },
+    # Qwen3-0.6B down.
+    (1024, 3072): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=2, static_k=3072),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=2, static_k=3072),
+        4: SkinnyGemmConfig(4, 32, 1, k_unroll=2, vector_width=2, static_k=3072),
+        8: SkinnyGemmConfig(8, 128, 1, static_k=3072),
+        16: SkinnyGemmConfig(16, 128, 1, k_unroll=4, static_k=3072),
+    },
+    # Qwen3-0.6B LM head.
+    (151936, 1024): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=2, static_k=1024),
+        2: SkinnyGemmConfig(2, 256, 1, vector_width=2, static_k=1024),
+        4: SkinnyGemmConfig(4, 256, 1, k_unroll=2, vector_width=2, static_k=1024),
+        16: SkinnyGemmConfig(16, 64, 1, k_unroll=4, static_k=1024),
+    },
+    # Qwen3-8B qkv.
+    (6144, 4096): {
+        1: SkinnyGemmConfig(1, 32, 1, vector_width=4, static_k=4096),
+    },
+    # Qwen3-8B down.
+    (4096, 12288): {
+        1: SkinnyGemmConfig(1, 128, 1, vector_width=2, static_k=12288),
+    },
+    # Qwen3-4B LM head.
+    (151936, 2560): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=2, static_k=2560),
+    },
+    # Qwen3-8B LM head.
+    (151936, 4096): {
+        1: SkinnyGemmConfig(1, 256, 1, static_k=4096),
+    },
+    # Qwen3-14B/32B LM head.
+    (151936, 5120): {
+        1: SkinnyGemmConfig(1, 256, 1, vector_width=4, static_k=5120),
+    },
+    # Qwen3.5-9B LM head. Qwen3.5-4B and smaller tie the LM head to the input
+    # embeddings, which do not take the skinny GEMM, so they have no entries.
+    (248320, 4096): {
+        1: SkinnyGemmConfig(1, 256, 1, static_k=4096),
+    },
+    # Qwen3.5/3.6/3.8-27B LM head.
+    (248320, 5120): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=4, vector_width=4, static_k=5120),
     },
 }
 
