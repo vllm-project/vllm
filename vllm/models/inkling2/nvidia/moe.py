@@ -23,6 +23,7 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import (
+    copy_weight_,
     refill_derived,
     replace_parameter,
     set_weight_attrs,
@@ -200,10 +201,8 @@ class Inkling2Experts(nn.Module):
 
     @staticmethod
     def _load_full(param: nn.Parameter, loaded: torch.Tensor) -> None:
-        assert loaded.shape == param.shape and loaded.dtype == param.dtype, (
-            f"{loaded.shape} {loaded.dtype} != {param.shape} {param.dtype}"
-        )
-        param.data.copy_(loaded)
+        assert loaded.shape == param.shape, f"{loaded.shape} != {param.shape}"
+        copy_weight_(param.data, loaded)
 
     def process_weights_after_loading(self) -> None:
         if self.sm100 or (self.sm120 and not self.humming_nvfp4):

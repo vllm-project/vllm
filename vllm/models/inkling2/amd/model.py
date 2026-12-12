@@ -32,6 +32,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsMultiModal,
 )
 from vllm.model_executor.models.utils import _merge_multimodal_embeddings
+from vllm.model_executor.utils import copy_weight_
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.encoder_cudagraph_defs import (
@@ -80,7 +81,7 @@ class Inkling2RMSNorm(nn.Module):
 
     @staticmethod
     def _load(param: nn.Parameter, loaded: torch.Tensor, shard_id: int = 0) -> None:
-        param.data[shard_id].copy_(loaded)
+        copy_weight_(param.data[shard_id], loaded)
 
     def forward(self, x: torch.Tensor, index: int = 0) -> torch.Tensor:
         return rms_norm(x, self.weight[index], self.eps, self.out_dtype)
@@ -116,7 +117,7 @@ class Inkling2AttnRes(nn.Module):
         self.scale = hidden**-0.5
 
     def _load_query(self, param: nn.Parameter, weight: torch.Tensor) -> None:
-        param.data.copy_(weight.view(param.shape)).mul_(self.scale)
+        copy_weight_(param.data, weight.view(param.shape)).mul_(self.scale)
 
 
 class Inkling2DecoderLayer(nn.Module):
@@ -593,9 +594,13 @@ class Inkling2ForConditionalGeneration(
                     continue
                 raise ValueError(f"Unexpected checkpoint tensor: {name}")
             param = params[name]
-            if param.dtype != weight.dtype:
+            if (
+                ".mlp.experts." in name
+                and param.dtype != weight.dtype
+                and weight.element_size() > 1
+            ):
                 raise ValueError(
-                    f"{name}: checkpoint dtype {weight.dtype} != {param.dtype}"
+                    f"{name}: {weight.dtype} expert weights are not supported"
                 )
             loader: Callable[..., None] = getattr(
                 param, "weight_loader", default_weight_loader

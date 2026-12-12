@@ -15,7 +15,7 @@ from torch import nn
 
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 from vllm.models.inkling.nvidia.sconv_swa_attn import (
     InklingConvState,
     InklingSconvMetadata,
@@ -81,7 +81,7 @@ class Inkling2ShortConv(nn.Module):
         size = param.shape[dim]
         if loaded.shape[dim] != size:
             loaded = loaded.narrow(dim, self.tp_rank * size, size)
-        param.data.copy_(loaded)
+        copy_weight_(param.data, loaded)
 
     def _load_dim0(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
         self._load(param, loaded, 0)
