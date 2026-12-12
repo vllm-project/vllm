@@ -24,12 +24,14 @@ from tests.models.utils import check_logprobs_close
 from tests.utils import (
     RemoteOpenAIServer,
     create_new_process_for_each_test,
+    large_gpu_mark,
     multi_gpu_marks,
     multi_gpu_test,
 )
-from vllm import SamplingParams, TokensPrompt
+from vllm import SamplingParams, TextPrompt, TokensPrompt
 from vllm.config import KVTransferConfig
 from vllm.config.model import RunnerOption
+from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.metrics.reader import Counter, Gauge
@@ -374,6 +376,93 @@ def test_cp_generation(
 
 
 @pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Kimi multimodal PCP requires CUDA"
+)
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        pytest.param(
+            "KimiVLForConditionalGeneration",
+            marks=large_gpu_mark(min_gb=48),
+            id="kimi-vl",
+        ),
+        pytest.param("KimiK25ForConditionalGeneration", id="kimi-k2.5"),
+    ],
+)
+@multi_gpu_test(num_gpus=2)
+def test_kimi_image_pcp_matches_unpartitioned(
+    vllm_runner, image_assets, monkeypatch, architecture
+):
+    """Compare generation when an image spans multiple prefill chunks."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    model = HF_EXAMPLE_MODELS.get_hf_info(architecture).default
+    image = image_assets[0].pil_image.resize((560, 560))
+    mm_data: MultiModalDataDict
+    model_kwargs = {}
+    if architecture == "KimiK25ForConditionalGeneration":
+        media_start = "<|media_begin|>"
+        mm_data = {"vision_chunk": [{"type": "image", "image": image, "uuid": None}]}
+        model_kwargs = {
+            "load_format": "dummy",
+            "hf_overrides": {
+                "text_config": {"num_hidden_layers": 1, "quantization_config": None},
+                "vision_config": {"num_hidden_layers": 1, "vt_num_hidden_layers": 1},
+            },
+        }
+    else:
+        media_start = "<|media_start|>"
+        mm_data = {"image": image}
+
+    prompt = TextPrompt(
+        prompt=(
+            "<|im_user|>user<|im_middle|>"
+            f"{media_start}image<|media_content|><|media_pad|><|media_end|>"
+            "What text is on the sign?"
+            "<|im_end|><|im_assistant|>assistant<|im_middle|>"
+        ),
+        multi_modal_data=mm_data,
+    )
+    sampling = SamplingParams(temperature=0, max_tokens=8, logprobs=5)
+    max_num_batched_tokens = 128
+    results = []
+    for pcp_size in (1, 2):
+        with vllm_runner(
+            model,
+            trust_remote_code=True,
+            dtype="bfloat16",
+            prefill_context_parallel_size=pcp_size,
+            distributed_executor_backend="mp",
+            enforce_eager=True,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=1,
+            **model_kwargs,
+        ) as runner:
+            output = runner.llm.generate(prompt, sampling)[0]
+            media_token_id = runner.llm.get_tokenizer().convert_tokens_to_ids(
+                "<|media_pad|>"
+            )
+            assert isinstance(media_token_id, int)
+            assert output.prompt_token_ids is not None
+            assert (
+                output.prompt_token_ids.count(media_token_id) > max_num_batched_tokens
+            )
+            completion = output.outputs[0]
+            assert completion.token_ids
+            results.append(
+                (list(completion.token_ids), completion.text, completion.logprobs)
+            )
+
+    check_logprobs_close(
+        outputs_0_lst=[results[0]],
+        outputs_1_lst=[results[1]],
+        name_0="PCP1",
+        name_1="PCP2",
+    )
+
+
+@pytest.mark.skipif(
     not current_platform.is_cuda()
     or not (
         current_platform.is_device_capability_family(90)
@@ -462,7 +551,14 @@ def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.nd
     max_tokens = 4
     prompt_tokens = 1000
     model_info = HF_EXAMPLE_MODELS.find_hf_info(ROUTED_EXPERTS_MODEL)
-    params = SamplingParams(temperature=0, max_tokens=max_tokens, ignore_eos=True)
+    decode_token = 1000
+    params = SamplingParams(
+        temperature=0,
+        max_tokens=max_tokens,
+        ignore_eos=True,
+        # Compare routing for identical decode inputs across TP and DCP.
+        allowed_token_ids=[decode_token],
+    )
     rng = np.random.default_rng(0)
     prompt = _random_prompt(rng, prompt_tokens)
     with vllm_runner(
@@ -491,6 +587,7 @@ def _collect_dcp_routing_rows(vllm_runner, tp_size: int, dcp_size: int) -> np.nd
             outputs = llm.generate(prompts, params, use_tqdm=False)
             routed = []
             for output in outputs:
+                assert list(output.outputs[0].token_ids) == [decode_token] * max_tokens
                 rows = output.outputs[0].routed_experts
                 assert rows is not None
                 assert rows.dtype == np.uint8
@@ -671,3 +768,97 @@ def test_flash_attention_dcp_sinks(
             )
         )
     torch.testing.assert_close(outputs[0], outputs[1], atol=0.02, rtol=0)
+
+
+def _set_flashinfer_test_scales(model: torch.nn.Module) -> None:
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8StaticTensorSym,
+        kNvfp4Dynamic,
+    )
+    from vllm.v1.attention.backends.flashinfer import FlashInferImpl
+
+    layers = [layer for layer in model.modules() if isinstance(layer, Attention)]
+    assert layers
+    for layer in layers:
+        # A unit scale cannot detect a decode kernel using the BF16 prefill scale.
+        layer._q_scale.fill_(0.25)
+        layer._q_scale_float = 0.25
+        assert isinstance(layer.impl, FlashInferImpl)
+        if layer.impl.dcp_world_size > 1:
+            for quant_key in (kFp8StaticTensorSym, kNvfp4Dynamic):
+                assert not layer.impl.fused_output_quant_supported(quant_key)
+
+
+def _check_sm100_query_prequantization(model: torch.nn.Module) -> None:
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.flashinfer import FlashInferImpl
+
+    for layer in model.modules():
+        if isinstance(layer, Attention):
+            assert isinstance(layer.impl, FlashInferImpl)
+            assert layer.query_quant is not None
+            assert layer.impl.requires_unquantized_query
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="FlashInfer requires CUDA")
+@pytest.mark.usefixtures("enable_pickle")
+@create_new_process_for_each_test()
+def test_flashinfer_dcp_fp8_kv_cache(vllm_runner, num_gpus_available):
+    """DCP with FP8 KV must generate correctly across prefill chunks."""
+    if num_gpus_available < 2:
+        pytest.skip("DCP requires two GPUs")
+
+    prompts = [
+        "def add(a, b):\n    return a + b\n\n" * 16 + "def subtract(a, b):\n    ",
+        "def fibonacci(n):\n    ",
+    ]
+    outputs = {}
+    for name, dcp_size, use_trtllm_attention in (
+        ("tp", 1, None),
+        ("dcp", 2, None),
+        ("dcp_native", 2, False),
+    ):
+        with vllm_runner(
+            "bigcode/tiny_starcoder_py",
+            dtype="bfloat16",
+            tensor_parallel_size=2,
+            decode_context_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
+            kv_cache_dtype="fp8",
+            attention_config={
+                "backend": "FLASHINFER",
+                "use_trtllm_attention": use_trtllm_attention,
+                "disable_flashinfer_q_quantization": dcp_size == 1,
+            },
+            max_model_len=512,
+            max_num_seqs=2,
+            max_num_batched_tokens=64,
+            kv_cache_memory_bytes=128 * 1024 * 1024,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            enforce_eager=True,
+            disable_custom_all_reduce=True,
+        ) as model:
+            model.apply_model(_set_flashinfer_test_scales)
+            result = model.generate_greedy_logprobs(
+                prompts, max_tokens=8, num_logprobs=5
+            )
+            for token_ids, _, logprobs in result:
+                assert token_ids
+                assert all(
+                    math.isfinite(logprob.logprob)
+                    for token_logprobs in logprobs
+                    for logprob in token_logprobs.values()
+                )
+            if name == "dcp" and current_platform.is_device_capability_family(100):
+                model.apply_model(_check_sm100_query_prequantization)
+            outputs[name] = result
+
+    for name in ("dcp", "dcp_native"):
+        check_logprobs_close(
+            outputs_0_lst=outputs["tp"],
+            outputs_1_lst=outputs[name],
+            name_0="tp",
+            name_1=name,
+        )

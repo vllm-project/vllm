@@ -27,3 +27,51 @@ steps:
     tests/models/quantization/test_fp8_per_channel.py
     --deselect="tests/models/quantization/test_fp8_per_channel.py::test_fp8_per_channel_logprobs[moe]"
 
+- label: ":intel: (BMG) Quantization Extended"
+  key: quantization-extended-intel
+  timeout_in_minutes: 120
+  optional: true
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - csrc/
+  - vllm/model_executor/layers/quantization/
+  - tests/quantization/
+  - tests/single_rank_group.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s
+      tests/quantization/test_auto_gptq.py
+      tests/quantization/test_config*.py
+      tests/quantization/test_compressed_tensors.py
+      tests/quantization/test_fp8.py
+      tests/quantization/test_gptq_dynamic.py
+      tests/quantization/test_humming*.py
+      tests/quantization/test_input_hadamard.py
+      tests/quantization/test_int8_moe_oracle.py
+      tests/quantization/test_lm_head.py
+      tests/quantization/test_modelopt*.py
+      tests/quantization/test_moe_wna16.py
+      tests/quantization/test_online_*.py
+      tests/quantization/test_quantization_config_args.py
+      tests/quantization/test_register_quantization_config.py
+      tests/quantization/test_trtllm_nvfp4_hidden_dim_padding.py
+      tests/quantization/test_turboquant.py
+      --deselect=tests/quantization/test_compressed_tensors.py::test_compressed_tensors_nvfp4
+      --deselect=tests/quantization/test_fp8.py::test_deepseek_v41_vl_exposes_quant_mappings_on_class
+      --deselect=tests/quantization/test_fp8.py::test_deepseek_v41_engram_scale_accepts_quark_name
+      --deselect=tests/quantization/test_modelopt.py::test_modelopt_mixed_precision_resolves_mistral_large_4_modules
+      --deselect=tests/quantization/test_modelopt.py::test_modelopt_nested_mixed_checkpoint
+      --deselect=tests/quantization/test_modelopt.py::test_modelopt_mixed_dspark_checkpoint
+      --deselect=tests/quantization/test_quantization_config_args.py::test_rocm_platform_supports_mxfp4_hadamard32
+      -k not test_compressed_tensors_w4a8_fp8'

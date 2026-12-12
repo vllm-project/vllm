@@ -275,6 +275,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND
 endif()
 
 #
+# Enable the SM100 CUTLASS paths for SM107 targets (see the header).
+#
+if(VLLM_GPU_LANG STREQUAL "CUDA")
+  list(APPEND VLLM_GPU_FLAGS "-include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cutlass_extensions/sm107_compat.h")
+endif()
+
+#
 # Set CUDA include flags for CXX compiler.
 #
 if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -370,11 +378,9 @@ endif()
 #
 
 if(VLLM_GPU_LANG STREQUAL "HIP")
-  set(VLLM_EXT_SRC
-    "csrc/rocm/quickreduce/torch_bindings.cpp"
-    "csrc/rocm/quickreduce/custom_quickreduce.cu")
-  # Octave KV cache (store, decode, rotation, prefill): only built for
-  # gfx1100 (RDNA3), gfx1151 (RDNA3.5) and gfx942 (MI300).
+  set(VLLM_EXT_SRC)
+  # Octave KV cache (store, decode, rotation, prefill): only built for the
+  # validated architectures, gfx1100 (RDNA3), gfx1151 (RDNA3.5) and gfx942 (MI300).
   set(VLLM_OCTAVE_KV OFF)
   if(VLLM_GPU_ARCHES MATCHES "gfx942|gfx1100|gfx1151")
     set(VLLM_OCTAVE_KV ON)
@@ -388,30 +394,37 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     )
   endif()
 
-  message(STATUS "Enabling C extension.")
-  define_extension_target(
-    _C
-    DESTINATION vllm
-    LANGUAGE ${VLLM_GPU_LANG}
-    SOURCES ${VLLM_EXT_SRC}
-    COMPILE_FLAGS ${VLLM_GPU_FLAGS}
-    ARCHITECTURES ${VLLM_GPU_ARCHES}
-    USE_SABI 3
-    WITH_SOABI)
-  if(VLLM_OCTAVE_KV)
-    # MFMA accumulators in VGPRs: in AGPRs every online-softmax rescale of the
-    # output copies it through 64 extra VGPRs and halves the occupancy.
-    set_source_files_properties(
-      "${CMAKE_CURRENT_BINARY_DIR}/csrc/attention/octave_decode_mfma_cdna.hip"
-      PROPERTIES COMPILE_FLAGS "-mllvm -amdgpu-mfma-vgpr-form")
-  endif()
-
   set(VLLM_OCTAVE_RDNA4_ARCHES)
   foreach(_arch IN LISTS VLLM_GPU_ARCHES)
     if(_arch STREQUAL "gfx1200" OR _arch STREQUAL "gfx1201")
       list(APPEND VLLM_OCTAVE_RDNA4_ARCHES ${_arch})
     endif()
   endforeach()
+
+  if(VLLM_OCTAVE_KV OR VLLM_OCTAVE_RDNA4_ARCHES)
+    message(STATUS "Enabling C extension.")
+    define_extension_target(
+      _C
+      DESTINATION vllm
+      LANGUAGE ${VLLM_GPU_LANG}
+      SOURCES ${VLLM_EXT_SRC}
+      COMPILE_FLAGS ${VLLM_GPU_FLAGS}
+      ARCHITECTURES ${VLLM_GPU_ARCHES}
+      USE_SABI 3
+      WITH_SOABI)
+    if(VLLM_OCTAVE_KV)
+      # MFMA accumulators in VGPRs: in AGPRs every online-softmax rescale of
+      # the output copies it through 64 extra VGPRs and halves the occupancy.
+      set_source_files_properties(
+        "${CMAKE_CURRENT_BINARY_DIR}/csrc/attention/octave_decode_mfma_cdna.hip"
+        PROPERTIES COMPILE_FLAGS "-mllvm -amdgpu-mfma-vgpr-form")
+    endif()
+  else()
+    # _C holds only the Octave KV and RDNA4 Octave ops. setup.py still requests
+    # the target on ROCm, so keep an empty one when neither is built.
+    add_custom_target(_C)
+  endif()
+
   if(VLLM_OCTAVE_RDNA4_ARCHES)
     # Compile the native HIP kernels only for RDNA4 in multi-arch builds.
     add_library(octave_rdna4 OBJECT
@@ -425,11 +438,23 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       HIP_ARCHITECTURES "${VLLM_OCTAVE_RDNA4_ARCHES}"
       POSITION_INDEPENDENT_CODE ON)
     target_sources(_C PRIVATE "csrc/attention/octave_rdna4/torch_bindings.cpp")
+    if(NOT VLLM_OCTAVE_KV)
+      # octave_torch_bindings.cpp defines PyInit__C when it is built, and a
+      # second definition fails to link.
+      set_source_files_properties(
+        "csrc/attention/octave_rdna4/torch_bindings.cpp"
+        PROPERTIES COMPILE_DEFINITIONS VLLM_OCTAVE_RDNA4_REGISTER_EXTENSION)
+    endif()
     target_link_libraries(_C PRIVATE octave_rdna4)
     message(STATUS
       "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
   endif()
 endif() # _C HIP endif
+
+# TORCH_TARGET_VERSION of _C_stable_libtorch, _moe_C_stable_libtorch and the
+# object libraries linked into them (currently 2.11). Objects linked into one
+# library must be built against the same version.
+set(VLLM_TORCH_TARGET_VERSION "0x020B000000000000ULL")
 
 if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   #
@@ -528,6 +553,30 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     endif()
   endif()
 
+  if(VLLM_GPU_LANG STREQUAL "HIP")
+    list(APPEND VLLM_STABLE_EXT_SRC
+      "csrc/rocm/quickreduce/torch_bindings.cpp"
+      "csrc/rocm/quickreduce/custom_quickreduce.cu")
+  endif()
+
+  if(VLLM_GPU_LANG STREQUAL "CUDA" AND
+     DEFINED CMAKE_CUDA_COMPILER_VERSION AND
+     CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
+
+    if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
+      cuda_archs_loose_intersection(COOPERATIVE_TOPK_ARCHS
+        "9.0a;10.0f;10.1f;10.3f;10.7f;11.0f;12.0f;12.1f" "${CUDA_ARCHS}")
+    else()
+      cuda_archs_loose_intersection(COOPERATIVE_TOPK_ARCHS
+        "9.0a;10.0a;10.1a;10.3a;12.0a;12.1a" "${CUDA_ARCHS}")
+    endif()
+
+    if(COOPERATIVE_TOPK_ARCHS)
+      list(APPEND VLLM_GPU_FLAGS "-DVLLM_ENABLE_COOPERATIVE_TOPK=1")
+
+    endif()
+  endif()
+
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu"
@@ -576,7 +625,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     # Arch sets shared by the kernels below, see cuda_archs_for_compiler.
     set(SM100_ARCHS
       12.8: 10.0a 10.1a 10.3a
-      13.0: 10.0f 10.7f 11.0f # 10.0f overrides 10.0a 10.1a 10.3a
+      13.0: 10.0f 10.7f 11.0f # 10.0f overrides 10.0a and 10.3a
     )
     set(SM120_ARCHS
       12.8: 12.0a 12.1a
@@ -916,6 +965,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       message(STATUS
         "Building fused KDA chunk for HIP archs: ${FUSED_KDA_CHUNK_HIP_ARCHS}")
     endif()
+
+    # Registrations of the ROCm ops built into _C_stable_libtorch, in the
+    # _rocm_C namespace.
+    list(APPEND VLLM_STABLE_EXT_SRC "csrc/rocm/torch_bindings_stable.cpp")
   endif()
 
   message(STATUS "Enabling C_stable extension.")
@@ -936,7 +989,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   # _C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
   # which is currently set to 2.11.
   target_compile_definitions(_C_stable_libtorch PRIVATE
-    TORCH_TARGET_VERSION=0x020B000000000000ULL ${VLLM_STABLE_EXT_DEFINES})
+    TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} ${VLLM_STABLE_EXT_DEFINES})
 
   # Needed to use cuda/hip APIs from C-shim
   if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -1015,12 +1068,18 @@ set_gencode_flags_for_srcs(
   CUDA_ARCHS "${CUDA_ARCHS}")
 
 if(VLLM_GPU_LANG STREQUAL "CUDA")
-  set(MUSE_SPARK_ROUTING_ARCHS "${CUDA_ARCHS}")
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-    # Native FP32 warp-max reduction requires the Blackwell family target.
-    list(TRANSFORM MUSE_SPARK_ROUTING_ARCHS
-      REPLACE "^10[.]0([+]PTX)?$" "10.0f")
-  endif()
+  set(MUSE_SPARK_ROUTING_ARCHS)
+  foreach(_arch IN LISTS CUDA_ARCHS)
+    # Prefer the family variant for native FP32 warp-max where it is supported.
+    cuda_archs_for_compiler(_routing_arch "${_arch}" 13.0: 10.0f)
+    if(NOT _routing_arch)
+      set(_routing_arch "${_arch}")
+    elseif(_arch MATCHES "[+]PTX$")
+      string(APPEND _routing_arch "+PTX")
+    endif()
+    list(APPEND MUSE_SPARK_ROUTING_ARCHS "${_routing_arch}")
+  endforeach()
+  list(REMOVE_DUPLICATES MUSE_SPARK_ROUTING_ARCHS)
   set_gencode_flags_for_srcs(
     SRCS "csrc/moe/muse_spark_routing.cu"
     CUDA_ARCHS "${MUSE_SPARK_ROUTING_ARCHS}")
@@ -1100,7 +1159,7 @@ define_extension_target(
 # _moe_C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
 # which is currently set to 2.11.
 target_compile_definitions(_moe_C_stable_libtorch PRIVATE
-  TORCH_TARGET_VERSION=0x020B000000000000ULL ${VLLM_MOE_EXT_DEFINES})
+  TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} ${VLLM_MOE_EXT_DEFINES})
 
 # Needed to use cuda/hip APIs from C-shim
 if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -1196,7 +1255,8 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int8_n3.cu"
     "csrc/rocm/skinny_gemms_int8_n4.cu"
     "csrc/rocm/skinny_gemms_int8_n5.cu")
-  # All families are built into _rocm_C_skinny below.
+  # All families are built into _rocm_C_skinny below. Their op registrations
+  # are in rocm/torch_bindings_stable.cpp, built into _C_stable_libtorch.
   list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC} ${VLLM_SKINNY_INT8_SRC})
 
   # The paged attention instantiations are split over one generated translation
@@ -1289,7 +1349,6 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
 
   set(VLLM_ROCM_EXT_SRC
     "csrc/rocm/torch_bindings.cpp"
-    ${VLLM_SKINNY_SRC}
     "csrc/rocm/attention_dispatch.cu"
     ${VLLM_ATTENTION_PAGED_ATTN_SRC})
 
@@ -1306,7 +1365,6 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   # s_waitcnt asm) that gfx1250 (gfx12) does not provide. Exclude them from the
   # gfx1250 build and disable their op registrations (VLLM_SKIP_SKINNY_GEMMS);
   # vLLM falls back to default/Triton GEMM for those ops on gfx1250.
-  list(REMOVE_ITEM VLLM_ROCM_EXT_SRC ${VLLM_SKINNY_SRC})
   set(VLLM_SKINNY_ARCHES ${VLLM_GPU_ARCHES})
   list(FILTER VLLM_SKINNY_ARCHES EXCLUDE REGEX "gfx1250")
   if(VLLM_SKINNY_ARCHES)
@@ -1322,11 +1380,15 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     target_include_directories(_rocm_C_skinny PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/csrc)
     target_compile_options(_rocm_C_skinny PRIVATE
       $<$<COMPILE_LANGUAGE:${VLLM_GPU_LANG}>:${VLLM_ROCM_EXT_FLAGS}>)
-    target_compile_definitions(_rocm_C_skinny PRIVATE "-DTORCH_EXTENSION_NAME=_rocm_C")
+    # The skinny GEMMs only use the stable ABI and are linked into
+    # _C_stable_libtorch, so they build against its TORCH_TARGET_VERSION.
+    target_compile_definitions(_rocm_C_skinny PRIVATE
+      TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} USE_ROCM)
     target_link_libraries(_rocm_C_skinny PRIVATE torch)
+    target_link_libraries(_C_stable_libtorch PRIVATE _rocm_C_skinny)
   else()
     message(STATUS "Only gfx1250, skipping skinny_gemms")
-    list(APPEND VLLM_ROCM_EXT_FLAGS "-DVLLM_SKIP_SKINNY_GEMMS")
+    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_SKIP_SKINNY_GEMMS)
   endif()
 
   set(VLLM_ROCM_HAS_GFX1100 OFF)
@@ -1374,12 +1436,6 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     ARCHITECTURES ${VLLM_GPU_ARCHES}
     USE_SABI 3
     WITH_SOABI)
-  
-  if(TARGET _rocm_C_skinny)
-    target_link_libraries(_rocm_C PRIVATE _rocm_C_skinny)
-  else()
-    target_compile_definitions(_rocm_C PRIVATE VLLM_SKIP_SKINNY_GEMMS)
-  endif()
 
   # The paged attention units are identical whatever the arch list is; whether the
   # Navi (gfx11/gfx12) kernel set is needed is decided here, as a compile
