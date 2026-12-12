@@ -21,7 +21,10 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
@@ -33,6 +36,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
 from .qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
@@ -162,6 +166,51 @@ class DSparkMarkovHead(nn.Module):
         return logits.scatter_(1, index, corrected.squeeze(-1))
 
 
+@triton.jit
+def _fused_confidence_head_kernel(
+    hidden_ptr,
+    hidden_stride,
+    markov_ptr,
+    markov_stride,
+    weight_ptr,
+    bias_ptr,
+    out_ptr,
+    HIDDEN_DIM: tl.constexpr,
+    MARKOV_DIM: tl.constexpr,
+    WITH_MARKOV: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    APPLY_SIGMOID: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+
+    hidden_row = hidden_ptr + row * hidden_stride
+    for offset in range(0, HIDDEN_DIM, BLOCK_SIZE):
+        cols = offset + tl.arange(0, BLOCK_SIZE)
+        mask = cols < HIDDEN_DIM
+        h = tl.load(hidden_row + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        acc += h * w
+
+    if WITH_MARKOV:
+        markov_row = markov_ptr + row * markov_stride
+        markov_weight_ptr = weight_ptr + HIDDEN_DIM
+        for offset in range(0, MARKOV_DIM, BLOCK_SIZE):
+            cols = offset + tl.arange(0, BLOCK_SIZE)
+            mask = cols < MARKOV_DIM
+            m = tl.load(markov_row + cols, mask=mask, other=0.0).to(tl.float32)
+            w = tl.load(markov_weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            acc += m * w
+
+    val = tl.sum(acc, axis=0)
+    if HAS_BIAS:
+        val += tl.load(bias_ptr).to(tl.float32)
+    if APPLY_SIGMOID:
+        val = tl.sigmoid(val)
+    tl.store(out_ptr + row, val)
+
+
 class DSparkConfidenceHead(nn.Module):
     """DSpark acceptance-confidence head."""
 
@@ -183,11 +232,78 @@ class DSparkConfidenceHead(nn.Module):
             prefix=maybe_prefix(prefix, "proj"),
         )
 
-    def forward(self, hidden: torch.Tensor, markov_embed: torch.Tensor) -> torch.Tensor:
+    def _can_use_fused_kernel(
+        self, hidden: torch.Tensor, markov_embed: torch.Tensor | None
+    ) -> bool:
+        if (
+            not HAS_TRITON
+            or hidden.device.type == "cpu"
+            or not current_platform.is_cuda_alike()
+        ):
+            return False
+        if not isinstance(self.proj.quant_method, UnquantizedLinearMethod):
+            return False
+        weight = self.proj.weight
+        if (
+            weight.device != hidden.device
+            or weight.ndim != 2
+            or weight.shape[0] != 1
+            or not weight.is_contiguous()
+        ):
+            return False
+        if hidden.ndim != 2 or hidden.stride(-1) != 1:
+            return False
+        if self.with_markov:
+            if (
+                markov_embed is None
+                or markov_embed.device != hidden.device
+                or markov_embed.ndim != 2
+                or markov_embed.stride(-1) != 1
+                or markov_embed.shape[0] != hidden.shape[0]
+            ):
+                return False
+            return hidden.shape[1] + markov_embed.shape[1] == weight.shape[1]
+        return hidden.shape[1] == weight.shape[1]
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        markov_embed: torch.Tensor,
+        *,
+        apply_sigmoid: bool = False,
+    ) -> torch.Tensor:
+        if self._can_use_fused_kernel(hidden, markov_embed):
+            num_rows, hidden_dim = hidden.shape
+            out = torch.empty((num_rows,), dtype=torch.float32, device=hidden.device)
+            if num_rows == 0:
+                return out
+            markov_ptr = markov_embed if self.with_markov else hidden
+            markov_stride = markov_embed.stride(0) if self.with_markov else 0
+            markov_dim = markov_embed.shape[1] if self.with_markov else 0
+            bias = self.proj.bias
+            _fused_confidence_head_kernel[(num_rows,)](
+                hidden,
+                hidden.stride(0),
+                markov_ptr,
+                markov_stride,
+                self.proj.weight,
+                bias if bias is not None else self.proj.weight,
+                out,
+                HIDDEN_DIM=hidden_dim,
+                MARKOV_DIM=markov_dim,
+                WITH_MARKOV=self.with_markov,
+                HAS_BIAS=bias is not None,
+                APPLY_SIGMOID=apply_sigmoid,
+                BLOCK_SIZE=1024,
+                num_warps=4,
+            )
+            return out
+
         x = (
             torch.cat([hidden, markov_embed], dim=-1) if self.with_markov else hidden
         ).float()
-        return self.proj(x).squeeze(-1)
+        out = self.proj(x).squeeze(-1)
+        return torch.sigmoid(out) if apply_sigmoid else out
 
 
 class Qwen3DSparkModel(DFlashQwen3Model):
@@ -316,7 +432,9 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
     ) -> torch.Tensor:
         """Per-position acceptance probability for each drafted token."""
         assert self.model.confidence_head is not None
-        return torch.sigmoid(self.model.confidence_head(head_hidden, markov_embed))
+        return self.model.confidence_head(
+            head_hidden, markov_embed, apply_sigmoid=True
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         model_weights = {}
