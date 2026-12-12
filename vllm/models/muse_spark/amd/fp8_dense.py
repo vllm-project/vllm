@@ -76,9 +76,8 @@ def use_online_fp8(layer: LinearBase, quant_config: QuantizationConfig | None) -
             wrapper or weight-only FP8), a requantized checkpoint layer, or off
             gfx950 / without AITER.
         ValueError: With LoRA (its wrappers do not take the fused norms' FP8
-            input), `--monokernel` (it reads the BF16 weights), or a coarse quick
-            all-reduce (INT4 / INT3), whose quantization error on top of FP8 GEMMs
-            costs too much accuracy.
+            input) or a coarse quick all-reduce (INT4 / INT3), whose quantization
+            error on top of FP8 GEMMs costs too much accuracy.
 
     """
     if not online_target(layer, quant_config):
@@ -111,8 +110,6 @@ def use_online_fp8(layer: LinearBase, quant_config: QuantizationConfig | None) -
             "Muse Spark FP8 dense linears do not support LoRA: the fused norms feed "
             "the base layers pre-quantized FP8 input."
         )
-    if vllm_config.kernel_config.monokernel:
-        raise ValueError("Muse Spark FP8 dense linears do not support --monokernel.")
     level = envs.VLLM_ROCM_QUICK_REDUCE_QUANTIZATION
     if level in _UNSUPPORTED_QUICK_REDUCE:
         raise ValueError(
@@ -157,12 +154,19 @@ def require_plain_layout(layer: torch.nn.Module) -> None:
         )
 
 
+def nk_weight(layer: torch.nn.Module) -> torch.Tensor:
+    """The layer's `[N, K]` weight: RowWise keeps the `[K, N]` view of the
+    `[N, K]` FP8 tensor; AiterPerToken (and BF16) store it directly."""
+    w = layer.weight.data
+    return w if w.is_contiguous() else w.t()
+
+
 def alias_weight_rows(layer: torch.nn.Module, full: torch.Tensor, rank: int) -> None:
     """Make the layer's `[N, K]` FP8 weight the view of rows `[rank*N, (rank+1)*N)`
     of `full`, the rank-major concatenation of all ranks' weights, keeping its
     layout (a `[K, N]` view for RowWise)."""
     w = layer.weight.data
-    wq = w if w.is_contiguous() else w.t()
+    wq = nk_weight(layer)
     rows = wq.shape[0]
     own = full[rank * rows : (rank + 1) * rows]
     if (
@@ -182,10 +186,7 @@ def full_weight_parts(layer: torch.nn.Module, group, world: int):
     """All-gather the `[N, K]` FP8 shards and their row scales: `([wq_r], [ws_r])`
     in rank order.
     """
-    w = layer.weight.data
-    # RowWise keeps the `[K, N]` view of the `[N, K]` tensor; AiterPerToken stores
-    # the `[N, K]` tensor itself.
-    wq = w if w.is_contiguous() else w.t()
+    wq = nk_weight(layer)
     assert wq.is_contiguous()
     ws = layer.weight_scale.data.view(-1)
     wparts = [torch.empty_like(wq.view(torch.uint8)) for _ in range(world)]
