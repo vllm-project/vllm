@@ -208,6 +208,61 @@ def test_tensor_reference_with_metadata_does_not_require_ec():
 
 
 @pytest.mark.parametrize(
+    ("is_embed", "remote_tokens", "sampling", "error"),
+    [
+        ([True, False], None, {}, None),
+        (None, None, {}, "cannot end on a media embedding token"),
+        ([True, True], None, {}, "cannot end on a media embedding token"),
+        (
+            [True, False],
+            None,
+            {"prompt_logprobs": 0},
+            "requires reading transferred KV",
+        ),
+        (
+            [True, False],
+            None,
+            {"prompt_logprob_token_ids": [[1]], "skip_reading_prefix_cache": False},
+            "requires reading transferred KV",
+        ),
+        (
+            [True, False],
+            None,
+            {"skip_reading_prefix_cache": True},
+            "requires reading transferred KV",
+        ),
+        (None, 1, {}, "outside transferred KV coverage"),
+        ([True, False], 2, {}, None),
+        ([False, True], 2, {}, "outside transferred KV coverage"),
+        (None, 3, {}, None),
+    ],
+)
+def test_kv_only_metadata_requires_coverage(is_embed, remote_tokens, sampling, error):
+    token_ids = [1, 2, 3]
+    kv_params: dict[str, bool | int] = {"do_remote_prefill": True}
+    if remote_tokens is not None:
+        token_ids.append(4)  # Text follows the media in partial-KV cases.
+        kv_params["remote_num_tokens"] = remote_tokens
+    payload = {
+        "token_ids": token_ids,
+        "features": {
+            "mm_hashes": {"image": ["image-0"]},
+            "mm_placeholders": {
+                "image": [{"offset": 1, "length": 2, "is_embed": is_embed}],
+            },
+            "mm_metadata": {"image": ["encoded-metadata"]},
+        },
+        "sampling_params": sampling,
+        "kv_transfer_params": kv_params,
+    }
+    if error is not None:
+        with pytest.raises(ValidationError, match=error):
+            GenerateRequest.model_validate(payload)
+    else:
+        assert GenerateRequest.model_validate(payload).token_ids == token_ids
+
+
+@pytest.mark.parametrize(
     ("features", "match"),
     [
         ({"kwargs_refs": {"video": [_s3_ref()]}}, "same modalities"),

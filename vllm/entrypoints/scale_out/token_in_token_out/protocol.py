@@ -311,22 +311,66 @@ class GenerateRequest(BaseModel):
     placeholders. With `features`, these placeholders must follow the
     last `features` range, which is left as is."""
 
+    mm_processor_kwargs: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    """Overrides used when processing raw content_parts."""
+
+    media_io_kwargs: dict[str, dict[str, Any]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    """Per-modality media loading overrides for raw content_parts."""
+
     _metadata_only_requires_transfer: ClassVar[bool] = True
 
     @model_validator(mode="after")
     def _require_transfer_for_metadata_only(self) -> "GenerateRequest":
         features = self.features
         if (
-            self._metadata_only_requires_transfer
-            and features is not None
-            and not self.ec_transfer_params
-            and (self.kv_transfer_params or {}).get("do_remote_prefill") is not True
-            and features.metadata_only_indices()
+            not self._metadata_only_requires_transfer
+            or features is None
+            or self.ec_transfer_params
         ):
+            return self
+        metadata_only = features.metadata_only_indices()
+        if not metadata_only:
+            return self
+        kv_params = self.kv_transfer_params or {}
+        if kv_params.get("do_remote_prefill") is not True:
             raise ValueError(
                 "metadata-only multimodal items require ec_transfer_params "
                 "or kv_transfer_params with do_remote_prefill=true"
             )
+        sampling = self.sampling_params
+        if (
+            sampling.prompt_logprobs is not None
+            or sampling.prompt_logprob_token_ids is not None
+            or sampling.skip_reading_prefix_cache
+        ):
+            raise ValueError(
+                "Metadata-only remote prefill requires reading transferred KV. "
+                "Prompt scoring and skip_reading_prefix_cache require media "
+                "inputs or an EC consumer."
+            )
+        # Decode recomputes at least the last token. Connectors may report
+        # a shorter prefix when the prefiller stops at a state checkpoint.
+        covered_tokens = len(self.token_ids) - 1
+        remote_tokens = kv_params.get("remote_num_tokens")
+        if type(remote_tokens) is int and remote_tokens >= 0:
+            covered_tokens = min(covered_tokens, remote_tokens)
+        for modality, indices in metadata_only.items():
+            for index in indices:
+                span = features.mm_placeholders[modality][index]
+                start = max(0, covered_tokens - span.offset)
+                if start < span.length and (
+                    span.is_embed is None or any(span.is_embed[start:])
+                ):
+                    raise ValueError(
+                        "Metadata-only remote prefill cannot end on a media "
+                        "embedding token or leave other media embedding tokens "
+                        "outside transferred KV coverage. Decode needs media "
+                        "inputs or an EC consumer to recompute those tokens."
+                    )
         return self
 
     sampling_params: SamplingParams
@@ -351,6 +395,19 @@ class GenerateRequest(BaseModel):
             "In streaming mode, this metadata is included only in the first chunk."
         ),
     )
+
+    return_prompt_features: bool = Field(
+        default=False,
+        description=(
+            "For non-streaming raw multimodal requests, return the expanded "
+            "prompt token IDs and metadata-only features for an EC consumer."
+        ),
+    )
+
+    encode_media_fragment: Literal["image", "audio", "video"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    """Modality of a marker-only fragment supplied by a fan-out coordinator."""
 
     output_mode: OutputMode = Field(
         default="tokens",
@@ -421,6 +478,7 @@ class GenerateRequest(BaseModel):
         PrivateAttr(default=None)
     )
     _response_mm_hashes: dict[str, list[str]] | None = PrivateAttr(default=None)
+    _response_prompt_features: MultiModalFeatures | None = PrivateAttr(default=None)
 
     @model_validator(mode="wrap")
     @classmethod
@@ -709,6 +767,13 @@ class GenerateResponseBase(BaseModel):
     back with `mm_placeholders` as `features` to reuse the items without
     `kwargs_data`."""
     metrics: PerRequestMetrics | None = None
+    features: MultiModalFeatures | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    media_fragment: Literal[True] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    """The worker accepted independent markers; the caller assembles the layout."""
 
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None,

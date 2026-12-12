@@ -18,6 +18,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
+import numpy as np
 import pytest
 import pytest_asyncio
 import torch
@@ -31,7 +32,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
     encode_mm_kwargs_item,
 )
 from vllm.multimodal.inputs import MultiModalBatchedField, MultiModalKwargsItem
-from vllm.multimodal.utils import encode_image_url
+from vllm.multimodal.utils import encode_image_url, encode_video_url
 
 MODEL_NAME = "Qwen/Qwen3-VL-2B-Instruct"
 GEN_ENDPOINT = "/inference/v1/generate"
@@ -131,8 +132,59 @@ async def client(server: RemoteOpenAIServer):
         yield c
 
 
+@pytest.mark.skip_rust_frontend("does not implement Generate raw media options")
 @pytest.mark.asyncio
-async def test_metadata_only_remote_prefill_requires_kv_consumer(client, test_image):
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("mm_processor_kwargs", {"do_resize": True}),
+        ("media_io_kwargs", {"video": {"num_frames": 2}}),
+    ],
+)
+async def test_generate_rejects_untrusted_raw_media_options(client, field, value):
+    response = await client.post(
+        GEN_ENDPOINT,
+        json={
+            "model": MODEL_NAME,
+            "token_ids": [151655],
+            "content_parts": [{"type": "image_url", "url": "not-a-media-url"}],
+            "sampling_params": {"max_tokens": 1},
+            field: value,
+        },
+    )
+    assert response.status_code == 400
+    assert "--trust-request-mm-kwargs" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("default", "KV consumer"),
+        pytest.param(
+            "prompt-logprobs",
+            "requires reading transferred KV",
+            marks=pytest.mark.skip_rust_frontend(
+                "does not validate prompt logprobs with metadata-only KV handoff"
+            ),
+        ),
+        pytest.param(
+            "terminal-embedding",
+            "cannot end on a media embedding token",
+            marks=pytest.mark.skip_rust_frontend(
+                "does not validate terminal embeddings with metadata-only KV handoff"
+            ),
+        ),
+        pytest.param(
+            "partial-kv",
+            "outside transferred KV coverage",
+            marks=pytest.mark.skip_rust_frontend(
+                "does not validate metadata-only KV coverage"
+            ),
+        ),
+    ],
+)
+async def test_metadata_only_remote_prefill_validation(client, test_image, case, error):
     render_resp = await client.post(
         RENDER_ENDPOINT,
         json={
@@ -154,15 +206,25 @@ async def test_metadata_only_remote_prefill_requires_kv_consumer(client, test_im
         },
     )
     render_resp.raise_for_status()
+    payload = render_resp.json()
+    kv_params: dict[str, bool | int] = {"do_remote_prefill": True}
+    if case == "prompt-logprobs":
+        payload["sampling_params"]["prompt_logprobs"] = 1
+    elif case == "terminal-embedding":
+        (image,) = payload["features"]["mm_placeholders"]["image"]
+        payload["token_ids"] = payload["token_ids"][: image["offset"] + image["length"]]
+    elif case == "partial-kv":
+        (image,) = payload["features"]["mm_placeholders"]["image"]
+        kv_params["remote_num_tokens"] = image["offset"] + image["length"] - 1
     response = await client.post(
         GEN_ENDPOINT,
         json={
-            **render_resp.json(),
-            "kv_transfer_params": {"do_remote_prefill": True},
+            **payload,
+            "kv_transfer_params": kv_params,
         },
     )
     assert response.status_code == 400
-    assert "KV consumer" in response.json()["error"]["message"]
+    assert error in response.json()["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -335,6 +397,65 @@ async def test_content_parts_generates_tokens(client, test_image):
     assert gen_data["prompt_token_ids"] == expanded
     assert gen_data["mm_placeholders"] == mm_placeholders
     assert gen_data["mm_hashes"] == render_data["features"]["mm_hashes"]
+    assert "features" not in gen_data
+
+
+@pytest.mark.skip_rust_frontend("does not implement return_prompt_features")
+@pytest.mark.asyncio
+async def test_content_parts_returns_forwardable_features(client, test_image):
+    """Return the rendered layout and metadata, without encoder inputs."""
+    urls = [
+        encode_image_url(test_image, format="PNG"),
+        encode_image_url(Image.new("RGB", (224, 336)), format="PNG"),
+    ]
+    rendered = await _render_image_prompt(client, *urls)
+    features = rendered["features"]
+    response = await client.post(
+        GEN_ENDPOINT,
+        json={
+            "token_ids": _collapse_placeholders(
+                rendered["token_ids"], features["mm_placeholders"]
+            ),
+            "content_parts": [{"type": "image_url", "url": url} for url in urls],
+            "sampling_params": {"max_tokens": 1, "temperature": 0.0},
+            "return_prompt_features": True,
+        },
+    )
+    response.raise_for_status()
+    result = response.json()
+    assert result["prompt_token_ids"] == rendered["token_ids"]
+    assert result["features"] == {**features, "kwargs_data": None}
+
+
+@pytest.mark.skip_rust_frontend("does not implement encode_media_fragment")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", [151656, 42], ids=["video-marker", "unknown-marker"])
+async def test_generate_fragment_uses_normal_prompt_expansion(
+    client, test_image, marker
+):
+    frames = np.stack([np.asarray(test_image)] * 2)
+    payload = {
+        "token_ids": [marker],
+        "content_parts": [{"type": "video_url", "url": encode_video_url(frames)}],
+        "sampling_params": {"max_tokens": 1, "temperature": 0.0},
+        "return_prompt_features": True,
+    }
+    fragment = await client.post(
+        GEN_ENDPOINT, json={**payload, "encode_media_fragment": "video"}
+    )
+    if marker == 42:
+        assert fragment.status_code == 501
+        assert fragment.json()["error"]["type"] == "MediaFragmentUnsupported"
+        return
+
+    fragment.raise_for_status()
+    full = await client.post(GEN_ENDPOINT, json=payload)
+    full.raise_for_status()
+    result = fragment.json()
+    assert result["media_fragment"] is True
+    assert result["prompt_token_ids"] == full.json()["prompt_token_ids"]
+    assert result["features"] == full.json()["features"]
+    assert len(result["features"]["mm_placeholders"]["video"]) == 1
 
 
 @pytest.mark.asyncio

@@ -1241,6 +1241,7 @@ class ECCPUScheduler:
             ):
                 # Keep the original media when the cached encoding is unusable.
                 item["metadata"] = {}
+                item["unavailable"] = True
                 logger.debug(
                     "EC producer: mm_hash=%s unavailable at request_finished; "
                     "announcing no metadata so the media is not rewritten away",

@@ -3,6 +3,7 @@
 """Routing and registration behaviour of the EPD proxy."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -34,6 +35,268 @@ DECODE = InstanceRole.DECODE
 PD = InstanceRole.PREFILL_DECODE
 
 IMAGE_ITEM = {"type": "image_url", "image_url": {"url": "http://img/0.png"}}
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_generate_splice_preserves_source_order_and_duplicate_hash(modality):
+    tokens = ([11, 12], [21, 22, 23], [11, 12])
+    hashes = ("red", "blue", "red")
+    paired = modality == "video"
+    groups = ([1], [0], [2]) if paired else ([1], [0, 2])
+    fragments = []
+    for indices in groups:
+        lengths = [len(tokens[i]) for i in indices]
+        ids = [token for i in indices for token in tokens[i]]
+        if paired:
+            ids = [90, *ids, 91]  # Structural tokens are part of the replacement.
+        spans = [
+            {
+                "offset": sum(lengths[:i]) + int(paired),
+                "length": n,
+                "is_embed": [True] * (n - 1) + [not paired],
+            }
+            for i, n in enumerate(lengths)
+        ]
+        placeholders = {modality: spans}
+        feature_hashes = {modality: [hashes[i] for i in indices]}
+        feature_metadata = {modality: [f"m{i}" for i in indices]}
+        if paired:
+            placeholders["audio"] = [
+                {**span, "is_embed": [False] * (n - 1) + [True]}
+                for span, n in zip(spans, lengths, strict=True)
+            ]
+            feature_hashes["audio"] = [f"a-{hashes[i]}" for i in indices]
+            feature_metadata["audio"] = [f"a-m{i}" for i in indices]
+            if indices == [1]:
+                # Equal-offset features have the opposite local transfer order.
+                placeholders = {"audio": placeholders["audio"], modality: spans}
+        fragments.append(
+            (
+                indices,
+                f"e{indices[0]}",
+                {
+                    "prompt_token_ids": ids,
+                    "features": {
+                        "mm_hashes": feature_hashes,
+                        "mm_placeholders": placeholders,
+                        "mm_metadata": feature_metadata,
+                    },
+                },
+            )
+        )
+
+    result = proxy_module._splice_media_fragments(
+        [1, 9, 2, 9, 3, 9, 4], [1, 3, 5], fragments
+    )
+    assert result is not None
+    ids, features, transfers = result
+    assert features["mm_hashes"][modality] == ["red", "blue", "red"]
+    assert features["mm_metadata"][modality] == ["m0", "m1", "m2"]
+    expected_offsets = [2, 7, 13] if paired else [1, 4, 8]
+    expected_spans = [
+        {"offset": offset, "length": n, "is_embed": [True] * (n - 1) + [not paired]}
+        for offset, n in zip(expected_offsets, [2, 3, 2], strict=True)
+    ]
+    assert features["mm_placeholders"][modality] == expected_spans
+    if paired:
+        assert ids == [1, 90, 11, 12, 91, 2, 90, 21, 22, 23, 91, 3, 90, 11, 12, 91, 4]
+        assert features["mm_hashes"]["audio"] == ["a-red", "a-blue", "a-red"]
+        audio_offsets = [p["offset"] for p in features["mm_placeholders"]["audio"]]
+        assert audio_offsets == expected_offsets
+        assert transfers == ["e0:0", "e0:1", "e1:1", "e1:0", "e2:0", "e2:1"]
+    else:
+        assert ids == [1, 11, 12, 2, 21, 22, 23, 3, 11, 12, 4]
+        assert transfers == ["e0:0", "e1:0", "e0:1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("modality", "fragment_status"),
+    [
+        ("image", status)
+        for status in [
+            200,
+            501,
+            503,
+            500,
+            "raw",
+            "batch-gap",
+            "partial-push",
+            "duplicate-nixl",
+            "missing-nixl",
+            "no-fanout-marker",
+        ]
+    ]
+    + [("audio", 200), ("video", 200)],
+)
+async def test_generate_proxy_hands_d_only_kv(monkeypatch, modality, fragment_status):
+    monkeypatch.setattr(proxy_module, "NO_REWRITE", fragment_status == "raw")
+    monkeypatch.setattr(proxy_module, "encoder_rr_idx", 0)
+    if fragment_status == "batch-gap":
+        keys = ["a", "b", "c"]
+    elif fragment_status == "duplicate-nixl":
+        keys = ["a", "a"]
+    else:
+        keys = ["a", "b"]
+    mooncake = fragment_status in ("batch-gap", "partial-push")
+    raw_prefill = fragment_status in ("raw", "missing-nixl")
+    cancelled = Mock()
+    monkeypatch.setattr(proxy_module, "_cancel_mooncake_pushes", cancelled)
+    prompt_ids = [1, 9, 2, 9, 3, 9, 4] if len(keys) == 3 else [1, 9, 2, 9, 3]
+    calls = []
+
+    async def worker(request):
+        stage = request.match_info["stage"]
+        body = await request.json()
+        calls.append((stage, body))
+        if stage.startswith("e"):
+            fragment = body.get("encode_media_fragment")
+            if fragment and fragment_status == "partial-push" and stage == "e1":
+                return web.Response(status=503)
+            if fragment and fragment_status in (501, 503):
+                return web.json_response(
+                    {"error": {"type": "MediaFragmentUnsupported"}},
+                    status=fragment_status,
+                )
+            token_ids = body["token_ids"]
+            if fragment and fragment_status == "batch-gap" and len(token_ids) == 2:
+                token_ids = [9, 99, 9]  # Token 99 cannot be assigned to one image.
+            offsets = [i for i, token in enumerate(token_ids) if token == 9]
+            hashes = [part["uuid"] for part in body["content_parts"]]
+            reported = {"handle": request.headers["x-request-id"]}
+            if fragment_status in ("duplicate-nixl", "missing-nixl"):
+                reported = (
+                    {"metadata": {}, "unavailable": True}
+                    if stage == "e0"
+                    else {"peer_host": "e1", "peer_port": 123, "size_bytes": 64}
+                )
+            return web.json_response(
+                {
+                    "media_fragment": fragment is not None,
+                    "prompt_token_ids": token_ids,
+                    "features": {
+                        "mm_hashes": {modality: hashes},
+                        "mm_placeholders": {
+                            modality: [{"offset": i, "length": 1} for i in offsets],
+                        },
+                        "mm_metadata": {modality: ["metadata"] * len(offsets)},
+                    },
+                    "ec_transfer_params": dict.fromkeys(hashes, reported),
+                }
+            )
+        if stage == "p":
+            return web.json_response(
+                {
+                    "kv_transfer_params": {
+                        "do_remote_prefill": True,
+                        "handoff": sum(s == "p" for s, _ in calls),
+                    }
+                }
+            )
+        if fragment_status == 500:
+            if sum(s == "d" for s, _ in calls) == 1:
+                return web.Response(status=500)
+            return web.Response(
+                text="data: [DONE]\n\n", content_type="text/event-stream"
+            )
+        return web.json_response({"choices": [{"token_ids": [42]}]})
+
+    upstream = web.Application()
+    upstream.router.add_post("/{stage}/inference/v1/generate", worker)
+    part_type = f"{modality}_url"
+    markers = {} if fragment_status == "no-fanout-marker" else {modality: 9}
+    app = build_app(EPDProxyConfig(probe_interval=0, media_fanout_token_ids=markers))
+    async with (
+        TestServer(upstream) as server,
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://proxy") as c,
+    ):
+        workers = (("e0", ENCODE), ("e1", ENCODE), ("p", PREFILL), ("d", DECODE))
+        for stage, role in workers:
+            addrs = ["tcp://consumer:1234"] if mooncake and role is PREFILL else []
+            app.state.registry.register(
+                InstanceRecord(role, str(server.make_url(f"/{stage}")), addrs)
+            )
+        response = await c.post(
+            proxy_module.GENERATE_PATH,
+            json={
+                "token_ids": prompt_ids,
+                "content_parts": [
+                    {"type": part_type, "uuid": key, "url": f"http://media/{key}"}
+                    for key in keys
+                ],
+                "sampling_params": {"max_tokens": 20},
+                "mm_processor_kwargs": {"do_resize": True},
+                "media_io_kwargs": {"image": {"example": True}},
+                "stream": fragment_status == 500,
+            },
+        )
+
+    stages = [stage for stage, _ in calls]
+    if fragment_status == "no-fanout-marker":
+        assert stages == ["e0", "p", "d"]
+        first = calls[0][1]
+        assert first["token_ids"] == prompt_ids
+        assert "encode_media_fragment" not in first
+    else:
+        assert set(stages[:2]) == {"e0", "e1"}
+        assert all(b["encode_media_fragment"] == modality for _, b in calls[:2])
+        sizes = sorted(len(b["content_parts"]) for _, b in calls[:2])
+        assert sizes == [1, len(keys) - 1]
+    if mooncake:
+        unused_ids = [
+            f"{body['ec_transfer_params']['transfer_id_prefix']}:{i}"
+            for stage, body in calls[:2]
+            if not (fragment_status == "partial-push" and stage == "e1")
+            for i in range(len(body["content_parts"]))
+        ]
+        cancelled.assert_called_once()
+        address, transfer_ids = cancelled.call_args.args
+        assert address == "tcp://consumer:1234"
+        assert set(transfer_ids) == set(unused_ids)
+    else:
+        cancelled.assert_not_called()
+    if fragment_status in (503, "partial-push"):
+        assert response.status_code == 502
+        assert len(stages) == 2
+        return
+
+    for stage, body in calls:
+        if stage.startswith("e"):
+            assert body["mm_processor_kwargs"] == {"do_resize": True}
+            assert body["media_io_kwargs"] == {"image": {"example": True}}
+        elif stage != "p" or not raw_prefill:
+            assert "mm_processor_kwargs" not in body
+            assert "media_io_kwargs" not in body
+
+    if fragment_status == 500:
+        assert response.text == "data: [DONE]\n\n"
+        assert set(stages[4:6]) == {"e0", "e1"}
+        assert stages[2:4] == stages[6:8] == ["p", "d"]
+        assert calls[2][1]["ec_transfer_params"] != calls[6][1]["ec_transfer_params"]
+        assert calls[3][1]["kv_transfer_params"]["handoff"] == 1
+    else:
+        assert response.json()["choices"] == [{"token_ids": [42]}]
+        if fragment_status != "no-fanout-marker":
+            assert len(stages) == (5 if fragment_status in (501, "batch-gap") else 4)
+    assert stages[-2:] == ["p", "d"]
+    prefill, decode = calls[-2][1], calls[-1][1]
+    if raw_prefill:
+        assert "features" not in prefill
+        assert [p["uuid"] for p in prefill["content_parts"]] == keys
+        assert "content_parts" not in decode
+    else:
+        assert prefill["features"] == decode["features"]
+    if fragment_status == "duplicate-nixl":
+        assert prefill["ec_transfer_params"]["a"]["peer_host"] == "e1"
+    assert decode["features"]["mm_hashes"][modality] == keys
+    assert decode["token_ids"] == prompt_ids
+    assert "ec_transfer_params" in prefill and "ec_transfer_params" not in decode
+    assert decode["kv_transfer_params"] == {
+        "do_remote_prefill": True,
+        "handoff": 2 if fragment_status == 500 else 1,
+    }
+    assert decode["sampling_params"]["max_tokens"] == 20
 
 
 @pytest.fixture
@@ -281,7 +544,8 @@ async def test_chat_preserves_upstream_error(
 
 @pytest.mark.cpu_test
 @pytest.mark.asyncio
-async def test_stream_releases_decode_if_sending_headers_fails(monkeypatch):
+@pytest.mark.parametrize("api", ["/v1/chat/completions", proxy_module.GENERATE_PATH])
+async def test_stream_releases_decode_if_sending_headers_fails(monkeypatch, api):
     decode_closed = asyncio.Event()
 
     async def decode(request):
@@ -294,17 +558,22 @@ async def test_stream_releases_decode_if_sending_headers_fails(monkeypatch):
             decode_closed.set()
 
     upstream_app = web.Application()
-    upstream_app.router.add_post("/v1/chat/completions", decode)
+    upstream_app.router.add_post(api, decode)
     async with TestServer(upstream_app) as upstream, ClientSession() as session:
         app = build_app()
         url = str(upstream.make_url("/")).rstrip("/")
         app.state.proxy.registry.register(InstanceRecord(PD, url))
         monkeypatch.setattr(proxy_module, "decode_session", session)
+        payload = (
+            {"token_ids": [1], "sampling_params": {}}
+            if api == proxy_module.GENERATE_PATH
+            else {"messages": []}
+        )
         messages = iter(
             [
                 {
                     "type": "http.request",
-                    "body": msgspec.json.encode({"messages": [], "stream": True}),
+                    "body": msgspec.json.encode({**payload, "stream": True}),
                 }
             ]
         )
@@ -324,7 +593,7 @@ async def test_stream_releases_decode_if_sending_headers_fails(monkeypatch):
             "type": "http",
             "asgi": {"version": "3.0", "spec_version": "2.4"},
             "method": "POST",
-            "path": "/v1/chat/completions",
+            "path": api,
             "query_string": b"",
             "headers": [],
         }
@@ -335,7 +604,10 @@ async def test_stream_releases_decode_if_sending_headers_fails(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dynamic", [False, True])
-async def test_stream_disconnect_cancels_initial_encoder_request(monkeypatch, dynamic):
+@pytest.mark.parametrize("api", ["/v1/chat/completions", proxy_module.GENERATE_PATH])
+async def test_stream_disconnect_cancels_initial_encoder_request(
+    monkeypatch, dynamic, api
+):
     if dynamic:
         app = build_app()
         registry = app.state.proxy.registry
@@ -348,6 +620,7 @@ async def test_stream_disconnect_cancels_initial_encoder_request(monkeypatch, dy
         monkeypatch.setattr(app.state, "d_urls", ["http://decode"], raising=False)
         monkeypatch.setattr(app.state, "d_ec_urls", [], raising=False)
         monkeypatch.setattr(app.state, "ec_consumer_dp_size", 1, raising=False)
+        monkeypatch.setattr(app.state, "media_fanout_token_ids", {}, raising=False)
         monkeypatch.setattr(
             app.state, "enable_per_video_kwargs_slicing", False, raising=False
         )
@@ -362,10 +635,22 @@ async def test_stream_disconnect_cancels_initial_encoder_request(monkeypatch, dy
         finally:
             encoder_cancelled.set()
 
-    monkeypatch.setattr(proxy_module, "encode_session", Mock(post=encode))
-    body = msgspec.json.encode(
-        {"stream": True, "messages": [{"role": "user", "content": [IMAGE_ITEM]}]}
+    @asynccontextmanager
+    async def slow_generate(*args, **kwargs):
+        yield await encode(*args, **kwargs)
+
+    pending = slow_generate if api == proxy_module.GENERATE_PATH else encode
+    monkeypatch.setattr(proxy_module, "encode_session", Mock(post=pending))
+    payload = (
+        {
+            "token_ids": [1],
+            "content_parts": [{"type": "image_url", "url": "http://img/0.png"}],
+            "sampling_params": {},
+        }
+        if api == proxy_module.GENERATE_PATH
+        else {"messages": [{"role": "user", "content": [IMAGE_ITEM]}]}
     )
+    body = msgspec.json.encode({**payload, "stream": True})
     received_body = False
 
     async def receive():
@@ -380,7 +665,7 @@ async def test_stream_disconnect_cancels_initial_encoder_request(monkeypatch, dy
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
         "method": "POST",
-        "path": "/v1/chat/completions",
+        "path": api,
         "query_string": b"",
         "headers": [],
     }

@@ -375,6 +375,14 @@ Single-process clients can keep passing the full render response to
 `/inference/v1/generate` unchanged; `mm_metadata` is optional and ignored
 when `kwargs_data` is present.
 
+### Return the handoff from the encoder
+
+For tokenized prompts with unexpanded media markers, send `content_parts`
+and `return_prompt_features: true` to E's non-streaming Generate endpoint.
+Forward its `prompt_token_ids` as `token_ids`, layout-only `features`, and
+`ec_transfer_params` to P/PD.
+See [Token-level HTTP handoff](../../features/disagg_encoder.md#token-level-http-handoff).
+
 ### Payload shape
 
 #### Render response

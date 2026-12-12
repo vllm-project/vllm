@@ -11,6 +11,7 @@ from collections.abc import Sequence as GenericSequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
+from http import HTTPStatus
 from typing import Any, cast
 
 import msgspec
@@ -63,6 +64,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
+from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.s3_transport import S3MMReader
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
@@ -89,6 +91,7 @@ from vllm.utils.serial_utils import numpy2base64
 
 from .logprobs_render import render_json_with_fragments, render_tokens_logprobs
 from .mm_features import (
+    extract_mm_features,
     mm_hashes_from_engine_input,
     mm_kwargs_from_features,
     placeholder_ranges_from_engine_input,
@@ -120,6 +123,19 @@ from .protocol import (
 )
 
 logger = init_logger(__name__)
+
+_FRAGMENT_PART_TYPES = {
+    "image": ("image_url",),
+    "audio": ("audio_url", "input_audio"),
+    "video": ("video_url",),
+}
+
+
+def _contains_list(value: object) -> bool:
+    return isinstance(value, list) or (
+        isinstance(value, dict) and any(_contains_list(v) for v in value.values())
+    )
+
 
 _STREAM_RESPONSE_CLS: dict[OutputMode, Callable[..., GenerateStreamResponseBase]] = {
     "tokens": GenerateTokensStreamResponse,
@@ -332,6 +348,60 @@ class ServingTokens(GenerateBaseServing):
 
         self._preflight()
 
+        if request.return_prompt_features and (
+            request.stream
+            or not request.content_parts
+            or request.features is not None
+            or not self.model_config.is_multimodal_model
+            or self.model_config.is_encoder_decoder
+        ):
+            return self.create_error_response(
+                "return_prompt_features requires a non-streaming request with "
+                "raw content_parts only and a decoder-only multimodal model."
+            )
+
+        if request.content_parts:
+            try:
+                self.renderer.validate_request_mm_kwargs(
+                    mm_processor_kwargs=request.mm_processor_kwargs,
+                    media_io_kwargs=request.media_io_kwargs,
+                )
+            except VLLMValidationError as exc:
+                return self.create_error_response(exc)
+
+        fragment = request.encode_media_fragment
+        if fragment:
+            if not request.return_prompt_features:
+                return self.create_error_response(
+                    "encode_media_fragment requires return_prompt_features."
+                )
+            parts = request.content_parts or []
+            fragment_mm_config = self.model_config.get_multimodal_config()
+            if (
+                len(request.token_ids) != len(parts)
+                or len(set(request.token_ids)) != 1
+                or any(
+                    part.get("type") not in _FRAGMENT_PART_TYPES[fragment]
+                    for part in parts
+                )
+                # Per-item option lists would start at index zero on each E.
+                or _contains_list(
+                    fragment_mm_config.merge_mm_processor_kwargs(
+                        request.mm_processor_kwargs or {}
+                    )
+                )
+                or _contains_list(
+                    merge_media_io_kwargs(
+                        fragment_mm_config.media_io_kwargs, request.media_io_kwargs
+                    )
+                )
+            ):
+                return self.create_error_response(
+                    "This request cannot be encoded as an independent media fragment.",
+                    err_type="MediaFragmentUnsupported",
+                    status_code=HTTPStatus.NOT_IMPLEMENTED,
+                )
+
         lora_request = None
         lora_request = self._maybe_get_adapters(request, supports_default_mm_loras=True)
 
@@ -421,7 +491,33 @@ class ServingTokens(GenerateBaseServing):
         except (OverflowError, TypeError, ValueError) as e:
             return self.create_error_response(e)
 
-        engine_input = await self.build_engine_input(request, mm_reservations)
+        try:
+            engine_input = await self.build_engine_input(request, mm_reservations)
+        except PromptUpdateMismatchError:
+            if not fragment:
+                raise
+            return self.create_error_response(
+                "The model could not expand the media fragment markers.",
+                err_type="MediaFragmentUnsupported",
+                status_code=HTTPStatus.NOT_IMPLEMENTED,
+            )
+
+        if request.return_prompt_features:
+            parser = self.renderer.get_mm_processor().info.data_parser
+            try:
+                prompt_features = extract_mm_features(
+                    engine_input,
+                    metadata_fields_for=parser.placeholder_metadata_fields,
+                    mm_payload="metadata",
+                    include_empty_metadata=True,
+                )
+            except ValueError as exc:
+                return self.create_error_response(exc)
+            if prompt_features is None or prompt_features.mm_metadata is None:
+                return self.create_error_response(
+                    "No multimodal features were produced from content_parts."
+                )
+            request._response_prompt_features = prompt_features
 
         # Offsets are relative to the decoder prompt, so they are not
         # meaningful for encoder-decoder models.
@@ -554,23 +650,28 @@ class ServingTokens(GenerateBaseServing):
         features = request.features
         reservations = mm_reservations if mm_reservations is not None else []
 
-        kv_only_items = (
-            features.metadata_only_indices()
-            if features and not request.ec_transfer_params
-            else {}
-        )
-        if kv_only_items:
-            kv_config = self.engine_client.vllm_config.kv_transfer_config
+        metadata_only = features.metadata_only_indices() if features else {}
+        if metadata_only:
+            config = self.engine_client.vllm_config
             mm_config = self.model_config.multimodal_config
+            if request.ec_transfer_params:
+                ec = config.ec_transfer_config
+                is_consumer = ec is not None and ec.is_ec_consumer
+                error = (
+                    "Metadata-only features with EC parameters require an EC consumer."
+                )
+            else:
+                kv = config.kv_transfer_config
+                is_consumer = kv is not None and kv.is_kv_consumer
+                error = (
+                    "Metadata-only remote prefill requires a multimodal KV consumer."
+                )
             if (
-                kv_config is None
-                or not kv_config.is_kv_consumer
+                not is_consumer
                 or mm_config is None
                 or not mm_config.allow_missing_mm_embeddings
             ):
-                raise VLLMValidationError(
-                    "Metadata-only remote prefill requires a multimodal KV consumer."
-                )
+                raise VLLMValidationError(error)
 
         if request.content_parts:
             # Items in features are already expanded; render every token
@@ -579,8 +680,17 @@ class ServingTokens(GenerateBaseServing):
             start = max(
                 (p.offset + p.length for rs in feature_ranges for p in rs), default=0
             )
-            tracker = AsyncMultiModalItemTracker(self.model_config)
-            mm_parser = tracker.create_parser()
+            mm_config = self.model_config.multimodal_config
+            media_io_kwargs = merge_media_io_kwargs(
+                mm_config.media_io_kwargs if mm_config else None,
+                request.media_io_kwargs,
+            )
+            tracker = AsyncMultiModalItemTracker(
+                self.model_config, media_io_kwargs=media_io_kwargs
+            )
+            mm_parser = tracker.create_parser(
+                mm_processor_kwargs=request.mm_processor_kwargs
+            )
             for part in request.content_parts:
                 ptype = part.get("type", "")
                 url = part.get("url")
@@ -589,8 +699,19 @@ class ServingTokens(GenerateBaseServing):
                     mm_parser.parse_image(url, uuid)
                 elif ptype == "audio_url":
                     mm_parser.parse_audio(url, uuid)
+                elif ptype == "input_audio":
+                    audio = part.get("input_audio")
+                    if not isinstance(audio, dict) or not all(
+                        isinstance(audio.get(key), str) for key in ("data", "format")
+                    ):
+                        raise VLLMValidationError(
+                            "input_audio requires data and format strings."
+                        )
+                    mm_parser.parse_input_audio(audio, uuid)
                 elif ptype == "video_url":
                     mm_parser.parse_video(url, uuid)
+                else:
+                    raise VLLMValidationError("Unsupported content_parts type.")
             mm_data, mm_uuids = await tracker.resolve_items()
             prompt = TokensPrompt(prompt_token_ids=request.token_ids[start:])
             if request.cache_salt is not None:
@@ -599,9 +720,13 @@ class ServingTokens(GenerateBaseServing):
                 prompt["multi_modal_data"] = mm_data
             if mm_uuids:
                 prompt["multi_modal_uuids"] = mm_uuids
+            if request.mm_processor_kwargs is not None:
+                prompt["mm_processor_kwargs"] = request.mm_processor_kwargs
+            if media_io_kwargs is not None:
+                prompt["media_io_kwargs"] = media_io_kwargs
             try:
                 (engine_input,) = await self.online_renderer.renderer.render_cmpl_async(
-                    [prompt]
+                    [prompt], skip_mm_cache=request.return_prompt_features
                 )
             except PromptUpdateMismatchError as e:
                 if not features:
@@ -692,8 +817,8 @@ class ServingTokens(GenerateBaseServing):
                 mm_placeholders=mm_placeholders,
                 cache_salt=request.cache_salt,
             )
-            if kv_only_items:
-                engine_input["mm_metadata_only"] = kv_only_items
+            if metadata_only:
+                engine_input["mm_metadata_only"] = metadata_only
         elif not request.content_parts:
             (engine_input,) = await self.online_renderer.preprocess_completion(
                 request,
@@ -933,8 +1058,12 @@ class ServingTokens(GenerateBaseServing):
                 else None
             ),
             prompt_token_ids=(
-                final_res.prompt_token_ids if request.return_token_ids else None
+                final_res.prompt_token_ids
+                if request.return_token_ids or request.return_prompt_features
+                else None
             ),
+            features=request._response_prompt_features,
+            media_fragment=True if request.encode_media_fragment else None,
             mm_placeholders=request._response_mm_placeholders,
             mm_hashes=request._response_mm_hashes,
             metrics=per_request_metrics,
