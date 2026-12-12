@@ -76,8 +76,9 @@ def swap_blocks_batch(
     Selected only by the CUDA runtime, so the device is CUDA.
     """
     n = src_addrs.numel()
-    # Too few descriptors to amortize Triton's launch cost.
-    if n < MIN_N:
+    # Too few descriptors to amortize Triton's launch cost, or coalesced runs
+    # reached THRESHOLD_BYTES where the dedicated DMA copy engine wins.
+    if n < MIN_N or int(sizes.sum().item()) >= n * THRESHOLD_BYTES:
         ops.swap_blocks_batch(
             src_addrs,
             dst_addrs,

@@ -30,6 +30,12 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
+from vllm.v1.kv_offload.cpu.coalesce import (
+    DirectOutputBuffers,
+    UniformDirectGroup,
+    build_uniform_group,
+    fill_direct_group,
+)
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
@@ -200,18 +206,12 @@ def pin_mmap_region(
     # driver's page rounding nor any single block transfer straddles two
     # registrations.
     max_chunk_bytes = max_chunk_bytes or MAX_HOST_REGISTER_CHUNK_BYTES
-    rows_per_chunk = max(max_chunk_bytes // region._row_stride, 1)
-    chunk_size = rows_per_chunk * region._row_stride
-    ranges: Iterator[tuple[int, int]] = (
-        (offset, min(chunk_size, total_size - offset))
-        for offset in range(0, total_size, chunk_size)
-    )
     stride, slot, page = region._row_stride, region.cpu_page_size, region.page_size
     min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
-    if worker_slot_only and region.rank is not None and stride - slot >= min_savings:
-        # Round each slot out to pages; the worker's next slot is a page away.
-        ranges = region.iter_worker_slot_ranges()
-    else:
+    pin_worker_slots = (
+        worker_slot_only and region.rank is not None and stride - slot >= min_savings
+    )
+    if not pin_worker_slots:
         reason = (
             "whole-region layout requested"
             if not worker_slot_only
@@ -225,6 +225,22 @@ def pin_mmap_region(
             stride,
             slot,
             reason,
+        )
+
+    ranges: Iterator[tuple[int, int]]
+    if region.layer_major:
+        ranges = region.iter_layer_major_pin_ranges(
+            max_chunk_bytes, worker_slot_only=pin_worker_slots
+        )
+    elif pin_worker_slots:
+        # Round each slot out to pages; the worker's next slot is a page away.
+        ranges = region.iter_worker_slot_ranges()
+    else:
+        rows_per_chunk = max(max_chunk_bytes // stride, 1)
+        chunk_size = rows_per_chunk * stride
+        ranges = (
+            (offset, min(chunk_size, total_size - offset))
+            for offset in range(0, total_size, chunk_size)
         )
 
     # Register, drain and roll back through the same helper, so a failed
@@ -284,6 +300,7 @@ class CopyPlanner:
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
+        pin_addresses: list[int] | None = None,
     ):
         """Initialize a CopyPlanner.
 
@@ -295,6 +312,9 @@ class CopyPlanner:
                 to device.
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
+            pin_addresses: optional live list of host-registered chunk start
+                addresses (from `SharedOffloadRegion.pinned_addresses`) so
+                coalesced descriptors never straddle two registrations.
 
         """
         assert len(cpu_rows) > 0
@@ -303,6 +323,9 @@ class CopyPlanner:
         self.device_to_cpu: bool = device_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
         self.blocks_per_chunk = blocks_per_chunk
+        self._pin_addresses = pin_addresses
+        self._cached_pin_len = 0
+        self._pin_interior_bounds: np.ndarray | None = None
 
         # Per (group, ref) static copy plans for the canonical layout
         self._canonical_copy_plans: list[list[CopyPlan]] | None = (
@@ -320,12 +343,32 @@ class CopyPlanner:
         # sized to the largest possible group (grown on demand)
         num_scratch_blocks = cpu_rows[0].num_rows if canonical_layout else 0
         self._scratch_bases_cpu = np.empty(num_scratch_blocks, dtype=np.uint64)
+        self._uniform_groups: list[UniformDirectGroup | None] = (
+            []
+            if canonical_layout
+            else [
+                build_uniform_group(layer_refs, cpu_rows, blocks_per_chunk)
+                for layer_refs in layer_refs_per_group
+            ]
+        )
+
+    def _get_pin_interior_bounds(self) -> np.ndarray | None:
+        """Sorted interior registration boundary addresses when the host region
+        was pinned in multiple chunks, or None when <= 1 chunk exists."""
+        addrs = self._pin_addresses
+        if not addrs or len(addrs) <= 1:
+            return None
+        if len(addrs) != self._cached_pin_len:
+            self._pin_interior_bounds = np.asarray(sorted(addrs)[1:], dtype=np.uint64)
+            self._cached_pin_len = len(addrs)
+        return self._pin_interior_bounds
 
     def _estimate_max_copy_ops(self, group_sizes: Sequence[int]) -> int:
         """Upper bound on the number of copy descriptors for a transfer.
 
-        Exact for the direct layout. The canonical path may fill fewer:
-        writer rotation later drops the blocks this rank does not write."""
+        Direct transfers may fill fewer when contiguous runs are coalesced;
+        canonical transfers may fill fewer when writer rotation drops blocks
+        this rank does not write."""
         num_copy_ops = 0
         for g_idx, (group_size, layer_refs) in enumerate(
             zip(group_sizes, self.layer_refs_per_group)
@@ -352,20 +395,37 @@ class CopyPlanner:
         op_idx: int,
     ) -> tuple[int, int]:
         """Fill one group's copy descriptors for the direct (worker-private)
-        layout: one whole-page copy per (block, ref).
+        layout, coalescing runs that are contiguous on both device and CPU.
 
         Returns (op_idx past the filled descriptors, bytes added)."""
+        dev_out, cpu_out = (
+            (all_src, all_dst) if self.device_to_cpu else (all_dst, all_src)
+        )
+        result = fill_direct_group(
+            self._uniform_groups[g_idx],
+            self.layer_refs_per_group[g_idx],
+            self.cpu_rows,
+            device_ptrs,
+            dev_ptr_offset,
+            cpu_block_ids,
+            self.blocks_per_chunk,
+            group_size,
+            cpu_skip_count,
+            self._get_pin_interior_bounds(),
+            DirectOutputBuffers(dev_out, cpu_out, all_sizes),
+            op_idx,
+        )
+        if result is not None:
+            return result
+
         num_bytes = 0
         for d, data_ref in enumerate(self.layer_refs_per_group[g_idx]):
             t_idx = data_ref.tensor_idx
             end_idx = op_idx + group_size
-
             ptr_start = dev_ptr_offset + d * group_size
-            dev_ptrs = device_ptrs.ptrs[ptr_start : ptr_start + group_size]
-            dev_out, cpu_out = (
-                (all_src, all_dst) if self.device_to_cpu else (all_dst, all_src)
-            )
-            dev_out[op_idx:end_idx] = dev_ptrs
+            dev_out[op_idx:end_idx] = device_ptrs.ptrs[
+                ptr_start : ptr_start + group_size
+            ]
             compute_sub_block_ptrs(
                 cpu_block_ids,
                 self.blocks_per_chunk,
@@ -546,6 +606,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         canonical_layout: bool = False,
         *,
         engine: CopyEngine,
+        pin_addresses: list[int] | None = None,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -559,6 +620,8 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
             engine: copy engine for this direction.
+            pin_addresses: optional live list of host-registered chunk start
+                addresses so coalesced descriptors never straddle registrations.
 
         """
         for cpu_tensor in cpu_tensors:
@@ -571,6 +634,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             layer_refs_per_group,
             device_to_cpu,
             canonical_layout,
+            pin_addresses=pin_addresses,
         )
         # Kept alive while their rows are addressed.
         self.cpu_tensors = cpu_tensors
@@ -781,13 +845,6 @@ class CPUOffloadingWorker(OffloadingWorker):
         else:
             self._ready.set()
         logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
-        if mmap_region is not None and pin_memory and not self._defer_host_setup:
-            pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
-        # A deferred region is pinned before is_ready(), or never used.
-        host_memory_is_pinned = pin_memory and (
-            mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
-        )
-
         canonical_bytes_per_block = (
             _canonical_block_sizes(kv_caches.group_data_refs, len(kv_caches.tensors))
             if canonical_layout
@@ -824,9 +881,21 @@ class CPUOffloadingWorker(OffloadingWorker):
 
             cpu_tensors.append(cpu_tensor)
 
+        # Pin after views are created so layer-major multi-chunk registration
+        # knows every tensor slab's block boundaries.
+        if mmap_region is not None and pin_memory and not self._defer_host_setup:
+            pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
+        # A deferred region is pinned before is_ready(), or never used.
+        host_memory_is_pinned = pin_memory and (
+            mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
+        )
+
         page_sizes = [
             r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
         ]
+        pin_addresses = (
+            mmap_region.pinned_addresses if mmap_region is not None else None
+        )
 
         def make_handler(device_to_cpu: bool) -> SingleDirectionOffloadingHandler:
             return SingleDirectionOffloadingHandler(
@@ -840,6 +909,7 @@ class CPUOffloadingWorker(OffloadingWorker):
                     host_memory_is_pinned=host_memory_is_pinned,
                     page_sizes=page_sizes,
                 ),
+                pin_addresses=pin_addresses,
             )
 
         self._store_handler = make_handler(device_to_cpu=True)

@@ -1788,3 +1788,100 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
     assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+
+# ---------------------------------------------------------------------------
+# Layer-major layout
+# ---------------------------------------------------------------------------
+
+
+def test_layer_major_views_are_contiguous_and_disjoint(iid):
+    """In layer-major mode, each tensor gets a contiguous (num_chunks, page)
+    slab with stride (page, 1), and multiple tensors/workers never overlap."""
+    num_chunks = 6
+    t0_size = PAGE_SIZE
+    t1_size = 2 * PAGE_SIZE
+    cpu_page_size = t0_size + t1_size
+    num_workers = 2
+    kv_bytes_per_chunk = num_workers * cpu_page_size
+
+    r0 = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=kv_bytes_per_chunk,
+        cpu_page_size=cpu_page_size,
+        layer_major=True,
+    )
+    r1 = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=num_chunks,
+        rank=1,
+        kv_bytes_per_chunk=kv_bytes_per_chunk,
+        cpu_page_size=cpu_page_size,
+        layer_major=True,
+    )
+    try:
+        r0_t0 = r0.create_next_worker_view(t0_size)
+        r0_t1 = r0.create_next_worker_view(t1_size)
+        r1_t0 = r1.create_next_worker_view(t0_size)
+        r1_t1 = r1.create_next_worker_view(t1_size)
+
+        assert r0_t0.shape == (num_chunks, t0_size)
+        assert r0_t0.stride() == (t0_size, 1)
+        assert r0_t0.is_contiguous()
+        assert r0_t0.storage_offset() == 0
+
+        assert r0_t1.shape == (num_chunks, t1_size)
+        assert r0_t1.stride() == (t1_size, 1)
+        assert r0_t1.is_contiguous()
+        assert r0_t1.storage_offset() == num_chunks * t0_size
+
+        worker_bytes = num_chunks * cpu_page_size
+        assert r1_t0.storage_offset() == worker_bytes
+        assert r1_t1.storage_offset() == worker_bytes + num_chunks * t0_size
+
+        # Write distinct values to every view and confirm zero aliasing.
+        r0_t0.fill_(11)
+        r0_t1.fill_(22)
+        r1_t0.fill_(33)
+        r1_t1.fill_(44)
+        assert torch.all(r0_t0 == 11)
+        assert torch.all(r0_t1 == 22)
+        assert torch.all(r1_t0 == 33)
+        assert torch.all(r1_t1 == 44)
+
+        # Single contiguous worker slot range per rank.
+        assert list(r0.iter_worker_slot_ranges()) == [(0, worker_bytes)]
+        assert list(r1.iter_worker_slot_ranges()) == [(worker_bytes, worker_bytes)]
+
+        # Overflow guard must raise without mutating _worker_offset.
+        saved_offset = r0._worker_offset
+        with pytest.raises(AssertionError):
+            r0.create_next_worker_view(1)
+        assert r0._worker_offset == saved_offset
+    finally:
+        r1.cleanup()
+        r0.cleanup()
+        _cleanup_file(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+
+def test_layer_major_rejects_chunk_major_apis(iid):
+    """create_kv_memoryview() and create_next_canonical_view() require
+    chunk-major rows and must fail loudly on a layer-major region."""
+    region = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=4,
+        rank=0,
+        kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        private=True,
+        layer_major=True,
+    )
+    try:
+        with pytest.raises(ValueError, match="chunk-major"):
+            region.create_kv_memoryview()
+        with pytest.raises(ValueError, match="chunk-major"):
+            region.create_next_canonical_view(PAGE_SIZE)
+    finally:
+        region.cleanup()
