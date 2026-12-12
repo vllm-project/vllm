@@ -9,11 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use futures::future::join_all;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
+use vllm_chat::multimodal::MmProcessorCache;
 use vllm_chat::{
     ChatContent, ChatContentPart, ChatLlm, ChatMessage, ChatRequest, LoadModelBackendsOptions,
     ModelRegistry, load_model_backends, register_builtin_models,
@@ -22,14 +23,15 @@ use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, Transpor
 use vllm_llm::EngineCoreLlm;
 use vllm_managed_engine::cli::ManagedEngineArgs;
 use vllm_managed_engine::{ManagedEngineConfig, ManagedEngineHandle};
+use vllm_mm_cache::MmCacheConfig;
 use vllm_text::TextLlm;
 use vllm_tracing::timing::RequestTimingStats;
 
 use crate::config::RangeRatio;
 use crate::datasets::SampleRequest;
 use crate::datasets::random_mm::{
-    MmBucketKey, MmLimitPerPrompt, generate_random_mm_dataset, parse_bucket_config,
-    parse_limit_mm_per_prompt,
+    MmBucketKey, MmLimitPerPrompt, RandomMmShareArgs, RandomMmShareConfig,
+    generate_random_mm_dataset, parse_bucket_config, parse_limit_mm_per_prompt,
 };
 use crate::error::BenchError;
 use crate::metrics::calculator::{mean, median_sorted, percentile_sorted, sort_clone, std_dev};
@@ -53,6 +55,12 @@ const ENGINE_READY_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Maximum time to wait for the managed engine to drain on shutdown.
 const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Multimodal processor cache backend supported by the Rust frontend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MmProcessorCacheType {
+    Shm,
+}
 
 #[derive(Args, Debug, Clone)]
 pub struct MmProcessorArgs {
@@ -108,6 +116,21 @@ pub struct MmProcessorArgs {
     #[arg(long, default_value = "{(256,256,1): 0.5, (720,1280,1): 0.5}")]
     pub random_mm_bucket_config: String,
 
+    #[command(flatten)]
+    pub random_mm_share: RandomMmShareArgs,
+
+    /// Multimodal processor cache backend (`shm` enables the shared-memory cache).
+    #[arg(long, value_enum)]
+    pub mm_processor_cache_type: Option<MmProcessorCacheType>,
+
+    /// Size of the multimodal processor SHM cache in GiB (`0` disables caching).
+    #[arg(long, default_value_t = 4.0, allow_negative_numbers = true)]
+    pub mm_processor_cache_gb: f64,
+
+    /// Maximum single object size in MiB for the multimodal SHM cache.
+    #[arg(long, default_value_t = 128)]
+    pub mm_shm_cache_max_object_size_mb: u64,
+
     /// Seed for dataset generation.
     #[arg(long)]
     pub seed: Option<u64>,
@@ -144,6 +167,11 @@ pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats)
              a local managed engine"
         );
     }
+    let image_share = args.random_mm_share.resolve()?;
+    let gb = args.mm_processor_cache_gb;
+    if !gb.is_finite() || gb < 0.0 {
+        anyhow::bail!("`--mm-processor-cache-gb` must be finite and non-negative, got {gb}");
+    }
 
     // Spawn the managed headless Python engine (real weights, real encoder).
     let handshake_port = args
@@ -154,6 +182,42 @@ pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats)
     if args.trust_remote_code {
         python_args.push("--trust-remote-code".to_string());
     }
+    let mm_cache = if args.mm_processor_cache_type.is_some() && gb > 0.0 {
+        if args.engine.data_parallel_size != 1
+            || args.engine.data_parallel_size_local.unwrap_or(1) != 1
+        {
+            tracing::warn!(
+                "The SHM multimodal cache requires one colocated engine. Sending media inline."
+            );
+            None
+        } else {
+            let shm_name = MmCacheConfig::unique_shm_name();
+            python_args.extend(
+                [
+                    "--mm-processor-cache-type",
+                    "shm",
+                    "--mm-processor-cache-gb",
+                    &gb.to_string(),
+                    "--mm-shm-cache-max-object-size-mb",
+                    &args.mm_shm_cache_max_object_size_mb.to_string(),
+                    "--mm-shm-cache-buffer-name",
+                    &shm_name,
+                ]
+                .into_iter()
+                .map(str::to_string),
+            );
+            let config = MmCacheConfig {
+                shm_name,
+                data_buffer_size: (gb * (1u64 << 30) as f64) as usize,
+                max_object_size: (args.mm_shm_cache_max_object_size_mb as usize) << 20,
+            };
+            Some(Arc::new(MmProcessorCache::create(config).context(
+                "failed to create the shm multi-modal processor cache",
+            )?))
+        }
+    } else {
+        None
+    };
     let engine_config = ManagedEngineConfig {
         python: args.engine.python.clone(),
         model: args.model.clone(),
@@ -171,7 +235,8 @@ pub async fn run_mm_processor(args: MmProcessorArgs, timing: RequestTimingStats)
         .await
         .context("failed to start managed Python headless engine")?;
 
-    let result = run_mm_processor_with_engine(args, handshake_port, &timing).await;
+    let result =
+        run_mm_processor_with_engine(args, handshake_port, &timing, mm_cache, image_share).await;
     let shutdown_result = engine
         .shutdown(ENGINE_SHUTDOWN_TIMEOUT)
         .await
@@ -185,6 +250,8 @@ async fn run_mm_processor_with_engine(
     args: MmProcessorArgs,
     handshake_port: u16,
     timing: &RequestTimingStats,
+    mm_cache: Option<Arc<MmProcessorCache>>,
+    image_share: Option<RandomMmShareConfig>,
 ) -> Result<()> {
     let range_ratio =
         RangeRatio::parse(&args.random_range_ratio).context("invalid --random-range-ratio")?;
@@ -244,16 +311,28 @@ async fn run_mm_processor_with_engine(
     .await
     .context("failed to connect to engine core")?;
 
+    if let Some(cache) = &mm_cache {
+        let engine = client.ready_response();
+        if engine.effective_data_parallel_size == 1 {
+            cache.set_n_readers(engine.world_size as u32);
+        } else {
+            tracing::warn!("Sending multimodal inputs inline for coordinated data parallel ranks.");
+        }
+        cache.unlink_name();
+    }
+
     let chat = ChatLlm::new(
         TextLlm::new(EngineCoreLlm::new(client), backends.text_backend),
         backends.chat_backend,
-    );
+    )
+    .with_mm_processor_cache(mm_cache);
 
     let semaphore = Arc::new(Semaphore::new(args.max_concurrency));
 
     // Warmup: generate a separate dataset, process it, then drain and discard
     // the collected timings so cold caches do not skew the results.
     if args.num_warmups > 0 {
+        let warmup_share = image_share.map(|c| RandomMmShareConfig { hit_rate: 1.0, ..c });
         let warmup = generate_dataset(
             &tokenizer,
             args.num_warmups,
@@ -262,6 +341,7 @@ async fn run_mm_processor_with_engine(
             range_ratio,
             &limit,
             &buckets,
+            warmup_share,
         )?;
         eprintln!("Processing {} warmup requests...", warmup.len());
         run_batch(&chat, &warmup, &semaphore).await;
@@ -276,6 +356,7 @@ async fn run_mm_processor_with_engine(
         range_ratio,
         &limit,
         &buckets,
+        image_share,
     )?;
     eprintln!("Processing {} requests...", samples.len());
     let start_time = Instant::now();
@@ -336,6 +417,7 @@ async fn run_batch(
     join_all(submissions).await
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate_dataset(
     tokenizer: &TokenizerKind,
     num_requests: usize,
@@ -344,6 +426,7 @@ fn generate_dataset(
     range_ratio: RangeRatio,
     limit: &MmLimitPerPrompt,
     buckets: &[(MmBucketKey, f64)],
+    image_share: Option<RandomMmShareConfig>,
 ) -> Result<Vec<SampleRequest>> {
     generate_random_mm_dataset(
         tokenizer,
@@ -359,6 +442,7 @@ fn generate_dataset(
         limit,
         buckets,
         false,
+        image_share,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -373,25 +457,33 @@ fn build_chat_request(sample: &SampleRequest) -> Result<ChatRequest> {
     let mut parts = vec![ChatContentPart::text(sample.prompt.as_ref())];
     if let Some(mm_items) = &sample.multi_modal_content {
         for fragment in mm_items.iter() {
-            let url = extract_image_url(fragment)?;
-            parts.push(ChatContentPart::image_url(url));
+            let (image_url, uuid) = extract_image_part(fragment)?;
+            parts.push(ChatContentPart::ImageUrl {
+                image_url,
+                detail: None,
+                uuid,
+            });
         }
     }
     request.messages = vec![ChatMessage::user(ChatContent::from(parts))];
     Ok(request)
 }
 
-/// Extract the `image_url.url` string from a pre-serialized content fragment
-/// (`{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,..."}}`).
-fn extract_image_url(fragment: &str) -> Result<String> {
+/// Extract `image_url.url` and optional part-level `uuid` from a pre-serialized
+/// content fragment (`{"type":"image_url","image_url":{"url":"..."},"uuid":"..."}`).
+fn extract_image_part(fragment: &str) -> Result<(String, Option<String>)> {
     let value: serde_json::Value = serde_json::from_str(fragment)
         .with_context(|| format!("invalid multimodal fragment: {fragment}"))?;
     let url = value
-        .get("image_url")
-        .and_then(|v| v.get("url"))
-        .and_then(|v| v.as_str())
+        .pointer("/image_url/url")
+        .and_then(serde_json::Value::as_str)
         .ok_or_else(|| BenchError::Config("fragment missing image_url.url".to_string()))?;
-    Ok(url.to_string())
+    let uuid = match value.get("uuid") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => anyhow::bail!(BenchError::Config("fragment uuid must be a string".into())),
+    };
+    Ok((url.to_string(), uuid))
 }
 
 fn parse_percentiles(raw: &str) -> Result<Vec<f64>> {
@@ -580,4 +672,41 @@ fn write_result_json(
     let json = serde_json::to_string_pretty(&result).context("failed to serialize result")?;
     std::fs::write(path, format!("{json}\n")).with_context(|| format!("failed to write {path}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_chat_request_preserves_image_uuid() {
+        let mk = |frags: &[&str]| SampleRequest {
+            prompt: Arc::from("describe"),
+            expected_output_len: 16,
+            multi_modal_content: Some(frags.iter().map(|s| Arc::from(*s)).collect()),
+            ..Default::default()
+        };
+        let req = build_chat_request(&mk(&[
+            r#"{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,AAA"},"uuid":"b0"}"#,
+            r#"{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BBB"}}"#,
+        ]))
+        .unwrap();
+        let ChatMessage::User {
+            content: ChatContent::Parts(parts),
+        } = &req.messages[0]
+        else {
+            panic!("expected multipart user message");
+        };
+        assert!(matches!(
+            &parts[1..],
+            [
+                ChatContentPart::ImageUrl { image_url: u1, detail: None, uuid: Some(id) },
+                ChatContentPart::ImageUrl { image_url: u2, detail: None, uuid: None },
+            ] if u1.ends_with("AAA") && id == "b0" && u2.ends_with("BBB")
+        ));
+        assert!(build_chat_request(&mk(&[
+            r#"{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,AAA"},"uuid":123}"#,
+        ]))
+        .is_err());
+    }
 }
