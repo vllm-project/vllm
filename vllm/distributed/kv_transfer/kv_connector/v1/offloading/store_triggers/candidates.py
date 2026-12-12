@@ -198,7 +198,7 @@ def add_store_job(
         req_status.group_states,
         store_chunks,
     ):
-        fence_now = group_config.sliding_window_size_in_chunks is not None
+        fence_now = group_config.frees_running_blocks
         block_ids = group_state.block_ids
         num_group_blocks = 0
         start_gpu_block_idx: int | None = None

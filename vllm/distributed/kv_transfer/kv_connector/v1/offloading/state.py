@@ -17,6 +17,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    RSWAManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
@@ -65,6 +66,13 @@ class GroupOffloadConfig(NamedTuple):
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
+
+    @property
+    def frees_running_blocks(self) -> bool:
+        """Whether blocks of a running request can be freed and reused."""
+        return self.sliding_window_size_in_chunks is not None or issubclass(
+            self.manager_cls, RSWAManager
+        )
 
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks

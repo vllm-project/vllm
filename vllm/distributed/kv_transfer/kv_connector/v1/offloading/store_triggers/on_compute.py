@@ -317,7 +317,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
             next_idxs[config_group_idx] = max(next_idxs[config_group_idx], num_chunks)
 
-        # Non-sliding-window blocks are watched only once the request finishes.
+        # Blocks that a running request cannot free are watched only once it
+        # finishes.
         add_store_job(
             self._config,
             self._events_tracker,
