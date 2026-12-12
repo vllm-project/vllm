@@ -116,3 +116,64 @@ def _timeout_worker(rank: int, world_size: int, port: int):
 
 def test_cpu_all_reduce_timeout():
     mp.spawn(_timeout_worker, args=(2, get_open_port()), nprocs=2, join=True)
+
+
+def _shm_worker(rank: int, ws: int, port: int, mode: str):
+    import contextlib
+    import random
+    from unittest.mock import patch
+
+    from vllm.distributed.device_communicators import shm_cpu_all_reduce as shm_mod
+    from vllm.distributed.utils import stateless_destroy_torch_distributed_process_group
+
+    pg = stateless_init_torch_distributed_process_group(
+        "127.0.0.1", port, rank, ws, backend="gloo"
+    )
+    if mode == "cross_node":
+        fail = patch.object(shm_mod, "_open_shm", side_effect=FileNotFoundError)
+        with fail if rank == 1 else contextlib.nullcontext():
+            t = cpu_all_reduce_(_make_input(rank, ws, 0), pg)
+        assert shm_mod._SHM_CACHE[id(pg)] is None
+        assert torch.equal(t, sum(_make_input(r, ws, 0) for r in range(ws)))
+    elif mode == "timeout":
+        cpu_all_reduce_(_make_input(rank, ws, 0), pg, timeout=timedelta(seconds=5))
+        assert shm_mod._SHM_CACHE[id(pg)] is not None
+        if rank == 0:
+            t0 = time.monotonic()
+            with pytest.raises(RuntimeError, match="Timed out"):
+                cpu_all_reduce_(_make_input(0, ws, 1), pg, timeout=timedelta(seconds=1))
+            assert time.monotonic() - t0 < 3
+        else:
+            time.sleep(2.5)
+    else:
+        rng = random.Random(rank)
+        for s in range(64):
+            dt = (torch.int32, torch.int64, torch.float32, torch.float64)[s % 4]
+            gs = [torch.Generator().manual_seed(s * 17 + r) for r in range(ws)]
+            xs = [
+                torch.randn(6, 8, dtype=dt, generator=g)
+                if dt.is_floating_point
+                else torch.randint(-1000, 1000, (6, 8), dtype=dt, generator=g)
+                for g in gs
+            ]
+            if rng.random() < 0.15:
+                time.sleep(rng.random() * 0.001)
+            got = xs[rank].clone()
+            assert cpu_all_reduce_(got, pg) is got
+            torch.testing.assert_close(got, torch.stack(xs).sum(0, dtype=dt))
+        assert shm_mod._SHM_CACHE[id(pg)] is not None
+        assert cpu_all_reduce_(torch.empty(0, dtype=torch.int32), pg).numel() == 0
+        for fb in (
+            torch.ones(2048, dtype=torch.int32),
+            torch.ones(8, dtype=torch.bfloat16),
+        ):
+            assert not shm_mod.shm_cpu_all_reduce_(fb, pg)
+            assert torch.all(cpu_all_reduce_(fb, pg) == ws)
+        assert torch.all(cpu_all_reduce_(torch.ones(8, dtype=torch.int32), pg) == ws)
+    stateless_destroy_torch_distributed_process_group(pg)
+    assert id(pg) not in shm_mod._SHM_CACHE
+
+
+@pytest.mark.parametrize("mode,ws", [("stress", 4), ("cross_node", 3), ("timeout", 2)])
+def test_shm_cpu_all_reduce(mode: str, ws: int):
+    mp.spawn(_shm_worker, args=(ws, get_open_port(), mode), nprocs=ws, join=True)
