@@ -73,8 +73,23 @@ Caveats to keep in mind when interpreting them:
 - `save_outcomes_total` classifies eager-mode boundary hand-off stores;
   lazy-mode stores are not classified.
 - `used_blocks` counts blocks pinned by in-flight transfers or cache hits;
-  warm cached blocks that are evictable are not counted. Use the
-  `capacity_blocks` label of `simple_kv_offload_info` as the denominator.
+  warm cached blocks that are evictable are not counted. For warm occupancy,
+  use `cpu_cache_resident_blocks` / `cpu_cache_usable_blocks` (null block
+  excluded from usable), or the derived `cpu_cache_resident_perc`. The
+  `_perc` suffix mirrors OffloadingConnector naming rather than Prometheus
+  `_ratio`.
+- `block_lifetime_seconds`, `block_idle_before_evict_seconds`,
+  `block_time_to_first_demand_seconds`, and `block_evictions` cover hashed
+  blocks only and mirror OffloadingConnector CPU chunk lifecycle metrics.
+  `ever_used` means a CPU->GPU load admitted the block; temporary lookup
+  pins do not count. Prefix-cache resets clear residency without recording
+  lifetime or eviction observations. There is no `retained_perc` analog
+  (SimpleCPU has no retain-lease API).
+- The `cpu_cache_*` names are kept for parity with OffloadingConnector and
+  refer to the offload pool of whichever backend is configured. With the
+  default `kv_offload_backend="cpu"` they describe CPU memory; with
+  `kv_offload_backend="disk"` they count disk slots. Check the `backend`
+  label of `simple_kv_offload_info` to tell which.
 - Counters and gauges are quantized to engine steps. They are reported by the
   scheduler process and reflect engine-wide logical block counts, not values
   pooled from individual tensor-parallel workers.
