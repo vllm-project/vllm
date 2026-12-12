@@ -71,7 +71,7 @@ class ECFileIOExecutor:
         if n_read_threads <= 0 or n_write_threads <= 0:
             raise ValueError("filesystem I/O thread counts must be positive")
 
-        self._pool = DualQueueThreadPool(
+        self._pool: DualQueueThreadPool[int] = DualQueueThreadPool(
             n_read_threads=n_read_threads,
             n_write_threads=n_write_threads,
             thread_name_prefix="vllm_ec_fs",

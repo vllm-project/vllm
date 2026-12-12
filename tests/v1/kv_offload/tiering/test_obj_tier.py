@@ -874,6 +874,44 @@ class TestMockObjTierFailures:
         assert release_xfer.call_count == 2
 
 
+class TestMockObjTierStorePacing:
+    _END_STEP = ScheduleEndContext(
+        new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+    )
+
+    def test_store_pacing_with_backpressure_raises_at_construction(self):
+        with pytest.raises(ValueError, match="store_pacing and backpressure"):
+            _make_tier(store_pacing=True, backpressure_detector=MagicMock())
+
+    @pytest.mark.parametrize("read", ["load", "lookup"])
+    def test_paced_store_waits_for_a_read_on_the_tier(self, make_tier, read):
+        """A store is held while a load or a RETRY lookup waits on the tier,
+        and goes out at the first step end after the read is answered."""
+        tier, _ = make_tier(num_blocks=8, store_pacing=True)
+        if read == "load":
+            tier.submit_load(make_job(1, [key(9)], [7]))
+        else:
+            assert tier.lookup(key(9), _CTX) is LookupResult.RETRY
+        tier.submit_store(make_job(2, [key(i) for i in range(4)]))
+
+        tier.on_schedule_end(self._END_STEP)
+        assert [r.job_id for r in drain(tier)] == ([1] if read == "load" else [])
+
+        tier.on_schedule_end(self._END_STEP)
+        assert [(r.job_id, r.success) for r in drain(tier)] == [(2, True)]
+
+    def test_slice_failing_at_submit_fails_its_store_once(self, make_tier):
+        """A slice whose transfer fails as it is submitted fails the store, which
+        still reports a single result for all its slices."""
+        tier, agent = make_tier(num_blocks=8, store_pacing=True)
+        agent.make_prepped_xfer = lambda *a, **k: None
+        tier.submit_store(make_job(1, [key(i) for i in range(6)]))
+
+        tier.on_schedule_end(self._END_STEP)
+
+        assert [(r.job_id, r.success) for r in drain(tier)] == [(1, False)]
+
+
 class TestMockObjTierShutdown:
     def test_shutdown_clears_in_flight_transfers(self, make_tier):
         tier, agent = make_tier(num_blocks=4)

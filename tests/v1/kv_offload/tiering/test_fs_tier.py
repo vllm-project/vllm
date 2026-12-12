@@ -56,7 +56,7 @@ from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
-from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool, FinishedJob
 from vllm.v1.kv_offload.tiering.manager import (
     TieringTransferJob,
 )
@@ -619,6 +619,86 @@ def test_shutdown_discards_pending_tasks(fs_tier):
     assert all(not t.is_alive() for t in tier._pool._threads)
 
 
+_END_STEP = ScheduleEndContext(
+    new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+)
+
+
+@pytest.fixture
+def paced_fs_tier(tmp_path):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    tier = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+        store_pacing=True,
+    )
+    yield tier
+    tier.shutdown()
+
+
+def test_store_pacing_with_backpressure_raises_at_construction(tmp_path):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    with pytest.raises(ValueError, match="store_pacing and backpressure"):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            backpressure_detector=MagicMock(),
+            store_pacing=True,
+        )
+
+
+def test_paced_store_reports_one_result_after_its_slices(paced_fs_tier):
+    """A paced store goes out from on_schedule_end() in slices, and reports
+    one result once every key is written."""
+    tier = paced_fs_tier
+    keys = [key(i) for i in range(6)]
+    tier.submit_store(make_job(1, keys))
+    assert drain(tier) == []
+
+    results = []
+    for _ in range(2):
+        tier.on_schedule_end(_END_STEP)
+        results += drain(tier)
+
+    assert [(r.job_id, r.success) for r in results] == [(1, True)]
+    assert all(os.path.exists(tier.file_mapper.get_file_name(k)) for k in keys)
+
+
+@pytest.mark.parametrize("read", ["load", "lookup"])
+def test_paced_store_waits_for_a_read_on_the_tier(paced_fs_tier, read):
+    """A store is held while a load or a RETRY lookup waits on the tier, and
+    goes out at the first step end after the read is answered."""
+    tier = paced_fs_tier
+    if read == "load":
+        tier.submit_load(make_job(1, [key(9)], is_promotion=True))
+    else:
+        assert tier.lookup(key(9), _CTX) is LookupResult.RETRY
+    tier.submit_store(make_job(2, [key(0)]))
+
+    tier.on_schedule_end(_END_STEP)
+    assert [r.job_id for r in drain(tier)] == ([1] if read == "load" else [])
+
+    tier.on_schedule_end(_END_STEP)
+    assert [(r.job_id, r.success) for r in drain(tier)] == [(2, True)]
+
+
+def test_drain_jobs_fails_paced_stores_not_sent_yet(paced_fs_tier):
+    tier = paced_fs_tier
+    tier.submit_store(make_job(1, [key(0)]))
+
+    tier.drain_jobs()
+
+    results = list(tier.get_finished_jobs())
+    assert [(r.job_id, r.success) for r in results] == [(1, False)]
+    assert not os.path.exists(tier.file_mapper.get_file_name(key(0)))
+
+
 @pytest.mark.parametrize("batch_size", [0, 1, 2, 5])
 @pytest.mark.parametrize("use_c_ext", [True, False])
 def test_store_load_data_integrity(fs_tier, monkeypatch, use_c_ext, batch_size):
@@ -800,7 +880,9 @@ def test_store_short_write_names_likely_cause(tmp_path, monkeypatch, use_c_ext):
 
 def test_wait_idle_blocks_until_tasks_complete(monkeypatch):
     """wait_idle must not return while a task is still in flight."""
-    pool = DualQueueThreadPool(n_read_threads=1, n_write_threads=1)
+    pool: DualQueueThreadPool[int] = DualQueueThreadPool(
+        n_read_threads=1, n_write_threads=1
+    )
     worker_notify_all = MagicMock(wraps=pool._condition.notify_all)
     monkeypatch.setattr(pool._condition, "notify_all", worker_notify_all)
     gate = threading.Event()
@@ -824,11 +906,13 @@ def test_wait_idle_blocks_until_tasks_complete(monkeypatch):
 def test_finished_at_is_each_jobs_last_task():
     """Each job is stamped when its own last task finishes, not its first
     task and not another job's."""
-    pool = DualQueueThreadPool(n_read_threads=0, n_write_threads=2)
+    pool: DualQueueThreadPool[int] = DualQueueThreadPool(
+        n_read_threads=0, n_write_threads=2
+    )
     gate = threading.Event()
     pool.enqueue_store(job_id=1, n_tasks=2, tasks=[lambda: None, gate.wait])
     pool.enqueue_store(job_id=2, n_tasks=1, tasks=[lambda: None])
-    finished = {}
+    finished: dict[int, FinishedJob[int]] = {}
     try:
         deadline = time.monotonic() + 5.0
         while 2 not in finished and time.monotonic() < deadline:
