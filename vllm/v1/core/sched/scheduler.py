@@ -475,6 +475,20 @@ class Scheduler(SchedulerInterface):
             for group in kv_cache_config.kv_cache_groups
             if isinstance(group.manager_config.params, MambaManager.Params)
         ]
+        mamba_block_sizes = [
+            group.block_size
+            for group in kv_cache_config.kv_cache_groups
+            if isinstance(group.manager_config.params, MambaManager.Params)
+        ]
+        # Mamba state slots are indexed in Mamba-group block units.
+        # `cache_config.block_size` is the minimum over prefix-cacheable groups,
+        # so a smaller drafter group (e.g. DFlash sliding window = 64) can pull
+        # it below the Mamba block size (#68779).
+        self.mamba_block_size = (
+            lcm(*mamba_block_sizes)
+            if mamba_block_sizes
+            else (self.cache_config.mamba_block_size or self.cache_config.block_size)
+        )
         self.mamba_has_prefill_checkpoint_blocks = bool(mamba_params) and all(
             p.num_prefill_checkpoint_blocks > 0 for p in mamba_params
         )
@@ -624,7 +638,12 @@ class Scheduler(SchedulerInterface):
         if start >= prefill_end:
             return num_new_tokens
 
-        block_size = self.cache_config.block_size
+        block_size = getattr(
+            self,
+            "mamba_block_size",
+            getattr(self.cache_config, "mamba_block_size", None)
+            or self.cache_config.block_size,
+        )
         ckpt_block_size = (
             self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
         )
