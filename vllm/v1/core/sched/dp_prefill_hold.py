@@ -588,8 +588,14 @@ class PrefillHold:
         num_prefill_tokens = sched.prefill_estimator.num_prefill_tokens
         # Free KV blocks if the last release stopped for lack of them.
         free = (
-            sched.kv_cache_manager.block_pool.get_num_free_blocks()
-            - sched._inflight_prefill_reserved_blocks()
+            [
+                pool.get_num_free_blocks() - reserved
+                for pool, reserved in zip(
+                    sched.kv_cache_manager.coordinator.block_pools,
+                    sched._inflight_prefill_reserved_blocks(),
+                    strict=True,
+                )
+            ]
             if sched.prefill_kv_stopped
             else None
         )
@@ -604,8 +610,9 @@ class PrefillHold:
                 return
             remaining = num_prefill_tokens(req)
             if free is not None:
-                free -= self._num_blocks_to_admit(req, req.num_tokens - remaining)
-                if free < 0:
+                needed = self._num_blocks_to_admit(req, req.num_tokens - remaining)
+                free = [f - n for f, n in zip(free, needed)]
+                if min(free) < 0:
                     return
             # Full prefix hits leave 1 token, which the scheduler never defers.
             if remaining > 1:
@@ -629,13 +636,15 @@ class PrefillHold:
         )
         return filter(sched._can_start_waiting, head)
 
-    def _num_blocks_to_admit(self, request: "Request", cached_tokens: int) -> int:
-        """Roughly the KV blocks a waiting request needs to be admitted: those
-        of its full sequence it lacks, less its prefix hit's share."""
+    def _num_blocks_to_admit(self, request: "Request", cached_tokens: int) -> list[int]:
+        """Roughly the KV blocks a waiting request needs to be admitted, per
+        device pool: those of its full sequence it lacks, less its prefix hit's
+        share."""
         blocks = self._scheduler._request_remaining_blocks(request)
         if request.num_computed_tokens or not cached_tokens:
             return blocks
-        return blocks - blocks * cached_tokens // max(request.num_tokens, 1)
+        num_tokens = max(request.num_tokens, 1)
+        return [b - b * cached_tokens // num_tokens for b in blocks]
 
     def on_dp_sync(self, rows: Sequence[Sequence[float]], idle: bool) -> None:
         """Apply all ranks' rows from a DP state sync, resetting if all idle."""
