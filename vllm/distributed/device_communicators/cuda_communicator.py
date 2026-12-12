@@ -452,15 +452,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return out
         if (
             envs.VLLM_BATCH_INVARIANT
-            and current_platform.is_rocm()
+            and current_platform.is_cuda_alike()
             and input_.is_floating_point()
         ):
-            # Integer sums are exact in any order and stay on RCCL.
+            # Integer sums are exact in any order and stay on NCCL/RCCL.
             from vllm.model_executor.determinism.batch_invariant import (
                 all_reduce_batch_invariant,
             )
 
-            return all_reduce_batch_invariant(input_, self.device_group)
+            return all_reduce_batch_invariant(
+                input_,
+                self.device_group,
+                pynccl_comm=self.pynccl_comm if current_platform.is_cuda() else None,
+            )
         symm_mem_comm = self.symm_mem_comm
         if symm_mem_comm is not None and symm_mem_comm.should_use_symm_mem(input_):
             out = symm_mem_comm.all_reduce(input_)
