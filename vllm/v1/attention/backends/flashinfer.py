@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with FlashInfer."""
 
+import contextlib
 import inspect
 from dataclasses import dataclass, fields
 from enum import Enum
@@ -54,6 +55,7 @@ from vllm.utils.flashinfer import (
     can_use_trtllm_attention,
     flashinfer_xqa_batch_decode_with_kv_cache,
     force_use_trtllm_attention,
+    has_flashinfer_batch_invariant_attention,
     pin_host_range_buf,
     supports_trtllm_attention,
     use_trtllm_attention,
@@ -805,6 +807,24 @@ class FlashInferBackend(AttentionBackend):
         return True
 
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        # FlashInfer's batch-invariant attention (`batch_invariant=True` on the
+        # wrappers) is causal, non-causal, or causal with mm-prefix ranges, but
+        # not mixed per token; supports_combination has its per-layer limits.
+        if not has_flashinfer_batch_invariant_attention():
+            return False
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None or vllm_config.model_config is None:
+            return True
+        return (
+            vllm_config.parallel_config.decode_context_parallel_size == 1
+            and vllm_config.diffusion_config is None
+            and not getattr(
+                vllm_config.model_config.hf_text_config, "attn_logit_softcapping", None
+            )
+        )
+
+    @classmethod
     def supports_mm_prefix(cls) -> bool:
         return _native_mm_prefix(get_current_vllm_config_or_none())
 
@@ -853,6 +873,17 @@ class FlashInferBackend(AttentionBackend):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
+        if envs.VLLM_BATCH_INVARIANT and (
+            dtype != torch.bfloat16
+            or kv_cache_dtype not in (None, "auto", "bfloat16")
+            or head_size not in (64, 128, 256)
+            or has_sink
+        ):
+            return (
+                "FlashInfer's batch-invariant attention serves bf16 models with an "
+                "unquantized KV cache, head_size 64, 128 or 256 and no attention "
+                "sinks"
+            )
         if (
             kv_cache_dtype is not None
             and kv_cache_dtype.startswith("nvfp4")
@@ -927,6 +958,23 @@ class CakeBackend(FlashInferBackend):
     @staticmethod
     def get_name() -> str:
         return "CAKE"
+
+
+@dataclass(slots=True)
+class _BatchInvariantPrefillSlots:
+    """A batch-invariant prefill wrapper with a fixed number of request slots,
+    and the host page table it is replanned from. Unused slots are empty."""
+
+    wrapper: BatchPrefillWithPagedKVCacheWrapper
+    qo_indptr: np.ndarray
+    kv_indptr: np.ndarray
+    last_page_len: np.ndarray
+    seq_lens: np.ndarray
+    qo_indptr_cpu: torch.Tensor
+    kv_indptr_cpu: torch.Tensor
+    last_page_len_cpu: torch.Tensor
+    seq_lens_cpu: torch.Tensor
+    planned: bool = False
 
 
 @dataclass(slots=True)
@@ -1091,6 +1139,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # GPU asynchronously, so it must not run again before that copy has.
         self._plan_copied = torch.cuda.Event(blocking=True)
 
+        self.batch_invariant = (
+            envs.VLLM_BATCH_INVARIANT and has_flashinfer_batch_invariant_attention()
+        )
         if envs.VLLM_BATCH_INVARIANT:
             self.decode_fixed_split_size = 2048
             self.prefill_fixed_split_size = 4096
@@ -1121,6 +1172,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self.enable_cuda_graph = (
             self.compilation_config.cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         )
+        # Batch-invariant prefill wrappers by request-slot count and mask mode:
+        # a wrapper keeps the mode of its first plan.
+        self._batch_invariant_prefill_slots: dict[
+            tuple[int, bool], _BatchInvariantPrefillSlots
+        ] = {}
         if self.enable_cuda_graph:
             # For full cudagraph capture, one `decode_wrapper` for each batch
             # size and query length is needed for FlashInfer.
@@ -1302,6 +1358,19 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         if self.use_trtllm_dcp_prefill:
             logger.info_once("Using the trtllm-gen context kernel for DCP prefill.")
         self.has_sinks = self.global_hyperparameters.has_sinks
+        if self.batch_invariant:
+            from flashinfer.batch_invariant import fingerprint
+
+            # A trainer on the same FlashInfer release whose fingerprint matches
+            # computes the same bits.
+            logger.info_once(
+                "Batch invariance: FlashInfer batch-invariant attention, "
+                "head_size=%d, fingerprint=%s",
+                self.head_dim,
+                fingerprint(
+                    "BatchDecodeWithPagedKVCacheWrapper", head_dim=self.head_dim
+                ),
+            )
         if self.has_sinks and (self.nvfp4_fa2 or not FlashInferBackend.supports_sink()):
             raise NotImplementedError(
                 "FlashInfer backend currently does not support attention "
@@ -1702,12 +1771,20 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                             self._get_workspace_buffer(),
                             get_flashinfer_layout_string(self.kv_cache_layout),
                             backend="auto",
+                            batch_invariant=self.batch_invariant,
                         )
                     )
             return self._noncausal_prefill_wrapper
 
         if self._prefill_wrapper is None:
-            if self.use_dcp:
+            if self.batch_invariant:
+                self._prefill_wrapper = BatchPrefillWithPagedKVCacheWrapper(
+                    self._get_workspace_buffer(),
+                    get_flashinfer_layout_string(self.kv_cache_layout),
+                    backend="auto",
+                    batch_invariant=True,
+                )
+            elif self.use_dcp:
                 self._prefill_wrapper = BatchDCPPrefillWrapper(
                     kv_layout=get_flashinfer_layout_string(self.kv_cache_layout),
                     workspace_buffer=self._get_workspace_buffer(),
@@ -1760,6 +1837,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 head_dim_qk=self.head_dim,
                 head_dim_vo=self.head_dim,
                 **({"v_sf_swizzled": True} if self.nvfp4_trtllm else {}),
+                # A token outside every range gets the causal wrappers' bits.
+                **({"batch_invariant": True} if self.batch_invariant else {}),
             )
         return self._mm_prefill_wrapper
 
@@ -1803,6 +1882,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 # gpus.
                 use_tensor_cores=True,
                 backend=backend,
+                batch_invariant=self.batch_invariant,
             )
 
             # save the decode wrapper
@@ -1926,6 +2006,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             num_prefills = num_reqs
             num_decode_tokens = 0
             num_prefill_tokens = num_actual_tokens
+        if self.batch_invariant and num_prefills > 0:
+            # Prefill and decode compute the same bits, and one replan serves
+            # the step: the decodes of a mixed batch run as one-token prefills.
+            num_decodes, num_prefills = 0, num_reqs
+            num_decode_tokens, num_prefill_tokens = 0, num_actual_tokens
 
         page_size = self.page_size
         max_seq_len = common_attn_metadata.max_seq_len
@@ -2103,6 +2188,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 qo_indptr_cpu[prefill_start:] - qo_indptr_cpu[prefill_start]
             )
             assert qo_indptr_prefill_cpu.shape[0] == num_prefills + 1
+            # The mm-prefix plan takes the requests without slot padding.
+            qo_indptr_requests_cpu = qo_indptr_prefill_cpu
 
             if prefill_use_trtllm:
                 # TRTLLM prefill has no cross-rank combine for DCP-sharded KV;
@@ -2219,6 +2306,21 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 )
                 if PIN_MEMORY:
                     kv_lens_prefill_cpu = kv_lens_prefill_cpu.pin_memory()
+                slots = None
+                if self.batch_invariant:
+                    slots = self._batch_invariant_prefill_slots_for(
+                        qo_indptr_prefill_cpu,
+                        paged_kv_indptr_prefill_cpu,
+                        paged_kv_last_page_len_prefill_cpu,
+                        kv_lens_prefill_cpu,
+                        bool(attn_metadata.causal),
+                    )
+                if slots is not None:
+                    prefill_wrapper = slots.wrapper
+                    qo_indptr_prefill_cpu = slots.qo_indptr_cpu
+                    paged_kv_indptr_prefill_cpu = slots.kv_indptr_cpu
+                    paged_kv_last_page_len_prefill_cpu = slots.last_page_len_cpu
+                    kv_lens_prefill_cpu = slots.seq_lens_cpu
                 if self.use_dcp:
                     assert isinstance(prefill_wrapper, BatchDCPPrefillWrapper)
                     prefill_wrapper.plan(
@@ -2253,26 +2355,35 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     o_dtype = (
                         FP8_DTYPE if self.nvfp4_trtllm else self.model_config.dtype
                     )
-                    prefill_wrapper.plan(
-                        qo_indptr=qo_indptr_prefill_cpu,
-                        paged_kv_indptr=paged_kv_indptr_prefill_cpu,
-                        paged_kv_indices=paged_kv_indices,
-                        paged_kv_last_page_len=paged_kv_last_page_len_prefill_cpu,
-                        seq_lens=kv_lens_prefill_cpu,
-                        num_qo_heads=self.num_qo_heads,
-                        num_kv_heads=self.num_kv_heads,
-                        head_dim_qk=self.head_dim,
-                        page_size=self.page_size,
-                        causal=attn_metadata.causal,
-                        sm_scale=self.sm_scale,
-                        window_left=self.window_left,
-                        logits_soft_cap=self.logits_soft_cap,
-                        q_data_type=self.q_data_type_prefill,
-                        kv_data_type=self.kv_cache_dtype,
-                        o_data_type=o_dtype,
-                        fixed_split_size=self.prefill_fixed_split_size,
-                        disable_split_kv=self.disable_split_kv,
-                    )
+                    # A fixed-slot wrapper reads its page-index bounds back at
+                    # its first plan only.
+                    with (
+                        gpu_sync_allowed()
+                        if slots is not None and not slots.planned
+                        else contextlib.nullcontext()
+                    ):
+                        prefill_wrapper.plan(
+                            qo_indptr=qo_indptr_prefill_cpu,
+                            paged_kv_indptr=paged_kv_indptr_prefill_cpu,
+                            paged_kv_indices=paged_kv_indices,
+                            paged_kv_last_page_len=paged_kv_last_page_len_prefill_cpu,
+                            seq_lens=kv_lens_prefill_cpu,
+                            num_qo_heads=self.num_qo_heads,
+                            num_kv_heads=self.num_kv_heads,
+                            head_dim_qk=self.head_dim,
+                            page_size=self.page_size,
+                            causal=attn_metadata.causal,
+                            sm_scale=self.sm_scale,
+                            window_left=self.window_left,
+                            logits_soft_cap=self.logits_soft_cap,
+                            q_data_type=self.q_data_type_prefill,
+                            kv_data_type=self.kv_cache_dtype,
+                            o_data_type=o_dtype,
+                            fixed_split_size=self.prefill_fixed_split_size,
+                            disable_split_kv=self.disable_split_kv,
+                        )
+                    if slots is not None:
+                        slots.planned = True
                 attn_metadata.prefill = FIPrefill(wrapper=prefill_wrapper)
 
             if use_mm_prefix:
@@ -2290,7 +2401,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     prefill_start:num_reqs
                 ]
                 if PIN_MEMORY:
-                    qo_indptr_prefill_cpu = qo_indptr_prefill_cpu.pin_memory()
+                    qo_indptr_requests_cpu = qo_indptr_requests_cpu.pin_memory()
                     mm_kv_indptr_cpu = mm_kv_indptr_cpu.pin_memory()
                     mm_last_page_len_cpu = mm_last_page_len_cpu.pin_memory()
                 attn_metadata.mm_wrapper = self._get_mm_prefill_wrapper()
@@ -2300,7 +2411,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 # seq_lens.
                 with gpu_sync_allowed():
                     attn_metadata.mm_wrapper.plan(
-                        qo_indptr=qo_indptr_prefill_cpu,
+                        qo_indptr=qo_indptr_requests_cpu,
                         paged_kv_indptr=mm_kv_indptr_cpu,
                         paged_kv_indices=paged_kv_indices,
                         paged_kv_last_page_len=mm_last_page_len_cpu,
@@ -2430,6 +2541,66 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         if needs_paged_kv_indices:
             self._plan_copied.record()
         return attn_metadata
+
+    def _batch_invariant_prefill_slots_for(
+        self,
+        qo_indptr_cpu: torch.Tensor,
+        paged_kv_indptr_cpu: torch.Tensor,
+        paged_kv_last_page_len_cpu: torch.Tensor,
+        kv_lens_cpu: torch.Tensor,
+        causal: bool,
+    ) -> _BatchInvariantPrefillSlots | None:
+        """The batch-invariant prefill wrapper for a batch, with the page table
+        to plan it with. A wrapper has a fixed number of request slots and a
+        row capacity, and is replanned every step without an eager plan's host
+        cost and device readback: one per power-of-two slot count and mask
+        mode, each with room for max_num_batched_tokens rows, the slots past
+        the batch left empty. None for a batch that fits no such wrapper."""
+        num_prefills = len(paged_kv_last_page_len_cpu)
+        if (
+            int(qo_indptr_cpu[-1]) > self.max_num_batched_tokens
+            or int(paged_kv_indptr_cpu[-1]) > self.paged_kv_indices.numel()
+        ):
+            return None
+        num_slots = 1 << (num_prefills - 1).bit_length()
+        slots = self._batch_invariant_prefill_slots.get((num_slots, causal))
+        if slots is None:
+            # Pinned, so plan()'s non-blocking copies to the GPU stay async.
+            host = [
+                torch.zeros(size, dtype=torch.int32, pin_memory=PIN_MEMORY)
+                for size in (num_slots + 1, num_slots + 1, num_slots, num_slots)
+            ]
+
+            def device_buffer(size: int) -> torch.Tensor:
+                return torch.zeros(size, dtype=torch.int32, device=self.device)
+
+            wrapper = BatchPrefillWithPagedKVCacheWrapper(
+                self._get_workspace_buffer(),
+                get_flashinfer_layout_string(self.kv_cache_layout),
+                use_cuda_graph=True,
+                qo_indptr_buf=device_buffer(num_slots + 1),
+                paged_kv_indptr_buf=device_buffer(num_slots + 1),
+                # The builder's page indices are the wrapper's: no copy.
+                paged_kv_indices_buf=self.paged_kv_indices,
+                paged_kv_last_page_len_buf=device_buffer(num_slots),
+                backend="auto",
+                max_total_num_rows=self.max_num_batched_tokens,
+                batch_invariant=True,
+            )
+            slots = _BatchInvariantPrefillSlots(
+                wrapper, *(buffer.numpy() for buffer in host), *host
+            )
+            self._batch_invariant_prefill_slots[num_slots, causal] = slots
+        # The slots past the batch have no rows and no pages.
+        slots.qo_indptr[: num_prefills + 1] = qo_indptr_cpu.numpy()
+        slots.qo_indptr[num_prefills + 1 :] = slots.qo_indptr[num_prefills]
+        slots.kv_indptr[: num_prefills + 1] = paged_kv_indptr_cpu.numpy()
+        slots.kv_indptr[num_prefills + 1 :] = slots.kv_indptr[num_prefills]
+        slots.last_page_len[:num_prefills] = paged_kv_last_page_len_cpu.numpy()
+        slots.last_page_len[num_prefills:] = 0
+        slots.seq_lens[:num_prefills] = kv_lens_cpu.numpy()
+        slots.seq_lens[num_prefills:] = 0
+        return slots
 
     def update_draft_decode_metadata(self, _metadata: FlashInferMetadata) -> None:
         pass
@@ -2859,18 +3030,25 @@ class FlashInferImpl(AttentionImpl):
                 mm_out = output[num_decode_tokens:]
                 if output.dtype == FP8_DTYPE:
                     mm_out = torch.empty_like(prefill_query, dtype=layer.dtype)
-                mm_wrapper.run(
-                    prefill_query.to(layer.dtype) if fp8_query else prefill_query,
-                    mm_kv_cache,
-                    attn_metadata.mm_prefill_ranges,
-                    causal_window_left=self.window_left,
-                    range_window_left=clamp_sw,
-                    q_scale=layer._q_scale_float if fp8_query else 1.0,
-                    k_scale=layer._k_scale_float,
-                    v_scale=layer._v_scale_float,
-                    out=mm_out,
-                    kv_cache_sf=mm_kv_cache_sf,
-                )
+                # The batch-invariant ranges class reads the ranges back to
+                # place its work, once per step: the layers share the result.
+                with (
+                    gpu_sync_allowed()
+                    if envs.VLLM_BATCH_INVARIANT
+                    else contextlib.nullcontext()
+                ):
+                    mm_wrapper.run(
+                        prefill_query.to(layer.dtype) if fp8_query else prefill_query,
+                        mm_kv_cache,
+                        attn_metadata.mm_prefill_ranges,
+                        causal_window_left=self.window_left,
+                        range_window_left=clamp_sw,
+                        q_scale=layer._q_scale_float if fp8_query else 1.0,
+                        k_scale=layer._k_scale_float,
+                        v_scale=layer._v_scale_float,
+                        out=mm_out,
+                        kv_cache_sf=mm_kv_cache_sf,
+                    )
                 if output.dtype == FP8_DTYPE:
                     custom_ops.scaled_fp8_quant(
                         mm_out.view(num_prefill_tokens, -1),
