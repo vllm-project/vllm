@@ -1440,6 +1440,19 @@ class FlexAttentionImpl(AttentionImpl):
         return output
 
 
+def _get_max_shared_memory() -> int | None:
+    if not torch.cuda.is_available():
+        return None
+    device_props = torch.cuda.get_device_properties()
+    # ROCm doesn't expose shared_memory_per_block_optin attribute
+    # AMD GPUs typically have 64KB LDS (Local Data Share) per workgroup
+    if hasattr(device_props, "shared_memory_per_block_optin"):
+        return device_props.shared_memory_per_block_optin
+    if current_platform.is_rocm():
+        return 65536
+    raise RuntimeError("Unable to determine shared memory size on this hardware.")
+
+
 def get_kernel_options(
     query, block_m, block_n, use_direct_build: bool
 ) -> dict[str, int | bool]:
@@ -1462,43 +1475,34 @@ def get_kernel_options(
             return block_size
         return candidate
 
+    preferred_block = 32 if query.dtype == torch.float32 else 64
+    block_lower_bound = 16
+    floor_m = min(block_lower_bound, block_m) if block_m > 0 else block_lower_bound
+    floor_n = min(block_lower_bound, block_n) if block_n > 0 else block_lower_bound
+    max_shared_memory = _get_max_shared_memory()
+    low_smem = max_shared_memory is not None and max_shared_memory < 144 * 1024
+
     if use_direct_build:
-        kernel_options["BLOCK_M"] = block_m
+        block_m_candidate = block_m
+        head_dim = query.shape[-1] if query.ndim == 4 else 0
+        if low_smem and (head_dim > 128 or query.dtype == torch.float32):
+            block_m_candidate = ensure_divisible(preferred_block, block_m)
+            block_m_candidate = max(block_m_candidate, floor_m)
+        kernel_options["BLOCK_M"] = block_m_candidate
         kernel_options["BLOCK_N"] = math.gcd(block_n, _MAX_DIRECT_BUILD_BLOCK_N)
         return kernel_options
-    else:
-        preferred_block = 32 if query.dtype == torch.float32 else 64
-        block_lower_bound = 16
 
-        block_m_candidate = ensure_divisible(preferred_block, block_m)
-        block_n_candidate = ensure_divisible(preferred_block, block_n)
+    block_m_candidate = ensure_divisible(preferred_block, block_m)
+    block_n_candidate = ensure_divisible(preferred_block, block_n)
 
-        if torch.cuda.is_available():
-            device_props = torch.cuda.get_device_properties()
-            # ROCm doesn't expose shared_memory_per_block_optin attribute
-            # AMD GPUs typically have 64KB LDS (Local Data Share) per workgroup
-            if hasattr(device_props, "shared_memory_per_block_optin"):
-                max_shared_memory = device_props.shared_memory_per_block_optin
-            elif current_platform.is_rocm():
-                # ROCm fallback: use 64KB
-                max_shared_memory = 65536
-            else:
-                raise RuntimeError(
-                    "Unable to determine shared memory size on this hardware."
-                )
+    if low_smem:
+        block_m_candidate = ensure_divisible(max(1, block_m_candidate // 2), block_m)
+        block_n_candidate = ensure_divisible(max(1, block_n_candidate // 2), block_n)
 
-            if max_shared_memory < 144 * 1024:
-                block_m_candidate = ensure_divisible(
-                    max(1, block_m_candidate // 2), block_m
-                )
-                block_n_candidate = ensure_divisible(
-                    max(1, block_n_candidate // 2), block_n
-                )
+    block_m_candidate = max(block_m_candidate, floor_m)
+    block_n_candidate = max(block_n_candidate, floor_n)
 
-        block_m_candidate = max(block_m_candidate, block_lower_bound)
-        block_n_candidate = max(block_n_candidate, block_lower_bound)
-
-        kernel_options["BLOCK_M"] = block_m_candidate
-        kernel_options["BLOCK_N"] = block_n_candidate
+    kernel_options["BLOCK_M"] = block_m_candidate
+    kernel_options["BLOCK_N"] = block_n_candidate
 
     return kernel_options
