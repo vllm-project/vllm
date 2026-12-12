@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
 use serde::Serialize;
 
 use crate::state::AppState;
+use crate::utils::Json;
 
 #[derive(Serialize)]
 pub(crate) struct VersionResponse {

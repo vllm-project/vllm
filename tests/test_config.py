@@ -54,7 +54,7 @@ from vllm.config.mamba import MambaBackendEnum
 from vllm.config.profiler import ProfilerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
-from vllm.config.utils import get_field, hash_config
+from vllm.config.utils import get_field, hash_config, is_runtime_default
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -270,7 +270,8 @@ def test_triton_replayssm_spec_decode_validates_config(
     ),
     [
         (0, MambaBackendEnum.TRITON, False, 32, 1.0, None),
-        (2, MambaBackendEnum.TRITON, False, 16, 1.0, "speculative decoding"),
+        (3, MambaBackendEnum.TRITON, False, 16, 1.0, None),
+        (8, MambaBackendEnum.TRITON, False, 16, 1.0, "at most 8 tokens"),
         (0, MambaBackendEnum.FLASHINFER, False, 16, 1.0, "--mamba-backend triton"),
         (0, MambaBackendEnum.TRITON, True, 16, 1.0, "stochastic-rounding"),
         (0, MambaBackendEnum.TRITON, False, 64, 1.0, "--replayssm-buffer-len <= 32"),
@@ -279,6 +280,7 @@ def test_triton_replayssm_spec_decode_validates_config(
     ids=[
         "stp",
         "spec",
+        "spec-window",
         "flashinfer",
         "stochastic-rounding",
         "long-buffer",
@@ -1450,7 +1452,7 @@ def test_breakable_cudagraph_resolution_is_per_config(monkeypatch):
         qwen25_vl = _breakable_resolution_stub("Qwen2_5_VLForConditionalGeneration")
         assert VllmConfig._maybe_enable_breakable_cudagraph(qwen25_vl) is False
         assert qwen25_vl.compilation_config.use_breakable_cudagraph is False
-        assert qwen25_vl.compilation_config.mode is None
+        assert is_runtime_default(qwen25_vl.compilation_config.mode)
     finally:
         default_breakable_cudagraph_architectures.cache_clear()
 
@@ -4904,8 +4906,8 @@ def test_enable_custom_op_by_default_is_idempotent(
     assert config.custom_ops == expected
 
 
-def test_vllm_config_defaults_are_none():
-    """Verify that optimization-level defaults are None when not set by user."""
+def test_vllm_config_defaults_are_unset():
+    """Verify that optimization-level defaults are unset when not set by user."""
     # Test all optimization levels to ensure defaults work correctly
     for opt_level in OptimizationLevel:
         config = object.__new__(VllmConfig)
@@ -4919,14 +4921,16 @@ def test_vllm_config_defaults_are_none():
         compilation_defaults = default_config["compilation_config"]
         assert isinstance(compilation_defaults, dict)
 
-        # Verify that all pass_config values are None before defaults are applied
+        # Verify that all pass_config values are unset before defaults are applied
         for pass_k in compilation_defaults["pass_config"]:
-            assert getattr(config.compilation_config.pass_config, pass_k) is None
+            assert is_runtime_default(
+                getattr(config.compilation_config.pass_config, pass_k)
+            )
 
-        # Verify that other config values are None before defaults are applied
+        # Verify that other config values are unset before defaults are applied
         for k in compilation_defaults:
             if k != "pass_config":
-                assert getattr(config.compilation_config, k) is None
+                assert is_runtime_default(getattr(config.compilation_config, k))
 
 
 def test_validate_mamba_align_subblock_prefill():
@@ -6390,6 +6394,86 @@ def test_hybrid_layer_counts_sparse_attention_as_attention(
             )
             == len(layer_types) - expected_attention
         )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_mamba_ssm_cache_dtype_rejected_by_flashinfer_prefill(monkeypatch, ssm_dtype):
+    """FlashInfer prefill writes the SSM state itself, without the scales, so
+    8-bit state fails config validation even with FlashInfer ReplaySSM decode."""
+    from vllm.config.mamba import MambaConfig
+    from vllm.platforms import current_platform
+
+    # FlashInfer prefill is gated to the SM100 family.
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability_family",
+        lambda family, *args, **kwargs: family == 100,
+    )
+    with pytest.raises(ValueError, match="flashinfer Mamba prefill backend"):
+        VllmConfig(
+            cache_config=CacheConfig(
+                use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype
+            ),
+            mamba_config=MambaConfig(
+                backend=MambaBackendEnum.FLASHINFER,
+                prefill_backend=MambaBackendEnum.FLASHINFER,
+            ),
+            device_config=DeviceConfig(device="cpu"),
+        )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_mamba_ssm_cache_dtype_allows_stochastic_rounding(monkeypatch, ssm_dtype):
+    from vllm.config.mamba import MambaConfig
+    from vllm.platforms import current_platform
+
+    # The SR platform gate is unrelated; this checks the SSM dtype rule only.
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    config = VllmConfig(
+        cache_config=CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype),
+        mamba_config=MambaConfig(
+            backend=MambaBackendEnum.FLASHINFER, enable_stochastic_rounding=True
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    assert config.mamba_config.enable_stochastic_rounding
+
+
+def test_mamba_ssm_cache_dtype_requires_automatic_ssu_algorithm():
+    from vllm.config.mamba import MambaConfig
+
+    with pytest.raises(ValueError, match="requires the automatic SSU algorithm"):
+        VllmConfig(
+            cache_config=CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype="int8"),
+            mamba_config=MambaConfig(
+                backend=MambaBackendEnum.FLASHINFER, ssu_algorithm="simple"
+            ),
+            device_config=DeviceConfig(device="cpu"),
+        )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_mamba_8bit_ssm_state_rejected_by_non_mamba2_layers(ssm_dtype):
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
+
+    with pytest.raises(ValueError, match="only for Mamba2"):
+        MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+            torch.bfloat16, "auto", ssm_dtype
+        )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_nemotron_h_preserves_explicit_8bit_ssm_cache_dtype(ssm_dtype):
+    from transformers import PreTrainedConfig
+
+    from vllm.model_executor.models.config import NemotronHForCausalLMConfig
+
+    cache = CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype)
+    NemotronHForCausalLMConfig.update_mamba_ssm_cache_dtype(
+        cache_config=cache, hf_config=PreTrainedConfig(mamba_ssm_cache_dtype="float32")
+    )
+    assert cache.mamba_ssm_cache_dtype == ssm_dtype
 
 
 def test_layer_range_with_prefill_context_parallel(monkeypatch):

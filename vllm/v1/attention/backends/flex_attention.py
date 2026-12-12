@@ -1007,8 +1007,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         return next(iter(mask_mods), None)
 
     def _uses_full_cudagraphs(self) -> bool:
-        mode = self.vllm_config.compilation_config.cudagraph_mode
-        return mode is not None and mode.has_full_cudagraphs()
+        return self.vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
 
     def _make_metadata(self, **kwargs: Any) -> FlexAttentionMetadata:
         """Create the metadata `build` returns and builds the block mask of. A

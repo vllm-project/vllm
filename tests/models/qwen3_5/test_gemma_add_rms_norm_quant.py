@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen3.5 Gemma add-RMSNorm + input quant vs the unfused production chain
 (flashinfer gemma norm, then static or per-token scaled_fp8_quant /
-scaled_fp4_quant), plus the unquantized `gemma_add_rms_norm` (pre-SM80
-fallback) vs a naive fp32 reference."""
+scaled_int8_quant / scaled_fp4_quant), plus the unquantized `gemma_add_rms_norm`
+(pre-SM80 fallback) vs a naive fp32 reference."""
 
 import pytest
 import torch
@@ -14,6 +14,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
     kNvfp4Dynamic,
 )
 from vllm.platforms import current_platform
@@ -21,7 +22,7 @@ from vllm.platforms import current_platform
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 
 # Partial and multiple 128-row scale tiles, both sides of the num_warps
-# switches (128 for NVFP4, 384 for FP8); 1 and 7 are decode sizes.
+# switches (128 for NVFP4, 384 for FP8/INT8); 1 and 7 are decode sizes.
 NUM_TOKENS = [1, 7, 128, 129, 384, 385]
 
 
@@ -54,14 +55,10 @@ def _swizzled_sf_rows(sf: torch.Tensor, m: int, h: int) -> torch.Tensor:
 # 5120: a production hidden size; 2112: not a power of 2 (33 64-wide scale tiles).
 @pytest.mark.parametrize("H", [5120, 2112])
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-@pytest.mark.skipif(
-    not current_platform.has_device_capability(100),
-    reason="fused Gemma norm + FP8/NVFP4 quant targets SM100+",
-)
 @pytest.mark.parametrize(
     "key",
-    [kFp8StaticTensorSym, kFp8DynamicTokenSym, kNvfp4Dynamic],
-    ids=["fp8", "fp8_token", "nvfp4"],
+    [kFp8StaticTensorSym, kFp8DynamicTokenSym, kNvfp4Dynamic, kInt8DynamicTokenSym],
+    ids=["fp8", "fp8_token", "nvfp4", "int8_token"],
 )
 @pytest.mark.parametrize("has_residual", [True, False])
 @torch.inference_mode()
@@ -75,7 +72,11 @@ def test_gemma_add_rms_norm_quant_matches_chain(
     )
 
     nvfp4 = key == kNvfp4Dynamic
-    per_token = key == kFp8DynamicTokenSym
+    int8 = key == kInt8DynamicTokenSym
+    if nvfp4 and not current_platform.has_device_capability(100):
+        pytest.skip("scaled_fp4_quant reference needs SM100+")
+    per_token = key in (kFp8DynamicTokenSym, kInt8DynamicTokenSym)
+    codes = (lambda t: t.int()) if int8 else _fp8_codes
     g = torch.Generator(device="cuda").manual_seed(num_tokens)
     # Checkpoint-like Gemma weights: (1 + w) from ~0 (w near -1) to 3.5.
     w = (torch.rand(H, generator=g, device="cuda") * 3.5 - 1.0).bfloat16()
@@ -97,6 +98,8 @@ def test_gemma_add_rms_norm_quant_matches_chain(
         ref_q, ref_sf = ops.scaled_fp4_quant(
             ref_y, scale, True, backend="flashinfer-cutedsl"
         )
+    elif int8:
+        ref_q, ref_sf, _ = ops.scaled_int8_quant(ref_y, None, None, symmetric=True)
     elif per_token:
         ref_q, ref_sf = ops.scaled_fp8_quant(ref_y, use_per_token_if_dynamic=True)
     else:
@@ -125,11 +128,11 @@ def test_gemma_add_rms_norm_quant_matches_chain(
         # Rows whose normed values match the chain get the same scale and codes.
         same_row = (y == ref_y).all(dim=-1)
         assert (sf[same_row] == ref_sf[same_row]).all()
-        dist = (_fp8_codes(q) - _fp8_codes(ref_q)).abs()
+        dist = (codes(q) - codes(ref_q)).abs()
         assert (dist[same_row] == 0).all()
     else:
         assert sf is scale
-        dist = (_fp8_codes(q) - _fp8_codes(ref_q)).abs()
+        dist = (codes(q) - codes(ref_q)).abs()
     assert dist.max().item() <= 1
     assert (dist > 0).float().mean().item() <= 1e-4
 
@@ -201,6 +204,38 @@ def test_gemma_add_rms_norm_group128_quant_matches_chain(
     dist = (_fp8_codes(q) - _fp8_codes(ref_q)).abs()
     assert dist.max().item() <= 1
     assert (dist > 0).float().mean().item() <= 1e-4
+
+
+@torch.inference_mode()
+def test_gemma_add_rms_norm_int8_token_edge_cases():
+    """All-zero rows produce zero codes/scales (no NaN) and M=0 succeeds."""
+    from vllm.models.qwen3_5.nvidia.ops.fused_norm_quant import (
+        gemma_add_rms_norm_quant,
+    )
+
+    w = torch.zeros(2048, dtype=torch.bfloat16, device="cuda")
+    q, sf, y = gemma_add_rms_norm_quant(
+        torch.zeros(4, 2048, dtype=torch.bfloat16, device="cuda"),
+        None,
+        w,
+        1e-6,
+        None,
+        kInt8DynamicTokenSym,
+        write_y=True,
+    )
+    assert not torch.isnan(sf).any() and (sf == 0).all() and (q == 0).all()
+    assert y is not None and (y == 0).all()
+
+    q0, sf0, _ = gemma_add_rms_norm_quant(
+        torch.empty(0, 2048, dtype=torch.bfloat16, device="cuda"),
+        None,
+        w,
+        1e-6,
+        None,
+        kInt8DynamicTokenSym,
+    )
+    assert q0.shape == (0, 2048) and q0.dtype == torch.int8
+    assert sf0.shape == (0, 1) and sf0.dtype == torch.float32
 
 
 # 2048: Qwen3.5-2B/35B-A3B hidden size; 2056: not a multiple of 16, to

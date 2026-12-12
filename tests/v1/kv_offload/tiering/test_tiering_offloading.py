@@ -30,7 +30,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     _parse_tier_filter,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
@@ -1438,8 +1438,11 @@ class TestTieringOffloadingManager:
         retain = KvHintAction(
             "a", "cpu.retain", "1.0", {"lease_id": "L1", "ttl_s": 600.0}
         )
-        ctx = ReqContext("leaser", kv_hints=KvHintsEnvelope("0.1", "m1", [retain]))
-        ctx.set_offload_key_position(leased[0], 16)
+        ctx = ReqContext(
+            "leaser",
+            kv_hints=KvHintsEnvelope("0.1", "m1", [retain]),
+            _offload_key_positions={leased[0]: 16},
+        )
         self.manager.on_new_request(ctx)
         self.manager.prepare_store(leased, ctx, trigger=StoreTrigger.ON_COMPUTE)
         self.manager.complete_store(leased, ctx, trigger=StoreTrigger.ON_COMPUTE)
@@ -1678,10 +1681,12 @@ class TestTieringOffloadingManager:
         self.manager.prepare_store(to_keys(range(3)), _CTX, trigger=trigger)
         self.manager.complete_store(to_keys(range(3)), _CTX, trigger=trigger)
         self._simulate_on_schedule_end()
-        ctx = self._make_request_level_request(monkeypatch, "req_partial")
         offer = to_keys([0, 3, 4, 5, 1, 2])
-        for position, key in enumerate(offer, start=1):
-            ctx.set_offload_key_position(key, position * 16)
+        ctx = self._make_request_level_request(
+            monkeypatch,
+            "req_partial",
+            positions={key: i * 16 for i, key in enumerate(offer, start=1)},
+        )
 
         # 2 free chunks, and the offered resident chunks are not evicted.
         result = self.manager.prepare_store(offer, ctx, trigger=trigger)
@@ -2546,6 +2551,49 @@ class TestTieringOffloadingManager:
         tier2_on_request_finished.assert_called_once_with(ctx)
         assert self.manager._req_state == {}
 
+    @pytest.mark.parametrize("mode", ["immediate", "deferred", "reset"])
+    def test_on_request_finished_forwards_finish_context_to_secondaries(
+        self, manager_setup, monkeypatch, mode: str
+    ):
+        """Secondary tiers receive the finish-time ReqContext, not the start one."""
+        chunks = to_keys(range(2))
+        start_ctx = ReqContext(
+            req_id=f"req_finish_ctx_{mode}",
+            num_computed_tokens=0,
+            num_in_flight_tokens=0,
+            num_prompt_tokens=64,
+            num_tokens=64,
+        )
+        finish_ctx = ReqContext(
+            req_id=start_ctx.req_id,
+            num_computed_tokens=80,
+            num_in_flight_tokens=0,
+            num_prompt_tokens=64,
+            num_tokens=80,
+        )
+
+        tier1_finish = MagicMock(wraps=self.secondary_tier1.on_request_finished)
+        tier2_finish = MagicMock(wraps=self.secondary_tier2.on_request_finished)
+        monkeypatch.setattr(self.secondary_tier1, "on_request_finished", tier1_finish)
+        monkeypatch.setattr(self.secondary_tier2, "on_request_finished", tier2_finish)
+
+        self._start_request(start_ctx)
+        if mode != "immediate":
+            self.manager.prepare_store(
+                chunks, start_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+        self.manager.on_request_finished(finish_ctx)
+
+        if mode == "deferred":
+            self.manager.complete_store(
+                chunks, finish_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            )
+        elif mode == "reset":
+            self.manager.reset_cache()
+
+        tier1_finish.assert_called_once_with(finish_ctx)
+        tier2_finish.assert_called_once_with(finish_ctx)
+
     def test_reset_cache_clears_pending_primary_stores_for_active_request(
         self, manager_setup, monkeypatch
     ):
@@ -2678,7 +2726,10 @@ class TestTieringOffloadingManager:
         tier2_submit_store.assert_not_called()
 
     def _make_request_level_request(
-        self, monkeypatch: pytest.MonkeyPatch, req_id: str
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        req_id: str,
+        positions: dict[OffloadKey, int] | None = None,
     ) -> ReqContext:
         """Start a request for which tier1 asks for request-level offloading,
         with tier1's submit_store wrapped so the cascade can be observed."""
@@ -2689,7 +2740,9 @@ class TestTieringOffloadingManager:
                 policy=OffloadPolicy.REQUEST_LEVEL
             ),
         )
-        ctx = ReqContext(req_id=req_id)
+        ctx = ReqContext(
+            req_id=req_id, _offload_key_positions={} if positions is None else positions
+        )
         self.manager.on_new_request(ctx)
         monkeypatch.setattr(
             self.secondary_tier1,
@@ -2768,6 +2821,38 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
 
         assert self._cascaded_keys_for(ctx.req_id) == [set(keys)]
+
+    @pytest.mark.parametrize("latest_call", ["prepare_store", "lookup"])
+    def test_deferred_cascade_forwards_the_latest_context(
+        self, manager_setup, monkeypatch, latest_call
+    ):
+        """A cascade the manager sends later carries the counts of the
+        request's latest call, not the ones it started with."""
+        keys = to_keys(range(3))
+        writer_ctx = self._start_in_flight_primary_write(keys)
+        ctx = self._make_request_level_request(monkeypatch, "req_cascade")
+        later = ReqContext(req_id=ctx.req_id, num_computed_tokens=48)
+
+        store_ctx = later if latest_call == "prepare_store" else ctx
+        result = self.manager.prepare_store(
+            keys, store_ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert result is not None
+        assert not result.keys_to_store
+        if latest_call == "lookup":
+            assert self.manager.lookup(keys[0], later) is LookupResult.HIT_PENDING
+        self.manager.complete_store(
+            keys, writer_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        self._simulate_on_schedule_end()
+
+        submit_store = self.secondary_tier1.submit_store
+        assert isinstance(submit_store, MagicMock)
+        assert [
+            call.args[0].req_context.num_computed_tokens
+            for call in submit_store.call_args_list
+            if call.args[0].req_context.req_id == ctx.req_id
+        ] == [48]
 
     def test_deferred_cascade_holds_request_from_finalization(
         self, manager_setup, monkeypatch
@@ -3675,9 +3760,9 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     update_bytes: list[int] = []
     real_update = detector.update
 
-    def recording_update(submit_time: float, num_bytes: int) -> None:
+    def recording_update(elapsed_s: float, num_bytes: int) -> None:
         update_bytes.append(num_bytes)
-        real_update(submit_time, num_bytes)
+        real_update(elapsed_s, num_bytes)
 
     detector.update = recording_update  # type: ignore[method-assign]
     write_bytes: list[int] = []
@@ -3753,8 +3838,6 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager
         return KvHintsEnvelope("0.1", msg, [KvHintAction("a1", kind, "1.0", payload)])
 
     def store(keys, ctx):
-        for i, key in enumerate(keys):
-            ctx.set_offload_key_position(key, 16 * (i + 1))
         manager.on_new_request(ctx)
         out = manager.prepare_store(keys, ctx, trigger=trigger)
         assert out is not None
@@ -3765,13 +3848,15 @@ def test_tiering_forwards_hints_and_schedule_end_to_primary(monkeypatch, manager
         manager.on_schedule_end(step)
         return out.evicted_keys
 
-    store([k1], ReqContext("r1", kv_hints=env("m1", "cpu.retain", "L1", 30.0)))
-    store([k2], ReqContext("r2"))
-    assert store([k3], ReqContext("r3")) == [k2]
+    r1_hints = env("m1", "cpu.retain", "L1", 30.0)
+    store([k1], ReqContext("r1", kv_hints=r1_hints, _offload_key_positions={k1: 16}))
+    store([k2], ReqContext("r2", _offload_key_positions={k2: 16}))
+    assert store([k3], ReqContext("r3", _offload_key_positions={k3: 16})) == [k2]
 
     # on_new_request forwards the release immediately.
     rel_env = env("m2", "cpu.release", "L1")
-    assert store([k4], ReqContext("r4", kv_hints=rel_env)) == [k1]
+    r4 = ReqContext("r4", kv_hints=rel_env, _offload_key_positions={k4: 16})
+    assert store([k4], r4) == [k1]
 
     # on_schedule_end forwards TTL expiry to primary.
     r5 = ReqContext("r5", kv_hints=env("m3", "cpu.retain", "L2", 10.0))
@@ -3827,8 +3912,8 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
                     )
                 ],
             ),
+            _offload_key_positions={k: 16},
         )
-        ctx.set_offload_key_position(k, 16)
         mgr.on_new_request(ctx)
         out = mgr.prepare_store([k], ctx, trigger=trigger)
         assert out is not None
@@ -3896,11 +3981,17 @@ def _make_hint_tiering(num_chunks: int):
     ), sec
 
 
-def _invalidate_request_ctx(req_id: str) -> ReqContext:
+def _invalidate_request_ctx(
+    req_id: str, positions: dict[OffloadKey, int]
+) -> ReqContext:
     from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 
     action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
-    return ReqContext(req_id, kv_hints=KvHintsEnvelope("0.1", req_id, [action]))
+    return ReqContext(
+        req_id,
+        kv_hints=KvHintsEnvelope("0.1", req_id, [action]),
+        _offload_key_positions=positions,
+    )
 
 
 def test_tiering_request_invalidate_keeps_promoted_keys():
@@ -3911,9 +4002,7 @@ def test_tiering_request_invalidate_keeps_promoted_keys():
     trigger = StoreTrigger.ON_COMPUTE
     k1, k2 = to_keys([1, 2])
     sec.lookup_result = LookupResult.HIT
-    req = _invalidate_request_ctx("r1")
-    req.set_offload_key_position(k1, 16)
-    req.set_offload_key_position(k2, 32)
+    req = _invalidate_request_ctx("r1", {k1: 16, k2: 32})
     mgr.on_new_request(req)
     assert mgr.lookup(k1, req) is LookupResult.HIT_PENDING
     mgr.on_schedule_end(step)
@@ -3943,8 +4032,7 @@ def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():
     )
     trigger = StoreTrigger.ON_COMPUTE
     (k1,) = to_keys([1])
-    req = _invalidate_request_ctx("r1")
-    req.set_offload_key_position(k1, 16)
+    req = _invalidate_request_ctx("r1", {k1: 16})
     mgr.on_new_request(req)
     out = mgr.prepare_store([k1], req, trigger=trigger)
     assert out is not None and out.keys_to_store == [k1]
@@ -3969,8 +4057,7 @@ def test_tiering_committed_load_reads_chunk_invalidated_after_commit():
     )
     trigger = StoreTrigger.ON_COMPUTE
     (k1,) = to_keys([1])
-    writer = _invalidate_request_ctx("r1")
-    writer.set_offload_key_position(k1, 16)
+    writer = _invalidate_request_ctx("r1", {k1: 16})
     mgr.on_new_request(writer)
     out = mgr.prepare_store([k1], writer, trigger=trigger)
     assert out is not None and out.keys_to_store == [k1]
