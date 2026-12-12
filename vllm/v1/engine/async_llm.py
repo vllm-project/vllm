@@ -76,7 +76,7 @@ from vllm.v1.engine.output_processor import (
     RequestOutputCollector,
     StreamingInputOutputCollector,
 )
-from vllm.v1.engine.parallel_sampling import ParentRequest
+from vllm.v1.engine.parallel_sampling import ParentRequest, share_mm_features
 from vllm.v1.executor import Executor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
 from vllm.v1.kv_hints import KvHintsEnvelope
@@ -584,11 +584,13 @@ class AsyncLLM(EngineClient):
         # Fan out child requests (for n>1).
         parent_request = ParentRequest(request)
         child_requests: list[EngineCoreRequest] = []
+        mm_features = share_mm_features(request.mm_features)
         for idx in range(parent_params.n):
             request_id, child_params = parent_request.get_child_info(idx)
             child_request = request if idx == parent_params.n - 1 else copy(request)
             child_request.request_id = request_id
             child_request.sampling_params = child_params
+            child_request.mm_features = mm_features
             child_requests.append(child_request)
 
         self.check_admission(parent_params.n, parent_request.request_id)

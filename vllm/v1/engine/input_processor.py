@@ -25,6 +25,7 @@ from vllm.multimodal.utils import argsort_mm_positions
 from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer, renderer_from_config
+from vllm.renderers.base import shm_cache_hand_outs
 from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
@@ -468,6 +469,10 @@ class InputProcessor:
                     for mm_hash in mm_hashes
                 ]
             )
+            # Shared memory cache: the items were written to the ring (or
+            # re-referenced) for a request that is never sent, so no worker
+            # will read them.
+            self.renderer.queue_mm_cache_releases(shm_cache_hand_outs([engine_input]))
             raise
 
         # Mypy can be conservative for TypedDict unions; normalize access.

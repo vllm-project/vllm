@@ -37,7 +37,7 @@ from vllm.v1.engine import EngineCoreRequest, PauseMode
 from vllm.v1.engine.core_client import EngineCoreClient
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor
-from vllm.v1.engine.parallel_sampling import ParentRequest
+from vllm.v1.engine.parallel_sampling import ParentRequest, share_mm_features
 from vllm.v1.executor import Executor
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.metrics.loggers import StatLoggerFactory, StatLoggerManager
@@ -328,11 +328,13 @@ class LLMEngine:
 
         # Fan out child requests (for n>1).
         parent_req = ParentRequest(request)
+        mm_features = share_mm_features(request.mm_features)
         for idx in range(n):
             request_id, child_params = parent_req.get_child_info(idx)
             child_request = request if idx == n - 1 else copy(request)
             child_request.request_id = request_id
             child_request.sampling_params = child_params
+            child_request.mm_features = mm_features
 
             # Make a new RequestState and queue.
             self.output_processor.add_request(

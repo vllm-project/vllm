@@ -64,6 +64,7 @@ from vllm.logprobs import Logprob
 from vllm.outputs import RequestOutput
 from vllm.parser import ParserManager
 from vllm.parser.abstract_parser import Parser
+from vllm.renderers.base import shm_cache_hand_outs
 from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import TokenizeParams
@@ -320,98 +321,108 @@ class OpenAIServingChat(GenerateBaseServing):
 
         conversation, engine_inputs = result
 
-        request_id = (
-            f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
-        )
-
-        request_metadata = RequestResponseMetadata(request_id=request_id)
-        if raw_request:
-            raw_request.state.request_metadata = request_metadata
-
-        lora_request = self._maybe_get_adapters(request, supports_default_mm_loras=True)
-
-        model_name = self.models.model_name(lora_request)
-
-        # Extract data_parallel_rank from header (router can inject it)
-        data_parallel_rank = self._get_data_parallel_rank(raw_request)
-
-        # Schedule the request and get the result generator.
-        max_model_len = self.model_config.max_model_len
-        generators: list[AsyncGenerator[RequestOutput, None]] = []
-        mm_token_counts: dict[str, int] | None = None
-        for i, engine_input in enumerate(engine_inputs):
-            prompt_token_ids = self._extract_prompt_components(engine_input).token_ids
-            mm_token_counts = _get_mm_token_counts(engine_input)
-
-            # If we are creating sub requests for multiple prompts, ensure that they
-            # have unique request ids.
-            sub_request_id = (
-                request_id if len(engine_inputs) == 1 else f"{request_id}_{i}"
+        try:
+            request_id = (
+                f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
             )
 
-            max_tokens = get_max_tokens(
-                max_model_len,
-                request.max_completion_tokens
-                if request.max_completion_tokens is not None
-                else request.max_tokens,
-                self._extract_prompt_len(engine_input),
-                self.default_sampling_params,
-                self.override_max_tokens,
-                truncate_prompt_tokens=request.truncate_prompt_tokens,
+            request_metadata = RequestResponseMetadata(request_id=request_id)
+            if raw_request:
+                raw_request.state.request_metadata = request_metadata
+
+            lora_request = self._maybe_get_adapters(
+                request, supports_default_mm_loras=True
             )
 
-            sampling_params: SamplingParams | BeamSearchParams
-            if request.use_beam_search:
-                sampling_params = request.to_beam_search_params(
-                    max_tokens, self.default_sampling_params
+            model_name = self.models.model_name(lora_request)
+
+            # Extract data_parallel_rank from header (router can inject it)
+            data_parallel_rank = self._get_data_parallel_rank(raw_request)
+
+            # Schedule the request and get the result generator.
+            max_model_len = self.model_config.max_model_len
+            generators: list[AsyncGenerator[RequestOutput, None]] = []
+            mm_token_counts: dict[str, int] | None = None
+            for i, engine_input in enumerate(engine_inputs):
+                prompt_token_ids = self._extract_prompt_components(
+                    engine_input
+                ).token_ids
+                mm_token_counts = _get_mm_token_counts(engine_input)
+
+                # If we are creating sub requests for multiple prompts, ensure that they
+                # have unique request ids.
+                sub_request_id = (
+                    request_id if len(engine_inputs) == 1 else f"{request_id}_{i}"
                 )
-            else:
-                sampling_params = request.to_sampling_params(
-                    max_tokens,
+
+                max_tokens = get_max_tokens(
+                    max_model_len,
+                    request.max_completion_tokens
+                    if request.max_completion_tokens is not None
+                    else request.max_tokens,
+                    self._extract_prompt_len(engine_input),
                     self.default_sampling_params,
+                    self.override_max_tokens,
+                    truncate_prompt_tokens=request.truncate_prompt_tokens,
                 )
 
-            self._log_inputs(
-                sub_request_id,
-                engine_input,
-                params=sampling_params,
-                lora_request=lora_request,
-            )
+                sampling_params: SamplingParams | BeamSearchParams
+                if request.use_beam_search:
+                    sampling_params = request.to_beam_search_params(
+                        max_tokens, self.default_sampling_params
+                    )
+                else:
+                    sampling_params = request.to_sampling_params(
+                        max_tokens,
+                        self.default_sampling_params,
+                    )
 
-            trace_headers = (
-                None
-                if raw_request is None
-                else await self._get_trace_headers(raw_request.headers)
-            )
-            session_id = self._get_session_id(request, raw_request)
-
-            if isinstance(sampling_params, BeamSearchParams):
-                generator = self.beam_search(
-                    prompt=engine_input,
-                    request_id=sub_request_id,
+                self._log_inputs(
+                    sub_request_id,
+                    engine_input,
                     params=sampling_params,
                     lora_request=lora_request,
-                    trace_headers=trace_headers,
-                    session_id=session_id,
-                    priority=self._get_priority(request, raw_request),
-                    data_parallel_rank=data_parallel_rank,
-                )
-            else:
-                generator = self.engine_client.generate(
-                    engine_input,
-                    sampling_params,
-                    sub_request_id,
-                    lora_request=lora_request,
-                    trace_headers=trace_headers,
-                    priority=self._get_priority(request, raw_request),
-                    data_parallel_rank=data_parallel_rank,
-                    session_id=session_id,
-                    **self._engine_reasoning_kwargs(
-                        request, parser, chat_template_kwargs, prompt_token_ids
-                    ),
                 )
 
-            generators.append(generator)
+                trace_headers = (
+                    None
+                    if raw_request is None
+                    else await self._get_trace_headers(raw_request.headers)
+                )
+                session_id = self._get_session_id(request, raw_request)
+
+                if isinstance(sampling_params, BeamSearchParams):
+                    generator = self.beam_search(
+                        prompt=engine_input,
+                        request_id=sub_request_id,
+                        params=sampling_params,
+                        lora_request=lora_request,
+                        trace_headers=trace_headers,
+                        session_id=session_id,
+                        priority=self._get_priority(request, raw_request),
+                        data_parallel_rank=data_parallel_rank,
+                    )
+                else:
+                    generator = self.engine_client.generate(
+                        engine_input,
+                        sampling_params,
+                        sub_request_id,
+                        lora_request=lora_request,
+                        trace_headers=trace_headers,
+                        priority=self._get_priority(request, raw_request),
+                        data_parallel_rank=data_parallel_rank,
+                        session_id=session_id,
+                        **self._engine_reasoning_kwargs(
+                            request, parser, chat_template_kwargs, prompt_token_ids
+                        ),
+                    )
+
+                generators.append(generator)
+        except BaseException:
+            # The generators submit nothing until iterated, so none of these
+            # requests reached the engine: release their SHM cache hand-outs.
+            self.renderer.queue_mm_cache_releases(shm_cache_hand_outs(engine_inputs))
+            raise
 
         assert len(generators) == 1
         (result_generator,) = generators

@@ -2,12 +2,28 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import copy
+from dataclasses import replace
 from typing import cast
 
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.metrics.stats import IterationStats
+
+
+def share_mm_features(
+    mm_features: list[MultiModalFeatureSpec] | None,
+) -> list[MultiModalFeatureSpec] | None:
+    """Mark multimodal features as shared between the child requests.
+
+    The frontend took one shared memory cache reference per item for the whole
+    parent request, so no single child may release it: doing so once per child
+    would cancel the references other requests hold on the same item.
+    """
+    if mm_features is None:
+        return None
+    return [replace(feature, release_if_unread=False) for feature in mm_features]
 
 
 class ParentRequest:
