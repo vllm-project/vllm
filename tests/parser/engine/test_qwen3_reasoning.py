@@ -818,7 +818,7 @@ class TestThinkingDisabled:
         adjusted = p.adjust_request(req)
         assert adjusted.skip_special_tokens is False
 
-    def test_adjust_request_honors_request_chat_template_kwargs(self, mock_tokenizer):
+    def test_adjust_request_uses_parser_thinking_enabled(self, mock_tokenizer):
         p = Qwen3Parser(mock_tokenizer)  # defaults to thinking_enabled=True
         req = MagicMock()
         req.chat_template_kwargs = {"enable_thinking": False}
@@ -827,7 +827,7 @@ class TestThinkingDisabled:
         req.skip_special_tokens = True
 
         adjusted = p.adjust_request(req)
-        assert adjusted.skip_special_tokens is True
+        assert adjusted.skip_special_tokens is False
 
     def test_adjust_request_sets_skip_special_tokens_false_when_tools_present(
         self, mock_tokenizer
