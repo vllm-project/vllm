@@ -693,6 +693,18 @@ class AsyncLLM(EngineClient):
                     sp = input_chunk.sampling_params
                     if sp:
                         self._validate_streaming_input_sampling_params(sp)
+                        assert isinstance(sampling_params, SamplingParams)
+                        # The opt-in holds for the whole session: cumulative
+                        # outputs keep the rows of earlier chunks.
+                        if (
+                            sp.return_activation_scores
+                            != sampling_params.return_activation_scores
+                        ):
+                            raise VLLMValidationError(
+                                "return_activation_scores cannot change within "
+                                "a streaming input session",
+                                parameter="return_activation_scores",
+                            )
                     else:
                         sp = sampling_params
                     # TODO(nick): Avoid re-validating reused sampling parameters

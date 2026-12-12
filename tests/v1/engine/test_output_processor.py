@@ -57,6 +57,7 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
@@ -77,6 +78,7 @@ def test_delta_output_without_new_tokens_returns_empty_logprobs(
     state.sampling_mask_chunks = []
     state.routed_experts_chunks = []
     state.aux_objects = None
+    state.activation_score_chunks = []
     state.spec_decode_metrics = None
 
     output = state._new_completion_output([], None, None)
@@ -103,6 +105,7 @@ def test_completion_output_preserves_each_sampling_mask_position() -> None:
     ]
     state.routed_experts_chunks = []
     state.aux_objects = None
+    state.activation_score_chunks = []
     state.spec_decode_metrics = None
     state.weight_version_starts = []
 
@@ -1984,6 +1987,7 @@ def test_sampling_masks_follow_output_kind(output_kind):
     state.sampling_mask_chunks = []
     state.routed_experts_chunks = []
     state.aux_objects = None
+    state.activation_score_chunks = []
     state.spec_decode_metrics = None
     state.weight_version_starts = []
 
@@ -2026,6 +2030,232 @@ def test_request_output_add_merges_delta_sampling_masks():
 
     assert merged.outputs[0].token_ids == [10, 20]
     assert merged.outputs[0].sampling_mask.token_ids == [[10, 11], [20]]
+
+
+def _activation_score_request(**sampling_kwargs) -> EngineCoreRequest:
+    return EngineCoreRequest(
+        request_id="request-0-int",
+        external_req_id="request-0",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(
+            return_activation_scores=True, **sampling_kwargs
+        ),
+        pooling_params=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.CUMULATIVE]
+)
+def test_activation_scores_follow_output_kind(output_kind):
+    """Delta outputs carry each step's rows; cumulative outputs carry all rows
+    so far, aligned with `token_ids`."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(detokenize=False, output_kind=output_kind),
+        prompt=None,
+    )
+    steps = [
+        ([10], np.array([[0.1, 0.2]], dtype=np.float32)),
+        ([11, 12], np.array([[0.3, 0.4], [0.5, 0.6]], dtype=np.float32)),
+    ]
+    completions = []
+    for token_ids, scores in steps:
+        processed = output_processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=token_ids,
+                    new_activation_scores=scores,
+                )
+            ]
+        )
+        output = processed.request_outputs[0]
+        assert isinstance(output, RequestOutput)
+        completions.append(output.outputs[0])
+
+    if output_kind == RequestOutputKind.DELTA:
+        for completion, (token_ids, scores) in zip(completions, steps):
+            assert list(completion.token_ids) == token_ids
+            np.testing.assert_array_equal(completion.activation_scores, scores)
+    else:
+        assert list(completions[-1].token_ids) == [10, 11, 12]
+        np.testing.assert_array_equal(
+            completions[-1].activation_scores,
+            np.concatenate([scores for _, scores in steps]),
+        )
+
+
+def test_cumulative_activation_scores_are_read_only_snapshots():
+    """The output processor extends the rows it last published, so a published
+    array must not change, nor be changed into a later output's rows."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(
+            detokenize=False, output_kind=RequestOutputKind.CUMULATIVE
+        ),
+        prompt=None,
+    )
+    steps = [
+        ([10], np.array([[0.1, 0.2]], dtype=np.float32)),
+        ([11], np.array([[0.3, 0.4]], dtype=np.float32)),
+    ]
+    published = []
+    completions = []
+    for token_ids, scores in steps:
+        processed = output_processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=token_ids,
+                    new_activation_scores=scores,
+                )
+            ]
+        )
+        output = processed.request_outputs[0]
+        assert isinstance(output, RequestOutput)
+        completion = output.outputs[0]
+        assert len(completion.activation_scores) == len(completion.token_ids)
+        published.append(completion.activation_scores)
+        completions.append(completion)
+        with pytest.raises(ValueError, match="read-only"):
+            completion.activation_scores[0, 0] = 9.0
+        with pytest.raises(ValueError):
+            completion.activation_scores.flags.writeable = True
+
+    first, second = published
+    np.testing.assert_array_equal(first, steps[0][1])
+    # A kept output keeps the tokens its rows were published with.
+    assert [c.token_ids for c in completions] == [[10], [10, 11]]
+    np.testing.assert_array_equal(
+        second, np.concatenate([scores for _, scores in steps])
+    )
+
+
+@pytest.mark.parametrize(
+    "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY]
+)
+def test_unretained_activation_scores_stay_writable(output_kind):
+    """Only cumulative outputs are extended after they are published, so delta
+    and final-only outputs (the `LLM.generate` default) keep writable arrays."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(detokenize=False, output_kind=output_kind),
+        prompt=None,
+    )
+    processed = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="request-0-int",
+                new_token_ids=[10],
+                new_activation_scores=np.array([[0.5, 0.25]], dtype=np.float32),
+                finish_reason=FinishReason.LENGTH,
+            )
+        ]
+    )
+
+    output = processed.request_outputs[0]
+    assert isinstance(output, RequestOutput)
+    scores = output.outputs[0].activation_scores
+    scores[0, 0] = 9.0
+    np.testing.assert_array_equal(scores, [[9.0, 0.25]])
+
+
+def test_final_only_activation_scores_do_not_keep_received_messages():
+    """Decoded score rows are views of the whole received message, which a
+    FINAL_ONLY request would otherwise keep alive until it finishes."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    output_processor.add_request(
+        _activation_score_request(
+            detokenize=False, output_kind=RequestOutputKind.FINAL_ONLY
+        ),
+        prompt=None,
+    )
+    state = output_processor.request_states["request-0-int"]
+    scores = np.array([[0.1, 0.2]], dtype=np.float32)
+    message = MsgpackEncoder().encode(
+        EngineCoreOutputs(
+            outputs=[
+                EngineCoreOutput(
+                    request_id="request-0-int",
+                    new_token_ids=[10],
+                    new_activation_scores=scores,
+                )
+            ]
+        )
+    )
+
+    output_processor.process_outputs(
+        MsgpackDecoder(EngineCoreOutputs).decode(message).outputs
+    )
+
+    [chunk] = state.activation_score_chunks
+    assert chunk.base is None
+    np.testing.assert_array_equal(chunk, scores)
+
+
+def test_stop_string_trims_activation_scores(dummy_test_vectors):
+    """Tokens dropped after a stop string inside a multi-token step take their
+    score rows with them."""
+    tokenizer = dummy_test_vectors.tokenizer
+    output_processor = OutputProcessor(tokenizer, collect_stats=False)
+    output_processor.add_request(_activation_score_request(stop=["."]), prompt=None)
+    token_ids = tokenizer.encode(
+        "Hello there. More text after", add_special_tokens=False
+    )
+    scores = np.arange(len(token_ids) * 2, dtype=np.float32).reshape(-1, 2)
+
+    processed = output_processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="request-0-int",
+                new_token_ids=list(token_ids),
+                new_activation_scores=scores,
+            )
+        ]
+    )
+
+    output = processed.request_outputs[0]
+    assert isinstance(output, RequestOutput)
+    completion = output.outputs[0]
+    assert completion.finish_reason == "stop"
+    assert 0 < len(completion.token_ids) < len(token_ids)
+    np.testing.assert_array_equal(
+        completion.activation_scores, scores[: len(completion.token_ids)]
+    )
+
+
+def test_request_output_add_merges_activation_scores():
+    def delta(token_ids, scores):
+        completion = CompletionOutput(
+            index=0,
+            text="",
+            token_ids=token_ids,
+            cumulative_logprob=None,
+            logprobs=None,
+            activation_scores=scores,
+        )
+        return RequestOutput(
+            request_id="request",
+            prompt=None,
+            prompt_token_ids=[1],
+            prompt_logprobs=None,
+            outputs=[completion],
+            finished=False,
+        )
+
+    merged = delta([], None)
+    merged.add(delta([10], np.array([[0.1]])), aggregate=True)
+    merged.add(delta([20, 30], np.array([[0.2], [0.3]])), aggregate=True)
+
+    np.testing.assert_array_equal(
+        merged.outputs[0].activation_scores, np.array([[0.1], [0.2], [0.3]])
+    )
 
 
 @pytest.mark.skip_global_cleanup
