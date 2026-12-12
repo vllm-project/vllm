@@ -209,8 +209,20 @@ class RejectionSampler:
 
         num_reqs = cu_num_logits.shape[0] - 1
         num_logits = logits.shape[0]
-        flat_sampled = torch.zeros(
-            num_logits, dtype=sampled.dtype, device=sampled.device
+        logits_mode = self.sampler.logprobs_mode in ("raw_logits", "processed_logits")
+        skip_missing_sample = (
+            num_logits != num_reqs
+            and num_logprobs == 0
+            and max_token_ids == 0
+            and not logits_mode
+        )
+        # In sampled-token-only scoring, -1 identifies the unreturned suffix
+        # of a rejected draft so its reporting kernels can skip the vocabulary.
+        flat_sampled = torch.full(
+            (num_logits,),
+            -1 if skip_missing_sample else 0,
+            dtype=sampled.dtype,
+            device=sampled.device,
         )
         _flatten_sampled_kernel[(num_reqs,)](
             flat_sampled,
@@ -237,8 +249,8 @@ class RejectionSampler:
             logprob_token_ids_state=self.sampler.logprob_token_ids_state,
             expanded_idx_mapping=expanded_idx_mapping,
             max_per_req_token_ids=max_token_ids,
-            logits_mode=self.sampler.logprobs_mode
-            in ("raw_logits", "processed_logits"),
+            logits_mode=logits_mode,
+            skip_missing_sample=skip_missing_sample,
         )
 
     def _watermarking_kwargs(
