@@ -344,3 +344,4 @@ steps:
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_forward_dispatch.py
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_gdn.py
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_full.py
+    tests/models/qwen4_exp/amd_specialized_decode/test_mono_reload.py
