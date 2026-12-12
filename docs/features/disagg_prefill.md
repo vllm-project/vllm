@@ -38,6 +38,16 @@ Now supports 9 types of connectors:
   Each child connector inherits the parent `engine_id` unless its configuration
   explicitly sets `engine_id`.
 
+  A request loads from the first child that reports matched tokens, in list
+  order, even when a later child reports more. Set
+  `"load_from_longest_hit": true` in the MultiConnector's
+  `kv_connector_extra_config` to load from the child that reports the most
+  instead; on a tie the earlier child loads. The chosen child loads its whole
+  hit, including the part an earlier child also holds, so a hit longer by one
+  block moves the full prefix from the later child. Hits are not combined.
+  `"longest_hit_min_gain": N` makes a later child replace an earlier child's
+  hit only when it reports at least N more tokens than that hit.
+
 - **OffloadingConnector**: enable offloading of KV data to CPU memory, customizing the CPU block size (in tokens) and total CPU memory bytes to allocate:
 
   ```bash
