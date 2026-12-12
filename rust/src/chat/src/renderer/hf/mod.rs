@@ -518,6 +518,7 @@ fn to_template_message<'a>(
         ChatMessage::ToolResponse {
             content,
             tool_call_id,
+            ..
         } => {
             // Never both forms in one result: GLM-5.3 renders only the
             // references when the first part is one.
@@ -779,7 +780,9 @@ mod tests {
     use super::developer::tests::ALTERNATING_TURNS;
     use super::{ChatTemplateContentFormatOption, HfChatRenderer, MultimodalRenderInfo};
     use crate::EffortValue;
-    use crate::renderer::test_utils::tool_search_request;
+    use crate::renderer::test_utils::{
+        assert_tool_search_keeps_prompt_prefix, tool_search_request,
+    };
     use crate::request::{
         ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice,
         GenerationPromptMode, ResolvedToolContext,
@@ -1443,6 +1446,39 @@ mod tests {
             {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
             glm_5_3 tools excluded:
             get_weather
+            qwen3:
+
+            {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+
+        "#]].assert_eq(&rendered);
+    }
+
+    /// A tool that a search loaded is never in the template's tool list, so
+    /// the prompt before the search stays its prefix; the result references a
+    /// tool the template does not list, so it is the tool's schema line.
+    #[test]
+    fn tools_loaded_by_tool_search_stay_out_of_the_template_tools() {
+        let rendered = [
+            ("glm_5_3", GLM_5_3_TEMPLATE),
+            ("qwen3", QWEN3_0_6B_TEMPLATE),
+        ]
+        .into_iter()
+        .map(|(name, template)| {
+            let prompt = assert_tool_search_keeps_prompt_prefix(|request| {
+                render_mm(template, request, ChatTemplateContentFormatOption::Auto)
+                    .unwrap()
+                    .prompt
+                    .into_text()
+                    .unwrap()
+            });
+            let result = prompt.rsplit_once("<tool_response>").unwrap().1;
+            let result = result.split_once("</tool_response>").unwrap().0;
+            format!("{name}:\n{result}\n")
+        })
+        .collect::<String>();
+        expect![[r#"
+            glm_5_3:
+            {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
             qwen3:
 
             {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}

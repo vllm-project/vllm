@@ -12,7 +12,8 @@ use crate::EffortValue;
 use crate::error::{Error, ErrorKind};
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, fixture_chat_request, tool_search_request,
+    FixtureRequestOptions, assert_tool_search_keeps_prompt_prefix, fixture_chat_request,
+    tool_search_request,
 };
 use crate::request::{
     ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode,
@@ -537,5 +538,18 @@ fn tool_references_render_as_schema_lines() {
 
         <result>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
         {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}</result>
+    "#]].assert_eq(results);
+}
+
+/// A tool that a search loaded is not listed up front, so the prompt before
+/// the search stays its prefix, and the result is the tool's schema line.
+#[test]
+fn tools_loaded_by_tool_search_render_as_schema_lines() {
+    let prompt = assert_tool_search_keeps_prompt_prefix(render_request);
+    let results = prompt.rsplit_once("<function_results>").unwrap().1;
+    let results = results.split_once("</function_results>").unwrap().0;
+    expect![[r#"
+
+        <result>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}</result>
     "#]].assert_eq(results);
 }

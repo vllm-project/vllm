@@ -16,7 +16,8 @@ use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, fixture_chat_request, tool, tool_search_request,
+    FixtureRequestOptions, assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool,
+    tool_search_request,
 };
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode,
@@ -365,6 +366,23 @@ fn client_special_token_spellings_encode_as_plain_text() {
 fn tool_references_list_deferred_tools_like_deepseek_recipe() {
     expect_file!["fixtures/tool_search_references.txt"]
         .assert_eq(&render(&tool_search_request(&["get_weather", "get_time"])));
+}
+
+/// A tool that a search loaded is not listed up front, so the prompt before
+/// the search stays its prefix, and it is listed in the system turn after the
+/// result, like a deferred tool.
+#[test]
+fn tools_loaded_by_tool_search_list_after_the_result() {
+    let prompt = assert_tool_search_keeps_prompt_prefix(render);
+    let result = prompt.split_once("<tool_result>").unwrap().1;
+    expect![[r#"
+        get_weather</tool_result>
+
+        go on<｜System｜>
+
+        ### Updated Tool Schemas
+
+        {"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}<｜Assistant｜></think>"#]].assert_eq(result);
 }
 
 /// A reference to a tool already listed up front is listed again, and

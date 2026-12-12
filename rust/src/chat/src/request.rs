@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use indexmap::IndexMap;
 use llm_multimodal::ImageDetail;
@@ -291,6 +291,11 @@ pub enum ChatMessage {
     ToolResponse {
         content: ChatContent,
         tool_call_id: String,
+        /// Tools this response loaded, such as a tool search result's, which
+        /// its content references. Never listed up front; shown where
+        /// referenced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<Vec<ChatTool>>,
     },
     /// Message content under a role outside the standard set, passed to chat
     /// templates unchanged.
@@ -368,6 +373,17 @@ impl ChatMessage {
         Self::ToolResponse {
             content: content.into(),
             tool_call_id: tool_call_id.into(),
+            tools: None,
+        }
+    }
+
+    /// Return the tools this tool response loaded.
+    pub fn loaded_tools(&self) -> Option<&[ChatTool]> {
+        match self {
+            Self::ToolResponse {
+                tools: Some(tools), ..
+            } if !tools.is_empty() => Some(tools),
+            _ => None,
         }
     }
 
@@ -591,10 +607,14 @@ impl From<&ChatToolChoice> for xgrammar_structural_tag::ToolChoice {
 /// Resolved tool state shared by rendering, output parsing, and constraints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedToolContext {
-    /// Request-level tools rendered before the ordered chat history.
-    pub initial_tools: Vec<ChatTool>,
-    /// Request-level and message-scoped tools available for this generation.
-    pub effective_tools: Vec<ChatTool>,
+    /// Every tool the model may call, names unique, in nested ranges:
+    /// `[..initial_len]` holds the request-level tools rendered before the
+    /// ordered chat history, `[..listed_len]` adds the message-scoped tools in
+    /// message order, and the rest are the tools tool responses loaded, which
+    /// are never listed.
+    tools: Vec<ChatTool>,
+    initial_len: usize,
+    listed_len: usize,
     /// Resolved tool-choice behavior for this request.
     pub tool_choice: ChatToolChoice,
     /// Whether more than one parsed tool call may be surfaced northbound.
@@ -609,32 +629,38 @@ impl ResolvedToolContext {
         requested_tool_choice: Option<ChatToolChoice>,
         parallel_tool_calls: bool,
     ) -> Result<Self> {
-        let dynamic_tool_count = messages
-            .iter()
-            .filter_map(ChatMessage::declared_tools)
-            .map(<[ChatTool]>::len)
-            .sum::<usize>();
-        let mut effective_tools = Vec::with_capacity(initial_tools.len() + dynamic_tool_count);
-        let mut names = HashSet::with_capacity(effective_tools.capacity());
-
-        for tool in initial_tools
-            .iter()
-            .chain(messages.iter().filter_map(ChatMessage::declared_tools).flatten())
-        {
-            if !names.insert(tool.name.clone()) {
+        let initial_len = initial_tools.len();
+        let mut tools = initial_tools;
+        tools.extend(messages.iter().filter_map(ChatMessage::declared_tools).flatten().cloned());
+        let mut positions = HashMap::with_capacity(tools.len());
+        for (position, tool) in tools.iter().enumerate() {
+            if positions.insert(tool.name.clone(), position).is_some() {
                 return Err(Error::DuplicateToolName {
                     name: tool.name.clone(),
                 });
             }
-            effective_tools.push(tool.clone());
+        }
+        let listed_len = tools.len();
+        // Tool responses load tools in message order. A listed tool keeps its
+        // declaration, and a tool loaded again takes the later definition in
+        // its first position.
+        for tool in messages.iter().filter_map(ChatMessage::loaded_tools).flatten() {
+            match positions.get(&tool.name) {
+                Some(&position) if position < listed_len => {}
+                Some(&position) => tools[position] = tool.clone(),
+                None => {
+                    positions.insert(tool.name.clone(), tools.len());
+                    tools.push(tool.clone());
+                }
+            }
         }
 
         // Renderers look referenced tools up by name, so every reference must
-        // name a request-level or message-scoped tool.
+        // name a callable tool.
         if let Some(name) = messages
             .iter()
             .flat_map(ChatMessage::tool_references)
-            .find(|name| !names.contains(*name))
+            .find(|name| !positions.contains_key(*name))
         {
             return Err(Error::ToolReferenceNotFound {
                 name: name.to_owned(),
@@ -644,23 +670,23 @@ impl ResolvedToolContext {
         // With no tool available, `auto` (also the default) has nothing to
         // call and means `none`, while `required` cannot be satisfied.
         let tool_choice = match requested_tool_choice {
-            None | Some(ChatToolChoice::Auto) if effective_tools.is_empty() => ChatToolChoice::None,
+            None | Some(ChatToolChoice::Auto) if tools.is_empty() => ChatToolChoice::None,
             None => ChatToolChoice::Auto,
             Some(tool_choice) => tool_choice,
         };
 
         match &tool_choice {
-            ChatToolChoice::Required if effective_tools.is_empty() => {
+            ChatToolChoice::Required if tools.is_empty() => {
                 return Err(Error::ToolChoiceRequiresTools);
             }
-            ChatToolChoice::Function { name } if !names.contains(name) => {
+            ChatToolChoice::Function { name } if !positions.contains_key(name) => {
                 return Err(Error::ToolChoiceFunctionNotFound { name: name.clone() });
             }
             ChatToolChoice::AllowedTools {
                 mode,
                 names: allowed,
             } => {
-                if let Some(name) = allowed.iter().find(|name| !names.contains(*name)) {
+                if let Some(name) = allowed.iter().find(|name| !positions.contains_key(*name)) {
                     return Err(Error::ToolChoiceFunctionNotFound { name: name.clone() });
                 }
                 if *mode == AllowedToolsMode::Required && allowed.is_empty() {
@@ -674,11 +700,40 @@ impl ResolvedToolContext {
         }
 
         Ok(Self {
-            initial_tools,
-            effective_tools,
+            tools,
+            initial_len,
+            listed_len,
             tool_choice,
             parallel_tool_calls,
         })
+    }
+
+    /// Return request-level tools before message-scoped declarations.
+    pub fn initial_tools(&self) -> &[ChatTool] {
+        &self.tools[..self.initial_len]
+    }
+
+    /// Return the tools listed in the prompt: request-level, then
+    /// message-scoped ones.
+    pub fn tools(&self) -> &[ChatTool] {
+        &self.tools[..self.listed_len]
+    }
+
+    /// Return the tools tool responses loaded that are not listed, in load
+    /// order.
+    pub fn loaded_tools(&self) -> &[ChatTool] {
+        &self.tools[self.listed_len..]
+    }
+
+    /// Return every tool the model may call: the listed tools, then the
+    /// loaded ones.
+    pub fn callable_tools(&self) -> &[ChatTool] {
+        &self.tools
+    }
+
+    /// Return the callable tool with this name.
+    pub fn tool(&self, name: &str) -> Option<&ChatTool> {
+        self.callable_tools().iter().find(|tool| tool.name == name)
     }
 
     /// Return whether tool output parsing is active for this request.
@@ -693,17 +748,17 @@ impl ResolvedToolContext {
                 true
             }
         };
-        allows_calls && !self.effective_tools.is_empty()
+        allows_calls && !self.callable_tools().is_empty()
     }
 
     /// Drop request-level tools when `tool_choice` is `none`, so they are not
-    /// rendered into the prompt. Message-scoped tools stay, as they are part of
-    /// the chat history.
+    /// rendered into the prompt. Message-scoped and loaded tools stay, as they
+    /// are part of the chat history.
     pub(crate) fn exclude_initial_tools_if_none(&mut self) {
         if matches!(self.tool_choice, ChatToolChoice::None) {
-            // `new` places request-level tools first in `effective_tools`.
-            self.effective_tools.drain(..self.initial_tools.len());
-            self.initial_tools.clear();
+            self.tools.drain(..self.initial_len);
+            self.listed_len -= self.initial_len;
+            self.initial_len = 0;
         }
     }
 }
@@ -711,8 +766,9 @@ impl ResolvedToolContext {
 impl Default for ResolvedToolContext {
     fn default() -> Self {
         Self {
-            initial_tools: Vec::new(),
-            effective_tools: Vec::new(),
+            tools: Vec::new(),
+            initial_len: 0,
+            listed_len: 0,
             tool_choice: ChatToolChoice::None,
             parallel_tool_calls: true,
         }
@@ -831,14 +887,15 @@ impl ChatRequest {
         self.messages.iter().any(ChatMessage::has_multimodal)
     }
 
-    /// Return every tool available for this generation.
+    /// Return the tools listed in the prompt: request-level, then
+    /// message-scoped ones.
     pub fn tools(&self) -> &[ChatTool] {
-        &self.tool_context.effective_tools
+        self.tool_context.tools()
     }
 
-    /// Return the available tool with this name, as a tool reference names it.
+    /// Return the callable tool with this name, as a tool reference names it.
     pub fn tool(&self, name: &str) -> Option<&ChatTool> {
-        self.tools().iter().find(|tool| tool.name == name)
+        self.tool_context.tool(name)
     }
 
     /// Return request-level tools before message-scoped declarations.
@@ -846,7 +903,19 @@ impl ChatRequest {
     /// Renderers should use [`Self::tools`] unless their prompt format places
     /// initial and message-scoped declarations differently.
     pub fn initial_tools(&self) -> &[ChatTool] {
-        &self.tool_context.initial_tools
+        self.tool_context.initial_tools()
+    }
+
+    /// Return the tools tool responses loaded that are not listed. Renderers
+    /// show them only where a tool response references them.
+    pub fn loaded_tools(&self) -> &[ChatTool] {
+        self.tool_context.loaded_tools()
+    }
+
+    /// Return every tool the model may call, for output parsing and
+    /// constraints.
+    pub fn callable_tools(&self) -> &[ChatTool] {
+        self.tool_context.callable_tools()
     }
 
     /// Return the resolved tool-choice behavior.
@@ -1065,8 +1134,8 @@ mod tests {
 
         let context = ResolvedToolContext::new(&messages, Vec::new(), None, false).unwrap();
 
-        assert!(context.initial_tools.is_empty());
-        assert_eq!(context.effective_tools, vec![chat_tool("lookup")]);
+        assert!(context.initial_tools().is_empty());
+        assert_eq!(context.tools(), [chat_tool("lookup")]);
         assert_eq!(context.tool_choice, ChatToolChoice::Auto);
         assert!(!context.parallel_tool_calls);
         assert!(context.parsing_enabled());
@@ -1088,11 +1157,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            context
-                .effective_tools
-                .iter()
-                .map(|tool| tool.name.as_str())
-                .collect::<Vec<_>>(),
+            context.tools().iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
             vec!["first", "middle", "last"]
         );
         assert_eq!(context.tool_choice, ChatToolChoice::Required);
@@ -1124,6 +1189,101 @@ mod tests {
 
         let error = ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap_err();
         assert!(matches!(error, Error::ToolReferenceNotFound { name } if name == "lookup"));
+    }
+
+    /// A tool response that references the tools it loaded, like a tool
+    /// search result.
+    fn loading(tools: Vec<ChatTool>) -> ChatMessage {
+        let references = tools
+            .iter()
+            .map(|tool| ChatContentPart::tool_reference(&tool.name))
+            .collect_vec();
+        ChatMessage::ToolResponse {
+            content: references.into(),
+            tool_call_id: "call_0".to_string(),
+            tools: Some(tools),
+        }
+    }
+
+    fn described(name: &str, description: &str) -> ChatTool {
+        ChatTool {
+            description: Some(description.to_string()),
+            ..chat_tool(name)
+        }
+    }
+
+    /// Loaded tools are callable but never listed: a listed tool keeps its
+    /// declaration, and a tool loaded again takes the later definition in its
+    /// first position. References to loaded tools resolve.
+    #[test]
+    fn resolved_tool_context_adds_loaded_tools_after_the_listed_ones() {
+        let messages = vec![
+            ChatMessage::developer("", Some(vec![described("scoped", "declared")])),
+            loading(vec![
+                described("lookup", "loaded"),
+                described("found", "v1"),
+                described("other", "v1"),
+            ]),
+            loading(vec![
+                described("scoped", "loaded"),
+                described("found", "v2"),
+            ]),
+        ];
+
+        let context =
+            ResolvedToolContext::new(&messages, vec![described("lookup", "declared")], None, true)
+                .unwrap();
+
+        let summary = |tools: &[ChatTool]| {
+            tools
+                .iter()
+                .map(|tool| format!("{}: {}", tool.name, tool.description.as_deref().unwrap()))
+                .collect_vec()
+        };
+        expect![[r#"
+            (
+                [
+                    "lookup: declared",
+                ],
+                [
+                    "lookup: declared",
+                    "scoped: declared",
+                ],
+                [
+                    "found: v2",
+                    "other: v1",
+                ],
+            )
+        "#]]
+        .assert_debug_eq(&(
+            summary(context.initial_tools()),
+            summary(context.tools()),
+            summary(context.loaded_tools()),
+        ));
+        assert_eq!(context.tool("found"), Some(&described("found", "v2")));
+    }
+
+    /// Loaded tools count as available tools for the tool choice.
+    #[test]
+    fn resolved_tool_context_resolves_choice_with_loaded_tools() {
+        let messages = vec![loading(vec![chat_tool("found")])];
+        let resolve = |requested| {
+            ResolvedToolContext::new(&messages, Vec::new(), requested, true)
+                .map(|context| context.tool_choice)
+        };
+
+        assert_eq!(resolve(None).unwrap(), ChatToolChoice::Auto);
+        assert_eq!(
+            resolve(Some(ChatToolChoice::Required)).unwrap(),
+            ChatToolChoice::Required
+        );
+        let found = ChatToolChoice::Function {
+            name: "found".to_string(),
+        };
+        assert_eq!(resolve(Some(found.clone())).unwrap(), found);
+        let context = ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap();
+        assert!(context.tools().is_empty());
+        assert!(context.parsing_enabled());
     }
 
     fn allowed(mode: AllowedToolsMode, names: &[&str]) -> ChatToolChoice {
@@ -1207,11 +1367,8 @@ mod tests {
         .unwrap();
 
         let names = |tools: &[ChatTool]| tools.iter().map(|tool| tool.name.clone()).collect_vec();
-        assert_eq!(names(&context.initial_tools), ["lookup", "search"]);
-        assert_eq!(
-            names(&context.effective_tools),
-            ["lookup", "search", "scoped"]
-        );
+        assert_eq!(names(context.initial_tools()), ["lookup", "search"]);
+        assert_eq!(names(context.tools()), ["lookup", "search", "scoped"]);
         assert_eq!(
             xgrammar_structural_tag::ToolChoice::from(&context.tool_choice),
             xgrammar_structural_tag::ToolChoice::allowed_tools(
@@ -1222,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_tool_context_validates_named_choice_against_effective_tools() {
+    fn resolved_tool_context_validates_named_choice_against_callable_tools() {
         let messages = vec![ChatMessage::developer("", Some(vec![chat_tool("lookup")]))];
         let context = ResolvedToolContext::new(
             &messages,

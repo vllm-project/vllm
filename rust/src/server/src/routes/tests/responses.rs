@@ -1768,3 +1768,337 @@ async fn responses_render_carries_request_fields() {
         "{json}"
     );
 }
+
+fn tool_search_tool() -> serde_json::Value {
+    json!({"type": "tool_search", "execution": "client"})
+}
+
+/// The Jira namespace a tool search loads, with its function deferred.
+fn jira_namespace_tool() -> serde_json::Value {
+    json!({
+        "type": "namespace",
+        "name": "jira",
+        "description": "Jira tools.",
+        "tools": [{
+            "type": "function",
+            "name": "search_issues",
+            "description": "Search Jira issues with a JQL query.",
+            "defer_loading": true,
+            "parameters": {
+                "type": "object",
+                "properties": {"jql": {"type": "string", "description": "The JQL query."}},
+                "required": ["jql"],
+                "additionalProperties": false
+            }
+        }]
+    })
+}
+
+/// One tool call of `name` in the fake Qwen3 output format.
+fn qwen3_tool_call_output_specs(
+    name: &str,
+    arguments: &str,
+    finish_reason: EngineCoreFinishReason,
+) -> Vec<(Vec<u32>, Option<EngineCoreFinishReason>)> {
+    let call =
+        format!("<tool_call>\n{{\"name\":\"{name}\", \"arguments\":{arguments}}}\n</tool_call>");
+    vec![(bytes_to_token_ids(call.as_bytes()), Some(finish_reason))]
+}
+
+/// A call of the `tool_search` tool is a `tool_search_call` item, streamed as
+/// added and done with no argument events, and incomplete when the token
+/// limit cut generation; the tools are echoed as declared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_tool_search_calls_are_tool_search_call_items() {
+    for (finish_reason, status) in [
+        (EngineCoreFinishReason::Stop, "completed"),
+        (EngineCoreFinishReason::Length, "incomplete"),
+    ] {
+        for stream in [false, true] {
+            let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+                Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+                qwen3_tool_call_output_specs("tool_search", r#"{"query":"jira"}"#, finish_reason),
+            )
+            .await;
+            let request = json!({
+                "input": "Find a tool that can search Jira, then list my open bugs.",
+                "tools": [tool_search_tool()],
+                "tool_choice": "required",
+                "stream": stream,
+            });
+            let response = responses_call(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+            engine_task.await.expect("mock engine task");
+            let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+
+            let json = if stream {
+                let payloads = sse_json_payloads(&text);
+                let items = payloads
+                    .iter()
+                    .filter(|payload| payload["type"] != "response.created")
+                    .filter(|payload| payload["type"] != "response.in_progress")
+                    .map(|payload| payload["type"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                let terminal = if status == "completed" {
+                    "response.completed"
+                } else {
+                    "response.incomplete"
+                };
+                assert_eq!(
+                    items,
+                    [
+                        "response.output_item.added",
+                        "response.output_item.done",
+                        terminal
+                    ],
+                    "{text}"
+                );
+                let (added, done) = (&payloads[2]["item"], &payloads[3]["item"]);
+                assert_eq!(added["status"], "in_progress", "{text}");
+                assert_eq!(added["arguments"], json!({}), "{text}");
+                assert_eq!(
+                    (&added["id"], &added["call_id"]),
+                    (&done["id"], &done["call_id"])
+                );
+                let terminal = payloads.last().expect("terminal event")["response"].clone();
+                assert_eq!(terminal["output"], json!([done]));
+                terminal
+            } else {
+                serde_json::from_str(&text).expect("decode json")
+            };
+
+            let call = &json["output"][0];
+            assert_eq!(json["output"].as_array().unwrap().len(), 1, "{json}");
+            assert_eq!(call["type"], "tool_search_call", "{json}");
+            assert!(call["id"].as_str().unwrap().starts_with("tsc_"), "{json}");
+            assert!(
+                call["call_id"].as_str().unwrap().starts_with("call_"),
+                "{json}"
+            );
+            assert_eq!(call["execution"], "client", "{json}");
+            assert_eq!(call["status"], status, "{json}");
+            assert_eq!(call["arguments"], json!({"query": "jira"}), "{json}");
+            assert_eq!(json["tools"], json!([tool_search_tool()]));
+        }
+    }
+}
+
+/// A tool search result replayed in the input loads its tools, declared or
+/// not: the model may call them, and a call of a loaded namespace function is
+/// reported with its namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_tool_search_results_load_callable_tools() {
+    for tools in [
+        json!([tool_search_tool(), jira_namespace_tool()]),
+        json!([tool_search_tool()]),
+    ] {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+            qwen3_tool_call_output_specs(
+                "jira__search_issues",
+                r#"{"jql":"assignee = currentUser()"}"#,
+                EngineCoreFinishReason::Stop,
+            ),
+        )
+        .await;
+        let response = responses_call(
+            &app,
+            json!({
+                "input": [
+                    {"role": "user", "content": "Find a tool that can search Jira, then list my open bugs."},
+                    {
+                        "type": "tool_search_call",
+                        "call_id": "call_1",
+                        "execution": "client",
+                        "arguments": {"query": "jira"}
+                    },
+                    {
+                        "type": "tool_search_output",
+                        "call_id": "call_1",
+                        "execution": "client",
+                        "tools": [jira_namespace_tool()]
+                    }
+                ],
+                "tools": tools,
+                "tool_choice": "required",
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.await.expect("mock engine task");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+
+        let call = &json["output"][0];
+        assert_eq!(call["type"], "function_call", "{json}");
+        assert_eq!(
+            (&call["namespace"], &call["name"]),
+            (&json!("jira"), &json!("search_issues")),
+            "{json}"
+        );
+        assert_eq!(call["arguments"], r#"{"jql":"assignee = currentUser()"}"#);
+        assert_eq!(json["tools"], tools);
+    }
+}
+
+/// A named tool choice may force a tool that only a search loaded, by its
+/// flat name or, for a namespace function, by its function name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_tool_choice_can_force_a_tool_a_search_loaded() {
+    let jira_search = json!({
+        "type": "function",
+        "name": "jira_search",
+        "parameters": {"type": "object", "properties": {"jql": {"type": "string"}}}
+    });
+    for (chosen, called) in [
+        ("jira_search", "jira_search"),
+        ("jira__search_issues", "jira__search_issues"),
+        ("search_issues", "jira__search_issues"),
+    ] {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+            qwen3_tool_call_output_specs(
+                called,
+                r#"{"jql":"assignee = currentUser()"}"#,
+                EngineCoreFinishReason::Stop,
+            ),
+        )
+        .await;
+        let response = responses_call(
+            &app,
+            json!({
+                "input": [
+                    {"role": "user", "content": "List my open bugs."},
+                    {"type": "tool_search_call", "call_id": "call_1", "arguments": {"query": "jira"}},
+                    {
+                        "type": "tool_search_output",
+                        "call_id": "call_1",
+                        "tools": [jira_search, jira_namespace_tool()]
+                    }
+                ],
+                "tools": [tool_search_tool()],
+                "tool_choice": {"type": "function", "name": chosen},
+            }),
+        )
+        .await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+        assert_eq!(status, StatusCode::OK, "{chosen}: {json}");
+        engine_task.await.expect("mock engine task");
+
+        assert_eq!(
+            json["tool_choice"],
+            json!({"type": "function", "name": called}),
+            "{chosen}"
+        );
+        let call = &json["output"][0];
+        assert_eq!(call["type"], "function_call", "{json}");
+        let reported = match call["namespace"].as_str() {
+            Some(namespace) => format!("{namespace}__{}", call["name"].as_str().unwrap()),
+            None => call["name"].as_str().unwrap().to_string(),
+        };
+        assert_eq!(reported, called, "{json}");
+    }
+}
+
+/// This frontend runs no tool search, and a search cannot load one.
+#[tokio::test]
+async fn responses_reject_tool_search_tools_the_client_does_not_run() {
+    for (tools, input, expected) in [
+        (
+            json!([{"type": "tool_search"}]),
+            json!("hi"),
+            "missing field `execution`",
+        ),
+        (
+            json!([{"type": "tool_search", "execution": "server"}]),
+            json!("hi"),
+            "unknown variant `server`, expected `client`",
+        ),
+        (
+            json!([tool_search_tool()]),
+            json!([
+                {"type": "tool_search_call", "call_id": "call_1", "arguments": {}},
+                {"type": "tool_search_output", "call_id": "call_1", "tools": [tool_search_tool()]}
+            ]),
+            "tool_search_output items cannot load a tool_search tool.",
+        ),
+    ] {
+        let (status, json) = post_json(
+            &mut test_render_app(),
+            "/v1/responses/render",
+            json!({"model": "render-model", "input": input, "tools": tools}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let message = json["error"]["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
+/// A chat template that expands tool references from `tools` gets the search
+/// result as references when it lists every loaded tool, and as schema lines
+/// otherwise, as does a template that does not render references.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_render_writes_tool_search_results_as_the_template_allows() {
+    const EXPANDS_REFERENCES: &str = "{%- for m in messages %}{{ m.role }}:\
+        {%- if m.content is string %}{{ m.content }}\
+        {%- else %}{%- for p in m.content %}\
+        {%- if p.type == 'tool_reference' %}{%- for t in tools %}\
+        {%- if t.function.name == p.name %}<{{ t.function.description }}>{%- endif %}\
+        {%- endfor %}{%- else %}{{ p.text }}{%- endif %}\
+        {%- endfor %}{%- endif %};{%- endfor %}";
+    const PRINTS_TEXT: &str = "{%- for m in messages %}{{ m.role }}:{{ m.content }};{%- endfor %}";
+    let mut results = Vec::new();
+    for (template, tools) in [
+        (
+            EXPANDS_REFERENCES,
+            json!([tool_search_tool(), jira_namespace_tool()]),
+        ),
+        (EXPANDS_REFERENCES, json!([tool_search_tool()])),
+        (
+            PRINTS_TEXT,
+            json!([tool_search_tool(), jira_namespace_tool()]),
+        ),
+    ] {
+        let backend = hf_chat_backend(template).await;
+        let mut app = build_render_router(Arc::new(RenderState {
+            model: "backend-model".to_string(),
+            served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+            max_model_len: None,
+            text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+            chat: ChatRequestProcessor::new(backend, None, None),
+            lora_modules: Vec::new(),
+        }));
+        let (status, rendered) = post_json(
+            &mut app,
+            "/v1/responses/render",
+            json!({
+                "model": "render-model",
+                "input": [
+                    {"role": "user", "content": "Find my open bugs."},
+                    {"type": "tool_search_call", "call_id": "call_1", "arguments": {}},
+                    {"type": "tool_search_output", "call_id": "call_1", "tools": [jira_namespace_tool()]}
+                ],
+                "tools": tools,
+                // The test model has no tool parser.
+                "tool_choice": "none",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        let ids: Vec<u32> = serde_json::from_value(rendered["token_ids"].clone()).unwrap();
+        let prompt = fake_chat_tokenizer().decode(&ids, false).unwrap();
+        results.push(prompt.split_once("tool:").unwrap().1.to_string());
+    }
+    expect_test::expect![[r#"
+        <Search Jira issues with a JQL query.>;
+        {"name": "jira__search_issues", "parameters": {"type": "object", "properties": {"jql": {"type": "string", "description": "The JQL query."}}, "required": ["jql"], "additionalProperties": false}, "type": "function", "description": "Search Jira issues with a JQL query."};
+        {"name": "jira__search_issues", "parameters": {"type": "object", "properties": {"jql": {"type": "string", "description": "The JQL query."}}, "required": ["jql"], "additionalProperties": false}, "type": "function", "description": "Search Jira issues with a JQL query."};"#]].assert_eq(&results.join("\n"));
+}

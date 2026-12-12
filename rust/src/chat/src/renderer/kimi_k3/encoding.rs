@@ -123,6 +123,7 @@ pub(super) fn render_request_with_media_order(
             let ChatMessage::ToolResponse {
                 content,
                 tool_call_id,
+                ..
             } = message
             else {
                 unreachable!("pending tool run only holds tool responses");

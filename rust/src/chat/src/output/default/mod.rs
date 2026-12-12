@@ -75,7 +75,7 @@ impl DefaultChatOutputProcessor {
             parser,
             max_tool_calls: request.max_tool_calls(),
             grammar_inputs: Some(GrammarInputs {
-                tools: request.tools().to_vec(),
+                tools: request.callable_tools().to_vec(),
                 tool_choice: request.tool_choice().into(),
                 tool_strict_level,
                 parallel_tool_calls: request.parallel_tool_calls(),
@@ -158,7 +158,8 @@ mod tests {
     use crate::parser::unified::{HfTemplateError, ResponseTemplate};
     use crate::parser::{ParserSelection, ToolStrictLevel};
     use crate::request::{
-        AllowedToolsMode, ChatRequest, ChatTool, ChatToolChoice, ResolvedToolContext,
+        AllowedToolsMode, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
+        ResolvedToolContext,
     };
 
     /// Resolve the selections for `model_id` and build one request's processor.
@@ -278,6 +279,52 @@ mod tests {
         assert_eq!(parameters, strict);
         assert_ne!(envelope, parameters);
         assert!(build(ToolStrictLevel::Parameter, None, ChatToolChoice::None).is_none());
+    }
+
+    /// A tool that a tool response loaded constrains the output like a
+    /// declared one, though it is never listed in the prompt.
+    #[test]
+    fn output_grammar_covers_loaded_tools() {
+        let search = ChatTool {
+            name: "search".to_string(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+            strict: Some(true),
+            defer_loading: None,
+        };
+        let grammar = |messages: Vec<ChatMessage>, tools| {
+            let tool_context =
+                ResolvedToolContext::new(&messages, tools, Some(ChatToolChoice::Required), true)
+                    .unwrap();
+            let mut request = ChatRequest {
+                messages,
+                tool_context,
+                ..ChatRequest::for_test()
+            };
+            let mut processor = new_processor(
+                &mut request,
+                "other-model",
+                tokenizer(),
+                &ParserSelection::Explicit("qwen3_coder".to_string()),
+                &ParserSelection::None,
+                None,
+            )
+            .unwrap();
+            processor.initialize(&[]).unwrap();
+            processor.build_output_grammar().unwrap()
+        };
+        let loading = ChatMessage::ToolResponse {
+            content: vec![ChatContentPart::tool_reference("search")].into(),
+            tool_call_id: "call_0".to_string(),
+            tools: Some(vec![search.clone()]),
+        };
+
+        let declared = grammar(vec![ChatMessage::user("hi")], vec![search]);
+        assert!(declared.is_some());
+        assert_eq!(
+            grammar(vec![ChatMessage::user("hi"), loading], Vec::new()),
+            declared
+        );
     }
 
     #[tokio::test]

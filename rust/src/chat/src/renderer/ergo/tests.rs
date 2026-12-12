@@ -19,7 +19,9 @@ use super::{
     INTERACTION_START, REASONING_END, REASONING_START,
 };
 use crate::renderer::test_utils::tool_search_request;
-use crate::request::{ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode};
+use crate::request::{
+    ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantToolCall, ChatRenderer, EffortValue};
 
 const C0: u32 = 256;
@@ -163,7 +165,7 @@ fn tools_join_the_first_system_turn() {
         ChatMessage::system("second"),
         ChatMessage::user("hi"),
     ]);
-    request.tool_context.effective_tools = vec![
+    let tools = vec![
         ChatTool {
             name: "get_weather".to_string(),
             description: None,
@@ -183,6 +185,7 @@ fn tools_join_the_first_system_turn() {
             defer_loading: None,
         },
     ];
+    request.tool_context = ResolvedToolContext::new(&request.messages, tools, None, true).unwrap();
     expect![[r#"
         System<ctrl0>be brief
         The tool definition is:
@@ -198,13 +201,14 @@ fn tools_join_the_first_system_turn() {
 
 fn tool_payload(parameters: Value) -> crate::error::Result<String> {
     let mut req = request(vec![ChatMessage::system("s"), ChatMessage::user("u")]);
-    req.tool_context.effective_tools = vec![ChatTool {
+    let tools = vec![ChatTool {
         name: "f".to_string(),
         description: Some("café 列表".to_string()),
         parameters,
         strict: Some(true),
         defer_loading: None,
     }];
+    req.tool_context = ResolvedToolContext::new(&req.messages, tools, None, true).unwrap();
     let renderer = ErgoChatRenderer::new(tokenizer(), HashMap::new()).unwrap();
     let Prompt::TokenIds(ids) = renderer.render(&req)?.prompt else {
         panic!("Ergo renders token IDs");

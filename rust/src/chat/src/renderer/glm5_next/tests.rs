@@ -12,6 +12,9 @@ use vllm_tokenizer::{DynTokenizer, HuggingFaceTokenizer};
 use super::{Glm5NextChatRenderer, encoding};
 use crate::renderer::hf::{ChatTemplateContentFormatOption, HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::prompt_writer::{PromptWriter, SpecialTokenizer};
+use crate::renderer::test_utils::{
+    assert_tool_search_keeps_prompt_prefix, loaded_tool_search_request,
+};
 use crate::request::{
     ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
 };
@@ -298,12 +301,9 @@ fn tool_references_expand_like_existing_hf_renderer() {
     let mut request = tool_request(1);
     request.messages[3] =
         ChatMessage::tool_response(vec![ChatContentPart::tool_reference("lookup")], "call_0");
-    for tools in [
-        &mut request.tool_context.initial_tools,
-        &mut request.tool_context.effective_tools,
-    ] {
-        tools[0].defer_loading = Some(true);
-    }
+    let mut tools = request.tools().to_vec();
+    tools[0].defer_loading = Some(true);
+    request.tool_context = ResolvedToolContext::new(&request.messages, tools, None, true).unwrap();
     for (name, template) in CHECKPOINT_TEMPLATES {
         let prompt = native.render(&request).unwrap().prompt;
         for content_format in [
@@ -324,6 +324,31 @@ fn tool_references_expand_like_existing_hf_renderer() {
             prompt.contains("<tool_response><tools>\n{\"name\": \"lookup\""),
             "{name}: {prompt}"
         );
+    }
+}
+
+/// A tool that a search loaded reaches the template as a deferred tool: it is
+/// not listed up front, and the result's reference expands to its definition,
+/// as the checkpoint templates render a declared deferred tool.
+#[test]
+fn tools_loaded_by_tool_search_expand_like_declared_deferred_tools() {
+    let native = Glm5NextChatRenderer::default();
+    let prompt = assert_tool_search_keeps_prompt_prefix(|request| {
+        native.render(request).unwrap().prompt.into_text().unwrap()
+    });
+    assert!(
+        prompt.contains("<tool_response><tools>\n{\"name\": \"get_weather\""),
+        "{prompt}"
+    );
+
+    let mut declared = loaded_tool_search_request(true);
+    let mut tools = declared.callable_tools().to_vec();
+    tools[1].defer_loading = Some(true);
+    declared.tool_context =
+        ResolvedToolContext::new(&declared.messages, tools, None, true).unwrap();
+    for (name, template) in CHECKPOINT_TEMPLATES {
+        let hf = hf_renderer(template).render(&declared).unwrap().prompt;
+        assert_eq!(prompt, hf.into_text().unwrap(), "{name}");
     }
 }
 
