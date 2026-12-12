@@ -863,3 +863,84 @@ def test_decode_attention_sliding_window(H_Q, H_KV, D_QK, D_V, is_mla, sliding_w
         sliding_window=sliding_window,
     )
     torch.testing.assert_close(o.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "H_Q,H_KV,D_QK,D_V,is_mla",
+    [
+        (16, 1, 576, 512, True),  # MLA path (grouped kernel, v = trans(k))
+        (32, 32, 128, 128, False),  # MHA path (normal kernel)
+    ],
+)
+@pytest.mark.parametrize("sliding_window", [None, 700])
+def test_decode_attention_fixed_split_len(H_Q, H_KV, D_QK, D_V, is_mla, sliding_window):
+    """With `split_len`, a row's splits depend on its own length only, so its
+    output and LSE are the same bits alone and in a batch that launches more
+    splits (batch-invariant decode), and still match the reference."""
+    set_random_seed(0)
+    PAGE_SIZE = 16
+    num_pages = 2048
+    split_len = 512
+    dtype = torch.bfloat16
+    sm_scale = 1.0 / (D_QK**0.5)
+    seq_lens = torch.tensor([1500, 3, 4100, 513, 2049], device=DEVICE_TYPE)
+    B = seq_lens.numel()
+    max_pages = cdiv(int(seq_lens.max()), PAGE_SIZE)
+    req_to_page = torch.randperm(num_pages, device=DEVICE_TYPE)[: B * max_pages]
+    req_to_page = req_to_page.view(B, max_pages)
+
+    q = torch.randn(B, H_Q, D_QK, dtype=dtype, device=DEVICE_TYPE)
+    k_buffer = torch.randn(
+        num_pages, PAGE_SIZE, H_KV, D_QK, dtype=dtype, device=DEVICE_TYPE
+    )
+    v_buffer = (
+        k_buffer[..., :D_V]
+        if is_mla
+        else torch.randn(
+            num_pages, PAGE_SIZE, H_KV, D_V, dtype=dtype, device=DEVICE_TYPE
+        )
+    )
+
+    def run(rows, num_kv_splits):
+        o = torch.empty(len(rows), H_Q, D_V, dtype=dtype, device=DEVICE_TYPE)
+        lse = torch.empty(len(rows), H_Q, dtype=torch.float32, device=DEVICE_TYPE)
+        attn_logits = torch.empty(
+            (len(rows), H_Q, num_kv_splits, D_V + 1),
+            dtype=torch.float32,
+            device=DEVICE_TYPE,
+        )
+        decode_attention_fwd(
+            q[rows],
+            k_buffer,
+            v_buffer,
+            o,
+            lse,
+            req_to_page[rows],
+            seq_lens[rows],
+            attn_logits,
+            num_kv_splits,
+            sm_scale,
+            PAGE_SIZE,
+            is_mla=is_mla,
+            sliding_window=sliding_window,
+            split_len=split_len,
+        )
+        return o, lse
+
+    # The batch needs 9 splits for its 4100-token row; row 0 alone needs 3.
+    o, lse = run(list(range(B)), num_kv_splits=16)
+    o_alone, lse_alone = run([0], num_kv_splits=4)
+    assert torch.equal(o[:1], o_alone)
+    assert torch.equal(lse[:1], lse_alone)
+
+    ref = _decode_reference(
+        q,
+        k_buffer,
+        v_buffer,
+        req_to_page,
+        seq_lens,
+        PAGE_SIZE,
+        sm_scale,
+        sliding_window=sliding_window,
+    )
+    torch.testing.assert_close(o.float(), ref, atol=2e-2, rtol=2e-2)
