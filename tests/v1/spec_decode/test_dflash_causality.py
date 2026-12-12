@@ -14,7 +14,9 @@ import pytest
 from vllm.model_executor.models.qwen3_dflash import (
     _dflash_layer_causal,
     _get_dflash_fc_input_size,
+    _resolve_layer_attention,
     dflash_has_any_non_causal,
+    dflash_has_any_sliding,
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     get_eagle3_aux_layers_from_config,
@@ -65,6 +67,53 @@ def _config(num_hidden_layers, layer_types=None, causal_override=None, is_causal
 )
 def test_dflash_has_any_non_causal(config, expected):
     assert dflash_has_any_non_causal(config) is expected
+
+
+def _window_config(layer_types=None, windows=None, max_positions=32768):
+    return SimpleNamespace(
+        num_hidden_layers=len(windows or layer_types or [None] * 5),
+        layer_types=layer_types,
+        dflash_config={"draft_layer_context_windows": windows}
+        if windows is not None
+        else {},
+        max_position_embeddings=max_positions,
+    )
+
+
+def test_layer_window_from_layer_types():
+    config = _window_config(
+        layer_types=["sliding_attention", "full_attention"],
+        max_positions=32768,
+    )
+    config.dflash_config["swa_window_size"] = 2048
+    assert _resolve_layer_attention(config, 0)[0] == 2048
+    assert _resolve_layer_attention(config, 1)[0] is None
+
+
+def test_layer_window_from_per_layer_context_windows():
+    """Qwen3.8-27B-DMTP states the window per layer and leaves `layer_types` at
+    full attention; the layer still runs with the window it was trained with."""
+    config = _window_config(layer_types=["full_attention"] * 5, windows=[2048] * 5)
+    assert dflash_has_any_sliding(config) is True
+    assert [_resolve_layer_attention(config, i)[0] for i in range(5)] == [2048] * 5
+
+
+def test_per_layer_window_wider_than_context_is_full_attention():
+    """Qwen3.6-27B-DMTP records a 4096 window for a 3072-token model, so the
+    window never binds and the layers stay full attention."""
+    config = _window_config(
+        layer_types=["full_attention"] * 5,
+        windows=[4096] * 5,
+        max_positions=3072,
+    )
+    assert dflash_has_any_sliding(config) is False
+    assert _resolve_layer_attention(config, 0)[0] is None
+
+
+def test_layer_types_win_over_per_layer_windows():
+    config = _window_config(layer_types=["sliding_attention"] * 2, windows=[512, 512])
+    config.dflash_config["swa_window_size"] = 2048
+    assert _resolve_layer_attention(config, 0)[0] == 2048
 
 
 def test_dflash_layer_causal_is_per_layer():
