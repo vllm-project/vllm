@@ -48,6 +48,9 @@ def matmul_decoded(
     scales: torch.Tensor,
     table: torch.Tensor,
     n: int,
+    *,
+    chunk_rows: int = 0,
+    batched: bool = False,
 ) -> torch.Tensor:
     k = x.size(-1)
     decoded = x.new_empty((n, k))
@@ -64,4 +67,16 @@ def matmul_decoded(
         block_k,
         num_warps=4,
     )
-    return torch.matmul(x, decoded.t())
+    rhs = decoded.t()
+    if not chunk_rows:
+        return torch.matmul(x, rhs)
+    if batched:
+        rows = x.reshape(-1, chunk_rows, k)
+        return torch.bmm(rows, rhs.expand(rows.size(0), -1, -1)).view(-1, n)
+
+    out = x.new_empty((x.size(0), n))
+    for rows, destination in zip(
+        x.split(chunk_rows), out.split(chunk_rows), strict=True
+    ):
+        torch.mm(rows, rhs, out=destination)
+    return out

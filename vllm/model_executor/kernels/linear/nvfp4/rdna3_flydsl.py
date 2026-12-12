@@ -15,7 +15,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
-from .rdna3.config import NVFP4_GROUP_SIZE, select_config
+from .rdna3.config import NVFP4_GROUP_SIZE, select_config, select_decoded_matmul_config
 
 _SUPPORTED_ACTIVATION_DTYPES = (torch.bfloat16, torch.float16)
 
@@ -39,13 +39,33 @@ def _rdna3_nvfp4_gemm(
     m, k = x.shape
     if m == 0:
         return x.new_empty((m, out_features))
-    config = select_config(m, out_features, k, num_cu)
+    bf16_aligned = x.dtype == torch.bfloat16 and x.storage_offset() % 8 == 0
+    config = select_config(
+        m,
+        out_features,
+        k,
+        num_cu,
+        bf16_aligned=bf16_aligned,
+    )
     table = tables[0 if x.dtype == torch.bfloat16 else 1]
     with torch.accelerator.device_index(x.device.index):
         if config is None:
             from .rdna3.dequant import matmul_decoded
 
-            return matmul_decoded(x, weight, scales, table, out_features)
+            chunk_rows, batched = (
+                select_decoded_matmul_config(m, out_features, k, num_cu)
+                if bf16_aligned
+                else (0, False)
+            )
+            return matmul_decoded(
+                x,
+                weight,
+                scales,
+                table,
+                out_features,
+                chunk_rows=chunk_rows,
+                batched=batched,
+            )
         from .rdna3.kernel import gemm
 
         return gemm(x, weight, scales, table, out_features, config)
@@ -70,7 +90,7 @@ direct_register_custom_op(
 
 
 class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
-    """Dense software NVFP4 with fused half-precision WMMA."""
+    """Dense software NVFP4 with fused half-precision matmul."""
 
     @staticmethod
     def is_gfx1151_device() -> bool:

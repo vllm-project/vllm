@@ -1019,6 +1019,57 @@ def test_nvfp4_dense_emulation(
             "compressed-tensors", True, torch.float16, 96, 1280, 3, id="split-k-w4a16"
         ),
         pytest.param(
+            "compressed-tensors", True, torch.bfloat16, 96, 5120, 1, id="dot-w4a16"
+        ),
+        pytest.param(
+            "compressed-tensors", False, torch.bfloat16, 96, 5120, 1, id="dot-w4a4"
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            96,
+            5120,
+            19,
+            id="dot-partial-fifth-row-tile-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            2048,
+            8192,
+            1,
+            id="dot-wmma-crossover-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            False,
+            torch.bfloat16,
+            5120,
+            2048,
+            1,
+            id="dot-wmma-crossover-w4a4",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            False,
+            torch.bfloat16,
+            2048,
+            8192,
+            7,
+            id="dot-partial-m-tile-w4a4",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            3840,
+            12288,
+            257,
+            id="prefill-row-split-w4a16",
+        ),
+        pytest.param(
             "compressed-tensors",
             True,
             torch.bfloat16,
@@ -1026,6 +1077,69 @@ def test_nvfp4_dense_emulation(
             2192,
             513,
             id="narrow-prefill-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            96,
+            5120,
+            128,
+            id="workgroup-split-k-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            848,
+            7168,
+            6,
+            id="wmma-local-split-crossover-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            96,
+            5120,
+            512,
+            id="lds-palette-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            576,
+            7168,
+            512,
+            id="tall-lds-palette-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            576,
+            7168,
+            2048,
+            id="decoded-chunked-matmul-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            576,
+            7168,
+            6144,
+            id="decoded-batched-matmul-w4a16",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            1600,
+            9216,
+            1024,
+            id="paired-k16-weight-loads-w4a16",
         ),
         pytest.param("quark", False, torch.bfloat16, 96, 1280, 3, id="quark-w4a4"),
     ],
@@ -1086,7 +1200,11 @@ def test_rdna_nvfp4_linear_replays_checkpoint_semantics(
     if use_a16 and rows < 16:
         # A one-row view can be contiguous with a different leading stride.
         padded_row = torch.randn(1, k + 16, device="cuda", dtype=dtype) / 8
-        activations += (padded_row[:, :k],)
+        activations += (
+            padded_row[:, :k],
+            padded_row[:, 1 : k + 1],
+            padded_row[:, 2 : k + 2],
+        )
     empty = activations[0][:0]
     torch.testing.assert_close(
         scheme.apply_weights(layer, empty, bias), empty.new_empty((0, n))

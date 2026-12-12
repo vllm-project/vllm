@@ -84,11 +84,15 @@ kernels:
 
 The FlyDSL backend for dense NVFP4 layers targets ROCm gfx1151 (RDNA 3.5) and
 requires `flydsl>=0.4.1`. It repacks the compressed weights at load time.
-The selector uses the output grid and K dimension to choose a wave32 WMMA
-schedule with fused weight decode. Long prefill on narrow projections can
-decode the layer once before GEMM.
+Small BF16 batches can use fused weight decode and BF16 pair dots. The switch
+to wave32 WMMA depends on the token count, projection width, and K alignment.
+Some narrow WMMA schedules reduce K slices within a workgroup or share the
+decode table in LDS. Selected BF16 prefill schedules load two adjacent K16
+weight groups and their scales together. Long prefill on narrow projections
+can decode the weights once per call and reuse them across chunked or batched
+GEMMs.
 
-Both activation schemes use BF16 or FP16 WMMA.
+Both activation schemes compute with 16-bit activations.
 
 - **W4A16 (`nvfp4_w4a16`)** feeds BF16 or FP16 activations directly into the
   GEMM with packed NVFP4 weights.
