@@ -23,6 +23,10 @@ vllm serve /path/to/verifier --speculative-config \
     '{"model": "/path/to/speculator", "method": "eagle3", "num_speculative_tokens": 1}'
 ```
 
+## Declared training languages
+
+A Speculators checkpoint can set `speculators_config.languages` to the BCP 47 tags of the languages its training data and draft vocabulary were built for, for example `["en", "zh-Hans"]`. vLLM logs them when the draft loads; acceptance may be low for other output languages. The field is optional and does not change speculative decoding; a malformed value is ignored with a warning.
+
 ## Why use Speculators?
 
 Large language models generate text one token at a time, which creates a fundamental bottleneck: each token requires a full forward pass through the model, leaving GPU compute underutilized while waiting for memory-bound operations.
