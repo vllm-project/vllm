@@ -2660,6 +2660,10 @@ def test_engram_model_support(
     monkeypatch.setattr(
         current_platform, "is_cuda_alike", lambda: platform in ("cuda", "rocm")
     )
+    monkeypatch.setattr(
+        "vllm.utils.platform_utils.cuda_get_device_properties",
+        lambda device, names: (False,),
+    )
     model = (
         cast(
             ModelConfig,
@@ -2697,8 +2701,51 @@ def test_engram_model_support(
         assert resolved.engram_config.cpu_offload is True
 
 
-def test_engram_cpu_offload_default():
+@pytest.mark.parametrize("is_integrated,expected", [(False, True), (True, False)])
+def test_engram_cpu_offload_default(monkeypatch, is_integrated, expected):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        "vllm.utils.platform_utils.cuda_get_device_properties",
+        lambda device, names: (is_integrated,),
+    )
+    assert EngramConfig().cpu_offload is expected
+    assert EngramConfig(cpu_offload=True).cpu_offload is True
+    assert EngramConfig(cpu_offload=False).cpu_offload is False
+    assert EngramConfig(dp_shared_memory=True).cpu_offload is True
+    assert EngramConfig(use_thp=True).cpu_offload is True
+    assert (
+        EngramConfig(
+            peer_group_size=4,
+            peer_group_store="/shared/peers",
+            peer_group_transport="rdma",
+            peer_group_thp_dir="/dev/shm/thp",
+        ).cpu_offload
+        is True
+    )
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
     assert EngramConfig().cpu_offload is True
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_engram_default_does_not_initialize_cuda():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent("""
+                from vllm.config.engram import EngramConfig
+                from vllm.utils.platform_utils import cuda_is_initialized
+
+                assert not cuda_is_initialized()
+                cfg = EngramConfig()
+                assert isinstance(cfg.cpu_offload, bool)
+                assert not cuda_is_initialized()
+            """),
+        ],
+        check=True,
+        timeout=60,
+    )
 
 
 def test_engram_config_defaults_to_none():
@@ -2767,6 +2814,10 @@ def test_engram_explicit_config_requires_supported_model():
 def test_engram_draft_config_validates_target(monkeypatch, target_has_ple, explicit):
     """MTP may inherit cross-DP sharding without having its own PLE layers."""
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(
+        "vllm.utils.platform_utils.cuda_get_device_properties",
+        lambda device, names: (False,),
+    )
     target = SimpleNamespace(
         architecture="Qwen4ExpForCausalLM",
         hf_text_config=SimpleNamespace(ple_layer_ids=[1] if target_has_ple else []),
