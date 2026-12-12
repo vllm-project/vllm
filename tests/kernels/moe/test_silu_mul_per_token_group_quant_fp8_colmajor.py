@@ -83,7 +83,7 @@ def reference_with_clamp(
     return reference(torch.cat([gate, up], dim=-1), use_ue8m0)
 
 
-@pytest.mark.parametrize("T", [128, 256, 512])
+@pytest.mark.parametrize("T", [0, 1, 17, 128, 129, 256, 512])
 @pytest.mark.parametrize("N", [128 * 2, 256 * 2, 768 * 2, 2048 * 2, 7168 * 2])
 def test_silu_mul_fp8_quant_deep_gemm(T: int, N: int):
     set_random_seed(42)
