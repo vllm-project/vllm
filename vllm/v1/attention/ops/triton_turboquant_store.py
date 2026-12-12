@@ -26,7 +26,7 @@ from vllm.v1.attention.ops.triton_turboquant_decode import _use_fp8_e4b15
 def _store_quantized_value(
     Value_ptr,
     KV_cache_ptr,
-    base,  # pid * D offset into Value_ptr
+    stride_value_dim: tl.constexpr,
     slot_base,  # byte offset into KV_cache_ptr for this slot+head
     d_offs,  # tl.arange(0, BLOCK_D)
     d_mask,  # d_offs < D
@@ -40,11 +40,11 @@ def _store_quantized_value(
 ):
     """Uniform quantization of values to VQB bits, pack, and store with scale/zero."""
     val_cache_offset = KPS
+    val_vec = tl.load(Value_ptr + d_offs * stride_value_dim, mask=d_mask, other=0.0).to(
+        tl.float32
+    )
 
     if VQB == 3:
-        val_vec = tl.load(Value_ptr + base + d_offs, mask=d_mask, other=0.0).to(
-            tl.float32
-        )
         val_min = tl.min(tl.where(d_mask, val_vec, float("inf")), axis=0)
         val_max = tl.max(tl.where(d_mask, val_vec, -float("inf")), axis=0)
         v_scale = (val_max - val_min) / 7.0
@@ -95,9 +95,6 @@ def _store_quantized_value(
         )
 
     else:  # VQB == 4
-        val_vec = tl.load(Value_ptr + base + d_offs, mask=d_mask, other=0.0).to(
-            tl.float32
-        )
         val_min = tl.min(tl.where(d_mask, val_vec, float("inf")), axis=0)
         val_max = tl.max(tl.where(d_mask, val_vec, -float("inf")), axis=0)
         v_scale = (val_max - val_min) / 15.0
@@ -143,10 +140,16 @@ def _store_quantized_value(
 
 @triton.jit
 def _tq_fused_store_fp8(
-    Key_ptr,  # [NH, D] float16/bfloat16 — raw keys
-    Value_ptr,  # [NH, D] float16/bfloat16 — raw values
+    Key_ptr,  # [N, H, D] raw keys
+    Value_ptr,  # [N, H, D] raw values
     KV_cache_ptr,  # [total_bytes] uint8 (flattened view)
     Slot_mapping_ptr,  # [N] int32 — per-token slot indices
+    stride_key_token: tl.constexpr,
+    stride_key_head: tl.constexpr,
+    stride_key_dim: tl.constexpr,
+    stride_value_token: tl.constexpr,
+    stride_value_head: tl.constexpr,
+    stride_value_dim: tl.constexpr,
     # Cache strides (for computing byte offsets)
     stride_cache_block: tl.constexpr,
     stride_cache_pos: tl.constexpr,
@@ -183,21 +186,25 @@ def _tq_fused_store_fp8(
         + head_idx_i64 * stride_cache_head
     )
 
-    base = pid * D
+    token_idx_i64 = token_idx.to(tl.int64)
+    key_base = token_idx_i64 * stride_key_token + head_idx_i64 * stride_key_head
+    value_base = token_idx_i64 * stride_value_token + head_idx_i64 * stride_value_head
 
     # ── FP8 KEY: cast to FP8 in-kernel and store ─────────────────
     d_offs = tl.arange(0, BLOCK_D)
     d_mask = d_offs < D
-    k_vals = tl.load(Key_ptr + base + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+    k_vals = tl.load(
+        Key_ptr + key_base + d_offs * stride_key_dim, mask=d_mask, other=0.0
+    ).to(tl.float32)
     k_fp8 = k_vals.to(tl.float8e4b15) if FP8_E4B15 else k_vals.to(tl.float8e4nv)
     k_bytes = k_fp8.to(tl.uint8, bitcast=True)
     tl.store(KV_cache_ptr + slot_base + d_offs, k_bytes, mask=d_mask)
 
     # ── VALUE QUANTIZE + PACK ───────────────────────────────────────
     _store_quantized_value(
-        Value_ptr,
+        Value_ptr + value_base,
         KV_cache_ptr,
-        base,
+        stride_value_dim,
         slot_base,
         d_offs,
         d_mask,
@@ -222,12 +229,15 @@ def _tq_fused_store_mse(
     # Post-rotation inputs
     Y_ptr,  # [NH, D] float32 — rotated normalized keys (x_hat @ PiT)
     Norms_ptr,  # [NH] float32 — key vector norms (||k||)
-    Value_ptr,  # [NH, D] float32 — raw values
+    Value_ptr,  # [N, H, D] raw values
     # Quantization tables
     Midpoints_ptr,  # [n_centroids-1] float32
     # Cache and indexing
     KV_cache_ptr,  # [total_bytes] uint8 (flattened view)
     Slot_mapping_ptr,  # [N] int32 — per-token slot indices
+    stride_value_token: tl.constexpr,
+    stride_value_head: tl.constexpr,
+    stride_value_dim: tl.constexpr,
     # Cache strides
     stride_cache_block: tl.constexpr,
     stride_cache_pos: tl.constexpr,
@@ -325,10 +335,13 @@ def _tq_fused_store_mse(
     )
 
     # ── 4. VALUE QUANTIZE + PACK ──────────────────────────────────────
+    value_base = (
+        token_idx.to(tl.int64) * stride_value_token + head_idx_i64 * stride_value_head
+    )
     _store_quantized_value(
-        Value_ptr,
+        Value_ptr + value_base,
         KV_cache_ptr,
-        base,
+        stride_value_dim,
         slot_base,
         d_offs,
         d_mask,
@@ -380,17 +393,16 @@ def triton_turboquant_store(
 
     # ── FP8 PATH: in-kernel FP8 cast + scatter via fp8 kernel ──
     if key_fp8:
-        k_flat = key.reshape(NH, D).contiguous()
-        v_flat = value.reshape(NH, D).contiguous()
-
         fp8_e4b15 = _use_fp8_e4b15(key.device.index or 0)
 
         grid = (NH,)
         _tq_fused_store_fp8[grid](
-            k_flat,
-            v_flat,
+            key,
+            value,
             kv_cache,
             slot_mapping,
+            *key.stride(),
+            *value.stride(),
             stride_cache_block=stride_block,
             stride_cache_pos=stride_pos,
             stride_cache_head=stride_head,
@@ -416,17 +428,16 @@ def triton_turboquant_store(
     x_hat = k_flat / (norms + 1e-8)
     y = x_hat @ PiT
 
-    v_flat = value.float().reshape(NH, D)
-
     # Fused kernel: bucketize + MSE index pack + norm store + value pack
     grid = (NH,)
     _tq_fused_store_mse[grid](
         y,
         norms.squeeze(1),
-        v_flat,
+        value,
         midpoints,
         kv_cache,
         slot_mapping,
+        *value.stride(),
         stride_cache_block=stride_block,
         stride_cache_pos=stride_pos,
         stride_cache_head=stride_head,
