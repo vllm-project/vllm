@@ -358,6 +358,8 @@ impl BenchConfig {
             }
         };
 
+        check_run_mode(args)?;
+
         // Parse goodput SLOs
         let goodput = parse_goodput(&args.goodput)?;
 
@@ -1003,6 +1005,54 @@ fn parse_goodput(goodput_args: &Option<Vec<String>>) -> Result<GoodputConfig> {
     Ok(config)
 }
 
+/// `run` picks one mode: multi-turn (optionally with a concurrency sweep),
+/// concurrency sweep, rate sweep, multi-run, then a single run. A flag for a
+/// mode that loses that choice would be ignored without a word, so reject it.
+fn check_run_mode(args: &BenchServeArgs) -> Result<()> {
+    if args.num_runs == 0 {
+        return Err(BenchError::Config("--num-runs must be at least 1".into()));
+    }
+    if args.num_runs > 1 {
+        for (flag, set) in [
+            (
+                "--sweep-max-concurrency",
+                args.sweep_max_concurrency.is_some(),
+            ),
+            ("--sweep-request-rate", args.sweep_request_rate.is_some()),
+            ("--multi-turn", args.multi_turn),
+        ] {
+            if set {
+                return Err(BenchError::Config(format!(
+                    "--num-runs cannot be combined with {flag}; \
+                     only a single benchmark can be repeated"
+                )));
+            }
+        }
+    }
+    if args.sweep_request_rate.is_some() {
+        for (flag, set) in [
+            (
+                "--sweep-max-concurrency",
+                args.sweep_max_concurrency.is_some(),
+            ),
+            ("--multi-turn", args.multi_turn),
+        ] {
+            if set {
+                return Err(BenchError::Config(format!(
+                    "--sweep-request-rate cannot be combined with {flag}; \
+                     only one sweep runs at a time"
+                )));
+            }
+        }
+    }
+    if args.sweep_num_prompts_factor.is_some() && args.sweep_max_concurrency.is_none() {
+        return Err(BenchError::Config(
+            "--sweep-num-prompts-factor only applies to --sweep-max-concurrency".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_ramp_up(args: &BenchServeArgs) -> Result<Option<RampUpConfig>> {
     let strategy = match args.ramp_up_strategy {
         None => return Ok(None),
@@ -1158,6 +1208,90 @@ mod tests {
         let mut args = base_timed_trace_args();
         args.extend(["--sweep-max-concurrency", "8,16"]);
         assert!(BenchConfig::from_args(&parse_args(args)).is_ok());
+    }
+
+    /// `run` only takes one mode, so flags for the modes it skips are
+    /// rejected instead of being ignored.
+    #[test]
+    fn test_rejects_flags_for_skipped_run_modes() {
+        for (extra, expected) in [
+            (vec!["--num-runs", "0"], "--num-runs must be at least 1"),
+            (
+                vec!["--num-runs", "3", "--sweep-max-concurrency", "1,8"],
+                "--num-runs cannot be combined with --sweep-max-concurrency",
+            ),
+            (
+                vec!["--num-runs", "3", "--sweep-request-rate", "1,5"],
+                "--num-runs cannot be combined with --sweep-request-rate",
+            ),
+            (
+                vec![
+                    "--num-runs",
+                    "3",
+                    "--multi-turn",
+                    "--backend",
+                    "openai-chat",
+                ],
+                "--num-runs cannot be combined with --multi-turn",
+            ),
+            (
+                vec![
+                    "--sweep-request-rate",
+                    "1,5",
+                    "--sweep-max-concurrency",
+                    "1,8",
+                ],
+                "--sweep-request-rate cannot be combined with --sweep-max-concurrency",
+            ),
+            (
+                vec![
+                    "--sweep-request-rate",
+                    "1,5",
+                    "--multi-turn",
+                    "--backend",
+                    "openai-chat",
+                ],
+                "--sweep-request-rate cannot be combined with --multi-turn",
+            ),
+            (
+                vec!["--sweep-num-prompts-factor", "4"],
+                "--sweep-num-prompts-factor only applies to --sweep-max-concurrency",
+            ),
+        ] {
+            let mut args = vec!["vllm-bench", "--model", "test-model"];
+            args.extend(extra.iter().copied());
+            let msg = BenchConfig::from_args(&parse_args(args))
+                .expect_err(&format!("{extra:?} should be rejected"))
+                .to_string();
+            assert!(msg.contains(expected), "{extra:?}: {msg}");
+        }
+    }
+
+    #[test]
+    fn test_allows_supported_run_mode_combinations() {
+        for extra in [
+            vec!["--num-runs", "3"],
+            vec![
+                "--sweep-max-concurrency",
+                "1,8",
+                "--sweep-num-prompts-factor",
+                "4",
+            ],
+            vec!["--sweep-request-rate", "1,5"],
+            vec![
+                "--multi-turn",
+                "--backend",
+                "openai-chat",
+                "--sweep-max-concurrency",
+                "1,8",
+            ],
+        ] {
+            let mut args = vec!["vllm-bench", "--model", "test-model"];
+            args.extend(extra.iter().copied());
+            if let Err(e) = BenchConfig::from_args(&parse_args(args)) {
+                panic!("{extra:?} should be accepted: {e}");
+            }
+        }
     }
 
     fn ramp_up_args(start: &'static str, end: &'static str) -> Vec<&'static str> {
