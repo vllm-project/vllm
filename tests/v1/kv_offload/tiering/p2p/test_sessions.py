@@ -4672,3 +4672,60 @@ def test_drain_aborted_round_sends_only_abort_ack():
         m for m in conn._sent if m[TYPE_KEY] in (TransferDoneMsg.TYPE, AbortAckMsg.TYPE)
     ]
     assert [m[TYPE_KEY] for m in terminals] == [AbortAckMsg.TYPE]
+
+
+@pytest.mark.parametrize("completion", ["cancel", "done", "failed"])
+def test_terminal_empty_fetch_keeps_inflight_pins_until_transport_finishes(
+    completion, monkeypatch
+):
+    """A terminal empty FetchMsg must not release primary pins read by an
+    active RDMA WRITE, nor emit TransferDoneMsg when that write stops."""
+    monkeypatch.setattr(server_mod, "_CANCEL_RETRY_INTERVAL_S", 0.0)
+    session, conn, transport = _make_session()
+    _activate(session, conn)
+    session.add_stored_blocks("req-1", [OffloadKey(b"k_active")], [0], job_id=1)
+    session.add_stored_blocks("req-1", [OffloadKey(b"k_queued")], [1], job_id=2)
+    key_round1 = OffloadKey(b"k_round1")
+    parent = FakeParent(stored={key_round1: 2})
+    conn.enqueue(
+        {
+            TYPE_KEY: LookupMsg.TYPE,
+            LookupMsg.KV_REQUEST_ID: "req-1",
+            LookupMsg.KEYS: [key_round1],
+            LookupMsg.ROUND_SEQ: 1,
+        }
+    )
+    _fetch(conn, "req-1", [b"k_active"], [5])
+    assert session.poll().stores == []
+    _serve(session, parent)
+    (tid,) = transport._transfers
+    transport._cancel_still_inflight.add(tid)
+
+    conn.enqueue(
+        {
+            TYPE_KEY: FetchMsg.TYPE,
+            FetchMsg.KV_REQUEST_ID: "req-1",
+            FetchMsg.KEYS: [],
+            FetchMsg.BLOCK_INDEXES: [],
+            FetchMsg.ROUND_SEQ: 2,
+        }
+    )
+    first_stores = session.poll().stores
+    assert set(first_stores) == {StoreResult(2, False), StoreResult(1000, False)}
+    assert session.has_pending_work
+    assert session.poll().stores == []
+    assert transport._cancel_calls
+    assert all(mode == "wait" for _, mode in transport._cancel_calls)
+    assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
+
+    if completion == "cancel":
+        transport._cancel_still_inflight.clear()
+    elif completion == "done":
+        transport._poll_done.append(tid)
+    else:
+        transport._poll_failed.append(tid)
+
+    assert session.poll().stores == [StoreResult(1, False)]
+    assert not session.has_pending_work
+    assert not any(m[TYPE_KEY] == TransferDoneMsg.TYPE for m in conn._sent)
+    assert session.poll().stores == []
