@@ -1511,3 +1511,105 @@ def test_sleep_wake_preserves_mm_cache_consistency():
     llm.wake_up()
     output2 = llm.generate([prompt], sampling_params)
     assert output2[0].outputs[0].text
+
+
+def _cache_feature(
+    mm_hash: str,
+    data: MultiModalKwargsItem | None,
+    length: int = 4,
+) -> MultiModalFeatureSpec:
+    return MultiModalFeatureSpec(
+        data=data,
+        modality="image",
+        identifier=mm_hash,
+        mm_position=PlaceholderRange(offset=0, length=length),
+        mm_hash=mm_hash,
+    )
+
+
+def test_sender_merge_serves_hits_before_inserting_misses():
+    """A request larger than the cache must not evict a hit before it is read.
+
+    With room for five items, cache A and send [B, C, D, E, F, A]. Merging the
+    misses used to evict A before its turn; the metadata-only sender has no
+    payload to fall back on, so `get_and_update_item(None, "A")` asserted.
+    """
+    from vllm.multimodal.processing.processor import BaseMultiModalProcessor
+
+    item_bytes = MiB_bytes
+    sender = LruKeyReplicatedSenderCache(
+        _StubModelConfig(mm_processor_cache_gb=5 * item_bytes / GiB_bytes)
+    )
+    a = MultiModalKwargsItem.dummy(nbytes=item_bytes)
+    sender.get_and_update_item((a, []), "A")
+
+    hashes = ["B", "C", "D", "E", "F", "A"]
+    is_cached = sender.is_cached(hashes)
+    assert is_cached == [False, False, False, False, False, True]
+
+    items = {
+        mm_hash: MultiModalKwargsItem.dummy(nbytes=item_bytes) for mm_hash in hashes
+    }
+    missing = [items[h] for h, hit in zip(hashes, is_cached) if not hit]
+
+    # `_merge_mm_kwargs` only uses this hook from `self`.
+    processor = SimpleNamespace(
+        _recompute_cached_prompt_update=lambda update, _item_idx: update
+    )
+    kwargs, updates = BaseMultiModalProcessor._merge_mm_kwargs(
+        processor,
+        sender,
+        mm_hashes={"image": hashes},
+        mm_is_cached={"image": is_cached},
+        mm_missing_kwargs=MultiModalKwargsItems({"image": missing}),
+        mm_missing_prompt_updates={"image": [()] * len(missing)},
+    )
+
+    # Output stays in item order, and A is still served as a hit.
+    assert kwargs["image"][-1] is None
+    assert all(m is item for m, item in zip(kwargs["image"][:-1], missing))
+    assert len(updates["image"]) == len(hashes)
+    # A is evicted only after it has been served.
+    assert "A" not in sender._cache
+
+
+def test_receiver_serves_hits_before_inserting_misses():
+    """The receiver reads this request's hits before its misses are inserted.
+
+    Same shape as the sender test: A is cached, then a request of five misses
+    and A arrives. Inserting the misses used to evict A and raise
+    `MultiModalCacheMissError` for the data=None copy.
+    """
+    item_bytes = MiB_bytes
+    p1 = LruKeyReplicatedReceiverCache(
+        _StubModelConfig(mm_processor_cache_gb=5 * item_bytes / GiB_bytes)
+    )
+    a = MultiModalKwargsItem.dummy(nbytes=item_bytes)
+    p1.get_and_update_item(a, "A")
+
+    hashes = ["B", "C", "D", "E", "F", "A"]
+    items = {
+        mm_hash: MultiModalKwargsItem.dummy(nbytes=item_bytes) for mm_hash in hashes
+    }
+    features = [_cache_feature(h, None if h == "A" else items[h]) for h in hashes]
+
+    served = p1.get_and_update_features(features)
+    assert served[-1].data is a
+    # A is evicted only after it has been served.
+    assert "A" not in p1._cache
+
+
+def test_receiver_serves_duplicate_payload_before_data_none_copy():
+    """A duplicate's payload can arrive on a later copy in the prompt.
+
+    With `<|image_2|>` before `<|image_1|>`, P0 sends the payload with the first
+    copy in item order while the prompt has the data=None copy first. Serving
+    the data-bearing copy first keeps the other copy a cache hit.
+    """
+    p1 = LruKeyReplicatedReceiverCache(_StubModelConfig(mm_processor_cache_gb=1))
+    item = MultiModalKwargsItem.dummy(nbytes=64)
+    features = [_cache_feature("K", None), _cache_feature("K", item)]
+
+    served = p1.get_and_update_features(features)
+    assert served[0].data is item
+    assert served[1].data is item
