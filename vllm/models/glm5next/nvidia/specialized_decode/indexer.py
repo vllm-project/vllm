@@ -10,9 +10,12 @@ reduce. Here one GEMM reads the concatenated [wk; weights_proj; gate] rows once 
 writes each part in its stock dtype: the products of BF16 values are exact in
 FP32, so only the summation order differs. The same kernel then does the work
 of `indexer_query` (key LayerNorm, Hadamard quant, weight scaling and head
-padding; see `_ProjectionKernel.fused_kernel`); token counts where that is
-slower run the projection and `indexer_query` as two kernels.
+padding; see `_ProjectionKernel.fused_kernel`). The projection and
+`indexer_query` run as two kernels for larger batches or when the device
+cannot fit all the key rows' CTAs in one cluster.
 """
+
+from functools import cache
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -58,6 +61,13 @@ def _fuse(tokens: int, heads: int) -> bool:
     projection's own tactic is the fused kernel's (no K split, so the weights
     stay bit-identical) and the GB300 chain after wq_b measured faster."""
     return tokens <= 2 or (heads >= 32 and tokens <= 16)
+
+
+@cache
+def _supports_fused_cluster(device_index: int, blocks: int) -> bool:
+    with torch.accelerator.device_index(device_index):
+        info = cutlass.utils.HardwareInfo(device_index)
+        return info.get_max_active_clusters(blocks, stream=stream(device_index)) > 0
 
 
 FUSED_WARPS = 16  # the fused kernel never splits K: one CTA per eight rows
@@ -421,6 +431,9 @@ class IndexerProjection:
         rows, k = self.weight.shape
         if self.key % ROWS or self.heads % ROWS or rows % ROWS or k % 1024:
             raise ValueError("indexer projection rows or K do not tile")
+        self.fused_weight: torch.Tensor | None = None
+        if not _supports_fused_cluster(self.weight.get_device(), self.key // ROWS):
+            return
         order, self.first_head = _fused_layout(self.key, self.heads, self.gate)
         source = torch.tensor([max(r, 0) for r in order], device=gate.device)
         self.fused_weight = self.weight[source].contiguous()
@@ -455,10 +468,19 @@ class IndexerProjection:
         _compiled[cache](*(to_cute(t, 16) for t in args), st)
         return key, weights, gate
 
+    def query_pair(self, x, q, norm, scale, padded, weights_dtype):
+        key, weights, gate = self(x)
+        q_fp8, weights, key = indexer_query(
+            q, key, weights, norm, scale, padded, weights_dtype
+        )
+        return q_fp8, weights, key, gate
+
     def fused(self, x, q, norm, scale: float, padded: int, weights_dtype=torch.float32):
         """(q_fp8 [M, padded, 128], scaled head weights [M, padded], normed key
         [M, 128] BF16, kpool gate [M, 128] BF16), as `__call__` followed by
-        `indexer_query`."""
+        `indexer_query`. Use that pair when the key rows cannot fit in a cluster."""
+        if self.fused_weight is None:
+            return self.query_pair(x, q, norm, scale, padded, weights_dtype)
         m, k = x.shape
         assert x.is_contiguous() and q.is_contiguous()
         dev = x.device
@@ -521,9 +543,8 @@ class IndexerStage:
                 hidden_states, q, ind.k_norm, scale, padded, dtype
             )
         else:
-            k, weights, gate_score = self.projection(hidden_states)
-            q_fp8, weights, k = indexer_query(
-                q, k, weights, ind.k_norm, scale, padded, dtype
+            q_fp8, weights, k, gate_score = self.projection.query_pair(
+                hidden_states, q, ind.k_norm, scale, padded, dtype
             )
         return ind.indexer_op(
             hidden_states,
