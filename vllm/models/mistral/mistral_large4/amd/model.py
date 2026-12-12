@@ -373,6 +373,11 @@ def _map_quant_config_layers(quant_config: QuantizationConfig, prefix: str) -> N
             },
         )
     )
+    _add_stacked_modules(quant_config)
+
+
+def _add_stacked_modules(quant_config: QuantizationConfig) -> None:
+    """Resolve a fused module through the modules stacked into it."""
     quant_config.packed_modules_mapping = {
         **quant_config.packed_modules_mapping,
         "gate_up_proj": ["gate_proj", "up_proj"],
