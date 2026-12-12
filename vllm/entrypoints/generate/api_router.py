@@ -19,6 +19,12 @@ else:
 
 
 def register_generate_api_routers(app: FastAPI):
+    from vllm.entrypoints.generate.kv_transfer.api_router import (
+        attach_router as register_kv_transfer_api_router,
+    )
+
+    register_kv_transfer_api_router(app)
+
     from vllm.entrypoints.openai.chat_completion.api_router import (
         attach_router as register_chat_api_router,
     )
