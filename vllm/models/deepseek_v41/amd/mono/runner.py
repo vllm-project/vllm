@@ -28,22 +28,26 @@ from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
 from .common.arch import GFX942
+from .common.numa import numa_k
 from .common.plan import BLOCKS
 from .layer import (
+    DUAL_EXTRA,
     EPOCH_WORDS,
     K2_POINTS,
     MAX_TOKENS,
+    ZONE_ALIGN,
     MonoBuild,
     _layout,
     build_mono_ffn,
     build_mono_k1,
     build_mono_k2,
     build_mono_k2k1,
-    peer_half_bytes,
+    dense_err_offset,
+    peer_alloc_bytes,
     scratch_bytes,
 )
 from .stages.dims import Dims as MoeDims
-from .stages.moe_shape import EXPERTS, TOPK
+from .stages.moe_shape import EXPERTS, TAG_FREE_TPS, TOPK
 
 __all__ = ["BLOCKS", "MAX_TOKENS", "AttnWeights", "DSV41MonoLayer", "MonoLayerWeights"]
 
@@ -88,6 +92,19 @@ def _check_tensors(owner, tag: str, want: dict) -> None:
         assert tuple(t.shape) == shape and t.dtype == dtype and t.is_contiguous(), (
             f"{tag} {name}: {tuple(t.shape)} {t.dtype}, want {shape} {dtype}"
         )
+
+
+def _calibrate_numa(buf: torch.Tensor, n: int) -> None:
+    """Writes into the word past the scratch layout (byte `n`) which copy parity
+    of the dual zone (the 2 MiB page past it) is homed on I/O die 0: 0 = even
+    8 KiB runs, 1 = odd (`layer.DUAL`, `common.ext_1`). Speed only: a wrong or
+    failed probe (-> 0) leaves every value unchanged."""
+    try:
+        zone = (buf.data_ptr() + n + 64 + ZONE_ALIGN - 1) & ~(ZONE_ALIGN - 1)
+        k = numa_k(buf, zone - buf.data_ptr())
+    except Exception:  # noqa: BLE001
+        k = 0
+    buf[n : n + 4].view(torch.int32).fill_(k)
 
 
 @dataclass(slots=True)
@@ -290,6 +307,17 @@ class DSV41MonoLayer:
         self.post_a = torch.zeros(MAX_TOKENS, HC, dtype=torch.float32, device=dev)
         self.comb_a = torch.zeros(MAX_TOKENS, HC, HC, dtype=torch.float32, device=dev)
         self.pre_a = torch.zeros(MAX_TOKENS, HC, dtype=torch.float32, device=dev)
+        # an index source's in-K1 indexer projections (`stages.ixp`): flat
+        # outputs, viewed [rows, kv rows] f32 / [rows, w rows] bf16 a layer
+        self.ixp_kv_out = torch.zeros(
+            MAX_TOKENS * 1024, dtype=torch.float32, device=dev
+        )
+        self.ixp_w_out = torch.zeros(MAX_TOKENS * 64, dtype=torch.bfloat16, device=dev)
+        self._ixp_blocks: dict[tuple, torch.Tensor] = {}
+        from .stages.ixp import mailbox_pairs
+
+        self.ixp_mbox = torch.zeros(2 * mailbox_pairs(), dtype=torch.int32, device=dev)
+        self.ixp_err = torch.zeros(1, dtype=torch.int32, device=dev)
         self.merge_widths = frozenset(merge_widths)
         self._pending: dict | None = None
         self._arg_blocks: dict[tuple, torch.Tensor] = {}
@@ -299,7 +327,7 @@ class DSV41MonoLayer:
         if self.merge_widths:
             self._k1_sets.append(self._k1_set(dev))
             self._out_sets = [self._new_outs(MAX_TOKENS, dev) for _ in range(2)]
-        self.peer = PeerBuffer(2 * peer_half_bytes(tp), group, rank, tp, dev)
+        self.peer = PeerBuffer(peer_alloc_bytes(tp), group, rank, tp, dev)
         self.peer.bytes.zero_()
         self._qk_scale = (
             torch.tensor([HEAD_DIM**-0.5 * _LOG2E], dtype=torch.float32)
@@ -388,13 +416,11 @@ class DSV41MonoLayer:
                     f"DSv4.1 mono decode: step width {tokens} first reached inside "
                     "a CUDA graph capture"
                 )
-            buf = torch.zeros(
-                scratch_bytes(
-                    tokens, self.tp, self.experts, self.topk, ug, tuned, front
-                ),
-                dtype=torch.uint8,
-                device=self.device,
+            n = scratch_bytes(
+                tokens, self.tp, self.experts, self.topk, ug, tuned, front
             )
+            buf = torch.zeros(n + DUAL_EXTRA, dtype=torch.uint8, device=self.device)
+            _calibrate_numa(buf, n)
             self._scratch[key] = buf
         return buf
 
@@ -414,6 +440,41 @@ class DSV41MonoLayer:
             )
             self._qx_views[key] = views
         return views
+
+    def _ixp_block(self, w_kv, w_w) -> torch.Tensor:
+        """The device block of `stages.ixp`'s four pointers (allocated at the
+        layer's first, eager step: vLLM runs every graph's batch eagerly first)."""
+        key = (0 if w_kv is None else w_kv.data_ptr(), w_w.data_ptr())
+        blk = self._ixp_blocks.get(key)
+        if blk is None:
+            assert not torch.cuda.is_current_stream_capturing()
+            for w in (w_kv, w_w):
+                assert w is None or (
+                    w.dtype == torch.bfloat16
+                    and w.is_contiguous()
+                    and w.shape[1] == HIDDEN
+                )
+            assert w_w.shape[0] <= 64 and (w_kv is None or w_kv.shape[0] <= 1024)
+            words = torch.tensor(
+                [
+                    key[0],
+                    key[1],
+                    self.ixp_kv_out.data_ptr(),
+                    self.ixp_w_out.data_ptr(),
+                    self.ixp_mbox.data_ptr(),
+                    self.ixp_err.data_ptr(),
+                ],
+                dtype=torch.int64,
+            )
+            blk = words.to(self.device)
+            self._ixp_blocks[key] = blk
+        return blk
+
+    def ixp_outs(self, M: int, kv_rows: int, w_rows: int):
+        """K1's indexer projections of an index source: kv_score [M, kv_rows]
+        f32 (None without a compressor) and the weights [M, w_rows] bf16."""
+        kv = self.ixp_kv_out[: M * kv_rows].view(M, kv_rows) if kv_rows else None
+        return kv, self.ixp_w_out[: M * w_rows].view(M, w_rows)
 
     def first_pre_mix(self, tokens: int) -> torch.Tensor:
         return self._first_pre[:tokens]
@@ -438,8 +499,15 @@ class DSV41MonoLayer:
             )
         return self._builds[key]
 
-    def kernels(self, tokens: int, ratio: int, fold: bool = True, index: bool = False):
-        key = (tokens, ratio, fold, index)
+    def kernels(
+        self,
+        tokens: int,
+        ratio: int,
+        fold: bool = True,
+        index: bool = False,
+        ixp: tuple[int, int] = (0, 0),
+    ):
+        key = (tokens, ratio, fold, index, ixp)
         if key not in self._kernels:
             b = MonoBuild(
                 tokens,
@@ -454,6 +522,8 @@ class DSV41MonoLayer:
                 swa_width=self.swa_width,
                 generic=self.generic,
                 plain_fp8_kv=self.plain_fp8_kv,
+                ixp_kv=ixp[0],
+                ixp_w=ixp[1],
             )
             # On gfx942, keylist.launch writes an index source's keys between
             # vLLM's indexer and K2 (forward), so its K2 is the one without
@@ -524,6 +594,7 @@ class DSV41MonoLayer:
         fold: bool = True,
         select: Callable[..., None] | None = None,
         defer: bool = False,
+        ixp: tuple | None = None,
     ):
         """-> (out, residual, post_mix, res_mix, pre_mix): the layer's outputs
         (`outs`: buffers to write them into). `select(normed, qr, qx)`: an index
@@ -533,6 +604,12 @@ class DSV41MonoLayer:
         assert self.supports(M), M
         a = w.attn
         assert a is not None
+        if self.tp in TAG_FREE_TPS and a.layer_id == 0:
+            # once a step: a tag-free wait that gave up (its sticky word,
+            # `common.sync.dense_poll`) fails the step instead of hanging
+            off, pb = dense_err_offset(self.tp), self.peer.bytes
+            assert pb is not None
+            torch._assert_async(pb[off : off + 4].view(torch.int32)[0] == 0)
         merges = self.merges(M)
         assert not defer or merges
         par = a.layer_id & 1 if merges else 0
@@ -540,7 +617,17 @@ class DSV41MonoLayer:
         ratio = a.ratio
         index = select is not None
         assert not index or ratio
-        k1, k2, b = self.kernels(M, ratio, fold, index)
+        # ixp: (kv_score weight or None, weights_proj weight): the index
+        # source's indexer projections in K1 -> `ixp_outs(M, b)`
+        ixk = (0, 0)
+        ixblk = 0
+        if ixp is not None:
+            assert index and self.plain_fp8_kv and not GFX942
+            w_kv, w_w = ixp
+            kv_rows = 0 if w_kv is None else w_kv.shape[0]
+            ixk = (kv_rows, w_w.shape[0])
+            ixblk = self._ixp_block(w_kv, w_w).data_ptr()
+        k1, k2, b = self.kernels(M, ratio, fold, index, ixk)
         scratch = self.scratch(M, b.tuned, b.tuned_front)
         st = torch.cuda.current_stream()
         if outs is None:
@@ -616,6 +703,7 @@ class DSV41MonoLayer:
             kb["qr"].data_ptr(),
             kv_scale.data_ptr(),
             q_scale_inv.data_ptr(),
+            ixblk,
             self.tl1.data_ptr() if self.timeline else 0,
         )
         pend, self._pending = self._pending, None

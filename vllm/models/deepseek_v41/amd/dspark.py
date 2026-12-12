@@ -469,16 +469,21 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         head_hidden: torch.Tensor,
     ) -> bool:
         """DSparkSpeculator._sample_sequential asks this first. With
-        --monokernel, greedy drafts on gfx950 use mono/draft_head.py, others
-        ops/fused_markov.py, and this returns True. For a step that
+        --monokernel, greedy drafts on gfx950 use mono/draft_head.py,
+        probabilistic drafts on gfx950 at TP8
+        mono/draft_head_sampled.py, others ops/fused_markov.py, and this
+        returns True. For a step that
         these launches do not take, it returns False, having done nothing,
         and the speculator runs its own loop."""
         from vllm.platforms.rocm import get_cdna_version
 
-        from .mono import draft_head
+        from .mono import draft_head, draft_head_sampled
         from .ops import fused_markov
 
         if draft_head.sample_sequential(speculator, num_reqs, head_hidden):
+            return True
+        # probabilistic drafts, vocab-sharded (gfx950, TP8)
+        if draft_head_sampled.sample_sequential(speculator, num_reqs, head_hidden):
             return True
         # gfx950: slice the sampled rows instead of gathering where possible
         rows = (

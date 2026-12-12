@@ -14,6 +14,7 @@ Peer regions alternate by e's parity; every rank runs the same launches, so
 the epochs agree across ranks.
 """
 
+import functools
 from dataclasses import dataclass
 
 import flydsl.compiler as flyc
@@ -29,36 +30,53 @@ from .attention.device import (
     BLOCKS,
     CM_DEV,
     THREADS,
+    DualBase,
     gstore,
     kernel_symbol,
     memrealtime,
     rsrc,
 )
+from .attention.device import stamp as mb_stamp
 from .attention.plan import (
     COPIES,
     HIDDEN,
     WINDOW,
     Dims,
     back_scratch,
+    flag_copy,
     flag_stride,
     front_scratch,
     index_qx_bytes,
+    on_copy,
 )
 from .common.arch import GFX942
 from .common.mx import clamp_fp8
 from .common.ops import bf16_pair, butterfly, fp8_pack4, fresh, peer_bases, traced
 from .common.plan import first_task, key_tuple
-from .common.sync import Mailbox, preg, publish, sreg
+from .common.sync import Mailbox, dense_put, preg, publish, sreg
 from .sources import SOURCES
+from .stages import gemv as stages_gemv
 from .stages import moe, seam
 from .stages.dims import Dims as StageDims
-from .stages.moe_shape import EXPERTS, SORT_NETS, TOPK, MoeBuild, route_shape
+from .stages.ixp import ixp_prefetch, stage_ixp
+from .stages.moe_shape import (
+    EXPERTS,
+    SORT_NETS,
+    TAG_FREE_TPS,
+    TOPK,
+    MoeBuild,
+    route_shape,
+)
 
 _STREAM = fx.Stream(None)
 MAX_TOKENS = 48
 # routed experts and top-k of the DSpark draft's layers, on the tuned paths at
 # TP4 / TP8
 DRAFT_ROUTING = (128, 3)
+# At TP4 / TP8 the tp4_tuned extras (tag-free peer words, a shorter pre-MoE chain,
+# `MonoBuild.tp4_tuned`) serve steps of up to this many rows (1 - 4 requests
+# with 5 DSpark drafts); wider steps keep the plain tuned build.
+TP4_TUNED_MAX_ROWS = 24
 X_WORDS = HIDDEN // 4
 X_GROUPS = HIDDEN // 32
 SLICES = seam.SLICES  # 160
@@ -82,6 +100,29 @@ EPOCH_WORDS = EPOCH_COUNTERS + COUNTER_WORDS
 # step with one token tile.
 K2_SEAM_POINT = mb_back.BACK_POINTS
 K2_POINTS = K2_SEAM_POINT + 3 + len(moe.TL_STAGES) + len(moe.TL_UG_POINTS)
+
+
+def _reread_cached(body):
+    """Trace a tp4_tuned build's re-read weight streams (router gate, routed
+    e8m0 scales, shared and seam FP8 GEMV rows) with the default cache policy:
+    the NT hint bypasses the MALL, so a second reader misses. Routed FP4 tiles
+    (`common.mx`, read once) and every other build keep NT."""
+
+    @functools.wraps(body)
+    def run(key, *args, **kwargs):
+        if not key.tp4_tuned:
+            return body(key, *args, **kwargs)
+        mods = (moe, stages_gemv)
+        saved = [m.CM_NT for m in mods]
+        for m in mods:
+            m.CM_NT = 0
+        try:
+            return body(key, *args, **kwargs)
+        finally:
+            for m, nt in zip(mods, saved):
+                m.CM_NT = nt
+
+    return run
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +152,11 @@ class MonoBuild:
     plain_fp8_kv: bool = False
     # the FFN launch (`build_mono_ffn`): its MoE and scratch are the generic ones
     ffn: bool = False
+    # an index source's indexer projections in K1 (`stages.ixp`, between the
+    # q / kv norms and wq_b): the compressor's kv_score rows and the indexer's
+    # weights_proj rows (0: none); gfx950, plain fp8 KV only
+    ixp_kv: int = 0
+    ixp_w: int = 0
 
     @property
     def tuned(self) -> bool:
@@ -133,6 +179,33 @@ class MonoBuild:
             )
             # the shared offload needs that many CTAs (``moe.DSH_RANKS``)
             and moe.DSH_RANKS <= BLOCKS
+        )
+
+    @property
+    def tp4_tuned(self) -> bool:
+        """The tuned build of a target compress-ratio-2 layer at TP4 / TP8, for steps of
+        up to `TP4_TUNED_MAX_ROWS` rows: its FFN seam and MoE all-gathers move
+        tag-free words, and the serial chain in front of the MoE is shortened
+        (all bit-exact against the generic code). Other tuned builds at TP4 / TP8
+        (ratios 0 and 1, the DSpark draft, wider steps) keep the plain tuned build."""
+        return (
+            self.tuned
+            and self.tp in TAG_FREE_TPS
+            and self.tokens <= TP4_TUNED_MAX_ROWS
+            and self.ratio == 2
+            and (self.experts, self.topk, self.ug_groups, self.swa_width)
+            == (EXPERTS, TOPK, 2, WINDOW)
+        )
+
+    @property
+    def dense_seam(self) -> bool:
+        """The FFN seam's peer all-gather moves tag-free words: every layer's K2
+        and the FFN launch at TP4 / TP8, for steps of up to `TP4_TUNED_MAX_ROWS`
+        rows."""
+        return (
+            self.tuned_seam
+            and self.tp in TAG_FREE_TPS
+            and self.tokens <= TP4_TUNED_MAX_ROWS
         )
 
     @property
@@ -197,6 +270,8 @@ def _symbol_params(key: MonoBuild) -> dict:
         out["w"] = key.swa_width
     if key.plain_fp8_kv:
         out["kv"] = "fp8"
+    if key.ixp_kv or key.ixp_w:
+        out["x"] = f"{key.ixp_kv}w{key.ixp_w}"
     return out
 
 
@@ -298,6 +373,44 @@ def peer_half_bytes(tp: int) -> int:
     return seam.attn_peer_bytes(MAX_TOKENS, tp) + moe.peer_bytes(MAX_TOKENS, tp)
 
 
+def dense_bytes(tp: int) -> int:
+    """One parity's tag-free ATTN (and, the same size, FFN) region: the tagged
+    region's pairs as single words."""
+    return seam.attn_peer_bytes(MAX_TOKENS, tp) // 2
+
+
+def peer_alloc_bytes(tp: int) -> int:
+    """The runner's peer buffer: both parities' tagged halves, then at TP4 / TP8
+    each parity's tag-free ATTN and FFN regions (``dense_shift``) and the
+    tag-free waits' sticky error word (``dense_err_offset``)."""
+    return 2 * peer_half_bytes(tp) + (
+        4 * dense_bytes(tp) + 256 if tp in TAG_FREE_TPS else 0
+    )
+
+
+def dense_err_offset(tp: int) -> int:
+    """Byte offset of the tag-free waits' sticky error word in a rank's
+    peer buffer (past the tag-free regions; `common.sync.dense_poll`)."""
+    return 2 * peer_half_bytes(tp) + 4 * dense_bytes(tp)
+
+
+def dense_shift(tp: int, ep):
+    """Bytes from parity `ep`'s tagged base to its tag-free ATTN region (the FFN
+    region follows it)."""
+    half = peer_half_bytes(tp)
+    return fx.Int64(2 * half) + fx.Int64(ep & 1) * fx.Int64(2 * dense_bytes(tp) - half)
+
+
+def _late_gates(key: MonoBuild) -> bool:
+    """K1's FFN-seam gates (read by K2 only) run on their CTAs after the wqkv part
+    where they do not fit on CTAs without one (`_k1_tasks`: past 16 rows): ahead
+    of the part they held up its partials, and the norms and wq_b behind them."""
+    return (
+        key.tp4_tuned
+        and mb_front.WQKV_TASKS * mb_front.WQKV_KPARTS + 2 * key.tokens > BLOCKS
+    )
+
+
 def _epoch(epoch):
     return fx.Int32(bo.buffer_load(rsrc(epoch), 0, vec_width=1, dtype=T.i32))
 
@@ -388,6 +501,7 @@ def _k1_lds(key: MonoBuild):
     return SeamLds, mb_front.front_lds(s, Dims(key.tp))
 
 
+@_reread_cached
 @traced
 def _k1_body(
     key: MonoBuild, seam_view, front_view, A: dict, ep_of, tid=None, fused=None
@@ -439,6 +553,14 @@ def _k1_body(
     c["index"] = key.index
     c["qx"] = key.index and not GFX942  # K1 emits the MXFP8 qr bytes (gfx950)
     amb = Mailbox(tag)
+    if const_expr(DUAL and key.tuned_seam and tp in DUAL_TPS):
+        # K1's seam chain (slice -> gate -> norm) on the same dual zone
+        _enable_dual(amb, layout, scratch, bid, only=("lin", "pmix"))
+        if const_expr(_dual_offs(layout) is not None and "qkvp" in c):
+            zone, local = amb.dual[0], amb.dual[1]
+            for r in ("qkvp", "qrdy", "fxrdy"):
+                if const_expr(DUAL_SRC.get(r, r) in c):
+                    c[DUAL_SRC.get(r, r)] = DualBase(zone, local, _dual_offs(layout)[r])
     if const_expr(tid is None):
         tid = fx.thread_idx.x
     ca = {
@@ -473,6 +595,7 @@ def _k1_body(
         "d": StageDims(tp),
         "fold": key.fold,
         "tuned": key.tuned_front,
+        "gate_dpp": key.tp4_tuned and s > 16,
     }
     if const_expr(fused is not None):
         assert key.tuned_front and key.fold
@@ -497,16 +620,54 @@ def _k1_body(
         if const_expr(key.index):
             store_normed(A["normed_out"], *v, wide=key.tuned_front)
 
-    def seam_rest():
-        for t in range(first_task(bid, NORM0), s, BLOCKS):
-            seam.stage_norm(ca, t, store)
-            publish_x8(c, t)
+    def gates():
         for t in range(first_task(bid, GATE0), s, BLOCKS):
             seam.stage_gate(ca, t)
         gpu.barrier()
 
+    def seam_rest():
+        for t in range(first_task(bid, NORM0), s, BLOCKS):
+            seam.stage_norm(ca, t, store)
+            publish_x8(c, t)
+        if const_expr(not _late_gates(key)):
+            gates()
+
+    def late_gates():
+        gpu.barrier()
+        gates()
+
+    if const_expr(_late_gates(key)):
+        c["after_wqkv_part"] = late_gates
+
+    ixp = None
+    ixp_pre = None
+    held = {}
+    if const_expr(key.ixp_kv or key.ixp_w):
+        assert key.index and key.plain_fp8_kv and not GFX942
+
+        def ixp_pre():
+            held["w"] = ixp_prefetch(c, key.ixp_kv, key.ixp_w, A["ixp"])
+
+        def ixp():
+            # every token's X8 published (normed stored before it)
+            xcopy = flag_copy(c, bid, flag_stride(2 * s))
+            mb_front.await_flags(c, c["xrdy"], s, lambda u: on_copy(xcopy, 2 * u))
+            stage_ixp(
+                c, s, key.ixp_kv, key.ixp_w, A["ixp"], A["normed_out"],
+                wvs0=held.get("w"),
+            )  # fmt: skip
+            gpu.barrier()
+            mb_stamp(c, 5)
+
     mb_front.run_front(
-        c, fkey, bid, x8_given=True, before_wqkv=seam_slice, after_wqkv=seam_rest
+        c,
+        fkey,
+        bid,
+        x8_given=True,
+        before_wqkv=seam_slice,
+        after_wqkv=seam_rest,
+        before_wqb=ixp,
+        after_wqkv_stage=ixp_pre,
     )
 
 
@@ -574,6 +735,7 @@ def build_mono_k1(key: MonoBuild):
         qr_out: Int64,
         kv_scale: Int64,
         q_scale_inv: Int64,
+        ixp: Int64,
         scratch: Int64,
         epoch: Int64,
         tl: Int64,
@@ -620,6 +782,7 @@ def build_mono_k1(key: MonoBuild):
             qr_out=qr_out,
             kv_scale=kv_scale,
             q_scale_inv=q_scale_inv,
+            ixp=ixp,
             scratch=scratch,
             tl=tl,
         )
@@ -672,6 +835,7 @@ def build_mono_k1(key: MonoBuild):
         qr_out: Int64,
         kv_scale: Int64,
         q_scale_inv: Int64,
+        ixp: Int64,
         scratch: Int64,
         epoch: Int64,
         tl: Int64,
@@ -718,6 +882,7 @@ def build_mono_k1(key: MonoBuild):
             qr_out,
             kv_scale,
             q_scale_inv,
+            ixp,
             scratch,
             epoch,
             tl,
@@ -727,6 +892,15 @@ def build_mono_k1(key: MonoBuild):
 
 
 # ---------------------------------------------------------------- K2
+
+
+@traced
+def put_xtag(c, t, col, ys, live):
+    """The normed row's 8 values also as tagged bf16 pairs (``moe.stage_router``
+    polls them instead of the row's flag and a load)."""
+    if live:
+        c["put_bf"](c["xtag"], t * HIDDEN + col, ys[0:4])
+        c["put_bf"](c["xtag"], t * HIDDEN + col + 4, ys[4:8])
 
 
 @traced
@@ -767,6 +941,80 @@ def _seam_lds(s, tuned=False, stride=seam.KT):
     return SeamLds
 
 
+# ---------------------------------------------------------------- per-IOD dual copies
+# MI355X homes each 8 KiB run of a 2 MiB page on one of the two I/O dies, alternating;
+# a poll of a line homed on the far die costs ~1.5x. The K2 FFN seam's chain regions
+# keep two copies, one per die (`Mailbox.enable_dual`): the puts write both, a poll
+# reads the one homed on its CTA's die (XCD = bid % 8; dies = XCDs 0-3 / 4-7). Which
+# copy is homed on which die depends on the page: the runner calibrates it once
+# (`common.numa.numa_k`) into the word past the layout; a wrong value costs speed only.
+DUAL = True
+# The TPs the dual-copy mailbox serves.
+DUAL_TPS = (4, 8)
+DUAL_REGIONS = (
+    "lin",
+    "pmix",
+    "logit",
+    "route",
+    "x8rdy",
+    "xrdy",
+    "mid",
+    "mids",
+    "smid",
+    "smq",
+    "smc",
+    "sdo",
+    "qkvp",
+    "qrdy",
+    "srdy",
+    "crdy",
+    "ardy",
+    "fxrdy",
+)
+# a dual region's layout name where it differs (K2's MoE XRDY, K1 front's XRDY)
+DUAL_SRC = {"xrdy": "xrdy_moe", "fxrdy": "xrdy"}
+ZONE_ALIGN = 2 << 20
+DUAL_EXTRA = 64 + 2 * ZONE_ALIGN  # bytes the scratch holds past its layout
+
+
+def _dual_offs(layout):
+    """Dual region -> its logical byte offset in the zone; None when a wide
+    step's regions do not fit one page's copies."""
+    offs, x = {}, 0
+    for r in DUAL_REGIONS:
+        if DUAL_SRC.get(r, r) not in layout:
+            continue  # a build without the region (e.g. no down_y)
+        n = layout[DUAL_SRC.get(r, r)][1]
+        offs[r] = x
+        x += -(-n // 256) * 256
+    return offs if x <= (1 << 20) else None
+
+
+def _enable_dual(amb, layout, scratch, bid, only=None):
+    end = max(o + n for o, n in layout.values())
+    offs = _dual_offs(layout)
+    if offs is None:
+        return
+    kaddr = scratch + fx.Int64(end)
+    zone = (kaddr + fx.Int64(64 + ZONE_ALIGN - 1)) & fx.Int64(-ZONE_ALIGN)
+    k = fx.Int32(bo.buffer_load(rsrc(kaddr), 0, vec_width=1, dtype=T.i32)) & fx.Int32(1)
+    # the die this CTA runs on: XCC_ID 0-3 / 4-7 (the CTA -> XCD map is not bid % 8)
+    xcc = fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [],
+            "s_getreg_b32 $0, hwreg(HW_REG_XCC_ID)",
+            "=s",
+            has_side_effects=True,
+        )
+    )
+    local = ((xcc >> fx.Int32(2)) & fx.Int32(1)) ^ k
+    if only is not None:
+        offs = {r: o for r, o in offs.items() if r in only}
+    amb.enable_dual(zone, local, offs)
+
+
+@_reread_cached
 @traced
 def run_ffn(
     key: MonoBuild,
@@ -824,6 +1072,8 @@ def run_ffn(
 
     sl = lds.seam.peek()
     scratch = a["scratch"]
+    if const_expr(DUAL and key.tuned_seam and tp in DUAL_TPS):
+        _enable_dual(amb, layout, scratch, bid)
     seam_args = (
         "res_in",
         "post_in",
@@ -899,10 +1149,31 @@ def run_ffn(
     for i, region in enumerate(COUNTERS):
         cb[region] = sreg(a["epoch"], 4 * (EPOCH_COUNTERS + i * moe.TAGS), region)
     cb["skip_reduce"] = fuse
+    if const_expr(key.dense_seam):
+        # tag-free words for the seam's and (past a fused K1's reads) the MoE's
+        # all-gather: this rank's regions, and the peers' for the FFN launch's
+        # and the MoE's push
+        dshift = dense_shift(tp, ep)
+        ca["dense_own"] = preg(own + dshift, 0, "attn")
+        # bounded tag-free waits flag this rank's sticky error word
+        start = own - fx.Int64(ep & 1) * fx.Int64(peer_half_bytes(tp))
+        ca["dense_err"] = cb["dense_err"] = preg(start, dense_err_offset(tp), "err")
+        if const_expr(part is not None):
+            ca["dense_peers"] = [preg(b + dshift, 0, "attn") for b in bases]
+        if const_expr(key.tp4_tuned and not fuse):
+            ffn = dense_bytes(tp)
+            cb["dense_own"] = preg(own + dshift, ffn, "ffn")
+            cb["dense_peers"] = [preg(b + dshift, ffn, "ffn") for b in bases]
     # In K2 the attention back half stamps point 0. The FFN launch has no
     # attention, so it stamps its own start here.
     if const_expr(part is not None):
         mark(0)
+
+    def store(t, col, ys, live):
+        store_normed(normed, t, col, ys, live, wide=True)
+        if const_expr("xtag" in cb):
+            put_xtag(cb, t, col, ys, live)
+
     if const_expr(key.tuned_seam):
         # reduce and slice fused, then the norms (the MoE waits on them), then
         # the gates, whose outputs nothing in this launch waits on: past one
@@ -913,12 +1184,7 @@ def run_ffn(
             seam.stage_reduce_slice(ca, task)
         mark(K2_SEAM_POINT)
         for t in range(first_task(bid, NORM0), s, BLOCKS):
-            seam.stage_norm(
-                ca,
-                t,
-                lambda *v: store_normed(normed, *v, wide=True),
-                tail_barrier=False,
-            )
+            seam.stage_norm(ca, t, store, tail_barrier=False)
             publish(cb["put"], cb["xrdy"], t, 1, tid == 0)
         mark(K2_SEAM_POINT + 1)
         if const_expr(rs.router_groups[0] > 1):
@@ -959,6 +1225,7 @@ def run_ffn(
     mb_back.epoch_end(end, a["epoch"], ep, reset)
 
 
+@_reread_cached
 @traced
 def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
     s, tp = key.tokens, key.tp
@@ -1023,12 +1290,30 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
         own = A["sym"] + par
         c["mb"] = mb_back.Mailbox(tag)
     amb = Mailbox(tag)
+    if const_expr(
+        DUAL and key.tuned_seam and tp in DUAL_TPS and _dual_offs(layout) is not None
+    ):
+        # the attention back's ready flags on the dual zone too
+        dmb = Mailbox(tag)
+        _enable_dual(dmb, layout, scratch, fx.block_idx.x, only=())
+        for r in ("srdy", "crdy", "ardy"):
+            if const_expr(r in c):
+                c[r] = DualBase(dmb.dual[0], dmb.dual[1], _dual_offs(layout)[r])
+
+    if const_expr(key.dense_seam):
+        dshift = dense_shift(tp, ep)
+        dense_dst = [preg(b + dshift, 0, "attn") for b in bases]
 
     def push(t, col, v0, v1):
         # this rank's bf16 partial pair to every rank's ATTN region
-        for p in range_constexpr(tp):
-            dst = preg(bases[p], 0, "attn")
-            amb.put_bf(dst, 2 * seam.attn_region_pair(rank, t, s, col), [v0, v1])
+        if const_expr(key.dense_seam):
+            w = bf16_pair(v0, v1).bitcast(fx.Int32)
+            for p in range_constexpr(tp):
+                dense_put(dense_dst[p], seam.dense_pair(rank, t, s, col), [w])
+        else:
+            for p in range_constexpr(tp):
+                dst = preg(bases[p], 0, "attn")
+                amb.put_bf(dst, 2 * seam.attn_region_pair(rank, t, s, col), [v0, v1])
 
     c["wob_out"] = push
     if const_expr(key.timeline):
@@ -1592,6 +1877,7 @@ K2K1_ARGS = (
     "qr_out",
     "kv_scale",
     "q_scale_inv",
+    "ixp",
     "tl",
     "res_in",
     "pend",
@@ -1667,6 +1953,7 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
         i=key.index,
         j=nkey.index,
         **_symbol_params(key),
+        **({"nx": f"{nkey.ixp_kv}w{nkey.ixp_w}"} if nkey.ixp_kv or nkey.ixp_w else {}),
     )
     keyed = key_tuple(key, SOURCES) + key_tuple(nkey, SOURCES)
     ffn_off = moe.ffn_offset(s, tp)
