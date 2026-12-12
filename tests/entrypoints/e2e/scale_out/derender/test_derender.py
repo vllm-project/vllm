@@ -14,6 +14,7 @@ from tests.entrypoints.unit_tests.scale_out.derender.test_derender import (
     _make_generate_response,
 )
 from tests.utils import RemoteLaunchRenderServer
+from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 
@@ -1137,7 +1138,7 @@ async def test_derender_chat_oversized_logprobs_rejected(client):
 
 @pytest.mark.asyncio
 async def test_derender_chat_oversized_top_logprobs_rejected(client):
-    """top_logprobs count exceeding max_logprobs (default 20) returns 400."""
+    """Reject candidate counts beyond the exact-ID limit plus the sampled token."""
     oversized_top_logprobs = {
         "content": [
             {
@@ -1146,7 +1147,7 @@ async def test_derender_chat_oversized_top_logprobs_rejected(client):
                 "rank": 1,
                 "top_logprobs": [
                     {"token_id": i, "logprob": -float(i), "rank": i + 1}
-                    for i in range(25)
+                    for i in range(MAX_LOGPROB_TOKEN_IDS + 2)
                 ],
             }
         ]
@@ -1171,7 +1172,7 @@ async def test_derender_chat_oversized_top_logprobs_rejected(client):
     assert response.status_code == 400
     msg = response.json()["error"]["message"]
     assert "top_logprobs count" in msg
-    assert "max_logprobs" in msg
+    assert "per-token limit" in msg
 
 
 @pytest.mark.asyncio

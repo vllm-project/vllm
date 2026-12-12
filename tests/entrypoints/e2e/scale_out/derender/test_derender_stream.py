@@ -795,3 +795,130 @@ async def test_streaming_derender_logprob_override(
     else:
         assert choice["logprobs"]["tokens"] == [expected]
         assert choice["logprobs"]["top_logprobs"] == [{expected: -0.5}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    [["--max-model-len", "8", "--max-logprobs", "2"]],
+    indirect=True,
+    scope="module",
+)
+@pytest.mark.parametrize(
+    ("endpoint", "field"),
+    [
+        ("completions", "token_ids"),
+        ("completions", "prompt_token_ids"),
+        ("chat/completions", "prompt_token_ids"),
+    ],
+)
+async def test_streaming_derender_token_limits(client, tokenizer, endpoint, field):
+    token_id = tokenizer.convert_tokens_to_ids("▁true")
+    chunk = _make_stream_chunk([], finish_reason="length").model_dump(mode="json")
+    payload = {"stream": True, "generate_chunk": chunk}
+    target = chunk if field == "prompt_token_ids" else chunk["choices"][0]
+    target[field] = [token_id] * 8
+
+    path = f"/v1/{endpoint}/derender"
+    response = await client.post(path, json=payload)
+    assert response.status_code == 200, response.text
+
+    target[field].append(token_id)
+    response = await client.post(path, json=payload)
+    assert response.status_code == 400, response.text
+    assert field in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["chat/completions", "completions"])
+async def test_streaming_derender_logprobs_match_delta(client, tokenizer, endpoint):
+    token_id = tokenizer.convert_tokens_to_ids("▁true")
+    logprobs = _generate_logprobs([token_id])
+    chunk = _make_stream_chunk([token_id], logprobs=logprobs).model_dump(mode="json")
+    payload = {"stream": True, "generate_chunk": chunk}
+    path = f"/v1/{endpoint}/derender"
+    response = await client.post(path, json=payload)
+    assert response.status_code == 200, response.text
+
+    records = chunk["choices"][0]["logprobs"]["content"]
+    records.append(records[0])
+    response = await client.post(path, json=payload)
+    assert response.status_code == 400, response.text
+    assert "logprobs.content length" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    [["--max-logprobs", "2", "--return-tokens-as-token-ids"]],
+    indirect=True,
+    scope="module",
+)
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("with_original_request", [True, False])
+@pytest.mark.parametrize("endpoint", ["chat/completions", "completions"])
+async def test_derender_exact_logprob_token_ids(
+    client, tokenizer, endpoint, stream, with_original_request
+):
+    token_id = tokenizer.convert_tokens_to_ids("▁true")
+    requested_ids = [token_id + 1, token_id + 2, token_id + 3]
+    candidate_ids = [token_id, *requested_ids]
+    logprobs = _generate_logprobs([token_id])
+    logprobs["content"][0]["top_logprobs"] = [
+        {"token_id": candidate_id, "logprob": -0.5} for candidate_id in candidate_ids
+    ]
+    generate = _make_stream_chunk([token_id], logprobs=logprobs).model_dump(mode="json")
+    is_chat = endpoint == "chat/completions"
+    payload = {"model": MODEL_NAME}
+    if stream:
+        payload.update(stream=True, generate_chunk=generate)
+    elif is_chat:
+        payload["generate_response"] = generate
+    else:
+        payload["generate_responses"] = [generate]
+
+    if with_original_request:
+        request_data = {"logprob_token_ids": requested_ids}
+        if is_chat:
+            payload["chat_request"] = {**request_data, "messages": [], "logprobs": True}
+        else:
+            payload["completion_request"] = {
+                **request_data,
+                "prompt": "Hi",
+                "logprobs": 1,
+            }
+
+    response = await client.post(f"/v1/{endpoint}/derender", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    output = (body["chunk"] if stream else body)["choices"][0]["logprobs"]
+    if is_chat:
+        candidates = [entry["token"] for entry in output["content"][0]["top_logprobs"]]
+    else:
+        candidates = list(output["top_logprobs"][0])
+    assert candidates == [f"token_id:{tid}" for tid in candidate_ids]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    [["--max-logprobs", "-1", "--hf-overrides", '{"vocab_size": 4}']],
+    indirect=True,
+    scope="module",
+)
+async def test_streaming_derender_full_vocabulary_logprobs(client):
+    logprobs = _generate_logprobs([3])
+    logprobs["content"][0]["top_logprobs"] = [
+        {"token_id": token_id, "logprob": -0.5} for token_id in range(4)
+    ]
+    chunk = _make_stream_chunk([3], logprobs=logprobs).model_dump(mode="json")
+    payload = {"stream": True, "generate_chunk": chunk}
+    path = "/v1/chat/completions/derender"
+    response = await client.post(path, json=payload)
+    assert response.status_code == 200, response.text
+
+    candidates = chunk["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+    candidates.append(candidates[0])
+    response = await client.post(path, json=payload)
+    assert response.status_code == 400, response.text
+    assert "top_logprobs" in response.json()["error"]["message"]
