@@ -347,8 +347,8 @@ class MuseSparkMoE(nn.Module):
 
         self.route_scale = config.routed_scaling_factor
 
+        # folded into the router weight as it loads (`_load_router_weight`)
         self.router_output_multiplier = config.output_multiplier
-        self._router_multiplier_folded = False
         self.router.weight.weight_loader = self._load_router_weight
 
         self.moe_router = MuseSparkRouter(
@@ -356,7 +356,7 @@ class MuseSparkMoE(nn.Module):
             num_experts=config.num_local_experts,
             expert_bias=self.expert_bias,
             route_scale=self.route_scale,
-            router_output_multiplier=self.router_output_multiplier,
+            router_output_multiplier=None,
             router_score_normalization="sigmoid",
             router_score_division_eps=1e-15,
         )
@@ -425,18 +425,11 @@ class MuseSparkMoE(nn.Module):
         self, param: nn.Parameter, loaded_weight: torch.Tensor
     ) -> None:
         self.router.weight_loader(param, loaded_weight)
-        self._router_multiplier_folded = False
-
-    def fold_router_output_multiplier(self) -> None:
-        """Fold the router output multiplier and split the bf16x3 planes."""
-        if (
-            not self._router_multiplier_folded
-            and self.router_output_multiplier is not None
-        ):
+        if self.router_output_multiplier is not None:
             with torch.no_grad():
-                self.router.weight.mul_(self.router_output_multiplier)
-            self._router_multiplier_folded = True
-            self.moe_router.router_output_multiplier = None
+                param.mul_(self.router_output_multiplier)
+
+    def process_weights_after_loading(self) -> None:
         weight = self.router.weight.data
         if (
             _supports_router_bf16x3_device()
@@ -1758,8 +1751,7 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         )
         # The experts are in their kernel layout only after the per-layer
         # quant finalize, which runs between load_weights and this hook. The
-        # monokernel also needs the cached coefficients and the folded router
-        # weights from above.
+        # monokernel also needs the cached coefficients from above.
         maybe_attach_mono(self)
         if self.model.ulysses_prefill:
             # Built here rather than on the first Ulysses step, so that the KV

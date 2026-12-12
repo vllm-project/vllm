@@ -464,10 +464,6 @@ def layer_refusals(model: nn.Module, dims: MonoDims) -> list[str]:
         r = moe.router.weight
         if _shape(r) != (dims.num_experts, h) or r.dtype != torch.float32:
             bad(f"layer {i}: router {_shape(r)} {r.dtype}")
-        if moe.router_output_multiplier is not None and not getattr(
-            moe, "_router_multiplier_folded", False
-        ):
-            bad(f"layer {i}: router multiplier not folded")
         check_dense(i, "pooler", moe.pooler, (p, h))
         check_dense(i, "unpooler", moe.unpooler, (h, p))
         experts = _routed_experts(layer)
