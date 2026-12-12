@@ -17,6 +17,7 @@ class CPUOffloadingMetrics:
     CPU_CACHE_READ_USAGE_PERC = "vllm:kv_offload_cpu_cache_read_usage_perc"
     CPU_CACHE_RETAINED_PERC = "vllm:kv_offload_cpu_cache_retained_perc"
     CPU_CACHE_RESIDENT_PERC = "vllm:kv_offload_cpu_cache_resident_perc"
+    HINT_KEYS = "vllm:kv_offload_hint_keys"
     CPU_CHUNK_IDLE_BEFORE_EVICT = "vllm:kv_offload_cpu_chunk_idle_before_evict_seconds"
     CPU_CHUNK_LIFETIME = "vllm:kv_offload_cpu_chunk_lifetime_seconds"
     CPU_CHUNK_EVICTIONS = "vllm:kv_offload_cpu_chunk_evictions"

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import heapq
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -26,6 +26,13 @@ class HintInvalidations(NamedTuple):
 
 
 _NO_INVALIDATIONS = HintInvalidations()
+
+
+class HintKeyOutcomes(NamedTuple):
+    """How many keys of an applied action it acted on and skipped."""
+
+    applied: int = 0
+    skipped: int = 0
 
 
 @dataclass(slots=True)
@@ -107,14 +114,15 @@ class RetentionLeases:
         lease_id: str,
         resident: Sequence[tuple[OffloadKey, ChunkStatus]],
         expires_at: float,
-    ) -> None:
+    ) -> int:
+        """Grant `lease_id` over `resident` and return how many keys it covers."""
         lease = self._leases.get(lease_id)
         if lease is None:
             if len(self._leases) >= MAX_LEASES:
                 logger.debug("Rejecting cpu.retain: %d leases tracked", MAX_LEASES)
-                return
+                return 0
             if not resident:
-                return
+                return 0
             lease = self._leases[lease_id] = _Lease(set(), expires_at)
             heapq.heappush(self._expiry_heap, (expires_at, lease_id))
         else:
@@ -139,6 +147,7 @@ class RetentionLeases:
                 if chunk.lease_cnt == 1:
                     self._retained_resident.add(key)
                     self._policy.on_retention_changed(key, True)
+        return len(resident)
 
     def sweep_expired(self, now: float | None = None) -> None:
         if not self._expiry_heap:
@@ -175,12 +184,16 @@ class RetentionLeases:
         return HintInvalidations(invalidated, actions.invalidate_request)
 
     def on_request_finished(
-        self, req_context: ReqContext, keys: Iterable[OffloadKey]
-    ) -> None:
-        """Grant the request's deferred retains over its resident `keys`."""
+        self, req_context: ReqContext, keys: Collection[OffloadKey]
+    ) -> HintKeyOutcomes:
+        """Grant the request's deferred retains over its resident `keys`.
+
+        Each retain counts every key once: applied if its lease covers the key,
+        skipped if the key is not resident or the lease was rejected.
+        """
         pending = self._pending_retains.pop(req_context.req_id, None)
         if pending is None:
-            return
+            return HintKeyOutcomes()
         _, retains = pending
         now = time.monotonic()
         self.sweep_expired(now)
@@ -189,8 +202,10 @@ class RetentionLeases:
             for key in keys
             if (chunk := self._policy.get(key)) is not None and not chunk.invalidated
         ]
+        applied = 0
         for lease_id, ttl_s in retains.items():
-            self._grant(lease_id, resident, now + ttl_s)
+            applied += self._grant(lease_id, resident, now + ttl_s)
+        return HintKeyOutcomes(applied, len(retains) * len(keys) - applied)
 
     def on_key_inserted(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         """Restore `lease_cnt` on a re-stored key of a live lease.

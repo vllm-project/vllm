@@ -18,6 +18,10 @@ DEFAULT_RETENTION_TTL_S = 300.0
 MAX_RETENTION_TTL_S = 3600.0
 MAX_LEASE_ID_LEN = 256
 
+# Outcomes of `vllm:kv_offload_hint_keys`.
+OUTCOME_APPLIED = "applied"
+OUTCOME_SKIPPED = "skipped"
+
 
 @dataclass(slots=True)
 class CPUActions:

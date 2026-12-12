@@ -172,6 +172,13 @@ const DEFINITIONS: &[Definition] = &[
     },
     // `CPUOffloadingSpec.build_metric_definitions`.
     Definition {
+        name: "vllm:kv_offload_hint_keys",
+        help: "Keys targeted by applied KV hint actions, labeled by action type and outcome \
+               (applied, skipped)",
+        labels: &["action_type", "outcome"],
+        kind: Kind::Counter,
+    },
+    Definition {
         name: "vllm:kv_offload_cpu_cache_usage_perc",
         help: "Fraction of CPU KV-cache space currently pinned by active transfers (0.0 = idle, \
                1.0 = saturated). Sustained high values indicate transfers (stores or promotions) \
