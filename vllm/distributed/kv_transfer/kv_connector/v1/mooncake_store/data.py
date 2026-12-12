@@ -17,7 +17,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     KeyMetadata,
-    RankLocalStoreLayout,
     StoreLayout,
 )
 from vllm.logger import init_logger
@@ -101,31 +100,17 @@ class ChunkedTokenDatabase:
         self,
         metadata: KeyMetadata,
         chunk_size: int,
-        hash_block_size: int | None = None,
-        store_layout: StoreLayout | None = None,
+        store_layout: StoreLayout,
     ):
         self.metadata = metadata
         self.chunk_size = chunk_size
-        self.hash_block_size = hash_block_size or chunk_size
+        self.hash_block_size = store_layout.hash_block_size
         if self.chunk_size % self.hash_block_size != 0:
             raise ValueError(
                 f"chunk_size ({self.chunk_size}) must be a multiple of "
                 f"hash_block_size ({self.hash_block_size})"
             )
-        self.store_layout = store_layout or RankLocalStoreLayout(
-            metadata, chunk_size, self.hash_block_size
-        )
-
-    def _rank_local_layout(self) -> RankLocalStoreLayout:
-        if not isinstance(self.store_layout, RankLocalStoreLayout):
-            raise RuntimeError("This operation requires a rank-local Store layout")
-        return self.store_layout
-
-    def set_kv_caches_base_addr(self, kv_caches_base_addr: list[int]):
-        self._rank_local_layout().set_kv_caches_base_addr(kv_caches_base_addr)
-
-    def set_block_len(self, block_len: list[int]):
-        self._rank_local_layout().set_block_len(block_len)
+        self.store_layout = store_layout
 
     def process_tokens(
         self,

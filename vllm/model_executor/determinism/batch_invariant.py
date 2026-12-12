@@ -1365,6 +1365,7 @@ def reduce_scatter_batch_invariant(
     input_: torch.Tensor,
     group: "torch.distributed.ProcessGroup | None" = None,
     sizes: list[int] | None = None,
+    pynccl_comm: Any = None,
 ) -> torch.Tensor:
     """Sum reduce-scatter over dim 0 whose result does not depend on the size.
 
@@ -1383,12 +1384,18 @@ def reduce_scatter_batch_invariant(
         input_: Contiguous full-size input; dim 0 is the scattered axis.
         group: Process group, defaults to the world group.
         sizes: Per-rank row counts. Uniform split when `None`.
+        pynccl_comm: Optional PyNcclCommunicator for CUDA-graph-capturable
+            `all_to_all_single` on CUDA.
 
     Returns:
         This rank's shard of the sum.
 
     """
-    world_size = dist.get_world_size(group)
+    world_size = (
+        pynccl_comm.world_size
+        if pynccl_comm is not None
+        else dist.get_world_size(group)
+    )
     if world_size == 1:
         return input_
 
@@ -1400,20 +1407,31 @@ def reduce_scatter_batch_invariant(
         assert len(sizes) == world_size
         assert x.shape[0] == sum(sizes)
 
-    rows = sizes[dist.get_rank(group)]
+    rank = pynccl_comm.rank if pynccl_comm is not None else dist.get_rank(group)
+    rows = sizes[rank]
     out = torch.empty((rows, *x.shape[1:]), dtype=x.dtype, device=x.device)
+    if x.shape[0] == 0:
+        return out
     recv = torch.empty(
         (world_size * rows, *x.shape[1:]), dtype=x.dtype, device=x.device
     )
     # Every rank takes part even when its own shard is empty: it still has rows
     # to send to the others.
-    dist.all_to_all_single(
-        recv,
-        x,
-        output_split_sizes=[rows] * world_size,
-        input_split_sizes=sizes,
-        group=group,
-    )
+    if pynccl_comm is not None:
+        pynccl_comm.all_to_all_single(
+            recv,
+            x,
+            output_split_sizes=[rows] * world_size,
+            input_split_sizes=sizes,
+        )
+    else:
+        dist.all_to_all_single(
+            recv,
+            x,
+            output_split_sizes=[rows] * world_size,
+            input_split_sizes=sizes,
+            group=group,
+        )
 
     numel = out.numel()
     if numel == 0:
