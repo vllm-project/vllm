@@ -1815,6 +1815,55 @@ class OmniEVIEConfig(Qwen3_5ForConditionalGenerationConfig):
         hf_config.embedding_size = max(hf_config.head_dims)
 
 
+class KarpoForTokenClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        import math
+
+        config = model_config.hf_config
+        decision = getattr(config, "decision_config", None)
+        if not isinstance(decision, dict) or (
+            decision.get("format_version") != 1
+            or decision.get("template") != "karpo-joint-preview-v1"
+            or decision.get("attention") != "bidirectional"
+            or decision.get("readout_dtype") != "float32"
+            or decision.get("backbone") is not None
+        ):
+            raise ValueError("Unsupported Karpo decision_config.json")
+        codes, ids = decision.get("codes"), decision.get("token_ids")
+        if (
+            not isinstance(codes, list)
+            or not 1 <= len(codes) <= 255
+            or any(not isinstance(c, str) or not c for c in codes)
+            or len(set(codes)) != len(codes)
+            or not isinstance(ids, list)
+            or len(ids) != len(codes)
+            or any(type(i) is not int or i < 0 for i in ids)
+            or len(set(ids)) != len(ids)
+            or decision.get("marker") != "<|fim_suffix|>"
+        ):
+            raise ValueError("Invalid Karpo answer codes or readout marker")
+        temperatures = decision.get("temperatures", {})
+        if not isinstance(temperatures, dict) or any(
+            not isinstance(t := temperatures.get(kind), (int, float))
+            or not math.isfinite(t)
+            or t <= 0
+            for kind in ("choice", "noul", "score")
+        ):
+            raise ValueError("Karpo temperatures must be finite and positive")
+        config.id2label = dict(enumerate(codes))
+        config.head_dtype = model_config.hf_text_config.head_dtype = "float32"
+        config.is_causal = model_config.hf_text_config.is_causal = False
+        if model_config.original_max_model_len is None:
+            model_config.max_model_len = min(model_config.max_model_len, 32768)
+        elif model_config.max_model_len > 32768:
+            raise ValueError("Karpo supports at most 32768 tokens per sequence")
+        pooler = model_config.pooler_config
+        assert pooler is not None
+        if pooler.use_activation is None:
+            pooler.use_activation = False
+
+
 class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
     """Apply the contract declared by a Decision 3.0 `decision_config.json`."""
 
@@ -2110,6 +2159,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GteNewModel": GteNewModelConfig,
     "JinaForRanking": JinaForRankingConfig,
     "JinaVLForRanking": JinaVLForSequenceClassificationConfig,
+    "KarpoForTokenClassification": KarpoForTokenClassificationConfig,
     "KimiK3ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,
     "KimiK3MTPModel": KimiK3ForConditionalGenerationConfig,
     "KimiK31ForConditionalGeneration": KimiK3ForConditionalGenerationConfig,

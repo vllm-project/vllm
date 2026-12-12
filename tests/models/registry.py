@@ -740,6 +740,9 @@ _REWARD_EXAMPLE_MODELS = {
 
 _TOKEN_CLASSIFICATION_EXAMPLE_MODELS = {
     "BertForTokenClassification": _HfExamplesInfo("vllm/NeuroBERT-NER"),
+    "KarpoForTokenClassification": _HfExamplesInfo(
+        "MachinePulseAI/karpo-decision-9B", max_model_len=4096
+    ),
     "ModernBertForTokenClassification": _HfExamplesInfo(
         "vllm/electrical-ner-ModernBERT-base"
     ),
