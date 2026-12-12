@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.models.nemotron_shortcut.nvidia.moe import experts as moe_experts
 from vllm.models.nemotron_shortcut.nvidia.moe import flashinfer as moe_flashinfer
 from vllm.models.nemotron_shortcut.nvidia.moe.config import NemotronShortcutMoEConfig
+from vllm.platforms import current_platform
 
 from ..utils import make_config, save_checkpoint_config
 
@@ -166,6 +167,65 @@ def test_unquantized_experts_prefer_flashinfer(monkeypatch, flashinfer):
     )
     assert method.moe_kernel is not None
     assert type(method.moe_kernel.fused_experts) is expected
+
+
+@pytest.mark.parametrize(
+    "backend,expected",
+    [
+        ("auto", "NemotronShortcutCuteDslNvFp4Experts"),
+        ("flashinfer_cutedsl", "NemotronShortcutCuteDslNvFp4Experts"),
+        ("marlin", "NemotronShortcutMarlinExperts"),
+        ("flashinfer_trtllm", "require moe_backend"),
+    ],
+)
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="NVFP4 experts require SM10x",
+)
+def test_nvfp4_experts_selection(backend, expected):
+    """NVFP4 experts run on CuTe-DSL or on Marlin, both with the clamp."""
+    quant = moe_experts.ModelOptMixedPrecisionConfig.from_config(
+        {
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.language_model.layers.0.moe.experts": {
+                    "quant_algo": "NVFP4",
+                    "group_size": 16,
+                },
+            },
+        }
+    )
+    assert isinstance(quant, moe_experts.ModelOptMixedPrecisionConfig)
+    config = _moe_config(moe_backend=backend, device="cuda")
+    method_cls = moe_experts.NemotronShortcutModelOptNvFp4MoEMethod
+    if expected.startswith("require"):
+        with pytest.raises(NotImplementedError, match=expected):
+            method_cls(quant.nvfp4_config, config)
+        return
+    method = method_cls(quant.nvfp4_config, config)
+    assert method.experts_cls.__name__ == expected
+
+
+@pytest.mark.parametrize("clamp", [None, 4.0])
+def test_marlin_experts_apply_the_clamp(clamp):
+    from vllm.model_executor.layers.fused_moe.config import (
+        nvfp4_w4a16_moe_quant_config,
+    )
+    from vllm.models.nemotron_shortcut.nvidia.moe.clamped_experts import (
+        NemotronShortcutMarlinExperts,
+    )
+
+    scale = torch.ones(1)
+    experts = NemotronShortcutMarlinExperts(
+        _moe_config(activation_clamp_value=clamp),
+        nvfp4_w4a16_moe_quant_config(scale, scale, scale, scale),
+    )
+    x = torch.randn(64, 32, dtype=torch.bfloat16) * 8
+    out = torch.empty_like(x)
+    experts.activation(MoEActivation.RELU2_NO_MUL, out, x)
+    expected = x.float() if clamp is None else clamp * torch.tanh(x.float() / clamp)
+    expected = torch.relu(expected.to(x.dtype).float()).square().to(x.dtype)
+    torch.testing.assert_close(out, expected)
 
 
 @pytest.mark.parametrize(
