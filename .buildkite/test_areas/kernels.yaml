@@ -1347,12 +1347,14 @@ steps:
       - vllm/config/
       - tests/kernels/moe/test_ocp_mx_moe.py
       - tests/kernels/moe/test_flydsl_moe.py
+      - tests/kernels/moe/test_naive_dp_ep_mxfp4_dispatch.py
       - tests/kernels/moe/utils.py
       - tests/kernels/utils.py
       commands:
       - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_rocm_mxfp4_moe_oracle -k AITER_MXFP4
       - pytest -v -s tests/kernels/moe/test_flydsl_moe.py
       - pytest -v -s tests/kernels/moe/test_ocp_mx_moe.py::test_ct_w4a8_mxfp4_emulation_falls_back_only_for_checkpoint_default
+      - pytest -v -s tests/kernels/moe/test_naive_dp_ep_mxfp4_dispatch.py
 
 # Single-GPU SM90 FusedMoE layer tests (<1 GiB VRAM, ~90% of test_moe_layer.py
 # runtime) run on 18GB H200 MIG instead of idling a second H100.
