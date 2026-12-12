@@ -291,6 +291,8 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
+| `enable_migration_batching` | Limit concurrent expert transfers during async EPLB | `false` |
+| `migration_max_peers` | Concurrent peer transfers per rank when batching is enabled; sends and receives both count | `1` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
@@ -304,6 +306,11 @@ vllm serve Qwen/Qwen3-30B-A3B \
   --enable-eplb \
   --eplb-config '{"window_size":1000,"step_interval":3000,"num_redundant_experts":2,"log_balancedness":true}'
 ```
+
+Values of `migration_max_peers` above 1 have been validated with NIXL over TCP.
+Other communicators require validation before increasing this limit. Higher limits
+did not improve transfer time in the measured TCP workload; keep the default
+unless measurements on your workload show a benefit.
 
 ??? tip "Prefer individual arguments instead of JSON?"
 
