@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import threading
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -17,6 +21,7 @@ from vllm.distributed import (
     stateless_destroy_torch_distributed_process_group,
     stateless_init_torch_distributed_process_group,
 )
+from vllm.distributed.eplb.eplb_communicator import NixlEplbCommunicator
 from vllm.distributed.utils import (
     allocate_group_ports,
     enter_steady_state,
@@ -26,6 +31,7 @@ from vllm.distributed.utils import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_ip
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.serial_utils import run_method
@@ -105,6 +111,14 @@ class WorkerSentinel:
             raise ValueError("Fault tolerance does not support MoE draft models yet.")
         if worker.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError("Fault tolerance does not support PCP yet.")
+        self._device_cleanup_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="FTDeviceCleanup"
+        )
+
+    def shutdown(self) -> None:
+        # Finish communicator retirement before distributed shutdown so global
+        # teardown cannot reach old NCCL groups before the cleanup aborts them.
+        self._device_cleanup_executor.shutdown(wait=True)
 
     def handle_command(self, ft_request: FaultToleranceRequest):
         """Dispatch an FT command by instruction name."""
@@ -205,8 +219,51 @@ class WorkerSentinel:
         # group reinit; placement is fixed by the redistribution below.
         model_runner.eep_eplb_suppressed = True
         self.retry(ft_request)
+        eplb_state = model_runner.eplb_state
+        async_worker = eplb_state.async_worker
+        policy_process = eplb_state.policy_process
+        eplb_state.async_worker_stop.set()
+
+        def disconnect_eplb_peers() -> None:
+            eplb_state.stop_async_loop()
+            for ms in eplb_state.model_states.values():
+                if isinstance(ms.communicator, NixlEplbCommunicator):
+                    ms.communicator.disconnect_ranks(sorted(dead_ep_ranks))
+
+        def wait_for_eplb() -> None:
+            if policy_process is not None:
+                policy_process.close()
+            if async_worker is not None:
+                async_worker.join()
+            # Shutdown may have already closed the cleanup executor.
+            with suppress(RuntimeError):
+                self._device_cleanup_executor.submit(
+                    self._run_device_cleanup, [disconnect_eplb_peers]
+                )
+
+        threading.Thread(
+            target=wait_for_eplb, name="FTEplbCleanup", daemon=True
+        ).start()
+
+        if self.worker.parallel_config.all2all_backend == "nixl_ep":
+            newly_dead_ep_ranks = compute_dead_ep_ranks(
+                ft_request.params["newly_dead_dp_ranks"], tp_size, pcp_size
+            )
+            get_ep_all2all_manager().disconnect_failed_ranks(
+                sorted(newly_dead_ep_ranks)
+            )
 
         self._redistribute_experts(dead_ep_ranks)
+
+        groups = [get_dp_group(), get_ep_group()]
+        # Preserve static EPLB scale-down: disk reload needs no transfer group.
+        if eplb_config.rebalance:
+            groups.append(get_eplb_group())
+        retired = []
+        for group in groups:
+            if (cleanup := group.retire_device_collectives()) is not None:
+                retired.append(cleanup)
+        self._device_cleanup_executor.submit(self._run_device_cleanup, retired)
 
         logger.info(
             "[FT] Worker scale_down complete: dp_group_size=%d, "
@@ -215,6 +272,20 @@ class WorkerSentinel:
             ft_request.params["dp_group_rank"],
             sorted(dead_ep_ranks),
         )
+
+    def _run_device_cleanup(
+        self,
+        retired: Sequence[Callable[[], None]],
+    ) -> None:
+        device = self.worker.device
+        assert device is not None
+        current_platform.set_device(device)
+
+        for cleanup in retired:
+            try:
+                cleanup()
+            except Exception:
+                logger.exception("[FT] Failed to retire device communicator")
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:
         """Query the mask on a side stream."""
