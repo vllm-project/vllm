@@ -19,6 +19,8 @@ class SuffixSpeculatorConfig(SpeculatorConfig):
     prefer_dense_token_history = True
     # Confidences come from acceptance rates learned online, not draft logits.
     adaptive_verification_uses_draft_logits = False
+    supports_adaptive_verification = True
+    supports_skip_drafts = True
 
     @classmethod
     def configure(cls, spec: "SpeculativeConfig") -> None:

@@ -98,11 +98,17 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         # Multimodal inputs not currently supported.
         self.supports_mm_inputs = False
+        self.consumes_only_aux_hidden_states = True
 
         # Fill-in: bonus + N mask queries; anchor-first: N queries, the anchor
         # predicting the first draft token. See _prepare_dflash_inputs_kernel.
         self.sample_from_anchor = speculator_config.sample_from_anchor
         self.num_query_per_req = speculator_config.num_query_tokens
+        self._num_draft_positions = (
+            self.num_query_per_req
+            if self.sample_from_anchor
+            else max(1, self.num_query_per_req - 1)
+        )
 
         self.parallel_drafting_token_id = get_parallel_drafting_token_id(
             self.draft_model_config.hf_config
@@ -140,8 +146,8 @@ class DFlashSpeculator(DraftModelSpeculator):
                 device=device,
             )
 
-        # Per-mask-token sampling buffers. Flattened from (num_reqs, num_spec_tokens).
-        max_num_sampled_tokens = self.max_num_reqs * self.num_speculative_steps
+        # Per-mask-token sampling buffers: (num_reqs, _num_draft_positions).
+        max_num_sampled_tokens = self.max_num_reqs * self._num_draft_positions
         self.sample_indices = torch.zeros(
             max_num_sampled_tokens, dtype=torch.int64, device=device
         )
@@ -157,7 +163,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         # [0, 1, ..., N-1, 0, 1, ..., N-1, ...] -> the per-token column index into
         # draft_logits[req, step, :].
         self.sample_col = torch.arange(
-            self.num_speculative_steps, dtype=torch.int32, device=device
+            self._num_draft_positions, dtype=torch.int32, device=device
         ).repeat(self.max_num_reqs)
 
         self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
@@ -657,13 +663,15 @@ class DFlashSpeculator(DraftModelSpeculator):
                 self.block_tables.cp_interleave,
                 self.parallel_drafting_token_id,
                 self.num_query_per_req,
-                self.num_speculative_steps,
+                self._num_draft_positions,
                 self.max_num_reqs,
                 self.max_num_tokens,
                 self.max_model_len,
                 self.sample_from_anchor,
                 num_reqs,
             )
+        if dummy_run and getattr(self, "tree_acceptance_estimator", None) is not None:
+            self.sample_idx_mapping[: num_reqs * self._num_draft_positions].fill_(-1)
 
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in

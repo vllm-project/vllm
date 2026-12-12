@@ -1348,14 +1348,17 @@ class VllmConfig:
             raise ValueError("AuxOutput Connector only supports MoE models.")
         if not self.cache_config.enable_prefix_caching:
             raise ValueError("AuxOutput Connector requires prefix caching.")
-        if (
-            self.speculative_config is not None
-            and self.speculative_config.enable_adaptive_verification
-        ):
-            raise ValueError(
-                "--enable-return-routed-experts is incompatible with "
-                "adaptive speculative verification."
-            )
+        if self.speculative_config is not None:
+            if self.speculative_config.enable_adaptive_verification:
+                raise ValueError(
+                    "--enable-return-routed-experts is incompatible with "
+                    "adaptive speculative verification."
+                )
+            if getattr(self.speculative_config, "tree_num_drafts", None) is not None:
+                raise ValueError(
+                    "--enable-return-routed-experts is incompatible with "
+                    "tree speculative verification."
+                )
         if self.parallel_config.pipeline_parallel_size > 1:
             raise ValueError(
                 "--enable-return-routed-experts is incompatible with "
@@ -1465,15 +1468,18 @@ class VllmConfig:
         if model_config is None or not model_config.return_sampling_mask:
             return
         speculative_config = self.speculative_config
-        if (
-            speculative_config is not None
-            and speculative_config.enable_adaptive_verification
-        ):
-            raise ValueError(
-                "sampling distribution replay with speculative decoding "
-                "requires fixed verification boundaries; disable adaptive "
-                "verification"
-            )
+        if speculative_config is not None:
+            if speculative_config.enable_adaptive_verification:
+                raise ValueError(
+                    "sampling distribution replay with speculative decoding "
+                    "requires fixed verification boundaries; disable "
+                    "adaptive verification"
+                )
+            if getattr(speculative_config, "tree_num_drafts", None) is not None:
+                raise ValueError(
+                    "sampling distribution replay with speculative decoding "
+                    "requires fixed linear verification; disable tree verification"
+                )
         if model_config.is_diffusion:
             raise ValueError(
                 "sampling distribution replay does not support diffusion models"
@@ -3649,6 +3655,31 @@ class VllmConfig:
             raise ValueError(
                 "Adaptive verification is not currently compatible "
                 "with pipeline parallelism"
+            )
+
+        if getattr(self.parallel_config, "prefill_context_parallel_size", 1) > 1:
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with prefill context parallelism (PCP > 1)."
+            )
+
+        from vllm.v1.worker.ubatch_utils import get_num_ubatches
+
+        if (
+            getattr(self.parallel_config, "use_ubatching", False)
+            and get_num_ubatches(self.parallel_config) > 1
+        ):
+            raise ValueError(
+                "Adaptive verification is not currently compatible "
+                "with dual-batch overlap / microbatching (num_ubatches > 1)."
+            )
+
+        if hasattr(spec_config, "speculator_config") and not getattr(
+            spec_config.speculator_config, "supports_adaptive_verification", False
+        ):
+            raise ValueError(
+                "Adaptive verification is not supported with speculative method "
+                f"{spec_config.custom_method or spec_config.method!r}."
             )
 
     def _validate_kv_checksum(self) -> None:

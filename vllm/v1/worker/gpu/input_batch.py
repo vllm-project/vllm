@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -135,6 +135,15 @@ class InputBatch:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
+    # Set only for synthetic batches created by `make_dummy`.
+    is_dummy: bool = False
+
+    # Speculative tree verification state (staged by SpecTreeInputs / verifier).
+    spec_tree_parents: torch.Tensor | None = None
+    spec_tree_ancestor_masks: torch.Tensor | None = None
+    spec_tree_path: torch.Tensor | None = None
+    spec_tree_path_len: torch.Tensor | None = None
+
     @classmethod
     def make_dummy(
         cls,
@@ -144,11 +153,19 @@ class InputBatch:
         max_query_len: int | None = None,
         is_padding: bool = True,
         uniform_token_count: int | None = None,
+        num_active_reqs: int | None = None,
+        num_active_tokens: int | None = None,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
         num_reqs_after_padding = num_reqs
         num_tokens_after_padding = num_tokens
+        if num_active_reqs is not None:
+            num_reqs = min(num_active_reqs, num_reqs_after_padding)
+            assert num_reqs > 0
+        if num_active_tokens is not None:
+            num_tokens = min(num_active_tokens, num_tokens_after_padding)
+            assert num_reqs <= num_tokens
         if uniform_token_count is not None:
             # Keep the uniform rows; any remaining graph capacity is padding.
             num_reqs = min(num_reqs, num_tokens // uniform_token_count)
@@ -197,7 +214,8 @@ class InputBatch:
         input_ids = input_buffers.input_ids[:num_tokens_after_padding].zero_()
         positions = input_buffers.positions[:num_tokens_after_padding].zero_()
 
-        input_buffers.is_padding[:num_tokens_after_padding].fill_(is_padding)
+        input_buffers.is_padding[:num_tokens].fill_(is_padding)
+        input_buffers.is_padding[num_tokens:num_tokens_after_padding].fill_(True)
         is_padding = input_buffers.is_padding[:num_tokens_after_padding]
 
         logits_indices = query_start_loc[1 : num_reqs + 1] - 1
@@ -242,7 +260,174 @@ class InputBatch:
             has_structured_output_reqs=False,
             prompt_lens=None,
             max_query_len=max_query_len,
+            is_dummy=True,
         )
+
+
+def _is_dummy_kv_group_eligible(group: Any, slot_enabled: bool) -> bool:
+    if group is None:
+        return slot_enabled
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    return bool(group.uses_slot_mapping) and not any(
+        isinstance(s, MambaSpec) for s in group.distinct_specs
+    )
+
+
+def _partition_dummy_pool_ranges(
+    pool_members: Sequence[tuple[int, int]],
+    *,
+    reserved_blocks: int,
+    require_disjoint_non_null: bool = False,
+) -> dict[int, tuple[int, int]] | None:
+    """Assign each eligible group sharing a KV pool a static disjoint `[lo, hi)`."""
+    n = len(pool_members)
+    pool_blocks = min(num_kv_blocks for _, num_kv_blocks in pool_members)
+    reserved = max(0, int(reserved_blocks))
+    if pool_blocks >= reserved + n:
+        usable = pool_blocks - reserved
+    elif require_disjoint_non_null:
+        return None
+    elif pool_blocks >= n:
+        reserved, usable = 0, pool_blocks
+    else:
+        return {g_idx: (0, pool_blocks) for g_idx, _ in pool_members}
+    return {
+        g_idx: (
+            reserved + (r * usable) // n,
+            reserved + ((r + 1) * usable) // n,
+        )
+        for r, (g_idx, _) in enumerate(pool_members)
+    }
+
+
+def get_dummy_pool0_capacities(
+    kv_cache_groups: Sequence[Any] | None, committed_blocks: int
+) -> list[tuple[int, int]]:
+    """Per-group disjoint `(blocks, block_size)` capacities in device pool 0."""
+    if not kv_cache_groups or committed_blocks <= 0:
+        return []
+    block_sizes = [
+        int(grp.block_size)
+        for grp in kv_cache_groups
+        if not getattr(grp, "host_resident", False)
+        and _is_dummy_kv_group_eligible(grp, True)
+    ]
+    if not block_sizes:
+        return []
+    n = len(block_sizes)
+    usable = committed_blocks - 1 if committed_blocks >= 1 + n else committed_blocks
+    per_group = max(1, usable // n)
+    return [(per_group, bs) for bs in block_sizes]
+
+
+def _plan_dummy_writable_blocks(
+    block_tables: "BlockTables",
+    num_kv_blocks_per_group: Sequence[int],
+    *,
+    num_reqs: int,
+    query_len: int,
+    context_len: int,
+    max_model_len: int,
+    input_block_tables: Sequence[torch.Tensor] | None = None,
+    kv_cache_groups: Sequence[Any] | None = None,
+    avoid_null_block: bool = True,
+    extra_write_tokens: int = 0,
+    reserved_pool0_blocks: int | None = None,
+) -> (
+    tuple[
+        int,
+        list[
+            tuple[
+                torch.Tensor,
+                int,
+                int,
+                int,
+                bool,
+                tuple[int, int, int] | None,
+            ]
+        ],
+    ]
+    | None
+):
+    """Plan eligible attention groups, static disjoint pool slices, and optional
+    non-null writable ranges; returns `None` if `avoid_null_block` cannot fit.
+    """
+    if input_block_tables is None:
+        input_block_tables = block_tables.input_block_tables
+    if not input_block_tables:
+        return 0, []
+
+    eff_context_len = max(min(context_len, max_model_len - query_len), 0)
+    write_span = max(query_len + max(int(extra_write_tokens), 0), 1)
+    slot_enabled_cpu = getattr(block_tables, "_slot_mapping_enabled", None)
+
+    eligible: list[tuple[int, torch.Tensor, int, bool]] = []
+    pool_members: dict[int, list[tuple[int, int]]] = {}
+    for idx, (block_table, block_size, num_kv_blocks) in enumerate(
+        zip(input_block_tables, block_tables.block_sizes, num_kv_blocks_per_group)
+    ):
+        group = (
+            kv_cache_groups[idx]
+            if kv_cache_groups is not None and idx < len(kv_cache_groups)
+            else None
+        )
+        slot_ok = (
+            bool(slot_enabled_cpu[idx])
+            if slot_enabled_cpu is not None and idx < len(slot_enabled_cpu)
+            else True
+        )
+        if not _is_dummy_kv_group_eligible(group, slot_ok):
+            continue
+        if num_kv_blocks <= 0:
+            if avoid_null_block:
+                return None
+            continue
+        is_host = bool(getattr(group, "host_resident", False))
+        eligible.append((idx, block_table, block_size, is_host))
+        pool_members.setdefault(int(is_host), []).append((idx, int(num_kv_blocks)))
+
+    if reserved_pool0_blocks is None:
+        has_hybrid_pool = kv_cache_groups is not None and (
+            len(kv_cache_groups) > 1
+            or any(not getattr(g, "uses_slot_mapping", True) for g in kv_cache_groups)
+        )
+        reserved_pool0_blocks = 1 if (avoid_null_block or has_hybrid_pool) else 0
+
+    group_slices: dict[int, tuple[int, int]] = {}
+    for pool_id, members in pool_members.items():
+        slices = _partition_dummy_pool_ranges(
+            members,
+            reserved_blocks=reserved_pool0_blocks if pool_id == 0 else 1,
+            require_disjoint_non_null=avoid_null_block,
+        )
+        if slices is None:
+            return None
+        group_slices.update(slices)
+
+    planned: list[
+        tuple[torch.Tensor, int, int, int, bool, tuple[int, int, int] | None]
+    ] = []
+    for idx, block_table, block_size, is_host in eligible:
+        lo, hi = group_slices[idx]
+        span = hi - lo
+        write_range: tuple[int, int, int] | None = None
+        if avoid_null_block:
+            if block_table.shape[1] <= 0:
+                return None
+            first_write = min(eff_context_len // block_size, block_table.shape[1] - 1)
+            last_write = min(
+                (eff_context_len + write_span - 1) // block_size,
+                block_table.shape[1] - 1,
+            )
+            total_write_blocks = num_reqs * (last_write - first_write + 1)
+            if span < total_write_blocks + int(first_write > 0):
+                return None
+            write_range = (first_write, last_write, total_write_blocks)
+        elif span <= 0:
+            continue
+        planned.append((block_table, block_size, lo, hi, is_host, write_range))
+    return eff_context_len, planned
 
 
 def set_dummy_context(
@@ -252,49 +437,107 @@ def set_dummy_context(
     num_kv_blocks_per_group: Sequence[int],
     max_model_len: int,
     input_block_tables: Sequence[torch.Tensor] | None = None,
-) -> None:
-    """Give each dummy request context_len of context, for profiling step cost
-    and for DCP FULL cudagraph capture."""
-    if input_block_tables is None:
-        input_block_tables = block_tables.input_block_tables
-    if not input_block_tables:
-        # Attention-free models have no KV context to fabricate.
-        return
-    num_reqs = input_batch.num_reqs
-    query_len = input_batch.max_query_len or int(input_batch.num_scheduled_tokens.max())
-    context_len = max(min(context_len, max_model_len - query_len), 0)
-    if not context_len:
-        return
+    kv_cache_groups: Sequence[Any] | None = None,
+    avoid_null_block: bool = False,
+    extra_write_tokens: int = 0,
+    reserved_pool0_blocks: int | None = None,
+    touched_pool0_ranges: dict[int, int] | None = None,
+) -> tuple[int, int]:
+    """Give each dummy request `context_len` of context for profiling or DCP capture.
 
-    # Decode-like shape: each request continues after context_len
-    # already-computed tokens.
-    input_batch.seq_lens[:num_reqs] += context_len
-    input_batch.seq_lens_cpu_upper_bound[:num_reqs] += context_len
-    input_batch.num_computed_tokens_np.fill(context_len)
-    input_batch.num_computed_prefill_tokens_np.fill(context_len)
-    local_pos = np.arange(input_batch.num_tokens, dtype=np.int64) - np.repeat(
-        input_batch.query_start_loc_np[:num_reqs], input_batch.num_scheduled_tokens
+    Eligible groups sharing a backing KV pool receive static disjoint physical
+    block slices, keeping null block 0 reserved for Mamba/state groups when
+    capacity permits. When `avoid_null_block=True`, every request receives
+    distinct non-null writable blocks (including when `context_len == 0`) or
+    `(0, -1)` is returned without mutating batch state. Updates
+    `touched_pool0_ranges` in place if provided.
+    """
+    num_reqs = input_batch.num_reqs
+    active_query_len = (
+        int(input_batch.num_scheduled_tokens[:num_reqs].max())
+        if num_reqs > 0 and len(input_batch.num_scheduled_tokens) >= num_reqs
+        else (input_batch.max_query_len or 1)
     )
-    input_batch.positions[: input_batch.num_tokens].copy_(
-        torch.from_numpy(local_pos + context_len)
+    query_len = (
+        active_query_len
+        if avoid_null_block
+        else (input_batch.max_query_len or active_query_len)
     )
+    plan = _plan_dummy_writable_blocks(
+        block_tables,
+        num_kv_blocks_per_group,
+        num_reqs=num_reqs,
+        query_len=query_len,
+        context_len=context_len,
+        max_model_len=max_model_len,
+        input_block_tables=input_block_tables,
+        kv_cache_groups=kv_cache_groups,
+        avoid_null_block=avoid_null_block,
+        extra_write_tokens=extra_write_tokens,
+        reserved_pool0_blocks=reserved_pool0_blocks,
+    )
+    if plan is None:
+        return 0, -1
+    context_len, planned = plan
+    if not planned or (not avoid_null_block and not context_len):
+        return (context_len if avoid_null_block else 0), 0
+
+    if context_len > 0:
+        input_batch.seq_lens[:num_reqs] += context_len
+        input_batch.seq_lens_cpu_upper_bound[:num_reqs] += context_len
+        input_batch.num_computed_tokens_np.fill(context_len)
+        input_batch.num_computed_prefill_tokens_np.fill(context_len)
+        local_pos = np.arange(input_batch.num_tokens, dtype=np.int64) - np.repeat(
+            input_batch.query_start_loc_np[:num_reqs], input_batch.num_scheduled_tokens
+        )
+        input_batch.positions[: input_batch.num_tokens].copy_(
+            torch.from_numpy(local_pos + context_len)
+        )
 
     seq_len = context_len + query_len
-    for block_table, block_size, num_kv_blocks in zip(
-        input_block_tables, block_tables.block_sizes, num_kv_blocks_per_group
-    ):
-        num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
-        # Spans are disjoint until the pool runs out, then they wrap and share
-        # blocks: profiling only needs the reads to be realistic, not distinct.
-        block_ids = (
-            torch.arange(
-                num_reqs * num_blocks,
-                dtype=block_table.dtype,
-                device=block_table.device,
+    pool0_blocks_touched = 0
+    for block_table, block_size, lo, hi, is_host, write_range in planned:
+        if write_range is not None:
+            first_write, last_write, total_write_blocks = write_range
+            touched_end = lo + total_write_blocks
+            block_table[:num_reqs, first_write : last_write + 1] = torch.arange(
+                lo, touched_end, dtype=block_table.dtype, device=block_table.device
+            ).view(num_reqs, last_write - first_write + 1)
+            if first_write > 0:
+                prefix_pool = hi - touched_end
+                # Allocate read-only prefix blocks from the top of this group's
+                # disjoint slice downwards so smaller-B probes avoid prior writes.
+                prefix_ids = (hi - 1) - (
+                    torch.arange(
+                        num_reqs * first_write,
+                        dtype=block_table.dtype,
+                        device=block_table.device,
+                    )
+                    % prefix_pool
+                )
+                block_table[:num_reqs, :first_write] = prefix_ids.view(
+                    num_reqs, first_write
+                )
+        else:
+            span = hi - lo
+            num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
+            touched_end = lo + min(num_reqs * num_blocks, span)
+            block_ids = lo + (
+                torch.arange(
+                    num_reqs * num_blocks,
+                    dtype=block_table.dtype,
+                    device=block_table.device,
+                )
+                % span
             )
-            % num_kv_blocks
-        )
-        block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
+            block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
+        if not is_host:
+            pool0_blocks_touched = max(pool0_blocks_touched, touched_end)
+            if touched_pool0_ranges is not None and touched_end > lo:
+                touched_pool0_ranges[lo] = max(
+                    touched_pool0_ranges.get(lo, lo), touched_end
+                )
+    return context_len, pool0_blocks_touched
 
 
 @triton.jit

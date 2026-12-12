@@ -43,6 +43,9 @@ class ModelState(ABC):
     supports_prompt_embeds: ClassVar[bool] = False
     """Whether this state implements user-provided prompt embeddings."""
 
+    supports_spec_tree_verify: ClassVar[bool] = False
+    """Whether this state supports causal speculative tree verification."""
+
     positions_depend_on_encoder: bool = False
     """Whether the positions this state prepares depend on encoder outputs.
     Only the first PP stage runs the encoder, so later stages take the

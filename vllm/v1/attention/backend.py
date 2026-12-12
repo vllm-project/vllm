@@ -67,6 +67,10 @@ class AttentionBackend(ABC):
     # Does attention's forward() include kv cache update?
     forward_includes_kv_cache_update: bool = True
 
+    # Does this attention backend support speculative tree verification via
+    # CommonAttentionMetadata.spec_tree_ancestor_masks?
+    supports_spec_tree_verify: ClassVar[bool] = False
+
     # Can forward() run with key/value omitted after a fused op wrote the cache?
     supports_kv_cache_update_bypass: bool = False
 
@@ -493,6 +497,9 @@ class CommonAttentionMetadata:
     this KV cache group, planned by the scheduler. `None` when no row exports
     a checkpoint."""
 
+    # Packed int64 ancestor bitmasks [num_reqs, M] for speculative tree verify.
+    spec_tree_ancestor_masks: torch.Tensor | None = None
+
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 
@@ -563,6 +570,7 @@ class CommonAttentionMetadata:
             is_prefilling=maybe_slice_reqs(self.is_prefilling),
             req_idx=maybe_slice_reqs(self.req_idx),
             rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
+            spec_tree_ancestor_masks=maybe_slice_reqs(self.spec_tree_ancestor_masks),
             mamba_prefill_checkpoints=(
                 {
                     row: ckpt
@@ -897,6 +905,53 @@ class AttentionImplBase(ABC, Generic[T]):
 
     def prepare_for_batch(self, attn_metadata: T | None) -> None:
         """Prepare implementation-specific state for the current batch."""
+
+    def validate_spec_tree_verify(
+        self,
+        layer: torch.nn.Module,
+        model_dtype: torch.dtype,
+        *,
+        is_mm_prefix_lm: bool = False,
+        rswa_window: int | None = None,
+    ) -> None:
+        """Fail-closed capability check for speculative tree verification.
+
+        Attention backends opting in via
+        ``AttentionBackend.supports_spec_tree_verify = True`` (GQA backends such
+        as Triton/FlashAttention/FlashInfer, or dedicated MLA backends) must
+        override this hook together with ``tree_scratch_bytes``,
+        ``allocate_tree_scratch``, and ``commit_accepted_tree_kv``.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement speculative tree verification."
+        )
+
+    def tree_scratch_bytes(self, max_num_tokens: int, dtype: torch.dtype) -> int:
+        """Return persistent GPU bytes needed for uncommitted tree KV scratch."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement tree_scratch_bytes."
+        )
+
+    def allocate_tree_scratch(
+        self, max_num_tokens: int, dtype: torch.dtype, device: torch.device
+    ) -> None:
+        """Allocate per-layer uncommitted tree KV scratch (backend-defined layout)."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement allocate_tree_scratch."
+        )
+
+    def commit_accepted_tree_kv(
+        self,
+        block_table: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        accepted_path: torch.Tensor,
+        accepted_path_len: torch.Tensor,
+    ) -> None:
+        """Scatter only the accepted root-to-leaf KV path into committed paged cache."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement commit_accepted_tree_kv."
+        )
 
 
 class AttentionImpl(AttentionImplBase[T], Generic[T]):
