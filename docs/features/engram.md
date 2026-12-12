@@ -267,8 +267,13 @@ at random and miss their address-translation cache on nearly every 4 KB page.
 Mount it with `mount -t tmpfs -o huge=always,size=<size> none <dir>`, or
 inside `unshare -Urm` without root.
 
-Both require TP=1 and PP=1. Weights cannot be reloaded, and restarting one
-engine means restarting the group.
+Both require TP=1. DeepSeek V4.1 also runs the pool under pipeline
+parallelism: every stage joins the peer group and holds rows of every table,
+so a model whose tables do not fit in one node's host memory can be served
+over nodes without NVLink, for example 5 single-GPU nodes over RDMA with
+`peer_group_size=5`. The group must have room for every GPU of the engine
+(`peer_group_size >= pipeline_parallel_size * data_parallel_size`). Weights
+cannot be reloaded, and restarting one engine means restarting the group.
 
 ## Limitations
 

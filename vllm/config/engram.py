@@ -28,6 +28,9 @@ _NGRAM_LAYER_FIELDS = {
 }
 # Fields of models whose tables an Engram pool can split (`peer_group_size`).
 _PEER_GROUP_FIELDS = {"engram_layer_ids", "ple_layer_ids"}
+# Architectures whose pipeline stages each create every pool table, as all GPUs
+# of a peer group must.
+_PIPELINE_PEER_GROUP_ARCHITECTURES = {"DeepseekV41ForCausalLM"}
 
 
 def model_has_engram_layers(model_config: "ModelConfig | None") -> bool:
@@ -78,7 +81,8 @@ class EngramConfig:
     of their GPU counts); lookups read rows from the owning GPU. Every engine
     passes the same value, `peer_group_store` and `peer_group_transport`.
     Requires a model with Engram pool support (DeepSeek V4.1 or Qwen4Exp),
-    CUDA, TP=1 and PP=1."""
+    CUDA and TP=1. Only DeepSeek V4.1 supports pipeline parallelism, whose
+    stages each count as a GPU of the group."""
 
     peer_group_transport: Literal["nvlink", "rdma"] = "nvlink"
     """How a peer group reads rows: `nvlink` loads them from peer device or host memory
@@ -206,7 +210,11 @@ class EngramConfig:
                 )
             )
 
-    def verify_parallel_config(self, parallel_config: "ParallelConfig") -> None:
+    def verify_parallel_config(
+        self,
+        parallel_config: "ParallelConfig",
+        model_config: "ModelConfig | None" = None,
+    ) -> None:
         """Reject unsupported embedding parallel topologies."""
         if self.dp_shared_memory:
             if parallel_config.data_parallel_size <= 1:
@@ -232,17 +240,27 @@ class EngramConfig:
                 # supports from SM89 on.
                 or not current_platform.has_device_capability(89)
                 or parallel_config.tensor_parallel_size > 1
-                # Every GPU of the group must build the same tables.
-                or parallel_config.pipeline_parallel_size > 1
                 or parallel_config.enable_elastic_ep
             ):
                 raise ValueError(
-                    "peer_group_size requires CUDA SM89+, TP=1, PP=1 and no elastic EP"
+                    "peer_group_size requires CUDA SM89+, TP=1 and no elastic EP"
                 )
-            if self.peer_group_size < parallel_config.data_parallel_size:
+            if parallel_config.pipeline_parallel_size > 1 and (
+                model_config is None
+                or model_config.architecture not in _PIPELINE_PEER_GROUP_ARCHITECTURES
+            ):
+                raise ValueError(
+                    "peer_group_size supports pipeline parallelism only for "
+                    "DeepSeek V4.1"
+                )
+            engine_gpus = (
+                parallel_config.data_parallel_size
+                * parallel_config.pipeline_parallel_size
+            )
+            if self.peer_group_size < engine_gpus:
                 raise ValueError(
                     f"An Engram peer group of {self.peer_group_size} GPUs cannot "
-                    f"hold an engine of {parallel_config.data_parallel_size}"
+                    f"hold an engine of {engine_gpus}"
                 )
 
     def get_parallel_size(self, parallel_config: "ParallelConfig") -> int:

@@ -197,28 +197,33 @@ class PoolEngramEmbedding(ParallelEngramEmbedding):
         )
 
 
-class PoolEngram(Engram):
-    """An Engram layer whose table is split over an Engram pool."""
+def create_pool_tables(layout: EngramLayout) -> nn.ModuleDict:
+    """Create every Engram layer's table in this GPU's pool, keyed by layer id.
 
-    def _create_embedding(
-        self, layout: EngramLayout, layer_hash_index: int
-    ) -> ParallelEngramEmbedding:
-        # One fetch reads every Engram layer's table.
-        n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
-        max_tokens = get_current_vllm_config().scheduler_config.max_num_batched_tokens
-        pool = get_engram_pool(
-            max_tokens * n_hash_cols,
-            layout.row_bytes + layout.head_dim // SCALE_BLOCK,
-            len(layout.num_embeddings),
-        )
-        return PoolEngramEmbedding(
-            layout.num_embeddings[layer_hash_index],
-            layout.head_dim,
-            tuple(size for order in layout.primes[layer_hash_index] for size in order),
-            layout.packed_fp4,
-            pool,
-            f"layer{layout.layer_ids[layer_hash_index]}",
-        )
+    The tables belong to the peer group, not to layers: every GPU creates all
+    of them, in layer order, and loads its rows, whichever layers it runs (a
+    pipeline stage builds only its own). Collective."""
+    # One fetch reads every Engram layer's table.
+    n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
+    max_tokens = get_current_vllm_config().scheduler_config.max_num_batched_tokens
+    pool = get_engram_pool(
+        max_tokens * n_hash_cols,
+        layout.row_bytes + layout.head_dim // SCALE_BLOCK,
+        len(layout.num_embeddings),
+    )
+    return nn.ModuleDict(
+        {
+            str(layer_id): PoolEngramEmbedding(
+                layout.num_embeddings[index],
+                layout.head_dim,
+                tuple(size for order in layout.primes[index] for size in order),
+                layout.packed_fp4,
+                pool,
+                f"layer{layer_id}",
+            )
+            for index, layer_id in enumerate(layout.layer_ids)
+        }
+    )
 
 
 class PoolEngramBatch(EngramBatch):
