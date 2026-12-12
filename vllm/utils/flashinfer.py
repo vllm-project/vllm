@@ -36,6 +36,81 @@ def is_flashinfer_autotuning() -> bool:
     return AutoTuner.get().is_tuning_mode
 
 
+# FlashInfer autotuner keys and the bucket lists vLLM tunes with
+# ---------------------------------------------------------------
+# The autotune warmup runs its dummy runs under
+# autotune(tuning_buckets=get_hybrid_num_tokens_buckets(max M), round_up=True).
+# FlashInfer (since flashinfer-ai/flashinfer#10475) keys a tuned tactic by the
+# listed bucket only while that list is active; outside it an op maps M with
+# its own mapper. Where the two differ, serving misses the tuned tactic and
+# runs the default one:
+#   * GEMMs and CuTe-DSL MoE map with the uncapped hybrid mapper, which rounds
+#     an M above the largest power of two up to the next power of two (20000 to
+#     32768) while the list ends at the off-grid max (21504);
+#   * TRT-LLM and CUTLASS MoE map with make_hybrid_bucket_mapper(T), T =
+#     tune_max_num_tokens >= 8192, while the list ends at the dummy-run size
+#     (6144): M=6000 maps to 8192.
+# The helpers below enter one list around each such call, at tuning, CUDA
+# graph capture, eager calls and lookups in a loaded cache alike.
+# tune_mode=False keeps the enclosing tuning state (FlashInfer counts tuning
+# contexts), and the enclosing settings are restored on exit.
+
+# The largest M of the autotune dummy runs (drafter tokens included); set by
+# flashinfer_autotune, also after a cache hit. None: no autotune warmup.
+_autotune_max_num_tokens: int | None = None
+
+
+def set_flashinfer_autotune_max_num_tokens(num_tokens: int | None) -> None:
+    global _autotune_max_num_tokens
+    _autotune_max_num_tokens = num_tokens
+
+
+def flashinfer_hybrid_bucket_context(
+    max_num_tokens: int | None, num_tokens: int, *, always: bool = True
+):
+    """autotune(False, get_hybrid_num_tokens_buckets(max_num_tokens),
+    round_up=True) around a call with `num_tokens` rows, if it is within
+    max_num_tokens. With always=False only while tuning or another bucket list
+    is active: for ops whose own mapper maps M exactly like this list."""
+    if max_num_tokens is None or num_tokens > max_num_tokens:
+        return contextlib.nullcontext()
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.autotuner import autotune as fi_autotune
+    from flashinfer.fused_moe.utils import get_hybrid_num_tokens_buckets
+
+    if not always:
+        tuner = AutoTuner.get()
+        if not tuner.is_tuning_mode and tuner._override_tuning_buckets is None:
+            return contextlib.nullcontext()
+    return fi_autotune(
+        False,
+        tuning_buckets=tuple(get_hybrid_num_tokens_buckets(max_num_tokens)),
+        round_up=True,
+    )
+
+
+def flashinfer_moe_call(fn, /, *args, tune_max_num_tokens: int = 8192, **kwargs):
+    """Call a FlashInfer TRT-LLM or CUTLASS MoE function (tune_max_num_tokens
+    defaults to 8192 in FlashInfer) under its own buckets.
+
+    Its tuning config lists get_hybrid_num_tokens_buckets(T) and maps M with
+    make_hybrid_bucket_mapper(T), T = tune_max_num_tokens; that list with
+    round_up maps every M like the mapper, so it is needed only while tuning
+    or another list is active."""
+    with flashinfer_hybrid_bucket_context(tune_max_num_tokens, 0, always=False):
+        return fn(*args, tune_max_num_tokens=tune_max_num_tokens, **kwargs)
+
+
+def flashinfer_uncapped_moe_call(
+    fn, /, max_num_tokens: int, num_tokens: int, *args, **kwargs
+):
+    """Call a FlashInfer CuTe-DSL MoE function (uncapped hybrid mapper) with
+    `num_tokens` rows under get_hybrid_num_tokens_buckets(max_num_tokens),
+    max_num_tokens = the most rows the call can get (all DP ranks' tokens)."""
+    with flashinfer_hybrid_bucket_context(max_num_tokens, num_tokens):
+        return fn(*args, **kwargs)
+
+
 def flashinfer_bf16_mm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -1083,18 +1158,21 @@ if has_flashinfer():
     ) -> torch.Tensor:
         from flashinfer import mm_fp4 as flashinfer_mm_fp4_
 
-        return flashinfer_mm_fp4_(
-            A,
-            B,
-            A_scale,
-            B_scale,
-            g_scale,
-            dtype,
-            block_size=block_size,
-            use_8x4_sf_layout=use_8x4_sf_layout,
-            use_nvfp4=use_nvfp4,
-            backend=backend,
-        )
+        # The uncapped hybrid mapper of mm_fp4 differs from the warmup's list at
+        # an off-grid max (see flashinfer_hybrid_bucket_context).
+        with flashinfer_hybrid_bucket_context(_autotune_max_num_tokens, A.shape[0]):
+            return flashinfer_mm_fp4_(
+                A,
+                B,
+                A_scale,
+                B_scale,
+                g_scale,
+                dtype,
+                block_size=block_size,
+                use_8x4_sf_layout=use_8x4_sf_layout,
+                use_nvfp4=use_nvfp4,
+                backend=backend,
+            )
 
     def flashinfer_mm_fp4_fake(
         A: torch.Tensor,

@@ -29,7 +29,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
 )
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
+from vllm.utils.flashinfer import (
+    flashinfer_moe_call,
+    has_flashinfer_trtllm_fused_moe,
+)
 
 
 def view_as_block_major_k(weight: torch.Tensor) -> torch.Tensor:
@@ -244,7 +247,8 @@ class TrtLlmBf16ExpertsModular(TrtLlmBf16ExpertsBase, mk.FusedMoEExpertsModular)
         topk_ids = topk_ids.to(dtype=torch.int32)
         defer = self._uses_post_gemm2_hook(topk_ids.shape[0])
 
-        result = flashinfer.fused_moe.trtllm_bf16_routed_moe(
+        result = flashinfer_moe_call(
+            flashinfer.fused_moe.trtllm_bf16_routed_moe,
             topk_ids=(topk_ids, topk_weights),
             hidden_states=hidden_states,
             gemm1_weights=view_as_block_major_k(w1),
@@ -339,7 +343,8 @@ class TrtLlmBf16ExpertsMonolithic(TrtLlmBf16ExpertsBase, mk.FusedMoEExpertsMonol
         # dummy 0-token forward has to keep the finalized (empty) form.
         defer = hooked or self.moe_config.should_defer_moe_finalize(num_tokens)
 
-        flashinfer_output = flashinfer.fused_moe.trtllm_bf16_moe(
+        flashinfer_output = flashinfer_moe_call(
+            flashinfer.fused_moe.trtllm_bf16_moe,
             routing_logits=router_logits,
             routing_bias=e_score_correction_bias,
             hidden_states=hidden_states,

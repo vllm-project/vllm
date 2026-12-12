@@ -35,7 +35,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.platforms import current_platform
-from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
+from vllm.utils.flashinfer import (
+    flashinfer_moe_call,
+    has_flashinfer_trtllm_fused_moe,
+)
 
 logger = init_logger(__name__)
 
@@ -385,7 +388,8 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         defer = output is not None and self._uses_post_gemm2_hook(topk_ids.shape[0])
 
         # Invoke kernel.
-        flashinfer_output = flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe(
+        flashinfer_output = flashinfer_moe_call(
+            flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe,
             topk_ids=(topk_ids, topk_weights),
             routing_bias=None,
             hidden_states=hidden_states,
@@ -603,7 +607,8 @@ class TrtLlmNvFp4ExpertsMonolithic(
         # Invoke kernel.
         # NOTE: Activation padding and output
         # truncation are handled by the MoE runner's
-        flashinfer_output = flashinfer.fused_moe.trtllm_fp4_block_scale_moe(
+        flashinfer_output = flashinfer_moe_call(
+            flashinfer.fused_moe.trtllm_fp4_block_scale_moe,
             routing_logits=router_logits,
             routing_bias=e_score_correction_bias,
             hidden_states=hidden_states,

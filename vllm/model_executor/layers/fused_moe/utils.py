@@ -733,6 +733,12 @@ def normalize_batched_scales_shape(
     return scales
 
 
+def fi_moe_max_num_tokens(moe_config: "FusedMoEConfig") -> int:
+    """The most rows one MoE call can get: `max_num_tokens` from each DP rank."""
+    dp_size = moe_config.elastic_ep_max_dp_size or moe_config.dp_size
+    return moe_config.max_num_tokens * dp_size
+
+
 def fi_moe_largest_bucket(moe_config: "FusedMoEConfig") -> int:
     """Estimate FlashInfer's MoE autotuning maximum token count.
 
