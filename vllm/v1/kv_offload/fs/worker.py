@@ -59,6 +59,10 @@ class FSOffloadingWorker(OffloadingWorker):
         self._blocks_per_file = blocks_per_file
         self._transfers: dict[int, _Transfer] = {}
 
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """The I/O runs on host threads, so the host waits out the copies."""
+        self.wait(job_ids)
+
     @abstractmethod
     def submit_io(
         self,

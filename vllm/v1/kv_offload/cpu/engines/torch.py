@@ -44,6 +44,9 @@ class TorchCopyStream(CopyStream):
     def wait_for_compute(self) -> None:
         self._stream.wait_stream(torch.accelerator.current_stream())
 
+    def make_compute_wait(self) -> None:
+        torch.accelerator.current_stream().wait_event(self._end)
+
     def wait_for(self, previous: CopyStream) -> None:
         assert isinstance(previous, TorchCopyStream)
         self._stream.wait_event(previous._end)

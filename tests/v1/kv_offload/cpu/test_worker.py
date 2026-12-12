@@ -57,6 +57,7 @@ class FakeCopyStream(CopyStream):
         self.synchronized = 0
         self.elapsed_called = False
         self.waited_compute = 0
+        self.compute_waited = 0
         self.waited_for: list[FakeCopyStream] = []
         self.aborted = 0
         self.abort_error: Exception | None = None
@@ -65,6 +66,9 @@ class FakeCopyStream(CopyStream):
 
     def wait_for_compute(self) -> None:
         self.waited_compute += 1
+
+    def make_compute_wait(self) -> None:
+        self.compute_waited += 1
 
     def wait_for(self, previous: CopyStream) -> None:
         assert isinstance(previous, FakeCopyStream)

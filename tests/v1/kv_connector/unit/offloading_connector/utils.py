@@ -215,6 +215,10 @@ class MockOffloadingWorker(OffloadingWorker):
         self.flushed_jobs |= job_ids
         self.complete_jobs(job_ids)
 
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self.flushed_jobs |= job_ids
+        self.complete_jobs(job_ids)
+
 
 def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
     """Record each completed transfer as a complete_load() or complete_store()
