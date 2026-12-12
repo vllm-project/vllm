@@ -1621,6 +1621,76 @@ def test_token_logprobs_large_batch_int64_row_offset():
     )
 
 
+@pytest.mark.parametrize("batch_size", [1, 8, 32, 65])
+@pytest.mark.parametrize("logits_mode", [False, True])
+def test_compute_topk_scores_split_vocab_and_edge_cases(
+    batch_size: int, logits_mode: bool
+):
+    """Exercise split-vocab and single-stage online log-softmax + rank kernels.
+
+    Uses a non-aligned vocab_size > 32768 and strided logits to cover all
+    split counts, tail masking when sampled_x == -inf, ties, and all--inf rows.
+    """
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernels are Triton")
+    from vllm.v1.worker.gpu.sample.logprob import (
+        compute_token_logprobs,
+        compute_topk_scores,
+    )
+
+    device = torch.device(current_platform.device_type)
+    vocab_size = 65_537
+    num_logprobs = 5
+    torch.manual_seed(42 + batch_size)
+
+    # Non-contiguous row stride to verify logits.stride(0) handling.
+    full_logits = torch.randn(
+        batch_size, vocab_size + 7, device=device, dtype=torch.bfloat16
+    )
+    logits = full_logits[:, :vocab_size]
+    sampled_token_ids = torch.randint(
+        vocab_size, (batch_size,), device=device, dtype=torch.int64
+    )
+
+    # Row 0: sampled token has -inf logit while other logits are finite.
+    # Out-of-bounds padded lanes must not inflate selected_token_ranks.
+    logits[0, sampled_token_ids[0]] = float("-inf")
+    if batch_size >= 2:
+        # Row 1: exact ties at the sampled logit value.
+        logits[1, :16] = 3.5
+        sampled_token_ids[1] = 5
+    if batch_size >= 3:
+        # Row 2: all -inf logits (e.g. fully masked processed logits).
+        logits[2].fill_(float("-inf"))
+
+    result = compute_topk_scores(
+        logits=logits,
+        num_logprobs=num_logprobs,
+        sampled_token_ids=sampled_token_ids,
+        logits_mode=logits_mode,
+    )
+
+    ref_scores_full = (
+        logits.float() if logits_mode else torch.log_softmax(logits.float(), dim=-1)
+    )
+    ref_scores = ref_scores_full.gather(-1, result.logprob_token_ids)
+    sampled_vals = logits.gather(-1, sampled_token_ids.unsqueeze(-1))
+    ref_ranks = (logits >= sampled_vals).sum(dim=-1, dtype=torch.int64)
+
+    assert torch.equal(result.selected_token_ranks, ref_ranks)
+    assert result.selected_token_ranks[0].item() == vocab_size
+    torch.testing.assert_close(
+        result.logprobs, ref_scores, atol=1e-4, rtol=1e-4, equal_nan=True
+    )
+
+    if not logits_mode:
+        # Also verify compute_token_logprobs (COMPUTE_RANK=False path).
+        direct_lps = compute_token_logprobs(logits, result.logprob_token_ids)
+        torch.testing.assert_close(
+            direct_lps, ref_scores, atol=1e-4, rtol=1e-4, equal_nan=True
+        )
+
+
 @pytest.mark.parametrize("split_topk", [False, True])
 @pytest.mark.parametrize("num_prompt_logprobs", [-1, 3])
 def test_chunked_prompt_logprobs_match_unchunked(
