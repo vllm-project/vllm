@@ -2,13 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import AbstractContextManager
 from typing import Any, Protocol, TypeAlias
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
 
 # py_device, py_size_or_aligned_size, py_ptr, py_handle
 # py_handle has type list[int] on ROCm and int otherwise
@@ -46,6 +49,62 @@ def discardable_allocations(
         for allocation in pool.snapshot()
         if all(discardable(tag, block) for block in allocation["blocks"])
     }
+
+
+def wake_up_allocations(
+    pointer_to_data: Mapping[int, AllocationData],
+    tags: list[str] | None,
+    *,
+    create_and_map: Callable[[HandleType], None],
+    restore: Callable[[int, AllocationData], None],
+    unmap_and_release: Callable[[HandleType], None],
+    on_restore_error: Callable[[], None] | None = None,
+    on_rollback_error: Callable[[str], None] | None = None,
+) -> None:
+    """Remap and restore sleeping allocations, rolling back on failure.
+
+    Marks each allocation awake as soon as its mapping exists so a re-entrant
+    free (e.g. GC inside a custom copy hook on ROCm) releases its physical
+    chunks. On restore failure, clears any non-sticky runtime error, drains
+    in-flight device work, and unmaps so a later `wake_up()` can retry. If
+    rollback itself fails, skips unsafe unmapping, keeps `is_asleep=False`,
+    and reports an unrecoverable error message via `on_rollback_error`.
+    """
+    for ptr, data in list(pointer_to_data.items()):
+        if pointer_to_data.get(ptr) is not data or not data.is_asleep:
+            continue
+        if tags is not None and data.tag in DEFERRABLE_TAGS and data.tag not in tags:
+            continue
+        handle = data.handle
+        create_and_map(handle)
+        data.is_asleep = False
+        try:
+            restore(ptr, data)
+        except BaseException:
+            try:
+                if on_restore_error is not None:
+                    on_restore_error()
+                # Drain in-flight async work (chunked async copies or ROCm
+                # async memset) before unmapping the backing memory.
+                torch.accelerator.synchronize(handle[0])
+                if pointer_to_data.get(ptr) is data:
+                    unmap_and_release(handle)
+                    data.is_asleep = True
+            except BaseException as rollback_err:
+                logger.error(
+                    "Failed to roll back mapping for tag %s during wake_up; "
+                    "marking allocator unrecoverable",
+                    data.tag,
+                    exc_info=rollback_err,
+                )
+                if on_rollback_error is not None:
+                    on_rollback_error(
+                        f"Allocator is unrecoverable after wake_up rollback "
+                        f"failed for tag {data.tag!r}: {rollback_err!r}"
+                    )
+                if not isinstance(rollback_err, Exception):
+                    raise
+            raise
 
 
 class MemAllocator(Protocol):
