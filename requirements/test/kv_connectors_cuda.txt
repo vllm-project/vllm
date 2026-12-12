@@ -688,44 +688,85 @@ cryptography==50.0.1 \
     # via
     #   -c requirements/test/cuda.txt
     #   lmcache
-cuda-bindings==13.0.3 \
-    --hash=sha256:1769956c8d868fe16535e02201b0b9e8a485f4e83024f9010f3e9b48a4387aa1 \
-    --hash=sha256:193762306b6032c00a141fc38bcef92c6fb4d332fd2d6a550c7f950e7fd8acd8 \
-    --hash=sha256:3ab845487ca2c14accdcb393a559a3070469ea4b591d05e6ef439471f47f3e24 \
-    --hash=sha256:512d0d803a5e47a8a42d5a34ce0932802bf72fe952fdb11ac798715a35c6e5cb \
-    --hash=sha256:547959c87185ce7d0a547afa1b728bb707c9f0db38994f8b89442f3bdc379d73 \
-    --hash=sha256:6b12ccd98f447aea9589d32caf9efda0c193994080752a60f790b646d519fe8c \
-    --hash=sha256:74307cea1feee6c32a6e27b42e77beb22cd21cff4b7764fd214fa6ff89f8bd69 \
-    --hash=sha256:7c7e6e89cdfc9b34f16a065cc6ad6c4bab19ce5dcef8da3ace8ad10bda899fa0 \
-    --hash=sha256:9afede5937474864aa794eb57399dbdf5d2b05427aadcac275209b0857528a61 \
-    --hash=sha256:aaa0934e16aa20ec10fbb1ecc53a6961b8d1c06a970fe05cc6ee7d2a805a090f \
-    --hash=sha256:abd8481400f959484e48008281b2ff034ac6973881906afee1d346e11f1e1aae \
-    --hash=sha256:b899e5a513c11eaa18648f9bf5265d8de2a93f76ef66a6bfca0a2887303965cd \
-    --hash=sha256:bd2364bc49925837ce18dda259c3a36e539977ca0297799a54891cae1d5213f5 \
-    --hash=sha256:c5f797ce534a303525259be0ae7ee9cfcf4f7874b22f1f9b8e85555509dccb83 \
-    --hash=sha256:c859e326c776a47e66c50386a10c84fe34291eb6e711610c9fd7cc27d446334f \
-    --hash=sha256:cf41d9e69019939aa15296fa66ea7d3fdb8d2c6383f729f4b1156c8b37808a06 \
-    --hash=sha256:d56e46a9e984bb754e56b9d060cf027fe99f08a97651ce6d8aa1c2032476d01e \
-    --hash=sha256:dd83e8d79587e265b82d3e589ba6b061770537443dfb1bb4a74f755c8b13f62b \
-    --hash=sha256:dfd66c25a133365c4f93e3396c38c64b04400ccafd18c3a889ae251a1bfabaa1 \
-    --hash=sha256:e675dbd009fb5e66d63fd13a8ff35f849120f01bcc4dafadbced3004605c3588 \
-    --hash=sha256:e93866465e7ff4b7ebdf711cf9cd680499cd875f992058c68be08d4775ac233d \
-    --hash=sha256:ed06ef3507bd0aefb0da367e3d15676a8c7443bd68a88f298562d60b41078c20 \
-    --hash=sha256:fb16a7f769c9c67469add7a1d9f6c14dd44637f6921cb6b9eb82cb5015b35c3d \
-    --hash=sha256:fce6d6b162457475b35e1a259ab643e683d1d20a84459fea898782e2f1e10a3b
+cuda-bindings==13.4.4 \
+    --hash=sha256:03a8fd2a25530dbae26ecd4462d418156028e35b3f3b081440ff6368506e10eb \
+    --hash=sha256:0c3f4cc887eac0d5edb5d7396cc78b336bee151a97e2ba7acf59e8b9380132d0 \
+    --hash=sha256:0ce9208c7cf03a947ac11553b08ee2fca594ac63d34360639a9060980f546a62 \
+    --hash=sha256:0d714d5a85174530b58b39a8e06664ebc6296e62a90d66b0b2eb4dbdfaaabe5b \
+    --hash=sha256:433efa31e33c2868621b5f6036bd3bf5de9c45c5546cb1361a5f6ff3415b8bb5 \
+    --hash=sha256:4a429132f06d0c3a853aa419aabe4c0a7bfc3f3886fb4c336d81729f63754d31 \
+    --hash=sha256:50bc70ef3b225f4794f5b374773629836bbfdf4a21fc975ac25e7daad67494b8 \
+    --hash=sha256:5d6adc44f098472d8ac2d6211923eea6081830521852dc77f8c9237bf9320a59 \
+    --hash=sha256:6781fe08ed5f4b5163a3c6577e079bc28955811382d35995c916bf052ee0994e \
+    --hash=sha256:680e70dcb8b61fdae16d3bb4876c41d55aadc9fe8b3825ea567f2f2c85606b0a \
+    --hash=sha256:76dafd37ff5191f183ea9c1d981f7bb541df5c0bec502bcc4cc84a3eea706b40 \
+    --hash=sha256:787936778fb69a66afa5d7769086640cbf938a3b83f2b8171174a46d115e87ce \
+    --hash=sha256:85d961133658fff3167cfcf69de1beac8e46453c15fd4bcaa4a96d3ef1110c69 \
+    --hash=sha256:87899d738c2c093821b8306e96585fbceb3a9d69a1e1598b9e4639aabf9548ce \
+    --hash=sha256:90f85a00fc89dd4a8f7c4beb0a2f3f788b845c8496fe84adc1217830206db9e0 \
+    --hash=sha256:939d2672199048649fd2118e4df9df770a517711e50d25c05f880f3606b78142 \
+    --hash=sha256:93ad74e8181a89e7886be9d06414a772701081c9edcf6c84d9fc1ccda50f6767 \
+    --hash=sha256:978927d7b911e80fa5a7308284c39c79b1182c48f47ed62717fc7f5c22f6ded4 \
+    --hash=sha256:a4c97f8430d7f7c4a4d0f245510d26647dd81ea3fc65941f7a815ad395cbc30e \
+    --hash=sha256:a8109e8ca1e40b666fc94d7bc4a172dfb99746a7d3fd933ee17b3f36f48f24ab \
+    --hash=sha256:b346bfe1dda49537537c06cc4727b2210d949d8aee883cb591bca46581629d00 \
+    --hash=sha256:b8b2e4235b552edb42cdbe39de7a9259ceec631e21c7344b76177db9cc6c58b4 \
+    --hash=sha256:baa0f5f1f9a05032e7deb97051e85aa18b4e3c6db914f1c813bb2f02e5c72db4 \
+    --hash=sha256:caba27cd9a5f910aaadb54878f52ad91be1abbe3b3cfb955c999709c1a1798b0 \
+    --hash=sha256:cc1acee5720dbe077777fe540eee84ec4547286bbed3cba24d1c764d4b930317 \
+    --hash=sha256:cc8f35176be380fa241dfe9b8583a16db9c4b043fecb4b2932898e1699e5a0fb \
+    --hash=sha256:d9e00ee968781e06ab09f8c87f75586f04829988d66b4a0d6efbccfd03576b71 \
+    --hash=sha256:db0cdac6a8d8bd72f3dcb755ad4fcc904e0bd75a30091422fedbcfa9fc06b09a \
+    --hash=sha256:e1cef1eaf5a08cc3bf3675ca9d3f97f3fc7085998556c848b4053e74ba4ba392 \
+    --hash=sha256:f5bf66473514863aeede6cdefd887e6e22d74dbbac0933cd166ab4498935d04e \
+    --hash=sha256:f8ac692e0377c51d0bda32ae6782caafa007a5de171571ac844e616391c89a16
     # via
     #   -c requirements/test/cuda.txt
     #   cuda-python
     #   torch
-cuda-pathfinder==1.3.3 \
-    --hash=sha256:9984b664e404f7c134954a771be8775dfd6180ea1e1aef4a5a37d4be05d9bbb1
+cuda-core==1.2.2 \
+    --hash=sha256:08537b22c7f1bc9383956c1e66262b8130d660d7785730e1b1020bdfc3b6ebe5 \
+    --hash=sha256:0b299eee52edece08b77428cfc22b33b29be1bc69c42878d2e6114031eac17e6 \
+    --hash=sha256:1094bb311722d3dde862235645244451f39f07f34ce310b894d3f02d0acafbb0 \
+    --hash=sha256:112fd0fe6f190580f05dcf47d8e74aa664cfac9232c47520b6b10a5dd6873c96 \
+    --hash=sha256:14ddf9fbf7ffc486d4abc9e147a593e2ba8d8004699bea137dffb704a255d4b6 \
+    --hash=sha256:202679860274849e0fd61ecb8390286555ec764f0772db7ccc7768cfc1406d6c \
+    --hash=sha256:25a823c4c0a9007e46662b9612dfdd5252fe7955c50e04861bc4cbdaa0e7062f \
+    --hash=sha256:25dc19a7e3cfb1cb0a602361141a62c2b48771ac649e2e4ea9e16266c2ffb51d \
+    --hash=sha256:287a6f19c2fdec64242dcc49605b95bb2b9432374ab33b632374c8dc1bfefe7b \
+    --hash=sha256:29f0b14a513374e47c6bbd7f1185d735a9a8c3573abf8da4e836805c3d6c7d82 \
+    --hash=sha256:2e73547ea81ba0de8af9b48b17da86045735b7d5003251b001553c4eb83c9ebd \
+    --hash=sha256:365baf1e7ac2227f3d847dd83f0cdc75b7d05fa7580f2926e05caca56cea8ea3 \
+    --hash=sha256:3c31e986bcaecb221ef520020f50ba4650d2a2de51fd1f88cffb1df55176d98a \
+    --hash=sha256:3f68e5659cbda6b7d6271a63299778386a8836b99a91061619545163fd15f569 \
+    --hash=sha256:4c093f2b5a952e6a8150d5420ef46241707f8a8d6821a3e6fa23e22019d95e50 \
+    --hash=sha256:4f346d42c8df86aa75d76f2d41c01efff719cb55beb7b02bbdadf19f9eee3901 \
+    --hash=sha256:50f2d3e484f50dd7ceaf34e2107aafdf3b7cbcacd73ae38889ca6e477ca3ad5b \
+    --hash=sha256:55a0ea9e590e54e696f04f20b037f52dbac3af09bce0039602324cd4151daab9 \
+    --hash=sha256:5fd8ac1b7138babe1dc5476650aaab54810292885e5db9e18808ba616f4ccdce \
+    --hash=sha256:7911da1a70e9d6b115db16f4995c4c00b9bb18457e4e5145b3ff27aa4dc291cd \
+    --hash=sha256:95a9228d6a82f38838f493eecf205673a181833baa97961a1ee625ada67ea3c8 \
+    --hash=sha256:9ef12d40b381dfb098b444285ccdcda4492e6c062d120e315b24029c8c09e445 \
+    --hash=sha256:aba19b094d58931142a890b22b5cdd3ce4568a23b737da42b42cf6c1dcd859f6 \
+    --hash=sha256:b025faca9b6d4a78d03a3d54f2fefddc087383213665b0b43df379460d6b8e53 \
+    --hash=sha256:c06a0cdbaba040833cff49f0671d5fe2465d553b839b65967e5f25065b5a8847 \
+    --hash=sha256:c8beec95e3db7bca7b45e4c612a233414de658cf2175116e3c1627750398799f \
+    --hash=sha256:d1feed1fa543c01cd115d31cbb7d74145d742b1252b2a748c71e37cb2ce194b2 \
+    --hash=sha256:d4e6aebf81ade4dd5cf8e2dcf3af25567921bb9439af051f1c2b250f0185d21b \
+    --hash=sha256:e0f70cde75b11a2de47cebf17b3479442dea02aae9cc43957175dcdfd5680e5c \
+    --hash=sha256:e833404527908776bc46991484f825dede7df7e9bca544334a292e845c794eb8 \
+    --hash=sha256:f43ebc01ed8143d2fc7a2ae5bec1c64f96b35d72f55f728198ded869605bcbfd
+    # via cuda-python
+cuda-pathfinder==1.8.4 \
+    --hash=sha256:85a4e708c725d603f576042ef32781a3d1737c51e84c35fe361d2680191af65a
     # via
     #   -c requirements/test/cuda.txt
     #   cuda-bindings
+    #   cuda-core
     #   cuda-python
     #   cupy-cuda13x
-cuda-python==13.0.3 \
-    --hash=sha256:914cd7e2dd075bd06a2d5121c1d9ccdd3d0c94b03ea5a44dbd98d24d8ed93bab
+cuda-python==13.4.4 \
+    --hash=sha256:2a4a35c7f102e3c51b9e18e65b34a24b82d7363893b6e2f228978c18bafa1957
     # via lmcache
 cuda-toolkit==13.2.1 \
     --hash=sha256:646d0e3668ce6f78f2312bb9cc0f668b9cbfcbef187eaa6a39eb2ea6dbec2a31
@@ -1078,24 +1119,24 @@ h11==0.16.0 \
     #   httpcore
     #   httpcore2
     #   uvicorn
-hf-xet==1.6.0 \
-    --hash=sha256:0e6e21fa3cdfcdcd76748564bf593870a5e013f47d97cf10aed63aa222cff5b7 \
-    --hash=sha256:23379c2f9ec8696d952b16414a2bae72cad86a52df869b050698ba60f538c675 \
-    --hash=sha256:2e58454a340b3556dfa4972d5451aff4fba8dd42a236600ba1a1d2b1514f0fef \
-    --hash=sha256:35cec30d75c6f9eb9c16a77cef68e85a103b72e24d4b473714ec9ff06428bab9 \
-    --hash=sha256:3dc3e35441ba395006af5aaacc40ef2e603c51ef46c3530b9156185f00935ea3 \
-    --hash=sha256:4fc74352a17015bd0ee90038bc9efe38db894cde45f268b6712b04fce8cd0acb \
-    --hash=sha256:5153e6bb103ad49d6ea9f1b2e230db5a2ea32551ad09a706d2f61d7c7c80d80e \
-    --hash=sha256:5789835d7c6bc9436962853192082374297fb72d7eff7e7762ec25ceb7e25338 \
-    --hash=sha256:633dc0cd71d32da58ab8c03ad38e2fac452c15c2b0a2866ebf6ededfe0a5061d \
-    --hash=sha256:70cbb9c896901600128cb9b6f06e132954fbede1db30f31f7c6c63f84cb7c31d \
-    --hash=sha256:75765820ce4700db3750c94acc8fe27c5fae4c9ec000a0dbac3ca082acf97765 \
-    --hash=sha256:8fb4f71cba6129110c3374a33f919001ff130488fc23553698e34cc1c2a1198c \
-    --hash=sha256:948f15d3a9545cfe5932f6bd8b440f6ae630aee108f14b7bd6c561f7c2dcc522 \
-    --hash=sha256:d62671bb130879cef0ee4c9ebe47a14af6c66ec53e6d84dc15936e5ffdfac82f \
-    --hash=sha256:f0906082d9932ae0c0057fa194041c22b4e2cdb46b2592ef3b91f020d62a081a \
-    --hash=sha256:f2f7278c05c22fd60cb436cda1269649b3e81db65ecdc8496e5e164aa4143e7b \
-    --hash=sha256:fb4fadde1b2b70bf4c0c14a6dccbe7194b1c28947fefd5bbe3fed9d940676c3b
+hf-xet==1.8.0 \
+    --hash=sha256:07a06d7481702616726c2d8578cfb00052a5b3f21beed6a674592bc837a10330 \
+    --hash=sha256:10ed23b51dacf7917d64f335c25048deb470efa755e9989b218fc0531386138e \
+    --hash=sha256:1ebaf248c9bef8bb0c9d1d8d71db1fdf0cac14f922cc7a936a81adbf12eb5f01 \
+    --hash=sha256:23c262e9f5e137b18dadbce60becfeea84156b0d43119c320bffe260d32cd2fa \
+    --hash=sha256:29dab7c904cd1914a0439c6e1306c12c7497c8bd32290fbe563ebf51ca4b6d6d \
+    --hash=sha256:3e8934784425781f0f779b91044df441f3a7af4dab47375d7e3aeaecbb8eecb4 \
+    --hash=sha256:3ecfe2934448cca55a4c42732b60f985266aecb241905945219b3d388aceb7ba \
+    --hash=sha256:42b66fdc688eaa4ff3eb77dc9275e5a0f1258ecc9fdd083ddaf43bb49bec925b \
+    --hash=sha256:56735c2d4f416d7473fc986586b26a8756e067832ca4b7fdaad32a0d6f2ce740 \
+    --hash=sha256:62b056aedb89ac809f78940baf465fe553b70c8b25ee56890fbab3039fffec1b \
+    --hash=sha256:7edeb21c5d381903ee5f4857fc746fa7b52a4b374035e8811ecfb67ee27add0c \
+    --hash=sha256:8800e3444770f2c630b361bc6d5c6ebb770b7830646cf632fbb79d0e5bbc9e7f \
+    --hash=sha256:92188598dedc1e1f5609bd718d4db8687a6c89915553912571e2f587892eecec \
+    --hash=sha256:a584a7b3268da62f23c3187cc7201ca01f7b610985a36b1b6119c66bccb0383c \
+    --hash=sha256:c74e3751cbcdae9222c5170e8d788e83201a03dc5e5f4308a20f17a5b6023b56 \
+    --hash=sha256:e00d8f60170cd3dd55d98306e41dbaf28b27ff1bcfefbfa84279d197221be83e \
+    --hash=sha256:f42940869572dc2b05dfe06f4cc398c6291503e086ddc4eddfb7a6ab9409ad01
     # via
     #   -c requirements/test/cuda.txt
     #   huggingface-hub
@@ -1177,12 +1218,13 @@ httpx2==2.12.0 \
     # via
     #   -c requirements/test/cuda.txt
     #   huggingface-hub
-huggingface-hub==2.4.0 \
-    --hash=sha256:13a6158b9e3393d9d3f248ce99074d50c2a0a1449fb9d8e2f710751e2084c188 \
-    --hash=sha256:42ecfd93ede47bdd333daebbf66a32d7bfe2e18752754fe4d2d4f98a0179d801
+huggingface-hub==2.6.0 \
+    --hash=sha256:791b73d55fb6f9a9472398f85d95497934d4c9edf22ac100dbd6053ba5fa6dcb \
+    --hash=sha256:d3b9bd106a477dc45cff89c2dff8877ea5bb6938c0b8427dba02a8a7f6fcbe79
     # via
     #   -c requirements/common.txt
     #   -c requirements/test/cuda.txt
+    #   kernels
     #   lmcache
     #   tokenizers
     #   transformers
@@ -1208,6 +1250,63 @@ jinja2==3.1.6 \
     # via
     #   -c requirements/test/cuda.txt
     #   torch
+kernels==0.19.1 \
+    --hash=sha256:09c8bc3cc5f4a7fb959bcfc2a2e0010360474f1fa6009dcf53c1084192365ba5 \
+    --hash=sha256:0b048108bbbc2eccb23dc570501b9ad9d8aab5f8bedfb32bcbc8e461374f1a61 \
+    --hash=sha256:0b1006bc4ecd7b5ab1f458df8137f093e32eaf1085fcea929c0a241f3aff93eb \
+    --hash=sha256:134d91da324de51b4b27987270d4126e888f0dbc8f2a80fa53048d3043cbcc35 \
+    --hash=sha256:13511f9c9b7056a7b2faa49f56cace926226baa4ad77818c397e7e9b055d08cd \
+    --hash=sha256:1a460f443030fcb83dac1e47c64e23c8dff577c385fab10b9cb72a10c94437d3 \
+    --hash=sha256:1c65f6bd3dfa2376d9e667d10e1f28a2c3b337f337a5bdbd6d9586734a0040e1 \
+    --hash=sha256:1dad7611673d8ed6f0e82707e1081d55f755520925667b959e1c2fed34af634c \
+    --hash=sha256:2690906566772ee7d1e57be64a2d0c2ddf6d8f3943c24b832fac8e3ed693f45d \
+    --hash=sha256:271b08f3d7d4f0c2d8e7e8743d64e669b31429d74871c21dd3d94a46a1c1874a \
+    --hash=sha256:3540d2401f44ac31aba2e2451e373470450cf5a78e985398655f2dbf4b9c0fb0 \
+    --hash=sha256:35e90d2dc1d78d67d2caf1e14aa6b3c41b6c3c6bcc3be8f5d1884785fc50bbd5 \
+    --hash=sha256:3b2f4eddecc1e6bdd8268bc55311c813813370e8ff19e55103d2efadb474885a \
+    --hash=sha256:426c7453ad1afd8eface86b04e095830f1b9e135ac9af74712eeb88c5852d045 \
+    --hash=sha256:4842c28b354d458e6588c5482456426adbb671c98089561b5f31db533a646df8 \
+    --hash=sha256:545579f895aca11926c4a4d63d93543336e198aa81de9ee7584337fd8678d31d \
+    --hash=sha256:5714ba55371766e1182b449d28e4a80088e18a5d862762ca2e76f81551d958d5 \
+    --hash=sha256:5af5a17d7e895ccd166fc3722013ea7d96912c655884882b0b39a52b2fe49aff \
+    --hash=sha256:6014725d49f707c30679c11d5965f1105d6447cd2753c8df8eb82fc858b9ecd1 \
+    --hash=sha256:62807b368aad6050856c415236f102a0338a281b54768342337222aed9fe1f98 \
+    --hash=sha256:6356f358d3428065d625a3bdedec452758acb00aac0b695b85005283b8245d91 \
+    --hash=sha256:69f4c8295e9076cb35e424b8333b8433f486b9c0a3c386a5ff1e3d58ee0b278f \
+    --hash=sha256:6cd75b2f5cc0cad9698e28e0302f08a90344f6b3f015ebc022c68e0e35acf8c6 \
+    --hash=sha256:778c2929bc74d6d65489e9b5cd664d4b4a3c428aeb838c6a9e9519f19941aa8e \
+    --hash=sha256:867a7b9c8d1016f9f9acf29a50b561e3406e85cbe3682b1e4ce8064d3c621851 \
+    --hash=sha256:86950bdaead9890c68e9e87aed507167590f46e55994d08e9061db9150b2c173 \
+    --hash=sha256:869aad3433f8d6ea69cdb2d748bff061a57b990f26dedabf61a08dbeb6e84b30 \
+    --hash=sha256:8e178538498fe58787682f3a49e1f871eef80388f39411baf939b9a282f521ee \
+    --hash=sha256:8eec572d215891985060eb049daead5aa2bceb26f02b3cf747c1cca6ed844b6f \
+    --hash=sha256:96fd10ee949e65c3da53c0638884cfbf4bd03addc8e12230bfe652bce242ddae \
+    --hash=sha256:988d04dcc54c4210b50b1a86544a9968e8735daf90069b20a607e97de7063527 \
+    --hash=sha256:9b81d33859cd62c9a0f5686df4df8185da8f3d34e33d310a5f21dd2a0fe83ef7 \
+    --hash=sha256:9f2c0a7254f72235bb404c6cde4dfd8e49a41d92bc7e155bcc1000ec01536cc2 \
+    --hash=sha256:a57a93e16cd04bc3c74f36713ad869e71c61fa47b7a246913171a3394419ce54 \
+    --hash=sha256:a69fa15f53e72953b43e61320f314505a1ecfd68d5e4c121b7c196a5fd0f14e4 \
+    --hash=sha256:a8caf7655e2af041c58566cbae7cb932876988d18b558255411271020f5e6ba2 \
+    --hash=sha256:a8d4763dc29d05b37458067f9700d494352c011abba4ed17c10952cc6edb5129 \
+    --hash=sha256:a9202e8a0d741b1911ccb5a4f8abc41b16adc9700028909dc0f91cfea19e8d53 \
+    --hash=sha256:bc4710069ab6955a9ae46f8a3565f5cf472edc5b5025e29b88cfc7e928aa5edd \
+    --hash=sha256:c12fe88a23b688d6c3bb79fc2e9c5e92258792bf5f09186171ba036f9e8c20c4 \
+    --hash=sha256:cac1314bf738971153e43b70cd600da2422c1228ffcbf3a642e13b3f7ecbc0ab \
+    --hash=sha256:cdf7512e994c4b578e7b4a75185bc20f2f891c3e050e5c9ad2c3725b04e2c037 \
+    --hash=sha256:d1ecc0fd9b8eb79fbeeec6bd3d0c9dee3fe4795882e5e5f73b12f2d4c628c7cf \
+    --hash=sha256:dbfbf575b5525e44231716d2a958bef31a55b0d4e2ce113dc224f31409abe3e3 \
+    --hash=sha256:e0e08d194cae55be9f9384bb2a634379157be4654b5dc773ae1afb1988a31e1c \
+    --hash=sha256:e17104ea57199cac5fa61623c2dbc0a643a902e3c0acdefc574c332a57e0266c \
+    --hash=sha256:e199efcb0d39ef0071c6443b2bace48d831115a5b9e057959d6589a8be9f1518 \
+    --hash=sha256:e2ad8debe889601dc120af50123cfd905edd25817e421f37bebe0cc555d261fe \
+    --hash=sha256:e8673403ea80d735be0fe39d1b9ecea65e4e54ca289bd2bc7837bf14d2ff1443 \
+    --hash=sha256:ee301b1165faf7fa7fd88afad8488597d4d36ff312217a07fcddcd6ff2c1098e \
+    --hash=sha256:ef17f07c799993bbc6c1a92df14e252e029f9fd35b35f0bf783cc1cf100037f5 \
+    --hash=sha256:f908c9e84c567850bcf14e8e9ee800c5596792c85f672a89470fe7c226d0883f \
+    --hash=sha256:fb3ca2bcdf783e52cacc9b129cdd0e5ea8ebf3fd58b733c09a4370e7e703ecf6
+    # via
+    #   -c requirements/test/cuda.txt
+    #   transformers
 llvmlite==0.47.0 \
     --hash=sha256:003bcf7fa579e14db59c1a1e113f93ab8a06b56a4be31c7f08264d1d4072d077 \
     --hash=sha256:12a69d4bb05f402f30477e21eeabe81911e7c251cecb192bed82cd83c9db10d8 \
@@ -1237,20 +1336,20 @@ llvmlite==0.47.0 \
     # via
     #   -c requirements/test/cuda.txt
     #   numba
-lmcache==0.5.7.post1 \
-    --hash=sha256:000ff37a410326192155283ac6c1b2d632fc2a93e6c5f2af34e5125a53520c8a \
-    --hash=sha256:090f030be1a3d241aa3a268dd942a7bd1c0246308e258de92b578019fc663ed9 \
-    --hash=sha256:0c2d06587108834201482688b793ce5896b251a4c2f4b41424e0fac94bb137e9 \
-    --hash=sha256:1cabc8f7458b965ef9908f728c3318dc776d3db99a01c0e4f46ae1b1604cfc48 \
-    --hash=sha256:392774c79affc74a37cadb627aed5219337c2cd90f90387bd46b591e3c75ac07 \
-    --hash=sha256:578ec242b3ec41da88213388e2acc33c9640d905822bf66e366fa1540179caa1 \
-    --hash=sha256:76278ff8da9f236680b3b7426e22948a20a87c61bb94c9a5be7462aa129c1f98 \
-    --hash=sha256:7d306bdb447287ddd8f12747cc9f4af9f61ab14fb12c6c9446f166d19b43d63d \
-    --hash=sha256:8c05eaacdc7b68f84dc7f15d22ab17eb97da7745be8c0ec18a38b42c5766202e \
-    --hash=sha256:a4490534c79cd35b9e82bbe3699c06ff1595a33722f660ead050d53d86feba1b \
-    --hash=sha256:b8458831b1bce16088aa9ecd9a28ed6d45ee23befe32ce28a755e21f5c00a4d8 \
-    --hash=sha256:cf84c540bfb5e3565298ecbd59bfce1026fb2e367c25f9d55171345eec8e6eed \
-    --hash=sha256:ffc76771d129e608579c00db4f8c7814c60ca7548c0b2c603d432a3d829d9d99
+lmcache==0.5.8 \
+    --hash=sha256:1376c34589b6bcd3eb8a92998402fff24716fe37df193794b3fa7b83c9e49547 \
+    --hash=sha256:4d3fb86e2db4508b0f46f65d08e4ad9b5c68074b5e2175919a5e933461d404b1 \
+    --hash=sha256:4ec775bda3a8c5f1f5b1ef0bbc441b666db86b57c3c2a7bcba47a4f6550b07cd \
+    --hash=sha256:7e0578d256adb327320114517d07754a5c6387c341a0ad4d0dfb8ca9caf109ff \
+    --hash=sha256:a93cc0b3a1af1ec18e8501e5705c8f2d4f21752796ebddfdd795aec100da525a \
+    --hash=sha256:b3f40cdbe8864ae06a74a16afa2dfcc0498b0a28258aa8529090c7665bf96bc5 \
+    --hash=sha256:c038b80a5e7ca04a0ad53bd4554b1ae8bad76db313f236aabd745d2e8a5857e9 \
+    --hash=sha256:c6931babdeb938aef11d1db4839d3aa066dc41b17bc8179ab89a021382f18dd2 \
+    --hash=sha256:d97b40d942f67ba9059c43cbb37310c23b57fc5ee292d065aa3825f3a21e1119 \
+    --hash=sha256:e9b0fc77142f07240b447cb367f525fa7284c661c009eaad1798601cbf5530cc \
+    --hash=sha256:f16e97f3d84ee53147c0b8db37b749dfe0ed24c2dff14536d8d24bd02e659f31 \
+    --hash=sha256:f7b94f2ada703b04bc66f4783e672008135f87204dfb401204829af38ba1ed5e \
+    --hash=sha256:fbb60e5d96a29768457e01f2c5d6c751e3be3befebdc435bcb9b4909169f86ce
     # via -r requirements/test/kv_connectors_cuda.in
 markdown-it-py==3.0.0 \
     --hash=sha256:355216845c60bd96232cd8d8c40e8f9765cc86f46880e43a8fd22dc1a1a8cab1 \
@@ -1890,6 +1989,7 @@ numpy==2.4.6 \
     --hash=sha256:f74a575920ab21fe304421a3fc28793d82e299cae9eccb37084e9fc7f3617c20
     # via
     #   -c requirements/test/cuda.txt
+    #   cuda-core
     #   cupy-cuda13x
     #   lmcache
     #   nixl-cu12
@@ -2121,6 +2221,7 @@ packaging==26.3 \
     # via
     #   -c requirements/test/cuda.txt
     #   huggingface-hub
+    #   kernels
     #   pytest
     #   setuptools-scm
     #   transformers
@@ -2598,6 +2699,7 @@ pyyaml==6.0.3 \
     # via
     #   -c requirements/test/cuda.txt
     #   huggingface-hub
+    #   kernels
     #   lmcache
     #   transformers
 pyzmq==27.1.0 \
@@ -2940,6 +3042,12 @@ tokenizers==0.23.3 \
     #   -c requirements/common.txt
     #   -c requirements/test/cuda.txt
     #   transformers
+tomlkit==0.15.3 \
+    --hash=sha256:a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1 \
+    --hash=sha256:b3c3020ec1a4bd469d12e31fb4da938e7f6ba758cdbec3fd9047db63120eaf81
+    # via
+    #   -c requirements/test/cuda.txt
+    #   kernels
 torch==2.14.0+cu132 \
     --hash=sha256:02ca0c29d3ae8df621e71ec4216287236a5ba9fad7612f998dad25709be2e885 \
     --hash=sha256:0b059371a41b7c868589b00ff60a9f72118bc9b3c0bf12e820c06eb2a3aab55b \
@@ -2978,9 +3086,9 @@ tqdm==4.67.3 \
     #   -c requirements/test/cuda.txt
     #   huggingface-hub
     #   transformers
-transformers==5.24.1 \
-    --hash=sha256:505b39d3e45a3715f3acb81b858eb245ce1a462373b7f99e26f0dcd41ed4cd0f \
-    --hash=sha256:71fae247d9ad61f553fb84de2089f427f5ff2c080686f9deb51e660487e8c270
+transformers==5.27.0 \
+    --hash=sha256:ce1887eb0c67d2d2a9fb7638c3f979a4b0619845ac9343a88a0c3bf7068d3b84 \
+    --hash=sha256:e01dad916e1ac27a24b7d2c3559baf41ed43bfa47541d414fb58fabbe14243dc
     # via
     #   -c requirements/common.txt
     #   -c requirements/test/cuda.txt

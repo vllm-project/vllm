@@ -9,6 +9,7 @@ import torch
 import torch.distributed
 
 import vllm.distributed.eplb.eplb_communicator as eplb_comm
+import vllm.distributed.eplb.rebalance_execute as rebalance_exec
 import vllm.utils.gpu_sync_debug as gsd
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.eplb.eplb_communicator import (
@@ -168,6 +169,51 @@ def test_gloo_receive_staging_does_not_force_gpu_sync(monkeypatch):
     communicator.add_recv([dst], src_rank=1, expert_id=0)
     gsd.with_gpu_sync_check(communicator.execute)()
     torch.testing.assert_close(dst.cpu(), torch.full((32,), 7.0))
+
+
+def test_profile_buffer_reservation_gloo_skip_and_nccl_reuse(monkeypatch):
+    """Profile mode skips NCCL reservation for gloo and reuses expert_buffer
+    for NCCL communicators."""
+    monkeypatch.setattr(eplb_comm, "is_local_first_rank", lambda: False)
+    fake_group = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+    indices = torch.tensor([[0, 1, 2, 3]])
+    weights = [[torch.ones(2, 4), torch.full((2, 2), 2.0)]]
+    expert_buffer = [torch.empty_like(w) for w in weights[0]]
+
+    captured_recv_lists: list[list[torch.Tensor]] = []
+    barrier_calls = 0
+
+    def fake_barrier(*args, **kwargs):
+        nonlocal barrier_calls
+        barrier_calls += 1
+
+    def fake_all_gather(tensor_list, tensor, group=None):
+        assert group is fake_group
+        captured_recv_lists.append(list(tensor_list))
+
+    monkeypatch.setattr(torch.distributed, "barrier", fake_barrier)
+    monkeypatch.setattr(rebalance_exec, "all_gather", fake_all_gather)
+
+    # Gloo stages through CPU and must not run dummy NCCL collectives.
+    gloo = eplb_comm.TorchDistGlooStagedEplbCommunicator(cpu_group=None)
+    assert gloo.needs_profile_buffer_reservation is False
+    rearrange_expert_weights_inplace(
+        indices, indices, weights, expert_buffer, fake_group, gloo, is_profile=True
+    )
+    assert barrier_calls == 0
+    assert captured_recv_lists == []
+
+    # NCCL keeps profile reservation and reuses expert_buffer in place.
+    nccl = eplb_comm.TorchDistNcclEplbCommunicator(ep_group=fake_group)
+    assert nccl.needs_profile_buffer_reservation is True
+    rearrange_expert_weights_inplace(
+        indices, indices, weights, expert_buffer, fake_group, nccl, is_profile=True
+    )
+    assert barrier_calls == len(weights[0])
+    assert len(captured_recv_lists) == len(weights[0])
+    for recv_list, expected_buf in zip(captured_recv_lists, expert_buffer):
+        assert len(recv_list) == 2
+        assert all(buf is expected_buf for buf in recv_list)
 
 
 def create_expert_indices_with_redundancy(
@@ -507,6 +553,9 @@ def _test_async_transfer_layer_without_mtp_worker(
             total_physical_experts,
             new_redundancy_config,
         )
+        # Swap the first layer's rank assignments so a 2-rank setup with
+        # num_local_experts < num_logical_experts always triggers remote transfers.
+        new_indices[0] = old_indices[0].roll(num_local_experts)
 
         expert_weights = create_expert_weights(
             num_layers,
@@ -530,6 +579,7 @@ def _test_async_transfer_layer_without_mtp_worker(
         )
         expert_buffer = communicator.owned_expert_buffer or expert_buffer
         communicator.set_stream(stream)
+        stream.wait_stream(torch.accelerator.current_stream(device))
 
         for layer_idx in range(num_layers):
             transfer_metadata = transfer_layer(
@@ -542,6 +592,12 @@ def _test_async_transfer_layer_without_mtp_worker(
                 stream=stream,
                 layer_idx=layer_idx,
             )
+            if (
+                layer_idx == 0
+                and world_size == 2
+                and num_local_experts < num_logical_experts
+            ):
+                assert transfer_metadata.recv_count > 0
             stream.synchronize()
             move_from_buffer(
                 expert_weights=expert_weights[layer_idx],
@@ -834,7 +890,7 @@ def _test_rearrange_expert_weights_no_change(env, world_size) -> None:
     ],
 )
 @pytest.mark.parametrize(
-    "eplb_communicator", ["torch_gloo", "torch_xccl", "nixl", "symm_mem"]
+    "eplb_communicator", ["torch_gloo", "torch_xccl", "pynccl", "nixl", "symm_mem"]
 )
 def test_async_transfer_layer_without_mtp(
     world_size: int,
@@ -850,6 +906,8 @@ def test_async_transfer_layer_without_mtp(
         pytest.skip("NIXL does not support XPU")
     if eplb_communicator == "torch_xccl" and not current_platform.is_xpu():
         pytest.skip("torch_xccl requires XPU")
+    if eplb_communicator == "pynccl" and not current_platform.is_cuda_alike():
+        pytest.skip("pynccl requires CUDA or ROCm")
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs to run the test")
     if eplb_communicator == "symm_mem":
