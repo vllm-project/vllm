@@ -1,0 +1,63 @@
+{
+  "model": "allenai/OLMoE-1B-7B-0125-Instruct",
+  "reference": "olmoe_kl_gate_ref.npz",
+  "top_k": 16,
+  "calibration": "NVIDIA GB10 (SM121), vLLM 0.35.0rc1.dev879+g926d5b192, eager. Known-good variants per candidate: same-process repeat, restart, max_num_seqs=1, reversed chunk order, max_num_batched_tokens=256, CUDA graphs, FlashInfer attention.",
+  "candidates": {
+    "bf16": {
+      "engine_args": {
+        "attention_backend": "TRITON_ATTN",
+        "moe_backend": "triton"
+      },
+      "known_good_pairs": 7,
+      "expected": {
+        "kl": 3e-06,
+        "dnll": 0.0,
+        "top1_flip": 0.0,
+        "kl_p99": 6.2e-05
+      },
+      "threshold": {
+        "kl": 0.003162,
+        "dnll": 0.00275,
+        "top1_flip": 0.023253,
+        "kl_p99": 0.037707
+      }
+    },
+    "fp8": {
+      "engine_args": {
+        "attention_backend": "TRITON_ATTN"
+      },
+      "known_good_pairs": 7,
+      "expected": {
+        "kl": 0.015565,
+        "dnll": -0.008487,
+        "top1_flip": 0.054626,
+        "kl_p99": 0.147877
+      },
+      "threshold": {
+        "kl": 0.001323,
+        "dnll": 0.008841,
+        "top1_flip": 0.006086,
+        "kl_p99": 0.031678
+      }
+    },
+    "fp8_per_block": {
+      "engine_args": {
+        "attention_backend": "TRITON_ATTN"
+      },
+      "known_good_pairs": 7,
+      "expected": {
+        "kl": 0.021659,
+        "dnll": 0.003124,
+        "top1_flip": 0.06656,
+        "kl_p99": 0.200498
+      },
+      "threshold": {
+        "kl": 0.00191,
+        "dnll": 0.00712,
+        "top1_flip": 0.006479,
+        "kl_p99": 0.03954
+      }
+    }
+  }
+}
