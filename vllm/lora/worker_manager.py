@@ -270,6 +270,9 @@ class WorkerLoRAManager:
     def remove_all_adapters(self):
         self._adapter_manager.remove_all_adapters()
 
+    def list_language_only_loras(self) -> list[int]:
+        return self._adapter_manager.list_language_only_adapters()
+
     def list_adapters(self) -> set[int]:
         return set(self._adapter_manager.list_adapters())
 

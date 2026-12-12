@@ -5,6 +5,7 @@ from asyncio import Lock
 from collections import defaultdict
 from http import HTTPStatus
 
+import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.openai.models.protocol import BaseModelPath, LoRAModulePath
@@ -23,6 +24,7 @@ from vllm.exceptions import LoRAAdapterNotFoundError
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.lora.resolver import LoRAResolver, LoRAResolverRegistry
+from vllm.utils import random_uuid
 from vllm.utils.counter import AtomicCounter
 
 logger = init_logger(__name__)
@@ -124,7 +126,7 @@ class OpenAIServingModels:
     async def init_static_loras(self):
         """Loads all static LoRA modules.
         Raises if any fail to load"""
-        if self.static_lora_modules is None:
+        if not self.static_lora_modules:
             return
         for lora in self.static_lora_modules:
             load_request = LoadLoRAAdapterRequest(
@@ -137,6 +139,24 @@ class OpenAIServingModels:
             )
             if isinstance(load_result, ErrorResponse):
                 raise ValueError(load_result.error.message)
+
+        config = self.engine_client.vllm_config
+        if (
+            config.lora_config
+            and config.lora_config.enable_tower_connector_lora
+            and self.model_config.is_multimodal_model
+            and not envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING
+            and config.ec_transfer_config is None
+            and config.parallel_config.data_parallel_size == 1
+        ):
+            worker_ids = await self.engine_client.collective_rpc(
+                "list_language_only_loras"
+            )
+            self.input_processor.static_language_loras = {
+                req.lora_int_id: req
+                for req in self.lora_requests.values()
+                if worker_ids and all(req.lora_int_id in ids for ids in worker_ids)
+            }
 
     def is_base_model(self, model_name: str) -> bool:
         return self.registry.is_base_model(model_name)
@@ -190,6 +210,14 @@ class OpenAIServingModels:
             )
             if base_model_name is not None and self.is_base_model(base_model_name):
                 lora_request.base_model_name = base_model_name
+
+            if (
+                request.load_inplace
+                and self.input_processor.lora_config
+                and self.input_processor.lora_config.enable_tower_connector_lora
+                and self.engine_client.vllm_config.ec_transfer_config is None
+            ):
+                lora_request.encoder_cache_version = random_uuid()
 
             # Validate that the adapter can be loaded into the engine
             # This will also preload it for incoming requests
