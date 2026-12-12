@@ -42,12 +42,27 @@ def _selector_walk_kernel(
     previous = 0
     for step in range(num_steps):
         flat = row * num_steps + step
+        step_req_state = tl.load(req_state_ptr + flat)
+        valid &= step_req_state == req_state
         score_base = (flat * top_k + previous) * top_k
         scores = tl.load(
             scores_ptr + score_base + offsets,
             mask=mask & valid,
             other=float("-inf"),
         ).to(tl.float64 if USE_FP64 else tl.float32)
+        # The realized scores are the proposal distribution that rejection
+        # sampling reads, so it must never see NaN or an empty row. NaN counts
+        # as -inf; a +inf score, or a row with no finite score, becomes one-hot.
+        scores = tl.where(scores == scores, scores, float("-inf"))
+        first_pos_inf = tl.min(
+            tl.where(scores == float("inf"), offsets, BLOCK_K), axis=0
+        )
+        if first_pos_inf < BLOCK_K:
+            scores = tl.where(offsets == first_pos_inf, 0.0, float("-inf")).to(
+                scores.dtype
+            )
+        if tl.max(scores, axis=0) == float("-inf"):
+            scores = tl.where(offsets == 0, 0.0, float("-inf")).to(scores.dtype)
         candidate_base = flat * top_k
         candidates = tl.load(
             candidate_ptr + candidate_base + offsets,
@@ -71,11 +86,11 @@ def _selector_walk_kernel(
 
         tl.store(
             realized_scores_ptr + candidate_base + offsets,
-            scores,
-            mask=mask & valid,
+            tl.where(valid, scores, float("-inf")),
+            mask=mask,
         )
-        token = tl.load(candidate_ptr + candidate_base + index, mask=valid, other=0)
-        tl.store(tokens_ptr + flat, token, mask=valid)
+        token = tl.load(candidate_ptr + candidate_base + index, mask=valid, other=-1)
+        tl.store(tokens_ptr + flat, token)
         previous = index
 
 
@@ -96,9 +111,10 @@ def _cache_draft_logits_kernel(
     flat = tl.program_id(0)
     req_state = tl.load(req_state_ptr + flat)
     step = flat % num_steps
+    row_req_state = tl.load(req_state_ptr + flat - step)
     offsets = tl.arange(0, BLOCK_K)
     row = draft_logits_row(req_state, draft_logits_row_mapping_ptr)
-    mask = (row >= 0) & (offsets < top_k)
+    mask = (row >= 0) & (req_state == row_req_state) & (offsets < top_k)
     candidate_base = flat * top_k
     cache_base = (row * num_steps + step) * top_k
     old_token_ids = tl.load(cached_candidate_ptr + cache_base + offsets, mask=mask)
