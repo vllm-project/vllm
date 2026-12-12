@@ -464,6 +464,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         enable_cohere_api: None,
                         enable_responses_api_store: None,
                         max_n_sequences: None,
+                        max_tokenize_tokens: None,
                         max_completion_prompts: None,
                         decisions_read_strategy: None,
                         served_model_name: [],
@@ -1479,12 +1480,14 @@ fn args_json_reads_env_only_settings() {
         Some(32 * 1024 * 1024)
     );
 
+    assert_eq!(args.api_server_options().max_tokenize_tokens, None);
+
     let args = parse(
         r#","log_stats_interval":0.5,"disable_request_id_randomization":true,
         "keep_alive_on_engine_death":true,"http_max_request_body_size":1048576,
         "skip_model_name_validation":true,"server_dev_mode":true,
         "allow_runtime_lora_updating":true,"max_n_sequences":8,
-        "max_completion_prompts":4"#,
+        "max_tokenize_tokens":100,"max_completion_prompts":4"#,
     )
     .unwrap();
     assert_eq!(args.log_stats_interval(), Some(Duration::from_millis(500)));
@@ -1494,6 +1497,7 @@ fn args_json_reads_env_only_settings() {
     assert!(args.api_server_options().server_dev_mode);
     assert!(args.api_server_options().allow_runtime_lora_updating);
     assert_eq!(args.api_server_options().max_n_sequences, 8);
+    assert_eq!(args.api_server_options().max_tokenize_tokens, Some(100));
     assert_eq!(args.api_server_options().max_completion_prompts, 4);
     assert_eq!(
         args.api_server_options().request_body_limit_bytes,
@@ -1548,6 +1552,60 @@ fn log_error_stack_defaults_to_server_dev_mode() {
     assert!(!json(
         r#"{"model_tag":"Qwen/Qwen3-0.6B","server_dev_mode":true,"log_error_stack":false}"#
     ));
+}
+
+/// CLI args take precedence over environment variables for `--max-tokenize-tokens`.
+
+#[test]
+fn serve_cli_flag_takes_precedence_over_env_var() {
+    unsafe {
+        std::env::set_var("VLLM_MAX_TOKENIZE_TOKENS", "100");
+    }
+
+    let cli_no_flag = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B"]).unwrap();
+    let Command::Serve(serve_no_flag) = cli_no_flag.command else {
+        panic!()
+    };
+    assert_eq!(
+        serve_no_flag.runtime.api_server_options().max_tokenize_tokens,
+        Some(100)
+    );
+
+    let cli_flag = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--max-tokenize-tokens",
+        "200",
+    ])
+    .unwrap();
+    let Command::Serve(serve_flag) = cli_flag.command else {
+        panic!()
+    };
+    assert_eq!(
+        serve_flag.runtime.api_server_options().max_tokenize_tokens,
+        Some(200)
+    );
+
+    let cli_flag_disabled = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--max-tokenize-tokens",
+        "0",
+    ])
+    .unwrap();
+    let Command::Serve(serve_flag_disabled) = cli_flag_disabled.command else {
+        panic!()
+    };
+    assert_eq!(
+        serve_flag_disabled.runtime.api_server_options().max_tokenize_tokens,
+        Some(0)
+    );
+
+    unsafe {
+        std::env::remove_var("VLLM_MAX_TOKENIZE_TOKENS");
+    }
 }
 
 /// `--enable-scale-out` falls back to `VLLM_SERVER_DEV_MODE`, like
@@ -3448,22 +3506,6 @@ fn unsupported_args_fail_startup() {
 /// value it resolves from the variable.
 #[test]
 fn unsupported_env_settings_fail_startup() {
-    let serve = |value: &str| {
-        Cli::try_parse_from([
-            "vllm-rs",
-            "serve",
-            "Qwen/Qwen3-0.6B",
-            "--max-tokenize-tokens",
-            value,
-        ])
-        .map(drop)
-        .map_err(|error| error.to_string())
-    };
-    // Like any `Unsupported` argument, every value is refused.
-    for value in ["0", "4096"] {
-        let error = serve(value).unwrap_err();
-        assert!(error.contains("--max-tokenize-tokens"), "{value}: {error}");
-    }
     // LoRA resolvers are Python plugins, refused whether or not
     // `VLLM_ALLOW_RUNTIME_LORA_UPDATING` would consult them.
     for flag in ["--lora-resolver-cache-dir", "--lora-resolver-hf-repo-list"] {
@@ -3473,11 +3515,6 @@ fn unsupported_env_settings_fail_startup() {
         assert!(error.contains(flag), "{flag}: {error}");
     }
 
-    expect!["--max-tokenize-tokens / VLLM_MAX_TOKENIZE_TOKENS: argument is not implemented in Rust frontend yet"]
-        .assert_eq(
-            &read_args_json(r#"{"model_tag":"Qwen/Qwen3-0.6B","max_tokenize_tokens":4096}"#)
-                .unwrap_err(),
-        );
     expect!["VLLM_LORA_RESOLVER_CACHE_DIR: argument is not implemented in Rust frontend yet"]
         .assert_eq(
             &read_args_json(
@@ -3821,7 +3858,6 @@ fn args_json_rejection_names_argument_path() {
         "--structured-outputs-config.backend: invalid type: integer `1`, expected string or map"
     ]
     .assert_eq(&reject(r#""structured_outputs_config":{"backend":1}"#));
-    expect!["--max-tokenize-tokens / VLLM_MAX_TOKENIZE_TOKENS: argument is not implemented in Rust frontend yet"].assert_eq(&reject(r#""max_tokenize_tokens":4096"#));
     expect![[r#"
         --api-key / VLLM_API_KEY: OneOrMany could not deserialize any variant:
           One: invalid type: integer `1`, expected a string
@@ -4399,6 +4435,7 @@ fn serve_args_accept_handshake_aliases() {
                         enable_cohere_api: None,
                         enable_responses_api_store: None,
                         max_n_sequences: None,
+                        max_tokenize_tokens: None,
                         max_completion_prompts: None,
                         decisions_read_strategy: None,
                         served_model_name: [],
@@ -4705,6 +4742,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                         33554432,
                     ),
                     max_n_sequences: 16384,
+                    max_tokenize_tokens: None,
                     max_completion_prompts: 1024,
                     request_body_log_level: Some(
                         Debug,
@@ -4871,6 +4909,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                         33554432,
                     ),
                     max_n_sequences: 16384,
+                    max_tokenize_tokens: None,
                     max_completion_prompts: 1024,
                     request_body_log_level: Some(
                         Debug,
@@ -5143,6 +5182,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                         33554432,
                     ),
                     max_n_sequences: 16384,
+                    max_tokenize_tokens: None,
                     max_completion_prompts: 1024,
                     request_body_log_level: Some(
                         Debug,
@@ -5469,4 +5509,19 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
         panic!("expected render args")
     };
     assert_eq!(args.into_config().mm_processor_kwargs, expected);
+}
+
+#[test]
+fn serve_ignores_empty_max_tokenize_tokens_env() {
+    for empty_val in ["", "   "] {
+        unsafe { std::env::set_var("VLLM_MAX_TOKENIZE_TOKENS", empty_val) };
+        let parsed = Cli::try_parse_from(["vllm-rs", "serve", "meta-llama/Llama-3.2-1B"]);
+        unsafe { std::env::remove_var("VLLM_MAX_TOKENIZE_TOKENS") };
+
+        let cli = parsed.expect("empty VLLM_MAX_TOKENIZE_TOKENS should not fail CLI parsing");
+        let Command::Serve(serve) = cli.command else {
+            panic!("expected Serve command");
+        };
+        assert_eq!(serve.runtime.max_tokenize_tokens, None);
+    }
 }
