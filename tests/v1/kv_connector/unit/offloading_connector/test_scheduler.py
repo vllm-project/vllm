@@ -7012,6 +7012,22 @@ def test_pending_transfer_defers_prefix_lookup():
     _as_mock(scheduler.manager.lookup).assert_not_called()
 
 
+def test_load_window_spans_partial_and_empty_groups():
+    ids = [9, 6, 0, 7, 5, 1, 2, 3, 10, 4, 8, 19, 20, 21]
+    dst = GPULoadStoreSpec(ids, group_sizes=(5, 0, 6, 3), block_indices=(3, 0, 2, 4))
+    first, middle, last = (
+        scheduler_module._slice_load(dst, start, stop, 4)
+        for start, stop in ((0, 1), (1, 3), (3, 5))
+    )
+    assert first.block_ids.tolist() == [9]
+    assert middle.block_ids.tolist() == ids[1:7]
+    assert tuple(middle.group_sizes) == (4, 0, 2, 0)
+    assert tuple(middle.block_indices) == (4, 0, 2, 4)
+    assert last.block_ids.tolist() == ids[7:]
+    assert tuple(last.group_sizes) == (0, 0, 4, 3)
+    assert tuple(last.block_indices) == (8, 0, 4, 4)
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_prefix_cache_reset_preserves_same_step_offload_reload(
     request_runner, async_scheduling: bool

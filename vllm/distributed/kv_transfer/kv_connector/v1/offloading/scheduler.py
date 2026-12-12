@@ -48,6 +48,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     GPULoadStoreSpec,
+    LoadFailed,
     LoadStoreSpec,
     LookupResult,
     OffloadingEvent,
@@ -71,6 +72,36 @@ logger = init_logger(__name__)
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
+
+
+@dataclass(slots=True)
+class _WindowedLoad:
+    keys: tuple[OffloadKey, ...]
+    dst_spec: GPULoadStoreSpec
+
+
+def _slice_load(
+    dst: GPULoadStoreSpec, start: int, stop: int, blocks_per_chunk: int
+) -> GPULoadStoreSpec:
+    """Project a chunk interval onto block IDs, preserving group offsets."""
+    assert 0 <= start < stop
+    sizes = []
+    indices = []
+    skipped = 0
+    for size, index in zip(dst.group_sizes, dst.block_indices, strict=True):
+        offset = index % blocks_per_chunk
+        chunks = cdiv(size + offset, blocks_per_chunk) if size else 0
+        lo = min(size, max(0, start * blocks_per_chunk - offset))
+        hi = min(size, max(0, stop * blocks_per_chunk - offset))
+        sizes.append(hi - lo)
+        indices.append(index + lo)
+        skipped += lo
+        start -= chunks
+        stop -= chunks
+    assert stop <= 0 and sum(sizes) > 0
+    return GPULoadStoreSpec(
+        dst.block_ids[skipped : skipped + sum(sizes)].tolist(), sizes, indices
+    )
 
 
 @dataclass(slots=True)
@@ -270,6 +301,7 @@ class OffloadingConnectorScheduler:
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
+        self._windowed_loads: dict[ReqId, _WindowedLoad] = {}
         # Requests loading synchronously in the current engine step
         self._current_batch_sync_loads: set[ReqId] = set()
         self._current_batch_sync_load_bytes = 0
@@ -1007,7 +1039,7 @@ class OffloadingConnectorScheduler:
         for handler in self._store_handlers.values():
             handler.on_request_restarted(request.request_id)
 
-        if req_status.transfer_jobs:
+        if req_status.transfer_jobs or request.request_id in self._windowed_loads:
             logger.debug(
                 "Delaying request %s since it still has in-flight transfers",
                 request.request_id,
@@ -1376,12 +1408,37 @@ class OffloadingConnectorScheduler:
             bid for bid in dst_block_ids if bid != 0
         )
 
+        # A sync load completes before this step's forward pass.
+        if self._chunks_being_loaded is not None and not sync_load:
+            self._chunks_being_loaded.update(keys_to_load)
+        req_status.partial_tail_boundary = None
+        if src_spec is None:
+            assert not sync_load
+            self._windowed_loads[request.request_id] = _WindowedLoad(
+                tuple(keys_to_load), dst_spec
+            )
+            return
+        self._add_load_job(
+            req_status, tuple(keys_to_load), src_spec, dst_spec, sync_load
+        )
+
+    def _add_load_job(
+        self,
+        req_status: RequestOffloadState,
+        keys: tuple[OffloadKey, ...],
+        src_spec: LoadStoreSpec,
+        dst_spec: GPULoadStoreSpec,
+        sync_load: bool = False,
+        last: bool = True,
+    ) -> None:
+        request = req_status.req
         load_job_id = self._generate_job_id()
         self._current_batch_load_jobs[load_job_id] = TransferJob(
             req_id=request.request_id,
             src_spec=src_spec,
             dst_spec=dst_spec,
             sync=sync_load,
+            last=last,
         )
         # a load can only be issued when no other jobs are pending.
         assert not req_status.transfer_jobs
@@ -1389,15 +1446,42 @@ class OffloadingConnectorScheduler:
         self._job_statuses[load_job_id] = TransferJobStatus(
             req_id=request.request_id,
             pending_count=self.config.num_workers,
-            keys=tuple(dict.fromkeys(keys_to_load)),
+            keys=tuple(dict.fromkeys(keys)),
             is_store=False,
             is_sync_load=sync_load,
+            last=last,
         )
 
-        # A sync load completes before this step's forward pass.
-        if self._chunks_being_loaded is not None and not sync_load:
-            self._chunks_being_loaded.update(keys_to_load)
-        req_status.partial_tail_boundary = None
+    def _advance_loads(self) -> None:
+        for req_id, plan in self._windowed_loads.items():
+            state = self._req_status[req_id]
+            if state.transfer_jobs:
+                # All ranks must finish before the manager can recycle rows.
+                continue
+            if state.req.is_finished() or state.load_failed:
+                if not state.finished_signaled:
+                    self.manager.commit_hits((), state.make_req_context())
+                window = LoadFailed()
+            else:
+                window = self.manager.poll_load(state.make_req_context())
+            if window is None:
+                continue
+            if isinstance(window, LoadFailed):
+                self._add_load_job(state, (), window, plan.dst_spec)
+            else:
+                dst = _slice_load(
+                    plan.dst_spec,
+                    window.start,
+                    window.stop,
+                    self.config.blocks_per_chunk,
+                )
+                self._add_load_job(
+                    state,
+                    plan.keys[window.start : window.stop],
+                    window.spec,
+                    dst,
+                    last=window.last,
+                )
 
     def _first_live_block_idx(
         self, req_status: RequestOffloadState, config_group_idx: int
@@ -1633,6 +1717,8 @@ class OffloadingConnectorScheduler:
                 _RESET_FENCE_WARN_S,
             )
         self._update_req_states(scheduler_output)
+        if self._windowed_loads:
+            self._advance_loads()
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
@@ -1712,7 +1798,7 @@ class OffloadingConnectorScheduler:
                     continue
                 req_status.finished_signaled = True
                 self.manager.on_request_finished(req_status.make_req_context())
-                if not req_status.transfer_jobs:
+                if not req_status.transfer_jobs and req_id not in self._windowed_loads:
                     self._remove_request(req_id)
         self._current_batch_load_jobs = {}
         self._current_batch_sync_loads = set()
@@ -1750,6 +1836,7 @@ class OffloadingConnectorScheduler:
         """
         return (
             bool(self._job_statuses)
+            or bool(self._windowed_loads)
             or bool(self._reset_fence)
             or self._retry_drains
             or self._manager_results.pending
@@ -1858,7 +1945,7 @@ class OffloadingConnectorScheduler:
                     )
                 )
             else:
-                if job_status.failed:
+                if job_status.failed and not req_status.req.is_finished():
                     logger.warning(
                         "KV offload load job %d failed; request %s will not "
                         "load from the offloaded cache again.",
@@ -1866,16 +1953,22 @@ class OffloadingConnectorScheduler:
                         job_status.req_id,
                     )
                     req_status.load_failed = True
-                transfers.append(
-                    CompletedTransfer(
-                        keys=job_status.keys,
-                        req_context=req_status.make_req_context(),
-                        trigger=None,
-                        success=not job_status.failed,
+                if job_status.keys:
+                    transfers.append(
+                        CompletedTransfer(
+                            keys=job_status.keys,
+                            req_context=req_status.make_req_context(),
+                            trigger=None,
+                            success=not job_status.failed,
+                        )
                     )
-                )
-                if self._chunks_being_loaded:
-                    self._chunks_being_loaded.difference_update(job_status.keys)
+                if job_status.last:
+                    # The GPU prefix is reusable only after the final window.
+                    plan = self._windowed_loads.pop(job_status.req_id, None)
+                    if self._chunks_being_loaded:
+                        self._chunks_being_loaded.difference_update(
+                            plan.keys if plan else job_status.keys
+                        )
             if self._block_id_to_pending_jobs:
                 # Sliding window blocks are tracked from store creation
                 # and must be cleaned up unconditionally.
@@ -1889,7 +1982,11 @@ class OffloadingConnectorScheduler:
 
             del self._job_statuses[job_id]
             req_status.transfer_jobs.remove(job_id)
-            if req_status.finished_signaled and not req_status.transfer_jobs:
+            if (
+                req_status.finished_signaled
+                and not req_status.transfer_jobs
+                and job_status.req_id not in self._windowed_loads
+            ):
                 done_req_ids.append(job_status.req_id)
 
         if transfers and self._draining_req_ids:
@@ -2006,8 +2103,10 @@ class OffloadingConnectorScheduler:
         """
         self._core_block_ids = core_block_ids
 
-    def reset_cache(self) -> None:
-        """Reset the offloading manager cache, evicting all stored chunks."""
+    def reset_cache(self) -> bool:
+        """Decline a reset while a device allocation still needs staged data."""
+        if self._windowed_loads:
+            return False
         # reset_cache cannot be called in the middle of a schedule step.
         # _current_batch_jobs_to_flush may still hold a previous reset's flush
         # set if no step ran since; the new ids are merged into it.
@@ -2025,6 +2124,7 @@ class OffloadingConnectorScheduler:
         # nothing; it simply skips rounds until the reset completes.
         with self._manager_locked():
             self._reset_cache(core_block_ids)
+        return True
 
     def _reset_cache(
         self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None

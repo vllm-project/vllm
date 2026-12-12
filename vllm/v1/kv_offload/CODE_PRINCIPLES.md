@@ -85,6 +85,9 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 - The type carries the role: consumer/producer dataclasses, not booleans or
   `None` checks.
 - No side-channel state; progress travels with the job/result that owns it.
+- For a staged load the manager owns source readiness and the adapter owns
+  the destination mapping. Report every window through the transfer completion
+  path. A partial copy must never publish a reusable GPU prefix.
 - Model each fact once and assert the invariant instead of clamping or keeping a
   second counter.
 - Route invariant updates through one mutator that applies the change and fires
