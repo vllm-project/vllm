@@ -251,10 +251,13 @@ class GatedResidual(nn.Module):
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
             return hc_up_gate_mix_tcgen05(lowrank, xn, w_up)
 
-        if not lora and sm120 and self._use_hc_up_gate_mix_small_m and num_tokens <= 32:
-            from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+        if not lora and sm120:
+            if self._use_hc_up_gate_mix_small_m and num_tokens <= 32:
+                from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
 
-            return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+                return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+            if self._use_hc_up_gate_mix_triton and num_tokens > 32:
+                return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
         if not lora and sm90:
             if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:

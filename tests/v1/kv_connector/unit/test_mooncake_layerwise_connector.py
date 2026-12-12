@@ -97,7 +97,7 @@ def _layerwise_copy_worker(
         patch.object(torch, "Event", return_value=MagicMock()),
         (
             patch.object(
-                mooncake_connector.TransferEngine,
+                mooncake_connector._load_transfer_engine(),
                 "batch_transfer_sync_write_arrays",
                 side_effect=write,
                 create=True,

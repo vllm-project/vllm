@@ -441,8 +441,9 @@ def load_audio_torchcodec(
 
     if mono and audio.ndim > 1:
         # Same reduction as load_audio_pyav, so both backends agree at the
-        # native sample rate, which is what AudioMediaIO requests.
-        audio = np.mean(audio, axis=0)
+        # native sample rate, which is what AudioMediaIO requests. The mean
+        # over a single channel is that channel, so skip the pass over it.
+        audio = audio[0] if audio.shape[0] == 1 else np.mean(audio, axis=0)
 
     return audio, out_sr
 

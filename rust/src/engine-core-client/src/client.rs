@@ -828,6 +828,8 @@ impl EngineCoreClient {
         let stream_interval = (req.sampling_params.as_ref())
             .and_then(|params| params.stream_interval)
             .unwrap_or(NonZeroU32::MIN);
+        let sample_logprobs_width =
+            (req.sampling_params.as_ref()).and_then(|params| params.sample_logprobs_width());
         let (engine_id, rx) = self.inner.register_request(
             request_id.clone(),
             lora_name,
@@ -842,6 +844,7 @@ impl EngineCoreClient {
         let stream = EngineCoreOutputStream::new(
             request_id.clone(),
             engine_id.engine_index().unwrap_or(0),
+            sample_logprobs_width,
             self.abort_tx.clone(),
             rx,
         );

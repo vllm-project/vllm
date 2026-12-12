@@ -291,13 +291,13 @@ class FileSystemTierManager(SecondaryTierManager):
             # Raise allocation errors in scheduler thread.
             raise next(iter(self._job_errors.values()))
         results = []
-        for job_id, success, transfer_time in self._pool.get_finished():
-            block_count = self._job_block_counts.pop(job_id, None)
+        for finished in self._pool.get_finished():
+            block_count = self._job_block_counts.pop(finished.job_id, None)
             transfer_bytes = (
                 block_count * self._block_size if block_count is not None else None
             )
-            job = self._store_jobs.pop(job_id, None)
-            if job is not None and success:
+            job = self._store_jobs.pop(finished.job_id, None)
+            if job is not None and finished.success:
                 # Successful store makes previously absent keys known-present.
                 self._lookup_manager.mark_present(job.keys)
                 if self.events is not None and job.keys:
@@ -315,9 +315,9 @@ class FileSystemTierManager(SecondaryTierManager):
                             ],
                         )
                     )
-            load_keys = self._load_job_keys.pop(job_id, None)
-            num_succeeded = self._load_progress.pop(job_id, 0)
-            if load_keys is not None and not success:
+            load_keys = self._load_job_keys.pop(finished.job_id, None)
+            num_succeeded = self._load_progress.pop(finished.job_id, 0)
+            if load_keys is not None and not finished.success:
                 # A batched load stops at the first bad block and reports how
                 # many loaded before it. Those earlier blocks are kept in the
                 # primary tier (reported via successful_keys); only this block
@@ -327,20 +327,22 @@ class FileSystemTierManager(SecondaryTierManager):
                 self._lookup_manager.mark_miss(failed)
                 results.append(
                     JobResult(
-                        job_id=job_id,
+                        job_id=finished.job_id,
                         success=False,
                         successful_keys=tuple(successful) if successful else None,
-                        transfer_time=transfer_time,
+                        transfer_time=finished.transfer_time,
                         transfer_bytes=transfer_bytes,
+                        finished_at=finished.finished_at,
                     )
                 )
                 continue
             results.append(
                 JobResult(
-                    job_id=job_id,
-                    success=success,
-                    transfer_time=transfer_time,
+                    job_id=finished.job_id,
+                    success=finished.success,
+                    transfer_time=finished.transfer_time,
                     transfer_bytes=transfer_bytes,
+                    finished_at=finished.finished_at,
                 )
             )
         return results
