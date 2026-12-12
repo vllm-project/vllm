@@ -54,6 +54,7 @@ from .attention import Inkling2Attention
 from .moe import Inkling2MoE, QuantFormat
 from .ops.attention import compute_log_scaling_tau
 from .ops.attn_res import attn_res
+from .ops.logits import softcap_
 from .ops.norm import rms_norm
 from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ConvState, Inkling2ShortConv
 from .vision import Inkling2VisionEncoder, VisionMetadata
@@ -386,10 +387,13 @@ class Inkling2ForConditionalGeneration(
         self.lm_head = ParallelLMHead(
             text_config.padded_vocab_size, text_config.hidden_size
         )
+        # The softcap runs after the processor, in place in one kernel
+        # (`softcap_`), instead of as the processor's three torch ops.
+        self.soft_cap = text_config.final_logit_softcapping
         self.logits_processor = LogitsProcessor(
             text_config.padded_vocab_size,
             org_vocab_size=text_config.vocab_size,
-            soft_cap=text_config.final_logit_softcapping,
+            soft_cap=None,
         )
 
     def get_language_model(self) -> nn.Module:
@@ -555,11 +559,21 @@ class Inkling2ForConditionalGeneration(
             inputs_embeds = self.model.embed_input_ids(input_ids)
         return self.model(positions, inputs_embeds)
 
+    def _soft_cap(self, logits: torch.Tensor) -> torch.Tensor:
+        if self.soft_cap is None:
+            return logits
+        if logits.dtype == torch.float32 and logits.stride(-1) == 1:
+            return softcap_(logits, self.soft_cap)
+        return torch.tanh(logits / self.soft_cap) * self.soft_cap
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        return self.logits_processor(self.lm_head, hidden_states)
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        return None if logits is None else self._soft_cap(logits)
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+        return self._soft_cap(
+            self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
