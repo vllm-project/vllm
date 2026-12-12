@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     ManagerConfig,
+    get_reusable_prefix_length,
     prefix_lookup_groups,
 )
 
@@ -182,6 +183,43 @@ class MooncakeStoreCoordinator:
             for blocks in blocks_per_group
         )
         return masks, hit_length
+
+    def find_checkpoint_targets(
+        self,
+        block_hashes: Sequence[BlockHash],
+        num_tokens: int,
+        cached_block_pool: ExternalCachedBlockPool,
+        hit_length: int,
+    ) -> tuple[int, ...]:
+        """Find a proven attention prefix whose recurrent state needs saving."""
+        if not self.mamba_group_ids:
+            return ()
+        full_groups = []
+        for group in self.attention_groups:
+            if issubclass(group.manager_cls, FullAttentionManager):
+                full_groups.append(group)
+            elif not set(group.group_ids) <= self.mamba_group_ids:
+                return ()
+        if not full_groups:
+            return ()
+        boundary = get_reusable_prefix_length(
+            num_tokens,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+            alignment_tokens=self.lcm_block_size,
+        )
+        for config, block_size, group_ids in full_groups:
+            if boundary <= hit_length:
+                return ()
+            _, boundary = config.manager_cls.find_longest_cache_hit(
+                block_hashes=block_hashes,
+                max_length=boundary,
+                kv_cache_group_ids=group_ids,
+                block_pool=cast(BlockPool, cached_block_pool),
+                block_size=block_size,
+                manager_config=config,
+                alignment_tokens=self.lcm_block_size,
+            )
+        return (boundary,) if boundary > hit_length else ()
 
     def load_mask(
         self,
