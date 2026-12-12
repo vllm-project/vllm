@@ -190,6 +190,90 @@ def test_returns_none_when_no_range_covers_a_query_token():
     assert _query_ranges({0: [(1, 3)]}, query_lens=[1], seq_lens=[9]) is None
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="Requires CUDA to test async H2D mm_prefix staging.",
+)
+def test_flash_attn_mm_prefix_build_survives_next_build():
+    """Building the next step must not overwrite a step's still-queued upload."""
+    from types import SimpleNamespace
+
+    from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+    from vllm.config import (
+        AttentionConfig,
+        CacheConfig,
+        CompilationConfig,
+        CUDAGraphMode,
+        KernelConfig,
+        ParallelConfig,
+        SchedulerConfig,
+    )
+    from vllm.utils.torch_utils import PIN_MEMORY
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+
+    if not PIN_MEMORY:
+        pytest.skip("Requires pinned host memory.")
+
+    device = torch.device("cuda:0")
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            is_mm_prefix_lm=True,
+            rswa_window=None,
+            max_model_len=2048,
+            dtype=torch.bfloat16,
+            get_num_attention_heads=lambda _pc: 16,
+        ),
+        parallel_config=ParallelConfig(),
+        cache_config=CacheConfig(block_size=16),
+        compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
+        attention_config=AttentionConfig(),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=4,
+            max_num_batched_tokens=2048,
+            max_model_len=2048,
+            is_encoder_decoder=False,
+        ),
+        kernel_config=KernelConfig(enable_jit_warmup=False),
+    )
+    kv_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=8,
+        head_size=128,
+        dtype=torch.bfloat16,
+        kv_quant_mode=KVQuantMode.NONE,
+    )
+    builder = FlashAttentionMetadataBuilder(kv_spec, [], config, device)
+    assert builder.mm_prefix_query_ranges is not None
+    assert not builder.mm_prefix_query_ranges.cpu.is_pinned()
+
+    # Created up front: building them syncs with the GPU.
+    step_a = create_common_attn_metadata(
+        BatchSpec(seq_lens=[1024], query_lens=[1024]), 16, device
+    )
+    step_a.mm_req_doc_ranges = {0: [(10, 1023)]}
+    step_b = create_common_attn_metadata(
+        BatchSpec(seq_lens=[1024], query_lens=[1024]), 16, device
+    )
+    step_b.mm_req_doc_ranges = {0: [(500, 999)]}
+
+    def build_and_snapshot(step):
+        meta = builder.build(0, step)
+        assert meta.mm_prefix_query_range_tensor is not None
+        # Clone in-stream before step B overwrites the shared GPU buffer.
+        return meta.mm_prefix_query_range_tensor.clone()
+
+    expected = build_and_snapshot(step_a).cpu()
+    torch.accelerator.synchronize()
+    # Keep step A's async H2D upload queued while the host builds step B.
+    torch.cuda._sleep(1 << 30)
+    queued = build_and_snapshot(step_a)
+    builder.build(0, step_b)
+    torch.accelerator.synchronize()
+
+    torch.testing.assert_close(queued.cpu(), expected, rtol=0, atol=0)
+
+
 # --------------------------------------------------------------------------- #
 # FA4 kernel
 # --------------------------------------------------------------------------- #
