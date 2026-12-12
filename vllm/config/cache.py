@@ -339,8 +339,8 @@ class CacheConfig:
     Qwen4Exp): cache recent SSM inputs and skip the per-step full-state store,
     writing the checkpoint back only on flush. Triton and FlashInfer support
     Mamba prefix caching on and off. Mamba2 speculative decoding supports both
-    backends; Gated DeltaNet supports Triton standard decode only. Pipeline
-    parallelism is not supported. Flushes are most efficient when
+    backends; Gated DeltaNet supports Triton standard and speculative decode.
+    Pipeline parallelism is not supported. Flushes are most efficient when
     mamba_block_size is a multiple of replayssm_buffer_len, but this is not
     required."""
     use_kda_recoverssm: bool = field(default=False, init=False)
@@ -400,15 +400,15 @@ class CacheConfig:
     """Reserve the KV cache address range with device virtual memory and commit
     physical pages after warmup, so the cache is sized from the memory actually
     free after CUDA graph capture rather than from a profiling estimate. If
-    unspecified, enabled on CUDA and ROCm unless kv_cache_memory_bytes is set,
-    or NIXL on device memory has no IMEX channel; falls back to estimate-based
-    sizing where the driver lacks VMM support. Explicitly requesting it where
-    unsupported is an error. On unpartitioned discrete ROCm GPUs, the sizing
-    adds back free memory that HIP hides by counting each allocation as at
-    least 2 MiB, so gpu_memory_utilization bounds exact device memory use
-    there. When a KV connector registers the KV cache for RDMA or exports it to
-    another process, each segment is backed by a single physical allocation;
-    connectors declare this by overriding
+    unspecified, enabled on CUDA and ROCm (off on XPU) unless kv_cache_memory_bytes is
+    set, or NIXL on device memory has no IMEX channel; falls back to
+    estimate-based sizing where the driver lacks VMM support. Explicitly
+    requesting it where unsupported is an error. On unpartitioned discrete ROCm
+    GPUs, the sizing adds back free memory that HIP hides by counting each
+    allocation as at least 2 MiB, so gpu_memory_utilization bounds exact device
+    memory use there. When a KV connector registers the KV cache for RDMA or
+    exports it to another process, each segment is backed by a single physical
+    allocation; connectors declare this by overriding
     `KVConnectorBase_V1.kv_cache_access`."""
 
     kv_offloading_size: float | None = None

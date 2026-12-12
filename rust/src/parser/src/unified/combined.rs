@@ -180,10 +180,10 @@ mod tests {
         full_format_from_builder_for_test,
     };
     use crate::reasoning::{
-        DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser, Glm45ReasoningParser,
-        Glm47ReasoningParser, KimiK2ReasoningParser, MiniMaxM2ReasoningParser,
-        NemotronV3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta, ReasoningParser,
-        ReasoningParserContext, Step3ReasoningParser,
+        DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser, DeepSeekV4ReasoningParser,
+        Glm45ReasoningParser, Glm47ReasoningParser, KimiK2ReasoningParser,
+        MiniMaxM2ReasoningParser, NemotronV3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta,
+        ReasoningParser, ReasoningParserContext, Step3ReasoningParser,
     };
     use crate::tool::{
         DeepSeekV3ToolParser, DeepSeekV4ToolParser, DeepSeekV31ToolParser, DeepSeekV32ToolParser,
@@ -197,6 +197,7 @@ mod tests {
             .with_regular_token("<think>", 256)
             .with_regular_token("</think>", 257)
             .with_regular_token("｜DSML｜", 258)
+            .with_regular_token("<tool_call>", 259)
     }
 
     fn test_tools() -> Vec<Tool> {
@@ -229,6 +230,7 @@ mod tests {
             ReasoningParserContext,
         ) -> crate::reasoning::Result<Box<dyn ReasoningParser>>,
         create_tool: fn(ToolParserContext<'_>) -> crate::tool::Result<Box<dyn ToolParser>>,
+        implicit_ends: &[&str],
     ) {
         // All builders' reasoning=true forms begin inside a reasoning block.
         // Auto starts outside reasoning and allows a generated reasoning block.
@@ -279,21 +281,25 @@ mod tests {
                 );
                 assert_eq!(
                     normalize_builder_parity(actual.format),
-                    normalize_builder_parity(match_reasoning_by_tokens(expected)),
+                    normalize_builder_parity(match_reasoning_by_tokens(expected, implicit_ends)),
                     "{name} {mode:?} {tool_choice:?}"
                 );
             }
         }
     }
 
-    /// The reasoning body, which leaves reasoning only through the end token.
-    fn reasoning_body() -> Format {
-        Format::any_tokens_excluding(&["</think>"])
+    /// The reasoning body, which leaves reasoning only through the end token:
+    /// it excludes that token and the tokens of the family's implicit-end
+    /// openers that the test tokenizer has.
+    fn reasoning_body(implicit_ends: &[&str]) -> Format {
+        let excluded: Vec<&str> =
+            std::iter::once("</think>").chain(implicit_ends.iter().copied()).collect();
+        Format::any_tokens_excluding(&excluded)
     }
 
     /// Rewrite a builder's `<think>` ... `</think>` reasoning tag into the
     /// token-matched block the delimited reasoning parsers build.
-    fn match_reasoning_by_tokens(format: Format) -> Format {
+    fn match_reasoning_by_tokens(format: Format, implicit_ends: &[&str]) -> Format {
         match format {
             Format::Tag(tag) if tag.end == "</think>".into() => {
                 let TagBoundary::Text(begin) = &tag.begin else {
@@ -308,16 +314,20 @@ mod tests {
                 } else {
                     assert_eq!(begin, "", "unexpected builder reasoning begin");
                 }
-                elements.extend([reasoning_body(), Format::token("</think>")]);
+                elements.extend([reasoning_body(implicit_ends), Format::token("</think>")]);
                 Format::sequence(elements)
             }
             Format::Optional(mut optional) => {
-                optional.content = Box::new(match_reasoning_by_tokens(*optional.content));
+                optional.content =
+                    Box::new(match_reasoning_by_tokens(*optional.content, implicit_ends));
                 Format::Optional(optional)
             }
             Format::Sequence(mut sequence) => {
-                sequence.elements =
-                    sequence.elements.into_iter().map(match_reasoning_by_tokens).collect();
+                sequence.elements = sequence
+                    .elements
+                    .into_iter()
+                    .map(|element| match_reasoning_by_tokens(element, implicit_ends))
+                    .collect();
                 Format::Sequence(sequence)
             }
             format => format,
@@ -527,6 +537,48 @@ mod tests {
     }
 
     #[test]
+    fn combined_parser_emits_tool_calls_opened_inside_reasoning() {
+        let reasoning = Glm47ReasoningParser::create(ReasoningParserContext {
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
+        let tool = Glm47MoeToolParser::create(ToolParserContext {
+            tools: &test_tools(),
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
+        let mut parser = CombinedParser::new(Some(reasoning), Some(tool));
+        // The prompt opens reasoning; the model starts a call without `</think>`.
+        parser.initialize(&[256]).unwrap();
+
+        let output = collect(
+            &mut parser,
+            &[
+                "reason",
+                "<tool_call>get_weather<arg_key>location</arg_key>",
+                "<arg_value>Paris</arg_value></tool_call>",
+            ],
+        );
+
+        let mut reasoning = String::new();
+        let mut name = None;
+        let mut arguments = String::new();
+        for event in output.events {
+            match event {
+                UnifiedParserEvent::Reasoning(piece) => reasoning.push_str(&piece.text),
+                UnifiedParserEvent::ToolCall(call) => {
+                    name = name.or(call.name);
+                    arguments.push_str(&call.arguments);
+                }
+                UnifiedParserEvent::Text(text) => panic!("unexpected text {text:?}"),
+            }
+        }
+        assert_eq!(reasoning, "reason");
+        assert_eq!(name.as_deref(), Some("get_weather"));
+        assert_eq!(arguments, r#"{"location": "Paris"}"#);
+    }
+
+    #[test]
     fn combined_parser_preserves_tool_output_on_parse_error() {
         let mut parser = CombinedParser::new(None, Some(Box::new(PartialThenErrorToolParser)));
         let mut output = UnifiedParserOutput::default();
@@ -555,46 +607,55 @@ mod tests {
             "qwen3",
             Qwen3ReasoningParser::create,
             Qwen3JsonToolParser::create,
+            &["<tool_call>"],
         );
         assert_builder_parity(
             "qwen3.5",
             Qwen3ReasoningParser::create,
             Qwen3CoderToolParser::create,
+            &["<tool_call>"],
         );
         assert_builder_parity(
             "deepseek-r1",
             DeepSeekR1ReasoningParser::create,
             DeepSeekV3ToolParser::create,
+            &[],
         );
         assert_builder_parity(
             "deepseek-v3.1",
             DeepSeekV3ReasoningParser::create,
             DeepSeekV31ToolParser::create,
+            &[],
         );
         assert_builder_parity(
             "deepseek-v3.2",
             DeepSeekV3ReasoningParser::create,
             DeepSeekV32ToolParser::create,
+            &[],
         );
         assert_builder_parity(
             "deepseek-v4",
-            DeepSeekV3ReasoningParser::create,
+            DeepSeekV4ReasoningParser::create,
             DeepSeekV4ToolParser::create,
+            &[],
         );
         assert_builder_parity(
             "glm-4.7",
             Glm47ReasoningParser::create,
             Glm47MoeToolParser::create,
+            &["<tool_call>"],
         );
         assert_builder_parity(
             "kimi-k2",
             KimiK2ReasoningParser::create,
             KimiK2ToolParser::create,
+            &[],
         );
         assert_builder_parity(
             "minimax-m2",
             MiniMaxM2ReasoningParser::create,
             MinimaxM2ToolParser::create,
+            &[],
         );
     }
 
@@ -626,7 +687,7 @@ mod tests {
         let expected = Format::sequence(vec![
             Format::optional(Format::sequence(vec![
                 Format::token("<think>"),
-                reasoning_body(),
+                reasoning_body(&["<tool_call>"]),
                 Format::token("</think>"),
                 Format::const_string("\n\n"),
             ])),
@@ -662,7 +723,7 @@ mod tests {
             parser.initialize(&prompt).unwrap();
             let mut reasoning = begin;
             reasoning.extend([
-                reasoning_body(),
+                reasoning_body(&["<tool_call>"]),
                 Format::token("</think>"),
                 Format::const_string("\n"),
             ]);
@@ -699,7 +760,7 @@ mod tests {
             nemotron.wrap_visible_format(&ctx, &visible).unwrap(),
             Some(Format::sequence(vec![
                 Format::sequence(vec![
-                    reasoning_body(),
+                    reasoning_body(&[]),
                     Format::token("</think>"),
                     Format::const_string("\n"),
                 ]),
@@ -712,7 +773,7 @@ mod tests {
         assert_eq!(
             step3.wrap_visible_format(&ctx, &visible).unwrap(),
             Some(Format::sequence(vec![
-                Format::sequence(vec![reasoning_body(), Format::token("</think>")]),
+                Format::sequence(vec![reasoning_body(&[]), Format::token("</think>")]),
                 visible,
             ]))
         );
@@ -834,7 +895,7 @@ mod tests {
             Format::sequence(vec![
                 Format::optional(Format::sequence(vec![
                     Format::token("<think>"),
-                    reasoning_body(),
+                    reasoning_body(&["<tool_call>"]),
                     Format::token("</think>"),
                     Format::const_string("\n\n"),
                 ])),
