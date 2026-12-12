@@ -2844,6 +2844,135 @@ def test_sparse_mla_index_groups_own_distinct_physical_buffers():
     )
 
 
+@pytest.mark.parametrize("hisparse", [False, True])
+@pytest.mark.parametrize("mixed", [True, False])
+@pytest.mark.parametrize("return_valid_counts", [False, True])
+def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
+    monkeypatch, hisparse, mixed, return_valid_counts
+):
+    """A ShardQ step converts its token shard after any decode tokens; every
+    layer of the group must reuse both conversions."""
+    device = torch.device(DEVICE_TYPE)
+    block_size, stride, num_layers = 4, 8, 3
+    decode_rows = [[0, 2, 5], [1, 6]] if mixed else []
+    shard_rows = [[0, 1], [3, 7], [2]]
+    logical = torch.full((5, 128), -1, dtype=torch.int32, device=device)
+    for row, positions in enumerate(decode_rows + shard_rows):
+        logical[row, : len(positions)] = torch.tensor(positions, dtype=torch.int32)
+    num_decode_tokens = len(decode_rows)
+    decode = slice(0, num_decode_tokens)
+    shard = slice(num_decode_tokens, num_decode_tokens + len(shard_rows))
+    # Requests 0 and 1 decode; this rank's shard holds tokens of requests 2, 3.
+    decode_req_ids = torch.tensor([0, 1, 2, 2, 2, 3, 3, 3], dtype=torch.int32)
+    shard_req_ids = torch.tensor([2, 3, 3], dtype=torch.int32)
+    block_table = torch.tensor(
+        [[10, 11], [20, 21], [30, 31], [40, 41]], dtype=torch.int32, device=device
+    )
+    slots = torch.tensor([2, 0, 3, 1] if hisparse else [0, 1, 2, 3])
+
+    if hisparse:
+        caches = [
+            _StubHiSparseCacheHandle(
+                all_context_pages_resident=True,
+                num_decode_tokens=num_decode_tokens,
+                num_actual_tokens=8,
+                runtime=SimpleNamespace(
+                    max_swap_rows=8, request_state_indices=slots.int().to(device)
+                ),
+                view=SimpleNamespace(
+                    block_size=block_size, attention_block_stride=stride
+                ),
+                block_table=block_table,
+            )
+            for _ in range(num_layers)
+        ]
+        group = HiSparseMLAIndexGroup(
+            logical_topk_indices=logical,
+            physical_topk_indices=torch.empty_like(logical),
+            valid_topk_counts=torch.empty(5, dtype=torch.int32, device=device),
+            side_stream=torch.Stream(device=device),
+            logical_topk_ready=torch.Event(),
+            physical_topk_ready=torch.Event(),
+            has_indexer=True,
+            num_layers=num_layers,
+            caches=caches,
+        )
+    else:
+        builder = SparseMLAIndexGroupBuilder(logical, max_decode_rows=4)
+        group, _ = builder.register_layer(True)
+        for _ in range(num_layers - 1):
+            assert builder.register_layer(False)[0] is group
+
+    def metadata(req_ids, topk_start):
+        return SimpleNamespace(
+            req_id_per_token=req_ids.to(device),
+            block_table=block_table,
+            block_size=block_size,
+            topk_start=topk_start,
+        )
+
+    steps = [(shard, metadata(shard_req_ids, num_decode_tokens))]
+    if mixed:
+        steps.insert(0, (decode, metadata(decode_req_ids, 0)))
+
+    calls = 0
+    convert = index_group_module.triton_convert_req_index_to_global_index
+
+    def convert_spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return convert(*args, **kwargs)
+
+    monkeypatch.setattr(
+        index_group_module,
+        "triton_convert_req_index_to_global_index",
+        convert_spy,
+    )
+
+    def convert_step(layer_index, rows, step_metadata):
+        result = group.convert_logical_to_physical_topk(
+            layer_index,
+            logical[rows],
+            step_metadata,
+            block_stride_rows=stride,
+            return_valid_counts=return_valid_counts,
+        )
+        # Copy at return: a later call may rewrite the group's buffers.
+        if return_valid_counts:
+            return tuple(tensor.clone() for tensor in result)
+        return result.clone()
+
+    group.set_logical_topk_ready(0)
+    results = [
+        [convert_step(layer_index, *step) for step in steps]
+        for layer_index in range(num_layers)
+    ]
+    torch.accelerator.synchronize()
+
+    assert calls == len(steps)
+    for (rows, step_metadata), leader, *followers in zip(steps, *results):
+        for follower in followers:
+            torch.testing.assert_close(follower, leader, rtol=0, atol=0)
+        positions = logical[rows].long().cpu()
+        req_ids = step_metadata.req_id_per_token[: positions.shape[0]]
+        req_slots = slots[req_ids.long().cpu()]
+        expected = (
+            block_table.cpu()[req_slots[:, None], positions.clamp(min=0) // block_size]
+            * stride
+            + positions.clamp(min=0) % block_size
+        )
+        expected = torch.where(positions >= 0, expected, -1).int()
+        if not return_valid_counts:
+            torch.testing.assert_close(leader.cpu(), expected, rtol=0, atol=0)
+            continue
+        indices, counts = (t.cpu() for t in leader)
+        assert counts.tolist() == (expected >= 0).sum(1).tolist()
+        for row, count in enumerate(counts.tolist()):
+            assert sorted(indices[row, :count].tolist()) == sorted(
+                expected[row][expected[row] >= 0].tolist()
+            )
+
+
 @pytest.mark.parametrize(
     ("kv_cache_dtype", "row_width", "kv_dtype"),
     [
