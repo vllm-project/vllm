@@ -9,7 +9,7 @@ from tests.models.utils import check_logprobs_close
 from tests.utils import create_new_process_for_each_test
 from vllm.platforms import current_platform
 
-MODEL_ID = "vllm-project/Qwen3.5-0.8B-text-only"
+MODEL_ID = "vllm/Qwen3.5-0.8B-text-only"
 
 
 def _count_fused_all_gathers(model) -> None:

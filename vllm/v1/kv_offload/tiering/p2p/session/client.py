@@ -251,6 +251,11 @@ class ClientRole:
         """True while a fetch or its abort acknowledgement is outstanding."""
         return bool(self._active_loads or self._pending_abort_acks)
 
+    @property
+    def has_pending_results(self) -> bool:
+        """True while completed load results have not yet been collected."""
+        return bool(self._completed_loads)
+
     def get_expired_lookup(self) -> tuple[str, float] | None:
         """Return an expired request and seconds without progress, if any."""
         now = time.monotonic()
@@ -291,7 +296,34 @@ class ClientRole:
             len(block_ids),
             send_ready,
         )
-        st = self._get_or_create_request(kv_request_id)
+        st = self._requests.get(kv_request_id)
+        if (
+            st is not None
+            and st.probed
+            and keys
+            and (not st.probes or not all(st.probes.get(key) is True for key in keys))
+        ):
+            reason = "no active probes" if not st.probes else "unconfirmed probe keys"
+            logger.error(
+                "P2PSession %s: failing symmetric fetch job_id=%d for "
+                "kv_request_id=%s (%s; requested=%d, probes=%d)",
+                self._peer_id,
+                job_id,
+                kv_request_id,
+                reason,
+                len(keys),
+                len(st.probes),
+            )
+            self._completed_loads.append(
+                LoadResult(
+                    job_id=job_id,
+                    kv_request_id=kv_request_id,
+                    success=False,
+                )
+            )
+            return
+        if st is None:
+            st = self._get_or_create_request(kv_request_id)
         round_seq = st.round_seq
         st.round_seq += 1
         fetch = {
@@ -314,11 +346,6 @@ class ClientRole:
         # once it serves it: a cached HIT, and a probe sent under this
         # round, are re-probed under the next one. A MISS pins nothing and
         # is kept; keys not yet sent go out under the next round.
-        if st.probed and keys:
-            assert st.probes, (
-                f"symmetric fetch for {kv_request_id} has keys but no probes"
-            )
-            assert all(st.probes.get(key) is True for key in keys)
         st.known_misses.update(key for key, hit in st.probes.items() if hit is False)
         st.probes = dict.fromkeys(st.unsent)
         self._lookup_deadlines.pop(kv_request_id, None)
