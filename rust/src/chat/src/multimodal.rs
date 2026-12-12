@@ -2876,6 +2876,38 @@ mod tests {
     }
 
     #[test]
+    fn qwen2_5_vl_resolves_qwen_vl_support_by_model_type() {
+        let mut config = qwen3_vl_config();
+        config["model_type"] = "qwen2_5_vl".into();
+        // A fine-tune whose ID does not contain `qwen` and `vl`, so only the
+        // model type can select the Qwen-VL spec.
+        let context = MultimodalModelContext {
+            model_id: "nanonets/Nanonets-OCR-s".to_string(),
+            model_type: Some("qwen2_5_vl".to_string()),
+            config,
+            tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
+        };
+        let info = from_context(
+            context,
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .expect("qwen2_5_vl multimodal support should resolve");
+
+        assert_eq!(
+            info.placeholder_token(Modality::Image),
+            Some("<|image_pad|>")
+        );
+        assert_eq!(
+            info.placeholder_token(Modality::Video),
+            Some("<|video_pad|>")
+        );
+    }
+
+    #[test]
     fn deepseek_v41_resolves_image_support_only() {
         let info = deepseek_v41_info();
 
