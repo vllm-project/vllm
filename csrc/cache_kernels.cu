@@ -662,11 +662,14 @@ __global__ void concat_and_cache_ds_mla_kernel(
   const int4 vals_i4 = *reinterpret_cast<const int4*>(&kv_c[src_idx_start]);
   const scalar_t* vals = reinterpret_cast<const scalar_t*>(&vals_i4);
 
-  // Max absolute value of this thread's elements
-  float max_abs = fmaxf(fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])),
-                              fmaxf(fabsf(vals[2]), fabsf(vals[3]))),
-                        fmaxf(fmaxf(fabsf(vals[4]), fabsf(vals[5])),
-                              fmaxf(fabsf(vals[6]), fabsf(vals[7]))));
+  // Max absolute value of this thread's elements.
+  // Use `to_float` so Half (dispatched as raw uint16_t) is decoded as FP16
+  // rather than cast as an integer 0..65535.
+  float max_abs =
+      fmaxf(fmaxf(fmaxf(fabsf(to_float(vals[0])), fabsf(to_float(vals[1]))),
+                  fmaxf(fabsf(to_float(vals[2])), fabsf(to_float(vals[3])))),
+            fmaxf(fmaxf(fabsf(to_float(vals[4])), fabsf(to_float(vals[5]))),
+                  fmaxf(fabsf(to_float(vals[6])), fabsf(to_float(vals[7])))));
 
   // Warp-level reduction to find the max absolute value in each half-warp
 #pragma unroll
@@ -734,7 +737,7 @@ __global__ void indexer_k_quant_and_cache_kernel(
   scalar_t* k_val_ptr = reinterpret_cast<scalar_t*>(&k_val);
   float amax = 0.0f;
   for (int i = 0; i < VEC_SIZE; i++) {
-    amax = fmaxf(amax, fabsf(float(k_val_ptr[i])));
+    amax = fmaxf(amax, fabsf(to_float(k_val_ptr[i])));
   }
 
   // Reduced amax
@@ -2081,6 +2084,8 @@ void indexer_k_quant_and_cache(
   bool use_mx_scale = scale_fmt == "mxfp8";
   bool use_ue8m0 = use_mx_scale || scale_fmt == "ue8m0";
 
+  STD_TORCH_CHECK(k.element_size() == 2,
+                  "indexer_k_quant_and_cache only supports 16-bit inputs");
   STD_TORCH_CHECK(!use_mx_scale || (head_dim == 128 && quant_block_size == 128),
                   "mxfp8 scales require head_dim == quant_block_size == 128");
   STD_TORCH_CHECK(k.device() == kv_cache.device(),
