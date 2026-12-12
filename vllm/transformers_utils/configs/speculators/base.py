@@ -60,6 +60,14 @@ class SpeculatorsConfig(PreTrainedConfig):
         # Apply anything specific to the supported algorithm
         algo_updater = SUPPORTED_SPECULATORS_TYPES[speculators_model_type]
         algo_updater(config_dict=config_dict, pre_trained_config=pre_trained_config)
+
+        # `speculators_config` itself is not carried onto the drafter config,
+        # so lift the calibrated draft temperature scale out of it for
+        # `SpeculativeConfig` to pick up as a default.
+        speculators_config = config_dict.get("speculators_config") or {}
+        scale = speculators_config.get("draft_temperature_scale")
+        if scale is not None:
+            pre_trained_config["draft_temperature_scale"] = scale
         return pre_trained_config
 
     @classmethod

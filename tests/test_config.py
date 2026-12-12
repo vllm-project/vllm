@@ -5606,18 +5606,39 @@ def test_positive_draft_temperature_scale_requires_probabilistic_sampling():
 
 
 def _set_drafter_temperature_scale(path: Path, scale: float) -> None:
+    """Give the drafter checkpoint a calibrated scale.
+
+    This is the shape a speculators checkpoint has *after*
+    `SpeculatorsConfig.extract_transformers_pre_trained_config` lifts
+    `speculators_config.draft_temperature_scale` onto the drafter config; see
+    `tests/transformers_utils/test_speculators_override.py` for that step.
+    """
     config_path = path / "config.json"
     config = json.loads(config_path.read_text())
-    config.setdefault("speculators_config", {})["draft_temperature_scale"] = scale
+    config["draft_temperature_scale"] = scale
     config_path.write_text(json.dumps(config))
 
 
 @pytest.mark.skip_global_cleanup
-def test_draft_temperature_scale_from_drafter_config(draft_temperature_config, tmp_path):
+def test_draft_temperature_scale_from_drafter_config(
+    draft_temperature_config, tmp_path
+):
+    """An unset scale falls back to the drafter checkpoint's, which also
+    selects the draft sampling method the scale was calibrated for."""
     _set_drafter_temperature_scale(tmp_path, 0.5)
     config = draft_temperature_config()
     assert config.draft_temperature_scale == 0.5
     assert config.draft_sample_method == "probabilistic"
+
+
+@pytest.mark.skip_global_cleanup
+def test_zero_draft_temperature_scale_from_drafter_config(
+    draft_temperature_config, tmp_path
+):
+    _set_drafter_temperature_scale(tmp_path, 0.0)
+    config = draft_temperature_config()
+    assert config.draft_temperature_scale == 0.0
+    assert config.draft_sample_method == "greedy"
 
 
 @pytest.mark.skip_global_cleanup
@@ -5632,12 +5653,45 @@ def test_cli_draft_temperature_scale_overrides_drafter_config(
 
 
 @pytest.mark.skip_global_cleanup
-def test_drafter_temperature_scale_rejects_explicit_greedy(
+def test_draft_temperature_scale_from_drafter_rejects_explicit_greedy(
     draft_temperature_config, tmp_path
 ):
+    """An explicit greedy is a user choice, so a positive checkpoint scale
+    must raise rather than quietly switch it to probabilistic."""
     _set_drafter_temperature_scale(tmp_path, 0.5)
-    with pytest.raises(ValueError, match="positive draft_temperature_scale"):
+    with pytest.raises(ValueError, match="requires draft_sample_method"):
         draft_temperature_config(draft_sample_method="greedy")
+
+
+@pytest.mark.skip_global_cleanup
+def test_negative_draft_temperature_scale_in_drafter_config_is_rejected(
+    draft_temperature_config, tmp_path
+):
+    _set_drafter_temperature_scale(tmp_path, -1.0)
+    with pytest.raises(ValueError, match="finite non-negative"):
+        draft_temperature_config()
+
+
+@pytest.mark.skip_global_cleanup
+def test_draft_temperature_scale_from_drafter_ignores_apply_options(
+    draft_temperature_config, tmp_path, monkeypatch
+):
+    """Speculator subclasses (eagle, mtp, dspark, dfly, xpress) override
+    `apply_options` without chaining to `super()`, so the checkpoint default
+    must not be resolved from there or it would silently not apply to them."""
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        DraftModelSpeculatorConfig,
+    )
+
+    _set_drafter_temperature_scale(tmp_path, 0.5)
+    monkeypatch.setattr(
+        DraftModelSpeculatorConfig,
+        "apply_options",
+        classmethod(lambda cls, spec: None),
+    )
+    config = draft_temperature_config()
+    assert config.draft_temperature_scale == 0.5
+    assert config.draft_sample_method == "probabilistic"
 
 
 @pytest.mark.parametrize("method", ["ngram", "suffix"])
