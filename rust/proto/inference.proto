@@ -250,7 +250,10 @@ message CandidateTokens {
 message GenerateResponse {
   // Only present in first response
   optional PromptInfo prompt_info = 1;
+  // The generated output. For non-streaming n > 1, contains only the first.
   SequenceOutput outputs = 2;
+  // All outputs in index order, or one chunk per streaming response.
+  repeated SequenceOutput sequences = 3;
 }
 
 message SequenceOutput {
@@ -282,8 +285,12 @@ message PromptInfo {
   // The prefix-cache counts are sent here so a client that ends the stream
   // before FinishInfo (e.g. on a stop-string match) can still report them.
   // Prompt tokens served from the prefix cache.
+  // Non-streaming requests report the minimum across all sequences.
+  // Streaming requests report the value from the first available sequence.
+  // Each sequence reports its own value in FinishInfo.
   optional uint32 num_cached_tokens = 6;
-  // Prompt tokens newly written to the prefix cache.
+  // This counts prompt tokens newly written to the prefix cache for the same
+  // sequence used to report num_cached_tokens.
   optional uint32 num_cache_creation_tokens = 7;
   // If requested: the prompt's media items, ordered by placeholder offset.
   // Each has a `features` source with ranges in the expanded prompt (see

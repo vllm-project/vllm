@@ -26,13 +26,12 @@ pub(crate) fn resolve_n(n: Option<u32>) -> Result<NonZeroU32, ApiError> {
 
 /// Reject more choices than the server's `VLLM_MAX_N_SEQUENCES` allows, like
 /// Python's `SamplingParams` checks `n`.
-pub(crate) fn validate_n_limit(n: u32, max_n_sequences: i64) -> Result<(), ApiError> {
+pub(crate) fn validate_n_limit(n: u32, max_n_sequences: i64) -> Result<(), String> {
     if i64::from(n) > max_n_sequences {
-        bail_invalid_request!(
-            param = "n",
+        return Err(format!(
             "n must be at most {max_n_sequences}, got {n}. To increase this limit, set the \
              VLLM_MAX_N_SEQUENCES environment variable."
-        );
+        ));
     }
     Ok(())
 }
