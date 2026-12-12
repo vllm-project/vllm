@@ -230,6 +230,9 @@ ROCM_PORTABLE_TESTS = {
     "test_split_indexer_prefill_chunks",
     "test_split_indexer_prefill_chunks_single_request_overflow",
     "test_sparse_mla_common_impl_resolves_buffer_lazily",
+    "test_rocm_aiter_mla_sparse_fp8_row_layout",
+    "test_rocm_aiter_mla_sparse_refuses_fp8_rope_free",
+    "test_rocm_aiter_mla_sparse_fp8_remedy_matches_arch",
 }
 
 # HiSparse runtime and kernels, which ROCm builds too. HiSparse on ROCm needs
@@ -6804,3 +6807,126 @@ def test_rocm_aiter_mla_sparse_hisparse_limits(
         assert reason is None
     else:
         assert reason is not None and rejected in reason
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
+@pytest.mark.parametrize(
+    "head_size,kv_cache_dtype,triton_sparse_mla,rejected",
+    [
+        # A rope-free model (512-element rows) cannot use AITER's decode kernel
+        # with a per-tensor fp8 cache unless the Triton lane is enabled.
+        (512, "fp8", False, "512 + 64"),
+        (512, "fp8_e4m3", False, "512 + 64"),
+        # The Triton lane handles it once the env var selected it.
+        (512, "fp8", True, None),
+        # Models with a rope half keep AITER's layout.
+        (576, "fp8", False, None),
+        # Neither 512 nor 576: refused, so only the 512 + 64 layout passes.
+        (320, "fp8", False, "320-element"),
+        # Only per-tensor fp8 is affected.
+        (512, "bfloat16", False, None),
+        (512, "auto", False, None),
+        (512, "fp8_ds_mla", False, None),
+        (512, "mxfp4_mla", False, None),
+    ],
+)
+def test_rocm_aiter_mla_sparse_fp8_row_layout(
+    head_size: int,
+    kv_cache_dtype: str,
+    triton_sparse_mla: bool,
+    rejected: str | None,
+):
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
+    )
+
+    reason = ROCMAiterMLASparseBackend.fp8_row_layout_unsupported_reason(
+        head_size, kv_cache_dtype, triton_sparse_mla
+    )
+    if rejected is None:
+        assert reason is None
+    else:
+        assert reason is not None and rejected in reason
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
+@pytest.mark.parametrize("triton_sparse_mla", [False, True])
+def test_rocm_aiter_mla_sparse_refuses_fp8_rope_free(
+    dist_init, workspace_init, triton_sparse_mla, monkeypatch
+):
+    """A rope-free model cannot combine AITER's decode kernel with fp8 KV."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
+    )
+
+    device = torch.device(DEVICE_TYPE)
+    vllm_config = create_vllm_config(dtype="bfloat16")
+    vllm_config.cache_config.cache_dtype = "fp8"
+    topk_indices = torch.zeros((16, 8), dtype=torch.int32, device=device)
+
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_triton_sparse_mla_enabled", lambda: triton_sparse_mla
+    )
+
+    kv_lora_rank, num_heads = 512, 16
+    qk_nope_head_dim, qk_rope_head_dim, v_head_dim = 128, 0, 128
+    kv_b_proj = ColumnParallelLinear(
+        input_size=kv_lora_rank,
+        output_size=num_heads * (qk_nope_head_dim + v_head_dim),
+        bias=False,
+    ).to(device=device, dtype=torch.bfloat16)
+
+    impl_cls = ROCMAiterMLASparseBackend.get_impl_cls()
+    kwargs = dict(
+        num_heads=num_heads,
+        head_size=kv_lora_rank,
+        scale=kv_lora_rank**-0.5,
+        num_kv_heads=1,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="fp8",
+        logits_soft_cap=None,
+        attn_type="decoder",
+        kv_sharing_target_layer_name=None,
+        q_lora_rank=None,
+        kv_lora_rank=kv_lora_rank,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        qk_head_dim=qk_nope_head_dim + qk_rope_head_dim,
+        v_head_dim=v_head_dim,
+        kv_b_proj=kv_b_proj,
+        indexer=SimpleNamespace(topk_indices_buffer=topk_indices),
+    )
+
+    with set_current_vllm_config(vllm_config):
+        if triton_sparse_mla:
+            # The Triton lane serves this configuration, so construction works.
+            impl = impl_cls(**kwargs)
+            assert impl.use_aiter_sparse_mla
+        else:
+            with pytest.raises(ValueError, match=r"512 \+ 64"):
+                impl_cls(**kwargs)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
+@pytest.mark.parametrize("cdna_version,offers_triton", [(4, True), (3, False)])
+def test_rocm_aiter_mla_sparse_fp8_remedy_matches_arch(
+    cdna_version: int, offers_triton: bool, monkeypatch
+):
+    """The Triton lane is CDNA4 only, so gfx942 must not be told to enable it."""
+    import vllm.platforms.rocm as rocm_platform
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        ROCMAiterMLASparseBackend,
+    )
+
+    monkeypatch.setattr(rocm_platform, "get_cdna_version", lambda: cdna_version)
+
+    reason = ROCMAiterMLASparseBackend.fp8_row_layout_unsupported_reason(
+        512, "fp8", False
+    )
+    assert reason is not None
+    assert ("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1" in reason) == offers_triton
+    # The flag is inert unless AITER itself is on, so name both.
+    assert ("VLLM_ROCM_USE_AITER=1" in reason) == offers_triton
+    assert "bfloat16" in reason
