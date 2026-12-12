@@ -45,12 +45,30 @@ class MTPSpeculator(TargetDependentARSpeculator):
         if self.share_mtp_topk_indices:
             self.model.model.set_skip_topk(False)
 
-    def on_prefill_end(self, num_reqs: int) -> None:
+    def on_prefill_end(
+        self,
+        num_reqs: int,
+        num_speculative_tokens: int | None = None,
+        is_single_token_per_req: bool = False,
+    ) -> None:
         # Step 0 (prefill) wrote topk indices for every query token in the
         # multi-token batch. Compact them down to each request's last token so
-        # steps 1+ can reuse them from the shared buffer.
-        if self.share_mtp_topk_indices and self.num_speculative_steps > 1:
-            self.model.model.compact_topk_indices(self.last_token_indices[:num_reqs])
+        # steps 1+ can reuse them from the shared buffer. Skip compaction when
+        # no multi-step reuse will run (active K <= 1) or when every request
+        # already occupies its own contiguous row (identity compaction).
+        active_steps = (
+            self.num_speculative_steps
+            if num_speculative_tokens is None
+            else num_speculative_tokens
+        )
+        if (
+            self.share_mtp_topk_indices
+            and active_steps > 1
+            and not is_single_token_per_req
+        ):
+            self.model.model.compact_topk_indices(
+                self.last_token_indices[:num_reqs]
+            )
 
     def on_multi_step_decode_begin(self, num_reqs: int) -> None:
         # Switch to reuse mode so draft steps 1+ skip the indexer op and read

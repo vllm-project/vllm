@@ -104,7 +104,12 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
     def on_prefill_begin(self, num_reqs: int) -> None: ...
 
-    def on_prefill_end(self, num_reqs: int) -> None: ...
+    def on_prefill_end(
+        self,
+        num_reqs: int,
+        num_speculative_tokens: int | None = None,
+        is_single_token_per_req: bool = False,
+    ) -> None: ...
 
     def on_multi_step_decode_begin(self, num_reqs: int) -> None: ...
 
