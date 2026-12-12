@@ -802,7 +802,7 @@ class MultiModalDataParser:
         data_items: list[AudioItem | None]
         if (
             (is_list_of(data, float) and len(data) > 0)
-            or (isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 1)
+            or (isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim in (1, 2))
             or isinstance(data, tuple)
         ):
             data_items = [data]
