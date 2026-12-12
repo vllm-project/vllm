@@ -212,6 +212,8 @@ Supported hardware: CUDA (sm80+) only, tested only on sm90 and sm100.
 !!! warning
     On NVIDIA, Inductor actually generates a faster fused kernel than our custom CUDA kernel.
     Hence, this fusion is only enabled when either `rms_norm` or `quant_fp8` is using a custom kernel.
+    Otherwise, quantized models get a rewrite of RMSNorm + FP8 dynamic per-token quant instead, so that
+    Inductor's fused kernel reads each row twice rather than three times.
 
 **What it fuses.** Combines the custom `rms_norm` / `fused_add_rms_norm`
 operations with subsequent quantization into a single fused kernel,
@@ -232,6 +234,7 @@ Supported quantization scheme/hardware combinations:
 **Code locations.**
 
 - Pass: [`vllm/compilation/passes/fusion/rms_quant_fusion.py`](https://github.com/vllm-project/vllm/blob/main/vllm/compilation/passes/fusion/rms_quant_fusion.py)
+- Native-op rewrite: [`vllm/compilation/passes/fusion/rms_quant_rewrite.py`](https://github.com/vllm-project/vllm/blob/main/vllm/compilation/passes/fusion/rms_quant_rewrite.py)
 - ROCm AITER pass: [`vllm/compilation/passes/fusion/rocm_aiter_fusion.py`](https://github.com/vllm-project/vllm/blob/main/vllm/compilation/passes/fusion/rocm_aiter_fusion.py)
 - CUDA/HIP kernels: [`csrc/layernorm_quant_kernels.cu`](https://github.com/vllm-project/vllm/blob/main/csrc/layernorm_quant_kernels.cu)
 
