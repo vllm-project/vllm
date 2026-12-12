@@ -76,6 +76,8 @@ def cpu_all_reduce_(
     tensor: torch.Tensor,
     group: ProcessGroup,
     timeout: timedelta | None = None,
+    *,
+    use_shm: bool = True,
 ) -> torch.Tensor:
     """Low-latency in-place SUM all-reduce of a small CPU tensor over a gloo group.
 
@@ -93,6 +95,11 @@ def cpu_all_reduce_(
     if tensor.device.type != "cpu" or not tensor.is_contiguous():
         torch.distributed.all_reduce(tensor, group=group)
         return tensor
+    if use_shm:
+        from vllm.distributed.device_communicators import shm_cpu_all_reduce
+
+        if shm_cpu_all_reduce.shm_cpu_all_reduce_(tensor, group, timeout=timeout):
+            return tensor
 
     timeout = timeout or timedelta(0)
 
@@ -825,6 +832,9 @@ def stateless_destroy_torch_distributed_process_group(pg: ProcessGroup) -> None:
     """Destroy ProcessGroup returned by
     stateless_init_torch_distributed_process_group().
     """
+    from vllm.distributed.device_communicators import shm_cpu_all_reduce
+
+    shm_cpu_all_reduce.release_shm(pg)
     pg.shutdown()
     _unregister_process_group(pg.group_name)
 

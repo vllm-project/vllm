@@ -1423,6 +1423,9 @@ class GroupCoordinator:
             torch.distributed.destroy_process_group(self.device_group)
             del self.device_group
         if hasattr(self, "cpu_group"):
+            from vllm.distributed.device_communicators import shm_cpu_all_reduce
+
+            shm_cpu_all_reduce.release_shm(self.cpu_group)
             torch.distributed.destroy_process_group(self.cpu_group)
             del self.cpu_group
         if self.mq_broadcaster is not None:
