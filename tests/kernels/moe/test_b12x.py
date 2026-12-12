@@ -1557,3 +1557,66 @@ def test_b12x_compressed_csf_scales_match_decoded_scales(
             torch.testing.assert_close(
                 output, apply(False, tokens), rtol=0, atol=tolerance[tokens]
             )
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="Requires CUDA graphs"
+            ),
+        ),
+    ],
+)
+def test_native_b12x_reload_refills_derived_nvfp4_scales(device: str) -> None:
+    layer = torch.nn.Module()
+    layer.w13_weight_scale = torch.ones(2, device=device)
+    layer.w2_weight_scale = torch.ones(2, device=device)
+    layer.w13_weight_scale_2 = torch.ones(2, device=device)
+    layer.w2_weight_scale_2 = torch.ones(2, device=device)
+    layer.w13_input_scale = torch.tensor([2.0, 4.0], device=device)
+    layer.w2_input_scale = torch.tensor([4.0, 8.0], device=device)
+    config = make_dummy_moe_config(num_experts=2, hidden_dim=128, intermediate_size=128)
+    before = B12xExperts(config, _quant_config("nvfp4", "nvfp4"))
+    before._refresh_quant_config(layer)
+    scales = (
+        before.a1_gscale,
+        before.a2_gscale,
+        before._unit_scale(torch.device(device), 2),
+    )
+    addresses = tuple(tensor.data_ptr() for tensor in scales)
+
+    if device == "cuda":
+        result = torch.empty_like(scales[0])
+        # Warm up the same operations before capture.
+        torch.add(scales[0], scales[1], out=result)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            torch.add(scales[0], scales[1], out=result)
+
+    layer.w13_input_scale.copy_(torch.tensor([8.0, 16.0], device=device))
+    layer.w2_input_scale.copy_(torch.tensor([16.0, 32.0], device=device))
+    after = B12xExperts(config, _quant_config("nvfp4", "nvfp4"))
+    after._refresh_quant_config(layer)
+    updated = (
+        after.a1_gscale,
+        after.a2_gscale,
+        after._unit_scale(torch.device(device), 2),
+    )
+
+    for index, (previous, current) in enumerate(zip(scales, updated, strict=True)):
+        assert previous is current
+        assert current.data_ptr() == addresses[index]
+    torch.testing.assert_close(scales[0], torch.tensor([0.125, 0.0625], device=device))
+    torch.testing.assert_close(
+        scales[1], torch.tensor([0.0625, 0.03125], device=device)
+    )
+    torch.testing.assert_close(scales[2], torch.ones(2, device=device))
+    if device == "cuda":
+        graph.replay()
+        torch.testing.assert_close(
+            result, torch.tensor([0.1875, 0.09375], device=device), atol=0, rtol=0
+        )
