@@ -11,6 +11,10 @@ from tests.conftest import AudioTestAssets
 from tests.utils import RemoteOpenAIServer
 from vllm.transformers_utils.repo_utils import hf_api
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "has no multimodal processor for Phi-4-multimodal"
+)
+
 # NOTE - the tests in this module are currently analogous to test_chat, but are
 # separated to avoid OOM killing due to module-scoped servers, since we
 # need a multimodal model for these tests.

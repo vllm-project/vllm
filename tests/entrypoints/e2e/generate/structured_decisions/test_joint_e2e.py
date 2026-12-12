@@ -16,7 +16,9 @@ CANVAS = 64
 
 pytestmark = [
     large_gpu_mark(min_gb=80),
-    pytest.mark.skip_rust_frontend("not triaged yet"),
+    pytest.mark.skip_rust_frontend(
+        "supports only the NextTokenStrategy decisions read strategy"
+    ),
 ]
 
 
