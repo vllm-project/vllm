@@ -30,6 +30,7 @@ from vllm.model_executor.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
+from vllm.model_executor.layers.utils import get_flashinfer_bf16_dispatch
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel, zip_inputs
 from vllm.platforms import current_platform
 
@@ -517,7 +518,7 @@ def build_glm52_plan(
     if dtype != torch.bfloat16:
         return None
     table = _low_latency_table()
-    if table is None:
+    if table is None or get_flashinfer_bf16_dispatch() is not None:
         return None
     if weight is None or weight.dim() != 2 or weight.dtype != torch.bfloat16:
         return None
@@ -553,7 +554,8 @@ def enable_glm52_low_latency_gemm(
     if dtype != torch.bfloat16:
         return
     table = _low_latency_table()
-    if table is None:
+    if table is None or get_flashinfer_bf16_dispatch() is not None:
+        # No table, or --linear-backend=flashinfer: keep the unified dispatch.
         return
 
     planned: set[GLM52ProjectionSpec] = set()

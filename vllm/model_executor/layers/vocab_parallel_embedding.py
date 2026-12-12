@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.layers.utils import (
     dispatch_cpu_unquantized_gemm,
     dispatch_unquantized_gemm,
+    get_flashinfer_bf16_dispatch,
     maybe_use_skinny_gemm,
 )
 from vllm.model_executor.parameter import BasevLLMParameter
@@ -44,6 +45,11 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
     """Unquantized method for embeddings."""
 
     supports_pre_processed_weights = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        # LM head GEMM under --linear-backend=flashinfer; None: default dispatch.
+        self._gemm_impl = get_flashinfer_bf16_dispatch()
 
     def create_weights(
         self,
@@ -72,7 +78,11 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         if current_platform.is_cpu():
             # The module post-load hook prepares GEMM after tied weights load.
             layer.cpu_linear = None
-        elif current_platform.is_cuda() and isinstance(layer, ParallelLMHead):
+        elif (
+            current_platform.is_cuda()
+            and isinstance(layer, ParallelLMHead)
+            and self._gemm_impl is None
+        ):
             maybe_use_skinny_gemm(layer)
 
     def apply(
@@ -87,7 +97,8 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
             return linear_batch_invariant(x, layer.weight, bias)
         if current_platform.is_cpu() and getattr(layer, "cpu_linear", None) is None:
             dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
-        return dispatch_unquantized_gemm()(layer, x, layer.weight, bias)
+        gemm = self._gemm_impl or dispatch_unquantized_gemm()
+        return gemm(layer, x, layer.weight, bias)
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         return F.embedding(input_, layer.weight)

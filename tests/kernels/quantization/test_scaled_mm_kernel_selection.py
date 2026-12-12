@@ -16,6 +16,7 @@ import torch
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
+    _POSSIBLE_FP8_KERNELS,
     _POSSIBLE_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
     AiterInt8LinearKernel,
@@ -34,6 +35,7 @@ from vllm.model_executor.kernels.linear import (
     XPUW8A16Fp8LinearKernel,
     _get_linear_backend,
     _resolve_backend_kernels,
+    choose_scaled_mm_linear_kernel,
     init_fp8_linear_kernel,
     init_int8_linear_kernel,
     register_linear_kernel,
@@ -41,7 +43,9 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
 )
 from vllm.platforms import PlatformEnum, current_platform
@@ -119,6 +123,47 @@ def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
                 init_kernel()
         else:
             assert type(init_kernel()) is HummingFp8LinearKernel
+
+
+@pytest.mark.parametrize(
+    "activation_key,weight_key",
+    [
+        (kFp8StaticTensorSym, kFp8StaticTensorSym),
+        (kFp8DynamicTokenSym, kFp8StaticChannelSym),
+    ],
+    ids=["per_tensor", "per_token_per_channel"],
+)
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_fp8_kernel_with_flashinfer_linear_backend_matches_auto(
+    platform_mock, monkeypatch, activation_key, weight_key
+):
+    """--linear-backend=flashinfer is about BF16 GEMMs: an FP8 layer gets the
+    kernel it gets with auto, including when FlashInfer's FP8 kernel cannot take
+    its scales. Only the hardware checks are replaced."""
+    platform_mock._enum = PlatformEnum.CUDA
+    for kernel in _POSSIBLE_FP8_KERNELS[PlatformEnum.CUDA]:
+        supported = MagicMock(return_value=(True, None))
+        monkeypatch.setattr(kernel, "is_supported", supported)
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=weight_key,
+        activation_quant_key=activation_key,
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        weight_shape=(128, 128),
+    )
+
+    def chosen(linear_backend: str) -> type:
+        kernel_config = KernelConfig(linear_backend=linear_backend)
+        with set_current_vllm_config(VllmConfig(kernel_config=kernel_config)):
+            return choose_scaled_mm_linear_kernel(
+                config=config,
+                possible_kernels=_POSSIBLE_FP8_KERNELS,
+                compute_capability=100,
+                quantization="fp8_w8a8",
+                activation_quant_key=activation_key,
+            )
+
+    assert chosen("flashinfer") is chosen("auto")
 
 
 def test_is_supported_is_abstract():

@@ -57,6 +57,7 @@ from vllm.model_executor.kernels.linear.nvfp4.base import (
 )
 from vllm.model_executor.kernels.linear.nvfp4.cutlass import CutlassNvFp4LinearKernel
 from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
+    FlashInferAutoNvFp4LinearKernel,
     FlashInferB12xNvFp4LinearKernel,
     FlashInferCudnnNvFp4LinearKernel,
     FlashInferCuteDslNvFp4LinearKernel,
@@ -98,6 +99,7 @@ SUPPORTING = {
     CutlassNvFp4LinearKernel,
     TorchNvFp4LinearKernel,
     FlashInferCudnnNvFp4LinearKernel,
+    FlashInferAutoNvFp4LinearKernel,
     FlashInferB12xNvFp4LinearKernel,
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
