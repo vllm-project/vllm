@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pybase64 as base64
 import pytest
+from fastapi import Request
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.engine.protocol import EngineClient
@@ -76,10 +77,12 @@ class D1Serving:
         engine.input_processor = MagicMock()
         self.requests: list[tuple[dict, object]] = []
         self.request_ids: list[str] = []
+        self.ranks: list[int | None] = []
 
         async def generate(prompt, params, request_id, **kwargs):
             self.requests.append((prompt, params))
             self.request_ids.append(request_id)
+            self.ranks.append(kwargs.get("data_parallel_rank"))
             label_ids = params.logprob_token_ids
             rows = params.prompt_logprob_token_ids
             scores, prompt_logprobs = None, None
@@ -124,7 +127,9 @@ class D1Serving:
     def logprob(token_id: int) -> float:
         return -1.0 - (token_id % 7) / 4
 
-    async def decide(self, case: dict) -> StructuredDecisionResponse:
+    async def decide(
+        self, case: dict, raw_request: Request | None = None
+    ) -> StructuredDecisionResponse:
         images = None
         if case["image"] is not None:
             data = base64.b64encode((FIXTURES / case["image"]).read_bytes())
@@ -133,7 +138,7 @@ class D1Serving:
         request = StructuredDecisionRequest(
             state=case["state"], questions=questions, images=images
         )
-        response = await self.serving.create_decision(request, None)
+        response = await self.serving.create_decision(request, raw_request)
         assert isinstance(response, StructuredDecisionResponse), response
         return response
 
@@ -288,3 +293,14 @@ async def test_packed_answers_are_read_at_their_slots(d1):
         total = sum(math.exp(x) for x in scores)
         got = list(response.answers[name]["probabilities"].values())
         assert got == pytest.approx([math.exp(x) / total for x in scores], abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_packs_keep_the_data_parallel_rank(d1):
+    case = next(c for c in SET_CASES if len(c["packs"]) > 1)
+    d1.ranks.clear()
+    raw_request = Request(
+        {"type": "http", "headers": [(b"x-data-parallel-rank", b"1")]}
+    )
+    await d1.decide(case, raw_request)
+    assert d1.ranks == [1] * len(case["packs"])

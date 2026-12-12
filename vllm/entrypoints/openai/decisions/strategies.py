@@ -998,6 +998,7 @@ class LiquidD1Strategy(LiquidStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         if self.set_size == 1:
             return await super().read(
@@ -1011,6 +1012,7 @@ class LiquidD1Strategy(LiquidStrategy):
                 cache_salt=cache_salt,
                 trace_headers=trace_headers,
                 media=media,
+                data_parallel_rank=data_parallel_rank,
             )
         read_request = self._read_request(chat_template_kwargs, cache_salt)
         image_parts = await self._image_parts((media or {}).get("image", ()))
@@ -1026,6 +1028,7 @@ class LiquidD1Strategy(LiquidStrategy):
                     lora_request=lora_request,
                     priority=priority,
                     trace_headers=trace_headers,
+                    data_parallel_rank=data_parallel_rank,
                 )
                 for k in range(0, len(questions), self.set_size)
             )
@@ -1044,6 +1047,7 @@ class LiquidD1Strategy(LiquidStrategy):
         lora_request: LoRARequest | None,
         priority: int,
         trace_headers: Mapping[str, str] | None,
+        data_parallel_rank: int | None,
     ) -> list[QuestionRead]:
         """Questions after one state in one forward pass, laid out as the
         checkpoint's `attention.pack_set` lays them out: the first question as
@@ -1115,6 +1119,7 @@ class LiquidD1Strategy(LiquidStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
         )
         result = label_read.result
         reads = []
