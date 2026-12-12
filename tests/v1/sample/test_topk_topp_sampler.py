@@ -1148,6 +1148,117 @@ class TestTritonTopkTopp:
         assert len(calls) == kernel_calls
         _assert_exact_filter(source, actual, k, None)
 
+    @pytest.mark.parametrize(
+        ("dtype", "apply_temp", "use_fp64"),
+        [
+            (torch.bfloat16, True, False),
+            (torch.bfloat16, True, True),
+            (torch.float32, False, False),
+        ],
+    )
+    def test_fused_sample_matches_reference(
+        self, dtype: torch.dtype, apply_temp: bool, use_fp64: bool
+    ):
+        """Fused temperature + top-k/top-p + Gumbel sampling matches the
+        unfused pipeline bit-for-bit across tier, histogram, radix-tie, greedy,
+        unfiltered, and all--inf rows without mutating input logits."""
+        from vllm.v1.sample.ops.topk_topp_triton import (
+            apply_top_k_top_p_triton,
+            sample_top_k_top_p_triton,
+        )
+        from vllm.v1.worker.gpu.sample.gumbel import apply_temperature, gumbel_sample
+
+        rows, vocab = 16, 32000
+        logits = (
+            torch.randn(rows, vocab, generator=self.generator, dtype=torch.float32)
+            * 2.0
+        ).to(dtype)
+        logits[8] = 1.0  # all identical -> radix tie path
+        logits[9, :5000] = 2.0  # large tie block
+        logits[10] = float("-inf")  # all -inf
+        logits[11, ::2] = float("-inf")  # half masked
+        logits[12] = (
+            torch.randn(vocab, generator=self.generator, dtype=torch.float32) * 0.01
+        ).to(dtype)  # flat top-p nucleus > 128
+
+        k = torch.tensor(
+            [
+                vocab,
+                1,
+                32,
+                50,
+                100,
+                256,
+                500,
+                2000,
+                500,
+                1500,
+                50,
+                50,
+                vocab,
+                1000,
+                vocab,
+                40,
+            ],
+            dtype=torch.int32,
+        )
+        p = torch.tensor(
+            [
+                1.0,
+                1.0,
+                0.95,
+                0.95,
+                0.9,
+                0.9,
+                0.95,
+                0.5,
+                0.95,
+                0.5,
+                0.9,
+                0.9,
+                0.95,
+                0.5,
+                0.9,
+                1.0,
+            ],
+            dtype=torch.float32,
+        )
+        temps = torch.linspace(0.5, 1.5, rows, dtype=torch.float32)
+        temps[0] = 0.0
+        temps[1] = 1.0
+        idx = torch.arange(rows, dtype=torch.int64)
+        seeds = torch.arange(100, 100 + rows, dtype=torch.int64)
+        pos = torch.arange(rows, dtype=torch.int64)
+
+        orig = logits.clone()
+        ref_logits = logits.float().clone()
+        if apply_temp:
+            apply_temperature(ref_logits, idx, temps)
+        ref_logits = apply_top_k_top_p_triton(ref_logits, k, p)
+        ref = gumbel_sample(
+            ref_logits,
+            idx,
+            temps,
+            seeds,
+            pos,
+            apply_temperature=False,
+            is_drafting=False,
+            use_fp64=use_fp64,
+        )
+        got = sample_top_k_top_p_triton(
+            logits,
+            k,
+            p,
+            idx,
+            temps,
+            seeds,
+            pos,
+            apply_temperature=apply_temp,
+            use_fp64=use_fp64,
+        )
+        assert torch.equal(logits, orig)
+        assert torch.equal(got, ref)
+
 
 def _make_logits(kind: str, batch: int, vocab: int, gen: Generator) -> torch.Tensor:
     if kind == "zipf":

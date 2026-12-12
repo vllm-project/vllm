@@ -28,6 +28,10 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request
+from vllm.v1.sample.ops.topk_topp_sampler import (
+    sample_top_k_top_p_triton,
+    triton_fused_sampler_supported,
+)
 from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
     num_committable_kv_blocks,
@@ -661,6 +665,34 @@ def warmup_kernels(
     )
     if acceptance_estimator is not None:
         acceptance_estimator.warmup()
+    sampler = getattr(model_runner, "sampler", None)
+    if (
+        sampler is not None
+        and not model_runner.is_pooling_model
+        and model_runner.is_last_pp_rank
+    ):
+        # Warm up the fused Triton top-k/top-p + Gumbel variants:
+        # for_sampler_warmup() enables logits processors and only exercises FP32.
+        vocab_size = sampler.sampling_states.vocab_size
+        device = model_runner.device
+        idx = torch.zeros(1, dtype=torch.int64, device=device)
+        k = torch.tensor([min(50, vocab_size)], dtype=torch.int32, device=device)
+        p = torch.tensor([0.95], dtype=torch.float32, device=device)
+        for dtype in dict.fromkeys((model_runner.dtype, torch.float32)):
+            dummy = torch.zeros((1, vocab_size), dtype=dtype, device=device)
+            if triton_fused_sampler_supported(dummy):
+                sample_top_k_top_p_triton(
+                    dummy,
+                    k,
+                    p,
+                    idx,
+                    sampler.sampling_states.temperature.gpu,
+                    sampler.sampling_states.seeds.gpu,
+                    idx,
+                    apply_temperature=dtype != torch.float32,
+                    use_fp64=sampler.use_fp64_gumbel,
+                )
+        torch.accelerator.synchronize()
 
 
 def _warmup_kernels(
