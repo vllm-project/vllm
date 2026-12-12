@@ -310,6 +310,7 @@ class OvisProcessor(ProcessorMixin):
         covering_threshold,
         do_convert_rgb,
         return_tensors,
+        **kwargs,
     ):
         def _preprocess(img: PIL.Image.Image, side):
             # first resize and preprocess
@@ -324,13 +325,19 @@ class OvisProcessor(ProcessorMixin):
                 new_width = int(w / h * new_height)
             new_size = dict(height=new_height, width=new_width)
             pixel_values = self.image_processor.preprocess(
-                img, size=new_size, return_tensors=return_tensors
+                img, size=new_size, return_tensors=return_tensors, **kwargs
             )["pixel_values"]
 
             # then pad to square
             square_values = torch.zeros(
                 [1, 3, side, side], dtype=pixel_values.dtype, device=pixel_values.device
             )
+            if not pixel_values.is_floating_point():
+                # Normalized on device: the mean color maps to ~0 like CPU padding.
+                mean = self.image_processor.image_mean
+                square_values[:] = torch.tensor([round(m * 255) for m in mean]).view(
+                    1, 3, 1, 1
+                )
             new_height, new_width = pixel_values.shape[2:]
             if new_height == new_width:
                 square_values[:, :, :, :] = pixel_values
