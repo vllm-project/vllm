@@ -72,6 +72,79 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         return pack_index, rank_in_pack
 
     @classmethod
+    def spread_replicas(
+        cls,
+        pack_index: np.ndarray,
+        rank_in_pack: np.ndarray,
+        weight: np.ndarray,
+        labels: np.ndarray,
+        num_packs: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Move replicas of one logical expert that share a pack to other packs.
+
+        `balanced_packing` only looks at weights, so it can put two replicas of
+        the same expert on one GPU (see deepseek-ai/EPLB#22). That GPU then
+        takes a double share of the expert's tokens, so the expert's per-step
+        load spikes land on fewer GPUs. Each such replica is swapped with an
+        item of another expert on another pack when the swap keeps both
+        experts on distinct packs and does not raise the maximum pack load.
+        Rows without co-located replicas are returned unchanged.
+
+        Args:
+            pack_index: [X, n], the pack index of each item
+            rank_in_pack: [X, n], the rank of the item in the pack
+            weight: [X, n], the weight of each item
+            labels: [X, n], the logical expert of each item
+            num_packs: number of packs
+
+        Returns:
+            pack_index: [X, n], the pack index of each item
+            rank_in_pack: [X, n], the rank of the item in the pack
+
+        """
+        pack_index = pack_index.copy()
+        rank_in_pack = rank_in_pack.copy()
+        num_labels = int(labels.max()) + 1
+        for row in range(pack_index.shape[0]):
+            packs, ranks = pack_index[row], rank_in_pack[row]
+            item_labels, item_weights = labels[row], weight[row]
+            # holds[p, e]: number of replicas of expert e in pack p
+            holds = np.zeros((num_packs, num_labels), dtype=np.int64)
+            np.add.at(holds, (packs, item_labels), 1)
+            if holds.max() <= 1:
+                continue
+            pack_weights = np.bincount(packs, item_weights, minlength=num_packs)
+            max_weight = pack_weights.max()
+            for item in np.argsort(-item_weights, kind="stable"):
+                pack, label = packs[item], item_labels[item]
+                if holds[pack, label] <= 1:
+                    continue
+                delta = item_weights - item_weights[item]
+                # Swap partners: on another pack, their expert is not in this
+                # pack, this expert is not in their pack, and neither pack
+                # ends up above the current maximum pack weight.
+                ok = (
+                    (holds[pack, item_labels] == 0)
+                    & (holds[packs, label] == 0)
+                    & (pack_weights[pack] + delta <= max_weight)
+                    & (pack_weights[packs] - delta <= max_weight)
+                )
+                if not ok.any():
+                    continue
+                candidates = np.flatnonzero(ok)
+                other = int(candidates[np.argmin(np.abs(delta[candidates]))])
+                other_pack, other_label = packs[other], item_labels[other]
+                pack_weights[pack] += delta[other]
+                pack_weights[other_pack] -= delta[other]
+                holds[pack, label] -= 1
+                holds[pack, other_label] += 1
+                holds[other_pack, other_label] -= 1
+                holds[other_pack, label] += 1
+                packs[item], packs[other] = other_pack, pack
+                ranks[item], ranks[other] = ranks[other], ranks[item]
+        return pack_index, rank_in_pack
+
+    @classmethod
     def replicate_experts(
         cls, weight: np.ndarray, num_phy: int
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -168,6 +241,9 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         tokens_per_phy = np.take_along_axis(tokens_per_mlog / mlogcnt, phy2mlog, axis=1)
         pack_index, rank_in_pack = cls.balanced_packing(
             tokens_per_phy, num_gpus // num_nodes
+        )
+        pack_index, rank_in_pack = cls.spread_replicas(
+            pack_index, rank_in_pack, tokens_per_phy, phy2mlog, num_gpus // num_nodes
         )
         phy2pphy = pack_index * phy_experts_per_gpu + rank_in_pack
         pphy2phy = inverse(phy2pphy)
