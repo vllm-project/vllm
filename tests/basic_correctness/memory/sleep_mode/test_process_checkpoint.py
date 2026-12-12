@@ -25,13 +25,13 @@ def _graph_identity(worker):
         replay = torch.cuda.CUDAGraph.replay
         capture = torch.cuda.CUDAGraph.capture_begin
 
-        def counted_replay(graph):
+        def counted_replay(self: torch.cuda.CUDAGraph) -> None:
             worker._checkpoint_test_replays += 1
-            return replay(graph)
+            replay(self)
 
-        def counted_capture(graph, *args, **kwargs):
+        def counted_capture(self: torch.cuda.CUDAGraph, *args, **kwargs) -> None:
             worker._checkpoint_test_captures += 1
-            return capture(graph, *args, **kwargs)
+            capture(self, *args, **kwargs)
 
         torch.cuda.CUDAGraph.replay = counted_replay
         torch.cuda.CUDAGraph.capture_begin = counted_capture
@@ -43,6 +43,28 @@ def _graph_identity(worker):
         "replays": worker._checkpoint_test_replays,
         "captures": worker._checkpoint_test_captures,
     }
+
+
+def _make_checkpoint_llm(tp):
+    return LLM(
+        os.environ.get("VLLM_TEST_MODEL", "Qwen/Qwen3-0.6B"),
+        dtype="bfloat16",
+        tensor_parallel_size=tp,
+        distributed_executor_backend=(
+            "vllm.v1.executor.cuda_checkpoint_executor.CUDACheckpointExecutor"
+        ),
+        disable_custom_all_reduce=tp > 1,
+        enable_nccl_comm_suspend=tp > 1,
+        enable_sleep_mode=True,
+        enable_prefix_caching=False,
+        kv_cache_memory_bytes=1024**3,
+        max_model_len=256,
+        max_num_seqs=4,
+        compilation_config={
+            "cudagraph_capture_sizes": [1, 2, 4],
+            "pass_config": {"fuse_allreduce_rms": False},
+        },
+    )
 
 
 @pytest.mark.skipif(
@@ -74,25 +96,7 @@ def test_process_checkpoint_preserves_outputs_and_graphs(tp, transport, monkeypa
     }
     for key, value in config.items():
         monkeypatch.setenv(key, value)
-    llm = LLM(
-        os.environ.get("VLLM_TEST_MODEL", "Qwen/Qwen3-0.6B"),
-        dtype="bfloat16",
-        tensor_parallel_size=tp,
-        distributed_executor_backend=(
-            "vllm.v1.executor.cuda_checkpoint_executor.CUDACheckpointExecutor"
-        ),
-        disable_custom_all_reduce=tp > 1,
-        enable_nccl_comm_suspend=tp > 1,
-        enable_sleep_mode=True,
-        enable_prefix_caching=False,
-        kv_cache_memory_bytes=1024**3,
-        max_model_len=256,
-        max_num_seqs=4,
-        compilation_config={
-            "cudagraph_capture_sizes": [1, 2, 4],
-            "pass_config": {"fuse_allreduce_rms": False},
-        },
-    )
+    llm = _make_checkpoint_llm(tp)
     try:
         params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True)
 
@@ -128,5 +132,40 @@ def test_process_checkpoint_preserves_outputs_and_graphs(tp, transport, monkeypa
                 assert current["captures"] == 0
             graphs = after
         llm.sleep(level=1)
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+
+
+@pytest.mark.skipif(
+    os.environ.get("VLLM_TEST_CUDA_PROCESS_CHECKPOINT") != "1",
+    reason="requires exclusive GPUs and a checkpoint-capable NVIDIA driver",
+)
+def test_process_checkpoint_defers_abort_cleanup_until_wake(monkeypatch):
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    llm = _make_checkpoint_llm(tp=1)
+    try:
+        prompt = "The capital of France is"
+        params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True)
+
+        def generate():
+            return (
+                llm.generate([prompt], params, use_tqdm=False)[0].outputs[0].token_ids
+            )
+
+        reference = generate()
+        request_id = llm.enqueue(
+            [prompt],
+            SamplingParams(temperature=0, max_tokens=128, ignore_eos=True),
+            use_tqdm=False,
+        )[0]
+        # Schedule the request so its abort requires worker-state cleanup.
+        llm.llm_engine.step()
+        llm.sleep(level=1, mode="keep")
+        llm.llm_engine.abort_request([request_id], internal=True)
+        # Drive the zero-token cleanup while workers are still checkpointed.
+        llm.llm_engine.step()
+        assert llm.wake_up()
+        assert generate() == reference
     finally:
         llm.llm_engine.engine_core.shutdown()
