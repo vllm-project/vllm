@@ -1598,6 +1598,7 @@ steps:
   - vllm/config/model.py
   - vllm/model_executor
   - vllm/models/deepseek_v32
+  - vllm/models/nemotron_h
   - vllm/preload/
   - vllm/models/nemotron_h
   - tests/model_executor
