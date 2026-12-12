@@ -67,13 +67,15 @@ class HummingLinearKernel(MPLinearKernel):
         convert_linear_layer_to_humming_standard(layer=layer, name_map=name_map)
         input_quant_config = getattr(layer, "_humming_input_quant_config", None)
         input_schema = None
-        if (act_key := _ACT_QUANT_KEYS.get(self.config.act_type)) is not None:
+        act_key = _ACT_QUANT_KEYS.get(self.config.act_type)
+        if input_quant_config is None and act_key is not None:
             input_schema = quant_key_to_input_schema(act_key)
         self.layer_config = prepare_humming_linear_layer_config(
             layer,
             quant_config,
             input_quant_config=input_quant_config,
             input_schema=input_schema,
+            allow_groupwise_fallback=input_quant_config is None,
         )
         self.compute_config = get_humming_linear_compute_config()
         self.locks = create_humming_locks(layer.weight.device)

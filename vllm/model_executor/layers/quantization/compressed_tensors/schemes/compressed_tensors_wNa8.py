@@ -8,6 +8,7 @@ quantization. Supports both symmetric and asymmetric weight quantization.
 Static, per-tensor, and asymmetric activation quantization are not supported.
 """
 
+import dataclasses
 import math
 from collections.abc import Callable
 from fractions import Fraction
@@ -18,8 +19,10 @@ from compressed_tensors.quantization import (
     QuantizationStrategy,
 )
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
+    HummingLinearKernel,
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
 )
@@ -33,6 +36,10 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     marlin_repeat_scales_on_all_ranks,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    check_activation_quant_fallback,
+    kInt8DynamicTokenSym,
+)
 from vllm.model_executor.parameter import (
     BasevLLMParameter,
     ChannelQuantScaleParameter,
@@ -40,6 +47,7 @@ from vllm.model_executor.parameter import (
     PackedColumnParameter,
     PackedvLLMParameter,
 )
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -65,6 +73,16 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
         self.group_size = -1 if group_size is None else group_size
         self.symmetric = symmetric
         self.input_quant = input_quant
+        # On CUDA only Humming accepts int8 act_type; others run WNA16. Hopper
+        # prefills faster as WNA16 on Machete, so it keeps that unless strict.
+        self.int8_act = (
+            input_quant is not None
+            and current_platform.is_cuda()
+            and (
+                envs.VLLM_STRICT_QUANT_SCHEME
+                or not current_platform.is_device_capability(90)
+            )
+        )
         self.layer_name = layer_name
         self.quant_format = quant_format
 
@@ -155,12 +173,30 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
                 output_size_per_partition,
             ),
             weight_type=self.quant_type,
-            act_type=params_dtype,
+            act_type=torch.int8 if self.int8_act else params_dtype,
             group_size=self.group_size,
             zero_points=not self.symmetric,
         )
 
-        kernel_type = choose_mp_linear_kernel(mp_config)
+        try:
+            kernel_type = choose_mp_linear_kernel(mp_config)
+        except ValueError:
+            if not self.int8_act:
+                raise
+            mp_config = dataclasses.replace(mp_config, act_type=params_dtype)
+            kernel_type = choose_mp_linear_kernel(mp_config)
+        # Humming reads the declared input config itself and warns on its fallbacks.
+        fell_back = (
+            self.input_quant is not None
+            and mp_config.act_type != torch.int8
+            and not issubclass(kernel_type, HummingLinearKernel)
+        )
+        if fell_back and (
+            reason := check_activation_quant_fallback(
+                kernel_type.__name__, kInt8DynamicTokenSym, None
+            )
+        ):
+            raise ValueError(reason)
         if kernel_type.__name__ not in self._kernel_backends_being_used:
             logger.debug("Using %s for CompressedTensorsWNA8Int", kernel_type.__name__)
             self._kernel_backends_being_used.add(kernel_type.__name__)

@@ -24,6 +24,7 @@ from vllm.config.kernel import KernelConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels.linear import (
     Fp8BlockLinearKernel,
+    HummingLinearKernel,
     TorchW8A16Fp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8 import (
@@ -326,6 +327,44 @@ def test_compressed_tensors_wNa16(vllm_runner, wNa16_args):
 
         output = llm.generate_greedy("Hello my name is", max_tokens=4)
         assert output
+
+
+def _add_int8_activations(hf_config):
+    # vLLM also calls this on a bare config to probe the model type.
+    quant_config = getattr(hf_config, "quantization_config", {})
+    for group in quant_config.get("config_groups", {}).values():
+        group["input_activations"] = dict(
+            num_bits=8, type="int", strategy="token", symmetric=True, dynamic=True
+        )
+    return hf_config
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_humming(),
+    reason="Requires CUDA and humming",
+)
+@pytest.mark.parametrize("backend", ["auto", "marlin"])
+def test_compressed_tensors_wNa8_int(vllm_runner, backend):
+    with vllm_runner(
+        "nm-testing/tinyllama-oneshot-w4a16-group128-v2",
+        enforce_eager=True,
+        hf_overrides=_add_int8_activations,
+        kernel_config=KernelConfig(linear_backend=backend),
+    ) as llm:
+
+        def check_model(model):
+            kernel = model.model.layers[0].mlp.down_proj.scheme.kernel
+            # Marlin, and Hopper's default Machete, fall back to WNA16.
+            if backend == "marlin" or current_platform.is_device_capability(90):
+                assert kernel.config.act_type != torch.int8
+                return
+            assert isinstance(kernel, HummingLinearKernel)
+            # Humming falls back from int8 activations on SM100-SM119.
+            if not 100 <= current_platform.get_device_capability().to_int() < 120:
+                assert str(kernel.layer_config.a_dtype) == "int8"
+
+        llm.apply_model(check_model)
+        assert llm.generate_greedy("Hello my name is", max_tokens=4)
 
 
 def test_compressed_tensors_fp8(monkeypatch, dist_init, workspace_init):
