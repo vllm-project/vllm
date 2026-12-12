@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class MMMeta:
     mm_hash: str
     num_token: int
@@ -70,7 +70,7 @@ class ECExampleConnector(ECConnectorBase):
         """Start loading the cache from the connector into vLLM's encoder cache.
 
         This method loads the encoder cache based on metadata provided by the scheduler.
-        It is called before `_gather_mm_embeddings` for the EC Connector. For EC,
+        It is called before `gather_mm_embeddings` for the EC Connector. For EC,
         the `encoder_cache` and `mm_hash` are stored in `kwargs`.
 
         Args:
@@ -134,16 +134,8 @@ class ECExampleConnector(ECConnectorBase):
         self,
         identifier: str,
     ) -> bool:
-        """Check if cache exist externally for the media.
-
-        Args:
-            identifier (str): the identifier of the media.
-
-        Returns:
-            Bool indicate that media exists in cache or not
-
-        """
-        return self._found_match_for_mm_data(identifier)
+        """Return whether this connector can load the item from shared storage."""
+        return self.is_consumer and self._found_match_for_mm_data(identifier)
 
     def update_state_after_alloc(
         self,
@@ -152,11 +144,13 @@ class ECExampleConnector(ECConnectorBase):
     ) -> None:
         """Update ECConnector state after encoder cache allocation."""
         mm_hash = request.mm_features[index].identifier
-        # Only load cache if it is consumer and cache exists
-        if not self.is_consumer or not self.has_cache_item(mm_hash):
+        if not self.has_cache_item(mm_hash):
             return
         num_encoder_token = request.get_num_encoder_embeds(index)
         self._mm_datas_need_loads[mm_hash] = num_encoder_token
+
+    def cancel_pending_load(self, identifier: str) -> bool:
+        return self._mm_datas_need_loads.pop(identifier, None) is not None
 
     def build_connector_meta(
         self,
@@ -202,7 +196,7 @@ class ECExampleConnector(ECConnectorBase):
 
     def _found_match_for_mm_data(self, mm_hash) -> bool:
         """Check if the cache is hit for the request."""
-        filename = self._generate_filename_debug(mm_hash)
+        filename = self._generate_filename_debug(mm_hash, create_folder=False)
         return os.path.exists(filename)
 
     def _generate_foldername_debug(
@@ -219,11 +213,13 @@ class ECExampleConnector(ECConnectorBase):
             os.makedirs(foldername, exist_ok=True)
         return foldername
 
-    def _generate_filename_debug(self, mm_hash: str) -> str:
+    def _generate_filename_debug(
+        self,
+        mm_hash: str,
+        create_folder: bool = True,
+    ) -> str:
         """Return the full path of the safetensors file for this mm_hash.
-        Ensures the parent directory exists because
-        `_generate_foldername_debug` is called with its default
-        (`create_folder=True`).
+        If `create_folder` is True (default) the parent directory is created.
         """
-        foldername = self._generate_foldername_debug(mm_hash)  # <- folder auto-created
+        foldername = self._generate_foldername_debug(mm_hash, create_folder)
         return os.path.join(foldername, "encoder_cache.safetensors")

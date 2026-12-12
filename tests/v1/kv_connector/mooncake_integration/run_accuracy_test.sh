@@ -29,12 +29,12 @@ fi
 # or layout env vars are needed.
 
 # Comma-separated whitelist restricting RDMA topology discovery to named HCAs.
-# This default is specific to the b200-k8s CI pool: those nodes expose four
-# InfiniBand HCAs that have no network device next to a single RoCE port
-# (mlx5_12). With all five visible the two sides can settle on different link
-# layers, and the QP handshake then fails to reach RTR. Set to a different NIC
-# on other hardware, or to the empty string to discover every device.
-MOONCAKE_DEVICE_NAME=${MOONCAKE_DEVICE_NAME-mlx5_12}
+# This default is specific to the b200-k8s CI pool. Its pods run without host
+# networking, so the node's RoCE port (mlx5_12) has no network device inside
+# the pod and its QPs cannot reach RTR. Pin the InfiniBand HCA mlx5_0, the one
+# CI also gives NCCL and UCX. Set to a different NIC on other hardware, or to
+# the empty string to discover every device.
+MOONCAKE_DEVICE_NAME=${MOONCAKE_DEVICE_NAME-mlx5_0}
 kv_config() {
   printf '{"kv_connector":"MooncakeConnector","kv_role":"%s",' "$1"
   printf '"kv_connector_extra_config":{"device_name":"%s"}}' "${MOONCAKE_DEVICE_NAME}"
@@ -59,12 +59,18 @@ GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.2}
 BLOCK_SIZE=${BLOCK_SIZE:-128}
 # Comma-separated extra args for vllm serve (e.g. --max-model-len,2048)
 VLLM_SERVE_EXTRA_ARGS=${VLLM_SERVE_EXTRA_ARGS:-}
+# Set to 1 to put every instance to sleep and wake it up before the eval.
+SLEEP_WAKE=${SLEEP_WAKE:-0}
+if [[ "$SLEEP_WAKE" == "1" ]]; then
+  export VLLM_SERVER_DEV_MODE=1
+  VLLM_SERVE_EXTRA_ARGS="${VLLM_SERVE_EXTRA_ARGS:+${VLLM_SERVE_EXTRA_ARGS},}--enable-sleep-mode"
+fi
 
 # Resolve the repository root from the script location instead of `.git`.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 
-SMI_BIN=$(which nvidia-smi || which rocm-smi || echo "")
+SMI_BIN=$(command -v nvidia-smi || command -v rocm-smi || command -v amd-smi || echo "")
 
 # Trap the SIGINT signal (triggered by Ctrl+C)
 trap 'kill $(jobs -pr)' SIGINT SIGTERM EXIT
@@ -100,16 +106,15 @@ cleanup_instances() {
 }
 
 get_num_gpus() {
-  if [[ "$SMI_BIN" == *"nvidia"* ]]; then
-    $SMI_BIN --query-gpu=name --format=csv,noheader | wc -l
-  elif [[ "$SMI_BIN" == *"rocm"* ]]; then
-    $SMI_BIN -l | grep -c GPU
-  else
+  case "$(basename "$SMI_BIN")" in
+    nvidia-smi) $SMI_BIN --query-gpu=name --format=csv,noheader | wc -l ;;
+    rocm-smi)   $SMI_BIN -l | grep -c GPU ;;
+    amd-smi)    $SMI_BIN list | grep -c "^GPU" ;;
     # works for non-cuda platforms,
     # assuming at least 1 device and
     # let system to decide which card to use
-    echo "1"
-  fi
+    *)          echo 1 ;;
+  esac
 }
 
 # Function to run tests for a specific model
@@ -226,9 +231,17 @@ run_tests_for_model() {
   # Wait for the proxy to start
   sleep 5
 
+  SLEEP_WAKE_URLS=""
+  if [[ "$SLEEP_WAKE" == "1" ]]; then
+    for PORT in "${PREFILL_PORTS[@]}" "${DECODE_PORTS[@]}"; do
+      SLEEP_WAKE_URLS="${SLEEP_WAKE_URLS:+${SLEEP_WAKE_URLS},}http://localhost:${PORT}"
+    done
+  fi
+
   # Run lm eval for this model
   echo "Running tests for $model_name"
-  TEST_MODEL=$model_name PROXY_PORT=$PROXY_PORT python3 -m pytest -s -x \
+  TEST_MODEL=$model_name PROXY_PORT=$PROXY_PORT SLEEP_WAKE_URLS=$SLEEP_WAKE_URLS \
+    python3 -m pytest -s -x \
     "${GIT_ROOT}/tests/v1/kv_connector/mooncake_integration/test_accuracy.py"
 
   # Clean up before running next model

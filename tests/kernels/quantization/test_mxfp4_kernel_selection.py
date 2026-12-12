@@ -15,17 +15,21 @@ from vllm.model_executor.kernels.linear import (
     AiterMxfp4LinearKernel,
     EmulationMxfp4LinearKernel,
     FlashInferMxFp4LinearKernel,
+    HummingMxFp4LinearKernel,
     MarlinMxFp4LinearKernel,
     MxFp4LinearKernel,
     MxFp4LinearLayerConfig,
+    Rdna3W4A8MxFp4LinearKernel,
     XPUMxFp4LinearKernel,
     init_mxfp4_linear_kernel,
     register_linear_kernel,
 )
+from vllm.model_executor.layers.quantization.utils import quant_utils
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
     quant_dequant_mxfp4,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kInt8Dynamic32Sym,
     kMxfp4Dynamic,
     kMxfp6E2M3Dynamic,
     kMxfp6E3M2Dynamic,
@@ -94,25 +98,31 @@ def test_true_w4a4_kernels_reject_explicit_non_mxfp4_activation(kernel_cls):
 
 @pytest.mark.parametrize("kernel_cls", _WEIGHT_ONLY_KERNELS)
 @pytest.mark.parametrize("activation_quant_key", [None, kMxfp4Dynamic])
+@patch("vllm.model_executor.kernels.linear.current_platform")
 def test_weight_only_kernels_accept_unquantized_or_mxfp4_activation(
-    kernel_cls, activation_quant_key
+    platform_mock, kernel_cls, activation_quant_key
 ):
-    """Marlin/Humming never quantize activations, so an unset activation key,
-    or one that already describes MXFP4-shaped data, is tolerated. When an
-    activation key is explicitly set, a warning must be logged noting that it
-    is ignored, since these kernels are weight-only (A16)."""
-    config = MxFp4LinearLayerConfig(activation_quant_key=activation_quant_key)
-    with patch(f"{kernel_cls.__module__}.logger.warning_once") as warning_once:
-        can_implement, reason = kernel_cls.can_implement(config)
-    assert can_implement, reason
+    """Marlin never quantizes activations, so an unset activation key, or one
+    that already describes MXFP4-shaped data, is tolerated. When an
+    activation key is explicitly set, selection must warn that the kernel runs
+    it unquantized, since these kernels are weight-only (A16)."""
+    platform_mock._enum = PlatformEnum.CUDA
+    with (
+        patch.dict(
+            "vllm.model_executor.kernels.linear._POSSIBLE_MXFP4_KERNELS",
+            {PlatformEnum.CUDA: [kernel_cls]},
+        ),
+        patch.object(kernel_cls, "is_supported", return_value=(True, None)),
+        patch(f"{quant_utils.__name__}.logger.warning_once") as warning_once,
+    ):
+        kernel = init_mxfp4_linear_kernel(activation_quant_key=activation_quant_key)
+    assert isinstance(kernel, kernel_cls)
 
     if activation_quant_key is None:
         warning_once.assert_not_called()
     else:
         warning_once.assert_called_once()
-        message = warning_once.call_args.args[0]
-        assert "the requested activation quantization" in message
-        assert "is ignored" in message
+        assert "activations as unquantized" in warning_once.call_args.args[1]
 
 
 @pytest.mark.parametrize("kernel_cls", _WEIGHT_ONLY_KERNELS)
@@ -250,6 +260,77 @@ def test_aiter_kernel_is_supported_requires_native_mx_support():
         is_supported, reason = AiterMxfp4LinearKernel.is_supported()
     assert not is_supported
     assert reason
+
+
+@pytest.mark.parametrize("linear_backend", ["auto", "marlin"])
+def test_batch_invariance_selects_batch_invariant_kernel(monkeypatch, linear_backend):
+    """Marlin (the default without FlashInfer or an SM90 device) tiles by row
+    count, so VLLM_BATCH_INVARIANT must not select it, even when requested."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    with (
+        patch("vllm.model_executor.kernels.linear.current_platform") as platform,
+        patch(
+            "vllm.model_executor.kernels.linear._get_linear_backend",
+            return_value=linear_backend,
+        ),
+        # Otherwise an SM90 host ranks Humming first without the filter.
+        patch(
+            "vllm.model_executor.layers.quantization.utils.humming.priority."
+            "prefers_humming",
+            return_value=False,
+        ),
+        patch.object(
+            FlashInferMxFp4LinearKernel, "is_supported", return_value=(False, "")
+        ),
+        patch.object(
+            MarlinMxFp4LinearKernel, "is_supported", return_value=(True, None)
+        ),
+        patch.object(
+            HummingMxFp4LinearKernel, "is_supported", return_value=(True, None)
+        ),
+        # The real ones import the Humming library, which may not be installed.
+        patch.object(
+            HummingMxFp4LinearKernel, "_supports_quant_scheme", return_value=True
+        ),
+        patch.object(
+            HummingMxFp4LinearKernel, "can_implement", return_value=(True, None)
+        ),
+        patch.object(
+            HummingMxFp4LinearKernel,
+            "executed_activation_key",
+            return_value=kMxfp4Dynamic,
+        ),
+    ):
+        platform._enum = PlatformEnum.CUDA
+        kernel = init_mxfp4_linear_kernel(activation_quant_key=kMxfp4Dynamic)
+
+    assert type(kernel) is HummingMxFp4LinearKernel
+
+
+def test_batch_invariance_on_rocm_skips_rdna3_w4a8(monkeypatch):
+    """The RDNA3 W4A8 kernel switches GEMMs at M = 8, so VLLM_BATCH_INVARIANT
+    must not select it. AITER stays on its batch-invariant path."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    with (
+        patch("vllm.model_executor.kernels.linear.current_platform") as platform,
+        patch(
+            "vllm.model_executor.kernels.linear._get_linear_backend",
+            return_value="auto",
+        ),
+        patch.object(
+            Rdna3W4A8MxFp4LinearKernel, "is_supported", return_value=(True, None)
+        ),
+        patch.object(
+            Rdna3W4A8MxFp4LinearKernel, "can_implement", return_value=(True, None)
+        ),
+        patch.object(AiterMxfp4LinearKernel, "is_supported", return_value=(True, None)),
+    ):
+        platform._enum = PlatformEnum.ROCM
+        kernel = init_mxfp4_linear_kernel(activation_quant_key=kMxfp4Dynamic)
+        assert type(kernel) is AiterMxfp4LinearKernel
+
+        with pytest.raises(ValueError, match="Failed to find a kernel"):
+            init_mxfp4_linear_kernel(activation_quant_key=kInt8Dynamic32Sym)
 
 
 class OOTMxFp4LinearKernel(MxFp4LinearKernel):

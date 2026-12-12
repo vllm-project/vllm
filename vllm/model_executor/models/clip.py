@@ -21,6 +21,7 @@ from vllm.inputs import MultiModalDataDict, MultiModalInput
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -124,10 +125,10 @@ def dual_encoder_has_text_tokens(
 ) -> bool:
     """Whether a dual-encoder pooling batch still contains text tokens.
 
-    ``embed_input_ids`` used to treat "the batch has any image embeddings" as
+    `embed_input_ids` used to treat "the batch has any image embeddings" as
     "the whole batch is vision-only". Mixed image+text batches then skipped
     the text encoder, so completion-style text embeddings collapsed (issue
-    #53091). Honor the per-token ``is_multimodal`` mask instead.
+    #53091). Honor the per-token `is_multimodal` mask instead.
     """
     if not has_mm_embeddings or is_multimodal is None:
         return not has_mm_embeddings
@@ -141,7 +142,7 @@ def merge_dual_encoder_text_and_vision(
 ) -> torch.Tensor:
     """Restore vision embeddings on multimodal tokens after the text encoder.
 
-    The model runner builds ``is_multimodal`` on CPU; text and vision features
+    The model runner builds `is_multimodal` on CPU; text and vision features
     are on the compute device.
     """
     if is_multimodal is None or not bool(is_multimodal.any().item()):
@@ -777,6 +778,7 @@ class CLIPVisionModel(nn.Module):
 )
 class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
     is_pooling_model = True
+    supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = WeightsMapper(orig_to_new_substr={".position_ids": None})
 
@@ -818,6 +820,9 @@ class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
             )
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             self.vision_model = CLIPVisionTransformer(
                 vision_config,
                 quant_config=quant_config,
@@ -891,7 +896,7 @@ class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
         )
 
     def _process_image_inputs(self, inputs: CLIPImagePixelInputs) -> torch.Tensor:
-        pixel_values = inputs["data"]
+        pixel_values = self.input_norm(inputs["data"], self.vision_model.dtype)
 
         return self.get_image_features(pixel_values)
 

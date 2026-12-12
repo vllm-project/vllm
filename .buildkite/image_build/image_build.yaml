@@ -101,7 +101,7 @@ steps:
     depends_on: []
     optional: true
     commands:
-    - .buildkite/image_build/image_build_cpu_arm64.sh $REGISTRY $REPO $BUILDKITE_COMMIT
+    - .buildkite/image_build/image_build_cpu.sh $REGISTRY $REPO $BUILDKITE_COMMIT arm64
     env:
       DOCKER_BUILDKIT: "1"
     retry:
@@ -116,10 +116,12 @@ steps:
     depends_on: []
     source_file_dependencies:
       - ".buildkite/image_build/image_build.yaml"
-      - ".buildkite/image_build/image_build_arm64.sh"
+      - ".buildkite/image_build/image_build.sh"
+      - ".buildkite/image_build/arm64.hcl"
       - "docker/Dockerfile"
+      - "docker/docker-bake.hcl"
     commands:
-    - .buildkite/image_build/image_build_arm64.sh $REGISTRY $REPO $BUILDKITE_COMMIT
+    - .buildkite/image_build/image_build.sh $REGISTRY $REPO $BUILDKITE_COMMIT $BRANCH $IMAGE_TAG-arm64
     env:
       DOCKER_BUILDKIT: "1"
     retry:

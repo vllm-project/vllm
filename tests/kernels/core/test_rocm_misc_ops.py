@@ -18,9 +18,9 @@ These tests catch ROCm-specific regressions early:
    gate their respective features (e.g., shuffle KV cache, skinny GEMM).
 
 Related coverage:
-- AITER kernel numerics: ``tests/kernels/core/test_rocm_aiter_ops.py``
-- Attention backend selection: ``tests/v1/attention/test_rocm_attention_backends_selection.py``
-- GEMM dispatch: ``tests/model_executor/layers/test_rocm_unquantized_gemm.py``
+- AITER kernel numerics: `tests/kernels/core/test_rocm_aiter_ops.py`
+- Attention backend selection: `tests/v1/attention/test_rocm_attention_backends_selection.py`
+- GEMM dispatch: `tests/model_executor/layers/test_rocm_unquantized_gemm.py`
 """  # noqa: E501
 
 import importlib
@@ -209,15 +209,15 @@ def test_shuffle_kv_cache_env_propagates_to_rocm_aiter_ops(enabled, monkeypatch)
 def test_skinny_gemm_env_controls_rocm_fp8_scaled_mm_support(enabled, monkeypatch):
     """VLLM_ROCM_USE_SKINNY_GEMM gates ROCm FP8 scaled-mm kernel eligibility."""
     import vllm.envs as envs
-    from vllm.model_executor.kernels.linear.scaled_mm.rocm import (
-        ROCmFP8ScaledMMLinearKernel,
+    from vllm.model_executor.kernels.linear.fp8.rocm import (
+        ROCmFp8LinearKernel,
     )
 
     monkeypatch.setenv("VLLM_ROCM_USE_SKINNY_GEMM", "1" if enabled else "0")
     importlib.reload(envs)
     monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: True)
 
-    supported, reason = ROCmFP8ScaledMMLinearKernel.is_supported()
+    supported, reason = ROCmFp8LinearKernel.is_supported()
 
     assert supported is enabled
     if enabled:

@@ -22,7 +22,7 @@ export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export PATH="$CARGO_HOME/bin:$PATH"
 
 CARGO_BINSTALL_VERSION="${CARGO_BINSTALL_VERSION:-1.20.1}"
-UV_VERSION="${UV_VERSION:-0.11.28}"
+UV_VERSION="${UV_VERSION:-0.13.4}"
 UV_SCRIPT_PYTHON_VERSION="${UV_SCRIPT_PYTHON_VERSION:-3.12}"
 
 CARGO_SORT_VERSION_REQ="${CARGO_SORT_VERSION_REQ:-2}"
@@ -122,6 +122,10 @@ run_tests() {
   install_cargo_nextest
 
   log_section "Running cargo nextest"
+  # `grammar_replay` installs its uv script environment during the test run. On
+  # the EBS root volume, just after the build, that install alone takes ~80s;
+  # on the tmpfs /tmp it takes seconds.
+  export UV_CACHE_DIR=/tmp/uv-cache
   cargo nextest run \
     --manifest-path rust/Cargo.toml \
     --workspace \

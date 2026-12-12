@@ -4,7 +4,7 @@ vLLM provides first-class support for generative models, which covers most of LL
 
 In vLLM, generative models implement the [VllmModelForTextGeneration][vllm.model_executor.models.VllmModelForTextGeneration] interface.
 Based on the final hidden states of the input, these models output log probabilities of the tokens to generate,
-which are then passed through [Sampler][vllm.v1.sample.sampler.Sampler] to obtain the final text.
+which are then passed through [Sampler][vllm.v1.worker.gpu.sample.sampler.Sampler] to obtain the final text.
 
 ## Configuration
 
@@ -64,6 +64,7 @@ A code example can be found here: [examples/basic/offline_inference/basic.py](..
 ### `LLM.beam_search`
 
 The [beam_search][vllm.LLM.beam_search] method implements [beam search](https://huggingface.co/docs/transformers/en/generation_strategies#beam-search) on top of [generate][vllm.LLM.generate].
+Each prompt's search stops when it reaches `max_tokens` generated tokens or the model's context length limit (prompt plus generated tokens). Reaching the context limit returns the completed beams without stopping other prompts in the batch.
 For example, to search using 5 beams and output at most 50 tokens:
 
 ```python
@@ -123,8 +124,27 @@ and automatically applies the model's [chat template](https://huggingface.co/doc
 
 A code example can be found here: [examples/basic/offline_inference/chat.py](../../examples/basic/offline_inference/chat.py)
 
-If the model doesn't have a chat template or you want to specify another one,
-you can explicitly pass a chat template:
+#### Chat template defaults
+
+If the model doesn't have a chat template, or you want to use a different one, explicitly
+pass `chat_template_config=ChatTemplateConfig(...)` to LLM to set a default template or
+template kwargs for offline chat.
+
+```python
+from vllm import LLM
+from vllm.renderers.chat_utils import ChatTemplateConfig
+
+llm = LLM(
+    model="Qwen/Qwen3-0.6B",
+    chat_template_config=ChatTemplateConfig(
+        chat_template="template_chatml.jinja",
+    ),
+)
+conversation = [{"role": "user", "content": "Hello!"}]
+outputs = llm.chat(conversation)
+```
+
+To use a different template for one call, pass `chat_template` to `LLM.chat`.
 
 ```python
 from vllm.renderers.chat_utils import load_chat_template

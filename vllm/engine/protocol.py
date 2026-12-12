@@ -19,7 +19,11 @@ from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer
 from vllm.sampling_params import SamplingParams
 from vllm.tasks import SupportedTask
-from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine import (
+    CheckpointState,
+    EngineCoreRequest,
+    KVCacheGroupMetadata,
+)
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
 from vllm.v1.kv_hints import KvHintsEnvelope
@@ -28,7 +32,7 @@ if TYPE_CHECKING:
     from vllm.v1.engine import PauseMode
 
 
-@dataclass
+@dataclass(slots=True)
 class StreamingInput:
     """Input data for a streaming generation request.
 
@@ -36,7 +40,7 @@ class StreamingInput:
     where inputs are provided via an async generator.
     """
 
-    prompt: EngineInput
+    prompt: PromptType | EngineInput
     sampling_params: SamplingParams | None = None
 
 
@@ -59,6 +63,10 @@ class EngineClient(ABC):
     @property
     @abstractmethod
     def errored(self) -> bool: ...
+
+    @property
+    def should_keep_api_server_alive(self) -> bool:
+        return False
 
     @property
     @abstractmethod
@@ -168,6 +176,7 @@ class EngineClient(ABC):
         *,
         delay_iterations: int | None = None,
         max_iterations: int | None = None,
+        profiler_kwargs: dict[str, Any] | None = None,
     ) -> None:
         """Start profiling with optional per-session overrides."""
         ...
@@ -195,12 +204,14 @@ class EngineClient(ABC):
         ...
 
     @abstractmethod
-    async def sleep(self, level: int = 1, mode: "PauseMode" = "abort") -> None:
+    async def sleep(
+        self, level: int = 1, mode: "PauseMode" = "abort", reset_connector: bool = True
+    ) -> None:
         """Sleep the engine."""
         ...
 
     @abstractmethod
-    async def release_kv_cache_memory(self) -> None:
+    async def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
         """Discard KV cache physical GPU memory. Requires a completed pause."""
         ...
 
@@ -212,6 +223,26 @@ class EngineClient(ABC):
     @abstractmethod
     async def is_sleeping(self) -> bool:
         """Check whether the engine is sleeping."""
+        ...
+
+    @abstractmethod
+    async def checkpoint_prepare(
+        self, mode: "PauseMode" = "wait", release_weights: bool = False
+    ) -> str | None:
+        """Drain with `mode`, then release what a checkpoint must not contain.
+        With `release_weights`, also release model weights (reloaded on
+        restore). Returns why the engine cannot prepare, with nothing changed,
+        or None."""
+        ...
+
+    @abstractmethod
+    async def checkpoint_restore(self) -> None:
+        """Bring back what preparing released, in the restored process or in place."""
+        ...
+
+    @abstractmethod
+    async def checkpoint_state(self) -> tuple[CheckpointState, str | None]:
+        """Return the checkpoint lifecycle state and the error that failed it."""
         ...
 
     @abstractmethod
@@ -230,11 +261,11 @@ class EngineClient(ABC):
 
         Args:
             mode: How to handle in-flight requests:
-                - ``"abort"``: Abort all in-flight requests immediately
+                - `"abort"`: Abort all in-flight requests immediately
                   and return partial results with "abort" reason (default).
-                - ``"wait"``: Wait for in-flight requests to complete.
-                - ``"keep"``: Freeze requests in queue; they resume on
-                  :meth:`resume_generation`.
+                - `"wait"`: Wait for in-flight requests to complete.
+                - `"keep"`: Freeze requests in queue; they resume on
+                  `resume_generation`.
             clear_cache: DEPRECATED. Whether to clear KV and prefix caches
                 after draining.
 
@@ -260,6 +291,16 @@ class EngineClient(ABC):
         self, new_data_parallel_size: int, drain_timeout: int = 300
     ) -> None:
         """Scale the engine."""
+        raise NotImplementedError
+
+    async def get_external_elastic_ep_status(
+        self,
+    ) -> dict[str, str | int | None] | None:
+        """Return shared external Elastic EP operation status, if enabled."""
+        return None
+
+    async def check_health_generate(self, timeout_s: float) -> None:
+        """Raise if the engine is not ready to execute model work."""
         raise NotImplementedError
 
     async def collective_rpc(
@@ -290,10 +331,18 @@ class EngineClient(ABC):
         """Get supported tasks."""
         raise NotImplementedError
 
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        """Get the engine's KV cache group layout."""
+        raise NotImplementedError
+
     async def init_weight_transfer_engine(
         self, init_request: WeightTransferInitRequest
     ) -> None:
         """Initialize weight transfer for RL training."""
+        raise NotImplementedError
+
+    async def shutdown_weight_transfer_engine(self) -> None:
+        """Release the trainer connection without shutting down inference."""
         raise NotImplementedError
 
     async def start_weight_update(self) -> None:

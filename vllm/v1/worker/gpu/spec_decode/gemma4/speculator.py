@@ -7,21 +7,16 @@ The Gemma4 assistant model runs all decoder layers per draft step
 with the target model via cross-model KV sharing.
 """
 
-from collections import defaultdict
-
 import torch.nn as nn
 
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, replace
-from vllm.distributed.parallel_state import get_pp_group
-from vllm.logger import init_logger
+from vllm.distributed.parallel_state import in_single_pp_stage
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
-
-logger = init_logger(__name__)
 
 
 def _copy_target_kv_scales(attn: nn.Module, target_attn: nn.Module) -> None:
@@ -64,7 +59,7 @@ class Gemma4Speculator(TargetDependentARSpeculator):
                 model_config=self.speculative_config.draft_model_config,
                 load_config=get_draft_load_config(draft_vllm_config),
             )
-        self._setup_gemma4_kv_sharing(draft_model, target_attn_layer_names)
+        self._share_target_kv_scales(draft_model)
         self._share_embeddings(draft_model, target_model)
         return draft_model
 
@@ -79,7 +74,7 @@ class Gemma4Speculator(TargetDependentARSpeculator):
         """
         draft_model_config = self.speculative_config.draft_model_config
         draft_vllm_config = replace(
-            self.vllm_config,
+            self.speculative_config.apply_draft_eplb_overrides(self.vllm_config),
             model_config=draft_model_config,
         )
         target_backend = self.vllm_config.attention_config.backend
@@ -93,82 +88,16 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             )
         return draft_vllm_config
 
-    def _setup_gemma4_kv_sharing(
-        self,
-        model: nn.Module,
-        target_attn_layer_names: set[str],
-    ) -> None:
-        """Wire draft layers to share KV and KV scales with the target model.
-
-        Each draft decoder layer is mapped to the last non-KV-shared
-        target layer of the same attention type (sliding or full).
-        """
-        draft_config = self.speculative_config.draft_model_config.hf_config
-        draft_text_config = draft_config.get_text_config()
-        target_config = self.vllm_config.model_config.hf_config
-        target_text_config = target_config.get_text_config()
-        target_layer_types = getattr(target_text_config, "layer_types", [])
-
-        if not (hasattr(model, "model") and hasattr(model.model, "layers")):
-            return
-
-        target_num_kv_shared = getattr(target_text_config, "num_kv_shared_layers", 0)
-        target_num_layers = getattr(
-            target_text_config, "num_hidden_layers", len(target_layer_types)
-        )
-        num_non_shared = target_num_layers - target_num_kv_shared
-        type_to_target_indices: dict[str, list[int]] = defaultdict(list)
-        for idx, lt in enumerate(target_layer_types[:num_non_shared]):
-            type_to_target_indices[lt].append(idx)
-
-        target_prefix = "model.layers"
-        for name in target_attn_layer_names:
-            if ".layers." in name:
-                target_prefix = name.split(".layers.")[0] + ".layers"
-                break
-
-        draft_layer_types = getattr(draft_text_config, "layer_types", [])
-        for draft_idx, layer in enumerate(model.model.layers):
-            if not hasattr(layer, "self_attn"):
-                continue
-            attn = getattr(layer.self_attn, "attn", None)
-            if attn is None:
-                continue
-
-            draft_layer_type = (
-                draft_layer_types[draft_idx]
-                if draft_idx < len(draft_layer_types)
-                else "full_attention"
-            )
-            candidates = type_to_target_indices.get(draft_layer_type, [])
-            if not candidates:
-                logger.warning(
-                    "No target layer of type '%s' for draft layer %d",
-                    draft_layer_type,
-                    draft_idx,
-                )
-                continue
-
-            target_idx = candidates[-1]
-            target_layer_name = f"{target_prefix}.{target_idx}.self_attn.attn"
-            attn.kv_sharing_target_layer_name = target_layer_name
-
-            # KV-cache sharing aliases the cache tensor during allocation, but
-            # the quantization scales live on the Attention modules themselves.
-            # The BF16 draft model has no quantization config, so its K/V scales
-            # otherwise remain at the default 1.0 while it reads the target's
-            # calibrated FP8 cache.
-            target_attn = self.vllm_config.compilation_config.static_forward_context[
-                target_layer_name
-            ]
-            _copy_target_kv_scales(attn, target_attn)
-
-            logger.info(
-                "Gemma4 MTP: draft layer %d (%s) -> %s",
-                draft_idx,
-                draft_layer_type,
-                target_layer_name,
-            )
+    def _share_target_kv_scales(self, model: nn.Module) -> None:
+        """KV-cache sharing aliases the cache tensor during allocation, but the
+        quantization scales live on the Attention modules themselves. The BF16
+        draft model has no quantization config, so its K/V scales otherwise
+        remain at the default 1.0 while it reads the target's calibrated FP8
+        cache."""
+        layers = self.vllm_config.compilation_config.static_forward_context
+        for layer in model.model.layers:
+            attn = layer.self_attn.attn
+            _copy_target_kv_scales(attn, layers[attn.kv_sharing_target_layer_name])
 
     def _share_embeddings(
         self,
@@ -180,7 +109,7 @@ class Gemma4Speculator(TargetDependentARSpeculator):
             if hasattr(target_model, "get_language_model")
             else target_model
         )
-        if get_pp_group().world_size == 1:
+        if not in_single_pp_stage():
             target_embed = getattr(target_language_model.model, "embed_tokens", None)
             if target_embed is not None:
                 del draft_model.model.embed_tokens

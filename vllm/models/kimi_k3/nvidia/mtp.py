@@ -11,7 +11,6 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context, is_forward_context_available
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -44,8 +43,6 @@ from .model import (
     get_spec_layer_idx_from_weight_name,
     make_kimi_k3_mega_moe_expert_params_mapping,
 )
-
-logger = init_logger(__name__)
 
 
 class SharedHead(nn.Module):
@@ -403,38 +400,15 @@ class KimiK3MTP(nn.Module):
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)
 
-        # Validate that weights were loaded for each expected MTP layer.
-        loaded_layers: set[int] = set()
-        for param_name in loaded_params:
-            spec_layer = get_spec_layer_idx_from_weight_name(self.config, param_name)
-            if spec_layer is not None:
-                loaded_layers.add(spec_layer)
-        for layer_idx in range(
-            self.model.mtp_start_layer_idx,
-            self.model.mtp_start_layer_idx + self.model.num_mtp_layers,
-        ):
-            if layer_idx not in loaded_layers:
-                raise ValueError(
-                    f"MTP speculative decoding layer {layer_idx} weights "
-                    f"missing from checkpoint. The checkpoint may not include "
-                    f"the MTP layer weights. Use a checkpoint that includes "
-                    f"MTP layer weights, or disable speculative decoding."
-                )
-
-        if use_mega_moe:
-            for module in self.modules():
-                if isinstance(module, KimiMoE) and module.use_mega_moe:
-                    module.experts.finalize_weights()
-
         return loaded_params
 
     def _rewrite_spec_layer_name(self, spec_layer: int, name: str) -> str:
         """Rewrite a checkpoint weight name to this module's parameter path.
 
         Top-level MTP submodules (enorm/hnorm/eh_proj/shared_head) stay under
-        ``model.layers.{spec_layer}.*``; the shared ``embed_tokens`` is hoisted
-        to ``model.*``; everything else is a transformer-block weight and gets
-        ``.mtp_block`` inserted.
+        `model.layers.{spec_layer}.*`; the shared `embed_tokens` is hoisted
+        to `model.*`; everything else is a transformer-block weight and gets
+        `.mtp_block` inserted.
         """
         spec_layer_weight_names = [
             "embed_tokens",

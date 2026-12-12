@@ -8,6 +8,7 @@ import errno
 import mmap
 import os
 import uuid
+from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,6 +20,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
     _wait_for_file_size,
 )
+from vllm.utils import host_memory
 
 
 def _make_region(num_blocks: int = 8, block_size_bytes: int = 64) -> ECSharedRegion:
@@ -30,7 +32,7 @@ def _make_region(num_blocks: int = 8, block_size_bytes: int = 64) -> ECSharedReg
 
 
 @pytest.fixture
-def region() -> ECSharedRegion:
+def region() -> Iterator[ECSharedRegion]:
     r = _make_region()
     yield r
     r.cleanup()
@@ -97,10 +99,9 @@ def test_second_instance_opens_existing_file_and_shares_memory():
         r1.cleanup()
 
 
-def test_dense_dp_engines_get_distinct_regions(monkeypatch):
+def test_dense_dp_engines_get_distinct_regions():
     """Dense DP engines reset data_parallel_rank to 0 but share instance_id,
     so the region must be keyed by data_parallel_index."""
-    monkeypatch.setattr(common, "_get_encoder_cache_hidden_dim", lambda cfg: 8)
     instance_id = str(uuid.uuid4())
     regions = []
     try:
@@ -113,6 +114,7 @@ def test_dense_dp_engines_get_distinct_regions(monkeypatch):
             cfg.instance_id = instance_id
             cfg.parallel_config = parallel_config
             cfg.model_config.dtype = torch.float16
+            cfg.model_config.get_inputs_embeds_size.return_value = 8
             cfg.ec_transfer_config.ec_connector_extra_config = {"ec_cpu_bytes": 64}
             regions.append(common.create_ec_shared_region(cfg))
 
@@ -342,14 +344,12 @@ def test_pin_memory_success_sets_flag(region):
     """When cudaHostRegister returns 0, _is_pinned flips to True
     and cleanup will correspondingly call cudaHostUnregister."""
     fake_cudart = MagicMock()
-    success = MagicMock()
-    success.value = 0
-    fake_cudart.cudaHostRegister.return_value = success
-    fake_cudart.cudaHostUnregister.return_value = success
+    fake_cudart.cudaHostRegister.return_value = 0
+    fake_cudart.cudaHostUnregister.return_value = 0
 
     with (
         patch("torch.cuda.is_available", return_value=True),
-        patch("torch.cuda.cudart", return_value=fake_cudart),
+        patch.object(host_memory, "_cudart", return_value=fake_cudart),
     ):
         region.pin_memory()
         assert region._is_pinned is True
@@ -360,20 +360,20 @@ def test_pin_memory_success_sets_flag(region):
 
 def test_pin_memory_failure_leaves_flag_false():
     """If cudaHostRegister fails (non-zero), don't pretend it succeeded —
-    cleanup must NOT call cudaHostUnregister on memory we never registered."""
+    cleanup must NOT call cudaHostUnregister on memory we never registered,
+    and the pending error is cleared for the next kernel launch check."""
     r = _make_region()
     try:
         fake_cudart = MagicMock()
-        fail = MagicMock()
-        fail.value = 1  # non-zero == error
-        fake_cudart.cudaHostRegister.return_value = fail
+        fake_cudart.cudaHostRegister.return_value = 1  # non-zero == error
 
         with (
             patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.cudart", return_value=fake_cudart),
+            patch.object(host_memory, "_cudart", return_value=fake_cudart),
         ):
             r.pin_memory()
             assert r._is_pinned is False
+            fake_cudart.cudaGetLastError.assert_called_once_with()
             # Now run cleanup and verify cudaHostUnregister was NOT called.
             r.cleanup()
             fake_cudart.cudaHostUnregister.assert_not_called()

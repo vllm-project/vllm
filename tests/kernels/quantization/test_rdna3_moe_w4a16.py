@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Correctness tests for the ROCm RDNA3 fused MoE W4A16 HIP kernel (gfx1100).
 
-Tests ``moe_gptq_gemm_rdna3`` against the dense ``gptq_gemm_rdna3`` as
+Tests `moe_gptq_gemm_rdna3` against the dense `gptq_gemm_rdna3` as
 reference: builds RDNA3-format weights (shuffled int32, synthesized qzeros),
 runs the fused MoE kernel, and compares per-expert results.
 
@@ -100,8 +100,8 @@ def _make_qzeros(E, groups, N):
 
 
 def _make_ct_weights(E, N, K, group_size, dtype):
-    """Compressed-tensors canonical N-first layout: packed ``[E, N, K // 8]``
-    and scales ``[E, N, K // group_size]``, plus the dequantized weights."""
+    """Compressed-tensors canonical N-first layout: packed `[E, N, K // 8]`
+    and scales `[E, N, K // group_size]`, plus the dequantized weights."""
     q = torch.randint(0, 16, (E, N, K), dtype=torch.int32, device=device)
     s = torch.rand(E, N, K // group_size, dtype=dtype, device=device) * 0.1 + 0.01
     packed = pack_quantized_values_into_int32(q, scalar_types.uint4b8, packed_dim=2)
@@ -334,6 +334,59 @@ def test_full_moe_e2e(E, K, N_inter, top_k, group_size, M, dtype):
         f"rel L2 = {rel_l2:.4f} (threshold {threshold}), "
         f"max abs diff: {(fused - ref).abs().max().item()}"
     )
+
+
+@gfx1100_only
+@pytest.mark.skipif(
+    not hasattr(torch.ops._rocm_C, "moe_q4_wmma_gemm_rdna3"),
+    reason="Requires the moe_q4_wmma_gemm_rdna3 op",
+)
+@pytest.mark.parametrize("E, K, N_inter, top_k, group_size", MODEL_CONFIGS)
+@pytest.mark.parametrize("M", [256, 600])
+def test_wmma_prefill_matches_fdot2(E, K, N_inter, top_k, group_size, M):
+    """The WMMA prefill path (activation fused into GEMM-2's load) matches the
+    fdot2 kernel + silu_and_mul chain on the same weights."""
+    dtype = torch.float16
+    torch.manual_seed(M)
+    x = torch.randn(M, K, dtype=dtype, device=device)
+    w13 = _make_packed_weights(E, K, 2 * N_inter)
+    w13_s = _make_scales(E, K // group_size, 2 * N_inter, dtype)
+    w13_z = _make_qzeros(E, K // group_size, 2 * N_inter)
+    w2 = _make_packed_weights(E, N_inter, K)
+    w2_s = _make_scales(E, N_inter // group_size, K, dtype)
+    w2_z = _make_qzeros(E, N_inter // group_size, K)
+    topk_ids = torch.randint(0, E, (M, top_k), device=device, dtype=torch.int32)
+    topk_w = torch.softmax(torch.randn(M, top_k, device=device), dim=-1)
+    no_weights = torch.empty(0, device=device)
+
+    si, ei, ntp = moe_align_block_size(topk_ids, 1, E)
+    gate_up = torch.zeros(M * top_k, 2 * N_inter, dtype=dtype, device=device)
+    ops.moe_gptq_gemm_rdna3(
+        x, gate_up, w13, w13_s, w13_z, no_weights, si, ei, ntp, top_k, 1,
+        False, 0,
+    )  # fmt: skip
+    act = torch.empty(M * top_k, N_inter, dtype=dtype, device=device)
+    apply_moe_activation(MoEActivation.SILU, act, gate_up)
+    ref = torch.zeros(M, K, dtype=dtype, device=device)
+    ops.moe_gptq_gemm_rdna3(
+        act, ref, w2, w2_s, w2_z, topk_w.view(-1), si, ei, ntp, 1, 1, True,
+        top_k,
+    )  # fmt: skip
+
+    si, ei, ntp = moe_align_block_size(topk_ids, 32, E)
+    gate_up_wmma = torch.empty_like(gate_up)
+    out = torch.zeros(M, K, dtype=dtype, device=device)
+    ops.moe_q4_wmma_gemm_rdna3(
+        x, gate_up_wmma, w13, w13_s, w13_z, no_weights, si, ei, ntp, top_k, 0,
+        32, False,
+    )  # fmt: skip
+    ops.moe_q4_wmma_gemm_rdna3(
+        gate_up_wmma, out, w2, w2_s, w2_z, topk_w.view(-1), si, ei, ntp, 1,
+        top_k, 32, False,
+    )  # fmt: skip
+
+    rel_l2 = (torch.norm(out.float() - ref.float()) / torch.norm(ref.float())).item()
+    assert rel_l2 < 0.02, f"rel L2 = {rel_l2:.4f}"
 
 
 @gfx1100_only

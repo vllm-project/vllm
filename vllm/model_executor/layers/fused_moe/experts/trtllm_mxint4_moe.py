@@ -25,6 +25,10 @@ class TrtLlmMxint4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     Wraps flashinfer_trtllm_mxint4_moe().
     """
 
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        return True
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -92,7 +96,6 @@ class TrtLlmMxint4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             RoutingMethodType.RenormalizeNaive,
             RoutingMethodType.DeepSeekV3,
             RoutingMethodType.Llama4,
-            RoutingMethodType.Simulated,
         ]
 
     @staticmethod
@@ -102,11 +105,7 @@ class TrtLlmMxint4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     ) -> bool:
         if router_logits_dtype == torch.float32:
             # DeepSeekV3 routing handles float32 logits internally.
-            # Simulated routing generates synthetic decisions.
-            return routing_method in (
-                RoutingMethodType.DeepSeekV3,
-                RoutingMethodType.Simulated,
-            )
+            return routing_method == RoutingMethodType.DeepSeekV3
         return True
 
     @staticmethod
@@ -121,7 +120,8 @@ class TrtLlmMxint4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         # The kernel handles quantization internally.
         return True
 
-    def supports_routing_replay_capture(self) -> bool:
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
         return True
 
     def apply(

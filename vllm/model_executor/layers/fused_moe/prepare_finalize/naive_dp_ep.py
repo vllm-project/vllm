@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Generator
+from contextlib import contextmanager
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -10,8 +13,16 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
 )
-from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
-from vllm.utils.flashinfer import nvfp4_block_scale_interleave
+from vllm.model_executor.layers.fused_moe.utils import (
+    moe_kernel_quantize_input,
+    restore_dispatched_scale_layout,
+)
+from vllm.platforms import current_platform
+from vllm.v1.worker.ubatching import (
+    dbo_enabled,
+    dbo_switch_to_compute_sync,
+    dbo_yield_and_switch_from_compute_to_comm,
+)
 
 
 def _quantize_and_setup_dispatch(
@@ -58,14 +69,11 @@ def _unwrap_scale_and_prepare_for_moe(
     quant_config: FusedMoEQuantConfig,
 ) -> torch.Tensor:
     assert scales is not None and len(scales) == 1
-    a1q_scale = scales[0]
     # Apply swizzling after a2a if the MoE kernel needs it.
-    if quant_config.quant_dtype == "nvfp4" and quant_config.is_scale_swizzled:
-        assert a1q_scale is not None
-        if a1q_scale.element_size() == 1:
-            a1q_scale = a1q_scale.view(torch.uint8)
-        a1q_scale = nvfp4_block_scale_interleave(a1q_scale)
-
+    a1q_scale = restore_dispatched_scale_layout(
+        scales[0], quant_config.quant_dtype, quant_config.is_scale_swizzled
+    )
+    assert a1q_scale is not None
     return a1q_scale
 
 
@@ -133,6 +141,34 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             return self._allocate_combine_input(shape, dtype, device)
         return None
 
+    def supports_dbo(self) -> bool:
+        # prepare()/finalize() hand the collective to the comm stream
+        # themselves (see _comm_region), so the synchronous path is DBO-safe.
+        # supports_async() stays False: it also selects MK-internal
+        # shared-expert overlap. Only validated on ROCm so far.
+        return current_platform.is_rocm()
+
+    @contextmanager
+    def _comm_region(self) -> Generator[None]:
+        """Scope the dispatch/combine collective runs in.
+
+        Without DBO the collective runs on the calling stream. Under DBO it
+        runs on the comm stream so the peer ubatch can compute while it is in
+        flight, using the same compute/comm handoff as DeepEP-HT. Graph
+        capture keeps every collective on the capture stream, so overlap is
+        limited to eager steps (prefill).
+        """
+        if not dbo_enabled() or torch.cuda.is_current_stream_capturing():
+            yield
+            return
+        # Release the CPU to the peer ubatch so it can enqueue compute while
+        # this ubatch's collective runs; the compute stream waits on exit.
+        dbo_yield_and_switch_from_compute_to_comm()
+        try:
+            yield
+        finally:
+            dbo_switch_to_compute_sync()
+
     def prepare(
         self,
         a1: torch.Tensor,
@@ -178,13 +214,14 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
                 extra_tensors = []
             extra_tensors.append(local_token_lora_mapping)
 
-        res = get_ep_group().dispatch(
-            a1q,
-            topk_weights,
-            topk_ids,
-            is_sequence_parallel=self.is_sequence_parallel,
-            extra_tensors=extra_tensors,
-        )
+        with self._comm_region():
+            res = get_ep_group().dispatch(
+                a1q,
+                topk_weights,
+                topk_ids,
+                is_sequence_parallel=self.is_sequence_parallel,
+                extra_tensors=extra_tensors,
+            )
 
         if extra_tensors is None:
             assert len(res) == 3
@@ -238,11 +275,12 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             apply_router_weight_on_input=apply_router_weight_on_input,
         )
 
-        get_ep_group().combine_into_output(
-            out,
-            output,
-            is_sequence_parallel=self.is_sequence_parallel,
-        )
+        with self._comm_region():
+            get_ep_group().combine_into_output(
+                out,
+                output,
+                is_sequence_parallel=self.is_sequence_parallel,
+            )
 
 
 class MoEPrepareAndFinalizeNaiveDPEPMonolithic(mk.FusedMoEPrepareAndFinalizeMonolithic):
@@ -283,8 +321,10 @@ class MoEPrepareAndFinalizeNaiveDPEPMonolithic(mk.FusedMoEPrepareAndFinalizeMono
         router_logits: torch.Tensor,
         quant_config: FusedMoEQuantConfig,
         defer_input_quant: bool = False,
+        a1_scale: torch.Tensor | None = None,
     ) -> mk.PrepareMonolithicResultType:
         """Quantize and Dispatch Router Logits."""
+        assert a1_scale is None, "naive DP/EP dispatch quantizes its own input"
         a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
             a1, quant_config, defer_input_quant
         )
@@ -306,6 +346,37 @@ class MoEPrepareAndFinalizeNaiveDPEPMonolithic(mk.FusedMoEPrepareAndFinalizeMono
             a1q_scale = _unwrap_scale_and_prepare_for_moe(scales, quant_config)
 
         return a1q, a1q_scale, router_logits
+
+    def supports_precomputed_routing(self) -> bool:
+        return True
+
+    def prepare_routed(
+        self,
+        a1: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        quant_config: FusedMoEQuantConfig,
+        defer_input_quant: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        """Quantize and dispatch topk weights and ids instead of logits."""
+        a1q, scales, a1q_scale_orig = _quantize_and_setup_dispatch(
+            a1, quant_config, defer_input_quant
+        )
+        res = get_ep_group().dispatch(
+            a1q,
+            topk_weights,
+            topk_ids,
+            is_sequence_parallel=self.is_sequence_parallel,
+            extra_tensors=scales,
+        )
+        if scales is None:
+            assert len(res) == 3
+            a1q, topk_weights, topk_ids = res
+            return a1q, a1q_scale_orig, topk_weights, topk_ids
+        assert len(res) == 4
+        a1q, topk_weights, topk_ids, gathered_scales = res
+        a1q_scale = _unwrap_scale_and_prepare_for_moe(gathered_scales, quant_config)
+        return a1q, a1q_scale, topk_weights, topk_ids
 
     def finalize(
         self,

@@ -8,17 +8,17 @@ from PIL import Image
 from vllm.multimodal.image import convert_image_mode
 from vllm.tokenizers.hf import HfTokenizer
 
-from .internvl import InternVLImageProcessor, InternVLProcessor
+from .internvl import InternVLChatImageProcessor, InternVLChatProcessor
 
 
-def build_transform(input_size: int):
+def build_transform(input_size: int, do_normalize: bool = True):
     return T.Compose(
         [
             T.Lambda(lambda img: convert_image_mode(img, "RGB")),
             T.Resize(
                 (input_size, input_size), interpolation=T.InterpolationMode.BICUBIC
             ),
-            T.ToTensor(),
+            T.ToTensor() if do_normalize else T.PILToTensor(),
         ]
     )
 
@@ -162,7 +162,7 @@ def image_to_pixel_values_nemotron_vl(
     return pixel_values
 
 
-class LlamaNemotronNanoVLImageProcessor(InternVLImageProcessor):
+class LlamaNemotronNanoVLImageProcessor(InternVLChatImageProcessor):
     def _images_to_pixel_values_lst(
         self,
         images: list[Image.Image],
@@ -177,20 +177,23 @@ class LlamaNemotronNanoVLImageProcessor(InternVLImageProcessor):
             use_thumbnail=False,  # Applied in image_to_pixel_values
         )
 
+        # The HF processor upsamples each image 2x before tiling.
         return [
             image_to_pixel_values_nemotron_vl(
-                image,
+                image.resize((image.width * 2, image.height * 2), Image.BILINEAR),
                 input_size=self.image_size,
                 min_num=min_num,
                 max_num=max_num,
                 use_thumbnail=self.use_thumbnail,
-                transform=build_transform(self.image_size),
+                transform=build_transform(
+                    self.image_size, do_normalize=self.do_normalize
+                ),
             )
             for image in images
         ]
 
 
-class LlamaNemotronNanoVLProcessor(InternVLProcessor):
+class LlamaNemotronNanoVLProcessor(InternVLChatProcessor):
     """This model doesn't define its own HF processor,
     so we implement our own one here.
 
@@ -229,8 +232,8 @@ class LlamaNemotronNanoVLProcessor(InternVLProcessor):
         )
 
         num_patches, _, _ = calculate_nemotron_vl_targets(
-            orig_width=image_width,
-            orig_height=image_height,
+            orig_width=image_width * 2,
+            orig_height=image_height * 2,
             image_size=image_processor.image_size,
             target_ratios=target_ratios,
             use_thumbnail=image_processor.use_thumbnail,
@@ -264,7 +267,7 @@ def build_siglip_transform(
     return T.Compose(transforms)
 
 
-class LlamaNemotronVLEmbedImageProcessor(InternVLImageProcessor):
+class LlamaNemotronVLEmbedImageProcessor(InternVLChatImageProcessor):
     def __init__(
         self,
         image_size: int,
@@ -321,7 +324,7 @@ class LlamaNemotronVLEmbedImageProcessor(InternVLImageProcessor):
         ]
 
 
-class LlamaNemotronVLEmbedProcessor(InternVLProcessor):
+class LlamaNemotronVLEmbedProcessor(InternVLChatProcessor):
     """Processor for LlamaNemotronVL embedding model.
 
     Inherits from NemotronVLProcessor and specializes it for embedding tasks:
