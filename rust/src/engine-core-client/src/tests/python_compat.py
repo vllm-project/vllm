@@ -577,6 +577,7 @@ class EngineCoreReadyResponse:
     config_hash: str | None = None
     enable_expert_parallel: bool = False
     supports_prompt_logprobs: bool = True
+    supports_beam_allowlist: bool = False
     allow_missing_mm_embeddings: bool = False
     is_kv_consumer: bool = False
     writes_aux_objects: bool = False
@@ -637,6 +638,7 @@ ready_response = EngineCoreReadyResponse(
     allow_missing_mm_embeddings=True,
     is_kv_consumer=True,
     writes_aux_objects=True,
+    supports_beam_allowlist=True,
     max_mm_embeds_per_request=16384,
     device_type="cpu",
     kv_connectors=["NixlConnector", "OffloadingConnector"],

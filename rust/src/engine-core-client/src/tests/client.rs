@@ -4589,6 +4589,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert_eq!(ready_response.config_hash.as_deref(), Some("0123456789"));
     assert!(ready_response.enable_expert_parallel);
     assert!(!ready_response.supports_prompt_logprobs);
+    assert!(ready_response.supports_beam_allowlist);
     assert!(ready_response.allow_missing_mm_embeddings);
     assert!(ready_response.is_kv_consumer);
     assert!(ready_response.writes_aux_objects);

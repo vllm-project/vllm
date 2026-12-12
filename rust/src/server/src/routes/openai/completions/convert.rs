@@ -14,6 +14,7 @@ use crate::error::{ApiError, bail_invalid_request, invalid_request, text_request
 use crate::lora::LoraModelResolution;
 use crate::render::RenderContext;
 use crate::routes::openai::completions::validate;
+use crate::routes::openai::utils::logprobs::TopLogprobSource;
 use crate::routes::openai::utils::structured_outputs::convert_from_response_format_value;
 use crate::routes::openai::utils::types::VllmXargs;
 use crate::routes::openai::utils::{
@@ -57,6 +58,7 @@ pub(super) struct PreparedPrompt {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ResponseOptions {
+    pub top_logprob_source: TopLogprobSource,
     /// Whether the caller asked for the final streamed usage chunk.
     pub include_usage: bool,
     /// Whether every streamed chunk should carry cumulative usage.
@@ -98,6 +100,10 @@ pub(super) fn prepare_completion_request(
         );
     };
     let n = resolve_n(request.n)?;
+    let top_logprob_source = TopLogprobSource::for_request(
+        request.use_beam_search,
+        request.allowed_token_ids.as_deref(),
+    );
     let beam_search = resolve_beam_search(request.use_beam_search, n, request.length_penalty);
 
     let prompt_truncation = resolve_generation_prompt_truncation(
@@ -144,20 +150,6 @@ pub(super) fn prepare_completion_request(
 
     let echo = request.echo;
     let return_token_ids = request.return_token_ids.unwrap_or(false);
-    let mut prompts = prompt.into_prompts();
-    if let Some(suffix) = &request.suffix {
-        if echo {
-            bail_invalid_request!(param = "suffix", "Echo is unsupported with suffix.");
-        }
-        // Truncation could cut off the fill-in-the-middle markers.
-        if prompt_truncation.is_some() {
-            bail_invalid_request!(
-                param = "suffix",
-                "suffix is not supported with truncate_prompt_tokens"
-            );
-        }
-        prompts = render_completion_suffix(prompts, suffix, processors.chat_processor())?;
-    }
     let text_request = TextRequest {
         request_id: request_id.clone(),
         // Set per prompt below.
@@ -220,6 +212,28 @@ pub(super) fn prepare_completion_request(
         lora_request: lora_resolution.lora_request.clone(),
         arrival_time: None,
     };
+    if beam_search.is_some() {
+        // Validate the shared parameters before rendering or cloning them for each prompt.
+        vllm_text::validate_beam_search_request(
+            &text_request.sampling_params,
+            &text_request.decode_options,
+        )
+        .map_err(|error| text_request_error("invalid beam search request", error))?;
+    }
+    let mut prompts = prompt.into_prompts();
+    if let Some(suffix) = &request.suffix {
+        if echo {
+            bail_invalid_request!(param = "suffix", "Echo is unsupported with suffix.");
+        }
+        // Truncation could cut off the fill-in-the-middle markers.
+        if text_request.prompt_truncation.is_some() {
+            bail_invalid_request!(
+                param = "suffix",
+                "suffix is not supported with truncate_prompt_tokens"
+            );
+        }
+        prompts = render_completion_suffix(prompts, suffix, processors.chat_processor())?;
+    }
     // Like Python, each prompt of a batch is its own engine request, with the
     // prompt index appended to the request ID.
     let batched = prompts.len() > 1;
@@ -250,6 +264,7 @@ pub(super) fn prepare_completion_request(
         n,
         beam_search,
         options: ResponseOptions {
+            top_logprob_source,
             include_usage,
             include_continuous_usage,
             prompt_only,
@@ -630,6 +645,35 @@ mod tests {
         assert_eq!(
             prepared.text_request().sampling_params.stream_interval,
             NonZeroU32::new(4)
+        );
+    }
+
+    #[test]
+    fn beam_search_rejects_oversized_allowlist_before_rendering_batched_prompts() {
+        let request = serde_json::from_value(json!({
+            "prompt": ["first", "second"],
+            "suffix": "tail",
+            "use_beam_search": true,
+            "allowed_token_ids": vec![7; vllm_text::SamplingLimits::MAX_LOGPROB_TOKEN_IDS + 1],
+        }))
+        .unwrap();
+        let error = prepare_completion_request(
+            request,
+            &served(&["test-model"]),
+            ResolvedRequestContext::default(),
+            &test_processors(),
+        )
+        .unwrap_err();
+        // This backend cannot render a suffix. The allowlist error must win.
+        assert!(
+            matches!(
+                error,
+                crate::error::ApiError::InvalidRequest {
+                    param: Some("logprob_token_ids"),
+                    ..
+                }
+            ),
+            "{error:?}"
         );
     }
 

@@ -15010,6 +15010,7 @@ fn test_llm_info() -> LlmInfo {
         allow_missing_mm_embeddings: false,
         is_kv_consumer: false,
         writes_aux_objects: false,
+        supports_beam_allowlist: false,
         vllm_version: "test".to_string(),
         fingerprint: Some(LlmFingerprint {
             vllm_version: "test".to_string(),
@@ -18893,7 +18894,7 @@ mod beam_search {
 
     /// Serve requests from an engine that answers each step with `script`.
     async fn beam_test_app(
-        script: fn(&str) -> Step,
+        script: impl FnMut(&str) -> Step + Send + 'static,
     ) -> (
         axum::Router,
         MockEngineTask,
@@ -18905,7 +18906,7 @@ mod beam_search {
     async fn beam_test_app_with_backend<L: Llm>(
         mut backend: FakeChatBackend,
         mm_processor_cache: Option<Arc<vllm_chat::multimodal::MmProcessorCache>>,
-        script: fn(&str) -> Step,
+        mut script: impl FnMut(&str) -> Step + Send + 'static,
         wrap_llm: impl FnOnce(EngineCoreLlm) -> L,
     ) -> (
         axum::Router,
@@ -19320,6 +19321,226 @@ mod beam_search {
         engine_task.abort_and_join().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_rejects_allowlist_when_engine_lacks_exact_scores() {
+        let (mut app, engine_task) = test_app_with_ready_and_engine_request_check(
+            EngineCoreReadyResponse {
+                supports_beam_allowlist: false,
+                ..default_ready_response()
+            },
+            |llm| ChatLlm::from_shared_backend(llm, Arc::new(FakeChatBackend::new())),
+            |_| panic!("an unsupported beam request reached the engine"),
+        )
+        .await;
+        let (status, body) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hi",
+                "max_tokens": 1, "use_beam_search": true, "allowed_token_ids": [97],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["param"], "allowed_token_ids", "{body}");
+        engine_task.abort_and_join().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_scores_only_requested_token_ids() {
+        fn script(generated: &str) -> Step {
+            match generated {
+                "" => Step::Candidates(&[(b'x', -0.1), (b'a', -5.0), (b'b', -3.0)]),
+                "a" => Step::Candidates(&[(b'z', -0.2), (b'a', -4.0), (b'b', -1.0)]),
+                "b" => Step::Candidates(&[(b'y', -0.2), (b'a', -1.0), (b'b', -4.0)]),
+                _ => unreachable!("unexpected beam {generated:?}"),
+            }
+        }
+        for (route, input) in [
+            ("/v1/completions", json!({"prompt": "hi", "logprobs": 1})),
+            (
+                "/v1/chat/completions",
+                json!({"messages": [{"role":"user","content":"hi"}], "logprobs": true, "top_logprobs": 1}),
+            ),
+        ] {
+            let (mut app, engine_task, mut events) = beam_test_app(script).await;
+            let mut request = json!({"use_beam_search": true, "max_tokens": 2, "n": 2,
+                "allowed_token_ids": [98, 97, 98], "return_token_ids": true});
+            request.as_object_mut().unwrap().extend(input.as_object().unwrap().clone());
+            let (status, body) = post_json(&mut app, route, request).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["choices"][0]["token_ids"], json!([98, 97]));
+            assert_eq!(body["choices"][1]["token_ids"], json!([97, 98]));
+            for (choice, (chosen, score)) in
+                body["choices"].as_array().unwrap().iter().zip([("b", -3.0), ("a", -5.0)])
+            {
+                let lp = &choice["logprobs"];
+                if route == "/v1/chat/completions" {
+                    let first = &lp["content"][0];
+                    assert_eq!(first["token"], chosen);
+                    assert_eq!(first["logprob"], score);
+                    let top = first["top_logprobs"].as_array().unwrap();
+                    assert_eq!(top.len(), 1);
+                    assert_eq!(top[0]["token"], "b");
+                    assert_eq!(top[0]["logprob"], -3.0);
+                } else {
+                    assert_eq!(lp["tokens"][0], chosen);
+                    assert_eq!(lp["token_logprobs"][0], score);
+                    assert_eq!(lp["top_logprobs"][0], json!({"b": -3.0, "a": -5.0}));
+                }
+            }
+            for _ in 0..3 {
+                let EngineEvent::Add(request) = events.try_recv().unwrap() else {
+                    panic!("expected beam step")
+                };
+                let params = request.sampling_params.unwrap();
+                assert_eq!(params.logprob_token_ids, Some(vec![97, 98]));
+                assert!(params.allowed_token_ids.is_none());
+                assert!(params.logprobs.is_none());
+            }
+            engine_task.abort_and_join().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_allowlist_counts_are_independent_of_the_engine_top_k_limit() {
+        let (mut app, engine, _) =
+            beam_test_app(|_| Step::Candidates(&[(b'x', -0.1), (b'a', -2.0), (b'b', -1.0)])).await;
+        for count in [-1, 21, -2] {
+            let (status, body) = post_json(
+                &mut app,
+                "/v1/completions",
+                json!({
+                    "prompt": "hi", "max_tokens": 1, "use_beam_search": true,
+                    "allowed_token_ids": [97, 98], "logprobs": count,
+                }),
+            )
+            .await;
+            if count == -2 {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                assert_eq!(body["error"]["param"], "logprobs");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(
+                    body["choices"][0]["logprobs"]["top_logprobs"][0],
+                    json!({"a": -2.0, "b": -1.0})
+                );
+            }
+        }
+        engine.abort_and_join().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn completions_beam_search_counts_exhausted_prompts() {
+        for remaining in [0, 1] {
+            let mut steps = 0;
+            let (mut app, engine, _) = beam_test_app(move |_| {
+                steps += 1;
+                if remaining == 1 && steps == 2 {
+                    Step::Candidates(&[(b'x', -0.1), (b'a', -1.0)])
+                } else {
+                    Step::Candidates(&[(b'x', -0.1), (b'a', f32::NEG_INFINITY)])
+                }
+            })
+            .await;
+            let (status, body) = post_json(
+                &mut app,
+                "/v1/completions",
+                json!({
+                    "prompt": ["hi", "hi"], "max_tokens": 1, "use_beam_search": true,
+                    "allowed_token_ids": [97], "add_special_tokens": false,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let choices = body["choices"].as_array().unwrap();
+            assert_eq!(choices.len(), remaining);
+            if let Some(choice) = choices.first() {
+                assert_eq!(choice["index"], 0);
+                assert_eq!(choice["text"], "a");
+            }
+            assert_eq!(body["usage"]["prompt_tokens"], 4);
+            assert_eq!(body["usage"]["completion_tokens"], remaining);
+            assert_eq!(body["usage"]["total_tokens"], 4 + remaining);
+            engine.abort_and_join().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn chat_beam_search_reports_unfilled_choices() {
+        for keep_eos in [false, true] {
+            let (mut app, engine, _) = beam_test_app(move |suffix| {
+                if keep_eos && suffix.is_empty() {
+                    Step::Candidates(&[(b'x', -0.1), (b'.', -2.0), (b'a', -1.0)])
+                } else {
+                    Step::Candidates(&[
+                        (b'x', -0.1),
+                        (b'.', f32::NEG_INFINITY),
+                        (b'a', f32::NEG_INFINITY),
+                    ])
+                }
+            })
+            .await;
+            let mut request = json!({"messages": [{"role":"user", "content":"hi"}], "n": 2,
+            "max_tokens": 2, "use_beam_search": true, "allowed_token_ids": [46, 97],
+            "return_token_ids": true, "return_prompt_text": true});
+            let route = "/v1/chat/completions";
+            let (status, body) = post_json(&mut app, route, request.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let choices = body["choices"].as_array().unwrap();
+            assert_eq!(choices.len(), usize::from(keep_eos));
+            if keep_eos {
+                assert_eq!(choices[0]["finish_reason"], "stop");
+            }
+            let ids = body["prompt_token_ids"].as_array().unwrap();
+            assert!(!ids.is_empty());
+            assert!(body["prompt_text"].as_str().unwrap().contains("hi"));
+            assert_eq!(body["usage"]["total_tokens"], ids.len());
+            assert_eq!(body["usage"]["completion_tokens"], 0);
+
+            request["stream"] = json!(true);
+            request["stream_options"] = json!({"include_usage": true});
+            let response = app
+                .call(
+                    Request::post(route)
+                        .header("content-type", "application/json")
+                        .body(Body::from(request.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(sse_data_payloads(text).last(), Some(&"[DONE]"));
+            let chunks = sse_json_payloads(text);
+            let mut roles = Vec::new();
+            let mut finished = Vec::new();
+            for chunk in &chunks {
+                for choice in chunk["choices"].as_array().unwrap() {
+                    let index = choice["index"].as_u64().unwrap();
+                    if choice["delta"]["role"] == "assistant" {
+                        roles.push(index);
+                        assert_eq!(chunk["prompt_token_ids"], body["prompt_token_ids"]);
+                    }
+                    if !choice["finish_reason"].is_null() {
+                        finished.push(index);
+                    }
+                }
+            }
+            roles.sort_unstable();
+            assert_eq!(roles, [0, 1]);
+            assert_eq!(finished, if keep_eos { vec![0] } else { vec![] });
+            assert_eq!(chunks.last().unwrap()["usage"], body["usage"]);
+            engine.abort_and_join().await;
+        }
+    }
+
     /// Steps ask for the requested logprobs when more than the `2 * n` that rank
     /// candidates, so every position reports as many as a non-beam request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -19646,7 +19867,7 @@ mod beam_search {
             (
                 "/v1/completions",
                 &completion,
-                json!({"allowed_token_ids": [1]}),
+                json!({"allowed_token_ids": []}),
             ),
             ("/v1/completions", &completion, json!({"n": 100})),
             ("/v1/completions", &completion, json!({"logprobs": 21})),
@@ -19698,7 +19919,7 @@ mod beam_search {
             {"n":0} -> "n" "n must be at least 1, got 0."
             {"top_p":0.5} -> "top_p" "`top_p` is not supported with beam search."
             {"stop":["x"]} -> "stop" "`stop` is not supported with beam search."
-            {"allowed_token_ids":[1]} -> "allowed_token_ids" "`allowed_token_ids` is not supported with beam search."
+            {"allowed_token_ids":[]} -> "allowed_token_ids" "allowed_token_ids should not be empty"
             {"n":100} -> "logprobs" "requested logprobs of 200, which is greater than max allowed: 20"
             {"logprobs":21} -> "logprobs" "requested logprobs of 21, which is greater than max allowed: 20"
             {"logprobs":1,"logprob_token_ids":[1]} -> "logprob_token_ids" "`logprob_token_ids` is not supported with beam search."

@@ -13,12 +13,40 @@ use super::types::{
 };
 use crate::error::{ApiError, bail_server_error, server_error};
 
+/// Which entries are eligible for the OpenAI top-logprobs field.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopLogprobSource {
+    #[default]
+    SampledFirst,
+    /// The first entry describes the chosen beam token. Ranked allowlist
+    /// candidates follow it, including the chosen token if it ranks high enough.
+    RankedAllowlist,
+}
+
+impl TopLogprobSource {
+    pub(crate) fn for_request(use_beam_search: bool, allowed_token_ids: Option<&[u32]>) -> Self {
+        if use_beam_search && allowed_token_ids.is_some() {
+            Self::RankedAllowlist
+        } else {
+            Self::SampledFirst
+        }
+    }
+
+    fn candidates(self, position: &DecodedPositionLogprobs) -> &[DecodedTokenLogprob] {
+        match self {
+            Self::SampledFirst => &position.entries,
+            Self::RankedAllowlist => &position.entries[1..],
+        }
+    }
+}
+
 /// Convert decoded token-position logprobs into the OpenAI completions
 /// `logprobs` shape.
 pub fn decoded_logprobs_to_openai(
     logprobs: &DecodedLogprobs,
     initial_text_offset: u32,
     return_tokens_as_token_ids: bool,
+    source: TopLogprobSource,
 ) -> Result<LogProbs, ApiError> {
     let mut text_offset = Vec::with_capacity(logprobs.positions.len());
     let mut token_logprobs = Vec::with_capacity(logprobs.positions.len());
@@ -37,7 +65,7 @@ pub fn decoded_logprobs_to_openai(
         current_offset = current_offset.saturating_add(text_len(&token_str));
         tokens.push(token_str);
         top_logprobs.push(Some(position_top_logprobs_map(
-            position,
+            source.candidates(position),
             return_tokens_as_token_ids,
         )));
     }
@@ -88,7 +116,7 @@ pub fn decoded_prompt_logprobs_to_openai(
         current_offset = current_offset.saturating_add(text_len(&token_str));
         tokens.push(token_str);
         top_logprobs.push(Some(position_top_logprobs_map(
-            position,
+            &position.entries,
             return_tokens_as_token_ids,
         )));
     }
@@ -138,11 +166,14 @@ pub fn decoded_logprobs_to_openai_chat(
     logprobs: &DecodedLogprobs,
     top_logprobs: i32,
     return_tokens_as_token_ids: bool,
+    source: TopLogprobSource,
 ) -> Result<ChatLogProbs, ApiError> {
     let content = logprobs
         .positions
         .iter()
-        .map(|pos| position_to_chat_logprobs_content(pos, top_logprobs, return_tokens_as_token_ids))
+        .map(|pos| {
+            position_to_chat_logprobs_content(pos, top_logprobs, return_tokens_as_token_ids, source)
+        })
         .try_collect()?;
 
     Ok(ChatLogProbs {
@@ -185,6 +216,7 @@ pub fn collected_logprobs_to_openai(
     collected: &CollectedTextOutput,
     echoed_prompt_logprobs: Option<LogProbs>,
     return_tokens_as_token_ids: bool,
+    source: TopLogprobSource,
 ) -> Result<LogProbs, ApiError> {
     let completion_start = echoed_prompt_logprobs.as_ref().and_then(text_end_offset).unwrap_or(0);
     let completion_logprobs = match collected.logprobs.as_ref() {
@@ -192,6 +224,7 @@ pub fn collected_logprobs_to_openai(
             completion_logprobs,
             completion_start,
             return_tokens_as_token_ids,
+            source,
         )?,
         // A request that generated nothing, such as one aborted during
         // prefill, has no positions to report.
@@ -215,18 +248,14 @@ fn format_token(entry: &DecodedTokenLogprob, as_token_id: bool) -> String {
     }
 }
 
-/// A sampled token repeated among the top-k candidates, or several tokens
-/// decoding to the same string (byte fragments of one multi-byte character),
-/// share one entry. The entry stays where its first candidate is, so the token
-/// at this position, which the engine row puts first, keeps the first entry.
-/// It holds the highest logprob of its candidates; on a tie the earlier one
-/// stays, as in the Python frontend.
+/// Keep the candidates in their supplied order. Repeated IDs and distinct
+/// tokens decoding to the same string share the highest logprob for that key.
 fn position_top_logprobs_map(
-    position: &DecodedPositionLogprobs,
+    entries: &[DecodedTokenLogprob],
     return_tokens_as_token_ids: bool,
 ) -> IndexMap<String, f64> {
-    let mut map = IndexMap::with_capacity(position.entries.len());
-    for entry in &position.entries {
+    let mut map = IndexMap::with_capacity(entries.len());
+    for entry in entries {
         let logprob = clamp_logprob(entry.logprob);
         let kept = map.entry(format_token(entry, return_tokens_as_token_ids)).or_insert(logprob);
         *kept = kept.max(logprob);
@@ -238,6 +267,7 @@ fn position_to_chat_logprobs_content(
     position: &DecodedPositionLogprobs,
     top_logprobs: i32,
     return_tokens_as_token_ids: bool,
+    source: TopLogprobSource,
 ) -> Result<ChatLogProbsContent, ApiError> {
     let chosen = position.entries.first().ok_or_else(|| {
         server_error!("decoded chat logprobs position unexpectedly had no token candidates")
@@ -248,7 +278,7 @@ fn position_to_chat_logprobs_content(
         token: token_str.clone(),
         logprob: clamp_logprob(chosen.logprob),
         bytes: Some(token_bytes(&token_str)),
-        top_logprobs: chat_top_logprob_entries(position, top_logprobs)
+        top_logprobs: chat_top_logprob_entries(source.candidates(position), top_logprobs)
             .map(|entry| {
                 let t = format_token(entry, return_tokens_as_token_ids);
                 TopLogProb {
@@ -262,18 +292,18 @@ fn position_to_chat_logprobs_content(
 }
 
 fn chat_top_logprob_entries(
-    position: &DecodedPositionLogprobs,
+    entries: &[DecodedTokenLogprob],
     top_logprobs: i32,
 ) -> impl Iterator<Item = &DecodedTokenLogprob> {
     let limit = if top_logprobs == -1 {
-        position.entries.len()
+        entries.len()
     } else {
         usize::try_from(top_logprobs).unwrap_or(0)
     };
 
     // The engine row is the sampled token followed by the top-k or requested
     // tokens, so the sampled token may repeat. Keep each token's first entry.
-    position.entries.iter().unique_by(|entry| entry.token_id).take(limit)
+    entries.iter().unique_by(|entry| entry.token_id).take(limit)
 }
 
 fn token_bytes(token: &str) -> Vec<u8> {
@@ -373,7 +403,13 @@ mod tests {
         logprobs.positions[0].entries.insert(0, sampled);
 
         let top_logprobs = |as_token_ids| {
-            let logprobs = decoded_logprobs_to_openai(&logprobs, 0, as_token_ids).unwrap();
+            let logprobs = decoded_logprobs_to_openai(
+                &logprobs,
+                0,
+                as_token_ids,
+                super::TopLogprobSource::SampledFirst,
+            )
+            .unwrap();
             serde_json::to_string(&logprobs.top_logprobs).unwrap()
         };
         expect_test::expect![[r#"[{"C":-2.0,"A":-0.10000000149011612,"B":-1.0}]"#]]
@@ -407,7 +443,13 @@ mod tests {
     fn completion_top_logprobs_keep_highest_on_string_collision() {
         let logprobs = colliding_logprobs();
         let top_logprobs = |as_token_ids| {
-            let logprobs = decoded_logprobs_to_openai(&logprobs, 0, as_token_ids).unwrap();
+            let logprobs = decoded_logprobs_to_openai(
+                &logprobs,
+                0,
+                as_token_ids,
+                super::TopLogprobSource::SampledFirst,
+            )
+            .unwrap();
             serde_json::to_string(&logprobs.top_logprobs).unwrap()
         };
         expect_test::expect![[r#"[{"":-0.10000000149011612,"D":-3.0}]"#]]
@@ -429,7 +471,9 @@ mod tests {
         let sampled = entries[0].clone();
         entries.insert(0, sampled);
 
-        let logprobs = decoded_logprobs_to_openai(&logprobs, 0, false).unwrap();
+        let logprobs =
+            decoded_logprobs_to_openai(&logprobs, 0, false, super::TopLogprobSource::SampledFirst)
+                .unwrap();
         assert_eq!(
             logprobs.top_logprobs[0].as_ref().unwrap()[""],
             logprobs.token_logprobs[0].unwrap()
@@ -452,9 +496,13 @@ mod tests {
     }
 
     fn chat_top_logprobs_len(top_logprobs: i32) -> usize {
-        let chat_logprobs =
-            decoded_logprobs_to_openai_chat(&sample_logprobs(), top_logprobs, false)
-                .expect("chat logprobs");
+        let chat_logprobs = decoded_logprobs_to_openai_chat(
+            &sample_logprobs(),
+            top_logprobs,
+            false,
+            super::TopLogprobSource::SampledFirst,
+        )
+        .expect("chat logprobs");
         chat_logprobs.content.expect("content")[0].top_logprobs.len()
     }
 
@@ -473,8 +521,13 @@ mod tests {
         logprobs.positions[0].entries.insert(0, sampled);
 
         let top_tokens = |top_logprobs| {
-            let chat_logprobs =
-                decoded_logprobs_to_openai_chat(&logprobs, top_logprobs, false).unwrap();
+            let chat_logprobs = decoded_logprobs_to_openai_chat(
+                &logprobs,
+                top_logprobs,
+                false,
+                super::TopLogprobSource::SampledFirst,
+            )
+            .unwrap();
             chat_logprobs.content.unwrap()[0]
                 .top_logprobs
                 .iter()
@@ -492,7 +545,13 @@ mod tests {
         logprobs.positions[0].entries[0].rank = 0;
         logprobs.positions[0].entries[1].logprob = f32::NEG_INFINITY;
 
-        let response = decoded_logprobs_to_openai_chat(&logprobs, -1, false).unwrap();
+        let response = decoded_logprobs_to_openai_chat(
+            &logprobs,
+            -1,
+            false,
+            super::TopLogprobSource::SampledFirst,
+        )
+        .unwrap();
         let json = serde_json::to_string_pretty(&response).unwrap();
         expect_test::expect![[r#"
             {
