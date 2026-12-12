@@ -15,7 +15,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     GenerateTokensStreamResponse,
     ParseContext,
 )
-from vllm.outputs import CompletionOutput
+from vllm.outputs import CompletionOutput, WeightVersionSpan
 from vllm.renderers import BaseRenderer
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.tokenizers import get_tokenizer
@@ -37,7 +37,7 @@ def tokenizer():
 def _make_generate_response(
     token_ids: list[int] | None,
     request_id: str = "chatcmpl-test-id",
-    finish_reason: str = "stop",
+    finish_reason: str | None = "stop",
     logprobs: dict | None = None,
     prompt_logprobs: list | None = None,
     kv_transfer_params: dict | None = None,
@@ -452,6 +452,52 @@ async def test_derender_completion_stream_leaves_out_stop_token(tokenizer):
     )
     assert response.choices[0].text == _STOP_TEXT
     assert response.choices[0].stop_reason == bang
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_weight_versions", [None, False, True])
+@pytest.mark.parametrize("mode", ["non-streaming", "streaming", "finish-only"])
+async def test_derender_completion_preserves_requested_weight_versions(
+    tokenizer, return_weight_versions, mode
+):
+    derenderer = _make_derenderer(tokenizer)
+    request = (
+        None
+        if return_weight_versions is None
+        else CompletionRequest(
+            model=MODEL_NAME, prompt="Hi", return_weight_versions=return_weight_versions
+        )
+    )
+    token_ids = tokenizer.encode("Hello world", add_special_tokens=False)
+    span = WeightVersionSpan(version="step-10", start=0, end=len(token_ids))
+    payload = _make_generate_response([] if mode == "finish-only" else token_ids)
+    payload["choices"][0]["weight_versions"] = [
+        {"version": span.version, "start": span.start, "end": span.end}
+    ]
+    state = None
+    if mode == "finish-only":
+        token_chunk = _make_generate_response(token_ids, finish_reason=None)
+        response, state = await derenderer.derender_completion_stream(
+            MODEL_NAME,
+            GenerateTokensStreamResponse.model_validate(token_chunk),
+            completion_request=request,
+        )
+        assert response.choices[0].weight_versions is None
+
+    if mode != "non-streaming":
+        response, _ = await derenderer.derender_completion_stream(
+            MODEL_NAME,
+            GenerateTokensStreamResponse.model_validate(payload),
+            state=state,
+            completion_request=request,
+        )
+        choices = response.choices
+    else:
+        choices, _, _ = await derenderer.derender_completion(
+            [GenerateTokensResponse.model_validate(payload)],
+            completion_request=request,
+        )
+    assert choices[0].weight_versions == ([span] if return_weight_versions else None)
 
 
 @pytest.mark.asyncio
