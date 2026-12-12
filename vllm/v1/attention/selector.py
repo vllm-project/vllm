@@ -205,6 +205,19 @@ def get_attn_backend(
         _run_kv_cache_dtype=(
             cache_config.cache_dtype if cache_config is not None else None
         ),
+        _use_spec_decode=speculative_config is not None,
+        _run_is_hybrid=bool(getattr(vllm_config.model_config, "is_hybrid", False)),
+        _run_has_sliding_window=getattr(
+            getattr(vllm_config.model_config, "hf_text_config", None),
+            "sliding_window",
+            None,
+        )
+        is not None,
+        _run_kv_cache_dtype_skip_layers=(
+            tuple(cache_config.kv_cache_dtype_skip_layers)
+            if cache_config is not None
+            else ()
+        ),
     )
 
 
@@ -215,9 +228,14 @@ def _cached_get_attn_backend(
     num_heads: int | None = None,
     *,
     _run_kv_cache_dtype: CacheDType | None = None,
+    _use_spec_decode: bool = False,
+    _run_is_hybrid: bool = False,
+    _run_has_sliding_window: bool = False,
+    _run_kv_cache_dtype_skip_layers: tuple[str, ...] = (),
 ) -> type[AttentionBackend]:
-    # Some platform selectors inspect the run-wide cache dtype. Keep it in the
-    # cache key even though they read the value from the current config.
+    # Some platform selectors inspect run-wide config (e.g. cache dtype or
+    # speculative decoding). Keep it in the cache key even though they read the
+    # values from the current config.
     from vllm.platforms import current_platform
 
     attention_cls = current_platform.get_attn_backend_cls(

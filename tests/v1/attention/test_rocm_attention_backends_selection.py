@@ -580,11 +580,103 @@ def test_rdna_prefers_triton_attn(
     monkeypatch.setattr(rocm, "on_gfx1201", lambda: arch == "gfx1201")
     monkeypatch.setattr(rocm, "on_gfx1100", lambda: arch == "gfx1100")
     monkeypatch.setattr(rocm, "on_rdna4", lambda: arch in ("gfx1200", "gfx1201"))
+    monkeypatch.setattr(rocm, "on_gfx1x", lambda: True)
+    monkeypatch.setattr(rocm, "on_cdna", lambda: False)
     config = AttentionSelectorConfig(**{**_AUTO_KV, **selector_kwargs})
     backend_path = rocm.RocmPlatform.get_attn_backend_cls(
         selected_backend=selected_backend, attn_selector_config=config
     )
     assert backend_path == expected_backend.get_path()
+
+
+def _run_config(spec_decode=False, hybrid=False, sliding_window=None, skip_layers=()):
+    """A VllmConfig with the run-wide inputs ROCm ranks ROCM_ATTN by."""
+    from vllm.config import VllmConfig
+
+    config = VllmConfig()
+    if spec_decode:
+        config.speculative_config = SimpleNamespace(enable_adaptive_verification=False)
+    config.model_config = SimpleNamespace(
+        is_hybrid=hybrid,
+        hf_text_config=SimpleNamespace(sliding_window=sliding_window),
+        rswa_window=None,
+        attn_type="decoder",
+    )
+    if skip_layers:
+        config.cache_config.kv_cache_dtype_skip_layers = list(skip_layers)
+        config.cache_config.cache_dtype = "fp8"
+    return config
+
+
+# (AttentionSelectorConfig fields, _run_config kwargs) where ROCM_ATTN would
+# not run its HIP kernel on CDNA.
+_HIP_KERNEL_FALLBACKS = [
+    ({}, {"spec_decode": True}),
+    ({}, {"hybrid": True}),
+    # #71503: one sliding-window layer moves every layer off the kernel.
+    ({}, {"sliding_window": 4096}),
+    ({"has_sliding_window": True}, {}),
+    # #54438
+    ({"head_size": 256}, {}),
+    # #70172
+    ({}, {"skip_layers": ("0",)}),
+]
+
+
+@pytest.mark.parametrize(
+    "arch, expected_backend",
+    [
+        ("gfx1201", AttentionBackendEnum.TRITON_ATTN),
+        ("gfx1100", AttentionBackendEnum.TRITON_ATTN),
+        ("gfx1200", AttentionBackendEnum.ROCM_ATTN),
+        ("gfx1101", AttentionBackendEnum.ROCM_ATTN),
+        ("gfx1151", AttentionBackendEnum.ROCM_ATTN),
+    ],
+)
+def test_rdna_spec_decode_order_is_unchanged(
+    arch, expected_backend, mock_get_cdna_version, monkeypatch
+):
+    """Spec decode picks what dense does on RDNA, as on main. Ranking ROCM_ATTN
+    by its HIP kernel is for CDNA only."""
+    import vllm.platforms.rocm as rocm
+    from vllm.config import set_current_vllm_config
+
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: arch == "gfx1201")
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: arch == "gfx1100")
+    monkeypatch.setattr(rocm, "on_rdna4", lambda: arch in ("gfx1200", "gfx1201"))
+    monkeypatch.setattr(rocm, "on_gfx1x", lambda: True)
+    monkeypatch.setattr(rocm, "on_cdna", lambda: False)
+    with set_current_vllm_config(_run_config(spec_decode=True)):
+        backend_path = rocm.RocmPlatform.get_attn_backend_cls(
+            selected_backend=None,
+            attn_selector_config=AttentionSelectorConfig(**_AUTO_KV),
+        )
+    assert backend_path == expected_backend.get_path()
+
+
+@pytest.mark.parametrize(
+    "selector_kwargs, run_kwargs, uses_hip_kernel",
+    [
+        ({}, {}, True),
+        ({"head_size": 64}, {}, True),
+        ({"block_size": 32}, {}, True),
+        ({"dtype": torch.float16}, {}, True),
+        ({"kv_cache_dtype": "fp8"}, {}, True),
+        *[(*case, False) for case in _HIP_KERNEL_FALLBACKS],
+        ({"head_size": 96}, {}, False),
+        ({"head_size": 80}, {}, False),
+        ({"block_size": 64}, {}, False),
+        ({"dtype": torch.float32}, {}, False),
+    ],
+)
+def test_rocm_attn_uses_hip_kernel(selector_kwargs, run_kwargs, uses_hip_kernel):
+    import vllm.platforms.rocm as rocm
+
+    config = AttentionSelectorConfig(**{**_AUTO_KV, **selector_kwargs})
+    assert (
+        rocm._rocm_attn_uses_hip_kernel(config, _run_config(**run_kwargs))
+        == uses_hip_kernel
+    )
 
 
 @pytest.mark.parametrize("use_dcp", [False, True])
@@ -1189,6 +1281,105 @@ def test_unified_attn_drops_lhbnc_with_kv_connector():
 
     assert layouts
     assert all(layout.is_block_compact for layout in layouts)
+
+
+@pytest.mark.parametrize(
+    "aiter_found, use_aiter", [(False, False), (True, False), (True, True)]
+)
+@pytest.mark.parametrize("kv_connector", [False, True])
+@pytest.mark.parametrize("case", [({}, {}), *_HIP_KERNEL_FALLBACKS])
+def test_cdna_ranks_rocm_attn_after_aiter_unified_without_hip_kernel(
+    case,
+    kv_connector,
+    aiter_found,
+    use_aiter,
+    mock_get_cdna_version,
+    monkeypatch,
+):
+    """Where ROCM_ATTN would run its Triton fallbacks, ROCM_AITER_UNIFIED_ATTN
+    takes the top. Without aiter (aiter_found=False, e.g. gfx90a) or with
+    VLLM_ROCM_USE_AITER=1 (AITER MHA on) the order is main's."""
+    import vllm.platforms.rocm as rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.config import set_current_vllm_config
+
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx1x", lambda: False)
+    monkeypatch.setattr(rocm, "on_cdna", lambda: True)
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", use_aiter)
+    monkeypatch.setattr(rocm_aiter_ops, "_MHA_ENABLED", True)
+
+    B = AttentionBackendEnum
+    selector_kwargs, run_kwargs = case
+    config = AttentionSelectorConfig(
+        **{**_AUTO_KV, **selector_kwargs, "use_kv_connector": kv_connector}
+    )
+    with (
+        set_current_vllm_config(_run_config(**run_kwargs)),
+        patch("vllm._aiter_ops.is_aiter_found_and_supported", return_value=aiter_found),
+    ):
+        backend_path = rocm.RocmPlatform.get_attn_backend_cls(
+            selected_backend=None, attn_selector_config=config
+        )
+
+    moved = aiter_found and not use_aiter and not kv_connector and case != ({}, {})
+    if moved:
+        expected = B.ROCM_AITER_UNIFIED_ATTN
+    elif not kv_connector:
+        expected = B.ROCM_ATTN
+    elif use_aiter:
+        expected = B.ROCM_AITER_FA
+    elif aiter_found:
+        expected = B.ROCM_AITER_UNIFIED_ATTN
+    else:
+        expected = B.TRITON_ATTN
+    assert backend_path == expected.get_path()
+
+
+def test_cdna_keeps_rocm_attn_where_aiter_unified_rejects(
+    mock_get_cdna_version, monkeypatch
+):
+    """fp32 skips the HIP kernel, but ROCM_AITER_UNIFIED_ATTN rejects it, so
+    ROCM_ATTN is still picked rather than TRITON_ATTN."""
+    import vllm.platforms.rocm as rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm, "on_gfx1x", lambda: False)
+    monkeypatch.setattr(rocm, "on_cdna", lambda: True)
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", False)
+    config = AttentionSelectorConfig(**{**_AUTO_KV, "dtype": torch.float32})
+    with patch("vllm._aiter_ops.is_aiter_found_and_supported", return_value=True):
+        backend_path = rocm.RocmPlatform.get_attn_backend_cls(
+            selected_backend=None, attn_selector_config=config
+        )
+    assert backend_path == AttentionBackendEnum.ROCM_ATTN.get_path()
+
+
+@pytest.mark.parametrize(
+    "run_kwargs, key",
+    [
+        ({"spec_decode": True}, "_use_spec_decode"),
+        ({"hybrid": True}, "_run_is_hybrid"),
+        ({"sliding_window": 4096}, "_run_has_sliding_window"),
+        ({"skip_layers": ("0",)}, "_run_kv_cache_dtype_skip_layers"),
+    ],
+)
+def test_run_wide_ranking_inputs_are_in_selection_cache_key(run_kwargs, key):
+    """ROCm reads them from the run's config, so the selection cache is keyed by
+    them; a second engine in the same process does not reuse a stale choice."""
+    from vllm.config import set_current_vllm_config
+    from vllm.v1.attention import selector
+
+    keys = []
+    for config in (_run_config(), _run_config(**run_kwargs)):
+        with (
+            set_current_vllm_config(config),
+            patch.object(selector, "_cached_get_attn_backend") as cached,
+        ):
+            selector.get_attn_backend(128, torch.bfloat16, "auto")
+        keys.append(cached.call_args.kwargs[key])
+    assert keys[0] != keys[1]
 
 
 def test_ultraquant_starts_with_automatic_backend_selection(vllm_runner):
