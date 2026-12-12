@@ -1665,6 +1665,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         qkvz_input: QuantizedActivation | None = None,
+        *,
+        output_projection: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Forward pass with three parts:
         1. Input projection
@@ -1673,6 +1675,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         `qkvz_input`, if given, is `hidden_states` pre-quantized for
         in_proj_qkvz; in_proj_ba still reads `hidden_states`.
+        `output_projection` can replace the final BF16 projection for SP.
         """
         num_tokens = hidden_states.size(0)
         # ============================================================
@@ -1716,6 +1719,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 core_attn_out,
                 layer_name=_encode_layer_name(self.prefix),
             )
+            if output_projection is not None:
+                return output_projection(core_attn_out.flatten(-2))
             output, _ = self.out_proj(core_attn_out.flatten(-2))
             return output
 
@@ -1778,12 +1783,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 norm_before_gate=self.norm.norm_before_gate,
                 activation=self.norm.activation,
             )
+            if output_projection is not None:
+                assert isinstance(out_proj_input, torch.Tensor)
+                return output_projection(out_proj_input)
             output, _ = self.out_proj(out_proj_input)
             return output
 
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
+        if output_projection is not None:
+            return output_projection(self.norm(core_attn_out, z).flatten(-2))
         return self._output_projection(core_attn_out, z)
 
     def forward_xpu(
