@@ -186,6 +186,8 @@ pub struct RequestError {
     pub message: String,
     #[serde(default)]
     pub retryable: bool,
+    #[serde(default)]
+    pub reasons: Vec<String>,
 }
 
 impl RequestError {
@@ -193,6 +195,8 @@ impl RequestError {
     /// constraint the engine's backend cannot compile. Python raises
     /// `VLLMValidationError` for it.
     pub const VALIDATION_ERROR: &str = "validation_error";
+
+    pub const CACHE_LOAD_FAILED: &str = "cache_load_failed";
 
     /// Whether the request itself is invalid, so frontends report a client
     /// error.
@@ -1010,5 +1014,16 @@ mod tests {
             r#"messagepack decode failed for EngineCoreOutputs: invalid wire shape"#
         ]]
         .assert_eq(&error.to_string());
+    }
+
+    #[test]
+    fn legacy_request_error_preserves_retryability_without_reasons() {
+        let error: RequestError = serde_json::from_value(serde_json::json!({
+            "code": "engine_paused", "message": "Generation is paused.", "retryable": true
+        }))
+        .unwrap();
+        assert!(error.retryable);
+        assert!(error.reasons.is_empty());
+        assert!(!error.is_validation_error());
     }
 }

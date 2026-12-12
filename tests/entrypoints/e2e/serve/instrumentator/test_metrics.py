@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import json
+import os
 import time
 from http import HTTPStatus
+from pathlib import Path
 
 import openai
 import pytest
@@ -11,9 +14,13 @@ import requests
 from prometheus_client.parser import text_string_to_metric_families
 from transformers import AutoTokenizer
 
+from examples.disaggregated.kv_load_failure_recovery_offline import (
+    load_recovery_example_connector as example_connector,
+)
 from tests.conftest import LocalAssetServer
 from tests.utils import RemoteOpenAIServer
 from vllm import version
+from vllm.v1.request import Request
 
 MODELS = {
     "text": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
@@ -185,6 +192,74 @@ async def test_metrics_counts(
                 break
 
         assert found_metric, f"Did not find {metric_family} in prom endpoint"
+
+
+class FailingKVConnector(example_connector.LoadRecoveryExampleConnector):
+    """Trigger the example connector's simulated failure without a producer."""
+
+    def _found_match_for_request(self, request: Request) -> bool:
+        return True
+
+
+@pytest.mark.skip_rust_frontend("exercises Python OutputProcessor metrics")
+def test_cache_load_failure_metrics(tmp_path: Path):
+    model = "Qwen/Qwen3-0.6B"
+    kv_transfer_config = {
+        "kv_connector": FailingKVConnector.__name__,
+        "kv_connector_module_path": __name__,
+        "kv_role": "kv_consumer",
+        "kv_load_failure_policy": "fail",
+        "kv_connector_extra_config": {
+            "shared_storage_path": str(tmp_path),
+            "async_load": True,
+        },
+    }
+    args = [
+        "--enforce-eager",
+        "--max-model-len=128",
+        "--gpu-memory-utilization=0.3",
+        "--block-size=16",
+        "--no-enable-prefix-caching",
+        "--kv-transfer-config",
+        json.dumps(kv_transfer_config),
+    ]
+    repo_root = Path(__file__).resolve().parents[5]
+    pythonpath = os.pathsep.join(
+        path for path in (str(repo_root), os.environ.get("PYTHONPATH")) if path
+    )
+    env = {"PYTHONPATH": pythonpath, "VLLM_SERVER_DEV_MODE": "1"}
+    with (
+        RemoteOpenAIServer(model, args, env_dict=env) as server,
+        server.get_client() as client,
+    ):
+        prompt = [21, 43] * 32 + [21]
+        with pytest.raises(openai.APIStatusError, match="KV_LOAD_FAILED") as exc:
+            client.completions.create(model=model, prompt=prompt, max_tokens=1)
+        assert exc.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+
+        requests.post(server.url_for("pause"), timeout=10).raise_for_status()
+        with pytest.raises(openai.APIStatusError, match="Generation is paused") as exc:
+            client.completions.create(model=model, prompt=prompt, max_tokens=1)
+        assert exc.value.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+
+        response = requests.get(server.url_for("metrics"), timeout=10)
+        response.raise_for_status()
+        error_counter = "vllm:request_success_total"
+        expected_histograms = {
+            "vllm:e2e_request_latency_seconds_count": 1,
+            "vllm:time_to_first_token_seconds_count": 0,
+        }
+        metrics = {
+            sample.name: sample.value
+            for family in text_string_to_metric_families(response.text)
+            for sample in family.samples
+            if sample.name in expected_histograms
+            or (
+                sample.name == error_counter
+                and sample.labels["finished_reason"] == "error"
+            )
+        }
+        assert metrics == {error_counter: 1, **expected_histograms}
 
 
 EXPECTED_METRICS_V1 = [

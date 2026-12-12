@@ -38,7 +38,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
-from vllm.outputs import RequestError
+from vllm.outputs import CacheErrorReason, RequestError
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
@@ -294,10 +294,9 @@ class Scheduler(SchedulerInterface):
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
 
-        # Grammar compilation failures to finish as per-request errors in
-        # update_from_output.
-        self.grammar_compile_error_reqs: dict[str, RequestError] = {}
-        self.encoder_cache_mismatch_reqs: set[str] = set()
+        # Request errors to report in update_from_output.
+        self.pending_request_errors: dict[str, RequestError] = {}
+        self.pending_cache_error_reasons: dict[str, set[str]] = {}
         self._ec_metadata_resolver: PlaceholderMetadataResolver | None = None
 
         # Encoder-related.
@@ -1531,13 +1530,13 @@ class Scheduler(SchedulerInterface):
                     if num_new_tokens == 0:
                         # The request cannot be scheduled. Release any encoder
                         # cache hits pinned before num_new_tokens dropped to 0,
-                        # unless queued for mismatch error cleanup.
+                        # unless queued for cache error cleanup.
                         # Encoder-decoder models skip check_and_update_cache and
                         # their free() unconditionally adds slots.
                         if (
                             request.has_encoder_inputs
                             and not self.is_encoder_decoder
-                            and request_id not in self.encoder_cache_mismatch_reqs
+                            and request_id not in self.pending_cache_error_reasons
                         ):
                             self.encoder_cache_manager.free(request)
                         # Requeue it so it does not stall the requests behind it.
@@ -2193,6 +2192,9 @@ class Scheduler(SchedulerInterface):
             num_output_tokens=num_output_tokens,
         )
 
+    def _add_cache_error(self, req_id: str, reason: CacheErrorReason) -> None:
+        self.pending_cache_error_reasons.setdefault(req_id, set()).add(reason.value)
+
     def _reject_on_encoder_cache_embed_mismatch(
         self,
         request: Request,
@@ -2213,7 +2215,9 @@ class Scheduler(SchedulerInterface):
             input_id,
             requested_num_encoder_embeds,
         )
-        self.encoder_cache_mismatch_reqs.add(request.request_id)
+        self._add_cache_error(
+            request.request_id, CacheErrorReason.ENCODER_CACHE_SIZE_MISMATCH
+        )
         return True
 
     def _reject_on_missing_encoder_input(self, request: Request, input_id: int) -> bool:
@@ -2246,7 +2250,9 @@ class Scheduler(SchedulerInterface):
             input_id,
             feature.identifier,
         )
-        self.encoder_cache_mismatch_reqs.add(request.request_id)
+        self._add_cache_error(
+            request.request_id, CacheErrorReason.ENCODER_INPUT_UNAVAILABLE
+        )
         return True
 
     def _allocate_encoder_inputs(
@@ -2918,19 +2924,25 @@ class Scheduler(SchedulerInterface):
         for request in continuing_reqs:
             self._enqueue_waiting_request(request)
 
-        request_errors = self.grammar_compile_error_reqs
-        self.grammar_compile_error_reqs = {}
-        error_req_ids = set(request_errors)
-        error_req_ids.update(self.encoder_cache_mismatch_reqs)
-        self.encoder_cache_mismatch_reqs.clear()
+        # Collect this update's cache failures from scheduling and connectors.
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
-            error_req_ids.update(failed_kv_load_req_ids)
+            for req_id in failed_kv_load_req_ids:
+                self._add_cache_error(req_id, CacheErrorReason.KV_LOAD_FAILED)
             if self.aux_output_connector is not None:
                 self.aux_output_connector.loads_failed(failed_kv_load_req_ids)
         if self.ec_connector is not None:
-            # An encoder input the connector can no longer obtain. Failing is
-            # retryable: re-issuing the request re-runs the encode.
-            error_req_ids.update(self.ec_connector.take_unavailable_requests())
+            for req_id in self.ec_connector.take_unavailable_requests():
+                self._add_cache_error(req_id, CacheErrorReason.EC_LOAD_FAILED)
+
+        # Build one error per request from its cache failure reasons. Keep any
+        # error already recorded for that request, such as a grammar validation error.
+        for req_id, reasons in self.pending_cache_error_reasons.items():
+            if req_id not in self.pending_request_errors:
+                self.pending_request_errors[req_id] = RequestError.from_cache_errors(
+                    reasons
+                )
+        self.pending_cache_error_reasons.clear()
+        error_req_ids = set(self.pending_request_errors)
 
         if error_req_ids:
             error_reqs = self.finish_requests(
@@ -2944,9 +2956,10 @@ class Scheduler(SchedulerInterface):
                         finish_reason=request.get_finished_reason(),
                         events=request.take_events(),
                         trace_headers=request.trace_headers,
-                        error=request_errors.get(request.request_id),
+                        error=self.pending_request_errors[request.request_id],
                     )
                 )
+        self.pending_request_errors.clear()
 
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:
@@ -4115,7 +4128,7 @@ class Scheduler(SchedulerInterface):
             if not struct_output_req or struct_output_req.grammar is None:
                 return False
             if isinstance(struct_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                self.pending_request_errors[request.request_id] = RequestError(
                     code="validation_error",
                     message=f"Invalid structured outputs: {struct_output_req.grammar}",
                 )
