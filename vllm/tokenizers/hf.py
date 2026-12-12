@@ -4,9 +4,10 @@ import contextlib
 import copy
 import queue
 from pathlib import Path
-from typing import TypeAlias, TypeVar
+from typing import Any, TypeAlias, TypeVar
 
 from transformers import AutoTokenizer, BatchEncoding, PythonBackend, TokenizersBackend
+from transformers.models.auto.tokenization_auto import get_tokenizer_config
 
 from vllm.transformers_utils.config import get_sentence_transformer_tokenizer_config
 
@@ -180,6 +181,34 @@ def get_cached_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
     return cached_tokenizer
 
 
+def _maybe_restore_add_eos_token(
+    tokenizer: HfTokenizer,
+    path_or_repo_id: str | Path,
+    *,
+    revision: str | None,
+    download_dir: str | None,
+    kwargs: dict[str, Any],
+) -> None:
+    """Restore `add_eos_token=True` when `tokenizer_config.json` enables it
+    but Transformers v5's `TokenizersBackend` leaves it disabled."""
+    if (
+        "add_eos_token" in kwargs
+        or not isinstance(tokenizer, TokenizersBackend)
+        or getattr(tokenizer, "add_eos_token", True)
+        or tokenizer.eos_token is None
+    ):
+        return
+    cfg_kwargs = {k: kwargs[k] for k in ("local_files_only", "token") if k in kwargs}
+    tokenizer_config = get_tokenizer_config(
+        path_or_repo_id,
+        revision=revision,
+        cache_dir=download_dir,
+        **cfg_kwargs,
+    )
+    if tokenizer_config.get("add_eos_token") is True:
+        tokenizer.add_eos_token = True
+
+
 class CachedHfTokenizer(TokenizerLike):
     @classmethod
     def from_pretrained(
@@ -200,6 +229,24 @@ class CachedHfTokenizer(TokenizerLike):
                 cache_dir=download_dir,
                 **kwargs,
             )
+        except AttributeError as e:
+            # Legacy custom tokenizers (e.g. BAAI/bge-code-v1) assign attributes
+            # like `add_eos_token` before `super().__init__`, raising
+            # `AttributeError: ... has no attribute verbose` on Transformers v5.
+            if trust_remote_code and "verbose" in str(e):
+                try:
+                    tokenizer = AutoTokenizer.from_pretrained(
+                        path_or_repo_id,
+                        *args,
+                        trust_remote_code=False,
+                        revision=revision,
+                        cache_dir=download_dir,
+                        **kwargs,
+                    )
+                except Exception:
+                    raise e from None
+            else:
+                raise e
         except ValueError as e:
             # If the error pertains to the tokenizer class not existing or not
             # currently being imported,
@@ -221,6 +268,14 @@ class CachedHfTokenizer(TokenizerLike):
                 raise RuntimeError(err_msg) from e
             else:
                 raise e
+
+        _maybe_restore_add_eos_token(
+            tokenizer,
+            path_or_repo_id,
+            revision=revision,
+            download_dir=download_dir,
+            kwargs=kwargs,
+        )
 
         # The special_tokens in tokenizer should also be
         # controlled by do_lower_case in encoder_config
