@@ -10,9 +10,12 @@ use serde_json::Value;
 use vllm_text::tokenizer::DynTokenizer;
 
 use super::prompt_writer::{PromptWriter, SpecialTokenizer};
-use super::{ChatRenderer, RenderedPrompt};
+use super::{ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext};
 use crate::error::Result;
 use crate::request::ChatRequest;
+
+/// Config `model_type` of the multimodal GLM-5.3 checkpoints.
+pub(crate) const GLM5_NEXT_MODEL_TYPE: &str = "glm5_next";
 
 #[derive(Clone, Default)]
 pub struct Glm5NextChatRenderer {
@@ -44,6 +47,14 @@ impl Glm5NextChatRenderer {
     pub fn with_multimodal(mut self, enabled: bool) -> Self {
         self.multimodal = enabled;
         self
+    }
+
+    pub fn create(ctx: RendererContext<'_>) -> Result<DynChatRenderer> {
+        Ok(Arc::new(
+            Self::new(ctx.default_chat_template_kwargs)
+                .with_multimodal(ctx.model_type == GLM5_NEXT_MODEL_TYPE)
+                .with_tokenizer(ctx.tokenizer)?,
+        ))
     }
 }
 

@@ -14,11 +14,13 @@ Run with:
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
 from transformers import AutoTokenizer
 
+from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.models.deepseek_ocr import (
     DeepseekOCRForCausalLM,
     DeepseekOCRImagePixelInputs,
@@ -308,3 +310,37 @@ def test_image_budget_covers_every_tile_layout(model_id, kwargs):
     ]
     budget = get_mm_max_toks_per_item(processor, {"image": 1}, None)["image"]
     assert budget == max(lengths)
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize(
+    "model_id", [MODEL_ID, "baidu/Unlimited-OCR", "baidu/Unlimited-OCR-2"]
+)
+def test_mm_device_do_normalize(model_id: str):
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 1})
+    assert ctx.model_config.multimodal_config.mm_device_do_normalize
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    input_norm = FusedMMInputNorm([0.5] * 3, [0.5] * 3, 1 / 255, layout="bchw")
+
+    rng = np.random.RandomState(0)
+    image = Image.fromarray(rng.randint(0, 256, (800, 1200, 3), dtype=np.uint8))
+
+    def run(device_normalize: bool) -> dict[str, torch.Tensor]:
+        ctx.model_config.multimodal_config.mm_device_do_normalize = device_normalize
+        out = processor(
+            "<image>",
+            mm_items=processor.info.parse_mm_data({"image": [image]}),
+            hf_processor_mm_kwargs={},
+        )
+        return out["mm_kwargs"].get_data()
+
+    raw = run(True)
+    normalized = run(False)
+
+    for key in ("pixel_values", "images_crop"):
+        assert raw[key].dtype == torch.uint8
+        assert raw[key].shape[0] > 0
+        torch.testing.assert_close(
+            input_norm.forward_native(raw[key], normalized[key].dtype),
+            normalized[key],
+        )

@@ -68,6 +68,22 @@ def validate_cache_salt(cache_salt: object) -> None:
         )
 
 
+def validate_beam_search_request(data: dict) -> None:
+    """Reject logprob options that beam search does not compute."""
+    if not data.get("use_beam_search"):
+        return
+    if data.get("logprob_token_ids"):
+        raise VLLMValidationError(
+            "`logprob_token_ids` is not supported with beam search.",
+            parameter="logprob_token_ids",
+        )
+    if data.get("prompt_logprobs") is not None:
+        raise VLLMValidationError(
+            "`prompt_logprobs` is not supported with beam search.",
+            parameter="prompt_logprobs",
+        )
+
+
 def resolve_return_mm_kwargs_alias(data: Any) -> Any:
     """Map the deprecated `return_mm_kwargs=False` onto `mm_payload="none"`."""
     if (

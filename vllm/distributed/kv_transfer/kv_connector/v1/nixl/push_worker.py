@@ -27,8 +27,8 @@ the handshake-completion callback sets the same event after a deferred
 PUSH_REG send or a deferred push WRITE has been queued. When a request's
 lease expires (the base worker reports it via `done_sending`) or the WRITE completes,
 `get_finished` enqueues an eviction onto `_evict_finished_inbox` so
-the writer drops any leftover `_push_finished_blocks` /
-`_pending_d_registrations` and stops self-polling.
+the writer drops any leftover `_push_finished_blocks` and stops
+self-polling.
 """
 
 import queue
@@ -50,15 +50,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
+    KV_CHECKSUM_NOTIF_PREFIX,
     PUSH_REG_NOTIF_PREFIX,
     NixlConnectorMetadata,
     RemoteMeta,
     ReqId,
     ReqMeta,
     TransferHandle,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
-    get_base_request_id,
+    TransferId,
 )
 from vllm.logger import init_logger
 
@@ -112,12 +111,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._sending_transfers_lock = threading.Lock()
 
         # Writer-thread owned matching state.
-        # P-side: finished request blocks received from scheduler metadata
-        # that have not yet been matched with an incoming D registration.
-        self._push_finished_blocks: dict[ReqId, BlockIds] = {}
+        # P-side: finished request blocks (and their transfer_id) received from
+        # scheduler metadata that have not yet been matched with an incoming D
+        # registration.
+        self._push_finished_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
+        # P-side: KV checksums of finished requests, sent on their WRITE
+        # completion notifs; kept until the request is evicted.
+        self._push_kv_checksums: dict[ReqId, bytes] = {}
         # P-side: D registrations received via NIXL notification that have
-        # not yet been matched with a finished P request.
-        self._pending_d_registrations: dict[ReqId, dict[str, Any]] = {}
+        # not yet been matched with a finished P request. Keyed by transfer_id
+        # since D request ids can repeat across D instances.
+        self._pending_d_registrations: dict[TransferId, dict[str, Any]] = {}
         # Requests being submitted or with WRITEs in flight -> destination
         # engine. Guarded by ``_sending_transfers_lock``.
         self._inflight_pushes: dict[ReqId, EngineId] = {}
@@ -125,8 +129,13 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # Cross-thread channels.
         self._reg_send_inbox: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
-        self._finished_blocks_inbox: queue.Queue[tuple[str, BlockIds]] = queue.Queue()
+        self._finished_blocks_inbox = queue.Queue[
+            tuple[str, BlockIds, TransferId, bytes | None]
+        ]()
         self._pending_completion_notifs: queue.Queue[bytes] = queue.Queue()
+        # D-side, main thread: KV checksums received on completion notifs,
+        # reported by the get_transfer_results that drains the notifs.
+        self._received_kv_checksums: dict[ReqId, bytes] = {}
         # Main thread → writer: req_ids whose lease has expired or whose
         # WRITE has completed. Writer drops them from
         # ``_push_finished_blocks`` so an unmatched entry doesn't keep the
@@ -236,8 +245,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # --- P-side: newly finished blocks awaiting a D registration match ---
         # After lease tracking, so the writer can tell a released request.
         if metadata.push_finished_blocks:
-            for req_id, block_ids in metadata.push_finished_blocks.items():
-                self._finished_blocks_inbox.put((req_id, block_ids))
+            for req_id, (blocks, transfer_id) in metadata.push_finished_blocks.items():
+                checksums = metadata.push_finished_kv_checksums.get(req_id)
+                self._finished_blocks_inbox.put(
+                    (req_id, blocks, transfer_id, checksums)
+                )
             self._push_writer_wake.set()
 
         self._step_housekeeping()
@@ -268,26 +280,25 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 # 3. P-side finished blocks; match against pending regs.
                 while True:
                     try:
-                        rid, blocks = self._finished_blocks_inbox.get_nowait()
+                        rid, blocks, transfer_id, checksums = (
+                            self._finished_blocks_inbox.get_nowait()
+                        )
                     except queue.Empty:
                         break
-                    matched = self._pop_matching_registration(rid)
-                    if matched is not None:
-                        self._do_start_push_kv(rid, blocks, matched)
-                    else:
-                        self._push_finished_blocks[rid] = blocks
+                    if checksums is not None:
+                        self._push_kv_checksums[rid] = checksums
+                    self._handle_finished_blocks(rid, blocks, transfer_id)
 
                 # 3b. Evict finished blocks for requests that have either
                 # completed (WRITE acknowledged) or whose lease expired
-                # without a D registration.  Drop pending registrations
-                # for the same reason so we don't leak state.
+                # without a D registration.
                 while True:
                     try:
                         rid = self._evict_finished_inbox.get_nowait()
                     except queue.Empty:
                         break
                     self._push_finished_blocks.pop(rid, None)
-                    self._pending_d_registrations.pop(rid, None)
+                    self._push_kv_checksums.pop(rid, None)
 
                 # 4. NIXL notifs: route PUSH_REG; forward the rest.
                 for notifs in self.nixl_wrapper.get_new_notifs().values():
@@ -318,13 +329,26 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         if not isinstance(rid, str):
             logger.warning("PUSH_REG notif missing request_id; dropping")
             return
+        transfer_id = reg_data.get("transfer_id")
+        if not isinstance(transfer_id, str):
+            logger.warning("PUSH_REG notif for %s missing transfer_id; dropping", rid)
+            return
 
-        match = self._pop_matching_finished_blocks(rid)
+        match = self._pop_matching_finished_blocks(transfer_id)
         if match is not None:
             fin_id, blocks = match
             self._do_start_push_kv(fin_id, blocks, reg_data)
         else:
-            self._pending_d_registrations[rid] = reg_data
+            self._pending_d_registrations[transfer_id] = reg_data
+
+    def _handle_finished_blocks(
+        self, request_id: str, blocks: BlockIds, transfer_id: TransferId
+    ) -> None:
+        matched = self._pending_d_registrations.pop(transfer_id, None)
+        if matched is not None:
+            self._do_start_push_kv(request_id, blocks, matched)
+            return
+        self._push_finished_blocks[request_id] = (blocks, transfer_id)
 
     # --- D-side registration send (writer thread) ---------------------- #
 
@@ -409,36 +433,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     # --- Matching helpers --------------------------------------------- #
 
-    def _pop_matching_registration(self, request_id: str) -> dict[str, Any] | None:
-        """Pop the D-side registration matching *request_id*.
-
-        Exact key first, then a match after stripping the random suffix from
-        both sides. No match leaves the request unmatched (push not started).
-        """
-        data = self._pending_d_registrations.pop(request_id, None)
-        if data is not None:
-            return data
-        base_id = get_base_request_id(request_id)
-        for reg_id in list(self._pending_d_registrations):
-            if get_base_request_id(reg_id) == base_id:
-                return self._pending_d_registrations.pop(reg_id)
-        return None
-
     def _pop_matching_finished_blocks(
-        self, request_id: str
+        self, transfer_id: TransferId
     ) -> tuple[str, BlockIds] | None:
-        """Pop the P-side finished blocks matching *request_id*.
-
-        Same lookup as `_pop_matching_registration`: exact key, then a
-        match after stripping the random suffix from both sides.
-        """
-        blocks = self._push_finished_blocks.pop(request_id, None)
-        if blocks is not None:
-            return request_id, blocks
-        base_id = get_base_request_id(request_id)
-        for fin_id in list(self._push_finished_blocks):
-            if get_base_request_id(fin_id) == base_id:
-                return fin_id, self._push_finished_blocks.pop(fin_id)
+        """Pop the P-side finished blocks with the same *transfer_id*."""
+        for fin_id, (blocks, fin_transfer_id) in self._push_finished_blocks.items():
+            if fin_transfer_id == transfer_id:
+                del self._push_finished_blocks[fin_id]
+                return fin_id, blocks
         return None
 
     # --- WRITE transfer logic (writer thread) ------------------------- #
@@ -670,7 +672,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         """
         assert self.transfer_topo is not None
         remote_info = self.transfer_topo.get_engine_info(dst_engine_id)
-        notif_id = f"{remote_request_id}:{self.world_size}".encode()
+        # The notif D receives when the WRITE completes, with the request's KV
+        # checksums if the scheduler sent any.
+        if (checksums := self._push_kv_checksums.get(request_id)) is not None:
+            notif_id = KV_CHECKSUM_NOTIF_PREFIX + msgspec.msgpack.encode(
+                (remote_request_id, self.world_size, checksums)
+            )
+        else:
+            notif_id = f"{remote_request_id}:{self.world_size}".encode()
 
         if len(local_block_ids) == 0:
             logger.warning("No blocks to push for request %s", request_id)
@@ -753,12 +762,24 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             except queue.Empty:
                 break
 
-            msg = notif.decode("utf-8")
-            if msg.startswith(HB_NOTIF_PREFIX):
-                self._handle_heartbeat(msg[len(HB_NOTIF_PREFIX) :])
-                continue
+            if notif.startswith(KV_CHECKSUM_NOTIF_PREFIX):
+                try:
+                    req_id, _tp_size, checksums = msgspec.msgpack.decode(
+                        notif[len(KV_CHECKSUM_NOTIF_PREFIX) :],
+                        type=tuple[str, int, bytes],
+                    )
+                except msgspec.DecodeError:
+                    logger.exception("Failed to decode a KV checksum notif")
+                    continue
+                if req_id in self._recving_metadata:
+                    self._received_kv_checksums[req_id] = checksums
+            else:
+                msg = notif.decode("utf-8")
+                if msg.startswith(HB_NOTIF_PREFIX):
+                    self._handle_heartbeat(msg[len(HB_NOTIF_PREFIX) :])
+                    continue
 
-            req_id = msg.rsplit(":", 1)[0]
+                req_id = msg.rsplit(":", 1)[0]
 
             if (meta := self._recving_metadata.get(req_id)) is None:
                 # The lease may have expired before the notif arrived.
@@ -820,4 +841,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         if done_sending:
             self._push_writer_wake.set()
 
+        results.kv_checksums = self._received_kv_checksums
+        self._received_kv_checksums = {}
         return results

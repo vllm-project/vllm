@@ -19,7 +19,11 @@ from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer
 from vllm.sampling_params import SamplingParams
 from vllm.tasks import SupportedTask
-from vllm.v1.engine import CheckpointState, EngineCoreRequest
+from vllm.v1.engine import (
+    CheckpointState,
+    EngineCoreRequest,
+    KVCacheGroupMetadata,
+)
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
 from vllm.v1.kv_hints import KvHintsEnvelope
@@ -222,9 +226,13 @@ class EngineClient(ABC):
         ...
 
     @abstractmethod
-    async def checkpoint_prepare(self, mode: "PauseMode" = "wait") -> str | None:
+    async def checkpoint_prepare(
+        self, mode: "PauseMode" = "wait", release_weights: bool = False
+    ) -> str | None:
         """Drain with `mode`, then release what a checkpoint must not contain.
-        Returns why the engine cannot prepare, with nothing changed, or None."""
+        With `release_weights`, also release model weights (reloaded on
+        restore). Returns why the engine cannot prepare, with nothing changed,
+        or None."""
         ...
 
     @abstractmethod
@@ -321,6 +329,10 @@ class EngineClient(ABC):
 
     async def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         """Get supported tasks."""
+        raise NotImplementedError
+
+    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
+        """Get the engine's KV cache group layout."""
         raise NotImplementedError
 
     async def init_weight_transfer_engine(

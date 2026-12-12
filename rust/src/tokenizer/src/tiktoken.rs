@@ -24,14 +24,14 @@ const QWEN_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{
 /// Kimi BPE pattern from `moonshotai/Kimi-K2-Instruct/tokenization_kimi.py`.
 const KIMI_PATTERN: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// Fallback number of reserved special-token slots to assume when the model's
-/// `config.json` is not available (so we cannot read `vocab_size` directly).
+/// Fallback number of reserved special-token slots to assume when the caller
+/// passes no model `vocab_size`.
 ///
 /// 256 is the value used by Kimi K2 / K2.5 (`tokenization_kimi.py`'s
 /// `num_reserved_special_tokens`) and by Llama 3, and it appears to be the most
-/// common convention among modern tiktoken-based HF tokenizers. When
-/// `config.json` *is* present we honour the model's actual `vocab_size` instead
-/// of this fallback — see `Self::new`.
+/// common convention among modern tiktoken-based HF tokenizers. When a
+/// `vocab_size` is given we honour it instead of this fallback — see
+/// [`TiktokenOptions::vocab_size`].
 const FALLBACK_NUM_RESERVED_SPECIAL_TOKENS: u32 = 256;
 const DISABLE_RIPTOKEN_ENV: &str = "VLLM_RS_DISABLE_RIPTOKEN";
 
@@ -60,33 +60,17 @@ struct TiktokenTokenizerConfig {
     added_tokens_decoder: FxHashMap<u32, AddedToken>,
 }
 
-/// Minimal subset of model `config.json` needed by the tiktoken loader.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct TiktokenModelConfig {
-    model_type: Option<String>,
-    vocab_size: Option<u32>,
-    text_config: Option<Box<TiktokenModelConfig>>,
-}
-
-impl TiktokenModelConfig {
-    /// Read `model_type` from a model `config.json` value, falling back to a
-    /// single-level nested `text_config.model_type` for composite (e.g.
-    /// multimodal) configs that keep text metadata under a `text_config`
-    /// object.
-    fn effective_model_type(&self) -> Option<&str> {
-        self.model_type
-            .as_deref()
-            .or_else(|| self.text_config.as_deref()?.effective_model_type())
-    }
-
-    /// Read `vocab_size` from a model `config.json` value, falling back to a
-    /// single-level nested `text_config.vocab_size` for composite (e.g.
-    /// multimodal) configs that keep text metadata under a `text_config`
-    /// object — matching the same shape `ModelConfig` parses.
-    fn effective_vocab_size(&self) -> Option<u32> {
-        self.vocab_size.or_else(|| self.text_config.as_deref()?.effective_vocab_size())
-    }
+/// What the tiktoken loader takes from the model config. The caller passes the
+/// effective config it already resolved; the tokenizer does not open
+/// `config.json` itself.
+#[derive(Debug, Clone, Copy)]
+pub struct TiktokenOptions<'a> {
+    /// The model's `model_type`, which selects the BPE split pattern:
+    /// `cl100k_base` unless the model type has its own.
+    pub model_type: Option<&'a str>,
+    /// The model's vocabulary size, which bounds the reserved special-token
+    /// range after the BPE vocabulary.
+    pub vocab_size: Option<u32>,
 }
 
 /// Tiktoken tokenizer from `tiktoken.model` or `*.tiktoken` BPE files.
@@ -262,14 +246,13 @@ impl TiktokenTokenizer {
     /// repos that ship tiktoken files (e.g. DeepSeek, Kimi K2).
     ///
     /// Special / added tokens are read from `tokenizer_config.json` in the same
-    /// directory when present. The `cl100k_base` regex pattern is used as a
-    /// reasonable default.
-    pub fn new(path: &Path) -> Result<Self> {
+    /// directory when present.
+    pub fn new(path: &Path, options: TiktokenOptions<'_>) -> Result<Self> {
         if std::env::var_os(DISABLE_RIPTOKEN_ENV).is_some() {
-            return Self::new_tiktoken_rs(path);
+            return Self::new_tiktoken_rs(path, options);
         }
 
-        match Self::new_riptoken(path) {
+        match Self::new_riptoken(path, options) {
             Ok(tokenizer) => Ok(tokenizer),
             Err(error) => {
                 warn!(
@@ -277,21 +260,21 @@ impl TiktokenTokenizer {
                     error = %error.as_report(),
                     "failed to load tokenizer with riptoken; falling back to tiktoken-rs"
                 );
-                Self::new_tiktoken_rs(path)
+                Self::new_tiktoken_rs(path, options)
             }
         }
     }
 
     /// Load from `tiktoken.model` / `*.tiktoken` with riptoken.
-    pub fn new_riptoken(path: &Path) -> Result<Self> {
+    pub fn new_riptoken(path: &Path, options: TiktokenOptions<'_>) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with riptoken (BPE file)");
 
-        let config = LoadedTiktokenConfig::load(path)?;
+        let config = LoadedTiktokenConfig::load(path, options.vocab_size)?;
         let allowed_special_tokens = config.special_tokens_encoder.keys().cloned().collect();
         let inner = riptoken::CoreBPE::new(
             config.encoder.into_iter().collect(),
             config.special_tokens_encoder.into_iter().collect(),
-            config.pattern,
+            bpe_pattern(options.model_type),
         )
         .map_err(|error| {
             backend!(
@@ -310,15 +293,15 @@ impl TiktokenTokenizer {
     }
 
     /// Load from `tiktoken.model` / `*.tiktoken` with tiktoken-rs.
-    pub fn new_tiktoken_rs(path: &Path) -> Result<Self> {
+    pub fn new_tiktoken_rs(path: &Path, options: TiktokenOptions<'_>) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with tiktoken-rs (BPE file)");
 
-        let config = LoadedTiktokenConfig::load(path)?;
+        let config = LoadedTiktokenConfig::load(path, options.vocab_size)?;
         let special_token_ids_by_text = config.special_tokens_encoder.clone();
         let inner = tiktoken_rs::CoreBPE::new(
             config.encoder,
             config.special_tokens_encoder,
-            config.pattern,
+            bpe_pattern(options.model_type),
         )
         .map_err(|error| {
             backend!(
@@ -342,11 +325,10 @@ struct LoadedTiktokenConfig {
     encoder: FxHashMap<Vec<u8>, u32>,
     special_tokens_encoder: FxHashMap<String, u32>,
     metadata: TokenMetadata,
-    pattern: &'static str,
 }
 
 impl LoadedTiktokenConfig {
-    fn load(path: &Path) -> Result<Self> {
+    fn load(path: &Path, vocab_size: Option<u32>) -> Result<Self> {
         let content = std::fs::read_to_string(path).map_err(|error| {
             backend!(
                 "failed to read tiktoken file {}: {}",
@@ -387,15 +369,6 @@ impl LoadedTiktokenConfig {
             .map(|config: TiktokenTokenizerConfig| config.added_tokens_decoder)
             .unwrap_or_default();
 
-        let model_config: Option<TiktokenModelConfig> = parent_dir
-            .map(|dir| dir.join("config.json"))
-            .filter(|p| p.exists())
-            .and_then(|config_path| {
-                let content = std::fs::read_to_string(&config_path).ok()?;
-                parse_checkpoint_json(&content).ok()
-            });
-        let vocab_size_from_config = model_config.as_ref().and_then(|c| c.effective_vocab_size());
-
         // Build the full special-tokens encoder by populating the reserved
         // range that follows the BPE vocabulary. Unknown reserved slots get
         // Python-compatible placeholder names so sampled ids can still decode.
@@ -406,7 +379,7 @@ impl LoadedTiktokenConfig {
         let num_base_tokens =
             encoder.values().copied().max().map_or(0, |max_rank| max_rank.saturating_add(1));
         let max_added_id = added_tokens_by_id.keys().copied().max().unwrap_or(0);
-        let reserved_end = vocab_size_from_config
+        let reserved_end = vocab_size
             .unwrap_or_else(|| num_base_tokens.saturating_add(FALLBACK_NUM_RESERVED_SPECIAL_TOKENS))
             .max(num_base_tokens)
             .max(max_added_id.saturating_add(1));
@@ -443,8 +416,6 @@ impl LoadedTiktokenConfig {
             token_by_id.insert(id, token.clone());
         }
 
-        let pattern = model_config.as_ref().map_or(CL100K_BASE_PATTERN, detect_bpe_pattern);
-
         Ok(Self {
             encoder,
             special_tokens_encoder,
@@ -455,7 +426,6 @@ impl LoadedTiktokenConfig {
                 non_special_added_tokens,
                 token_by_id,
             },
-            pattern,
         })
     }
 }
@@ -545,15 +515,13 @@ impl Tokenizer for TiktokenTokenizer {
     }
 }
 
-/// Select the BPE regex pattern for a tiktoken model based on `config.json`.
+/// Select the BPE regex pattern for a tiktoken model by its `model_type`.
 ///
 /// Most tiktoken models use the `cl100k_base` regex. Kimi and Qwen4 models ship
 /// custom regexes in their Python tokenizer implementations; we mirror the
 /// explicit `model_type` switch used by Dynamo instead of heuristically parsing
 /// Python source files.
-fn detect_bpe_pattern(config: &TiktokenModelConfig) -> &'static str {
-    let model_type = config.effective_model_type();
-
+fn bpe_pattern(model_type: Option<&str>) -> &'static str {
     match model_type {
         Some("kimi" | "kimi_k2" | "kimi_k25" | "kimi_k3" | "kimi_k31" | "deepseek_v3") => {
             KIMI_PATTERN
@@ -572,16 +540,18 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        CL100K_BASE_PATTERN, KIMI_PATTERN, QWEN_PATTERN, TiktokenModelConfig, TiktokenTokenizer,
-        TiktokenTokenizerConfig, detect_bpe_pattern,
+        CL100K_BASE_PATTERN, KIMI_PATTERN, QWEN_PATTERN, TiktokenOptions, TiktokenTokenizer,
+        TiktokenTokenizerConfig, bpe_pattern,
     };
     use crate::{AddedTokens, Tokenizer};
 
-    macro_rules! config_json {
-        ($($json:tt)+) => {
-            serde_json::from_value::<TiktokenModelConfig>(serde_json::json!($($json)+)).unwrap()
-        };
-    }
+    /// Options with no model type and no model `vocab_size`, so the
+    /// constructor takes the `cl100k_base` pattern and the
+    /// `FALLBACK_NUM_RESERVED_SPECIAL_TOKENS` (256) path.
+    const DEFAULT_OPTIONS: TiktokenOptions<'static> = TiktokenOptions {
+        model_type: None,
+        vocab_size: None,
+    };
 
     /// Write a minimal `*.tiktoken` BPE file (one token per byte 0..=255) into
     /// `dir` and return its path. The single-byte vocab is enough to
@@ -619,20 +589,18 @@ mod tests {
         path
     }
 
-    /// Build a `TiktokenTokenizer` from the synthetic BPE file with no sibling
-    /// config files, so the constructor takes the
-    /// `FALLBACK_NUM_RESERVED_SPECIAL_TOKENS` (256) path.
-    fn explicit_backends(path: &Path) -> Vec<TiktokenTokenizer> {
+    /// Build a `TiktokenTokenizer` with each backend from a BPE file.
+    fn explicit_backends(path: &Path, options: TiktokenOptions<'_>) -> Vec<TiktokenTokenizer> {
         vec![
-            TiktokenTokenizer::new_riptoken(path).expect("load riptoken backend"),
-            TiktokenTokenizer::new_tiktoken_rs(path).expect("load tiktoken-rs backend"),
+            TiktokenTokenizer::new_riptoken(path, options).expect("load riptoken backend"),
+            TiktokenTokenizer::new_tiktoken_rs(path, options).expect("load tiktoken-rs backend"),
         ]
     }
 
     fn tiktoken_backends() -> (Vec<TiktokenTokenizer>, TempDir) {
         let dir = tempfile::tempdir().expect("create temp dir");
         let path = write_synthetic_bpe_file(dir.path());
-        (explicit_backends(&path), dir)
+        (explicit_backends(&path, DEFAULT_OPTIONS), dir)
     }
 
     /// Verify that tiktoken decode uses lossy UTF-8 (producing `\u{FFFD}`)
@@ -668,22 +636,26 @@ mod tests {
         }
     }
 
-    /// When `config.json` exposes a `vocab_size`, the reserved-token range must
-    /// be sized to it rather than to the 256-slot fallback. This is the
-    /// general (non-Kimi-specific) path: any tiktoken model whose own
-    /// `config.json` says e.g. `vocab_size = 280` should populate
-    /// reserved slots for `[num_base_tokens, 280)` and nothing beyond.
+    /// When the caller passes the model's `vocab_size`, the reserved-token range
+    /// must be sized to it rather than to the 256-slot fallback. This is the
+    /// general (non-Kimi-specific) path: any tiktoken model whose config says
+    /// e.g. `vocab_size = 280` should populate reserved slots for
+    /// `[num_base_tokens, 280)` and nothing beyond.
     #[test]
-    fn tiktoken_reserved_range_uses_vocab_size_from_config_json() {
+    fn tiktoken_reserved_range_uses_vocab_size_option() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let bpe_path = write_synthetic_bpe_file(dir.path());
         // num_base_tokens = 256, vocab_size = 280 → reserved range = [256, 280) (24
         // slots, smaller than the 256 fallback so we can prove the config value
         // is honoured).
-        fs::write(dir.path().join("config.json"), r#"{"vocab_size": 280}"#)
-            .expect("write config.json");
 
-        for backend in explicit_backends(&bpe_path) {
+        for backend in explicit_backends(
+            &bpe_path,
+            TiktokenOptions {
+                vocab_size: Some(280),
+                ..DEFAULT_OPTIONS
+            },
+        ) {
             // Inside the configured range: reserved placeholder, round-trips both ways.
             let in_range_id: u32 = 270;
             let placeholder = format!("<|reserved_token_{in_range_id}|>");
@@ -718,10 +690,14 @@ mod tests {
     fn tiktoken_sparse_base_ranks_are_not_misclassified_as_special() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let bpe_path = write_sparse_rank_bpe_file(dir.path());
-        fs::write(dir.path().join("config.json"), r#"{"vocab_size": 1002}"#)
-            .expect("write config.json");
 
-        for backend in explicit_backends(&bpe_path) {
+        for backend in explicit_backends(
+            &bpe_path,
+            TiktokenOptions {
+                vocab_size: Some(1002),
+                ..DEFAULT_OPTIONS
+            },
+        ) {
             let sparse_id = backend.token_to_id("SPARSE");
             assert_eq!(sparse_id, Some(1000));
             assert_eq!(backend.id_to_token(1000).as_deref(), Some("SPARSE"));
@@ -740,7 +716,7 @@ mod tests {
     ///
     /// Synthetic backend has `num_base_tokens = 256`. We write a
     /// `tokenizer_config.json` that names ids 257 (special) and 258
-    /// (non-special), and a `config.json` with `vocab_size` covering both.
+    /// (non-special), and a `vocab_size` covering both.
     /// Id 259 stays a default reserved placeholder (special).
     #[test]
     fn tiktoken_skip_special_tokens_filters_special_but_keeps_non_special_added_tokens() {
@@ -756,10 +732,14 @@ mod tests {
             }"#,
         )
         .expect("write tokenizer_config.json");
-        fs::write(dir.path().join("config.json"), r#"{"vocab_size": 260}"#)
-            .expect("write config.json");
 
-        for backend in explicit_backends(&bpe_path) {
+        for backend in explicit_backends(
+            &bpe_path,
+            TiktokenOptions {
+                vocab_size: Some(260),
+                ..DEFAULT_OPTIONS
+            },
+        ) {
             // Resolve the BPE ids for "Hi" so we can interleave them with special-token
             // ids.
             let h = backend.encode("H", false).unwrap()[0];
@@ -799,12 +779,16 @@ mod tests {
             }"#,
         )
         .expect("write tokenizer_config.json");
-        fs::write(dir.path().join("config.json"), r#"{"vocab_size": 260}"#)
-            .expect("write config.json");
 
         let input = "<|im_end|><|tool_call_begin|><|reserved_token_259|>";
         let expected: Vec<u32> = input.as_bytes().iter().copied().map(u32::from).collect();
-        for backend in explicit_backends(&bpe_path) {
+        for backend in explicit_backends(
+            &bpe_path,
+            TiktokenOptions {
+                vocab_size: Some(260),
+                ..DEFAULT_OPTIONS
+            },
+        ) {
             assert_eq!(backend.encode("<|im_end|>", false).unwrap(), vec![257]);
             assert_eq!(
                 backend.encode("<|tool_call_begin|>", false).unwrap(),
@@ -826,73 +810,21 @@ mod tests {
         }
     }
 
-    /// `vocab_size` may live under `text_config` for composite (e.g.
-    /// multimodal) configs.
     #[test]
-    fn tiktoken_reserved_range_reads_text_config_vocab_size() {
-        let dir = tempfile::tempdir().expect("create temp dir");
-        let bpe_path = write_synthetic_bpe_file(dir.path());
-        fs::write(
-            dir.path().join("config.json"),
-            r#"{"text_config": {"vocab_size": 270}}"#,
-        )
-        .expect("write config.json");
-
-        for backend in explicit_backends(&bpe_path) {
-            let in_range_id: u32 = 260;
-            let placeholder = format!("<|reserved_token_{in_range_id}|>");
-            assert_eq!(backend.decode(&[in_range_id], false).unwrap(), placeholder);
-
-            // Just outside the nested vocab_size — should not be registered.
-            assert_eq!(backend.decode(&[270], false).unwrap(), "");
+    fn bpe_pattern_by_model_type() {
+        for model_type in [
+            "kimi",
+            "kimi_k2",
+            "kimi_k25",
+            "kimi_k3",
+            "kimi_k31",
+            "deepseek_v3",
+        ] {
+            assert_eq!(bpe_pattern(Some(model_type)), KIMI_PATTERN, "{model_type}");
         }
-    }
-
-    #[test]
-    fn tiktoken_detects_kimi_pattern_from_model_type() {
-        let kimi = config_json!({ "model_type": "kimi_k25" });
-        let kimi_k3 = config_json!({ "model_type": "kimi_k3" });
-        let kimi_k31 = config_json!({ "model_type": "kimi_k31" });
-        let baseten_kimi = config_json!({ "model_type": "deepseek_v3" });
-        let nested_kimi = config_json!({
-            "model_type": "composite_wrapper",
-            "text_config": { "model_type": "kimi_k2" }
-        });
-        let qwen4 = config_json!({ "model_type": "qwen4_moe" });
-        let generic = config_json!({ "model_type": "gpt2" });
-        let nested_generic = config_json!({
-            "model_type": "composite_wrapper",
-            "text_config": { "model_type": "gpt2" }
-        });
-        let missing = config_json!({ "text_config": {} });
-
-        assert_eq!(detect_bpe_pattern(&kimi), KIMI_PATTERN);
-        assert_eq!(detect_bpe_pattern(&kimi_k3), KIMI_PATTERN);
-        assert_eq!(detect_bpe_pattern(&kimi_k31), KIMI_PATTERN);
-        assert_eq!(detect_bpe_pattern(&baseten_kimi), KIMI_PATTERN);
-        assert_eq!(detect_bpe_pattern(&qwen4), QWEN_PATTERN);
-        assert_eq!(detect_bpe_pattern(&nested_kimi), CL100K_BASE_PATTERN);
-        assert_eq!(detect_bpe_pattern(&generic), CL100K_BASE_PATTERN);
-        assert_eq!(detect_bpe_pattern(&nested_generic), CL100K_BASE_PATTERN);
-        assert_eq!(detect_bpe_pattern(&missing), CL100K_BASE_PATTERN);
-    }
-
-    #[test]
-    fn tiktoken_reads_model_type_from_text_config_when_top_level_missing() {
-        let nested_only = config_json!({
-            "text_config": { "model_type": "kimi_k2" }
-        });
-        let direct_and_nested = config_json!({
-            "model_type": "kimi_k25",
-            "text_config": { "model_type": "kimi_k2" }
-        });
-        let missing = config_json!({
-            "text_config": {}
-        });
-
-        assert_eq!(nested_only.effective_model_type(), Some("kimi_k2"));
-        assert_eq!(direct_and_nested.effective_model_type(), Some("kimi_k25"));
-        assert_eq!(missing.effective_model_type(), None);
+        assert_eq!(bpe_pattern(Some("qwen4_moe")), QWEN_PATTERN);
+        assert_eq!(bpe_pattern(Some("gpt2")), CL100K_BASE_PATTERN);
+        assert_eq!(bpe_pattern(None), CL100K_BASE_PATTERN);
     }
 
     #[test]
@@ -958,7 +890,8 @@ mod tests {
     fn tiktoken_rs_decode_unknown_token_id_does_not_panic() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let path = write_synthetic_bpe_file(dir.path());
-        let backend = TiktokenTokenizer::new_tiktoken_rs(&path).expect("load tiktoken-rs backend");
+        let backend = TiktokenTokenizer::new_tiktoken_rs(&path, DEFAULT_OPTIONS)
+            .expect("load tiktoken-rs backend");
 
         // ID well above num_base_tokens (256) + reserved (256) = 512 — guaranteed
         // unknown.
@@ -977,7 +910,8 @@ mod tests {
     fn riptoken_decode_unknown_token_id_does_not_panic() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let path = write_synthetic_bpe_file(dir.path());
-        let backend = TiktokenTokenizer::new_riptoken(&path).expect("load riptoken backend");
+        let backend =
+            TiktokenTokenizer::new_riptoken(&path, DEFAULT_OPTIONS).expect("load riptoken backend");
 
         let unknown_id: u32 = 999_999;
         assert_eq!(backend.decode(&[unknown_id], false).unwrap(), "");
@@ -1056,10 +990,14 @@ mod tests {
             }"#,
         )
         .expect("write tokenizer_config.json");
-        fs::write(dir.path().join("config.json"), r#"{"vocab_size": 259}"#)
-            .expect("write config.json");
 
-        for backend in explicit_backends(&bpe_path) {
+        for backend in explicit_backends(
+            &bpe_path,
+            TiktokenOptions {
+                vocab_size: Some(259),
+                ..DEFAULT_OPTIONS
+            },
+        ) {
             assert_eq!(backend.token_to_id("<think>"), Some(257));
             assert_eq!(backend.token_to_id("</think>"), Some(258));
             assert_eq!(backend.id_to_token(257).as_deref(), Some("<think>"));
@@ -1084,9 +1022,14 @@ mod tests {
             }"#,
         )
         .expect("write tokenizer_config.json");
-        fs::write(dir.path().join("config.json"), r#"{"vocab_size": 258}"#)
-            .expect("write config.json");
-        let backend = TiktokenTokenizer::new_riptoken(&bpe_path).expect("load riptoken backend");
+        let backend = TiktokenTokenizer::new_riptoken(
+            &bpe_path,
+            TiktokenOptions {
+                vocab_size: Some(258),
+                ..DEFAULT_OPTIONS
+            },
+        )
+        .expect("load riptoken backend");
 
         assert_eq!(backend.token_to_id("H"), Some(b'H' as u32));
         assert_eq!(backend.id_to_token(b'H' as u32).as_deref(), Some("H"));
@@ -1098,7 +1041,8 @@ mod tests {
     fn tiktoken_rs_token_to_id_handles_unknown_special_like_text_without_panicking() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let path = write_synthetic_bpe_file(dir.path());
-        let backend = TiktokenTokenizer::new_tiktoken_rs(&path).expect("load tiktoken-rs backend");
+        let backend = TiktokenTokenizer::new_tiktoken_rs(&path, DEFAULT_OPTIONS)
+            .expect("load tiktoken-rs backend");
 
         assert_eq!(backend.token_to_id("<|definitely_not_registered|>"), None);
     }
@@ -1107,7 +1051,8 @@ mod tests {
     fn riptoken_token_to_id_handles_unknown_special_like_text_without_panicking() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let path = write_synthetic_bpe_file(dir.path());
-        let backend = TiktokenTokenizer::new_riptoken(&path).expect("load riptoken backend");
+        let backend =
+            TiktokenTokenizer::new_riptoken(&path, DEFAULT_OPTIONS).expect("load riptoken backend");
 
         assert_eq!(backend.token_to_id("<|definitely_not_registered|>"), None);
     }

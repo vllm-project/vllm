@@ -25,7 +25,8 @@ Engram layers are declared by the checkpoint, not chosen at serve time:
 | `Qwen4MoeForConditionalGeneration` | `ple_layer_ids` | same as Qwen4Exp |
 
 Passing `--engram-config` for a model without n-gram embedding layers fails at
-startup, as does running on a non-CUDA-alike platform.
+startup. Engram runs on CUDA-alike platforms, and on XPU for the Qwen4Exp and
+Qwen4 MoE architectures (`peer_group_size` requires CUDA).
 
 ## How it works
 
@@ -126,7 +127,8 @@ the same pool as the weights and the KV cache:
 vllm serve <qwen4exp-checkpoint> --engram-config '{"disk_offload": true}'
 ```
 
-It applies only to Qwen4Exp on CUDA and takes precedence over `cpu_offload`.
+It applies only to Qwen4Exp on CUDA or XPU and takes precedence over
+`cpu_offload`.
 
 Rows are read with `preadv` and copied to fixed device buffers before the
 forward, so CUDA graphs replay unchanged. They stay in the checkpoint format
@@ -270,7 +272,7 @@ engine means restarting the group.
 
 ## Limitations
 
-- CUDA-alike platforms only.
+- CUDA-alike platforms, and XPU for the Qwen4Exp and Qwen4 MoE architectures.
 - DeepSeek V4.1 Engram does not support DBO or microbatching; disable
   `--enable-dbo` and set `--ubatch-size 0`.
 - `dp_shared_memory` requires `cpu_offload`, `data_parallel_size > 1`, and is
