@@ -258,6 +258,16 @@ these extra parameters are supported instead:
     --8<-- "vllm/entrypoints/pooling/base/protocol.py:embed-extra-params"
     ```
 
+#### Chat settings declared by Sentence Transformers checkpoints
+
+Sentence Transformers (v5.4+) renders the message inputs of an embedding model with the chat template settings saved in `processing_kwargs.chat_template` of its `sentence_bert_config.json`. vLLM applies these settings to chat requests that use the model's own chat template, unless the request or `--default-chat-template-kwargs` sets them. For example, `Qwen/Qwen3-VL-Embedding-2B` saves:
+
+```json
+"processing_kwargs": {"chat_template": {"add_generation_prompt": true}}
+```
+
+For a multimodal model, Sentence Transformers then tokenizes the prompt with the model's processor, which adds the tokenizer's special tokens unless the prompt already starts with BOS. vLLM chat requests add them only when `add_special_tokens` is `true`, because most chat templates add them already. So chat requests to a checkpoint whose tokenizer adds tokens beyond its chat template need `"add_special_tokens": true` to get the same token ids as Sentence Transformers. For example, the tokenizer of `Qwen/Qwen3-VL-Embedding-2B` appends the `<|endoftext|>` token that the model pools, and e5-v's tokenizer adds `<|begin_of_text|>` at the start. Cohere `/v2/embed` requests can't set `add_special_tokens`, so they leave these tokens out.
+
 #### Examples
 
 If the model has a [chat template](../../serving/online_serving/README.md#chat-template), you can replace `inputs` with a list of `messages` (same schema as [Chat API](../../serving/online_serving/openai_compatible_server.md#chat-api))
@@ -277,18 +287,67 @@ which will be treated as a single prompt to the model. Here is a convenience fun
         messages: list[ChatCompletionMessageParam],
         model: str,
         encoding_format: Union[Literal["base64", "float"], NotGiven] = NOT_GIVEN,
+        add_special_tokens: bool = False,
     ) -> CreateEmbeddingResponse:
         return client.post(
             "/embeddings",
             cast_to=CreateEmbeddingResponse,
-            body={"messages": messages, "model": model, "encoding_format": encoding_format},
+            body={
+                "messages": messages,
+                "model": model,
+                "encoding_format": encoding_format,
+                "add_special_tokens": add_special_tokens,
+            },
         )
     ```
 
 ##### Multi-modal inputs
 
-You can pass multi-modal inputs to embedding models by defining a custom chat template for the server
-and passing a list of `messages` in the request. Refer to the examples below for illustration.
+You can pass multi-modal inputs to embedding models as a list of `messages` in the request. Qwen3-VL-Embedding
+works with its own chat template. VLM2Vec and DSE-Qwen2-MRL need a custom chat template for the server.
+Refer to the examples below for illustration.
+
+=== "Qwen3-VL-Embedding"
+
+    To serve the model:
+
+    ```bash
+    vllm serve Qwen/Qwen3-VL-Embedding-2B --runner pooling --max-model-len 8192
+    ```
+
+    The model's chat template and the [settings in its Sentence Transformers config](#chat-settings-declared-by-sentence-transformers-checkpoints)
+    build the same prompt as Sentence Transformers, so the request only needs the user message and `add_special_tokens`,
+    which appends the `<|endoftext|>` token that the model pools. Without a system message, the chat template adds the
+    instruction "Represent the user's input." Add a system message to use another one.
+
+    ??? code
+
+        ```python
+        from openai import OpenAI
+        client = OpenAI(
+            base_url="http://localhost:8000/v1",
+            api_key="EMPTY",
+        )
+        image_url = "https://vllm-public-assets.s3.us-west-2.amazonaws.com/multimodal_asset/cat_snow.jpg"
+
+        response = create_chat_embeddings(
+            client,
+            model="Qwen/Qwen3-VL-Embedding-2B",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                        {"type": "text", "text": "A cat standing in the snow."},
+                    ],
+                }
+            ],
+            encoding_format="float",
+            add_special_tokens=True,
+        )
+
+        print("Image+Text embedding output:", response.data[0].embedding)
+        ```
 
 === "VLM2Vec"
 

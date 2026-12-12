@@ -271,22 +271,27 @@ class CompletionRequestMixin(OpenAIBaseModel):
 
 class ChatRequestOptionsMixin(OpenAIBaseModel):
     # --8<-- [start:chat-extra-params]
-    add_generation_prompt: bool = Field(
-        default=False,
+    add_generation_prompt: bool | None = Field(
+        default=None,
         description=(
             "If true, the generation prompt will be added to the chat template. "
             "This is a parameter used by chat template in tokenizer config of the "
-            "model."
+            "model. If unset (`None`), `chat_template_kwargs`, the server's default "
+            "chat template kwargs or an embedding model's Sentence Transformers "
+            "config can set it, and it is `False` otherwise."
         ),
     )
-    continue_final_message: bool = Field(
-        default=False,
+    continue_final_message: bool | None = Field(
+        default=None,
         description=(
             "If this is set, the chat will be formatted so that the final "
             "message in the chat is open-ended, without any EOS tokens. The "
             "model will continue this message rather than starting a new one. "
             'This allows you to "prefill" part of the model\'s response for it. '
-            "Cannot be used at the same time as `add_generation_prompt`."
+            "Cannot be used at the same time as `add_generation_prompt`. "
+            "If unset (`None`), `chat_template_kwargs`, the server's default chat "
+            "template kwargs or an embedding model's Sentence Transformers config "
+            "can set it, and it is `False` otherwise."
         ),
     )
     add_special_tokens: bool | None = Field(

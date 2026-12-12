@@ -3,6 +3,7 @@
 
 from collections.abc import Sequence
 from concurrent.futures import Executor
+from dataclasses import replace
 from typing import cast
 
 from vllm import PoolingParams, PoolingRequestOutput
@@ -12,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer, ChatParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
+from vllm.renderers.chat_utils.chat_template import has_request_chat_template
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
@@ -301,6 +303,10 @@ class PoolingIOProcessor:
             is not None
         )
 
+    def _resolve_template_config(self) -> ChatTemplateConfig:
+        """The config of chat requests that use the model's chat template."""
+        return self.chat_template_config
+
     def _resolve_chat_params(self, chat_params: ChatParams) -> ChatParams:
         renderer = self.renderer
         config = self.chat_template_config
@@ -310,10 +316,29 @@ class PoolingIOProcessor:
             template_config=config,
         )
         renderer.validate_request_chat_template_kwargs(chat_params.chat_template_kwargs)
-        return renderer.resolve_chat_params(
+        requested_kwargs = chat_params.chat_template_kwargs
+        chat_params = renderer.resolve_chat_params(
             chat_params,
-            template_config=config,
+            template_config=(
+                config
+                if has_request_chat_template(
+                    chat_params.chat_template, requested_kwargs
+                )
+                else self._resolve_template_config()
+            ),
             template_kwargs={"tokenize": renderer.is_mistral_tokenizer},
+        )
+        kwargs = chat_params.chat_template_kwargs
+        # Only one of the two flags can be on. As in `merge_kwargs`, `None` and
+        # "auto" leave `add_generation_prompt` unset.
+        requested_agp = requested_kwargs.get("add_generation_prompt")
+        if kwargs.get("continue_final_message") and requested_agp in (None, "auto"):
+            chat_params = replace(
+                chat_params,
+                chat_template_kwargs=kwargs | {"add_generation_prompt": False},
+            )
+        return chat_params.with_defaults(
+            {"add_generation_prompt": False, "continue_final_message": False}
         )
 
     @staticmethod
