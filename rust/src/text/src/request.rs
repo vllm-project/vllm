@@ -152,11 +152,8 @@ pub struct SamplingParams {
     /// `None` returns routing for the whole prompt.
     pub routed_experts_prompt_start: Option<u32>,
     /// Additional request parameters for custom extensions.
-    ///
-    /// Python's `SamplingParams` names this `extra_args`, which clients of the
-    /// token generate API send.
-    #[serde(alias = "extra_args")]
-    pub vllm_xargs: Option<HashMap<String, Value>>,
+    #[serde(alias = "vllm_xargs")]
+    pub extra_args: Option<HashMap<String, Value>>,
     /// Number of newly generated tokens to batch into each streamed output.
     /// Raises the interval above the frontend-level `--stream-interval`;
     /// values below it are clamped up to it. The first and final outputs are
@@ -195,7 +192,7 @@ impl Default for SamplingParams {
             structured_outputs: None,
             skip_reading_prefix_cache: None,
             routed_experts_prompt_start: None,
-            vllm_xargs: None,
+            extra_args: None,
             stream_interval: None,
         }
     }

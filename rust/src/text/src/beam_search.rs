@@ -406,7 +406,7 @@ pub fn validate_beam_search_request(
         logprob_token_ids,
         structured_outputs,
         routed_experts_prompt_start,
-        vllm_xargs,
+        extra_args,
     } = sampling_params;
 
     let unsupported = [
@@ -468,7 +468,7 @@ pub fn validate_beam_search_request(
         ),
         (
             "vllm_xargs",
-            vllm_xargs.as_ref().is_some_and(|args| !args.is_empty()),
+            extra_args.as_ref().is_some_and(|args| !args.is_empty()),
         ),
         (
             "stop",
