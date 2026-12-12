@@ -437,28 +437,28 @@ class EplbModelState:
                     precomputed_replica_count=item.logical_replica_count,
                 )
             self.num_committed_layers += len(result.packed_layers)
-        else:
-            if result.transfer_metadata is not None:
-                move_from_buffer(
-                    expert_weights=self.model.expert_weights[result.layer_idx],
-                    expert_weights_buffers=self.expert_buffer,
-                    transfer_metadata=result.transfer_metadata,
-                    new_indices=result.new_physical_to_logical_map.numpy(),
-                    ep_rank=ep_rank,
-                )
+        elif result.transfer_metadata is not None:
+            move_from_buffer(
+                expert_weights=self.model.expert_weights[result.layer_idx],
+                expert_weights_buffers=self.expert_buffer,
+                transfer_metadata=result.transfer_metadata,
+                new_indices=result.new_physical_to_logical_map.numpy(),
+                ep_rank=ep_rank,
+            )
 
-                self._commit_eplb_maps_for_layer(
-                    result.new_physical_to_logical_map,
-                    result.layer_idx,
-                )
+            self._commit_eplb_maps_for_layer(
+                result.new_physical_to_logical_map,
+                result.layer_idx,
+            )
+            self.num_committed_layers = result.layer_idx + 1
+        else:
             self.num_committed_layers = result.layer_idx + 1
 
-        is_done = (
+        if (
             result.is_last
             if result.packed_layers is not None
             else (result.is_last or result.layer_idx == self.model.num_moe_layers - 1)
-        )
-        if is_done:
+        ):
             self.rebalanced = False
 
         # Reset pending_result before unblocking the async worker

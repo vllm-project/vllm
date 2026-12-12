@@ -57,13 +57,13 @@ class PackedLayerCommit:
 
 @dataclass(slots=True)
 class AsyncEplbLayerResult:
-    """The result of one completed async EPLB layer (or packed batch) transfer."""
+    """The result of one completed async EPLB layer transfer."""
 
     layer_idx: int
-    """Index of the MoE layer that was transferred (or last layer in batch)."""
+    """Index of the MoE layer that was transferred."""
     new_physical_to_logical_map: torch.Tensor
     """
-    New physical→logical mapping for layer_idx, on CPU.
+    New physical→logical mapping for layers_idx, on CPU.
     Shape: (num_physical_experts)
     """
     transfer_metadata: TransferMetadata | None
@@ -76,9 +76,7 @@ class AsyncEplbLayerResult:
     buffer in _move_to_workspace()
     """
     packed_layers: list[PackedLayerCommit] | None = None
-    """Non-None when multiple changed layers were packed into one buffer round."""
     is_last: bool = False
-    """True on the final published result of the rearrangement cycle."""
 
 
 def get_ep_ranks_with_experts_batch(
@@ -943,47 +941,34 @@ def plan_packed_layer_batches(
     ep_size: int,
     max_layers_per_batch: int = 8,
 ) -> list[list[int]]:
-    """Pack changed layers into batches fitting in one `num_local_experts` buffer.
-
-    Deterministic across all EP ranks (uses First-Fit Decreasing sorted by
-    descending peak per-rank moved slots, so the highest-imbalance layers land
-    in batch 0 and total batches/barriers are minimized with zero extra HBM).
-    """
-    num_layers = old_indices_all.shape[0]
+    """Deterministically FFD-pack changed layers into one `num_local_experts` buffer."""
     layer_needs: list[tuple[int, np.ndarray, int]] = []
-    for layer_idx in range(num_layers):
-        old_l = old_indices_all[layer_idx]
-        new_l = new_indices_all[layer_idx]
+    for layer_idx in range(old_indices_all.shape[0]):
+        old_l, new_l = old_indices_all[layer_idx], new_indices_all[layer_idx]
         if np.array_equal(old_l, new_l):
             continue
         need = np.empty(ep_size, dtype=np.int32)
         for r in range(ep_size):
-            s0 = r * num_local_experts
-            s1 = s0 + num_local_experts
-            old_r = old_l[s0:s1]
-            new_r = new_l[s0:s1]
-            is_unchanged, is_recvd_loc = _recv_masks(old_r, new_r)
-            n_loc = int(np.count_nonzero(~is_unchanged & is_recvd_loc))
-            uniq_rem, _ = _remote_recv_rows(old_r, new_r)
-            need[r] = n_loc + int(uniq_rem.shape[0])
+            s0, s1 = r * num_local_experts, (r + 1) * num_local_experts
+            is_unchanged, is_recvd_loc = _recv_masks(old_l[s0:s1], new_l[s0:s1])
+            uniq_rem, _ = _remote_recv_rows(old_l[s0:s1], new_l[s0:s1])
+            need[r] = int(np.count_nonzero(~is_unchanged & is_recvd_loc)) + len(
+                uniq_rem
+            )
         layer_needs.append((layer_idx, need, int(need.max())))
 
-    # Highest-imbalance layers first + FFD bin packing.
     layer_needs.sort(key=lambda item: (-item[2], item[0]))
-
     bins_layers: list[list[int]] = []
     bins_used: list[np.ndarray] = []
     for layer_idx, need, _ in layer_needs:
-        placed = False
         for b_idx, used in enumerate(bins_used):
             if len(bins_layers[b_idx]) < max_layers_per_batch and bool(
                 np.all(used + need <= num_local_experts)
             ):
                 bins_layers[b_idx].append(layer_idx)
                 used += need
-                placed = True
                 break
-        if not placed:
+        else:
             bins_layers.append([layer_idx])
             bins_used.append(need.copy())
     return bins_layers
@@ -999,109 +984,86 @@ def transfer_packed_layers(
     stream: torch.Stream | None = None,
 ) -> list[PackedLayerCommit]:
     """Transfer a packed batch of changed layers in one communicator round."""
-    old_all_np = old_indices_all_cpu.numpy()
-    new_all_np = new_indices_all_cpu.numpy()
-    ep_size = ep_group.size()
-    ep_rank = ep_group.rank()
-    num_local_experts = all_expert_weights[0][0].shape[0]
-    local_rows = np.arange(num_local_experts, dtype=np.int32)
-
+    old_all_np, new_all_np = old_indices_all_cpu.numpy(), new_indices_all_cpu.numpy()
+    ep_size, ep_rank = ep_group.size(), ep_group.rank()
+    num_local = all_expert_weights[0][0].shape[0]
+    local_rows = np.arange(num_local, dtype=np.int32)
     slot_cursor = [0] * ep_size
     commits: list[PackedLayerCommit] = []
 
     for layer_idx in batch_layers:
-        old_ind = old_all_np[layer_idx]
-        new_ind = new_all_np[layer_idx]
+        old_ind, new_ind = old_all_np[layer_idx], new_all_np[layer_idx]
         layer_weights = all_expert_weights[layer_idx]
-
-        # Deterministically allocate disjoint buffer slots on every rank r.
         remote_buf_rows: list[dict[int, int]] = []
-        my_local_dst_rows: list[int] = []
-        my_local_buf_rows: list[int] = []
+        my_local_dst: list[int] = []
+        my_local_buf: list[int] = []
+
         for r in range(ep_size):
-            s0 = r * num_local_experts
-            s1 = s0 + num_local_experts
-            old_r = old_ind[s0:s1]
-            new_r = new_ind[s0:s1]
+            s0, s1 = r * num_local, (r + 1) * num_local
+            old_r, new_r = old_ind[s0:s1], new_ind[s0:s1]
             is_unchanged, is_recvd_loc = _recv_masks(old_r, new_r)
             loc_dst = np.flatnonzero(~is_unchanged & is_recvd_loc).tolist()
             uniq_rem, _ = _remote_recv_rows(old_r, new_r)
-
             cur = slot_cursor[r]
             if r == ep_rank:
-                my_local_dst_rows = loc_dst
-                my_local_buf_rows = list(range(cur, cur + len(loc_dst)))
+                my_local_dst = loc_dst
+                my_local_buf = list(range(cur, cur + len(loc_dst)))
             cur += len(loc_dst)
-
-            rmap: dict[int, int] = {}
-            for expert_id in uniq_rem.tolist():
-                rmap[int(expert_id)] = cur
-                cur += 1
-            assert cur <= num_local_experts, (
-                f"Packed EPLB batch exceeded buffer capacity "
-                f"({cur} > {num_local_experts})"
-            )
+            rmap = {int(e): cur + i for i, e in enumerate(uniq_rem.tolist())}
+            cur += len(rmap)
+            assert cur <= num_local, f"Packed batch overflow ({cur} > {num_local})"
             slot_cursor[r] = cur
             remote_buf_rows.append(rmap)
 
-        base = ep_rank * num_local_experts
-        old_local = old_ind[base : base + num_local_experts]
-        new_local = new_ind[base : base + num_local_experts]
+        base = ep_rank * num_local
+        old_local, new_local = (
+            old_ind[base : base + num_local],
+            new_ind[base : base + num_local],
+        )
         expert_to_src = _first_rows(old_local)
 
-        # 1. Enqueue local intra-rank copies into packed buffer slots.
-        for dst_row, buf_row in zip(my_local_dst_rows, my_local_buf_rows):
+        for dst_row, buf_row in zip(my_local_dst, my_local_buf):
             src_local = expert_to_src.get(int(new_local[dst_row]), -1)
             if src_local != -1:
                 communicator.add_local_copy(
                     [w[src_local] for w in layer_weights], buf_row
                 )
 
-        # 2. Enqueue remote pushes from this rank into peers' packed buffer slots.
         valid_old = old_local != -1
         if bool(np.any(valid_old)):
             uniq_send, first_idx = np.unique(old_local[valid_old], return_index=True)
             send_srcs = local_rows[valid_old][first_idx]
             send_map, recv_map = get_ep_ranks_with_experts_batch(
-                uniq_send, num_local_experts, old_ind, new_ind
+                uniq_send, num_local, old_ind, new_ind
             )
             for expert, src in zip(uniq_send.tolist(), send_srcs.tolist()):
-                ranks_to_send = send_map[expert]
-                ranks_to_recv = recv_map[expert]
-                if not ranks_to_send or not ranks_to_recv:
+                senders, recvers = send_map[expert], recv_map[expert]
+                if not senders or not recvers:
                     continue
-                num_dst_per_sender = len(ranks_to_recv) // len(ranks_to_send)
-                sender_pos = ranks_to_send.index(ep_rank)
-                recv_begin = sender_pos * num_dst_per_sender
-                recv_end = recv_begin + num_dst_per_sender
-                recv_ranks = ranks_to_recv[recv_begin:recv_end]
-                remainder_start = len(ranks_to_send) * num_dst_per_sender
-                recver_pos = remainder_start + sender_pos
-                if recver_pos < len(ranks_to_recv):
-                    recv_ranks.append(ranks_to_recv[recver_pos])
-                expert_tensors = [w[src] for w in layer_weights]
+                q, s_pos = len(recvers) // len(senders), senders.index(ep_rank)
+                rem_pos = len(senders) * q + s_pos
+                recv_ranks = (
+                    recvers[s_pos * q : (s_pos + 1) * q]
+                    + recvers[rem_pos : rem_pos + 1]
+                )
+                tensors = [w[src] for w in layer_weights]
                 for dst_rank in recv_ranks:
-                    dst_buf_row = remote_buf_rows[dst_rank][int(expert)]
-                    communicator.add_send_to_row(expert_tensors, dst_rank, dst_buf_row)
+                    communicator.add_send_to_row(
+                        tensors, dst_rank, remote_buf_rows[dst_rank][int(expert)]
+                    )
 
-        # 3. Record commit map for this layer (local moves + primary & duplicate recvs).
-        commit_dst = list(my_local_dst_rows)
-        commit_src = list(my_local_buf_rows)
         is_unchanged_me, is_recvd_loc_me = _recv_masks(old_local, new_local)
-        remote_dst_rows = np.flatnonzero(
+        remote_dst = np.flatnonzero(
             ~is_unchanged_me & ~is_recvd_loc_me & (new_local != -1)
         ).tolist()
         my_rmap = remote_buf_rows[ep_rank]
-        for dst_row in remote_dst_rows:
-            commit_dst.append(dst_row)
-            commit_src.append(my_rmap[int(new_local[dst_row])])
-
         commits.append(
             PackedLayerCommit(
                 layer_idx=layer_idx,
                 new_physical_to_logical_map=new_indices_all_cpu[layer_idx],
-                dst_rows=commit_dst,
-                buf_src_rows=commit_src,
+                dst_rows=my_local_dst + remote_dst,
+                buf_src_rows=my_local_buf
+                + [my_rmap[int(new_local[d])] for d in remote_dst],
             )
         )
 

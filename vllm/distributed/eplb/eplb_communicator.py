@@ -51,15 +51,14 @@ def _get_cudart_memcpy_async():
     if not _CUDART_MEMCPY_CHECKED:
         _CUDART_MEMCPY_CHECKED = True
         try:
-            lib = ctypes.CDLL("libcudart.so")
-            fn = lib.cudaMemcpyAsync
-            fn.argtypes = [
+            fn = ctypes.CDLL("libcudart.so").cudaMemcpyAsync
+            fn.argtypes = (
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.c_size_t,
                 ctypes.c_int,
                 ctypes.c_void_p,
-            ]
+            )
             fn.restype = ctypes.c_int
             _CUDART_MEMCPY_ASYNC = fn
         except OSError:
@@ -81,26 +80,23 @@ def ce_copy_d2d(
         and dst.dtype == src.dtype
         and dst.numel() == src.numel()
     ):
-        nbytes = src.nbytes
-        if nbytes == 0:
+        if src.nbytes == 0:
             return
         fn = _get_cudart_memcpy_async()
         if fn is not None:
-            raw_stream = (
-                getattr(stream, "cuda_stream", None) if stream is not None else None
-            )
+            raw_stream = getattr(stream, "cuda_stream", None)
             if raw_stream is None:
-                # Inside `with device_stream(stream):`, current_stream() carries
-                # the active raw cudaStream_t handle even for generic torch.Stream.
                 raw_stream = torch.cuda.current_stream(dst.device).cuda_stream
-            rc = fn(
-                ctypes.c_void_p(dst.data_ptr()),
-                ctypes.c_void_p(src.data_ptr()),
-                ctypes.c_size_t(nbytes),
-                _CUDA_MEMCPY_D2D,
-                ctypes.c_void_p(raw_stream),
-            )
-            if rc == 0:
+            if (
+                fn(
+                    dst.data_ptr(),
+                    src.data_ptr(),
+                    src.nbytes,
+                    _CUDA_MEMCPY_D2D,
+                    raw_stream,
+                )
+                == 0
+            ):
                 return
     dst.copy_(src, non_blocking=True)
 
@@ -177,23 +173,12 @@ class EplbCommunicator(ABC):
         return False
 
     def add_send_to_row(
-        self,
-        tensors: list[torch.Tensor],
-        dst_rank: int,
-        dst_row: int,
+        self, tensors: list[torch.Tensor], dst_rank: int, dst_row: int
     ) -> None:
-        raise NotImplementedError(
-            f"{self.__class__.__name__} does not support packed-layer transfers."
-        )
+        raise NotImplementedError
 
-    def add_local_copy(
-        self,
-        tensors: list[torch.Tensor],
-        buf_row: int,
-    ) -> None:
-        raise NotImplementedError(
-            f"{self.__class__.__name__} does not support packed-layer transfers."
-        )
+    def add_local_copy(self, tensors: list[torch.Tensor], buf_row: int) -> None:
+        raise NotImplementedError
 
     @property
     def owned_expert_buffer(self) -> list[torch.Tensor] | None:
