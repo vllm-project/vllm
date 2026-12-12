@@ -18,6 +18,18 @@ from vllm.parser.qwen3 import (
 
 def _mimo_arg_converter(raw_args: str, partial: bool) -> str:
     params = {m.group(1): m.group(2) for m in _PARAM_RE.finditer(raw_args)}
+    if not params:
+        # The model may write the arguments as a verbatim JSON object
+        # inside <function=...>, e.g. when its chat template renders
+        # OpenAI-format history. With no <parameter> tags the regex
+        # above finds nothing, so parse the body as JSON instead of
+        # silently returning "{}" and dropping the arguments.
+        try:
+            parsed = json.loads(raw_args.strip())
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return json.dumps(parsed, ensure_ascii=False)
     if partial:
         match = _PARTIAL_PARAM_RE.search(_PARAM_RE.sub("", raw_args))
         if match and match.group(1):
