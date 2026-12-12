@@ -1264,7 +1264,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for batch in self.adaptive_verification.batches_to_profile(
                 self.cudagraph_manager.captured_token_counts()
             ):
-                self._dummy_run(**batch, skip_eplb=True)
+                self._dummy_run(**batch, skip_eplb=True, randomize_inputs=True)
         self.adaptive_verification.set_initial_cost_curves(timings)
 
     def _remove_request(self, req_id: str) -> bool:
@@ -1583,7 +1583,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 query_start_loc,
                 total_num_draft_tokens,
                 num_admitted_draft_tokens,
-            ) = adaptive_verification.reallocate_drafts(idx_mapping)
+            ) = adaptive_verification.reallocate_drafts(
+                idx_mapping, cu_num_logits=cu_num_logits
+            )
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
         if num_draft_tokens_per_req is not None:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
@@ -2028,9 +2030,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         else None
                     )
                 ),
-                # Profiling and warmup must route the dummy tokens to experts
-                # so MoE memory is measured and MoE kernels are exercised.
-                is_padding=not is_profile,
+                # Profiling and randomized dummy runs must route tokens to
+                # experts so MoE memory and real MoE costs are measured.
+                is_padding=not (is_profile or randomize_inputs),
             )
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.

@@ -182,9 +182,17 @@ def build_cost_tables_from_curves(
 
     """
 
-    def build_table(limit: int, curve: list[tuple[int, float]]) -> np.ndarray:
+    def build_table(
+        limit: int, curve: list[tuple[int, float]], monotone_in_cg: bool = True
+    ) -> np.ndarray:
         xs, ys = np.asarray(curve, dtype=np.float64).T
-        ys = np.maximum.accumulate(ys)
+        if monotone_in_cg or not cudagraph_limit:
+            ys = np.maximum.accumulate(ys)
+        else:
+            above_mask = xs > cudagraph_limit
+            if above_mask.any():
+                ys = ys.copy()
+                ys[above_mask] = np.maximum.accumulate(ys[above_mask])
         values = np.arange(limit + 1)
         # Execution pads to the next captured size, so cost is a step
         # function of the padded size: smooth interpolation would invent
@@ -204,12 +212,12 @@ def build_cost_tables_from_curves(
                 result[smooth] = np.interp(values[smooth], xs[above], ys[above])
         if len(xs) > 1:
             after = values > xs[-1]
-            slope = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
+            slope = max(0.0, (ys[-1] - ys[-2]) / (xs[-1] - xs[-2]))
             result[after] = ys[-1] + slope * (values[after] - xs[-1])
         return result
 
-    draft_table = np.maximum(build_table(max_num_reqs, draft_curve), 0.0)
-    verify_table = np.maximum(build_table(max_batch_tokens, verify_curve), 1e-6)
+    draft_table = np.maximum(build_table(max_num_reqs, draft_curve, True), 0.0)
+    verify_table = np.maximum(build_table(max_batch_tokens, verify_curve, False), 1e-6)
     return draft_table, verify_table
 
 
@@ -227,6 +235,8 @@ class AdmittedDraftCounts:
 
 
 class AdaptiveVerificationManager:
+    _single_req_full_verify: bool = False
+
     def __init__(
         self,
         req_states: "RequestState",
@@ -251,6 +261,7 @@ class AdaptiveVerificationManager:
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
         self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
+        self._single_req_full_verify = False
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
         self._confidence_probs = torch.empty(
@@ -308,7 +319,7 @@ class AdaptiveVerificationManager:
     def add_request(self, req_idx: int) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
         for i, resets in enumerate(self._pending_resets):
-            if i != self._stale_idx:
+            if i != self._stale_idx and req_idx not in resets:
                 resets.append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
 
@@ -378,7 +389,20 @@ class AdaptiveVerificationManager:
             self.req_states.max_num_batched_tokens,
             self._cudagraph_limit,
         )
-        logger.debug("DSpark cost tables: %s", self.cost_tables)
+        _, verify_cost_ms = self.cost_tables
+        max_single = 1 + self.num_speculative_steps
+        self._single_req_full_verify = bool(
+            self.num_speculative_steps > 0
+            and max_single < len(verify_cost_ms)
+            and verify_cost_ms[max_single] <= verify_cost_ms[1] * 1.50
+        )
+        logger.debug(
+            "Adaptive verification curves: single_req_full_verify=%s, "
+            "draft=%s, verify=%s",
+            self._single_req_full_verify,
+            [(k, round(v, 3)) for k, v in draft_curve if k <= 32],
+            [(k, round(v, 3)) for k, v in verify_curve if k <= 256],
+        )
 
     def record_confidences(
         self, confidence_probs: torch.Tensor, input_batch: "InputBatch"
@@ -386,6 +410,11 @@ class AdaptiveVerificationManager:
         """Publish this step's raw confidences for the ranking kernel and start
         copying them to the CPU, where a later step's budget reads them."""
         num_reqs = input_batch.num_reqs
+        if self._single_req_full_verify and num_reqs == 1:
+            self._confidence_probs[input_batch.idx_mapping] = confidence_probs[
+                :num_reqs
+            ]
+            return
         ready_idx = (self._stale_idx + 1) % len(self._stale_confidences)
         with gpu_sync_allowed():
             self._copy_events[ready_idx].synchronize()
@@ -420,6 +449,20 @@ class AdaptiveVerificationManager:
         assert self.cost_tables is not None
         num_reqs = scheduled_tokens.shape[0]
         num_non_draft_tokens = scheduled_tokens - scheduled_drafts
+        if self._single_req_full_verify and num_reqs == 1:
+            sched_toks = int(scheduled_tokens[0])
+            sched_drafts = int(scheduled_drafts[0])
+            non_draft = int(num_non_draft_tokens[0])
+            if (
+                non_draft == 1
+                and 0 < sched_drafts <= self._max_total_logits - self.num_bonus_tokens
+            ):
+                self._batch_budget = (
+                    scheduled_drafts,
+                    num_non_draft_tokens,
+                    sched_drafts,
+                )
+                return sched_toks
         stale_confidences = self._stale_confidences[self._stale_idx].np[slots]
         survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
         steps = np.arange(self.num_speculative_steps)
@@ -525,7 +568,9 @@ class AdaptiveVerificationManager:
         return num_non_draft_tokens + draft_lens_cpu, cu_num_logits_np
 
     def reallocate_drafts(
-        self, idx_mapping: torch.Tensor
+        self,
+        idx_mapping: torch.Tensor,
+        cu_num_logits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, int, AdmittedDraftCounts | None]:
         """The admitted draft counts are None unless copy_admitted_drafts_to_host
         is set and the budget binds; otherwise the host counts are already exact.
@@ -534,6 +579,17 @@ class AdaptiveVerificationManager:
         assert batch_budget is not None
         scheduled_drafts, num_non_draft_tokens, draft_budget = batch_budget
         num_reqs = idx_mapping.shape[0]
+        if (
+            cu_num_logits is not None
+            and num_reqs == scheduled_drafts.shape[0]
+            and draft_budget == int(scheduled_drafts.sum())
+        ):
+            return (
+                cu_num_logits,
+                self.query_start_loc,
+                draft_budget,
+                None,
+            )
         num_tokens = int(num_non_draft_tokens.sum()) + draft_budget
 
         # Rank draft slots by survival probability and admit the best prefix.

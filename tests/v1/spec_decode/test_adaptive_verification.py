@@ -533,3 +533,72 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+def test_varlen_decode_cudagraph_grid_includes_5draft_widths():
+    from vllm.config.compilation import varlen_decode_cudagraph_capture_grid
+
+    grid = varlen_decode_cudagraph_capture_grid(256, dense_head=False)
+    for w in (6, 12, 18, 24, 36, 42):
+        assert w in grid
+    dense = varlen_decode_cudagraph_capture_grid(256, dense_head=True)
+    for w in (36, 42):
+        assert w in dense
+
+
+def test_verify_curve_preserves_cudagraph_troughs_and_clamps_tail_slope():
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        build_cost_tables_from_curves,
+    )
+
+    draft_curve = [(1, 1.0), (8, 1.5)]
+    # W=6 is a faster specialized kernel than W=4 inside cudagraph_limit=48;
+    # tail above cudagraph_limit has a noisy dip that must clamp slope >= 0.
+    verify_curve = [
+        (1, 4.0),
+        (4, 4.7),
+        (6, 4.4),
+        (48, 8.0),
+        (64, 11.0),
+        (128, 10.5),
+    ]
+    _, verify_table = build_cost_tables_from_curves(
+        draft_curve,
+        verify_curve,
+        max_num_reqs=8,
+        max_batch_tokens=200,
+        cudagraph_limit=48,
+    )
+    assert verify_table[4] == pytest.approx(4.7)
+    assert verify_table[6] == pytest.approx(4.4)
+    # Above cudagraph_limit, curve is monotonic and extrapolated slope >= 0.
+    assert verify_table[128] >= verify_table[64]
+    assert verify_table[200] >= verify_table[128]
+
+
+def test_single_req_full_verify_and_cu_num_logits_reuse():
+    conf = np.array([[0.05, 0.05]], dtype=np.float32)
+    verify = np.array([4.0, 4.0, 4.5, 4.5], dtype=np.float64)
+    manager = make_manager(conf, verify)
+    manager._single_req_full_verify = True
+    manager.query_start_loc = torch.tensor([0, 3], dtype=torch.int32)
+
+    scheduled = np.array([3], dtype=np.int32)
+    drafts = np.array([2], dtype=np.int32)
+    slots = np.array([0], dtype=np.int32)
+    num_tokens = manager.get_num_tokens(scheduled, drafts, slots)
+    assert num_tokens == 3
+    assert manager._batch_budget is not None
+    b_drafts, b_non_draft, b_budget = manager._batch_budget
+    assert np.array_equal(b_drafts, np.array([2], dtype=np.int32))
+    assert np.array_equal(b_non_draft, np.array([1], dtype=np.int32))
+    assert b_budget == 2
+
+    existing_cu = torch.tensor([0, 3], dtype=torch.int32)
+    cu_out, qsl_out, budget, admitted = manager.reallocate_drafts(
+        torch.tensor([0]), cu_num_logits=existing_cu
+    )
+    assert cu_out is existing_cu
+    assert qsl_out is manager.query_start_loc
+    assert budget == 2
+    assert admitted is None
