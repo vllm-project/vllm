@@ -336,9 +336,18 @@ class GatedDeltaProductAttention(GatedDeltaNetAttention):
         self, hidden_states: torch.Tensor, cache_index: int = 0
     ) -> torch.Tensor:
         """Run the layer on its recurrent state `cache_index`."""
-        num_tokens = hidden_states.shape[0]
-        m = self.num_householder
         projected, _ = self.in_proj(hidden_states)
+        output, _ = self.out_proj(self.forward_projected(projected, cache_index))
+        return output
+
+    def forward_projected(
+        self, projected: torch.Tensor, cache_index: int = 0
+    ) -> torch.Tensor:
+        """Run the layer between its projections on its recurrent state
+        `cache_index`: from the input projection's output to the output
+        projection's input."""
+        num_tokens = projected.shape[0]
+        m = self.num_householder
         conv_end = (
             self.local_value_dim
             + m * self.local_value_dim
@@ -352,8 +361,8 @@ class GatedDeltaProductAttention(GatedDeltaNetAttention):
             num_tokens,
             self.local_v_heads,
             self.head_v_dim,
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+            dtype=projected.dtype,
+            device=projected.device,
         )
         torch.ops.vllm.gated_delta_product_core(
             mixed_qkv,
@@ -362,9 +371,7 @@ class GatedDeltaProductAttention(GatedDeltaNetAttention):
             core_attn_out,
             _encode_layer_name(self.cache_prefixes[cache_index]),
         )
-        normed = self.norm(core_attn_out.view(num_tokens, self.local_value_dim), z)
-        output, _ = self.out_proj(normed)
-        return output
+        return self.norm(core_attn_out.view(num_tokens, self.local_value_dim), z)
 
     # ------------------------------------------------------------------ core
 

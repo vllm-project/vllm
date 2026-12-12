@@ -118,3 +118,25 @@ def test_per_tensor_quantization_roundtrip(tmp_path):
     config = Dory2Config(per_tensor_quantization=marker)
     config.save_pretrained(tmp_path)
     assert Dory2Config.from_pretrained(tmp_path).per_tensor_quantization == marker
+
+
+def test_fold_loop_conditioning_serves_one_loop_count():
+    config = Dory2Config(n_recurrent_loops=4, fold_loop_conditioning=True)
+    assert config.request_cache_salt(None, "caller") == "caller"
+    assert config.request_cache_salt({"num_loops": 4}, "caller") == "caller"
+    for count in (1, 2, 3):
+        with pytest.raises(VLLMValidationError, match="num_loops"):
+            config.request_cache_salt({"num_loops": count}, "caller")
+
+
+def test_fold_loop_conditioning_roundtrip_and_packed_weights(tmp_path):
+    assert Dory2Config().fold_loop_conditioning is False
+    Dory2Config(fold_loop_conditioning=True).save_pretrained(tmp_path)
+    assert Dory2Config.from_pretrained(tmp_path).fold_loop_conditioning is True
+    marker = {"version": 1, "allocation": "quantization_allocation.json"}
+    with pytest.raises(
+        StrictDataclassClassValidationError, match="fold_loop_conditioning"
+    ):
+        Dory2Config(
+            fold_loop_conditioning=True, per_tensor_quantization=marker
+        ).validate()
