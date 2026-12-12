@@ -66,8 +66,11 @@ def _cohere_embed(
     texts: list[str] | None = None,
     images: list[str] | None = None,
     embedding_types: list[str] | None = None,
+    inputs: list[dict] | None = None,
 ) -> dict:
     body: dict = {"model": MODEL_NAME}
+    if inputs is not None:
+        body["inputs"] = inputs
     if texts is not None:
         body["texts"] = texts
     if images is not None:
@@ -133,3 +136,19 @@ def test_text_embed_on_multimodal(server: RemoteOpenAIServer):
     assert "embeddings" in r
     assert len(r["embeddings"]["float"]) == 1
     assert len(r["embeddings"]["float"][0]) > 0
+
+
+def test_mixed_inputs_billed_per_item(server: RemoteOpenAIServer):
+    """A text item next to an image item is billed as input tokens."""
+    text = {"content": [{"type": "text", "text": "hello world"}]}
+    image_url = {"url": _make_tiny_png(255, 0, 0)}
+    image = {"content": [{"type": "image_url", "image_url": image_url}]}
+    text_only, image_only, mixed = (
+        _cohere_embed(server, inputs=inputs)["meta"]["billed_units"]
+        for inputs in ([text], [image], [text, image])
+    )
+    assert text_only["input_tokens"] > 0
+    assert mixed == {
+        "input_tokens": text_only["input_tokens"],
+        "image_tokens": image_only["image_tokens"],
+    }

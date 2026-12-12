@@ -176,12 +176,23 @@ class ServingEmbedding(PoolingServing):
 
         total_tokens = get_pooling_usage(ctx.final_res_batch).prompt_tokens
 
-        has_image_input = request.images is not None or any(
-            content.type == "image_url"
-            for input_item in request.inputs or []
-            for content in input_item.content
+        # Classify each item independently: a mixed request bills its text
+        # items as input tokens and only its image items as image tokens.
+        if request.inputs is not None:
+            item_has_image = [
+                any(content.type == "image_url" for content in input_item.content)
+                for input_item in request.inputs
+            ]
+        elif request.images is not None:
+            item_has_image = [True] * len(request.images)
+        else:
+            item_has_image = [False] * len(request.texts or [])
+
+        image_tokens = sum(
+            len(output.prompt_token_ids or [])
+            for output, has_image in zip(ctx.final_res_batch, item_has_image)
+            if has_image
         )
-        image_tokens = total_tokens if has_image_input else 0
         texts_echo = request.texts
 
         input_tokens = total_tokens - image_tokens
