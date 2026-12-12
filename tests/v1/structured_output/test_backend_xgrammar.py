@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import json
 from typing import ClassVar
 
 import pytest
@@ -13,6 +14,7 @@ from vllm.config import StructuredOutputsConfig, VllmConfig
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 from vllm.v1.structured_output.backend_xgrammar import (
+    _MAX_SALTED_COMPILERS,
     XgrammarBackend,
     has_xgrammar_unsupported_json_features,
     validate_xgrammar_grammar,
@@ -604,3 +606,97 @@ class TestXgrammarBackend:
                 backend,
                 '{"where_space_after_comma":42, "wow_thats_cool":4242}',
             )
+
+
+# ================================================
+# Test cache_salt scoping of the compiled-grammar cache
+# ================================================
+
+
+class TestXgrammarCacheSaltIsolation:
+    """Requests with different cache salts must not share compiled
+    grammars; requests with the same salt still hit their own cache."""
+
+    _TOKENIZER = "openai-community/gpt2"
+    _VOCAB_SIZE = 50257
+    _SCHEMA = json.dumps(
+        {
+            "type": "object",
+            "properties": {
+                f"field_{i}": {
+                    "type": "object",
+                    "properties": {
+                        f"sub_{j}": {"type": "string", "enum": ["x", "y", "z"]}
+                        for j in range(4)
+                    },
+                }
+                for i in range(4)
+            },
+            "required": [f"field_{i}" for i in range(4)],
+        }
+    )
+    tokenizer: ClassVar[PreTrainedTokenizerBase]
+
+    @pytest.fixture(scope="class", autouse=True)
+    @classmethod
+    def _shared_tokenizer(cls):
+        cls.tokenizer = AutoTokenizer.from_pretrained(cls._TOKENIZER)
+
+    @classmethod
+    def _backend(cls) -> XgrammarBackend:
+        vllm_config = VllmConfig(
+            structured_outputs_config=StructuredOutputsConfig(backend="xgrammar")
+        )
+        return XgrammarBackend(
+            vllm_config, tokenizer=cls.tokenizer, vocab_size=cls._VOCAB_SIZE
+        )
+
+    def test_salts_do_not_share_compiled_grammars(self):
+        backend = self._backend()
+        backend.compile_grammar(
+            StructuredOutputOptions.JSON, self._SCHEMA, cache_salt="tenant-a"
+        )
+        salted_a = backend._salted_compilers["tenant-a"][0]
+        assert salted_a.get_cache_size_bytes() > 0
+        # Salted compiles leave the shared compiler's cache untouched.
+        assert backend.compiler.get_cache_size_bytes() == 0
+
+        backend.compile_grammar(
+            StructuredOutputOptions.JSON, self._SCHEMA, cache_salt="tenant-b"
+        )
+        salted_b = backend._salted_compilers["tenant-b"][0]
+        assert salted_b is not salted_a
+        # Tenant B compiled the schema into its own cache instead of
+        # hitting tenant A's entry.
+        assert salted_b.get_cache_size_bytes() > 0
+
+    def test_same_salt_reuses_its_own_cache(self):
+        backend = self._backend()
+        backend.compile_grammar(
+            StructuredOutputOptions.JSON, self._SCHEMA, cache_salt="tenant-a"
+        )
+        salted_a = backend._salted_compilers["tenant-a"][0]
+        cache_size = salted_a.get_cache_size_bytes()
+        backend.compile_grammar(
+            StructuredOutputOptions.JSON, self._SCHEMA, cache_salt="tenant-a"
+        )
+        assert salted_a.get_cache_size_bytes() == cache_size
+
+    def test_unsalted_compile_uses_shared_compiler(self):
+        backend = self._backend()
+        backend.compile_grammar(StructuredOutputOptions.JSON, self._SCHEMA)
+        assert backend.compiler.get_cache_size_bytes() > 0
+        assert not backend._salted_compilers
+
+    def test_salted_compilers_are_bounded(self):
+        backend = self._backend()
+        for i in range(_MAX_SALTED_COMPILERS + 2):
+            backend.compile_grammar(
+                StructuredOutputOptions.JSON,
+                self._SCHEMA,
+                cache_salt=f"tenant-{i}",
+            )
+        assert len(backend._salted_compilers) == _MAX_SALTED_COMPILERS
+        # The least recently used salts are evicted first.
+        assert "tenant-0" not in backend._salted_compilers
+        assert f"tenant-{_MAX_SALTED_COMPILERS + 1}" in backend._salted_compilers

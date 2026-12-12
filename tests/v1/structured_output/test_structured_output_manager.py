@@ -1024,3 +1024,66 @@ def test_clear_backend_without_grammar(skip_tokenizer_init, max_num_seqs):
     for executor in executors:
         with pytest.raises(RuntimeError, match="cannot schedule new futures"):
             executor.submit(int, 0)
+
+
+# ================================================
+# Test cache_salt plumbing through grammar_init
+# ================================================
+
+
+def _create_salt_manager(*, isolation: bool) -> StructuredOutputManager:
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(tokenizer=TOKENIZER),
+        device_config=DeviceConfig(device="cpu"),
+        structured_outputs_config=StructuredOutputsConfig(
+            backend="xgrammar",
+            grammar_cache_salt_isolation=isolation,
+        ),
+    )
+    return StructuredOutputManager(vllm_config)
+
+
+def _build_salted_request(
+    manager: StructuredOutputManager, tokenizer, *, cache_salt: str | None
+) -> Request:
+    sampling_params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(json=JSON_SCHEMA)
+    )
+    assert sampling_params.structured_outputs is not None
+    sampling_params.structured_outputs._backend = "xgrammar"
+    sampling_params.update_from_generation_config({}, tokenizer.eos_token_id)
+    request = Request(
+        request_id="salted",
+        prompt_token_ids=[],
+        sampling_params=sampling_params,
+        pooling_params=None,
+        cache_salt=cache_salt,
+    )
+    manager.grammar_init(request)
+    _wait_for_grammar(request)
+    return request
+
+
+def test_grammar_init_scopes_compiled_grammar_cache_by_salt(tokenizer):
+    manager = _create_salt_manager(isolation=True)
+    try:
+        _build_salted_request(manager, tokenizer, cache_salt="tenant-a")
+        backend = manager.backends["xgrammar"]
+        assert isinstance(backend, XgrammarBackend)
+        assert "tenant-a" in backend._salted_compilers
+        # The salted compile did not touch the shared compiler's cache.
+        assert backend.compiler.get_cache_size_bytes() == 0
+    finally:
+        manager.clear_backend()
+
+
+def test_grammar_init_shares_cache_when_isolation_disabled(tokenizer):
+    manager = _create_salt_manager(isolation=False)
+    try:
+        _build_salted_request(manager, tokenizer, cache_salt="tenant-a")
+        backend = manager.backends["xgrammar"]
+        assert isinstance(backend, XgrammarBackend)
+        assert not backend._salted_compilers
+        assert backend.compiler.get_cache_size_bytes() > 0
+    finally:
+        manager.clear_backend()

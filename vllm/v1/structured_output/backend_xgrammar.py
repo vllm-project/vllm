@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +34,12 @@ else:
     xgr = LazyLoader("xgr", globals(), "xgrammar")
 
 logger = init_logger(__name__)
+
+# Maximum number of per-salt compiler pairs kept by XgrammarBackend.
+# Each pair owns a compiled-grammar cache of up to VLLM_XGRAMMAR_CACHE_MB,
+# so the number of salts with a warm cache is bounded; an evicted salt
+# simply recompiles on its next request.
+_MAX_SALTED_COMPILERS = 8
 
 
 @dataclass
@@ -116,6 +124,17 @@ class XgrammarBackend(StructuredOutputBackend):
             else self._create_compiler(full_vocab_tokenizer_info)
         )
 
+        # Compilers dedicated to a single cache_salt, created lazily by
+        # _get_compilers(). The xgrammar cache lives inside each compiler,
+        # so a salt gets its own compiler pair to keep its compiled
+        # grammars from being shared with other salts.
+        self._tokenizer_info = tokenizer_info
+        self._full_vocab_tokenizer_info = full_vocab_tokenizer_info
+        self._salted_compilers: OrderedDict[
+            str, tuple[xgr.GrammarCompiler, xgr.GrammarCompiler]
+        ] = OrderedDict()
+        self._salted_compilers_lock = threading.Lock()
+
         self.num_speculative_tokens = 0
         if self.vllm_config.speculative_config is not None:
             self.num_speculative_tokens = (
@@ -127,7 +146,9 @@ class XgrammarBackend(StructuredOutputBackend):
         request_type: StructuredOutputOptions,
         grammar_spec: str,
         stop_token_ids: set[int] | None = None,
+        cache_salt: str | None = None,
     ) -> StructuredOutputGrammar:
+        compiler, full_vocab_compiler = self._get_compilers(cache_salt)
         # Note(arpera):
         # Our flag disable_any_whitespace does NOT map directly to
         # xgrammar's flag any_whitespace
@@ -138,33 +159,31 @@ class XgrammarBackend(StructuredOutputBackend):
         # This is a requirement of xgrammar's API, so we must comply with it.
         separators = (",", ":") if self.disable_any_whitespace else None
         if request_type == StructuredOutputOptions.JSON:
-            ctx = self.compiler.compile_json_schema(
+            ctx = compiler.compile_json_schema(
                 grammar_spec,
                 any_whitespace=not self.disable_any_whitespace,
                 separators=separators,
             )
         elif request_type == StructuredOutputOptions.JSON_OBJECT:
-            ctx = self.compiler.compile_json_schema(
+            ctx = compiler.compile_json_schema(
                 '{"type": "object"}',
                 any_whitespace=not self.disable_any_whitespace,
                 separators=separators,
             )
         elif request_type == StructuredOutputOptions.GRAMMAR:
             if grammar_is_likely_lark(grammar_spec):
-                ctx = self.full_vocab_compiler.compile_lark(grammar_spec)
+                ctx = full_vocab_compiler.compile_lark(grammar_spec)
             else:
-                ctx = self.compiler.compile_grammar(grammar_spec)
+                ctx = compiler.compile_grammar(grammar_spec)
         elif request_type == StructuredOutputOptions.REGEX:
             ctx = compile_regex_with_timeout(
-                self.compiler.compile_regex,
+                compiler.compile_regex,
                 grammar_spec,
             )
         elif request_type == StructuredOutputOptions.CHOICE:
             # xgrammar has no choice type. Python request validation rewrites
             # `choice` into this grammar, but other frontends send it as is.
-            ctx = self.compiler.compile_grammar(
-                choice_as_grammar(json.loads(grammar_spec))
-            )
+            ctx = compiler.compile_grammar(choice_as_grammar(json.loads(grammar_spec)))
         elif request_type == StructuredOutputOptions.STRUCTURAL_TAG:
             s_tag = json.loads(grammar_spec)
             if "structures" in s_tag:
@@ -177,11 +196,11 @@ class XgrammarBackend(StructuredOutputBackend):
                     )
                     for s in s_tag["structures"]
                 ]
-                ctx = self.full_vocab_compiler.compile_structural_tag(
+                ctx = full_vocab_compiler.compile_structural_tag(
                     tags, s_tag["triggers"]
                 )
             else:
-                ctx = self.full_vocab_compiler.compile_structural_tag(grammar_spec)
+                ctx = full_vocab_compiler.compile_structural_tag(grammar_spec)
         else:
             logger.error(
                 "Validation should have already occurred. Please file an issue."
@@ -200,7 +219,37 @@ class XgrammarBackend(StructuredOutputBackend):
             ctx=ctx,
         )
 
+    def _get_compilers(
+        self, cache_salt: str | None
+    ) -> tuple["xgr.GrammarCompiler", "xgr.GrammarCompiler"]:
+        """Return the (json, full-vocab) compiler pair for a cache salt.
+
+        A `None` salt uses the shared default pair. Any other salt gets a
+        dedicated pair, so its compiled grammars are cached separately
+        from every other salt's.
+        """
+        if cache_salt is None:
+            return self.compiler, self.full_vocab_compiler
+        with self._salted_compilers_lock:
+            pair = self._salted_compilers.get(cache_salt)
+            if pair is None:
+                compiler = self._create_compiler(self._tokenizer_info)
+                full_vocab_compiler = (
+                    compiler
+                    if self._full_vocab_tokenizer_info is None
+                    else self._create_compiler(self._full_vocab_tokenizer_info)
+                )
+                pair = (compiler, full_vocab_compiler)
+                self._salted_compilers[cache_salt] = pair
+                if len(self._salted_compilers) > _MAX_SALTED_COMPILERS:
+                    self._salted_compilers.popitem(last=False)
+            else:
+                self._salted_compilers.move_to_end(cache_salt)
+        return pair
+
     def destroy(self):
+        with self._salted_compilers_lock:
+            self._salted_compilers.clear()
         del self.compiler
         del self.full_vocab_compiler
 

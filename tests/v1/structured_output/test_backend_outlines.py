@@ -2,9 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
+from transformers import AutoTokenizer
 
+from vllm.config import StructuredOutputsConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
-from vllm.v1.structured_output.backend_outlines import validate_regex_is_buildable
+from vllm.v1.structured_output.backend_outlines import (
+    OutlinesBackend,
+    validate_regex_is_buildable,
+)
+from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 
 pytestmark = pytest.mark.cpu_test
 
@@ -127,3 +133,42 @@ class TestValidateRegexIsBuildable:
             except VLLMValidationError:
                 ours_ok = False
             assert ours_ok == core_ok
+
+
+# ================================================
+# Test cache_salt scoping of the index cache
+# ================================================
+
+
+class TestOutlinesCacheSaltIsolation:
+    """Requests with different cache salts must not share cached indexes."""
+
+    def test_salt_scopes_index_cache(self):
+        tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+        backend = OutlinesBackend(
+            VllmConfig(
+                structured_outputs_config=StructuredOutputsConfig(backend="outlines")
+            ),
+            tokenizer=tokenizer,
+            vocab_size=50257,
+        )
+        backend.compile_grammar(StructuredOutputOptions.REGEX, "ab+")
+        assert len(backend.cache) == 1
+
+        backend.compile_grammar(
+            StructuredOutputOptions.REGEX, "ab+", cache_salt="tenant-a"
+        )
+        # The salted compile does not reuse the unsalted entry.
+        assert len(backend.cache) == 2
+        assert any(key.startswith("tenant-a_") for key in backend.cache)
+
+        backend.compile_grammar(
+            StructuredOutputOptions.REGEX, "ab+", cache_salt="tenant-a"
+        )
+        # The same salt hits its own entry.
+        assert len(backend.cache) == 2
+
+        backend.compile_grammar(
+            StructuredOutputOptions.REGEX, "ab+", cache_salt="tenant-b"
+        )
+        assert len(backend.cache) == 3
