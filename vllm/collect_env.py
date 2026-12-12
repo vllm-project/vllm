@@ -26,6 +26,13 @@ try:
 except (ImportError, NameError, AttributeError, OSError):
     TORCH_AVAILABLE = False
 
+try:
+    from vllm_torchtpu import tpu_info
+
+    TORCHTPU_AVAILABLE = True
+except (ImportError, NameError, AttributeError, OSError):
+    TORCHTPU_AVAILABLE = False
+
 # System Environment Information
 SystemEnv = namedtuple(
     "SystemEnv",
@@ -57,6 +64,11 @@ SystemEnv = namedtuple(
         "libigdgmm_version",
         "vllm_xpu_kernels_version",
         "sycl_version",
+        "tpu_available",
+        "tpu_runtime_version",
+        "google_tpu_models",
+        "tpu_num_chips",
+        "tpu_num_cores_per_chip",
         "pip_version",  # 'pip' or 'pip3'
         "pip_packages",
         "conda_packages",
@@ -425,6 +437,40 @@ def get_sycl_version(run_lambda):
     return run_and_parse_first_match(run_lambda, "icpx --version", r"\((\d[\d.]+)\)")
 
 
+def get_tpu_available():
+    if TORCH_AVAILABLE and TORCHTPU_AVAILABLE:
+        try:
+            return bool(tpu_info.get_num_chips())
+        except Exception:
+            return False
+    return False
+
+
+def _get_tpu_info(getter):
+    if TORCH_AVAILABLE and TORCHTPU_AVAILABLE:
+        try:
+            return getter()
+        except Exception:
+            return None
+    return None
+
+
+def get_tpu_runtime_version():
+    return _get_tpu_info(tpu_info.get_libtpu_version)
+
+
+def get_google_tpu_models():
+    return _get_tpu_info(tpu_info.get_tpu_type)
+
+
+def get_tpu_num_chips():
+    return _get_tpu_info(tpu_info.get_num_chips)
+
+
+def get_tpu_num_cores_per_chip():
+    return _get_tpu_info(tpu_info.get_num_cores_per_chip)
+
+
 def get_vllm_version():
     from vllm import __version__, __version_tuple__
 
@@ -446,16 +492,39 @@ def get_vllm_version():
 
 
 def summarize_vllm_build_flags():
-    flags = "CUDA Archs: {}; ROCm: {}; XPU: {}".format(
+    flags = "CUDA Archs: {}; ROCm: {}; XPU: {}; TPU: {}".format(
         os.environ.get("TORCH_CUDA_ARCH_LIST", "Not Set"),
         "Enabled" if os.environ.get("ROCM_HOME") else "Disabled",
         "Enabled" if get_xpu_available() else "Disabled",
+        "Enabled" if get_tpu_available() else "Disabled",
     )
     return flags
 
 
+def get_tpu_metadata():
+    if not (TORCH_AVAILABLE and TORCHTPU_AVAILABLE and get_tpu_available()):
+        return None
+    try:
+        import yaml
+
+        text = tpu_info.get_tpu_metadata("tpu-env")
+        return yaml.safe_load(text)
+    except Exception:
+        return None
+
+
+def get_tpu_topo():
+    metadata = get_tpu_metadata()
+    return metadata.get("TOPOLOGY") if isinstance(metadata, dict) else None
+
+
 def get_gpu_topo(run_lambda):
     output = None
+
+    if get_tpu_available():
+        output = get_tpu_topo()
+        if output:
+            return output
 
     if get_platform() == "linux":
         output = run_and_read_all(run_lambda, "nvidia-smi topo -m")
@@ -803,6 +872,11 @@ def get_env_info():
         oneccl_version=get_oneapi_ccl_version(run_lambda),
         libigdgmm_version=get_libigdgmm_version(run_lambda),
         vllm_xpu_kernels_version=get_vllm_xpu_kernels_version(run_lambda),
+        tpu_available=str(get_tpu_available()),
+        tpu_runtime_version=str(get_tpu_runtime_version()),
+        google_tpu_models=get_google_tpu_models(),
+        tpu_num_chips=get_tpu_num_chips(),
+        tpu_num_cores_per_chip=get_tpu_num_cores_per_chip(),
         sycl_version=get_sycl_version(run_lambda),
         hip_compiled_version=hip_compiled_version,
         hip_runtime_version=hip_runtime_version,
@@ -1033,6 +1107,16 @@ Level Zero driver version    : {level_zero_driver_version}
 vLLM XPU kernels version     : {vllm_xpu_kernels_version}
 """.strip()
 
+    TPU_FMT = """
+==============================
+      Google TPU Info
+==============================
+Is TPU available             : {tpu_available}
+TPU runtime version          : {tpu_runtime_version}
+Google TPU models            : {google_tpu_models}
+Number of TPU chips          : {tpu_num_chips}
+Number of cores / TPU        : {tpu_num_cores_per_chip}
+""".strip()
     invalid_vers = {"N/A", "Could not collect", "None"}
     sections = []
 
@@ -1047,6 +1131,12 @@ vLLM XPU kernels version     : {vllm_xpu_kernels_version}
         or mutable_dict.get("xpu_runtime_version") not in invalid_vers
     ):
         sections.append(XPU_FMT)
+
+    if (
+        mutable_dict.get("tpu_available") in ("True", "Yes")
+        or mutable_dict.get("tpu_runtime_version") not in invalid_vers
+    ):
+        sections.append(TPU_FMT)
 
     mutable_dict["gpu_info"] = (
         ("\n\n".join(sections) + "\n").format(**mutable_dict) if sections else ""
