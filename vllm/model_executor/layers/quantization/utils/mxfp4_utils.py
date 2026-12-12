@@ -8,7 +8,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.import_utils import get_triton_kernels_version, has_triton_kernels
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 
 def should_use_gfx1250_mx_scale_swizzle() -> bool:
@@ -224,7 +224,7 @@ try:
         op_func=_dequant_mxfp4,
         fake_impl=_dequant_mxfp4_fake,
     )
-    dequant_mxfp4 = torch.ops.vllm.dequant_mxfp4
+    dequant_mxfp4 = vllm_ops.dequant_mxfp4
 except AttributeError as error:
     raise error
 
@@ -234,13 +234,13 @@ try:
         op_func=_quant_dequant_mxfp4,
         fake_impl=_quant_dequant_mxfp4_fake,
     )
-    quant_dequant_mxfp4 = torch.ops.vllm.quant_dequant_mxfp4
+    quant_dequant_mxfp4 = vllm_ops.quant_dequant_mxfp4
 except AttributeError as error:
     raise error
 
 
 def xpu_mxfp4_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.ops.vllm.xpu_mxfp4_quantize(x)
+    return vllm_ops.xpu_mxfp4_quantize(x)
 
 
 # E2M1 values by 4-bit code, sign in the high bit.

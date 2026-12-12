@@ -29,7 +29,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
 )
 from vllm.model_executor.layers.quantization.online.fp8 import Fp8PtpcOnlineLinearMethod
 from vllm.model_executor.layers.quantization.online.mxfp4 import Mxfp4OnlineLinearMethod
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.linear import KimiRoutedInputLinear
@@ -207,7 +207,7 @@ class ROCmLatentMoERunner(MoERunner):
         return self._maybe_add_zero_expert_output(result)
 
     def forward_merged_front(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        shared_output, fused_output = torch.ops.vllm.kimi_k3_moe_front(
+        shared_output, fused_output = vllm_ops.kimi_k3_moe_front(
             hidden_states, self._encode_layer_name(), self.moe_config.hidden_dim
         )
         result = self._shard_up_proj_tail(fused_output, shared_output, None)

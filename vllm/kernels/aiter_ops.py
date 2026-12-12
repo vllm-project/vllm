@@ -10,7 +10,7 @@ from vllm import ir
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import direct_register_custom_op, vllm_ops
 
 current_platform.import_kernels()
 
@@ -332,7 +332,7 @@ def rotary_embedding(
     cos_sin_cache: Tensor,
     is_neox: bool,
 ) -> tuple[Tensor, Tensor]:
-    torch.ops.vllm.rocm_aiter_triton_rotary_embedding(
+    vllm_ops.rocm_aiter_triton_rotary_embedding(
         positions, query, key, head_size, cos_sin_cache, is_neox
     )
     return query, key

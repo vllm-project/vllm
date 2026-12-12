@@ -70,6 +70,7 @@ from vllm.utils.torch_utils import (
     _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
+    vllm_ops,
 )
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
@@ -396,7 +397,7 @@ class SdsaAttention(nn.Module):
     ) -> torch.Tensor:
         if query.shape[0] == 0:
             return torch.empty_like(query)
-        torch.ops.vllm.nemotron_shortcut_sdsa_indexer(
+        vllm_ops.nemotron_shortcut_sdsa_indexer(
             indexer_query,
             indexer_key,
             self.topk_indices,

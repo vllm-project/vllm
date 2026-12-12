@@ -44,6 +44,7 @@ from vllm.utils.torch_utils import (
     LayerName,
     current_stream,
     direct_register_custom_op,
+    vllm_ops,
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
@@ -193,7 +194,7 @@ class NemotronShortcutMoERunner(MoERunner):
         self, hidden_states: torch.Tensor, router_logits: torch.Tensor
     ) -> StagedDispatch:
         """Route and dispatch `hidden_states`; returns the later stages' input."""
-        dependency = torch.ops.vllm.nemotron_shortcut_moe_begin(
+        dependency = vllm_ops.nemotron_shortcut_moe_begin(
             hidden_states, router_logits, self._op_layer_name()
         )
         return StagedDispatch(dependency, hidden_states, router_logits)
@@ -207,7 +208,7 @@ class NemotronShortcutMoERunner(MoERunner):
         piece (an attention or GDP op), so the dispatch still overlaps the
         projections. Otherwise the experts stage waits, after the whole mixer.
         """
-        dependency = torch.ops.vllm.nemotron_shortcut_moe_receive(
+        dependency = vllm_ops.nemotron_shortcut_moe_receive(
             dispatch.dependency, list(projections), self._op_layer_name()
         )
         return StagedDispatch(
@@ -218,7 +219,7 @@ class NemotronShortcutMoERunner(MoERunner):
         self, dispatch: StagedDispatch, current_path_output: torch.Tensor
     ) -> torch.Tensor:
         """Run the routed experts after `current_path_output` is computed."""
-        return torch.ops.vllm.nemotron_shortcut_moe_experts(
+        return vllm_ops.nemotron_shortcut_moe_experts(
             dispatch.dependency,
             current_path_output,
             dispatch.hidden_states,
@@ -236,7 +237,7 @@ class NemotronShortcutMoERunner(MoERunner):
 
         `output_template` gives the result's shape and dtype.
         """
-        return torch.ops.vllm.nemotron_shortcut_moe_finish(
+        return vllm_ops.nemotron_shortcut_moe_finish(
             dependency, output_template, shared_output, self._op_layer_name()
         )
 
