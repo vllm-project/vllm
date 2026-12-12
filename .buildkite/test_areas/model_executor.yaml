@@ -68,6 +68,7 @@ steps:
   - vllm/model_executor
   - vllm/model_executor/warmup
   - vllm/models/deepseek_v32/
+  - vllm/models/nemotron_h/
   - vllm/preload/
   - vllm/models/nemotron_h/
   - tests/model_executor
