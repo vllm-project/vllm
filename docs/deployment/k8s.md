@@ -388,6 +388,85 @@ INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
 
       If the service is correctly deployed, you should receive a response from the vLLM model.
 
+### Scaling to Multiple Replicas with Shared Storage (ReadWriteMany / NFS)
+
+The single-replica example above uses a `ReadWriteOnce` (RWO) PVC, which can only be mounted on one node at a time. When scaling vLLM across multiple GPU nodes, use a **`ReadWriteMany` (RWX) NFS 4.1** volume (such as Azure Files SSD Provisioned v2 on AKS, Amazon EFS on EKS, or Google Cloud Filestore on GKE) to download model weights once and mount them read-only into every replica.
+
+vLLM automatically detects `NFS4` filesystems and enables multi-threaded safetensors prefetching into the OS page cache when the checkpoint fits within 90% of available host RAM (controlled by `--safetensors-load-strategy` and `--safetensors-prefetch-num-threads`). You can also mount a separate read-write `subPath` on the same RWX PVC for `VLLM_CACHE_ROOT` and `TORCHINDUCTOR_CACHE_DIR` to share `torch.compile` caches across pods.
+
+1. **Create an NFS 4.1 StorageClass and RWX PVC** (example for AKS with Azure Files SSD Provisioned v2):
+
+    ```yaml
+    apiVersion: storage.k8s.io/v1
+    kind: StorageClass
+    metadata:
+      name: azurefiles-ai-nfs-v2
+    provisioner: file.csi.azure.com
+    parameters:
+      skuName: PremiumV2_LRS
+      protocol: nfs
+      provisionedBandwidth: "5120"
+      provisionedIops: "20000"
+    reclaimPolicy: Retain
+    allowVolumeExpansion: true
+    mountOptions:
+      - nconnect=8
+      - noatime
+      - rsize=1048576
+      - wsize=1048576
+    ---
+    apiVersion: v1
+    kind: PersistentVolumeClaim
+    metadata:
+      name: vllm-model-store
+    spec:
+      accessModes:
+        - ReadWriteMany
+      storageClassName: azurefiles-ai-nfs-v2
+      resources:
+        requests:
+          storage: 10Ti
+    ```
+
+2. **Pre-populate the model once** with a CPU `Job` (using `huggingface_hub.snapshot_download`) into `/models/<model-name>`.
+
+3. **Mount the shared PVC read-only across multiple vLLM replicas:**
+
+    ```yaml
+    spec:
+      replicas: 4
+      template:
+        spec:
+          containers:
+            - name: vllm
+              image: vllm/vllm-openai:latest
+              args:
+                - "/models/Qwen2.5-32B-Instruct"
+                - "--served-model-name"
+                - "Qwen/Qwen2.5-32B-Instruct"
+                - "--port"
+                - "8000"
+                # vLLM auto-detects NFS4 and enables multi-threaded prefetching by default
+                - "--safetensors-prefetch-num-threads"
+                - "16"
+              env:
+                - name: VLLM_CACHE_ROOT
+                  value: "/cache/vllm"
+                - name: TORCHINDUCTOR_CACHE_DIR
+                  value: "/cache/vllm/inductor"
+              volumeMounts:
+                - name: model-store
+                  mountPath: /models
+                  readOnly: true
+                - name: model-store
+                  mountPath: /cache/vllm
+                  subPath: vllm-compile-cache
+          volumes:
+            - name: model-store
+              persistentVolumeClaim:
+                claimName: vllm-model-store
+    ```
+
 ## Generation readiness probe
 
 `/health` only checks that the server processes are alive. To also take a pod out of the Service when its engine cannot run the model (e.g. a hung collective or a GPU fault), point the readiness probe at [`/health_generate`](../serving/online_serving/README.md#generation-readiness-check) and keep `/health` for the liveness probe:
