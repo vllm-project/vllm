@@ -401,6 +401,13 @@ class TestIncrementalArgScan:
                     span, scan.last_colon, scan.last_key, None
                 ) == ParserEngine._safe_arg_prefix(span)
 
+    def test_string_value_extends_from_its_opening_quote(self):
+        scan = JsonMemberScan("args")
+        scan.feed('{"args":{"a": "')
+        extend = scan.extender()
+        assert extend is not None
+        assert extend("x") == "x"
+
     @pytest.mark.parametrize("args_text", _SCAN_CASES.values(), ids=_SCAN_CASES.keys())
     def test_chunking_does_not_change_arguments(
         self, mock_tokenizer, mock_request, args_text
