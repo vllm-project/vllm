@@ -1234,6 +1234,32 @@ def test_reasoning_adapter_counts_after_final_non_streaming_parse():
     assert parser.count_reasoning_tokens(token_ids) == 2
 
 
+def test_reasoning_adapter_count_skips_tool_parsing():
+    converter_calls: list[str] = []
+
+    def _record_converter(raw_args: str, partial: bool):
+        converter_calls.append(raw_args)
+        return raw_args
+
+    cfg = dataclasses.replace(_combined_config(), arg_converter=_record_converter)
+
+    class _CountingTestEnginer(ParserEngine):
+        def __init__(self, tokenizer, tools=None, **kwargs):
+            super().__init__(tokenizer, tools, parser_engine_config=cfg, **kwargs)
+
+    reasoning_adapter_cls, _ = make_adapters(_CountingTestEnginer)
+    adapter = reasoning_adapter_cls(make_mock_tokenizer(_VOCAB))
+    request = _make_delegating_request()
+    tool_bytes = [ord(ch) for ch in '{"name":"f", "arguments:{"k":"v"}}']
+    token_ids = [ord("a"), ord("b"), 201, 202, *tool_bytes, 203]
+    text = 'ab</think><tool_call>{"name":"f","arguments":{"k":"v"}}</tool_call>'
+
+    adapter.extract_reasoning(text, request)
+
+    assert adapter.count_reasoning_tokens(token_ids) == 2
+    assert converter_calls == []
+
+
 def _make_delegating_request():
     req = MagicMock(spec=ChatCompletionRequest)
     req.tools = []
