@@ -97,6 +97,7 @@ from .ops.router_bf16x3 import (
     split_fp32_to_bf16x3,
     supports_router_bf16x3,
 )
+from .ops.skinny_gemm import project_columns
 
 logger = init_logger(__name__)
 
@@ -305,6 +306,27 @@ class MuseSparkMoE(nn.Module):
         self.is_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
+        from vllm.platforms.rocm import get_cdna_version
+
+        pc = vllm_config.parallel_config
+        column_shard = (
+            get_cdna_version() == 4
+            and self.tp_size > 1
+            and not self.is_sequence_parallel
+            and pc.data_parallel_size == 1
+            and pc.prefill_context_parallel_size == 1
+            and pc.decode_context_parallel_size == 1
+            and not envs.VLLM_BATCH_INVARIANT
+            and not vllm_config.kernel_config.monokernel
+            and vllm_config.kernel_config.linear_backend == "auto"
+            and vllm_config.lora_config is None
+        )
+        self.shard_pooler = column_shard and getattr(
+            config, "muse_spark_tep_shard_pooler", True
+        )
+        self.shard_unpooler = column_shard and getattr(
+            config, "muse_spark_tep_shard_unpooler", True
+        )
         self.defer_reduce = (
             token_sharded_stream_supported(vllm_config)
             and vllm_config.parallel_config.enable_expert_parallel
@@ -481,13 +503,14 @@ class MuseSparkMoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         fp8_act: tuple[torch.Tensor, torch.Tensor] | None = None,
+        shard: TokenShard | None = None,
     ) -> torch.Tensor:
         """The pooler's output; an FP8 pooler takes the pre-FFN norm's per-token FP8
         rows and scales `fp8_act` when given."""
         assert self.pooler is not None
         if fp8_act is not None:
             return self.pooler(fp8_dense.fp8_input(*fp8_act, hidden_states.dtype))[0]
-        return self.pooler(hidden_states)[0]
+        return project_columns(self.pooler, hidden_states, self.shard_pooler, shard)
 
     def _pool(
         self,
@@ -496,7 +519,7 @@ class MuseSparkMoE(nn.Module):
         fp8_act: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if self.pooler is not None:
-            hidden_states = self.pool_projection(hidden_states, fp8_act)
+            hidden_states = self.pool_projection(hidden_states, fp8_act, shard)
         if (
             isinstance(shard, UlyssesShard)
             and self._experts_take_expanded_input
@@ -603,7 +626,9 @@ class MuseSparkMoE(nn.Module):
             raise RuntimeError("The MoE router did not take the gathered routes.")
 
         if self.unpooler is not None:
-            experts_out, _ = self.unpooler(experts_out)
+            experts_out = project_columns(
+                self.unpooler, experts_out, self.shard_unpooler, shard
+            )
 
         if self.is_sequence_parallel:
             experts_out = tensor_model_parallel_all_gather(experts_out, 0)
