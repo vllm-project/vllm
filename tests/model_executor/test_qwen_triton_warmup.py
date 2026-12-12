@@ -9,6 +9,7 @@ import torch
 
 import vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp as mtp_ops  # noqa: E501
 import vllm.third_party.flash_linear_attention.ops.fused_recurrent_replayssm as replayssm_ops  # noqa: E501
+from vllm.model_executor.layers.mamba.ops import gdn_replayssm
 from vllm.model_executor.warmup.qwen_triton_warmup import (
     _FLA_POST_CONV_WARMUP_LENGTHS,
     _QwenGDNWarmupConfig,
@@ -16,11 +17,13 @@ from vllm.model_executor.warmup.qwen_triton_warmup import (
     _warm_fused_gdn_decode_post_conv_mtp_kernel,
     _warm_fused_post_conv_kernel,
     _warm_gated_rms_norm_kernel,
+    _warm_gdn_replayssm_verify_kernel,
     _warm_replayssm_decode_kernel,
     _warm_state_gather_scatter_kernels,
 )
 from vllm.platforms import current_platform
 from vllm.utils.platform_utils import num_compute_units
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 
 def _cuda_gdn_config() -> _QwenGDNWarmupConfig:
@@ -174,3 +177,101 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
             )
     torch.accelerator.synchronize(device)
     assert _num_compiled_replayssm_kernels() == num_compiled
+
+
+def _num_compiled_gdn_verify_kernels() -> int:
+    return sum(
+        len(cache[0])
+        for kernel in (
+            gdn_replayssm._gdn_replayssm_verify_kernel,
+            gdn_replayssm._gdn_replayssm_verify_fp32_kernel,
+        )
+        for cache in kernel.device_caches.values()
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA is required")
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("num_spec_tokens", [3, 7])
+def test_qwen_gdn_replayssm_verify_warmup_covers_every_variant(
+    state_dtype: torch.dtype, num_spec_tokens: int
+) -> None:
+    """After the warmup, ReplaySSM verify at any request count with either
+    `mixed_qkv` layout and contiguous or strided slot indices compiles nothing:
+    the warmup compiles every kernel and launch config
+    `gdn_replayssm_verify_variant` selects."""
+    h, hv, k, v, window, max_num_reqs = 16, 32, 128, 128, 16, 64
+    tokens_per_req = num_spec_tokens + 1
+    ring_len = window + tokens_per_req
+    device = torch.device("cuda")
+    state = torch.zeros(2, hv, v, k, dtype=state_dtype, device=device)
+    trackers = torch.zeros(2, 6, dtype=torch.int32, device=device)
+    verify_cache = (
+        state,
+        torch.zeros(2, hv, ring_len, v, dtype=state_dtype, device=device),
+        torch.zeros(2, h, ring_len, k, dtype=state_dtype, device=device),
+        torch.zeros(2, hv, ring_len, dtype=torch.float32, device=device),
+        trackers[:, 0],
+        trackers[:, 1],
+    )
+    config = replace(
+        _cuda_gdn_config(),
+        h=h,
+        hv=hv,
+        k=k,
+        v=v,
+        a_log=torch.zeros(hv, dtype=torch.float32, device=device),
+        dt_bias=torch.zeros(hv, dtype=torch.float32, device=device),
+        state_stride_token=state.stride(0),
+        state_dtype=state_dtype,
+        replayssm_verify=verify_cache,
+        replayssm_buffer_len=window,
+    )
+    _warm_gdn_replayssm_verify_kernel(
+        device, config, torch.bfloat16, num_spec_tokens, max_num_reqs
+    )
+    num_compiled = _num_compiled_gdn_verify_kernels()
+
+    for num_reqs in range(1, max_num_reqs + 1):
+        num_tokens = num_reqs * tokens_per_req
+        qkvz = torch.zeros(
+            num_tokens, config.conv_dim + hv * v, dtype=torch.bfloat16, device=device
+        )
+        ba = torch.zeros(num_tokens, 2 * hv, dtype=torch.bfloat16, device=device)
+        b, a = ba.chunk(2, dim=-1)
+        packed_qkv = qkvz[:, : config.conv_dim]
+        # Serving passes a column of the spec state indices.
+        block_table = torch.full(
+            (num_reqs, tokens_per_req), NULL_BLOCK_ID, dtype=torch.int32, device=device
+        )
+        for mixed_qkv, a_rows, b_rows, indices in (
+            (packed_qkv, a, b, block_table[:, 0]),
+            (
+                packed_qkv.contiguous(),
+                a.contiguous(),
+                b.contiguous(),
+                block_table[:, 0].contiguous(),
+            ),
+        ):
+            gdn_replayssm.gdn_replayssm_verify(
+                mixed_qkv,
+                a_rows,
+                b_rows,
+                config.a_log,
+                config.dt_bias,
+                *verify_cache,
+                indices,
+                torch.arange(
+                    0,
+                    num_tokens + 1,
+                    tokens_per_req,
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                torch.empty(num_tokens, hv, v, dtype=torch.bfloat16, device=device),
+                max_query_len=tokens_per_req,
+                logical_window=window,
+                scale=k**-0.5,
+            )
+    torch.accelerator.synchronize(device)
+    assert _num_compiled_gdn_verify_kernels() == num_compiled
