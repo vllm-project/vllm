@@ -43,6 +43,7 @@ use crate::routes::openai::utils::logprobs::{
     decoded_logprobs_to_openai_chat, prompt_logprobs_to_maps,
 };
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
+use crate::routes::openai::utils::types::StreamUsage;
 use crate::routes::openai::utils::types::{
     ChatLogProbs, FunctionCallDelta, FunctionCallResponse, StreamResponseEnvelope, ToolCall,
     ToolCallDelta, Usage,
@@ -198,7 +199,11 @@ impl ChoiceChunk for ChatCompletionStreamResponse {
 
     fn final_usage_mut(&mut self) -> Option<&mut Usage> {
         // OpenAI's final usage chunk is the one chunk without choices.
-        self.choices.is_empty().then_some(self.usage.as_mut()).flatten()
+        if self.choices.is_empty() {
+            self.usage.as_mut().map(StreamUsage::usage_mut)
+        } else {
+            None
+        }
     }
 
     fn clear_metrics(&mut self) {
@@ -448,7 +453,7 @@ async fn chat_completion_chunk_stream(
         ($chunk:expr) => {{
             let mut chunk = $chunk;
             if include_continuous_usage {
-                chunk.usage = Some(continuous_usage.to_usage());
+                chunk.usage = Some(StreamUsage::Full(continuous_usage.to_usage()));
             }
             y.yield_ok(chunk).await;
         }};
@@ -708,7 +713,7 @@ fn usage_chunk(
     system_fingerprint: Option<String>,
 ) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
-    chunk.usage = Some(usage);
+    chunk.usage = Some(StreamUsage::Final(usage));
     chunk.metrics = metrics.map(Into::into);
     chunk.system_fingerprint = system_fingerprint;
     chunk
@@ -800,10 +805,11 @@ impl PendingChatChunk {
         }
 
         let mut chunk = ChatCompletionStreamResponse::new(envelope);
+        chunk.kv_transfer_params = Some(None);
         chunk.choices.push(ChatCompletionStreamChoice {
             delta: self.take_delta(),
             logprobs,
-            token_ids,
+            token_ids: Some(token_ids),
             ..Default::default()
         });
         Some(chunk)
@@ -836,6 +842,7 @@ fn start_chunk(envelope: &Arc<StreamResponseEnvelope>) -> ChatCompletionStreamRe
     chunk.choices.push(ChatCompletionStreamChoice {
         delta: ChatMessageDelta {
             role: Some(AssistantRole),
+            content: Some(String::new()),
             ..Default::default()
         },
         ..Default::default()
@@ -864,8 +871,10 @@ fn block_delta_chunk(
     };
 
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
+    chunk.kv_transfer_params = Some(None);
     chunk.choices.push(ChatCompletionStreamChoice {
         delta,
+        token_ids: Some(None),
         ..Default::default()
     });
     chunk
@@ -878,7 +887,9 @@ fn tool_call_start_chunk(
     name: String,
 ) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
+    chunk.kv_transfer_params = Some(None);
     chunk.choices.push(ChatCompletionStreamChoice {
+        token_ids: Some(None),
         delta: ChatMessageDelta {
             tool_calls: Some(vec![ToolCallDelta {
                 index: tool_index,
@@ -902,7 +913,9 @@ fn tool_call_arguments_chunk(
     delta: String,
 ) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
+    chunk.kv_transfer_params = Some(None);
     chunk.choices.push(ChatCompletionStreamChoice {
+        token_ids: Some(None),
         delta: ChatMessageDelta {
             tool_calls: Some(vec![ToolCallDelta {
                 index: tool_index,
@@ -925,8 +938,10 @@ fn logprobs_only_chunk(
     logprobs: ChatLogProbs,
 ) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
+    chunk.kv_transfer_params = Some(None);
     chunk.choices.push(ChatCompletionStreamChoice {
         logprobs: Some(logprobs),
+        token_ids: Some(None),
         ..Default::default()
     });
     chunk
@@ -953,11 +968,16 @@ fn final_chunk(
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
     chunk.choices.push(ChatCompletionStreamChoice {
         finish_reason: Some(finish_reason.to_string()),
-        stop_reason,
-        weight_versions,
+        stop_reason: Some(stop_reason),
+        // Python merges the finishing update into this chunk and reports its
+        // token IDs; this stream flushes each update as its own chunk, so the
+        // final chunk has none to report and serializes null like a request
+        // that did not ask for token IDs.
+        token_ids: Some(None),
+        weight_versions: Some(weight_versions),
         ..Default::default()
     });
-    chunk.kv_transfer_params = kv_transfer_params;
+    chunk.kv_transfer_params = Some(kv_transfer_params);
     Ok(chunk)
 }
 
@@ -998,6 +1018,24 @@ mod tests {
         ApiServerOptions, ChatCompletionStreamResponse, ResponseOptions, StreamResponseEnvelope,
         block_delta_chunk, chat_completion_chunk_stream, final_chunk,
     };
+
+    #[test]
+    fn final_chunk_serializes_null_kv_without_params() {
+        let chunk = final_chunk(
+            &stream_envelope(),
+            FinishReason::stop_eos(),
+            false,
+            None,
+            None,
+        )
+        .expect("finish reason is valid");
+        let value = serde_json::to_value(&chunk).expect("chunk serializes");
+        assert_eq!(
+            value.get("kv_transfer_params"),
+            Some(&json!(null)),
+            "{value}"
+        );
+    }
 
     /// Terminal usage with the given engine-level counts and zero reasoning tokens.
     fn done_usage(
@@ -1063,7 +1101,7 @@ mod tests {
         .expect("finish reason is valid");
 
         assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("stop"));
-        assert_eq!(chunk.choices[0].stop_reason, Some(json!("stop")));
+        assert_eq!(chunk.choices[0].stop_reason, Some(Some(json!("stop"))));
     }
 
     #[test]
@@ -1072,7 +1110,7 @@ mod tests {
             .expect("finish reason is valid");
 
         assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("length"));
-        assert_eq!(chunk.choices[0].stop_reason, None);
+        assert_eq!(chunk.choices[0].stop_reason, Some(None));
     }
 
     #[test]
@@ -1081,7 +1119,7 @@ mod tests {
             .expect("abort is a valid finish reason");
 
         assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("abort"));
-        assert_eq!(chunk.choices[0].stop_reason, None);
+        assert_eq!(chunk.choices[0].stop_reason, Some(None));
     }
 
     #[test]
@@ -1360,9 +1398,11 @@ mod tests {
             payloads[2]["kv_transfer_params"],
             json!({"remote_block_ids": [1, 2]})
         );
-        for index in [0, 1, 3] {
-            assert!(payloads[index].get("kv_transfer_params").is_none());
-        }
+        // Python omits the field from the role and usage chunks and sends an
+        // explicit null on the content chunk that precedes the finish chunk.
+        assert!(payloads[0].get("kv_transfer_params").is_none());
+        assert_eq!(payloads[1]["kv_transfer_params"], json!(null));
+        assert!(payloads[3].get("kv_transfer_params").is_none());
     }
 
     #[tokio::test]
@@ -1512,14 +1552,17 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         let choice = &chunks[1].choices[0];
         assert_eq!(choice.delta.content.as_deref(), Some("answer"));
-        assert_eq!(choice.token_ids.as_deref(), Some(&[22][..]));
+        assert_eq!(
+            choice.token_ids.clone().flatten().as_deref(),
+            Some(&[22][..])
+        );
         let logprobs = choice.logprobs.as_ref().expect("answer logprobs");
         let content = logprobs.content.as_ref().expect("logprobs content");
         assert_eq!(content[0].token, "answer");
         assert!(chunks.iter().all(|chunk| {
             chunk.choices.iter().all(|choice| {
                 choice.delta.reasoning.is_none()
-                    && choice.token_ids.as_deref() != Some(&[11][..])
+                    && choice.token_ids.clone().flatten().as_deref() != Some(&[11][..])
                     && choice
                         .logprobs
                         .as_ref()
@@ -1653,7 +1696,10 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         let choice = &chunks[1].choices[0];
         assert_eq!(choice.delta.content.as_deref(), Some("answer"));
-        assert_eq!(choice.token_ids.as_deref(), Some(&[22][..]));
+        assert_eq!(
+            choice.token_ids.clone().flatten().as_deref(),
+            Some(&[22][..])
+        );
         let logprobs = choice.logprobs.as_ref().expect("answer logprobs");
         let content = logprobs.content.as_ref().expect("logprobs content");
         assert_eq!(content[0].token, "answer");
@@ -1663,6 +1709,7 @@ mod tests {
                     && !choice
                         .token_ids
                         .as_ref()
+                        .and_then(|ids| ids.as_ref())
                         .is_some_and(|ids| matches!(ids.as_slice(), [11] | [12] | [13]))
                     && choice
                         .logprobs
@@ -2050,5 +2097,87 @@ mod tests {
                 assert_eq!(json["completion_tokens_details"], expected);
             }
         }
+    }
+
+    /// Python serializes the choice-less terminal usage chunk with
+    /// `exclude_none=True`, so unset `*_details` are omitted there, while usage
+    /// attached to chunks that carry choices keeps them as explicit `null`.
+    #[tokio::test]
+    async fn usage_chunk_omits_unset_details_only_without_choices() {
+        let stream = stream::iter(vec![
+            Ok(ChatEvent::Start {
+                prompt_token_ids: vec![].into(),
+                prompt_logprobs: None,
+                prompt_cache_usage: Default::default(),
+            }),
+            Ok(ChatEvent::BlockDelta {
+                index: 0,
+                kind: AssistantBlockKind::Text,
+                delta: "answer".to_string(),
+                token_count: None,
+            }),
+            Ok(ChatEvent::Done {
+                message: Default::default(),
+                usage: done_usage(1, 1, 0),
+                timestamps: Default::default(),
+                first_content_token_ts: None,
+                spec_decode_metrics: None,
+                finish_reason: FinishReason::stop_eos(),
+                kv_transfer_params: None,
+                ec_transfer_params: None,
+                weight_versions: None,
+                routed_experts: None,
+            }),
+        ]);
+
+        let chunks = chat_completion_chunk_stream(
+            stream,
+            None,
+            "chatcmpl-1".to_string(),
+            "model".to_string(),
+            1,
+            None,
+            ApiServerOptions::default(),
+            false,
+            ResponseOptions {
+                include_usage: true,
+                include_continuous_usage: true,
+                ..Default::default()
+            },
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("stream chunks");
+
+        let values = chunks
+            .iter()
+            .map(|chunk| serde_json::to_value(chunk).expect("serialize chunk"))
+            .collect::<Vec<_>>();
+
+        let terminal = values.last().expect("terminal chunk");
+        assert!(
+            terminal["choices"].as_array().expect("choices").is_empty(),
+            "{terminal}"
+        );
+        assert_eq!(
+            terminal["usage"],
+            json!({"prompt_tokens": 1, "total_tokens": 2, "completion_tokens": 1}),
+            "{terminal}"
+        );
+
+        let with_choices = values
+            .iter()
+            .find(|value| {
+                !value["choices"].as_array().expect("choices").is_empty()
+                    && value.get("usage").is_some()
+            })
+            .expect("continuous usage chunk");
+        assert_eq!(
+            with_choices["usage"]["completion_tokens_details"],
+            json!(null),
+            "{with_choices}"
+        );
     }
 }
