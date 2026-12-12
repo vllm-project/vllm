@@ -824,7 +824,7 @@ class CompilationConfig:
     """Largest request count of a decode CUDA graph; with adaptive verification
     it also bounds the verify graphs' tokens (see
     `decode_cudagraph_capture_request_sizes`). None (default): `max_num_seqs` on
-    SM100 GPUs, otherwise the most requests that the platform's default
+    SM90 and SM100 GPUs, otherwise the most requests that the platform's default
     `max_cudagraph_capture_size` holds at the target model's query lengths.
     Graphs no wider than the widest prefill graph mostly reuse its memory in the
     shared graph pool. Wider graphs, and FULL graphs of
@@ -834,7 +834,8 @@ class CompilationConfig:
     """Token budget of a uniform decode CUDA graph: each runner captures `n`
     requests at query length `q` only while `n * q` fits, and wider decode
     batches take the prefill graphs. It also bounds adaptive verification's
-    token-keyed graphs. None (default): 8192 on SM100 GPUs, otherwise no budget.
+    token-keyed graphs. None (default): 8192 on SM90 and SM100 GPUs, otherwise no
+    budget.
     Wider decode graphs take memory from the KV cache."""
     cudagraph_copy_inputs: bool = False
     """Deprecated: has no effect and will be removed in v0.37.0. The model runner
