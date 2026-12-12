@@ -25,6 +25,7 @@ from vllm.utils.import_utils import get_triton_kernels_version
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
+    from vllm.config.nccl_ep import NcclEPAlgorithmLayout
     from vllm.model_executor.layers.fused_moe.modular_kernel import (
         FusedMoEActivationFormat,
     )
@@ -1084,6 +1085,7 @@ class FusedMoEParallelConfig:
     all2all_backend: str  # all2all backend for MoE communication
     enable_eplb: bool  # whether to enable expert load balancing
     mori_ep_v2: bool = False  # whether the "mori" all2all backend runs EPv2
+    nccl_ep_config: "NcclEPAlgorithmLayout | None" = None
 
     @property
     def is_sequence_parallel(self) -> bool:
@@ -1126,6 +1128,7 @@ class FusedMoEParallelConfig:
             self.use_deepep_ll_kernels
             or self.use_nixl_ep_kernels
             or self.use_mooncake_ep_kernels
+            or self.use_nccl_ep_kernels
         )
 
     @property
@@ -1173,6 +1176,10 @@ class FusedMoEParallelConfig:
     @property
     def use_deepep_v2_kernels(self):
         return self.use_all2all_kernels and self.all2all_backend == "deepep_v2"
+
+    @property
+    def use_nccl_ep_kernels(self):
+        return self.use_all2all_kernels and self.all2all_backend == "nccl_ep"
 
     @property
     def use_moonep_kernels(self):
@@ -1320,6 +1327,7 @@ class FusedMoEParallelConfig:
             all2all_backend=vllm_parallel_config.all2all_backend,
             enable_eplb=vllm_parallel_config.enable_eplb,
             mori_ep_v2=bool(vllm_parallel_config.mori_ep_v2),
+            nccl_ep_config=vllm_parallel_config.resolved_nccl_ep_config,
         )
 
     @classmethod
@@ -1509,6 +1517,11 @@ class FusedMoEConfig:
         )
 
         conf = self.moe_parallel_config
+        if conf.use_nccl_ep_kernels:
+            assert conf.nccl_ep_config is not None
+            if conf.nccl_ep_config.uses_batched_experts:
+                return FusedMoEActivationFormat.BatchedExperts
+            return FusedMoEActivationFormat.PaddedStandard
         if (
             conf.use_deepep_ll_kernels
             or conf.use_nixl_ep_kernels

@@ -257,6 +257,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     tcp_store_group,
                     device_group=self.device_group,
                 )
+            elif self.all2all_backend == "nccl_ep":
+                from .all2all import NcclEPAll2AllManager
+
+                self.all2all_manager = NcclEPAll2AllManager(
+                    self.cpu_group, tcp_store_group, pynccl_comm=self.pynccl_comm
+                )
             elif self.all2all_backend == "moonep":
                 from .all2all import MoonEPAll2AllManager
 
@@ -875,6 +881,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             raise ValueError("No PyNCCL communicator found")
 
     def destroy(self):
+        # All-to-all resources may depend on the PyNccl communicator.
+        if self.all2all_manager is not None:
+            self.all2all_manager.destroy()
+            self.all2all_manager = None  # type: ignore[assignment]
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None
@@ -889,9 +899,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_pcie_ipc_ar_comm is not None:
             self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None
-        if self.all2all_manager is not None:
-            self.all2all_manager.destroy()
-            self.all2all_manager = None  # type: ignore[assignment]
 
     def _can_use_aiter_ag_rs(self, sizes: list[int] | None) -> bool:
         """Whether the AITER custom AG/RS fast path may run for this collective.

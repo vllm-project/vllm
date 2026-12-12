@@ -352,6 +352,10 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
     described above for the Modular case.
     """
 
+    # Some transports return physical expert IDs after dispatch. Their expert
+    # map translates those IDs to local weight indices for the GEMM.
+    dispatched_expert_map: torch.Tensor | None = None
+
     @abstractmethod
     def prepare(
         self,
@@ -1739,6 +1743,8 @@ class FusedMoEKernelModularImpl:
             expert_map,
             apply_router_weight_in_prepare,
         )
+        if self.prepare_finalize.dispatched_expert_map is not None:
+            expert_map = self.prepare_finalize.dispatched_expert_map
 
         # Stash the original unquantized hidden states on the LoRA context
         # so apply_w13_lora sees correct-magnitude activations instead of

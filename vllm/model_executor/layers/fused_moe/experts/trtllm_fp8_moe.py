@@ -249,11 +249,29 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
         return mk.FusedMoEActivationFormat.PaddedStandard
 
     @staticmethod
+    def is_supported_config(
+        cls: type[mk.FusedMoEExperts],
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        if moe_config.moe_parallel_config.use_nccl_ep_kernels and (
+            weight_key,
+            activation_key,
+        ) != (kFp8Static128BlockSym, kFp8Dynamic128Sym):
+            return False, "NCCL-EP requires block-128 FP8 transport"
+        return mk.FusedMoEExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+
+    @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
         return (
             not moe_parallel_config.use_all2all_kernels
             or moe_parallel_config.use_ag_rs_all2all_kernels
             or moe_parallel_config.use_deepep_v2_kernels
+            or moe_parallel_config.use_nccl_ep_kernels
             or moe_parallel_config.use_fi_nvl_one_sided_kernels
             or moe_parallel_config.use_fi_nvl_two_sided_kernels
         )

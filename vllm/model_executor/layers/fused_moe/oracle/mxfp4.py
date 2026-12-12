@@ -975,6 +975,12 @@ def select_deepseek_v4_mxfp4_moe_backend(
     else:
         priority_backends = _get_priority_backends()
 
+    if (
+        config.moe_parallel_config.use_nccl_ep_kernels
+        and activation_format == mk.FusedMoEActivationFormat.PaddedStandard
+    ):
+        priority_backends.insert(0, Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16)
+
     # Iterate priority backends: TRTLLM MXFP8, then Triton.
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
     for backend in priority_backends:

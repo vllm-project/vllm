@@ -40,6 +40,7 @@ vLLM provides multiple communication backends for EP. Use `--all2all-backend` to
 | `deepep_high_throughput` | Multi-node prefill | Grouped GEMM with continuous layout, optimized for prefill | Prefill-dominated workloads, high-throughput scenarios |
 | `deepep_low_latency` | Multi-node decode | CUDA graph support, masked layout, optimized for decode | Decode-dominated workloads, low-latency scenarios |
 | `mooncake_ep` | CUDA decode | Mooncake EP low-latency kernels, elastic buffers, BF16 and blockwise FP8 dispatch | Decode workloads on NVLink or RDMA |
+| `nccl_ep` | NVIDIA GPU MoE | High-throughput and low-latency dispatch and combine | Prefill and decode with expert parallelism |
 | `flashinfer_nvlink_one_sided` | MNNVL systems, single-node NVSwitch | FlashInfer's one-sided A2A strategy over NVLink | High-throughput workloads |
 | `passthrough` | Any | Internal, not accepted on the CLI: bound automatically for MoE backends that dispatch and combine themselves, so no all-to-all runs in the framework | `--moe-backend flashinfer_moe_ep_*` (FlashInfer MoE-EP megakernels) |
 | `flashinfer_nvlink_two_sided` | MNNVL systems | FlashInfer's two-sided A2A strategy for multi-node NVLink | Systems with NVLink across nodes |
@@ -115,6 +116,80 @@ vllm serve deepseek-ai/DeepSeek-V3-0324 \
     --data-parallel-size 8 \         # Data parallelism across 8 processes
     --enable-expert-parallel         # Enable expert parallelism
 ```
+
+### NCCL-EP (CUDA)
+
+Install `nccl-extensions` and `nccl4py` with a compatible NCCL runtime.
+This example serves a BF16 MoE model on two data-parallel ranks.
+
+```bash
+vllm serve <model> --dtype bfloat16 --data-parallel-size 2 \
+    --enable-expert-parallel --all2all-backend nccl_ep
+```
+
+vLLM defaults to the low-latency (LL) algorithm with rank-major layout for
+both prefill and decode. Supported block FP8 models and deployments using
+dual batch overlap (DBO) default to LL with expert-major layout. On compatible
+GPUs, `--moe-backend auto` prefers FlashInfer TRT-LLM for block FP8 and for
+MXFP4 experts with BF16 `PaddedStandard` inputs. Use `--moe-backend` to
+select an expert backend explicitly.
+
+#### Prefill and decode
+
+Use `--nccl-ep-config` to choose an algorithm and layout. Each MoE layer
+uses one expert input format, so choose prefill and decode settings from the
+same row.
+
+| Expert input format | Algorithm and layout |
+| --- | --- |
+| `PaddedStandard` | `ht/flat`, `ht/expert_major`, `ll/rank_major` |
+| `BatchedExperts` | `ll/expert_major` |
+
+Decode inherits the prefill algorithm and layout by default. For batched
+Triton and batched DeepGEMM, use one group for both phases with
+`--nccl-ep-config '{"algorithm":"ll","layout":"expert_major"}'`.
+
+To use different settings in a colocated deployment, specify `prefill` and
+`decode` separately. This example pairs high-throughput (HT) dispatch for
+larger batches with LL dispatch for smaller batches.
+
+```bash
+--nccl-ep-config '{
+  "prefill": {"algorithm": "ht", "layout": "flat"},
+  "decode": {"algorithm": "ll", "layout": "rank_major", "max_tokens_per_rank": "auto"}
+}'
+```
+
+vLLM sizes the groups at startup. The prefill capacity defaults to
+`--max-num-batched-tokens`. Set an explicit capacity at or above that budget.
+Automatic decode capacity covers one decode step at `--max-num-seqs`,
+including speculative tokens, up to the same budget. Use a smaller decode
+capacity for a separate group. Each step uses the decode group when every
+rank's padded token count fits, including small prefill and mixed batches.
+
+For `ll/rank_major` with DP > 1, TP = PCP = 1 and a single microbatch, vLLM
+sizes both groups automatically. Set `"decode": null` for one group or
+`"decode": {}` to request automatic decode sizing explicitly.
+
+For disaggregated serving, select `--all2all-backend nccl_ep` on each instance
+and set up KV transfer with `--kv-transfer-config`. The example below assigns
+HT to the prefill instance and LL to the decode instance. See
+[Disaggregated Serving](#disaggregated-serving-prefilldecode-split).
+
+| Instance | EP configuration |
+| --- | --- |
+| Prefill | `--nccl-ep-config '{"algorithm":"ht","layout":"flat"}'` |
+| Decode | `--nccl-ep-config '{"algorithm":"ll","layout":"rank_major"}'` |
+
+#### Deployment options
+
+- **Precision.** All four layouts support BF16, FP16 and FP32 transport with compatible expert backends. For FlashInfer block FP8 with BF16 activations, the HT layout can affect greedy outputs.
+- **FP8 dispatch.** LL can quantize BF16 activations during dispatch for group-128 FP8 when the hidden size is divisible by 512. Set `VLLM_NCCL_EP_USE_NATIVE_FP8_DISPATCH=0` to send vLLM-quantized activations and scales. Combine uses the activation dtype.
+- **LL configuration.** Use a hidden size divisible by 16 and a top-k of at most 32. LL with expert-major layout uses the batched DP token budget. For batched DeepGEMM on SM100, align `max_tokens_per_rank × EP size` to the kernel's token tile size.
+- **Parallelism.** With TP alone (DP = PCP = 1), each rank computes its local experts and vLLM reduces their outputs across TP ranks. With both DP and TP, vLLM sequence-shards MoE inputs. Grouped routing supports round-robin placement, and EPLB supports redundant experts.
+- **Dual batch overlap.** Use `--enable-dbo` with the `dispatch-combine-overlap` schedule. With multiple DP ranks, uniform decode steps support full CUDA graph replay with two microbatches.
+- **Multi-node.** Across NCCL load-store accessible (LSA) domains, use Rail GIN for HT and Full GIN for LL.
+- **Sleep mode.** `--enable-nccl-comm-suspend` is currently unsupported with `--all2all-backend nccl_ep`. vLLM rejects this combination at startup. With `--enable-sleep-mode` alone, NCCL-EP keeps its communicator and group buffers allocated during sleep.
 
 ### MoRI EP (ROCm)
 

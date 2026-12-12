@@ -106,6 +106,7 @@ from vllm.config.multimodal import (
     MMProcessorDevice,
     MMTensorIPC,
 )
+from vllm.config.nccl_ep import get_default_nccl_ep_config
 from vllm.config.observability import DetailedTraceModules
 from vllm.config.offload import OffloadBackend
 from vllm.config.parallel import (
@@ -558,6 +559,7 @@ class EngineArgs:
     )
     all2all_backend: All2AllBackend = ParallelConfig.all2all_backend
     all2all_timeout_seconds: int | None = ParallelConfig.all2all_timeout_seconds
+    nccl_ep_config: dict[str, Any] | None = None
     enable_elastic_ep: bool = ParallelConfig.enable_elastic_ep
     elastic_ep_max_dp_size: int = ParallelConfig.elastic_ep_max_dp_size
     enable_dbo: bool = ParallelConfig.enable_dbo
@@ -1354,6 +1356,9 @@ class EngineArgs:
         )
         parallel_group.add_argument(
             "--all2all-timeout-seconds", **parallel_kwargs["all2all_timeout_seconds"]
+        )
+        parallel_group.add_argument(
+            "--nccl-ep-config", **parallel_kwargs["nccl_ep_config"]
         )
         parallel_group.add_argument("--enable-dbo", **parallel_kwargs["enable_dbo"])
         parallel_group.add_argument(
@@ -2649,6 +2654,22 @@ class EngineArgs:
             model_config.skip_tokenizer_init = True
             logger.info("Skipping tokenizer initialization for tokens-only mode.")
 
+        nccl_ep_config = self.nccl_ep_config
+        if self.all2all_backend == "nccl_ep" and nccl_ep_config is None:
+            nccl_ep_mode = get_default_nccl_ep_config(
+                use_expert_major_for_ll=self.enable_dbo
+                or model_config.quantization == "fp8",
+            )
+            nccl_ep_config = {
+                "algorithm": nccl_ep_mode.algorithm,
+                "layout": nccl_ep_mode.layout,
+            }
+            logger.info_once(
+                "NCCL-EP default mode: %s/%s.",
+                nccl_ep_mode.algorithm,
+                nccl_ep_mode.layout,
+            )
+
         parallel_config = ParallelConfig(
             pipeline_parallel_size=self.pipeline_parallel_size,
             tensor_parallel_size=self.tensor_parallel_size,
@@ -2677,6 +2698,7 @@ class EngineArgs:
             enable_ep_weight_filter=self.enable_ep_weight_filter,
             all2all_backend=self.all2all_backend,
             all2all_timeout_seconds=self.all2all_timeout_seconds,
+            nccl_ep_config=nccl_ep_config,
             enable_elastic_ep=self.enable_elastic_ep,
             elastic_ep_max_dp_size=self.elastic_ep_max_dp_size,
             enable_dbo=self.enable_dbo,

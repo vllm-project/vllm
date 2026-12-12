@@ -2081,6 +2081,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         slot_mappings_by_layer = None
         ubatch_state: UBatchState | None = None
         if batch_desc.num_ubatches > 1:
+            if self.parallel_config.resolved_nccl_ep_config is not None:
+                logger.debug(
+                    "NCCL-EP forward uses %d microbatches.", batch_desc.num_ubatches
+                )
             assert self.ubatch_runner is not None
             assert block_tables is not None and slot_mappings is not None
             ubatch_state = self.ubatch_runner.prepare(
@@ -2593,6 +2597,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # https://github.com/ROCm/rocm-systems/issues/13018
             CUDAGraphWrapper.clear_all_graphs()
             BreakableCUDAGraphWrapper.clear_all_graphs()
+        elif self.parallel_config.resolved_nccl_ep_config is not None:
+            # Captures can retain native NCCL-EP handles until graph teardown.
+            wrappers: tuple[CUDAGraphWrapper | BreakableCUDAGraphWrapper, ...] = (
+                *CUDAGraphWrapper._all_instances,
+                *BreakableCUDAGraphWrapper._all_instances,
+            )
+            for wrapper in wrappers:
+                if wrapper.vllm_config is self.vllm_config:
+                    wrapper.clear_graphs()
         if self.aux_output_connector is not None:
             self.aux_output_connector.close()
         set_offloader(None)

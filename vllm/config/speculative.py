@@ -1949,6 +1949,10 @@ class SpeculativeConfig:
         draft_vllm_config.parallel_config = self._apply_draft_eplb_override(
             vllm_config.parallel_config
         )
+        # Preserve NCCL-EP capacities resolved with the scheduler budget.
+        draft_vllm_config.parallel_config.resolved_nccl_ep_config = (
+            vllm_config.parallel_config.resolved_nccl_ep_config
+        )
         return draft_vllm_config
 
     def apply_draft_overrides(self, vllm_config: VllmConfig) -> VllmConfig:

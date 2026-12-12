@@ -1769,6 +1769,13 @@ class VllmConfig:
             self.model_config.verify_with_parallel_config(self.parallel_config)
 
             self.parallel_config.is_moe_model = self.model_config.is_moe
+            if self.parallel_config.resolved_nccl_ep_config is not None:
+                if self.model_config.enable_nccl_comm_suspend:
+                    raise ValueError(
+                        "NCCL-EP cannot be used with --enable-nccl-comm-suspend."
+                    )
+                if not current_platform.is_cuda() or not self.model_config.is_moe:
+                    raise ValueError("NCCL-EP requires a CUDA MoE model.")
 
         if (
             self.model_config is not None
@@ -2152,6 +2159,14 @@ class VllmConfig:
 
         self._set_max_num_scheduled_tokens()
 
+        if self.parallel_config.resolved_nccl_ep_config is not None:
+            self.parallel_config.resolve_nccl_ep_groups(
+                max_num_batched_tokens=self.scheduler_config.max_num_batched_tokens,
+                max_decode_tokens=(
+                    self.scheduler_config.max_num_seqs * self.uniform_decode_query_len
+                ),
+            )
+
         if current_platform.support_static_graph_mode():
             # if cudagraph_mode has full cudagraphs, we need to check support
             if model_config := self.model_config:
@@ -2429,6 +2444,8 @@ class VllmConfig:
                     "nixl_ep",
                     "mooncake_ep",
                 ]
+                if current_platform.is_cuda():
+                    supported_backends.append("nccl_ep")
             assert a2a_backend in supported_backends, (
                 "Microbatching currently only supports the "
                 f"{', '.join(supported_backends)} all2all backends on this "
