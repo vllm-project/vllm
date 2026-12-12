@@ -530,6 +530,88 @@ def test_rms_norm_batch_invariance(dtype):
     )
 
 
+@skip_if_not_cuda_alike
+@pytest.mark.parametrize("hidden_size", [128, 512, 4096, 7168])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rms_norm_pointer_alignment_batch_invariant(
+    hidden_size: int, dtype: torch.dtype
+):
+    """C++ RMSNorm and static-FP8 RMSNorm ops must be bit-identical across
+    16-byte-aligned and unaligned pointer/stride views under
+    VLLM_BATCH_INVARIANT=1."""
+    if current_platform.is_rocm():
+        pytest.skip("CUDA-only vectorized alignment-invariant path")
+    import vllm._custom_ops as ops
+
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(0)
+    rows = torch.randn(16, hidden_size, dtype=dtype, device=device)
+    residual = torch.randn(16, hidden_size, dtype=dtype, device=device)
+    weight = torch.randn(hidden_size, dtype=dtype, device=device)
+    quant_scale = torch.tensor(1.0, dtype=torch.float32, device=device)
+
+    buf_x = torch.empty(16, hidden_size + 3, dtype=dtype, device=device)
+    buf_r = torch.empty(16, hidden_size + 3, dtype=dtype, device=device)
+    x_unaligned = buf_x[:, 1 : 1 + hidden_size]
+    r_unaligned = buf_r[:, 1 : 1 + hidden_size]
+    assert x_unaligned.data_ptr() % 16 != 0
+    x_unaligned.copy_(rows)
+    r_unaligned.copy_(residual)
+
+    out_aligned = torch.empty_like(rows)
+    out_unaligned = torch.empty_like(rows)
+    ops.rms_norm(out_aligned, rows, weight, 1e-6)
+    ops.rms_norm(out_unaligned, x_unaligned, weight, 1e-6)
+    _assert_rows_bit_identical(
+        out_unaligned,
+        out_aligned,
+        "rms_norm output depends on pointer alignment",
+    )
+
+    fx_a, fr_a = rows.clone(), residual.clone()
+    buf_fx = buf_x.clone()
+    buf_fr = buf_r.clone()
+    fx_u = buf_fx[:, 1 : 1 + hidden_size]
+    fr_u = buf_fr[:, 1 : 1 + hidden_size]
+    ops.fused_add_rms_norm(fx_a, fr_a, weight, 1e-6)
+    ops.fused_add_rms_norm(fx_u, fr_u, weight, 1e-6)
+    _assert_rows_bit_identical(
+        fx_u, fx_a, "fused_add_rms_norm output depends on pointer alignment"
+    )
+    _assert_rows_bit_identical(
+        fr_u, fr_a, "fused_add_rms_norm residual depends on pointer alignment"
+    )
+
+    q_a = torch.empty_like(rows, dtype=FP8_DTYPE)
+    q_u = torch.empty_like(rows, dtype=FP8_DTYPE)
+    torch.ops._C.rms_norm_static_fp8_quant(q_a, rows, weight, quant_scale, 1e-6)
+    torch.ops._C.rms_norm_static_fp8_quant(q_u, x_unaligned, weight, quant_scale, 1e-6)
+    _assert_rows_bit_identical(
+        q_u, q_a, "rms_norm_static_fp8_quant output depends on pointer alignment"
+    )
+
+    fq_a = torch.empty_like(rows, dtype=FP8_DTYPE)
+    fq_u = torch.empty_like(rows, dtype=FP8_DTYPE)
+    fqr_a = residual.clone()
+    fqr_u = residual.clone()
+    torch.ops._C.fused_add_rms_norm_static_fp8_quant(
+        fq_a, rows, fqr_a, weight, quant_scale, 1e-6
+    )
+    torch.ops._C.fused_add_rms_norm_static_fp8_quant(
+        fq_u, x_unaligned, fqr_u, weight, quant_scale, 1e-6
+    )
+    _assert_rows_bit_identical(
+        fq_u,
+        fq_a,
+        "fused_add_rms_norm_static_fp8_quant depends on pointer alignment",
+    )
+    _assert_rows_bit_identical(
+        fqr_u,
+        fqr_a,
+        "fused_add_rms_norm_static_fp8_quant residual depends on alignment",
+    )
+
+
 if __name__ == "__main__":
     # Run a quick smoke test
     print("Running quick smoke test of RMS norm implementations...")
