@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import random
+from copy import deepcopy
 from typing import Any, NamedTuple, cast
 
 import numpy as np
@@ -100,6 +101,34 @@ def test_random_dataset_same_seed(
         output_len=p.output_len,
     )
     assert a == b
+
+
+@pytest.mark.benchmark
+def test_random_dataset_worker_count_invariance(
+    hf_tokenizer: PreTrainedTokenizerBase, random_dataset_params: Params
+) -> None:
+    """Parallel sampling must preserve prompt content, lengths, and order."""
+    factory_used = False
+
+    def tokenizer_factory() -> PreTrainedTokenizerBase:
+        nonlocal factory_used
+        factory_used = True
+        return deepcopy(hf_tokenizer)
+
+    def sample(num_workers: int) -> list[tuple[str, int, int]]:
+        requests = RandomDataset(random_seed=123).sample(
+            tokenizer=hf_tokenizer,
+            num_workers=num_workers,
+            tokenizer_factory=tokenizer_factory,
+            **random_dataset_params._asdict(),
+        )
+        return [_fingerprint_sample(req) for req in requests]
+
+    serial = sample(1)
+    assert not factory_used
+    parallel = sample(4)
+    assert factory_used, "Parallel sampling fell back to the serial path"
+    assert parallel == serial
 
 
 @pytest.mark.benchmark
