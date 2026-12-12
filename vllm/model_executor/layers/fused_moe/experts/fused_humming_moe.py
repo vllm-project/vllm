@@ -30,6 +30,10 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
 from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
+from vllm.model_executor.layers.fused_moe.moe_output import (
+    permuted_moe_output,
+    route_major_moe_output,
+)
 from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     MoEPermuteScratch,
     get_moe_permute_scratch,
@@ -174,6 +178,41 @@ def _humming_fp8_weight_schema(
 
 
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.quantization.utils.humming import (
+            convert_to_humming_moe_kernel_format,
+            humming_moe_input_schema,
+            stage_moe_weights_for_humming,
+        )
+
+        stage_moe_weights_for_humming(
+            layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
+        )
+        convert_to_humming_moe_kernel_format(
+            layer,
+            quant_config={"quant_method": "mxfp4"},
+            input_schema=humming_moe_input_schema(activation_key),
+            allow_input_schema_fallback=False,
+        )
+        return (
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            getattr(layer, "w13_bias", None),
+            getattr(layer, "w2_bias", None),
+        )
+
     quant_config: "HummingMoEQuantConfig"
 
     @staticmethod
@@ -985,6 +1024,19 @@ class HummingIndexedExperts(HummingExpertsBase):
         if expert_tokens_meta and expert_tokens_meta.psum_recv_per_rank is not None:
             valid_tokens = expert_tokens_meta.psum_recv_per_rank[-1:]
 
+        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+            if valid_tokens is not None:
+                raise NotImplementedError(
+                    "post_gemm2_hook does not support deferred-globalization dispatch."
+                )
+            self._run_post_gemm2_hook(
+                route_major_moe_output(
+                    buffers["down_output"], topk_weights, topk_ids, expert_map
+                ),
+                output,
+            )
+            return
+
         moe_fused_mul_sum(
             inputs=buffers["down_output"].view(*topk_ids.shape, -1),
             topk_weights=topk_weights,
@@ -1119,6 +1171,15 @@ class HummingGroupedExperts(HummingExpertsBase):
             compute_config=self.compute_config_str,
             tuning_config=self.w2_tuning_config_str,
         )
+
+        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+            self._run_post_gemm2_hook(
+                permuted_moe_output(
+                    buffers["down_output"], topk_weights, topk_ids, expert_map, inv_perm
+                ),
+                output,
+            )
+            return
 
         moe_unpermute(
             out=output,
