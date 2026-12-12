@@ -110,6 +110,21 @@ def _maxsim_rerank_kernel(
 # Internal helper
 
 
+def _prepare_documents(docs: torch.Tensor, query_len: int) -> torch.Tensor:
+    """Keep source precision only when the kernel reads each tile once."""
+    docs = docs.contiguous()
+    if docs.dtype == torch.float16:
+        return docs
+    if (
+        query_len <= 32
+        and docs.shape[1] <= 128
+        and docs.dtype in (torch.float32, torch.bfloat16)
+    ):
+        return docs
+    # Repeated reads or wider tiles can cost more than a single fp16 copy.
+    return docs.half()
+
+
 def _run_rerank_kernel(Q, D_tensor, doc_offsets, doc_lengths, max_seqlen_d):
     """Common kernel launch for both rerank and rerank_direct."""
     assert Q.is_cuda, f"Q must be on CUDA, got {Q.device}"
@@ -119,11 +134,7 @@ def _run_rerank_kernel(Q, D_tensor, doc_offsets, doc_lengths, max_seqlen_d):
     d_pad = _next_pow2(max(d, 16))
 
     Q = Q.contiguous().half()
-    # D_tensor is NOT copied — kernel reads from it directly
-    if not D_tensor.is_contiguous():
-        D_tensor = D_tensor.contiguous()
-    if D_tensor.dtype != torch.float16:
-        D_tensor = D_tensor.half()
+    D_tensor = _prepare_documents(D_tensor, Lq)
 
     doc_offsets = doc_offsets.to(torch.int32).contiguous()
     doc_lengths = doc_lengths.to(torch.int32).contiguous()
@@ -134,7 +145,6 @@ def _run_rerank_kernel(Q, D_tensor, doc_offsets, doc_lengths, max_seqlen_d):
 
     # Pad Q dimension if needed (Q is small, safe to copy).
     # D is NOT padded — the kernel uses k_mask to handle d < d_pad.
-    # This preserves zero-copy: D_tensor is read in-place.
     if d < d_pad:
         Q_pad = torch.zeros(Lq, d_pad, device=Q.device, dtype=Q.dtype)
         Q_pad[:, :d] = Q
@@ -175,13 +185,11 @@ def flash_maxsim_rerank_direct(
     doc_lengths: torch.Tensor,
     max_seqlen_d: int,
 ) -> torch.Tensor:
-    """TRUE zero-copy: score query against docs scattered in a batch tensor.
+    """Score one query against documents at the given offsets in a packed tensor.
 
-    The kernel reads doc embeddings directly from batch_tensor at the
-    positions specified by doc_offsets. No torch.stack, no torch.cat,
-    no copy of any kind. The batch tensor is the model's output.
-
-    Memory for doc scoring: 0 bytes additional.
+    Contiguous fp16 documents are read directly. For short queries with
+    narrow embeddings, the kernel can also read fp32 and bf16 documents
+    directly and convert each tile to fp16 before the dot product.
 
     Args:
         Q: [Lq, d] — single query embedding (from cache)
