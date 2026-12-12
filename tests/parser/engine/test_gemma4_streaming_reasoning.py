@@ -1873,3 +1873,118 @@ class TestGemma4ArgValueExtender:
         extend = _gemma4_arg_value_extender(f"a:{_D}hello }} ")
         assert extend is not None
         assert extend("x") == "} x"
+
+
+# ── Reasoning closed and reopened within one streamed chunk ──────────
+#
+# Gemma 4 sometimes opens an empty thought channel right before a tool
+# call: ``<channel|><|channel>thought\n<channel|><|tool_call>``. With
+# speculative decoding a single delta can carry ``<channel|><|channel>``.
+# The tool call must still be extracted by the parser that the server
+# composes from ``--reasoning-parser gemma4 --tool-call-parser gemma4``.
+
+_REOPEN_SEQUENCE: list[tuple[int, str]] = [
+    (CHANNEL_START_ID, "<|channel>"),
+    (3000, "thought"),
+    (3001, "\n"),
+    *REASONING_TOKENS,
+    (CHANNEL_END_ID, "<channel|>"),
+    (CHANNEL_START_ID, "<|channel>"),
+    (3000, "thought"),
+    (3001, "\n"),
+    (CHANNEL_END_ID, "<channel|>"),
+    *FULL_TOKEN_SEQUENCE[
+        FULL_TOKEN_SEQUENCE.index((TOOL_CALL_START_ID, "<|tool_call>")) :
+    ],
+]
+
+# The reopened block closed implicitly by ``<|tool_call>``.
+_REOPEN_IMPLICIT_SEQUENCE: list[tuple[int, str]] = [
+    *_REOPEN_SEQUENCE[: len(REASONING_TOKENS) + 7],
+    *_REOPEN_SEQUENCE[len(REASONING_TOKENS) + 8 :],
+]
+
+_WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_current_weather",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string"},
+                "state": {"type": "string"},
+                "unit": {"type": "string"},
+            },
+        },
+    },
+}
+
+
+def _composed_gemma4_parser(tokenizer):
+    from vllm.parser.parser_manager import ParserManager
+
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="gemma4",
+        reasoning_parser_name="gemma4",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    tools = [ChatCompletionToolsParam.model_validate(_WEATHER_TOOL)]
+    return parser_cls(tokenizer, tools, chat_template_kwargs={"enable_thinking": True})
+
+
+def _stream_chunks(parser, tokenizer, request, chunks):
+    results = []
+    for i, chunk in enumerate(chunks):
+        results.append(
+            parser.parse_delta(
+                tokenizer.decode(chunk),
+                chunk,
+                request,
+                prompt_token_ids=None,
+                finished=i == len(chunks) - 1,
+            )
+        )
+    return results
+
+
+class TestGemma4ReasoningReopenedInOneChunk:
+    @pytest.fixture
+    def request_with_tools(self):
+        return ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[_WEATHER_TOOL],
+        )
+
+    @pytest.mark.parametrize(
+        "sequence",
+        [_REOPEN_SEQUENCE, _REOPEN_IMPLICIT_SEQUENCE],
+        ids=["explicit_close", "implicit_close"],
+    )
+    @pytest.mark.parametrize("chunk_size", [2, 3, 5])
+    def test_tool_call_extracted(self, request_with_tools, sequence, chunk_size):
+        tokenizer = _make_tokenizer(sequence)
+        ids = [tid for tid, _ in sequence]
+        close = ids.index(CHANNEL_END_ID)
+        # The first multi-token chunk closes the reasoning and reopens it.
+        chunks = [[tid] for tid in ids[:close]]
+        chunks += [ids[i : i + chunk_size] for i in range(close, len(ids), chunk_size)]
+        parser = _composed_gemma4_parser(tokenizer)
+
+        results = _stream_chunks(parser, tokenizer, request_with_tools, chunks)
+        reasoning, content, tool_calls = _collect_fields(results)
+
+        assert content.strip() == ""
+        # The reopened block's `thought\n` prefix is stripped too.
+        assert reasoning == REASONING_TEXT
+        names = [tc.function.name for tc in tool_calls if tc.function.name]
+        assert names == ["get_current_weather"]
+        arguments = "".join(
+            tc.function.arguments or "" for tc in tool_calls if tc.function
+        )
+        assert json.loads(arguments) == {
+            "city": "Dallas",
+            "state": "TX",
+            "unit": "fahrenheit",
+        }
