@@ -29,9 +29,14 @@ NixlConnector uses NIXL library for underlying communication, which supports mul
 
 ```bash
 # Example UCX configuration, adjust according to your environment
-export UCX_TLS=all  # or specify specific transports like "rc,ud,sm,^cuda_ipc" ..etc
+export UCX_TLS=all
 export UCX_NET_DEVICES=all  # or specify network devices like "mlx5_0:1,mlx5_1:1"
 ```
+
+On NVIDIA systems, an explicit UCX transport list must enable CUDA memory support
+when GPUs are visible to NIXL, including when using `kv_buffer_device="cpu"`.
+For example, use `UCX_TLS=sm,self,tcp,cuda_copy` for TCP and shared memory
+with CUDA memory copies. Use the `cuda` transport alias to enable CUDA IPC as well.
 
 !!! tip
     When using UCX as the transport backend, NCCL environment variables (like `NCCL_IB_HCA`, `NCCL_SOCKET_IFNAME`) are not applicable to NixlConnector, so configure UCX-specific environment variables instead of NCCL variables.
