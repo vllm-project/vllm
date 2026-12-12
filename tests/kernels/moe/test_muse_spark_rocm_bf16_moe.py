@@ -12,7 +12,7 @@ import pytest
 import torch
 
 import vllm.models.muse_spark.amd.muse_moe_runner as amd_muse_moe_runner
-from tests.kernels.moe.muse_spark_utils import run_moe
+from tests.kernels.moe.muse_spark_utils import run_moe, swiglu_moe_ref
 from vllm import envs
 from vllm.config import (
     KernelConfig,
@@ -48,6 +48,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_quant_config,
+    triton_weight,
 )
 from vllm.model_executor.layers.quantization.online.base import (
     OnlineQuantizationConfig,
@@ -70,6 +71,7 @@ from vllm.models.muse_spark.amd.muse_moe_runner import (
     MuseSparkAiterFp8Experts,
     MuseSparkAiterMxfp4Experts,
     MuseSparkAiterRouteExperts,
+    MuseSparkAiterW4A16Experts,
     MuseSparkOnlineMXFP4FusedMoE,
     MuseSparkQuarkFp8MoEQuantConfig,
     MuseSparkQuarkOCPMXFusedMoE,
@@ -536,6 +538,7 @@ def test_runner_reduces_only_expert_parallel_partials(
 
 
 ROCM_AVAILABLE = current_platform.is_rocm()
+ROCM_GFX942 = False
 ROCM_GFX950 = False
 ROCM_CDNA3_OR_4 = False
 ROCM_AITER_SUPPORTED = False
@@ -544,6 +547,7 @@ if ROCM_AVAILABLE:
     from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
     from vllm.platforms.rocm import get_cdna_version, on_gfx950
 
+    ROCM_GFX942 = get_cdna_version() == 3
     ROCM_GFX950 = on_gfx950()
     ROCM_CDNA3_OR_4 = get_cdna_version() in (3, 4)
     ROCM_AITER_SUPPORTED = is_aiter_found_and_supported()
@@ -635,6 +639,192 @@ def _mxfp4_weights(
         **vars(base_quant_config), post_expert_norm_fn=_rms_norm
     )
     return w13_quant, w2_quant, quant_config
+
+
+def _dequant_mxfp4(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    mags = torch.tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), device=packed.device)
+    lut = torch.cat((mags, -mags))
+    vals = torch.stack(
+        (lut[(packed & 0xF).long()], lut[(packed >> 4).long()]), dim=-1
+    ).flatten(-2)
+    block_scales = torch.exp2(scales.view(torch.uint8).float() - 127.0)
+    return (vals.unflatten(-1, (-1, 32)) * block_scales[..., None]).flatten(-2)
+
+
+@pytest.mark.skipif(not ROCM_GFX942, reason="requires a GFX942 GPU")
+@pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="requires supported AITER")
+@pytest.mark.parametrize("num_tokens,top_k", [(2, 8), (16, 4), (8193, 8)])
+@torch.inference_mode()
+def test_rocm_aiter_w4a16_mxfp4_moe_matches_dequantized_reference(
+    enable_rocm_aiter,
+    default_vllm_config,
+    dist_init,
+    workspace_init,
+    num_tokens: int,
+    top_k: int,
+) -> None:
+    torch.manual_seed(1234)
+    num_experts, hidden_size, intermediate_size = 8, 256, 256
+    dtype, device = torch.bfloat16, torch.device("cuda")
+    default_vllm_config.model_config = ModelConfig(
+        quantization_config=QuantizationConfigArgs(moe={"activation": None})
+    )
+    with device:
+        layer = FusedMoEFactory(
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            prefix="experts",
+        ).routed_experts
+    method = MuseSparkQuarkOCPMXFusedMoE(layer.moe_config, kMxfp4Static, kMxfp4Dynamic)
+    assert method.mxfp4_backend is Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+
+    w13_q, w13_s = _quantize_experts_to_mxfp4(
+        torch.randn(
+            num_experts, 2 * intermediate_size, hidden_size, dtype=dtype, device=device
+        )
+        / hidden_size**0.5
+    )
+    w2_q, w2_s = _quantize_experts_to_mxfp4(
+        torch.randn(
+            num_experts, hidden_size, intermediate_size, dtype=dtype, device=device
+        )
+        / intermediate_size**0.5
+    )
+    with device:
+        method.create_weights(layer, num_experts, hidden_size, intermediate_size, dtype)
+    layer.w13_weight.copy_(w13_q)
+    layer.w2_weight.copy_(w2_q)
+    layer.w13_weight_scale.copy_(w13_s)
+    layer.w2_weight_scale.copy_(w2_s)
+    layer.post_expert_norm_fn = _rms_norm
+    method.process_weights_after_loading(layer)
+    kernel = method.moe_kernel
+    assert kernel is not None
+    assert isinstance(kernel.fused_experts, MuseSparkAiterW4A16Experts)
+
+    hidden_states = torch.randn(num_tokens, hidden_size, dtype=dtype, device=device)
+    topk_logits, topk_ids = torch.topk(
+        torch.randn(num_tokens, num_experts, device=device), top_k, dim=-1
+    )
+    topk_weights = torch.softmax(topk_logits, dim=-1)
+    topk_ids = topk_ids.to(torch.int32)
+
+    def _run() -> torch.Tensor:
+        return kernel.apply(
+            hidden_states,
+            triton_weight(layer, "w13_weight"),
+            triton_weight(layer, "w2_weight"),
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+
+    actual = _run().clone()
+    expected = swiglu_moe_ref(
+        hidden_states,
+        _dequant_mxfp4(w13_q, w13_s).to(dtype),
+        _dequant_mxfp4(w2_q, w2_s).to(dtype),
+        topk_weights,
+        topk_ids,
+        _rms_norm,
+    ).to(dtype)
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = _run()
+    hidden_states.mul_(0.75)
+    expected_replay = _run().clone()
+    graph.replay()
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(captured, expected_replay)
+
+
+def _gfx942_mxfp4_method(
+    vllm_config: VllmConfig,
+    moe_backend: MoEBackend,
+    null_activation: bool,
+    ep_size: int = 1,
+) -> MuseSparkQuarkOCPMXFusedMoE:
+    """Build the Quark W4A4 method for a MiniMax2-routed Muse Spark layer."""
+    vllm_config.model_config = ModelConfig(
+        quantization_config=(
+            QuantizationConfigArgs(moe={"activation": None})
+            if null_activation
+            else None
+        )
+    )
+    config = _moe_config(
+        parallel_config=_parallel_config(tp_size=ep_size, ep_size=ep_size),
+        moe_backend=moe_backend,
+        device="cuda",
+        routing_method=RoutingMethodType.MiniMax2,
+    )
+    return MuseSparkQuarkOCPMXFusedMoE(config, kMxfp4Static, kMxfp4Dynamic)
+
+
+@pytest.mark.skipif(not ROCM_GFX942, reason="requires a GFX942 GPU")
+@pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="requires supported AITER")
+@pytest.mark.parametrize(
+    "moe_backend,null_activation,strict",
+    [
+        ("auto", True, False),
+        ("aiter", True, False),
+        ("aiter_triton_mxfp4_bf16", False, False),
+        # An explicit BF16 request is not a fallback, so strict mode allows it.
+        ("auto", True, True),
+    ],
+)
+def test_rocm_aiter_w4a16_mxfp4_selected_on_opt_in(
+    enable_rocm_aiter,
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
+    moe_backend: MoEBackend,
+    null_activation: bool,
+    strict: bool,
+) -> None:
+    """gfx942 runs the W4A4 checkpoint as W4A16 once BF16 activations are
+    requested, despite the generic oracle rejecting MiniMax2 routing."""
+    if strict:
+        monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    method = _gfx942_mxfp4_method(default_vllm_config, moe_backend, null_activation)
+    assert method.mxfp4_backend is Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+    assert method.experts_cls is MuseSparkAiterW4A16Experts
+
+
+@pytest.mark.skipif(not ROCM_GFX942, reason="requires a GFX942 GPU")
+@pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="requires supported AITER")
+@pytest.mark.parametrize(
+    "moe_backend,null_activation,strict,ep_size,match",
+    [
+        ("auto", False, False, 1, "moe.activation null"),
+        ("aiter", False, False, 1, "moe.activation null"),
+        ("aiter_triton_mxfp4_bf16", False, True, 1, "VLLM_STRICT_QUANT_SCHEME=1"),
+        ("auto", True, False, 2, "parallel config"),
+    ],
+)
+def test_rocm_aiter_w4a16_mxfp4_rejected_without_opt_in_or_with_ep(
+    enable_rocm_aiter,
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
+    moe_backend: MoEBackend,
+    null_activation: bool,
+    strict: bool,
+    ep_size: int,
+    match: str,
+) -> None:
+    """The checkpoint's MXFP4 activations are never dropped implicitly, and
+    the W4A16 experts reject expert parallelism."""
+    if strict:
+        monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    with pytest.raises(NotImplementedError, match=match):
+        _gfx942_mxfp4_method(default_vllm_config, moe_backend, null_activation, ep_size)
 
 
 def _fp8_weights(
