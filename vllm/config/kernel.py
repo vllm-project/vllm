@@ -157,7 +157,6 @@ InTreeMoEBackend = Literal[
     "aiter_triton_mxfp4_bf16",
     "aiter_triton_mxfp4_mxfp4",
     "aiter_flydsl_mxfp4",
-    "aiter_flydsl_mxfp4_bf16",
     "aiter_flydsl_mxfp4_mxfp4",
     "aiter_flydsl_mxfp4_mxfp8",
     "aiter_triton_mxfp8_mxfp8",
@@ -509,7 +508,7 @@ class KernelConfig:
       (moe_gemm_a4w4) MoE kernel (ROCm gfx1250)
     - "aiter_flydsl_mxfp4": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
       (ROCm gfx1250; Kimi-K3). Chooses MXFP8 if `AITER_FORCE_A8W4=1`, otherwise
-      MXFP4. Opt-in only; `aiter_flydsl_mxfp4_bf16` is a legacy alias.
+      MXFP4. Opt-in only.
     - "aiter_flydsl_mxfp4_mxfp8" / "aiter_flydsl_mxfp4_mxfp4": Use the AITER
       FlyDSL MXFP4 SiTU MoE kernel with MXFP8 / MXFP4 activations, regardless
       of `AITER_FORCE_A8W4` (ROCm gfx1250).

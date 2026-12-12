@@ -435,7 +435,6 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "aiter_triton_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4],
         "aiter_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_MXFP4_MXFP4],
         "aiter_flydsl_mxfp4": list(AITER_FLYDSL_MXFP4_BACKENDS),
-        "aiter_flydsl_mxfp4_bf16": list(AITER_FLYDSL_MXFP4_BACKENDS),  # Legacy alias.
         "aiter_flydsl_mxfp4_mxfp8": [Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP8],
         "aiter_flydsl_mxfp4_mxfp4": [Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_MXFP4],
         "xpu": [Mxfp4MoeBackend.XPU],

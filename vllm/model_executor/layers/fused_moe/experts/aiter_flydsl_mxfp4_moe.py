@@ -106,12 +106,17 @@ class AiterFlydslMxfp4Experts(AiterExperts):
         is_supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
+        # On gfx1250, AITER ignores the SiTUv2 dtype env and only computes with
+        # MXFP4 or MXFP8 activations (AITER_FORCE_A8W4 or the pinned backend).
+        # Reject an explicit a16w4 rather than silently running another dtype.
         if is_supported and rocm_aiter_ops.get_fused_moe_situv2_activation() == (
             "a16w4"
         ):
             return False, (
-                "gfx1250 FlyDSL SiTU MoE has no a16w4 kernel; got "
-                "VLLM_ROCM_USE_AITER_MOE_SITUV2=a16w4"
+                "gfx1250 FlyDSL SiTU MoE has no BF16-activation (a16w4) kernel; "
+                "got VLLM_ROCM_USE_AITER_MOE_SITUV2=a16w4. Use "
+                "--moe-backend aiter_flydsl_mxfp4_mxfp8 / aiter_flydsl_mxfp4_mxfp4 "
+                "or AITER_FORCE_A8W4 to choose the activation dtype."
             )
         return is_supported, reason
 
