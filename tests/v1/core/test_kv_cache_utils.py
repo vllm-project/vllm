@@ -688,6 +688,36 @@ def test_free_kv_cache_block_queue_operations():
     assert str(e.value) == "No free blocks available"
 
 
+def test_free_kv_cache_block_queue_remove_range():
+    blocks = [KVCacheBlock(block_id=i) for i in range(6)]
+    queue = FreeKVCacheBlockQueue(blocks)
+
+    # Remove the contiguous middle range [2, 3, 4].
+    queue.remove_range(blocks[2], blocks[4], 3)
+
+    assert queue.num_free_blocks == 3
+    assert blocks[1].next_free_block is blocks[5]
+    assert blocks[5].prev_free_block is blocks[1]
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 5]
+
+
+def test_free_kv_cache_block_queue_remove_range_updates_cached_head():
+    blocks = [KVCacheBlock(block_id=i) for i in range(5)]
+    queue = FreeKVCacheBlockQueue([blocks[0]])
+
+    # append_n() makes block 1 the cached head.
+    queue.append_n([blocks[1], blocks[2], blocks[3]])
+
+    queue.remove_range(blocks[1], blocks[2], 2)
+
+    # Block 3 should become the new cached head. Verify indirectly through
+    # insert_before_cached(), which must place block 4 before it.
+    queue.insert_before_cached([blocks[4]])
+
+    assert queue.num_free_blocks == 3
+    assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 4, 3]
+
+
 def test_free_kv_cache_block_queue_append_n():
     # Create an empty FreeKVCacheBlockQueue with these blocks
     queue = FreeKVCacheBlockQueue([])
