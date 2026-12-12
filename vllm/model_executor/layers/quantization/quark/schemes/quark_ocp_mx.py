@@ -11,6 +11,7 @@ from vllm.model_executor.kernels.linear import (
     MxFp4LinearKernel,
     MxFp6LinearKernel,
     Mxfp8LinearKernel,
+    RocmMxfp6LinearKernel,
     init_mxfp4_linear_kernel,
     init_mxfp6_linear_kernel,
     init_mxfp8_linear_kernel,
@@ -93,7 +94,11 @@ class QuarkOCP_MX(QuarkScheme, InputHadamardFusable):
             # warnings below do not apply.
             return
 
-        if not current_platform.supports_mx():
+        # MXFP6 weights with 16-bit activations: RocmMxfp6LinearKernel.
+        w6a16 = self.weight_dtype.startswith("mxfp6") and self.input_dtype is None
+        if not current_platform.supports_mx() and not (
+            w6a16 and RocmMxfp6LinearKernel.is_supported()[0]
+        ):
             logger.warning_once(
                 "The current platform does not support native MXFP4/MXFP6 "
                 "computation. Simulated weight dequantization and activation "
@@ -101,9 +106,9 @@ class QuarkOCP_MX(QuarkScheme, InputHadamardFusable):
                 "layers computed in high precision."
             )
 
-        if current_platform.supports_mx() and (
-            self.input_dtype != "mxfp4" or self.weight_dtype != "mxfp4"
-        ):
+        native = self.input_dtype == "mxfp4" and self.weight_dtype == "mxfp4"
+        native |= w6a16
+        if current_platform.supports_mx() and not native:
             logger.warning_once(
                 "The current platform supports native MXFP4/MXFP6 "
                 f"computation, but kernels for input_dtype={self.input_dtype} "
