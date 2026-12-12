@@ -255,20 +255,13 @@ class OffloadingConnectorWorker:
                     )
 
         # Submit deferred stores from previous step (and jobs_to_flush above).
-        for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
-            assert isinstance(src_spec, GPULoadStoreSpec)
-            device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
-            success = self.worker.submit_store(job_id, device_ptrs, dst_spec)
-            assert success
-        self._unsubmitted_store_jobs.clear()
+        self.submit_deferred_stores()
 
         if kv_connector_metadata.jobs_to_flush:
             self.worker.wait(kv_connector_metadata.jobs_to_flush)
 
-    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+    def submit_deferred_stores(self) -> None:
         assert self.worker is not None
-        if not metadata.offloading_enabled:
-            assert not metadata.store_jobs and not metadata.load_jobs
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
             assert isinstance(src_spec, GPULoadStoreSpec)
             device_ptrs = resolve_device_pointers(src_spec, self._kv_caches)
@@ -276,6 +269,8 @@ class OffloadingConnectorWorker:
             assert success
         self._unsubmitted_store_jobs.clear()
 
+    def submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
+        assert self.worker is not None
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)

@@ -126,10 +126,26 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert isinstance(kv_connector_metadata, OffloadingConnectorMetadata)
         self.connector_worker.handle_preemptions(kv_connector_metadata)
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        worker = self.connector_worker
+        if worker is None:
+            return
+        assert isinstance(connector_metadata, OffloadingConnectorMetadata)
+        if not connector_metadata.offloading_enabled:
+            assert (
+                not connector_metadata.store_jobs and not connector_metadata.load_jobs
+            )
+        if connector_metadata.load_jobs:
+            worker.submit_loads(connector_metadata)
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
-        assert isinstance(self._connector_metadata, OffloadingConnectorMetadata)
-        self.connector_worker.start_kv_transfers(self._connector_metadata)
+        metadata = self._connector_metadata
+        assert isinstance(metadata, OffloadingConnectorMetadata)
+        if not metadata.offloading_enabled:
+            assert not metadata.store_jobs and not metadata.load_jobs
+        self.connector_worker.submit_deferred_stores()
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         pass
@@ -146,7 +162,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def wait_for_save(self):
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, OffloadingConnectorMetadata)
-        # Defer store jobs to the next step's start_kv_transfers.
+        # Defer store jobs until the next step submits them.
         self.connector_worker.prepare_store_kv(self._connector_metadata)
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
