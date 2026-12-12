@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
@@ -2587,10 +2587,14 @@ def recv_worker():
     worker._recving_transfers = defaultdict(list)
     worker._failed_recv_reqs = queue.Queue()
     worker._recv_failures = set()
+    worker._worker_lock = threading.RLock()
     worker._handshake_lock = threading.RLock()
     worker._handshake_futures = {}
     worker._remote_agents = {}
     worker._engine_by_address = {}
+    worker._engine_last_heartbeat = {}
+    worker._engine_heartbeat_interval = 0.0
+    worker._next_engine_heartbeat = 0.0
     worker._failed_remote_engines = set()
     worker._disconnected_remote_engines = set()
     worker._invalid_remote_engines = set()
@@ -3262,6 +3266,81 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
     agent = msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
     assert agent.agent_metadata == b"re-registered"
     connector.shutdown()
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_heartbeat_thread_evicts_dead_peer_while_idle(dist_init, monkeypatch):
+    """Background heartbeat thread starts with KV registration, evicts a
+    disconnected peer with zero model steps, and follows unregister/restore/shutdown."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+
+    class RemoteDisconnectError(RuntimeError):
+        pass
+
+    monkeypatch.setattr(bw, "nixlRemoteDisconnectError", RemoteDisconnectError)
+
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(
+        kv_connector_extra_config={"engine_heartbeat_interval": 0.02},
+        block_size=block_size,
+    )
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    _kv_transfer_config(vllm_config).kv_buffer_device = "cpu"
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=4, head_size=16, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["layer0"], spec)],
+    )
+    raw = torch.zeros(spec.page_size_bytes * 2, dtype=torch.int8)
+    (cache,) = dense_kv_cache_views(
+        raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
+    )
+
+    evicted = threading.Event()
+    with set_current_vllm_config(vllm_config):
+        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        worker = connector.connector_worker
+        assert worker is not None
+        assert worker._heartbeat_thread is None
+
+        real_nixl = worker.nixl_wrapper
+        nixl = worker.nixl_wrapper = MagicMock(wraps=real_nixl)
+        nixl.send_notif.side_effect = RemoteDisconnectError("disconnected")
+
+        def on_remove(agent_name: str) -> None:
+            real_nixl.remove_remote_agent(agent_name)
+            evicted.set()
+
+        nixl.remove_remote_agent.side_effect = on_remove
+        connector.register_kv_caches({"layer0": cache})
+
+    first_thread = worker._heartbeat_thread
+    assert first_thread is not None and first_thread.is_alive()
+
+    with worker._handshake_lock:
+        worker._remote_agents["remote"] = {(0, 0): "agent"}
+
+    assert evicted.wait(timeout=2)
+    with worker._worker_lock:
+        assert not worker._remote_agents
+    nixl.send_notif.assert_called_once_with("agent", notif_msg=b"HB:")
+    nixl.remove_remote_agent.assert_called_once_with("agent")
+
+    connector.unregister_kv_caches()
+    assert not first_thread.is_alive() and worker._heartbeat_thread is None
+
+    connector.restore_kv_caches()
+    restored_thread = worker._heartbeat_thread
+    assert restored_thread is not None and restored_thread.is_alive()
+
+    connector.shutdown()
+    assert not restored_thread.is_alive() and worker._heartbeat_thread is None
 
 
 @pytest.mark.cpu_test
@@ -4059,6 +4138,153 @@ class TestPeerReplacement:
         self.transport.make_prepped_xfer.assert_not_called()
         self.transport.remove_remote_agent.assert_called_once_with("old")
         assert "old" in self.worker._handshake_futures
+
+    @pytest.mark.parametrize("disconnected", [False, True])
+    def test_heartbeat_probe_releases_disconnected_peer(
+        self, disconnected, monkeypatch
+    ):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+
+        class RemoteDisconnectError(RuntimeError):
+            pass
+
+        monkeypatch.setattr(bw, "nixlRemoteDisconnectError", RemoteDisconnectError)
+        now = {"t": time.perf_counter()}
+        monkeypatch.setattr(bw.time, "perf_counter", lambda: now["t"])
+        self.worker._engine_last_heartbeat["old"] = now["t"]
+        self.worker._next_engine_heartbeat = (
+            now["t"] + self.worker._engine_heartbeat_interval
+        )
+
+        # Rate-limited before engine_heartbeat_interval elapses.
+        self._results()
+        self.transport.send_notif.assert_not_called()
+
+        self.transport.send_notif.side_effect = (
+            RemoteDisconnectError("NIXL_ERR_REMOTE_DISCONNECT")
+            if disconnected
+            else RuntimeError("transient")
+        )
+        now["t"] += self.worker._engine_heartbeat_interval
+        self._results()
+
+        self.transport.send_notif.assert_called_once_with("old", notif_msg=b"HB:")
+        assert ("old" not in self.worker._remote_agents) is disconnected
+        assert self.transport.release_dlist_handle.call_count == disconnected
+        if disconnected:
+            self.transport.remove_remote_agent.assert_called_once_with("old")
+
+    def test_heartbeat_probe_waits_for_inflight_reads_and_handshakes(self, monkeypatch):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+
+        class RemoteDisconnectError(RuntimeError):
+            pass
+
+        monkeypatch.setattr(bw, "nixlRemoteDisconnectError", RemoteDisconnectError)
+        now = {"t": time.perf_counter()}
+        monkeypatch.setattr(bw.time, "perf_counter", lambda: now["t"])
+        self.worker._engine_last_heartbeat["old"] = now["t"]
+        self.worker._next_engine_heartbeat = (
+            now["t"] + self.worker._engine_heartbeat_interval
+        )
+
+        self.transport.check_xfer_state.return_value = "PROC"
+        self.worker.start_load_kv(self._request("old"))
+        self.worker._ensure_handshake("other", "other-host", 1234, 1)
+
+        self.transport.send_notif.side_effect = RemoteDisconnectError("disconnected")
+        now["t"] += self.worker._engine_heartbeat_interval
+        self._results()
+        self.transport.send_notif.assert_called_once_with("old", notif_msg=b"HB:")
+        self.transport.remove_remote_agent.assert_not_called()
+
+        # Already-disconnected peer is not re-probed while waiting on handshake.
+        now["t"] += self.worker._engine_heartbeat_interval
+        self._results()
+        assert self.transport.send_notif.call_count == 1
+
+        # Handshake finishes: peer becomes invalid (new reads fail fast) and
+        # waits for its in-flight read to drain before cleanup.
+        self._connect("other", host="other-host")
+        self._results()
+        assert "old" in self.worker._invalid_remote_engines
+        assert "old" in self.worker._remote_agents
+        self.transport.make_prepped_xfer.reset_mock()
+        self.worker.start_load_kv(self._request("old", req_id="blocked"))
+        self.transport.make_prepped_xfer.assert_not_called()
+
+        self.transport.check_xfer_state.return_value = "DONE"
+        result = self._results()
+        assert result.finished_recving == {"old-req", "blocked"}
+        assert result.failed_recving == {"blocked"}
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+        assert set(self.worker._remote_agents) == {"other"}
+
+    def test_heartbeat_probe_disabled_and_lease_heartbeat_disconnect(self, monkeypatch):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+
+        class RemoteDisconnectError(RuntimeError):
+            pass
+
+        monkeypatch.setattr(bw, "nixlRemoteDisconnectError", RemoteDisconnectError)
+        now = {"t": time.perf_counter()}
+        monkeypatch.setattr(bw.time, "perf_counter", lambda: now["t"])
+
+        # Disabled when interval <= 0.
+        self.worker._engine_heartbeat_interval = 0.0
+        now["t"] += 100.0
+        self._results()
+        self.transport.send_notif.assert_not_called()
+
+        # Re-enable: a lease heartbeat at t+3 suppresses an empty probe at t+5.
+        self.worker._engine_heartbeat_interval = 5.0
+        self.worker._engine_last_heartbeat["old"] = now["t"]
+        self.worker._next_engine_heartbeat = now["t"] + 5.0
+        self.worker._engine_clock_offset["old"] = 0.0
+        hb_meta = NixlConnectorMetadata()
+        hb_meta.heartbeat_by_engine = {
+            "old": HeartbeatInfo(
+                req_ids={"req-1"},
+                host="localhost",
+                port=1234,
+                tp_size=1,
+                leases={"req-1": (now["t"] + 30.0, 20)},
+            )
+        }
+
+        now["t"] += 3.0
+        self.worker._send_heartbeats(hb_meta)
+        self.transport.send_notif.assert_called_once_with("old", notif_msg=b"HB:req-1")
+        self.transport.send_notif.reset_mock()
+
+        now["t"] += 2.0
+        self._results()
+        self.transport.send_notif.assert_not_called()
+
+        # A lease heartbeat that hits a disconnect neither renews leases nor
+        # keeps the dead peer.
+        self.worker._remote_leases.clear()
+        self.transport.send_notif.side_effect = RemoteDisconnectError("disconnected")
+        self.worker._send_heartbeats(hb_meta)
+        assert not self.worker._remote_leases
+        self._results()
+        self.transport.remove_remote_agent.assert_called_once_with("old")
+
+    def test_idle_heartbeat_poll_skips_active_worker(self):
+        with self.worker._worker_lock, ThreadPoolExecutor(max_workers=1) as pool:
+            assert not pool.submit(self.worker._poll_idle_heartbeats).result(timeout=1)
+
+        self.transport.check_xfer_state.return_value = "PROC"
+        self.worker.start_load_kv(self._request("old"))
+        assert not self.worker._poll_idle_heartbeats()
+
+        self.worker._ensure_handshake("other", "other-host", 1234, 1)
+        self.transport.check_xfer_state.return_value = "DONE"
+        assert self._results().finished_recving == {"old-req"}
+        assert not self.worker._poll_idle_heartbeats()
+
+        self._connect("other", host="other-host")
+        assert self.worker._poll_idle_heartbeats()
 
 
 def test_transfer_topology_unregister():

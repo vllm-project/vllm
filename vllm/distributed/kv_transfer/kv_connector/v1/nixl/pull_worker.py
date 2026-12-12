@@ -47,6 +47,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         """Start loading by triggering non-blocking nixl_xfer.
         We check for these trnxs to complete in each step().
         """
+        with self._worker_lock:
+            self._start_load_kv_locked(metadata)
+
+    def _start_load_kv_locked(self, metadata: NixlConnectorMetadata) -> None:
         # Heartbeats keep P's blocks alive while requests wait on D. Sent first so
         # replicated-PCP ranks > 0 (which return early) and this step's reads see
         # this round's renewals.
