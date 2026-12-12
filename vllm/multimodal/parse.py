@@ -360,6 +360,28 @@ class ImageSize(NamedTuple):
     height: int
 
 
+def _get_array_image_size(image: np.ndarray | torch.Tensor) -> ImageSize:
+    if isinstance(image, torch.Tensor):
+        if (
+            image.ndim == 3
+            and image.shape[0] not in (1, 3, 4)
+            and image.shape[-1] in (1, 3, 4)
+        ):
+            # HWC tensor when leading dimension is not a channel count.
+            h, w = image.shape[0], image.shape[1]
+        else:
+            # CHW format (standard PyTorch convention).
+            _, h, w = image.shape
+    elif image.ndim == 3 and image.shape[-1] in (1, 3, 4):
+        # HWC format (e.g. from np.array(PIL.Image)).
+        # PIL images are always channels-last.
+        h, w = image.shape[0], image.shape[1]
+    else:
+        # CHW format (standard numpy convention).
+        _, h, w = image.shape
+    return ImageSize(w, h)
+
+
 class ImageProcessorItems(ProcessorBatchItems[HfImageItem | None]):
     def __init__(self, data: Sequence[HfImageItem | None]) -> None:
         super().__init__(data, "image")
@@ -372,14 +394,7 @@ class ImageProcessorItems(ProcessorBatchItems[HfImageItem | None]):
         if isinstance(image, PILImage.Image):
             return ImageSize(*image.size)
         if isinstance(image, (np.ndarray, torch.Tensor)):
-            if image.ndim == 3 and image.shape[-1] in (1, 3, 4):
-                # HWC format (e.g. from np.array(PIL.Image)).
-                # PIL images are always channels-last.
-                h, w = image.shape[0], image.shape[1]
-            else:
-                # CHW format (standard PyTorch / numpy convention).
-                _, h, w = image.shape
-            return ImageSize(w, h)
+            return _get_array_image_size(image)
 
         assert_never(image)
 
@@ -436,15 +451,7 @@ class VideoProcessorItems(ProcessorBatchItems[HfVideoItem | None]):
         if isinstance(image, PILImage.Image):
             return ImageSize(*image.size)
         if isinstance(image, (np.ndarray, torch.Tensor)):
-            if image.ndim == 3 and image.shape[-1] in (1, 3, 4):
-                # HWC format (e.g. from np.array(PIL.Image) via
-                # _get_video_with_metadata).  PIL images are always
-                # channels-last.
-                h, w = image.shape[0], image.shape[1]
-            else:
-                # CHW format (standard PyTorch / numpy convention).
-                _, h, w = image.shape
-            return ImageSize(w, h)
+            return _get_array_image_size(image)
 
         assert_never(image)
 
@@ -576,14 +583,20 @@ def _normalize_image_array(image: np.ndarray) -> np.ndarray:
 
 
 def _normalize_torch_image(image: torch.Tensor) -> torch.Tensor:
-    """Convert a CPU uint8 image tensor to RGB, matching PIL and ndarray.
+    """Convert a CPU uint8 HWC image tensor to RGB, matching PIL and ndarray.
 
     Device tensors are left alone: the parser does not move data between
-    devices, and converting them would require a D2H copy.
+    devices, and converting them would require a D2H copy. CHW tensors
+    (leading dimension in {1, 3, 4}) are also left alone so narrow CHW
+    images (width in {1, 2, 4}) are not misclassified as HWC channels.
     """
     if image.device.type != "cpu" or image.dtype != torch.uint8:
         return image
-    if image.ndim != 3 or image.shape[2] not in (1, 2, 4):
+    if (
+        image.ndim != 3
+        or image.shape[0] in (1, 3, 4)
+        or image.shape[2] not in (1, 2, 4)
+    ):
         return image
     return torch.from_numpy(_normalize_image_array(image.detach().numpy()))
 
