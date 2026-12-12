@@ -190,6 +190,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Pre-process metadata; defer NIXL ops to the writer thread."""
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
+            # Replicated-KV PCP: rank 0 pushes. Report this rank's sends as
+            # done, as the pull worker does, so the aggregation completes.
+            self._replicated_pcp_done_sending.update(metadata.reqs_to_send)
             self._step_housekeeping()
             return
 
